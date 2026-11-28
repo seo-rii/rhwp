@@ -10,14 +10,14 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: dfe63d7bd594333558dbc07f33710469aa909e51
-  RHWP_APP_TREE: e7827bf3c2f98ca7d12ff447e221e26b4dd98be9
+  RHWP_APP_SOURCE: c34f486e994d5807ba75fa219588f421f14bdc02
+  RHWP_APP_TREE: ff28914f3baca23ab82d899ecd178b101726b6cc
   RHWP_SKIA_SOURCE: a0e58278cc2cdc64c71758f18b0b50b6a7f7d591
   RHWP_SKIA_TREE: b853f10509125e56af1f81653c81a2be0884138c
   RHWP_SKIA_RUN: '46149055463'
-  RHWP_APP_REUSE_RUN: '46151554294'
-  RHWP_APP_REUSE_ID: '15265679029'
-  RHWP_APP_REUSE_SHA256: 1b7da02923521ce476168a8d15197d2715dac70b2db93d8573cb8d662d99e813
+  RHWP_APP_REUSE_RUN: ''
+  RHWP_APP_REUSE_ID: ''
+  RHWP_APP_REUSE_SHA256: ''
   RHWP_EXTENDED_NATIVE: ''
 
 jobs:
@@ -229,6 +229,17 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-font-color.json'
           if ($LASTEXITCODE -ne 0) { throw 'The actual Windows font/color controls or saved appearance failed.' }
+
+      - name: Apply page and table changes in their owned property windows and reopen the saved HWPX
+        shell: pwsh
+        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PropertyWindows.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -PageFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
+            -Evidence './evidence/gui-property-window-persistence.json' -VerifyPersistence
+          if ($LASTEXITCODE -ne 0) { throw 'A separately owned property window or its saved page or table edit failed.' }
 
       - name: Drop actual PNG and JPEG and save the embedded pictures and resized geometry
         shell: pwsh

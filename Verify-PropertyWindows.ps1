@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $PageFixture,
     [Parameter(Mandatory)][string] $TableFixture,
-    [Parameter(Mandatory)][string] $Evidence
+    [Parameter(Mandatory)][string] $Evidence,
+    [switch] $VerifyPersistence
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,6 +139,124 @@ function Verify-CancelAndReopen($process, [IntPtr] $editorHandle, [string] $titl
     return $proof
 }
 
+function Wait-FixtureEditor($process, [string] $copy) {
+    Wait-RhwpState $process 'fixture first paint and document UIA text' {
+        param($w)
+        $process.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and
+            (Find-RhwpId $w 'PagePosition').Current.Name -match '^1\s*/' -and @(Read-RhwpParagraphs $w).Count -gt 0
+    }
+}
+
+function Open-EditableProperty($process, $editor, [IntPtr] $editorHandle, [string] $kind) {
+    if ($kind -eq 'page') {
+        Set-RhwpForeground $process
+        Click-Command (Find-RhwpId $editor 'PageMenu') $process.Id
+        Invoke-EditorCommand $process $editor 'PageSetup'
+        return Wait-ProbeValue $process 'owned editable page setup' {
+            Find-PropertyWindow $process $editorHandle '쪽 설정' @('PaperOrientation', 'PaperWidth', 'PaperHeight', 'MarginLeft', 'PropertyApply', 'PropertyClose')
+        }
+    }
+    Invoke-TableCommand $process $editor 'ContextResizeTableObject'
+    return Wait-ProbeValue $process 'owned editable table size' {
+        Find-PropertyWindow $process $editorHandle '표 크기' @('TableObjectWidth', 'TableObjectHeight', 'PropertyApply', 'PropertyClose')
+    }
+}
+
+function Find-PropertyNumberEdit($window, [string] $id) {
+    $box = Find-RhwpId $window $id
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+    return $box.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+}
+
+function Read-PropertyNumber($window, [string] $id) {
+    $box = Find-RhwpId $window $id
+    $range = $null
+    if ($box.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$range)) {
+        return $range.Current.Value
+    }
+    $edit = Find-PropertyNumberEdit $window $id
+    $number = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    return [double]::Parse($number, [Globalization.CultureInfo]::CurrentCulture)
+}
+
+function Read-Orientation($window) {
+    $orientation = Find-RhwpId $window 'PaperOrientation'
+    $items = $orientation.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()
+    if ($items.Count -eq 1) { return $items[0].Current.Name }
+}
+
+function Focus-PropertyField($process, $dialog, $field) {
+    if (-not $field -or -not $field.Current.IsEnabled -or $field.Current.ProcessId -ne $process.Id) {
+        throw 'The expected field is not editable on the owned property window.'
+    }
+    $null = Wait-ProbeValue $process 'the owned property window is in the foreground' {
+        [RhwpAcceptanceInput]::GetForegroundWindow() -eq $dialog.handle
+    }
+    $field.SetFocus()
+    $null = Wait-ProbeValue $process 'the requested native property field has keyboard focus' {
+        $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+        $focused -and [System.Windows.Automation.Automation]::Compare($focused, $field) -and
+            [RhwpAcceptanceInput]::GetForegroundWindow() -eq $dialog.handle
+    }
+}
+
+function Send-PropertyKeys($dialog, [UInt16[]] $keys) {
+    if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $dialog.handle) {
+        throw 'The owned property HWND lost the foreground before input.'
+    }
+    [RhwpAcceptanceInput]::Press($keys)
+    Start-Sleep -Milliseconds 90
+}
+
+function Enter-PropertyMillimeters($process, $dialog, [string] $id, [int] $millimeters) {
+    Focus-PropertyField $process $dialog (Find-PropertyNumberEdit $dialog.element $id)
+    Send-PropertyKeys $dialog @(0x11, 0x41)
+    foreach ($digit in ([string]$millimeters).ToCharArray()) { Send-PropertyKeys $dialog @([UInt16]$digit) }
+    Send-PropertyKeys $dialog @(0x09)
+    $null = Wait-ProbeValue $process "$id accepted $millimeters millimeters" {
+        [Math]::Abs((Read-PropertyNumber $dialog.element $id) - $millimeters) -lt 0.011
+    }
+}
+
+function Read-PropertyPackage([string] $file, [string] $kind) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($file)
+    try {
+        $entry = $zip.GetEntry('Contents/section0.xml')
+        if (-not $entry) { throw 'The saved package is missing section0.xml.' }
+        $stream = $entry.Open()
+        try {
+            $xml = [System.Xml.XmlDocument]::new()
+            $xml.XmlResolver = $null
+            $xml.PreserveWhitespace = $true
+            $xml.Load($stream)
+        }
+        finally { $stream.Dispose() }
+        if ($kind -eq 'page') {
+            $page = $xml.SelectSingleNode("//*[local-name()='pagePr']")
+            $margin = $page.SelectSingleNode("./*[local-name()='margin']")
+            return [PSCustomObject]@{
+                orientation = $page.GetAttribute('landscape')
+                width = [int]$page.GetAttribute('width')
+                height = [int]$page.GetAttribute('height')
+                left = [int]$margin.GetAttribute('left')
+                right = [int]$margin.GetAttribute('right')
+                bodyText = ($xml.SelectNodes("//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join ''
+            }
+        }
+        $table = $xml.SelectSingleNode("//*[local-name()='tbl']")
+        $size = $table.SelectSingleNode("./*[local-name()='sz']")
+        return [PSCustomObject]@{
+            width = [int]$size.GetAttribute('width')
+            height = [int]$size.GetAttribute('height')
+            rows = [int]$table.GetAttribute('rowCnt')
+            columns = [int]$table.GetAttribute('colCnt')
+            cells = @($table.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText })
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $result = [ordered]@{
     status = 'failed'
@@ -158,11 +277,7 @@ try {
         $copy = Join-Path $temp ($spec.kind + '.hwpx')
         Copy-Item -LiteralPath $original -Destination $copy
         $app = Start-RhwpProbe $exe $copy
-        $editor = Wait-RhwpState $app 'fixture first paint and document UIA text' {
-            param($w)
-            $app.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and
-                (Find-RhwpId $w 'PagePosition').Current.Name -match '^1\s*/' -and @(Read-RhwpParagraphs $w).Count -gt 0
-        }
+        $editor = Wait-FixtureEditor $app $copy
         $editorHandle = $app.MainWindowHandle
         $cleanTitle = $app.MainWindowTitle
         if ($spec.kind -eq 'page') {
@@ -187,6 +302,90 @@ try {
         }
         if (-not (Stop-RhwpProbe $app)) { throw "The $($spec.kind) fixture process did not close cleanly." }
         $app = $null
+    }
+
+    if ($VerifyPersistence) {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $result.persistence = [ordered]@{}
+        foreach ($kind in @('page', 'table')) {
+            $copy = Join-Path $temp ($kind + '.hwpx')
+            $before = Read-PropertyPackage $copy $kind
+            $app = Start-RhwpProbe $exe $copy
+            $editor = Wait-FixtureEditor $app $copy
+            $editorHandle = $app.MainWindowHandle
+            $dialog = Open-EditableProperty $app $editor $editorHandle $kind
+            $evidence = [ordered]@{ original = $before; handle = $dialog.handle.ToInt64(); ownerHandle = $editorHandle.ToInt64() }
+            $result.persistence[$kind] = $evidence
+            if ($kind -eq 'page') {
+                if ($before.orientation -cne 'WIDELY' -or (Read-Orientation $dialog.element) -cne '세로') {
+                    throw 'The original page fixture does not present the expected portrait orientation.'
+                }
+                Focus-PropertyField $app $dialog (Find-RhwpId $dialog.element 'PaperOrientation')
+                Send-PropertyKeys $dialog @(0x20)
+                Send-PropertyKeys $dialog @(0x23)
+                Send-PropertyKeys $dialog @(0x0D)
+                $null = Wait-ProbeValue $app 'the properties window shows landscape paper' {
+                    (Read-Orientation $dialog.element) -ceq '가로' -and
+                        (Read-PropertyNumber $dialog.element 'PaperWidth') -gt (Read-PropertyNumber $dialog.element 'PaperHeight')
+                }
+                Enter-PropertyMillimeters $app $dialog 'MarginLeft' 23
+            }
+            else {
+                $widthMm = [int][Math]::Floor($before.width * 25.4 / 7200.0) - 5
+                if ($widthMm -le 0) { throw 'The fixture table is too small for the width reduction.' }
+                Enter-PropertyMillimeters $app $dialog 'TableObjectWidth' $widthMm
+            }
+            Invoke-EditorCommand $app $dialog.element 'PropertyApply'
+            $editor = Wait-RhwpState $app 'Apply destroys the owned HWND and commits a dirty document' {
+                param($w)
+                -not [RhwpPropertyProbeWindow]::IsWindow($dialog.handle) -and $app.MainWindowHandle -eq $editorHandle -and
+                    $app.MainWindowTitle.Contains(' * ') -and (Find-RhwpId $w 'SaveDocument').Current.IsEnabled
+            } 18
+            Invoke-EditorCommand $app $editor 'SaveDocument'
+            $null = Wait-RhwpState $app 'the owned-window edit is saved in the scratch HWPX' {
+                -not $app.MainWindowTitle.Contains(' * ') -and
+                    (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -cne $result.fixtures[$kind]
+            } 18
+            $saved = Read-PropertyPackage $copy $kind
+            $evidence.saved = $saved
+            if ($kind -eq 'page') {
+                if ($saved.orientation -cne 'NARROWLY' -or $saved.left -ne 6520 -or $saved.right -ne $before.right -or
+                    $saved.width -ne $before.width -or $saved.height -ne $before.height -or $saved.bodyText -cne $before.bodyText) {
+                    throw 'Saved HWPX did not preserve the expected page orientation, 23 mm margin, and original paper and text.'
+                }
+            }
+            elseif ($saved.width -ne [Math]::Round($widthMm * 7200.0 / 25.4, [MidpointRounding]::AwayFromZero) -or
+                $saved.height -ne $before.height -or $saved.rows -ne $before.rows -or $saved.columns -ne $before.columns -or
+                ($saved.cells -join "`n") -cne ($before.cells -join "`n")) {
+                throw 'Saved HWPX did not preserve the expected table width and original height, grid, and cell text.'
+            }
+            if (-not (Stop-RhwpProbe $app)) { throw "The saved $kind fixture did not close cleanly." }
+            $app = $null
+            $app = Start-RhwpProbe $exe $copy
+            $editor = Wait-FixtureEditor $app $copy
+            $dialog = Open-EditableProperty $app $editor $app.MainWindowHandle $kind
+            if ($kind -eq 'page') {
+                if ((Read-Orientation $dialog.element) -cne '가로' -or
+                    [Math]::Abs((Read-PropertyNumber $dialog.element 'MarginLeft') - 23) -ge 0.011) {
+                    throw 'Reopened page properties do not report the saved orientation and margin.'
+                }
+            }
+            elseif ([Math]::Abs((Read-PropertyNumber $dialog.element 'TableObjectWidth') - $widthMm) -ge 0.011) {
+                throw 'Reopened table size does not report the saved width.'
+            }
+            Invoke-EditorCommand $app $dialog.element 'PropertyClose'
+            $null = Wait-ProbeValue $app 'the reopened owned property window closed' {
+                -not [RhwpPropertyProbeWindow]::IsWindow($dialog.handle)
+            }
+            $evidence.reopened = $true
+            if (-not (Stop-RhwpProbe $app)) { throw "The reopened $kind fixture did not close cleanly." }
+            $app = $null
+        }
+        foreach ($spec in @(@{ fixture = $PageFixture; kind = 'page' }, @{ fixture = $TableFixture; kind = 'table' })) {
+            $hash = (Get-FileHash -LiteralPath $spec.fixture -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -cne $result.fixtures[$spec.kind]) { throw "The original $($spec.kind) fixture changed." }
+        }
     }
     $result.status = 'passed'
 }
