@@ -82,7 +82,7 @@ public sealed partial class MainWindow
         Canvas.SetTop(outline, top);
         PictureObjectOverlay.Children.Add(outline);
         if (current.Picture.CanResize && current.Picture.Properties is { Width: > 0, Height: > 0 })
-            AddPictureResizeGrip(current, outline);
+            AddPictureResizeGrips(current, outline);
     }
 
     private void ClearPictureObjectSelection()
