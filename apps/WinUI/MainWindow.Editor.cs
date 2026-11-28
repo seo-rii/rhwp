@@ -6,6 +6,10 @@ public sealed partial class MainWindow
 {
     private NativeDocumentInfo? editorInfo;
     private bool editorBusy;
+    private ulong? pendingRecoveryDocument;
+    private long? recoveryIntervalDue;
+    private long? recoveryIdleDue;
+    private long? recoverySavedAt;
 
     private async void OnUndoClicked(object sender, RoutedEventArgs args) =>
         await RunHistoryActionAsync(redo: false);
@@ -84,12 +88,40 @@ public sealed partial class MainWindow
 
     private void ScheduleCommittedRecovery()
     {
-        if (editorInfo is null)
+        if (editorInfo is not { IsDirty: true } info || checkpointTarget == info.Target ||
+            (!preferences.RecoveryEnabled && !preferences.IdleSaveEnabled))
             return;
 
-        pendingRecoveryDocument = editorInfo.DocumentId;
+        if (pendingRecoveryDocument != info.DocumentId)
+        {
+            ResetRecoverySchedule();
+            pendingRecoveryDocument = info.DocumentId;
+        }
+
+        long now = Environment.TickCount64;
+        if (preferences.RecoveryEnabled)
+            recoveryIntervalDue ??= (recoverySavedAt ?? now) + preferences.RecoveryIntervalMinutes * 60_000L;
+        if (preferences.IdleSaveEnabled)
+            recoveryIdleDue = now + preferences.IdleDelaySeconds * 1_000L;
+
+        long due = Math.Min(recoveryIntervalDue ?? long.MaxValue, recoveryIdleDue ?? long.MaxValue);
         recoveryTimer.Stop();
+        recoveryTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, due - now));
         recoveryTimer.Start();
+    }
+
+    private void ResetRecoverySchedule()
+    {
+        recoveryTimer.Stop();
+        pendingRecoveryDocument = null;
+        recoveryIntervalDue = null;
+        recoveryIdleDue = null;
+    }
+
+    private void RefreshRecoverySchedule()
+    {
+        ResetRecoverySchedule();
+        ScheduleCommittedRecovery();
     }
 
     private void OnRecoveryTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
@@ -98,11 +130,12 @@ public sealed partial class MainWindow
             return;
         if (!DocumentActionsAvailable)
         {
+            recoveryTimer.Interval = TimeSpan.FromMilliseconds(650);
             recoveryTimer.Start();
             return;
         }
 
-        pendingRecoveryDocument = null;
+        ResetRecoverySchedule();
         if (editorInfo is { IsDirty: true, CompositionId: null } info && info.DocumentId == expected)
             EnqueueDirectEdit(() => CheckpointRecoveryAsync(info));
     }

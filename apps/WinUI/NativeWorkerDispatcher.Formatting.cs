@@ -108,6 +108,9 @@ internal sealed partial class NativeWorkerDispatcher
         return ApplyFormattingCommand(expected, new { command = "formatCharacters", fontSlotNames, textColor }, cancellation);
     }
 
+    public Task<EditResult> FormatFontSetAsync(DocumentTarget expected, string[] families, CancellationToken cancellation) =>
+        ApplyFormattingCommand(expected, new { command = "formatCharacters", fontSlotNames = families }, cancellation);
+
     public Task<EditResult> SetCharacterHighlightAsync(DocumentTarget expected, string shadeColor,
         CancellationToken cancellation) =>
         ApplyFormattingCommand(expected, new { command = "formatCharacters", shadeColor }, cancellation);

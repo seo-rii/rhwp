@@ -15,7 +15,6 @@ public sealed partial class MainWindow
     private readonly Queue<Func<Task>> directActions = new();
     private Task pendingDirectEdits = Task.CompletedTask;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer recoveryTimer;
-    private ulong? pendingRecoveryDocument;
     private bool directEditing;
     private bool directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;

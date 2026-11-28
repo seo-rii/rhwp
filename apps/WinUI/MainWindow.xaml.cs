@@ -50,7 +50,6 @@ public sealed partial class MainWindow : Window
         renderTimer.IsRepeating = false;
         renderTimer.Tick += OnRenderTick;
         recoveryTimer = DispatcherQueue.CreateTimer();
-        recoveryTimer.Interval = TimeSpan.FromMilliseconds(650);
         recoveryTimer.IsRepeating = false;
         recoveryTimer.Tick += OnRecoveryTick;
         AppWindow.Closing += OnClosing;

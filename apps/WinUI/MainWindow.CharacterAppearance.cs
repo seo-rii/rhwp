@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -14,6 +15,8 @@ public sealed partial class MainWindow
     private int? SelectedFontLanguage =>
         FontLanguageScope is { Visibility: Visibility.Visible, SelectedIndex: > 0 } scope
             ? scope.SelectedIndex - 1 : null;
+
+    private sealed record FontChoice(string? Family = null, EditorFontSet? Set = null);
 
     private enum CharacterAppearance
     {
@@ -52,20 +55,19 @@ public sealed partial class MainWindow
             return;
 
         int? language = SelectedFontLanguage;
-        string? value;
+        string? color = null;
+        FontChoice? font = null;
         editorBusy = true;
         RefreshButtons();
         try
         {
             NativeSelectionFormatting? current = await worker.GetSelectionFormattingAsync(requested.Target,
                 requested.FontGeneration, original, CancellationToken.None);
-            value = appearance switch
-            {
-                CharacterAppearance.Font => await ShowFontChooserAsync(requested.Target, current, language ?? 0),
-                CharacterAppearance.TextColor => await ShowCharacterColorAsync(current?.TextColor, highlight: false),
-                CharacterAppearance.Highlight => await ShowCharacterColorAsync(current?.ShadeColor, highlight: true),
-                _ => throw new ArgumentOutOfRangeException(nameof(appearance)),
-            };
+            if (appearance == CharacterAppearance.Font)
+                font = await ShowFontChooserAsync(requested.Target, current, language);
+            else
+                color = await ShowCharacterColorAsync(appearance == CharacterAppearance.TextColor ? current?.TextColor :
+                    current?.ShadeColor, highlight: appearance == CharacterAppearance.Highlight);
         }
         catch (Exception error)
         {
@@ -78,75 +80,127 @@ public sealed partial class MainWindow
             RefreshButtons();
         }
 
-        if (value is null)
+        if (font is null && color is null)
         {
             RestorePageEditFocus();
             return;
         }
 
-        await QueueFormattingAsync(!typingFormattingAvailable, (current, _) => appearance switch
+        await QueueFormattingAsync(!typingFormattingAvailable, async (current, _) =>
+        {
+            if (font?.Set is { } set)
+                return await worker.FormatFontSetAsync(current.Target, set.Families, CancellationToken.None);
+            if (font?.Family is { } family)
             {
-                CharacterAppearance.Font => worker.FormatCharacterAppearanceAsync(current.Target, value,
-                    textColor: null, CancellationToken.None, language),
-                CharacterAppearance.TextColor => worker.FormatCharacterAppearanceAsync(current.Target, fontName: null,
-                    value, CancellationToken.None),
-                CharacterAppearance.Highlight => worker.SetCharacterHighlightAsync(current.Target, value,
-                    CancellationToken.None),
-                _ => throw new ArgumentOutOfRangeException(nameof(appearance)),
-            },
-            new FormattingContext(requested.Target, requested.FontGeneration, original));
+                EditResult edit = await worker.FormatCharacterAppearanceAsync(current.Target, family, textColor: null,
+                    CancellationToken.None, language);
+                await RememberFontAsync(family);
+                return edit;
+            }
+            return appearance == CharacterAppearance.TextColor
+                ? await worker.FormatCharacterAppearanceAsync(current.Target, fontName: null, color, CancellationToken.None)
+                : await worker.SetCharacterHighlightAsync(current.Target, color!, CancellationToken.None);
+        }, new FormattingContext(requested.Target, requested.FontGeneration, original));
     }
 
-    private async Task<string?> ShowFontChooserAsync(DocumentTarget document, NativeSelectionFormatting? formatting,
-        int language)
+    private async Task RememberFontAsync(string family)
+    {
+        if (string.Equals(preferences.RecentFonts.FirstOrDefault(), family, StringComparison.OrdinalIgnoreCase))
+            return;
+        preferences = preferences with
+        {
+            RecentFonts = preferences.RecentFonts.Prepend(family).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(EditorPreferences.MaxRecentFonts).ToArray(),
+        };
+        try
+        {
+            await preferences.SaveAsync();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Debug.WriteLine(error);
+        }
+    }
+
+    private async Task<FontChoice?> ShowFontChooserAsync(DocumentTarget document, NativeSelectionFormatting? formatting,
+        int? language)
     {
         string[] installed = await worker.GetSystemFontFamiliesAsync(document, CancellationToken.None);
-        if (installed.Length == 0)
+        bool showFontSets = language is null && FontLanguageScope.Visibility == Visibility.Visible;
+        EditorFontSet[] fontSets = showFontSets ? EditorFontSet.BuiltIn.Concat(preferences.FontSets).ToArray() : [];
+        if (installed.Length == 0 && fontSets.Length == 0)
             throw new InvalidOperationException("사용 가능한 시스템 글꼴이 없습니다.");
 
-        string? current = formatting?.FontNames is { } names && language < names.Length &&
-            names[language] is { Kind: "uniform" } name ? name.Value : null;
-        var search = new TextBox { PlaceholderText = "글꼴 검색" };
-        AutomationProperties.SetName(search, "글꼴 검색");
-        AutomationProperties.SetAutomationId(search, "FontFamilySearch");
-        var families = new ListView { ItemsSource = installed, Height = 224, SelectionMode = ListViewSelectionMode.Single };
-        AutomationProperties.SetName(families, "설치된 글꼴");
-        AutomationProperties.SetAutomationId(families, "SystemFontFamilies");
+        int slot = language ?? 0;
+        string? current = formatting?.FontNames is { } names && slot < names.Length &&
+            names[slot] is { Kind: "uniform" } name ? name.Value : null;
+        var (search, families) = CreateFontSearch(installed, "FontFamilySearch", "SystemFontFamilies");
+        string[] recentFonts = preferences.ShowRecentFonts
+            ? preferences.RecentFonts.Where(family => installed.Contains(family, StringComparer.OrdinalIgnoreCase))
+                .Take(preferences.RecentFontCount).ToArray()
+            : [];
+        var recent = new ComboBox { PlaceholderText = "최근 사용 글꼴", MaxWidth = 180, ItemsSource = recentFonts };
+        var sets = new ComboBox { PlaceholderText = "대표 글꼴", MaxWidth = 180, ItemsSource = fontSets.Select(set => set.Name).ToArray() };
+        AutomationProperties.SetName(recent, "최근 사용 글꼴");
+        AutomationProperties.SetAutomationId(recent, "RecentFontFamilies");
+        AutomationProperties.SetName(sets, "대표 글꼴");
+        AutomationProperties.SetAutomationId(sets, "ApplyFontSet");
+        var shortcuts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (recentFonts.Length > 0)
+            shortcuts.Children.Add(recent);
+        if (fontSets.Length > 0)
+            shortcuts.Children.Add(sets);
+
         var preview = new TextBlock { FontSize = 20, Text = "한글 Aa 123" };
         var panel = new StackPanel { Spacing = 10, Children = { search, families, preview } };
+        if (shortcuts.Children.Count > 0)
+            panel.Children.Insert(0, shortcuts);
         var dialog = new ContentDialog
         {
             Title = "글꼴", XamlRoot = Root.XamlRoot, Content = panel,
             PrimaryButtonText = "적용", CloseButtonText = "취소", IsPrimaryButtonEnabled = false,
         };
-        families.SelectionChanged += (_, _) =>
+        FontChoice? choice = null;
+        void UpdatePreview()
         {
-            if (families.SelectedItem is string family)
-                preview.FontFamily = new FontFamily(family);
+            var set = sets.SelectedIndex >= 0 ? fontSets[sets.SelectedIndex] : null;
+            var family = recent.SelectedItem as string ?? families.SelectedItem as string;
+            choice = set is not null ? new FontChoice(Set: set) : family is not null ? new FontChoice(Family: family) : null;
+            if ((set?.Families[0] ?? family) is { } previewFamily)
+                preview.FontFamily = new FontFamily(previewFamily);
             else
                 preview.ClearValue(TextBlock.FontFamilyProperty);
-            dialog.IsPrimaryButtonEnabled = families.SelectedItem is string;
-        };
-        search.TextChanged += (_, _) =>
+            dialog.IsPrimaryButtonEnabled = choice is not null;
+        }
+        families.SelectionChanged += (_, _) =>
         {
-            string? selected = families.SelectedItem as string;
-            string query = search.Text.Trim();
-            string[] visible = query.Length == 0 ? installed : installed
-                .Where(family => family.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
-            families.ItemsSource = visible;
-            if (selected is not null && visible.Contains(selected))
-                families.SelectedItem = selected;
+            if (families.SelectedIndex >= 0)
+            {
+                recent.SelectedIndex = -1;
+                sets.SelectedIndex = -1;
+            }
+            UpdatePreview();
         };
-        families.SelectedItem = installed.FirstOrDefault(name => string.Equals(name, current,
-            StringComparison.OrdinalIgnoreCase));
-        families.Loaded += (_, _) =>
+        recent.SelectionChanged += (_, _) =>
         {
-            if (families.SelectedItem is string selected)
-                families.ScrollIntoView(selected);
-            search.Focus(FocusState.Programmatic);
+            if (recent.SelectedIndex >= 0)
+            {
+                families.SelectedIndex = -1;
+                sets.SelectedIndex = -1;
+            }
+            UpdatePreview();
         };
-
-        return await dialog.ShowAsync() == ContentDialogResult.Primary ? families.SelectedItem as string : null;
+        sets.SelectionChanged += (_, _) =>
+        {
+            if (sets.SelectedIndex >= 0)
+            {
+                families.SelectedIndex = -1;
+                recent.SelectedIndex = -1;
+            }
+            UpdatePreview();
+        };
+        families.SelectedItem = installed.FirstOrDefault(name => string.Equals(name, current, StringComparison.OrdinalIgnoreCase));
+        return await dialog.ShowAsync() == ContentDialogResult.Primary ? choice : null;
     }
 
     private async Task<string?> ShowCharacterColorAsync(NativeFormattingValue<string?>? formatting, bool highlight)
