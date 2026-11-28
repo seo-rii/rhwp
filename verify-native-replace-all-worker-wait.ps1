@@ -30,7 +30,7 @@ $receipt.lastCheck = 'validate the exact Native candidate and contract sources'
 $receipt.candidateRun = if ($env:RHWP_NATIVE_REUSE_RUN) { $env:RHWP_NATIVE_REUSE_RUN } else { $env:GITHUB_RUN_ID }
 $receipt.candidateArchiveSha256 = $env:RAW_CANDIDATE_DIGEST
 $receipt.contracts = [ordered]@{}
-if ($receipt.acceptanceProfileOverrides.lto -cne 'thin' -or
+if ($receipt.acceptanceProfileOverrides.lto -cne 'false' -or
     $receipt.acceptanceProfileOverrides.codegenUnits -cne '16') {
     throw 'Candidate used a different Native Windows acceptance profile.'
 }

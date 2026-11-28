@@ -45,8 +45,8 @@ try {
         throw 'Set the approved Native source commit and tree before compilation.'
     }
 
-    if ($env:CARGO_PROFILE_RELEASE_LTO -cne 'thin' -or $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -cne '16') {
-        throw 'Select the isolated ThinLTO Windows acceptance profile before compilation.'
+    if ($env:CARGO_PROFILE_RELEASE_LTO -cne 'false' -or $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -cne '16') {
+        throw 'Select the isolated no-LTO Windows acceptance profile before compilation.'
     }
 
     Push-Location -LiteralPath $Repository
@@ -129,7 +129,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
         "Native source $($receipt.sourceRevision)"
         "Native source tree $($receipt.sourceTree)"
         "Native DLL SHA-256 $($receipt.nativeSha256)"
-        'Acceptance flags: CARGO_PROFILE_RELEASE_LTO=thin and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16.'
+        'Acceptance flags: CARGO_PROFILE_RELEASE_LTO=false and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16.'
         'This candidate awaits independent native contract checks.'
         'Native Skia Cargo graph excludes wasm-bindgen, js-sys and web-sys.'
     ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
