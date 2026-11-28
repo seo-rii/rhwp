@@ -101,7 +101,8 @@ try {
                         'textUnitSelection', 'characterFontColorFormatting', 'systemFontFamilies',
                         'characterDecorationFormatting', 'characterHighlightFormatting', 'insertShape',
                         'paragraphStyles', 'insertPicture', 'pictureObjectProperties', 'tableCellSelection',
-                        'insertPictureInCell', 'createTableInCell', 'characterTypingFormatting', 'cellPictureObjectProperties')) {
+                        'insertPictureInCell', 'createTableInCell', 'characterTypingFormatting', 'cellPictureObjectProperties',
+                        'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }
