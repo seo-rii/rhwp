@@ -17,7 +17,7 @@ using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Rhwp.WinUI;
 
-internal sealed record EquationInput(string Script, int FontSize);
+internal sealed record EquationInput(string Script, int FontSize, uint? Color);
 
 internal sealed class EquationDialog
 {
@@ -38,6 +38,7 @@ internal sealed class EquationDialog
     private readonly DispatcherQueueTimer previewTimer;
     private CancellationTokenSource? rendering;
     private EquationInput? result;
+    private uint? color;
     private bool active;
     private bool insertingTemplate;
     private bool composing;
@@ -126,9 +127,15 @@ internal sealed class EquationDialog
         validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
 
+        var formatting = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { size } };
+        if (limits.SupportsColor)
+        {
+            color = 0;
+            formatting.Children.Add(CreateColorControl());
+        }
         var fields = new StackPanel
         {
-            Spacing = 8, Children = { tools, palette, previewPanel, script, suggestions, size, validation },
+            Spacing = 8, Children = { tools, palette, previewPanel, script, suggestions, formatting, validation },
         };
         dialog = new ContentDialog
         {
@@ -207,6 +214,44 @@ internal sealed class EquationDialog
             rendering?.Cancel();
             previewTimer.Tick -= OnPreviewTick;
         }
+    }
+
+    private StackPanel CreateColorControl()
+    {
+        var picker = new ColorPicker
+        {
+            Color = Colors.Black, IsAlphaEnabled = false, IsHexInputVisible = true,
+            IsMoreButtonVisible = false, IsColorChannelTextInputVisible = false,
+        };
+        AutomationProperties.SetAutomationId(picker, "EquationColorPicker");
+        var swatch = new Border
+        {
+            Width = 14, Height = 14, CornerRadius = new CornerRadius(2),
+            Background = new SolidColorBrush(picker.Color),
+        };
+        var hex = new TextBlock { Text = "#000000" };
+        var button = new DropDownButton
+        {
+            Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { swatch, hex } },
+            Flyout = new Flyout { Content = picker },
+        };
+        AutomationProperties.SetAutomationId(button, "EquationColorButton");
+        AutomationProperties.SetName(button, "수식 색 #000000");
+        picker.ColorChanged += (_, args) =>
+        {
+            var selected = args.NewColor;
+            // HWP stores colors as COLORREF (0x00BBGGRR).
+            color = (uint)(selected.R | selected.G << 8 | selected.B << 16);
+            swatch.Background = new SolidColorBrush(selected);
+            hex.Text = $"#{selected.R:X2}{selected.G:X2}{selected.B:X2}";
+            AutomationProperties.SetName(button, $"수식 색 {hex.Text}");
+            SchedulePreview();
+        };
+        return new StackPanel
+        {
+            Spacing = 4, VerticalAlignment = VerticalAlignment.Bottom,
+            Children = { new TextBlock { Text = "수식 색" }, button },
+        };
     }
 
     private void RefreshPalette()
@@ -371,7 +416,7 @@ internal sealed class EquationDialog
         else if (!double.IsFinite(fontSize) || fontSize < limits.MinimumSize || fontSize > limits.MaximumSize)
             error = $"{size.Minimum:g}–{size.Maximum:g}pt 범위의 글자 크기를 입력하세요.";
 
-        return error is null ? new EquationInput(value, (int)fontSize) : null;
+        return error is null ? new EquationInput(value, (int)fontSize, color) : null;
     }
 
     private void SchedulePreview()
@@ -405,7 +450,7 @@ internal sealed class EquationDialog
         rendering = request;
         try
         {
-            PageFrame? frame = await worker.RenderEquationPreviewAsync(equation.Script, equation.FontSize,
+            PageFrame? frame = await worker.RenderEquationPreviewAsync(equation.Script, equation.FontSize, equation.Color,
                 dialog.XamlRoot.RasterizationScale, request.Token);
             if (active && !request.IsCancellationRequested)
             {

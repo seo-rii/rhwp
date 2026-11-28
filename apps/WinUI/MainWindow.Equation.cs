@@ -29,7 +29,7 @@ public sealed partial class MainWindow
                 return;
 
             EditResult edit = await worker.InsertEquationAsync(current.Target, equation.Script, equation.FontSize,
-                CancellationToken.None);
+                equation.Color, CancellationToken.None);
             await RefreshEditedPageAsync(current, edit);
             await UpdateDirectGeometryAsync(followCaret: true, focus: true);
         });
