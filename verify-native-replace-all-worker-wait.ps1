@@ -30,6 +30,10 @@ $receipt.lastCheck = 'validate the exact Native candidate and contract sources'
 $receipt.candidateRun = if ($env:RHWP_NATIVE_REUSE_RUN) { $env:RHWP_NATIVE_REUSE_RUN } else { $env:GITHUB_RUN_ID }
 $receipt.candidateArchiveSha256 = $env:RAW_CANDIDATE_DIGEST
 $receipt.contracts = [ordered]@{}
+if ($receipt.acceptanceProfileOverrides.lto -cne 'thin' -or
+    $receipt.acceptanceProfileOverrides.codegenUnits -cne '16') {
+    throw 'Candidate used a different Native Windows acceptance profile.'
+}
 
 function Invoke-NativeContract([string] $name, [string] $scriptPath, [switch] $LibraryOption) {
     $contractArgs = @($scriptPath)
@@ -87,7 +91,7 @@ try {
 
     $failed = @($receipt.contracts.Keys | Where-Object { $receipt.contracts[$_].status -cne 'passed' })
     if ($failed.Count -ne 0) { throw ('Native contracts failed: ' + ($failed -join ', ')) }
-    foreach ($name in @('tableCellParagraphSelection', 'pageSetup', 'tableObjectProperties', 'insertEquation')) {
+    foreach ($name in @('tableCellParagraphSelection', 'pageSetup', 'tableObjectProperties', 'insertEquation', 'textUnitSelection', 'characterFontColorFormatting', 'systemFontFamilies')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }

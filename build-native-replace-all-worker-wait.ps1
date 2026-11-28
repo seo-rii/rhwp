@@ -30,6 +30,7 @@ $receipt = [ordered]@{
     target = $target
     rustToolchain = $toolchain
     profile = 'release'
+    acceptanceProfileOverrides = [ordered]@{ lto = $env:CARGO_PROFILE_RELEASE_LTO; codegenUnits = $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS }
     features = @('native-skia')
 }
 $previousCargoTarget = $env:CARGO_TARGET_DIR
@@ -42,6 +43,10 @@ try {
     }
     if ($env:RHWP_NATIVE_SOURCE -notmatch '^[0-9a-f]{40}$' -or $env:RHWP_NATIVE_TREE -notmatch '^[0-9a-f]{40}$') {
         throw 'Set the approved Native source commit and tree before compilation.'
+    }
+
+    if ($env:CARGO_PROFILE_RELEASE_LTO -cne 'thin' -or $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -cne '16') {
+        throw 'Select the isolated ThinLTO Windows acceptance profile before compilation.'
     }
 
     Push-Location -LiteralPath $Repository
@@ -79,7 +84,7 @@ try {
     if ($webDependencies) { throw "Unexpected browser dependencies in the Native Skia graph: $webDependencies" }
     $receipt.browserDependencyCheck = 'passed'
 
-    $receipt.lastCheck = 'compile Native Skia'
+    $receipt.lastCheck = 'compile Native Skia with ThinLTO and 16 codegen units'
     & cargo "+$toolchain" build --locked --release -p rhwp-native-ffi --features native-skia --target $target
     $nativeDll = Join-Path $nativeTarget "$target/release/rhwp_native_ffi.dll"
     $nativeInfo = Get-Item -LiteralPath $nativeDll
@@ -124,6 +129,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
         "Native source $($receipt.sourceRevision)"
         "Native source tree $($receipt.sourceTree)"
         "Native DLL SHA-256 $($receipt.nativeSha256)"
+        'Acceptance flags: CARGO_PROFILE_RELEASE_LTO=thin and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16.'
         'This candidate awaits independent native contract checks.'
         'Native Skia Cargo graph excludes wasm-bindgen, js-sys and web-sys.'
     ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
