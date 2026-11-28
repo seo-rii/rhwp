@@ -85,6 +85,7 @@ try {
     $receipt.lastCheck = 'validate editing, formatting, drawing, and picture ABI contracts'
     Invoke-NativeContract 'selection-formatting-and-table' 'bindings/Native/tests/native_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-blocks' 'bindings/Native/tests/native_table_cell_selection_contract.py' -LibraryOption
+    Invoke-NativeContract 'typing-character-formatting' 'bindings/Native/tests/native_typing_format_contract.py' -LibraryOption
     Invoke-NativeContract 'native-ime-edit' 'bindings/Native/tests/native_ime_edit_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-keys' 'bindings/Native/tests/native_cell_paragraph_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
@@ -100,7 +101,7 @@ try {
                         'textUnitSelection', 'characterFontColorFormatting', 'systemFontFamilies',
                         'characterDecorationFormatting', 'characterHighlightFormatting', 'insertShape',
                         'paragraphStyles', 'insertPicture', 'pictureObjectProperties', 'tableCellSelection',
-                        'insertPictureInCell', 'createTableInCell')) {
+                        'insertPictureInCell', 'createTableInCell', 'characterTypingFormatting', 'cellPictureObjectProperties')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }

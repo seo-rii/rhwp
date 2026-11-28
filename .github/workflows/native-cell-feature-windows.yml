@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_NATIVE_SOURCE: f252980c4edc6b1bb9d0067ec39b404e9c0f23af
-  RHWP_NATIVE_TREE: a912bc35260f019bf04bac12817884ff5addfb5e
+  RHWP_NATIVE_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
+  RHWP_NATIVE_TREE: b27e06d3ae79caea951189bf9bb44bc7fdd79051
   RHWP_NATIVE_REUSE_RUN: ''
   RHWP_NATIVE_TEST_SOURCE: ''
   RHWP_NATIVE_TEST_TREE: ''
@@ -28,6 +28,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /build-native-replace-all-worker-wait.ps1
+            /native-compiled-inputs.ps1
+            /verify-native-replace-all-worker-wait.ps1
           path: build-tools
 
       - name: Check out the exact Native source
