@@ -7,7 +7,9 @@ param(
     [string] $Fixture,
 
     [Parameter(Mandatory)]
-    [string] $Evidence
+    [string] $Evidence,
+
+    [switch] $VerifyFormatting
 )
 
 $ErrorActionPreference = 'Stop'
@@ -135,7 +137,7 @@ function Test-RangeProtected([string] $status) {
     return $status -match 'protect|read.?only|lock' -or $status.Contains($koreanProtected)
 }
 
-function Find-BodyParagraphPoint($window) {
+function Find-BodyParagraphPoint($window, [string] $token = '') {
     $canvas = Find-AutomationId $window 'DocumentCanvas'
     if (-not $canvas) { return }
     $class = [System.Windows.Automation.AutomationElement]::ClassNameProperty
@@ -144,7 +146,8 @@ function Find-BodyParagraphPoint($window) {
     foreach ($candidate in $canvas.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
         $bounds = $candidate.Current.BoundingRectangle
         if ($candidate.Current.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -lt 4 -or
-            $bounds.Height -lt 4 -or -not $candidate.Current.Name) {
+            $bounds.Height -lt 4 -or -not $candidate.Current.Name -or
+            ($token -and -not $candidate.Current.Name.Contains($token))) {
             continue
         }
         $insideCell = $false
@@ -159,7 +162,9 @@ function Find-BodyParagraphPoint($window) {
         if (-not $insideCell) {
             return [PSCustomObject]@{
                 X = [int]($bounds.Left + [Math]::Min(6, $bounds.Width / 3))
-                Y = [int]($bounds.Top + $bounds.Height / 2)
+                Y = [int]($bounds.Top + [Math]::Min(8, $bounds.Height / 2))
+                Left = [int]$bounds.Left
+                Right = [int]$bounds.Right
             }
         }
     }
@@ -243,6 +248,7 @@ try {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 public static class RhwpSmokeKeyboard
 {
@@ -269,6 +275,9 @@ public static class RhwpSmokeKeyboard
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Point { public int X, Y; }
@@ -325,9 +334,11 @@ public static class RhwpSmokeKeyboard
 
     private static Input Key(ushort key, uint flags)
     {
-        ushort scan = (ushort)MapVirtualKey(key, 0);
+        uint mapped = MapVirtualKey(key, 4);
+        ushort scan = (ushort)(mapped & 0xFF);
+        uint extended = (mapped & 0xFF00) == 0xE000 ? 1u : 0u;
         if (scan == 0) throw new InvalidOperationException("No scan code for virtual key " + key);
-        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput { Scan = scan, Flags = flags | 8 } } };
+        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput { Scan = scan, Flags = flags | 8 | extended } } };
     }
 
     private static void Send(Input[] events)
@@ -344,20 +355,66 @@ public static class RhwpSmokeKeyboard
 
     public static void Click(int x, int y, int process)
     {
+        MovePointer(x, y, process);
+        Send(new[] { MouseButton(2), MouseButton(4) });
+    }
+
+    public static void Drag(int left, int right, int y, int process)
+    {
+        MovePointer(left, y, process);
+        Send(new[] { MouseButton(2) });
+        try
+        {
+            for (int step = 1; step <= 6; step++)
+            {
+                Thread.Sleep(65);
+                MovePointer(left + (right - left) * step / 6, y, process);
+            }
+            Thread.Sleep(150);
+        }
+        finally { Send(new[] { MouseButton(4) }); }
+    }
+
+    public static bool SelectLeft(int length)
+    {
+        Send(new[] { Key(0x10, 0) });
+        try
+        {
+            Thread.Sleep(75);
+            bool held = GetAsyncKeyState(0x10) < 0;
+            for (int index = 0; index < length; index++)
+            {
+                Press(new ushort[] { 0x25 });
+                Thread.Sleep(90);
+            }
+            Thread.Sleep(150);
+            return held;
+        }
+        finally { Send(new[] { Key(0x10, 2) }); }
+    }
+
+    private static void MovePointer(int x, int y, int process)
+    {
         uint owner;
-        var point = new Point { X = x, Y = y };
-        GetWindowThreadProcessId(WindowFromPoint(point), out owner);
+        GetWindowThreadProcessId(WindowFromPoint(new Point { X = x, Y = y }), out owner);
         if (owner != (uint)process || !SetCursorPos(x, y))
             throw new InvalidOperationException("The candidate rectangle is not hittable in the native editor.");
-        Send(new[] {
-            new Input { Data = new InputData { Mouse = new MouseInput { Flags = 2 } } },
-            new Input { Data = new InputData { Mouse = new MouseInput { Flags = 4 } } },
-        });
+    }
+
+    private static Input MouseButton(uint flags)
+    {
+        return new Input { Data = new InputData { Mouse = new MouseInput { Flags = flags } } };
     }
 }
 '@
     try { Confirm-RunnerKeyboard }
     catch { $result.runnerKeyboardControlError = $_.Exception.Message }
+
+    if ($VerifyFormatting) {
+        . (Join-Path $PSScriptRoot 'verify-native-formatting.ps1')
+        try { $result.runnerKoreanLayouts = Read-RunnerKoreanLayouts }
+        catch { $result.runnerKoreanLayoutsError = $_.Exception.Message }
+    }
 
     $exe = (Resolve-Path -LiteralPath $AppPath).Path
     $workingDirectory = Split-Path -LiteralPath $exe
@@ -429,6 +486,20 @@ public static class RhwpSmokeKeyboard
     if (-not $result.originalFixtureUnchanged) { throw 'The original fixture changed during the copy-only smoke.' }
     $result.status = 'passed'
     Write-Output 'Windows direct-input smoke passed F2, ASCII keys, undo, Ctrl+S and reopened UI Automation text.'
+
+    if ($VerifyFormatting) {
+        try {
+            Wait-NativeRaster $app
+            $result.preview = Save-NativeEditorPreview $app (Join-Path (Split-Path -Parent $Evidence) 'native-editor-window.png')
+        }
+        catch { $result.previewError = $_.Exception.Message }
+        try { Confirm-NativeFormatting $app $copy $persisted }
+        catch {
+            $result.formatting = [ordered]@{ Status = 'failed'; Error = $_.Exception.Message }
+            try { $result.formattingFailureUi = Read-FormattingUi $app }
+            catch { $result.formattingFailureUiError = $_.Exception.Message }
+        }
+    }
 }
 catch {
     $result.status = 'failed'
