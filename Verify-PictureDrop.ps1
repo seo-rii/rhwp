@@ -3,7 +3,10 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [switch] $VerifyProperties
+    [switch] $VerifyProperties,
+    [switch] $VerifyDrag,
+    [string] $CellFixture,
+    [string] $CellText = '1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +30,7 @@ public static class RhwpPictureDropProof
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
-    public static Point? FindSolidColor(int x, int y, int width, int height, Color target)
+    public static Rectangle? FindSolidColor(int x, int y, int width, int height, Color target)
     {
         IntPtr prior = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try
@@ -52,7 +55,8 @@ public static class RhwpPictureDropProof
                 if (count < 28 || right - left < 12 || bottom - top < 9) return null;
                 var center = new Point((left + right) / 2, (top + bottom) / 2);
                 return Near(screen.GetPixel(center.X, center.Y), target)
-                    ? (Point?)new Point(bounds.Left + center.X, bounds.Top + center.Y) : null;
+                    ? (Rectangle?)Rectangle.FromLTRB(bounds.Left + left, bounds.Top + top,
+                        bounds.Left + right + 1, bounds.Top + bottom + 1) : null;
             }
         }
         finally { if (prior != IntPtr.Zero) SetThreadDpiAwarenessContext(prior); }
@@ -105,14 +109,19 @@ function Read-ZipXml($zip, [string] $name) {
     finally { $stream.Dispose() }
 }
 
-function Read-SavedPicture([string] $path, [string] $expectedText, [string] $expectedSha, [string] $expectedType) {
+function Read-SavedPicture([string] $path, [string] $expectedText, [string] $expectedSha, [string] $expectedType, [switch] $InCell) {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($path)
     try {
         $section = Read-ZipXml $zip 'Contents/section0.xml'
         $text = ($section.SelectNodes("//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join ''
         if ($text -cne $expectedText) { throw 'The source paragraph text changed after the picture insertion.' }
-        $pictures = $section.SelectNodes("/*[local-name()='sec']/*[local-name()='p']/*[local-name()='run']/*[local-name()='pic']")
-        if ($pictures.Count -ne 1) { throw "Expected one body picture in saved section0.xml. Found $($pictures.Count)." }
+        $location = if ($InCell) { "//*[local-name()='tc']/*[local-name()='subList']" }
+            else { "/*[local-name()='sec']" }
+        $pictures = $section.SelectNodes("$location/*[local-name()='p']/*[local-name()='run']/*[local-name()='pic']")
+        $allPictures = $section.SelectNodes("//*[local-name()='pic']")
+        if ($pictures.Count -ne 1 -or $allPictures.Count -ne 1) {
+            throw "Expected one picture at the requested location in saved section0.xml. Found $($pictures.Count)."
+        }
         $picture = $pictures.Item(0)
         $image = $picture.SelectSingleNode("./*[local-name()='img' and @binaryItemIDRef]")
         $size = $picture.SelectSingleNode("./*[local-name()='sz']")
@@ -169,13 +178,71 @@ function Save-DocumentCopy($process, $editor, [string] $copy) {
     } 20
 }
 
-function Find-RenderedPicture($editor, [System.Drawing.Color] $color) {
+function Find-RenderedPictureBounds($editor, [System.Drawing.Color] $color) {
     $viewport = Find-RhwpId $editor 'DocumentViewport'
     $rectangle = $viewport.Current.BoundingRectangle
     if (-not $rectangle.IsEmpty) {
         return [RhwpPictureDropProof]::FindSolidColor([int]$rectangle.Left, [int]$rectangle.Top,
             [int]$rectangle.Width, [int]$rectangle.Height, $color)
     }
+}
+
+function Find-RenderedPicture($editor, [System.Drawing.Color] $color) {
+    $bounds = Find-RenderedPictureBounds $editor $color
+    if ($bounds) {
+        return [System.Drawing.Point]::new([int]($bounds.Left + $bounds.Width / 2),
+            [int]($bounds.Top + $bounds.Height / 2))
+    }
+}
+
+function Resize-PictureFromGrip($process, $editor, [System.Drawing.Color] $color) {
+    Set-RhwpForeground $process
+    $bounds = Wait-PictureValue $process 'the picture pixels before dragging' { Find-RenderedPictureBounds $editor $color }
+    [RhwpAcceptanceInput]::Click([int]($bounds.Left + $bounds.Width / 2),
+        [int]($bounds.Top + $bounds.Height / 2), $process.Id)
+    $null = Wait-RhwpState $process 'the picture is selected before dragging' {
+        param($w)
+        (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq '그림 선택됨'
+    } 15
+
+    # Prefer the accessible handle when the local XAML tree exposes shape peers.
+    # The fallback uses the same physical bottom-right corner, measured from the
+    # fixture ink before its selection outline was drawn (3-pixel sampling).
+    $grip = Find-RhwpId $editor 'PictureResizeGrip'
+    $gripBounds = if ($grip) { $grip.Current.BoundingRectangle }
+    if ($gripBounds -and -not $gripBounds.IsEmpty) {
+        $x = [int]($gripBounds.Left + $gripBounds.Width / 2)
+        $y = [int]($gripBounds.Top + $gripBounds.Height / 2)
+    } else {
+        $x = [int]($bounds.Right + 1)
+        $y = [int]($bounds.Bottom + 1)
+    }
+    Assert-RhwpForeground $process
+    [RhwpAcceptanceInput]::Drag($x, $y, $process.Id, 48, 24)
+    $null = Wait-RhwpState $process 'one physical handle drag commits a picture resize' {
+        param($w)
+        $process.MainWindowTitle.Contains(' * ') -and
+            (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq '그림 크기를 변경했습니다.'
+    } 20
+    return [PSCustomObject]@{ x = $x; y = $y; dx = 48; dy = 24 }
+}
+
+function Assert-SavedGripResize($before, $after) {
+    if ($after.widthHwpUnits -le $before.widthHwpUnits -or $after.heightHwpUnits -le $before.heightHwpUnits) {
+        throw 'Dragging the handle did not increase both dimensions in the saved HWPX.'
+    }
+    if ([Math]::Abs($after.widthHwpUnits / $after.heightHwpUnits - $before.widthHwpUnits / $before.heightHwpUnits) -gt 0.002) {
+        throw 'Dragging the handle changed the saved aspect ratio.'
+    }
+}
+
+function Read-FixtureText([string] $path) {
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $section = Read-ZipXml $zip 'Contents/section0.xml'
+        return ($section.SelectNodes("//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join ''
+    }
+    finally { $zip.Dispose() }
 }
 
 function Get-PictureNumberBoxEdit($dialog, [string] $id) {
@@ -310,6 +377,71 @@ try {
         }
         if (-not (Stop-RhwpProbe $app)) { throw 'The resized fixture process did not close cleanly.' }
         $app = $null
+    }
+    if ($VerifyDrag) {
+        $copy = Join-Path $temp 'picture-png.hwpx'
+        $baseline = Read-SavedPicture $copy $exampleText $result.pictures[0].saved.sha256 'image/png'
+        $app = Start-RhwpProbe $exe $copy
+        $editor = Wait-Document $app $copy $exampleText
+        $drag = Resize-PictureFromGrip $app $editor $pngColor
+        Save-DocumentCopy $app $editor $copy
+        $resized = Read-SavedPicture $copy $exampleText $result.pictures[0].saved.sha256 'image/png'
+        Assert-SavedGripResize $baseline $resized
+        if (-not (Stop-RhwpProbe $app)) { throw 'The body grip-resize process did not close cleanly.' }
+        $app = Start-RhwpProbe $exe $copy
+        $editor = Wait-Document $app $copy $exampleText
+        $null = Wait-PictureValue $app 'the drag-resized body picture paints after reopening' { Find-RenderedPicture $editor $pngColor }
+        $result.dragResize = [ordered]@{ gesture = $drag; before = $baseline; saved = $resized; reopened = $true }
+        if (-not (Stop-RhwpProbe $app)) { throw 'The reopened body grip-resize process did not close cleanly.' }
+        $app = $null
+    }
+    if ($CellFixture) {
+        $table = (Resolve-Path -LiteralPath $CellFixture).Path
+        $tableHash = (Get-FileHash $table -Algorithm SHA256).Hash
+        $copy = Join-Path $temp 'picture-cell.hwpx'
+        $image = Join-Path $temp 'picture.png'
+        $cellTextBefore = Read-FixtureText $table
+        Copy-Item -LiteralPath $table -Destination $copy
+        $app = Start-RhwpProbe $exe $copy
+        $editor = Wait-RhwpState $app 'the target table cell has a visible text paragraph' {
+            param($w)
+            $canvas = Find-RhwpId $w 'DocumentCanvas'
+            $visible = Find-RhwpClass $canvas 'DocumentParagraph' | Where-Object {
+                $_.Current.Name -ceq $CellText -and -not $_.Current.IsOffscreen -and
+                    -not $_.Current.BoundingRectangle.IsEmpty
+            } | Select-Object -First 1
+            $app.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and $visible
+        } 45
+        $target = Find-RhwpClass (Find-RhwpId $editor 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
+            $_.Current.Name -ceq $CellText -and -not $_.Current.IsOffscreen -and
+                -not $_.Current.BoundingRectangle.IsEmpty
+        } | Select-Object -First 1
+        $targetBounds = $target.Current.BoundingRectangle
+        Set-RhwpForeground $app
+        $effect = Invoke-ExplorerFileDrop $image $app.MainWindowHandle $app.Id `
+            ([int]($targetBounds.Left + $targetBounds.Width / 2)) ([int]($targetBounds.Top + $targetBounds.Height / 2))
+        $editor = Wait-RhwpState $app 'the PNG dragged onto a cell dirties the document' {
+            param($w)
+            $app.MainWindowTitle.Contains(' * ') -and (Find-RhwpId $w 'SaveDocument').Current.IsEnabled
+        } 20
+        Save-DocumentCopy $app $editor $copy
+        $baseline = Read-SavedPicture $copy $cellTextBefore $result.pictures[0].saved.sha256 'image/png' -InCell
+        $drag = Resize-PictureFromGrip $app $editor $pngColor
+        Save-DocumentCopy $app $editor $copy
+        $resized = Read-SavedPicture $copy $cellTextBefore $result.pictures[0].saved.sha256 'image/png' -InCell
+        Assert-SavedGripResize $baseline $resized
+        if (-not (Stop-RhwpProbe $app)) { throw 'The cell grip-resize process did not close cleanly.' }
+        $app = Start-RhwpProbe $exe $copy
+        $editor = Wait-RhwpState $app 'the cell-resized document reopens' {
+            param($w)
+            $app.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and (Find-RhwpId $w 'DocumentCanvas')
+        } 30
+        $null = Wait-PictureValue $app 'the resized cell picture paints after reopening' { Find-RenderedPicture $editor $pngColor }
+        $result.cellDragResize = [ordered]@{ fixtureSha256 = $tableHash; effect = $effect; gesture = $drag;
+            before = $baseline; saved = $resized; reopened = $true }
+        if (-not (Stop-RhwpProbe $app)) { throw 'The reopened cell grip-resize process did not close cleanly.' }
+        $app = $null
+        if ((Get-FileHash $table -Algorithm SHA256).Hash -cne $tableHash) { throw 'The table fixture changed.' }
     }
     if ((Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash.ToLowerInvariant() -cne $originalHash) {
         throw 'The original HWPX fixture changed.'

@@ -66,4 +66,12 @@ if ($env:RHWP_EXTENDED_NATIVE -ceq 'true') {
     }
 }
 
+foreach ($contract in @('table-cell-blocks', 'typing-character-formatting', 'native-ime-edit')) {
+    if ($receipt.contracts[$contract].status -cne 'passed') { throw "Missing Native editor ABI proof: $contract." }
+}
+foreach ($capability in @('tableCellSelection', 'createTableInCell', 'insertPictureInCell',
+                           'characterTypingFormatting', 'cellPictureObjectProperties')) {
+    if ($receipt.nativeCapabilities[$capability] -ne $true) { throw "Missing Native editor capability: $capability." }
+}
+
 "RHWP_VERIFIED_NATIVE_DLL=$dll" >> $env:GITHUB_ENV

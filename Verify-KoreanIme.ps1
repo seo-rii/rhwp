@@ -13,7 +13,9 @@ param(
 
     [switch] $ProvisionRunnerKorean,
 
-    [switch] $MeasureCommitLatency
+    [switch] $MeasureCommitLatency,
+
+    [switch] $VerifyStableToolbar
 )
 
 $ErrorActionPreference = 'Stop'
@@ -240,6 +242,17 @@ function Measure-KoreanCommit($app, $measurement, [Diagnostics.Stopwatch] $clock
     throw 'Timed out waiting for exact text after the physically dispatched Space.'
 }
 
+function Read-ToolbarField([IntPtr] $handle, [string] $id) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    $item = Find-RhwpId $window $id
+    if (-not $item) { throw "The previously visible toolbar field disappeared: $id" }
+    return [ordered] @{
+        enabled = $item.Current.IsEnabled
+        visible = -not $item.Current.IsOffscreen
+        bounds = $item.Current.BoundingRectangle.ToString()
+    }
+}
+
 function Confirm-RhwpKoreanTyping($app, $record, [string] $expected, [string] $originalText, [string] $paragraphId) {
     $latin = ('gksrmf gksrmf ' + $originalText).TrimEnd()
     $record.expectedText = $expected
@@ -254,7 +267,22 @@ function Confirm-RhwpKoreanTyping($app, $record, [string] $expected, [string] $o
         if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
             throw 'The document input does not own keyboard focus before IME typing.'
         }
-        Send-KoreanPhrase $app.MainWindowHandle $noPump
+        if ($VerifyStableToolbar) {
+            $top = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $format = Find-RhwpId $top 'FormattingFontSize'
+            $fieldId = if ($format -and -not $format.Current.IsOffscreen) { 'FormattingFontSize' } else { 'NewDocument' }
+            $before = Read-ToolbarField $app.MainWindowHandle $fieldId
+            if (-not $before.enabled -or -not $before.visible) { throw 'The formatting field did not settle before typing.' }
+            $observations = [System.Collections.Generic.List[object]]::new()
+            $capture = { $observations.Add((Read-ToolbarField $app.MainWindowHandle $fieldId)) }
+            Send-KoreanPhrase $app.MainWindowHandle $capture
+            $record.toolbarDuringPreedit = [ordered] @{ automationId = $fieldId; before = $before; samples = $observations.ToArray() }
+            $changed = @($observations | Where-Object { -not $_.enabled -or -not $_.visible -or $_.bounds -ne $before.bounds })
+            if ($changed.Count -gt 0) { throw 'The visible toolbar field changed enabled state or bounds during Korean composition.' }
+        }
+        else {
+            Send-KoreanPhrase $app.MainWindowHandle $noPump
+        }
         $clock = if ($MeasureCommitLatency) { [Diagnostics.Stopwatch]::new() }
         Send-KoreanPhrase $app.MainWindowHandle $noPump $clock
 
