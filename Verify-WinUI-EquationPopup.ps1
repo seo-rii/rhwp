@@ -60,8 +60,11 @@ function Open-EquationDialog($process, $window) {
 
 
 function Read-EquationScript($window) {
-    (Find-RhwpId $window 'EquationScript').GetCurrentPattern(
-        [System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    $field = Find-RhwpId $window 'EquationScript'
+    $value = $null
+    if ($field -and $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+        return $value.Current.Value
+    }
 }
 
 function Set-EquationText($window, [string] $id, [string] $value) {
@@ -141,6 +144,7 @@ try {
     $window = Wait-RhwpState $app 'the normal Native body caret' { Test-RhwpFocus $app 'DirectEditorInput' }
     Send-RhwpKeys $app @(0x23) # End selects an insertion point after the original paragraph text.
     $window = Open-EquationDialog $app $window
+    $result.stage = 'symbol search and first live preview'
     Set-EquationText $window 'EquationSymbolSearch' 'U+03B1'
     $window = Wait-RhwpState $app 'the Unicode search finds alpha' {
         param($w)
@@ -156,6 +160,7 @@ try {
     $result.searchAndPreview = $true
 
     Set-EquationText $window 'EquationScript' ''
+    $result.stage = 'fraction template and placeholder'
     Click-EquationControl $app (Find-EquationButton $window '분수  over')
     $window = Wait-RhwpState $app 'fraction template is inserted at the cursor' {
         param($w)
@@ -168,6 +173,7 @@ try {
     } 10
     $result.templatePlaceholder = $true
 
+    $result.stage = 'script completion'
     Set-EquationText $window 'EquationScript' 'sq'
     (Find-RhwpId $window 'EquationScript').SetFocus()
     $window = Wait-RhwpState $app 'the equation script contains the autocomplete prefix and has focus' {
@@ -193,6 +199,7 @@ try {
     $result.cancelWasClean = $true
 
     $window = Open-EquationDialog $app $window
+    $result.stage = 'raster ink and persisted equation'
     Set-EquationText $window 'EquationScript' $expression
     (Find-RhwpId $window 'EquationFontSize').GetCurrentPattern(
         [System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(18)
