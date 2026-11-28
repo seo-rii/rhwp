@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory)]
     [string] $Output,
     [Parameter(Mandatory)]
-    [string] $Evidence
+    [string] $Evidence,
+
+    [switch] $VerifyManaged
 )
 
 $ErrorActionPreference = 'Stop'
@@ -67,6 +69,16 @@ finally {
 
 $nativeSmoke = Join-Path $repository 'apps/WinUI.Smoke/Verify-Windows.ps1'
 powershell.exe -NoLogo -NoProfile -File $nativeSmoke -AppPath $exe -Hwp $hwp -Hwpx $hwpx -TimeoutSeconds 90
+
+if ($VerifyManaged) {
+    $managedOut = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke'
+    $managedProject = Join-Path $repository 'apps/WinUI.Smoke/Rhwp.WinUI.Smoke.csproj'
+    dotnet build $managedProject -c Release -o $managedOut
+    Copy-Item -LiteralPath $module.FileName -Destination $managedOut
+    $managedSmoke = Join-Path $managedOut 'Rhwp.WinUI.Smoke.dll'
+    dotnet $managedSmoke $hwp $hwpx --live-pdf
+    $receipt.managedNativeSmoke = 'passed'
+}
 
 $project = Join-Path $repository 'apps/WinUI'
 $assets = Get-Content -Raw -LiteralPath (Join-Path $project 'obj/project.assets.json') | ConvertFrom-Json -AsHashtable
