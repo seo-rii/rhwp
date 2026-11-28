@@ -78,7 +78,7 @@ try {
         throw 'The contract source or compiled input inventory differs from the approved candidate.'
     }
 
-    $receipt.lastCheck = 'selection formatting, table creation, replace all and worker wait'
+    $receipt.lastCheck = 'page setup, selection formatting, table creation and cell selection, replace all and worker wait'
     Invoke-NativeContract 'selection-formatting-and-table' 'bindings/Native/tests/native_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-keys' 'bindings/Native/tests/native_cell_paragraph_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
@@ -86,6 +86,11 @@ try {
 
     $failed = @($receipt.contracts.Keys | Where-Object { $receipt.contracts[$_].status -cne 'passed' })
     if ($failed.Count -ne 0) { throw ('Native contracts failed: ' + ($failed -join ', ')) }
+    foreach ($name in @('tableCellParagraphSelection', 'pageSetup')) {
+        if ($receipt.nativeCapabilities[$name] -ne $true) {
+            throw "The validated Native DLL must advertise $name."
+        }
+    }
     $receipt.lastCheck = 'stage the validated Native DLL'
     $null = New-Item -Path $Output -ItemType Directory
     Copy-Item -Path (Join-Path $Candidate '*') -Destination $Output -Recurse
@@ -101,6 +106,6 @@ finally {
 }
 Copy-Item -LiteralPath $receiptPath -Destination $Output -Force
 if ($env:GITHUB_STEP_SUMMARY) {
-    'Selection formatting, table creation and cell keys, Replace All and worker wait passed on the exact Windows Native DLL.' |
+    'Cell paragraph selection and page setup passed through the exact Windows C ABI alongside formatting, table creation, Replace All, and worker wait.' |
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 }

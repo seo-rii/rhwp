@@ -1,0 +1,130 @@
+name: Validate Native cell paragraph selection and page setup on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-native-cell-selection-page-setup-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_NATIVE_SOURCE: 4171e4718a236f690c0ef41cbcb6297fd052a6c1
+  RHWP_NATIVE_TREE: 6efe664af40d4f78bbd7f2a7ae99226dbcb89c5b
+  RHWP_NATIVE_REUSE_RUN: ''
+  RHWP_NATIVE_TEST_SOURCE: ''
+  RHWP_NATIVE_TEST_TREE: ''
+
+jobs:
+  native:
+    if: github.repository == 'seo-rii/rhwp'
+    runs-on: windows-2025
+    timeout-minutes: 80
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact Native source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_NATIVE_TEST_SOURCE || env.RHWP_NATIVE_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /src/
+            /crates/
+            /vendor/
+            /bindings/Native/
+            /tools/rhwp-subsecond/
+            /tools/batch-convert/
+            /tools/llm_verifier/
+            /assets/
+            /data/font-metrics/
+            /saved/blank2010.hwp
+            /mydocs/manual/
+            /mydocs/tech/agent_roadmap/
+            /packaging/crates-io/
+            /licenses/
+            /scripts/package-native-host.py
+            /samples/hwpx/basic-table-01.hwpx
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Prepare the MSVC Rust target
+        if: env.RHWP_NATIVE_REUSE_RUN == ''
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.93.1
+          targets: x86_64-pc-windows-msvc
+
+      - name: Prepare Python for the Windows Native ABI checks
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          architecture: x64
+          python-version: '3.12'
+
+      - name: Compile an exact Native Skia candidate
+        if: env.RHWP_NATIVE_REUSE_RUN == ''
+        shell: pwsh
+        run: |
+          & './build-tools/build-native-replace-all-worker-wait.ps1' -Repository './source' -Output './candidate' -Evidence './evidence'
+
+      - name: Preserve the exact unverified DLL before running contracts
+        if: env.RHWP_NATIVE_REUSE_RUN == ''
+        id: candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-cell-selection-page-setup-candidate-x64
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Download the exact candidate for a test-only retry
+        if: env.RHWP_NATIVE_REUSE_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rhwp-native-cell-selection-page-setup-candidate-x64
+          run-id: ${{ env.RHWP_NATIVE_REUSE_RUN }}
+          github-token: ${{ github.token }}
+          path: candidate/
+
+      - name: Validate all independent Native ABI contracts
+        shell: pwsh
+        env:
+          RAW_CANDIDATE_DIGEST: ${{ steps.candidate.outputs.artifact-digest }}
+        run: |
+          & './build-tools/verify-native-replace-all-worker-wait.ps1' -Repository './source' -Candidate './candidate' -Output './native' -Evidence './evidence'
+
+      - name: Preserve the proved Native DLL
+        id: native
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-cell-selection-page-setup-windows-x64
+          path: native/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record the archive digest
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.native.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.native.outputs.artifact-id }}
+        run: |
+          if ($env:PACKAGE_DIGEST -notmatch '^[0-9a-fA-F]{64}$') { throw 'The Native artifact digest is unavailable.' }
+          "$env:PACKAGE_DIGEST  rhwp-native-cell-selection-page-setup-windows-x64.zip" | Set-Content './evidence/ARCHIVE.sha256' -Encoding ascii
+          "Native artifact ID $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Preserve build and contract evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-cell-selection-page-setup-windows-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
