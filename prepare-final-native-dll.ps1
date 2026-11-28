@@ -26,7 +26,7 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     $receipt.sourceTree -ne $env:RHWP_SKIA_TREE -or
     $receipt.target -ne 'x86_64-pc-windows-msvc' -or
     $receipt.profile -ne 'release' -or
-    $receipt.acceptanceProfileOverrides.lto -cne 'thin' -or
+    $receipt.acceptanceProfileOverrides.lto -cne $env:RHWP_SKIA_LTO -or
     $receipt.acceptanceProfileOverrides.codegenUnits -cne '16' -or
     $receipt.status -ne 'passed' -or
     $receipt.browserDependencyCheck -ne 'passed' -or
