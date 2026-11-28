@@ -42,7 +42,7 @@ jobs:
               throw 'The archive does not contain the verified reference executable.'
           }
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeKeyPaint.ps1' `
-            -AppPath $exe -Evidence './evidence/ascii-key-paint-baseline.json' -Trials 1 -DiagnoseCrop
+            -AppPath $exe -Evidence './evidence/ascii-key-paint-baseline.json' -Trials 3
           if ($LASTEXITCODE -ne 0) { throw 'Visible key paint smoke could not verify all reference trials.' }
 
       - name: Preserve the small paint verification receipt

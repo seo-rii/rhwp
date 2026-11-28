@@ -18,6 +18,7 @@ $result = [ordered]@{
     sourceRevision = $env:RHWP_APP_SOURCE
     observation = 'physical digit SendInput to first two sustained dark-ink samples of the visible document line'
     proof = 'guarded GDI capture of the desktop viewport; includes sampling and capture latency'
+    cropAnchor = 'physically positioned DirectEditorInput native caret'
     sampleIntervalRequestedMs = 8
     captureDeadlineMs = 2400
     darkenedPixel = [ordered]@{ maximumLuminance = 191; minimumDifference = 36 }
@@ -39,18 +40,25 @@ function Find-Paragraph($window, [string] $text) {
 
 function Select-BodyCrop($window, $paragraph) {
     $viewport = Find-RhwpId $window 'DocumentViewport'
-    if (-not $viewport) { throw 'The document viewport is unavailable.' }
+    $inputControl = Find-RhwpId $window 'DirectEditorInput'
+    if (-not $viewport -or -not $inputControl) {
+        throw 'The document viewport or actual native caret is unavailable.'
+    }
     $bounds = $viewport.Current.BoundingRectangle
     $text = $paragraph.Current.BoundingRectangle
-    if ($text.IsEmpty -or $text.Width -lt 9 -or $text.Width -gt 130 -or $text.Height -lt 8 -or $text.Height -gt 70) {
-        throw 'The prefix does not have a one-line visible glyph rectangle.'
+    $caret = $inputControl.Current.BoundingRectangle
+    if ($text.IsEmpty -or $text.Width -lt 9 -or $text.Width -gt 130 -or $text.Height -lt 8 -or $text.Height -gt 70 -or
+        $caret.IsEmpty -or $caret.Height -lt 8 -or $caret.Height -gt 70) {
+        throw 'The prefix or native caret does not have a one-line visible rectangle.'
     }
 
-    $left = [int][Math]::Floor($text.Left)
-    $lineRight = [int][Math]::Ceiling($text.Right)
-    $top = [int][Math]::Max($bounds.Top + 2, [Math]::Floor($text.Top) - 2)
-    $bottom = [int][Math]::Min($bounds.Bottom - 2, [Math]::Ceiling($text.Bottom) + 2)
-    $leftOfDigit = [int]($lineRight - [Math]::Max(4, [Math]::Min(8, [Math]::Ceiling($text.Height / 4))))
+    # The TextBox is physically placed on the current Native caret. UIA paragraph
+    # width is useful, but its absolute origin can differ from the composited page.
+    $left = [int][Math]::Floor($caret.Left - $text.Width - 2)
+    $lineRight = [int][Math]::Ceiling($caret.Left + 2)
+    $top = [int][Math]::Max($bounds.Top + 2, [Math]::Floor($caret.Top) - 3)
+    $bottom = [int][Math]::Min($bounds.Bottom - 2, [Math]::Ceiling($caret.Bottom) + 3)
+    $leftOfDigit = [int][Math]::Floor($caret.Left - 4)
     $endOfCrop = [int][Math]::Min($bounds.Right - 12, $leftOfDigit + 64)
     if ($left -lt $bounds.Left + 2 -or $endOfCrop - $leftOfDigit -lt 26 -or $bottom - $top -lt 12) {
         throw 'The glyph rectangle has no guarded space for the appended digit.'
