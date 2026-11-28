@@ -404,6 +404,7 @@ public sealed partial class MainWindow : Window
         RefreshFormattingActions();
         RefreshInsertActions();
         RefreshPageSetupAction();
+        RefreshEditorMenuActions(available);
     }
 
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)

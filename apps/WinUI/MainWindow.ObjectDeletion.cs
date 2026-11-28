@@ -11,6 +11,11 @@ public sealed partial class MainWindow
             HasActiveComposition || KeyDown(VirtualKey.Control) || KeyDown(VirtualKey.Menu) || !CanQueueDirectEdit)
             return false;
 
+        return QueueSelectedObjectDeletion();
+    }
+
+    private bool QueueSelectedObjectDeletion()
+    {
         if (selectedPicture is { } picture)
         {
             EnqueueDirectEdit(() => ReferenceEquals(selectedPicture, picture)
