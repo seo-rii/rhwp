@@ -180,7 +180,7 @@
         <Border Grid.Row="1" Margin="12,2,12,4" Padding="4,0" CornerRadius="6"
                 Background="{ThemeResource LayerFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-            <CommandBar Background="Transparent" HorizontalAlignment="Left" DefaultLabelPosition="Collapsed"
+            <CommandBar x:Name="DocumentCommandBar" Background="Transparent" HorizontalAlignment="Left" DefaultLabelPosition="Collapsed"
                         ClosedDisplayMode="Compact" IsDynamicOverflowEnabled="True"
                         AutomationProperties.Name="문서 도구 모음"
                         AutomationProperties.AutomationId="DocumentCommands">

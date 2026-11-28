@@ -225,6 +225,8 @@ public sealed partial class MainWindow
                 return;
 
             EditResult edit = await execute(currentPage, current);
+            if (DocumentCommandBar.IsOpen)
+                DocumentCommandBar.IsOpen = false;
             if (edit.Outcome.DocumentChanged)
             {
                 await RefreshEditedPageAsync(currentPage, edit);
