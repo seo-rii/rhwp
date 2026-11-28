@@ -14,10 +14,15 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class RhwpPrintProbeWindow
 {
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
+    public static extern IntPtr SetEditText(IntPtr window, uint message, IntPtr unused, string text);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
+    public static extern IntPtr GetEditText(IntPtr window, uint message, IntPtr capacity, StringBuilder text);
 }
 '@
 
@@ -33,8 +38,19 @@ function Find-Controls($root, $type) {
 }
 
 function Find-Named($root, $type, [string] $name) {
-    return Find-Controls $root $type | Where-Object { ($_.Current.Name.Trim().TrimEnd(':').Trim().Replace('&', '')) -eq $name } |
+    $named = Find-Controls $root $type | Where-Object { ($_.Current.Name.Trim().TrimEnd(':').Trim().Replace('&', '')) -eq $name } |
         Select-Object -First 1
+    if ($named) { return $named }
+
+    # Hosted Server can expose every real Win32 child as a Pane. Restrict the
+    # fallback to known control IDs inside the already identified native dialog.
+    $ids = @{ Print = '1'; Cancel = '2'; Pages = '1059'; 'Current Page' = '1058'; Save = '1' }
+    if ($root.Current.ClassName -ne '#32770' -or -not $ids.ContainsKey($name)) { return }
+    return $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+        $_.Current.AutomationId -eq $ids[$name] -and
+            ($_.Current.Name.Trim().TrimEnd(':').Trim().Replace('&', '')) -eq $name -and (Test-Visible $_)
+    } | Select-Object -First 1
 }
 
 function Wait-Value([string] $description, [scriptblock] $probe, [int] $seconds = 12) {
@@ -94,7 +110,7 @@ function Read-PrintWindowDiagnostic {
         $info.name = $window.Current.Name
         $info.controls = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
             [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 75 | ForEach-Object {
-            [PSCustomObject]@{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName }
+            [PSCustomObject]@{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName; className = $_.Current.ClassName; hwnd = $_.Current.NativeWindowHandle }
         })
     }
     if ($app -and $editorHandle) {
@@ -112,10 +128,25 @@ function Click-Expected($control, [int] $processId) {
     [RhwpAcceptanceInput]::Click([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $processId)
 }
 
+function Is-EditControl($control) {
+    return $control -and ($control.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -or
+        $control.Current.ClassName -eq 'Edit')
+}
+
 function Set-ExactValue($control, [string] $value) {
-    $pattern = $control.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $pattern.SetValue($value)
-    if ($pattern.Current.Value -cne $value) { throw 'The dialog did not retain the exact requested value.' }
+    $pattern = $null
+    if (-not (Is-EditControl $control) -or -not $control.Current.IsEnabled) { throw 'A verified Edit input is unavailable.' }
+    if ($control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+        $pattern.SetValue($value)
+        if ($pattern.Current.Value -cne $value) { throw 'The dialog did not retain the exact requested value.' }
+        return
+    }
+    $handle = [IntPtr]$control.Current.NativeWindowHandle
+    if ($handle -eq [IntPtr]::Zero) { throw 'The native Edit peer has no verified HWND.' }
+    $null = [RhwpPrintProbeWindow]::SetEditText($handle, 0x000C, [IntPtr]::Zero, $value)
+    $text = [Text.StringBuilder]::new(1024)
+    $null = [RhwpPrintProbeWindow]::GetEditText($handle, 0x000D, [IntPtr]1024, $text)
+    if ($text.ToString() -cne $value) { throw 'The native dialog did not retain the exact requested value.' }
 }
 
 function Get-PrintSaveDialog {
@@ -130,7 +161,7 @@ function Get-PrintSaveDialog {
     }
     $filename = Find-RhwpId $window '1001'
     $save = Find-Named $window ([System.Windows.Automation.ControlType]::Button) 'Save'
-    if ($filename -and $filename.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $save) {
+    if ((Is-EditControl $filename) -and $save) {
         return $window
     }
 }
@@ -214,7 +245,7 @@ try {
             Click-Expected $pages $app.Id
             $pageRange = Wait-Value 'the enabled page range field' {
                 $field = Find-RhwpId $dialog '1152'
-                if ($field -and $field.Current.ControlType -eq $editType -and $field.Current.IsEnabled) { return $field }
+                if ((Is-EditControl $field) -and $field.Current.IsEnabled) { return $field }
                 $radioBounds = $pages.Current.BoundingRectangle
                 return Find-Controls $dialog $editType | Where-Object {
                     $_.Current.IsEnabled -and $_.Current.BoundingRectangle.Left -ge $radioBounds.Left -and
