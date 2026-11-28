@@ -65,12 +65,6 @@ function Test-Command($element, [int] $processId) {
         -not $element.Current.IsOffscreen -and -not $element.Current.BoundingRectangle.IsEmpty
 }
 
-function Click-Command($element, [int] $processId) {
-    if (-not (Test-Command $element $processId)) { throw 'The expected physical control is unavailable.' }
-    $bounds = $element.Current.BoundingRectangle
-    [RhwpAcceptanceInput]::Click([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $processId)
-}
-
 function Invoke-EditorCommand($process, $editor, [string] $id) {
     $command = Wait-ProbeValue $process $id {
         $control = Find-RhwpId $editor $id
@@ -95,6 +89,14 @@ function Invoke-TableCommand($process, $editor, [string] $id) {
     $bounds = $cell.Current.BoundingRectangle
     [RhwpAcceptanceInput]::RightClick([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $process.Id)
     Invoke-EditorCommand $process $editor $id
+}
+
+function Invoke-PageSetupShortcut($process, $editor) {
+    $null = Wait-ProbeValue $process 'the Page menu is available for its native F7 shortcut' {
+        Test-Command (Find-RhwpId $editor 'PageMenu') $process.Id
+    }
+    Set-RhwpForeground $process
+    Send-RhwpKeys $process @(0x76)
 }
 
 function Find-PropertyWindow($process, [IntPtr] $editorHandle, [string] $title, [string[]] $expectedControls) {
@@ -149,9 +151,7 @@ function Wait-FixtureEditor($process, [string] $copy) {
 
 function Open-EditableProperty($process, $editor, [IntPtr] $editorHandle, [string] $kind) {
     if ($kind -eq 'page') {
-        Set-RhwpForeground $process
-        Click-Command (Find-RhwpId $editor 'PageMenu') $process.Id
-        Invoke-EditorCommand $process $editor 'PageSetup'
+        Invoke-PageSetupShortcut $process $editor
         return Wait-ProbeValue $process 'owned editable page setup' {
             Find-PropertyWindow $process $editorHandle '쪽 설정' @('PaperOrientation', 'PaperWidth', 'PaperHeight', 'MarginLeft', 'PropertyApply', 'PropertyClose')
         }
@@ -282,9 +282,7 @@ try {
         $cleanTitle = $app.MainWindowTitle
         if ($spec.kind -eq 'page') {
             $result.properties += @(Verify-CancelAndReopen $app $editorHandle '쪽 설정' @('PaperOrientation', 'PaperWidth', 'MarginLeft') {
-                Set-RhwpForeground $app
-                Click-Command (Find-RhwpId $editor 'PageMenu') $app.Id
-                Invoke-EditorCommand $app $editor 'PageSetup'
+                Invoke-PageSetupShortcut $app $editor
             })
         }
         else {

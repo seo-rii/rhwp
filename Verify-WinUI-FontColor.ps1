@@ -54,6 +54,20 @@ function Invoke-FormattingButton($button) {
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function Show-AppearanceCommands($process, $editor, [string] $id) {
+    if (-not (Is-LiveControl (Find-RhwpId $editor $id))) {
+        $commandBar = Find-RhwpId $editor 'DocumentCommands'
+        $overflow = Find-RhwpId $commandBar 'MoreButton'
+        if (Is-LiveControl $overflow) {
+            Invoke-FormattingButton $overflow
+            $result.usedToolbarOverflow = $true
+        }
+    }
+    return Wait-RhwpState $process "the selected text can use $id" {
+        param($w) Is-LiveControl (Find-RhwpId $w $id)
+    } 12
+}
+
 function Read-HwpxXml($zip, [string] $name) {
     $reader = [IO.StreamReader]::new($zip.GetEntry($name).Open())
     try { return [xml]$reader.ReadToEnd() }
@@ -99,11 +113,8 @@ try {
     $null = Wait-RhwpState $app 'direct editing focus' { Test-RhwpFocus $app 'DirectEditorInput' } 10
     Send-RhwpKeys $app @(0x11, 0x41)
     $result.stage = 'select Arial from the installed Windows list'
-    $window = Wait-RhwpState $app 'the installed-font and color actions are available for the real selection' {
-        param($w)
-        (Is-LiveControl (Find-RhwpId $w 'FormattingFont')) -and (Is-LiveControl (Find-RhwpId $w 'FormattingTextColor'))
-    } 12
-    Click-LiveControl $app (Find-RhwpId $window 'FormattingFont')
+    $window = Show-AppearanceCommands $app $window 'FormattingFont'
+    Invoke-FormattingButton (Find-RhwpId $window 'FormattingFont')
     $window = Wait-RhwpState $app 'the real installed-font list and its search input' {
         param($w)
         (Is-LiveControl (Find-RhwpId $w 'FontFamilySearch')) -and (Is-LiveControl (Find-RhwpId $w 'SystemFontFamilies'))
@@ -118,10 +129,9 @@ try {
     $family = Find-NamedFormattingControl (Find-RhwpId $window 'SystemFontFamilies') $font $listItem
     $family.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Click-LiveControl $app (Find-AppearanceApply $window)
-    $window = Wait-RhwpState $app 'the installed font was committed and the color is available' {
+    $window = Wait-RhwpState $app 'the installed font was committed and closed its chooser' {
         param($w)
-        $app.MainWindowTitle.Contains(' * ') -and (Is-LiveControl (Find-RhwpId $w 'FormattingTextColor')) -and
-            -not (Is-LiveControl (Find-RhwpId $w 'FontFamilySearch'))
+        $app.MainWindowTitle.Contains(' * ') -and -not (Is-LiveControl (Find-RhwpId $w 'FontFamilySearch'))
     } 12
     $result.fontWasCommitted = $true
 
@@ -131,9 +141,7 @@ try {
     Click-LiveControl $app $paragraph
     $null = Wait-RhwpState $app 'direct editing focus after the font change' { Test-RhwpFocus $app 'DirectEditorInput' } 10
     Send-RhwpKeys $app @(0x11, 0x41)
-    $window = Wait-RhwpState $app 'color action enabled for the full body selection' {
-        param($w) Is-LiveControl (Find-RhwpId $w 'FormattingTextColor')
-    } 10
+    $window = Show-AppearanceCommands $app $window 'FormattingTextColor'
     Invoke-FormattingButton (Find-RhwpId $window 'FormattingTextColor')
     $window = Wait-RhwpState $app 'the native color dialog is visible' {
         param($w)
