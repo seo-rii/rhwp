@@ -96,6 +96,143 @@ function Stop-Editor($app) {
     }
 }
 
+function Confirm-RunnerKeyboard() {
+    $result.lastCheck = 'same-desktop WinForms keyboard control'
+    Add-Type -AssemblyName 'System.Windows.Forms'
+    $form = [System.Windows.Forms.Form]::new()
+    $box = [System.Windows.Forms.TextBox]::new()
+    try {
+        $form.Text = 'RHWP keyboard input probe'
+        $form.TopMost = $true
+        $form.Controls.Add($box)
+        $form.Show()
+        $form.Activate()
+        [void]$box.Focus()
+        [System.Windows.Forms.Application]::DoEvents()
+        [void][RhwpSmokeKeyboard]::SetForegroundWindow($form.Handle)
+        [System.Windows.Forms.Application]::DoEvents()
+        if ([RhwpSmokeKeyboard]::GetForegroundWindow() -ne $form.Handle -or -not $box.Focused) {
+            throw 'The reference keyboard editor could not get foreground focus.'
+        }
+        [RhwpSmokeKeyboard]::Press([UInt16[]]@(0x35))
+        [RhwpSmokeKeyboard]::Press([UInt16[]]@(0x38))
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ($box.Text -ne '58' -and [DateTime]::UtcNow -lt $deadline) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 40
+        }
+        $result.runnerKeyboardControl = $box.Text
+        if ($box.Text -ne '58') { throw 'The reference TextBox did not receive the physical digit scan codes.' }
+    }
+    finally {
+        $form.Close()
+        $form.Dispose()
+    }
+}
+
+function Test-RangeProtected([string] $status) {
+    $koreanProtected = [string][char]0xBCF4 + [char]0xD638
+    return $status -match 'protect|read.?only|lock' -or $status.Contains($koreanProtected)
+}
+
+function Find-BodyParagraphPoint($window) {
+    $canvas = Find-AutomationId $window 'DocumentCanvas'
+    if (-not $canvas) { return }
+    $class = [System.Windows.Automation.AutomationElement]::ClassNameProperty
+    $condition = [System.Windows.Automation.PropertyCondition]::new($class, 'DocumentParagraph')
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    foreach ($candidate in $canvas.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
+        $bounds = $candidate.Current.BoundingRectangle
+        if ($candidate.Current.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -lt 4 -or
+            $bounds.Height -lt 4 -or -not $candidate.Current.Name) {
+            continue
+        }
+        $insideCell = $false
+        $parent = $walker.GetParent($candidate)
+        while ($parent -and $parent.Current.AutomationId -ne 'DocumentCanvas') {
+            if ($parent.Current.ClassName -eq 'DocumentCell') {
+                $insideCell = $true
+                break
+            }
+            $parent = $walker.GetParent($parent)
+        }
+        if (-not $insideCell) {
+            return [PSCustomObject]@{
+                X = [int]($bounds.Left + [Math]::Min(6, $bounds.Width / 3))
+                Y = [int]($bounds.Top + $bounds.Height / 2)
+            }
+        }
+    }
+}
+
+function Collect-InputDiagnostic($app, [string] $typed) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+    $status = Find-AutomationId $window 'DocumentStatus'
+    $inputBox = Find-AutomationId $window 'DirectEditorInput'
+    $result.diagnostic = [ordered] @{
+        title = $app.MainWindowTitle
+        tokenInNativeDocumentUIA = Test-ParagraphToken $window $typed
+        documentStatus = if ($status) { $status.Current.Name } else { '' }
+        focusedUIAId = if ($focused) { $focused.Current.AutomationId } else { '' }
+        focusedUIAProcessId = if ($focused) { $focused.Current.ProcessId } else { 0 }
+        foregroundHwnd = [RhwpSmokeKeyboard]::GetForegroundWindow().ToInt64()
+        nativeFocusHwnd = [RhwpSmokeKeyboard]::NativeFocus().ToInt64()
+        appHwnd = $app.MainWindowHandle.ToInt64()
+    }
+
+    $pattern = $null
+    if ($inputBox -and $inputBox.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+        $result.diagnostic.fieldIsReadOnly = $pattern.Current.IsReadOnly
+        $result.diagnostic.fieldValue = $pattern.Current.Value
+    }
+
+    if ($result.diagnostic.tokenInNativeDocumentUIA -and -not $app.MainWindowTitle.Contains(' * ')) {
+        try {
+            Send-AppKeys $app @(0x20) # Space can commit an input method's pending text.
+            Wait-AppState $app 'commit visible preedit through Space' {
+                param($w)
+                return $app.MainWindowTitle.Contains(' * ') -and (Test-ParagraphToken $w $typed)
+            } 6
+            $result.diagnostic.spaceCommittedVisibleToken = $true
+        }
+        catch { $result.diagnostic.spaceError = $_.Exception.Message }
+    }
+
+    if (Test-RangeProtected $result.diagnostic.documentStatus) {
+        $point = Find-BodyParagraphPoint $window
+        if ($point -and [RhwpSmokeKeyboard]::GetForegroundWindow() -eq $app.MainWindowHandle) {
+            try {
+                [RhwpSmokeKeyboard]::Click($point.X, $point.Y, $app.Id)
+                Wait-AppState $app 'native text focus after body paragraph click' {
+                    Test-FocusedId $app 'DirectEditorInput'
+                } 5
+                $probe = '6370582'
+                Send-AppDigits $app $probe
+                Wait-AppState $app 'typed digits at clicked visible body paragraph' {
+                    param($w)
+                    return $app.MainWindowTitle.Contains(' * ') -and (Test-ParagraphToken $w $probe)
+                } 8
+                $result.diagnostic.bodyParagraphClickTypingWorked = $true
+            }
+            catch { $result.diagnostic.bodyClickError = $_.Exception.Message }
+        }
+    }
+
+    if ($pattern -and -not $pattern.Current.IsReadOnly -and -not $result.diagnostic.bodyParagraphClickTypingWorked) {
+        try {
+            $probe = '8734156'
+            $pattern.SetValue($probe)
+            Wait-AppState $app 'diagnostic UIA SetValue reached native document' {
+                param($w)
+                return $app.MainWindowTitle.Contains(' * ') -and (Test-ParagraphToken $w $probe)
+            } 8
+            $result.diagnostic.uiaSetValueReachedDocument = $true
+        }
+        catch { $result.diagnostic.uiaSetValueError = $_.Exception.Message }
+    }
+}
+
 try {
     if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::UserInteractive) {
         throw 'The keyboard smoke requires interactive Windows PowerShell.'
@@ -117,6 +254,32 @@ public static class RhwpSmokeKeyboard
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] events, int size);
+
+    [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW", ExactSpelling = true)]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(Point point);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public int CaretLeft, CaretTop, CaretRight, CaretBottom;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Input
@@ -157,16 +320,44 @@ public static class RhwpSmokeKeyboard
             events[i] = Key(chord[i], 0);
             events[events.Length - i - 1] = Key(chord[i], 2);
         }
-        if (SendInput((uint)events.Length, events, Marshal.SizeOf(typeof(Input))) != (uint)events.Length)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput did not deliver the keyboard chord");
+        Send(events);
     }
 
     private static Input Key(ushort key, uint flags)
     {
-        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput { Key = key, Flags = flags } } };
+        ushort scan = (ushort)MapVirtualKey(key, 0);
+        if (scan == 0) throw new InvalidOperationException("No scan code for virtual key " + key);
+        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput { Scan = scan, Flags = flags | 8 } } };
+    }
+
+    private static void Send(Input[] events)
+    {
+        if (SendInput((uint)events.Length, events, Marshal.SizeOf(typeof(Input))) != (uint)events.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput did not deliver the input packets");
+    }
+
+    public static IntPtr NativeFocus()
+    {
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return GetGUIThreadInfo(0, ref info) ? info.Focus : IntPtr.Zero;
+    }
+
+    public static void Click(int x, int y, int process)
+    {
+        uint owner;
+        var point = new Point { X = x, Y = y };
+        GetWindowThreadProcessId(WindowFromPoint(point), out owner);
+        if (owner != (uint)process || !SetCursorPos(x, y))
+            throw new InvalidOperationException("The candidate rectangle is not hittable in the native editor.");
+        Send(new[] {
+            new Input { Data = new InputData { Mouse = new MouseInput { Flags = 2 } } },
+            new Input { Data = new InputData { Mouse = new MouseInput { Flags = 4 } } },
+        });
     }
 }
 '@
+    try { Confirm-RunnerKeyboard }
+    catch { $result.runnerKeyboardControlError = $_.Exception.Message }
 
     $exe = (Resolve-Path -LiteralPath $AppPath).Path
     $workingDirectory = Split-Path -LiteralPath $exe
@@ -242,6 +433,12 @@ public static class RhwpSmokeKeyboard
 catch {
     $result.status = 'failed'
     $result.error = $_.Exception.Message
+    if ($result.lastCheck -eq 'typed digits in dirty native document') {
+        $failedCheck = $result.lastCheck
+        try { Collect-InputDiagnostic $app $typed }
+        catch { $result.diagnosticError = $_.Exception.Message }
+        finally { $result.lastCheck = $failedCheck }
+    }
     throw
 }
 finally {

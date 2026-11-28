@@ -21,8 +21,13 @@ if ((git -C $repository rev-parse HEAD) -ne $env:RHWP_APP_SOURCE -or
 }
 git -C $repository merge-base --is-ancestor $env:RHWP_SKIA_SOURCE $env:RHWP_APP_SOURCE
 $changed = git -C $repository diff --name-only $env:RHWP_SKIA_SOURCE $env:RHWP_APP_SOURCE
-if ($changed | Where-Object { $_ -notmatch '^apps/WinUI(\.Smoke)?/' }) {
-    throw 'The previous artifact does not match all Native Skia source inputs.'
+$outsideApp = @($changed | Where-Object { $_ -notmatch '^apps/WinUI(\.Smoke)?/' })
+if ($outsideApp) {
+    $allowedTest = 'rhwp-studio/tests/subsecond-runtime.test.ts'
+    if ($outsideApp.Count -ne 1 -or $outsideApp[0] -ne $allowedTest -or
+        (git -C $repository rev-parse "${env:RHWP_APP_SOURCE}:$allowedTest") -ne $env:RHWP_ALLOWED_TEST_BLOB) {
+        throw 'The previous artifact does not match all Native Skia source inputs.'
+    }
 }
 
 $receiptPath = Join-Path $baseline 'build-receipt.json'
