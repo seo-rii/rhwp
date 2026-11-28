@@ -1,0 +1,81 @@
+name: Verify WinUI formatting with the preceding Native Windows DLL
+
+on:
+  push:
+    branches:
+      - task/8701-winui-format-fallback-windows
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: 21fa2e6ae053c962cc8b691d5728b528e05c776a
+  RHWP_APP_TREE: 00bc18127ebe1d8402932c2b47ba8c0321b6f8c1
+  RHWP_EXE_SHA256: aa8bc8caedee738966676f6f25ba26900d0bdd489d2ac19df79917522302a6db
+  RHWP_SKIA_SHA256: d1919c7151269672c772bc7c380faf4761dbe309eff46be9a10d7bbc368bdf7e
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out the isolated Windows test helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact public document fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Reuse the exact compact preflight executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46134459570'
+          name: rhwp-winui-native-x64
+          path: editor
+
+      - name: Verify the prior DLL and apply basic formatting through its fallback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $receipt = Get-Content -Raw -LiteralPath './editor/build-receipt.json' | ConvertFrom-Json
+          $exe = './editor/Rhwp.WinUI.exe'
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne $env:RHWP_APP_TREE -or
+              $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or
+              $receipt.executableSha256 -ne $env:RHWP_EXE_SHA256 -or
+              $receipt.nativeCapabilities.selectionFormatting -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $env:RHWP_EXE_SHA256) {
+              throw 'The precompiled package did not match the expected old-DLL fallback case.'
+          }
+          New-Item -ItemType Directory -Path './evidence' | Out-Null
+          Copy-Item -LiteralPath './editor/build-receipt.json' -Destination './evidence/'
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/verify-native-direct-edit.ps1' `
+            -AppPath $exe -VerifyFormatting `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-formatting-fallback.json'
+          $result = Get-Content -Raw -LiteralPath './evidence/gui-formatting-fallback.json' | ConvertFrom-Json
+          if ($result.status -ne 'passed' -or $result.formatting.Status -ne 'passed') {
+              throw 'Basic formatting, input, or save did not pass with the prior DLL.'
+          }
+
+      - name: Preserve the old-DLL fallback verification
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-format-fallback-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
