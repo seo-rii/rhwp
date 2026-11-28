@@ -134,9 +134,32 @@ try {
     Start-Sleep -Milliseconds 300
     $destination = @(Get-DocumentTabs $source)[0].Current.BoundingRectangle
     Drag-DocumentTab (@(Get-DocumentTabs $moved)[0]) ([int]($destination.Left + $destination.Width * 0.60)) ([int]($destination.Top + $destination.Height / 2))
-    $null = Wait-DocumentWindows 'both tabs are in the original window and the moved document still contains its undo result' {
+    $source = @(Wait-DocumentWindows 'both document tabs are back in the original window' {
         param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $sourceHandle -and
-            @(Get-DocumentTabs $windows[0]).Count -eq 2 -and (Read-RhwpParagraphs $windows[0]) -contains '2'
+            @(Get-DocumentTabs $windows[0]).Count -eq 2
+    })[0]
+    $result.bothTabsReturned = $true
+    if ((Read-RhwpParagraphs $source) -notcontains '2') {
+        foreach ($tab in Get-DocumentTabs $source) {
+            $selection = $null
+            if ($tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+                $selection.Select()
+            }
+            else {
+                $bounds = $tab.Current.BoundingRectangle
+                [RhwpAcceptanceInput]::Click([int]($bounds.Left + [Math]::Min($bounds.Width / 3, 35)),
+                    [int]($bounds.Top + $bounds.Height / 2), $app.Id)
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(3)
+            do {
+                if ((Read-RhwpParagraphs $source) -contains '2') { break }
+                Start-Sleep -Milliseconds 100
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ((Read-RhwpParagraphs $source) -contains '2') { break }
+        }
+    }
+    $null = Wait-DocumentWindows 'the returned document keeps its undo result after selecting its tab' {
+        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '2'
     }
     $result.testedRoundTripAndUndo = $true
     $result.stage = 'open a file in a third tab through the shell drop'

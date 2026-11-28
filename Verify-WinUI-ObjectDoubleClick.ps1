@@ -13,15 +13,38 @@ if (-not $Helpers) { $Helpers = Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class RhwpObjectDoubleClick
 {
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindow callback, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+    private delegate bool EnumWindow(IntPtr window, IntPtr state);
 
     public static IntPtr Owner(IntPtr window) { return GetWindow(window, 4); }
+    public static IntPtr[] OwnedWindows(IntPtr owner)
+    {
+        var windows = new List<IntPtr>();
+        EnumWindows((window, state) =>
+        {
+            if (IsWindowVisible(window) && Owner(window) == owner)
+                windows.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return windows.ToArray();
+    }
+    public static string Title(IntPtr window)
+    {
+        var title = new StringBuilder(256);
+        GetWindowText(window, title, title.Capacity);
+        return title.ToString();
+    }
 }
 '@
 
@@ -92,16 +115,15 @@ function Wait-ObjectPane([string] $title, [string[]] $controls) {
 
 function Wait-ObjectWindow([string] $title, [string[]] $controls) {
     $editorHandle = $app.MainWindowHandle
-    $element = [System.Windows.Automation.AutomationElement]
-    $process = [System.Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty, $app.Id)
     $script:foundObjectWindow = $null
     $null = Wait-RhwpState $app "the owned $title property window is visible" {
-        $dialogs = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $process)
-        foreach ($dialog in $dialogs) {
-            $handle = [IntPtr]$dialog.Current.NativeWindowHandle
-            if ($dialog.Current.Name -ceq $title -and -not $dialog.Current.IsOffscreen -and
-                [RhwpObjectDoubleClick]::Owner($handle) -eq $editorHandle -and
-                (Test-PropertyFields $dialog ($controls + @('ObjectPropertiesDock')))) {
+        $result.lastOwnedWindows = @()
+        foreach ($handle in [RhwpObjectDoubleClick]::OwnedWindows($editorHandle)) {
+            $caption = [RhwpObjectDoubleClick]::Title($handle)
+            $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+            $ready = $dialog -and (Test-PropertyFields $dialog ($controls + @('ObjectPropertiesDock')))
+            $result.lastOwnedWindows += [ordered]@{ title = $caption; fields = $ready }
+            if ($caption -ceq $title -and $ready) {
                 $script:foundObjectWindow = $dialog
                 return $true
             }
@@ -168,6 +190,16 @@ try {
     $settingsPrepared = $true
     [IO.File]::WriteAllText($settingsPath, '{"Theme":0,"DefaultAgent":0}')
     $window = Start-Fixture
+    if ($geometryData.drawing) {
+        $result.stage = 'select the drawn rectangle through a physical click'
+        $point = Locate-ScreenPoint $window $geometryData.drawing.x $geometryData.drawing.y
+        [RhwpAcceptanceInput]::Click($point.x, $point.y, $app.Id)
+        $window = Wait-RhwpState $app 'the rectangle is selected with no document mutation' {
+            param($w) (Find-RhwpId $w 'DocumentMode').Current.Name -ceq '도형 선택' -and
+                -not $app.MainWindowTitle.Contains(' * ')
+        } 15
+        $result.drawingSelected = $true
+    }
 
     $result.stage = 'open the default table side pane and move its draft between both hosts'
     $table = $geometryData.table
