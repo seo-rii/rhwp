@@ -1,0 +1,155 @@
+name: Build and exercise WinUI viewport, printing, and popups
+
+on:
+  push:
+    branches:
+      - task/8701-winui-viewport-print-popups-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: a20695fa3b26f725f2314e14fd78ad70c7110f0d
+  RHWP_APP_TREE: db3ff310ec14c5e6d53e6b7738d57116fb0ed889
+  RHWP_SKIA_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
+  RHWP_SKIA_TREE: b27e06d3ae79caea951189bf9bb44bc7fdd79051
+  RHWP_SKIA_RUN: '46157648893'
+  RHWP_SKIA_LTO: 'thin'
+  RHWP_SKIA_TEST_SOURCE: 1384142d67ff3abc974913ef90a7b8f16c52a26d
+  RHWP_SKIA_TEST_TREE: d5efeb0e9d0a79d33d9135c58f9f8fdf5cbe685d
+  RHWP_SKIA_SHA256: 239524c833bede3768da81984dbd213422b67a8d724c9789acac465d7808ea1f
+  RHWP_EXTENDED_NATIVE: 'true'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 32
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+            /samples/hwpx/ref/ref_text.hwpx
+            /samples/hwpx/basic-table-01.hwpx
+            /samples/hwpx/blank_hwpx.hwpx
+          path: source
+
+      - name: Make the stable .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select and record the .NET 10 SDK without editing app source
+        shell: pwsh
+        run: |
+          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
+
+      - name: Download the validated Windows Native Skia DLL and provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-cell-feature-windows-x64
+          path: native
+
+      - name: Verify the exact Skia editing DLL and contract receipts
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Publish the standalone native WinUI executable and compile its XAML
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
+
+      - name: Verify native HWP/HWPX rendering and runtime payload
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
+          Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
+
+      - name: Run managed table object smoke against the exact Windows Native DLL
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
+          dotnet $smoke --table-object-contract-only
+          dotnet $smoke --pinch-zoom-contract-only
+
+      - name: Preserve the exact compiled standalone editor and licenses
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record archived download size and checksum
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
+          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+
+      - name: Move focus and change window size with the editing caret out of view
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ViewportActivation.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' `
+            -Evidence './evidence/gui-viewport-activation.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Viewport activation or deliberate caret following failed.' }
+
+      - name: Drag acrylic property captions and persist page and table settings
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PropertyWindows.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -PageFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
+            -Evidence './evidence/gui-property-windows.json' -VerifyPersistence -VerifyTitleBar
+          if ($LASTEXITCODE -ne 0) { throw 'The acrylic title bar or saved page/table setup failed.' }
+
+      - name: Verify fixed Find and Replace panel with unchanged document viewport
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-FindOverlay.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-find-overlay.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The unified Find and Replace panel failed.' }
+
+      - name: Save focused Windows acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-viewport-print-popups-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
