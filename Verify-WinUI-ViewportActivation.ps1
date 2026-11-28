@@ -232,7 +232,6 @@ try {
     [RhwpAcceptanceInput]::Click([int] ($bounds.Left + $bounds.Width / 2),
         [int] ($bounds.Top + $bounds.Height / 2), $app.Id)
     $null = Wait-RhwpState $app 'direct editor owns the first-page edit caret' { Test-RhwpFocus $app 'DirectEditorInput' }
-    Send-RhwpKeys $app @(0x23)
     $proof.initialCaretPage = 1
     $proof.initial = Wait-Viewport 'first-page editing settled' { param($v) $v.page -eq 1 }
 
@@ -266,6 +265,13 @@ try {
         Compare-Viewport "cycle $cycle maximized" $before $after
 
         $before = Scroll-ToBlankPage
+        Switch-ToAuxiliary
+        [RhwpAcceptanceInput]::Press([UInt16[]] @(0x12, 0x09))
+        Wait-Foreground $app
+        $after = Wait-Viewport "cycle $cycle Alt+Tab reactivated while maximized" { param($v) $true }
+        Compare-Viewport "cycle $cycle Alt+Tab reactivated while maximized" $before $after
+
+        $before = Scroll-ToBlankPage
         Change-WindowState $false
         $after = Wait-Viewport "cycle $cycle restored" {
             param($v) $v.viewportHeightPx -lt $before.viewportHeightPx - 30
@@ -273,20 +279,52 @@ try {
         Compare-Viewport "cycle $cycle restored" $before $after
     }
 
+    $before = Scroll-ToBlankPage
+    Send-RhwpKeys $app @(0x11, 0x46)
+    $null = Wait-RhwpState $app 'Ctrl+F opens and focuses document search' {
+        param($w)
+        $query = Find-RhwpId $w 'SearchQuery'
+        $query -and -not $query.Current.IsOffscreen -and (Test-RhwpFocus $app 'SearchQuery')
+    } 10
+    $after = Wait-Viewport 'document search open without a query' { param($v) $true }
+    Compare-Viewport 'Ctrl+F opened document search' $before $after
+    Send-RhwpKeys $app @(0x1B)
+    $null = Wait-RhwpState $app 'Escape closes document search and returns editing focus' {
+        param($w)
+        $query = Find-RhwpId $w 'SearchQuery'
+        (-not $query -or $query.Current.IsOffscreen) -and (Test-RhwpFocus $app 'DirectEditorInput')
+    } 10
+    $after = Wait-Viewport 'document search closed without a query' { param($v) $true }
+    Compare-Viewport 'Escape closed document search' $before $after
+
     $proof.beforeCaretFollow = Scroll-ToBlankPage
     if ((Read-FocusId) -cne 'DirectEditorInput') {
         $proof.failures.Add('The document editor did not regain keyboard focus.')
     }
     else {
-        Send-RhwpDigits $app '729'
+        Send-RhwpDigits $app '8'
         try {
-            $window = Wait-RhwpState $app 'explicit typing follows the original caret on page one' {
-                param($w)
-                $v = Read-Viewport $w
-                $v -and $v.page -eq 1 -and @(Read-RhwpParagraphs $w) -ccontains '946270729'
-            } 12
-            $proof.afterCaretFollow = Read-Viewport $window
-            $proof.editedParagraph = '946270729'
+            $null = Wait-RhwpState $app 'typed digit committed' { $app.MainWindowTitle.Contains(' * ') } 10
+            $proof.afterCaretFollow = Wait-Viewport 'view after explicit typing' { param($v) $true }
+            $proof.typingRevealedCaret = $proof.afterCaretFollow.page -eq 1
+
+            # Save to the disposable input to read the actual edit without assuming
+            # where inside the first paragraph the pointer placed the caret.
+            Send-RhwpKeys $app @(0x11, 0x53)
+            $null = Wait-RhwpState $app 'saved scratch edit' { -not $app.MainWindowTitle.Contains(' * ') } 10
+            $savedDocument = [IO.Compression.ZipFile]::OpenRead($fixture)
+            try {
+                $reader = [IO.StreamReader]::new($savedDocument.GetEntry('Contents/section0.xml').Open())
+                try { [xml] $savedSection = $reader.ReadToEnd() }
+                finally { $reader.Dispose() }
+                $firstParagraph = $savedSection.DocumentElement.SelectSingleNode("*[local-name()='p']")
+                $content = ($firstParagraph.SelectNodes(".//*[local-name()='t']") | ForEach-Object InnerText) -join ''
+                $proof.editedParagraph = $content
+                if ($content.Length -ne 7 -or $content.Replace('8', '') -cne '946270') {
+                    throw "Typed digit did not land at the original first-page caret. Text: $content"
+                }
+            }
+            finally { $savedDocument.Dispose() }
         }
         catch { $proof.failures.Add($_.Exception.Message) }
     }
