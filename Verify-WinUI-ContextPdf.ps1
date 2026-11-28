@@ -9,6 +9,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Evidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
+$null = New-Item -Path (Split-Path -Parent $Evidence) -ItemType Directory -Force
 . (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
