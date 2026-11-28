@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Windows.Foundation;
 
@@ -13,15 +15,8 @@ public sealed partial class MainWindow
 
     private bool OutsidePageViewport(Point pointer) => pointer.Y < 0 || pointer.Y > PageScroll.ViewportHeight;
 
-    private void TrackPageDragScroll(Point pointer)
+    private void StartPageDragScroll()
     {
-        if (!CanScrollPageDrag || !OutsidePageViewport(pointer))
-        {
-            StopPageDragScroll();
-            return;
-        }
-
-        dragScrollPointer = pointer;
         if (dragScrollTimer is null)
         {
             dragScrollTimer = DispatcherQueue.CreateTimer();
@@ -38,30 +33,60 @@ public sealed partial class MainWindow
         dragScrollPointer = null;
     }
 
+    private void CancelPageDrag()
+    {
+        StopPageDragScroll();
+        if (dragPointer is null)
+            return;
+
+        dragPointer = null;
+        lastTextClick = null;
+        dragVersion++;
+        PageCanvas.ReleasePointerCaptures();
+        RefreshFormattingActions();
+    }
+
     private void OnPageDragScrollTick(DispatcherQueueTimer sender, object args)
     {
-        if (!CanScrollPageDrag || dragScrollPointer is not Point pointer || !OutsidePageViewport(pointer))
+        if (!CanScrollPageDrag)
         {
-            StopPageDragScroll();
+            CancelPageDrag();
             return;
         }
 
-        // The press is resolved by the native edit queue. A press on a picture
-        // or a point without selectable content has no selection anchor.
-        if (dragAnchor is null)
+        if (!IsPrimaryMouseButtonPressed())
+        {
+            // A release outside the top-level window may never route to the canvas.
+            Point? edge = dragScrollPointer;
+            CancelPageDrag();
+            if (edge is Point released &&
+                AcceptPageInput(PageDragEdgePoint(released), out PageInfo current, out Point location, extend: true))
+                QueuePointerSelection(current, location, extend: true, final: true);
             return;
+        }
+
+        // WinUI's capture can remain local to its XAML island. Read the desktop
+        // pointer after the press so crossing the window frame still scrolls.
+        if (!TryGetDragDesktopPoint(out Point rootPosition) || !ContinueTextDrag(rootPosition))
+            return;
+        Point pointer = Root.TransformToVisual(PageScroll).TransformPoint(rootPosition);
+        if (!OutsidePageViewport(pointer) || dragAnchor is null)
+        {
+            dragScrollPointer = null;
+            return;
+        }
+
+        bool entered = dragScrollPointer is null;
+        dragScrollPointer = pointer;
+        if (entered)
+            UpdateScrolledDragSelection();
 
         double distance = pointer.Y < 0 ? pointer.Y : pointer.Y - PageScroll.ViewportHeight;
         double step = Math.CopySign(Math.Clamp(Math.Abs(distance) * 0.45, 4, 56), distance);
         double top = PageScroll.VerticalOffset;
         double next = Math.Clamp(top + step, 0, PageScroll.ScrollableHeight);
-        if (next == top)
-        {
-            sender.Stop();
-            return;
-        }
-
-        PageScroll.ChangeView(null, next, null, disableAnimation: true);
+        if (next != top)
+            PageScroll.ChangeView(null, next, null, disableAnimation: true);
     }
 
     private Point PageDragEdgePoint(Point pointer)
@@ -77,4 +102,44 @@ public sealed partial class MainWindow
             AcceptPageInput(PageDragEdgePoint(pointer), out PageInfo current, out Point location, extend: true))
             QueuePointerSelection(current, location, extend: true);
     }
+
+    private bool TryGetDragDesktopPoint(out Point point)
+    {
+        point = default;
+        if (Root.XamlRoot is not { RasterizationScale: > 0 } root || !GetCursorPos(out DragScreenPoint pixels) ||
+            !ScreenToClient(Win32Interop.GetWindowFromWindowId(AppWindow.Id), ref pixels))
+            return false;
+
+        point = new Point(pixels.X / root.RasterizationScale, pixels.Y / root.RasterizationScale);
+        return true;
+    }
+
+    private static bool IsPrimaryMouseButtonPressed()
+    {
+        const int swappedButtons = 23;
+        const int leftButton = 0x01;
+        const int rightButton = 0x02;
+        return GetAsyncKeyState(GetSystemMetrics(swappedButtons) == 0 ? leftButton : rightButton) < 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DragScreenPoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out DragScreenPoint position);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ScreenToClient(nint window, ref DragScreenPoint position);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern short GetAsyncKeyState(int key);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetSystemMetrics(int index);
 }

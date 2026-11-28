@@ -51,7 +51,7 @@ public sealed partial class MainWindow
         editorWindowActive = active;
         viewportCaretVersion++;
         if (!active)
-            StopPageDragScroll();
+            CancelPageDrag();
     }
 
     private void OnPageBringIntoViewRequested(UIElement sender, BringIntoViewRequestedEventArgs args)
@@ -87,7 +87,9 @@ public sealed partial class MainWindow
         // The new document selection is queued before the textbox loses focus.
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
         NativeTextUnit? unit = BeginTextClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp);
-        dragPointer = PageCanvas.CapturePointer(args.Pointer) ? args.Pointer.PointerId : null;
+        PageCanvas.CapturePointer(args.Pointer);
+        dragPointer = args.Pointer.PointerId;
+        StartPageDragScroll();
         QueuePointerSelection(current, location, extend: false, unit: unit);
     }
 
@@ -98,12 +100,8 @@ public sealed partial class MainWindow
 
         PointerPoint pointer = args.GetCurrentPoint(PageScroll);
         if (!pointer.Properties.IsLeftButtonPressed)
-        {
-            StopPageDragScroll();
             return;
-        }
 
-        TrackPageDragScroll(pointer.Position);
         Point point = OutsidePageViewport(pointer.Position)
             ? PageDragEdgePoint(pointer.Position) : args.GetCurrentPoint(PageCanvas).Position;
         if (!AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
@@ -133,12 +131,7 @@ public sealed partial class MainWindow
     private void OnPagePointerCaptureLost(object sender, PointerRoutedEventArgs args)
     {
         if (dragPointer == args.Pointer.PointerId)
-        {
-            StopPageDragScroll();
-            dragPointer = null;
-            lastTextClick = null;
-            RefreshFormattingActions();
-        }
+            CancelPageDrag();
     }
 
     private void OnPageTapped(object sender, TappedRoutedEventArgs args)
