@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Repository,
     [Parameter(Mandatory)][string] $NativeArtifact
@@ -80,6 +80,17 @@ foreach ($capability in @('tableCellSelection', 'createTableInCell', 'insertPict
 if ($env:RHWP_OBJECT_NATIVE -ceq 'true') {
     foreach ($capability in @('tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor')) {
         if ($receipt.nativeCapabilities[$capability] -ne $true) { throw "Missing Native object capability: $capability." }
+    }
+}
+
+if ($env:RHWP_REFINEMENTS_NATIVE -ceq 'true') {
+    foreach ($contract in @('header-footer', 'live-document-pdf')) {
+        if ($receipt.contracts[$contract].status -cne 'passed') { throw "Missing Native ABI proof: $contract." }
+    }
+    foreach ($capability in @('tableGridEditing', 'characterFontLanguageSlots', 'characterMetricsFormatting',
+                              'drawingObjectSelection', 'picturePlacement', 'pageLayoutCommands',
+                              'headerFooterEdit', 'documentPdfExport')) {
+        if ($receipt.nativeCapabilities[$capability] -ne $true) { throw "Missing Native editor refinement: $capability." }
     }
 }
 
