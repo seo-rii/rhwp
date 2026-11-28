@@ -21,7 +21,7 @@ use crate::model::{
     color::opaque_rgb,
     document::DocInfo,
     paragraph::Paragraph,
-    style::{Alignment, CharShape, CharShapeMods, UnderlineType},
+    style::{Alignment, CharShape, CharShapeMods, CharacterMetricChanges, UnderlineType},
     ColorRef,
 };
 
@@ -144,6 +144,33 @@ impl<T: PartialEq> NativeFormattingValue<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCharacterMetricsValue {
+    pub ratio: NativeFormattingValue<u8>,
+    pub spacing: NativeFormattingValue<i8>,
+    pub relative_size: NativeFormattingValue<u8>,
+    pub offset: NativeFormattingValue<i8>,
+}
+
+impl NativeCharacterMetricsValue {
+    fn from_shape(shape: &CharShape, index: usize) -> Self {
+        Self {
+            ratio: NativeFormattingValue::Uniform(shape.ratios[index]),
+            spacing: NativeFormattingValue::Uniform(shape.spacings[index]),
+            relative_size: NativeFormattingValue::Uniform(shape.relative_sizes[index]),
+            offset: NativeFormattingValue::Uniform(shape.char_offsets[index]),
+        }
+    }
+
+    fn include(&mut self, shape: &CharShape, index: usize) {
+        self.ratio.include(shape.ratios[index]);
+        self.spacing.include(shape.spacings[index]);
+        self.relative_size.include(shape.relative_sizes[index]);
+        self.offset.include(shape.char_offsets[index]);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSelectionFormatting {
@@ -156,6 +183,7 @@ pub struct NativeSelectionFormatting {
     /// Names of the seven HWP language slots, in document order.
     pub font_names: [NativeFormattingValue<Option<String>>; 7],
     pub paragraph_style_name: Option<String>,
+    pub metrics: [NativeCharacterMetricsValue; 7],
     /// An explicit RGB color as #RRGGBB. None is an automatic color.
     pub text_color: NativeFormattingValue<Option<String>>,
     /// The Studio highlight (character shade) color. White clears the shade.
@@ -175,6 +203,8 @@ pub struct NativeCharacterFormatting {
     pub font_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_slot_names: Option<[Option<String>; 7]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric_slots: Option<[CharacterMetricChanges; 7]>,
     pub text_color: Option<String>,
     pub shade_color: Option<String>,
 }
@@ -198,6 +228,16 @@ impl NativeCharacterFormatting {
                 }
             }
         }
+        if let Some(changes) = newer.metric_slots {
+            for (slot, change) in self
+                .metric_slots
+                .get_or_insert_with(Default::default)
+                .iter_mut()
+                .zip(changes)
+            {
+                slot.merge(change);
+            }
+        }
         self.text_color = newer.text_color.or(self.text_color.take());
         self.shade_color = newer.shade_color.or(self.shade_color.take());
     }
@@ -216,6 +256,14 @@ impl NativeCharacterFormatting {
         for (index, slot) in value.font_names.iter_mut().enumerate() {
             if let Some(name) = self.font_at(index) {
                 *slot = NativeFormattingValue::Uniform(Some(name.to_owned()));
+            }
+        }
+        if let Some(changes) = self.metric_slots {
+            for (slot, change) in value.metrics.iter_mut().zip(changes) {
+                apply(change.ratio, &mut slot.ratio);
+                apply(change.spacing, &mut slot.spacing);
+                apply(change.relative_size, &mut slot.relative_size);
+                apply(change.offset, &mut slot.offset);
             }
         }
         apply(self.text_color.clone().map(Some), &mut value.text_color);
@@ -662,6 +710,9 @@ impl NativeEditor {
         let mut font_names = std::array::from_fn(|language| {
             NativeFormattingValue::Uniform(font_name(first, language))
         });
+        let mut metrics = std::array::from_fn(|language| {
+            NativeCharacterMetricsValue::from_shape(first, language)
+        });
         let mut text_color = NativeFormattingValue::Uniform(opaque_rgb(first.text_color));
         let mut shade_color = NativeFormattingValue::Uniform(highlight_color(first.shade_color));
         for id in ids {
@@ -673,6 +724,7 @@ impl NativeEditor {
             font_size.include(shape.base_size);
             for (language, name) in font_names.iter_mut().enumerate() {
                 name.include(font_name(shape, language));
+                metrics[language].include(shape, language);
             }
             text_color.include(opaque_rgb(shape.text_color));
             shade_color.include(highlight_color(shape.shade_color));
@@ -691,6 +743,7 @@ impl NativeEditor {
             underline,
             strikethrough,
             font_size,
+            metrics,
             font_names: font_names.map(|name| match name {
                 NativeFormattingValue::Uniform(name) => {
                     NativeFormattingValue::Uniform(name.map(str::to_owned))
@@ -758,6 +811,28 @@ impl NativeEditor {
             }
             for name in slots.iter_mut().flatten() {
                 normalize_font_name(name)?;
+            }
+        }
+        if let Some(slots) = &formatting.metric_slots {
+            if slots
+                .iter()
+                .all(|slot| *slot == CharacterMetricChanges::default())
+                || slots.iter().any(|slot| {
+                    slot.ratio.is_some_and(|value| !(50..=200).contains(&value))
+                        || slot
+                            .spacing
+                            .is_some_and(|value| !(-50..=50).contains(&value))
+                        || slot
+                            .relative_size
+                            .is_some_and(|value| !(10..=250).contains(&value))
+                        || slot
+                            .offset
+                            .is_some_and(|value| !(-100..=100).contains(&value))
+                })
+            {
+                return Err(NativeHostError::InvalidArgument(
+                    "metricSlots requires a valid ratio, spacing, relative size or offset".into(),
+                ));
             }
         }
         for (value, property) in [
@@ -1235,6 +1310,7 @@ fn changes_character_runs(
         std::array::from_fn(|language| formatting.font_at(language).map(str::to_lowercase));
     let shade_color = formatting.shade_color.as_deref().and_then(css_color_to_bgr);
     let mods = CharShapeMods {
+        metric_slots: formatting.metric_slots,
         bold: formatting.bold,
         italic: formatting.italic,
         underline: formatting.underline,

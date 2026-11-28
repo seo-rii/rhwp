@@ -365,15 +365,17 @@ pub(crate) fn parse_char_shape_mods(json: &str) -> crate::model::style::CharShap
     if let Some(v) = json_str(json, "fontName") {
         mods.font_name = Some(v);
     }
-    if json.contains("\"fontSlotNames\"") {
+    if json.contains("\"fontSlotNames\"") || json.contains("\"metricSlots\"") {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct FontSlots {
+        struct CharacterSlots {
             font_slot_names: Option<[Option<String>; 7]>,
+            metric_slots: Option<[crate::model::style::CharacterMetricChanges; 7]>,
         }
-        mods.font_slot_names = serde_json::from_str::<FontSlots>(json)
-            .ok()
-            .and_then(|slots| slots.font_slot_names);
+        if let Ok(slots) = serde_json::from_str::<CharacterSlots>(json) {
+            mods.font_slot_names = slots.font_slot_names;
+            mods.metric_slots = slots.metric_slots;
+        }
     }
     if let Some(v) = json_color(json, "textColor") {
         mods.text_color = Some(v);

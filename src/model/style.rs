@@ -1010,6 +1010,24 @@ pub struct ShapeBorderLine {
     pub alpha: u8,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CharacterMetricChanges {
+    pub ratio: Option<u8>,
+    pub spacing: Option<i8>,
+    pub relative_size: Option<u8>,
+    pub offset: Option<i8>,
+}
+
+impl CharacterMetricChanges {
+    pub(crate) fn merge(&mut self, changes: Self) {
+        self.ratio = changes.ratio.or(self.ratio);
+        self.spacing = changes.spacing.or(self.spacing);
+        self.relative_size = changes.relative_size.or(self.relative_size);
+        self.offset = changes.offset.or(self.offset);
+    }
+}
+
 /// 글자 모양 수정 사항 (None이면 해당 속성 변경 안 함)
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CharShapeMods {
@@ -1042,6 +1060,7 @@ pub struct CharShapeMods {
     pub relative_sizes: Option<[u8; 7]>,
     /// 언어별 글자 위치 (-100~100%)
     pub char_offsets: Option<[i8; 7]>,
+    pub metric_slots: Option<[CharacterMetricChanges; 7]>,
     /// 양각
     pub emboss: Option<bool>,
     /// 음각
@@ -1151,6 +1170,22 @@ impl CharShapeMods {
         }
         if let Some(v) = self.char_offsets {
             cs.char_offsets = v;
+        }
+        if let Some(slots) = self.metric_slots {
+            for (language, metric) in slots.into_iter().enumerate() {
+                if let Some(value) = metric.ratio {
+                    cs.ratios[language] = value;
+                }
+                if let Some(value) = metric.spacing {
+                    cs.spacings[language] = value;
+                }
+                if let Some(value) = metric.relative_size {
+                    cs.relative_sizes[language] = value;
+                }
+                if let Some(value) = metric.offset {
+                    cs.char_offsets[language] = value;
+                }
+            }
         }
         // emboss/engrave: 상호 배타
         if let Some(v) = self.emboss {
