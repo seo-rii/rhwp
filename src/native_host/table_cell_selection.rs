@@ -92,7 +92,7 @@ impl NativeDocumentSession {
             let point = query
                 .point
                 .ok_or_else(|| invalid("table border hit test requires a page point"))?;
-            return core.with_page_tree_cached(query.page, |tree| {
+            let hit = core.with_page_tree_cached(query.page, |tree| {
                 Ok(
                     table_border_at_point(core, &tree.root, tree.root.bbox, point, tolerance).map(
                         |(position, bounds, rows, columns)| NativeTableCellSelection {
@@ -105,7 +105,8 @@ impl NativeDocumentSession {
                         },
                     ),
                 )
-            });
+            })?;
+            return Ok(hit);
         }
 
         let anchor = query.anchor;
