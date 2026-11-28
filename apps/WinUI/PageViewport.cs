@@ -35,3 +35,36 @@ internal sealed record PageViewport(RenderRegion Region, double Scale, double De
 
 internal sealed record PageFrame(int PixelWidth, int PixelHeight, int OriginX, int OriginY,
     double DeviceScale, byte[] Bgra);
+
+internal readonly record struct PageTile(int Column, int Row)
+{
+    // Match the Native tiled renderer's physical pixel grid across viewport movement.
+    internal const int Size = 512;
+
+    internal static double RasterScale(double viewportWidth, double viewportHeight, double zoom, double deviceScale) =>
+        Math.Min(deviceScale, (PageViewport.MaxRasterDimension - 2) / Math.Max(viewportWidth, viewportHeight)) * zoom;
+
+    internal static IEnumerable<PageTile> Intersecting(RenderRegion region, double scale)
+    {
+        int firstColumn = (int)Math.Floor(region.X * scale / Size);
+        int firstRow = (int)Math.Floor(region.Y * scale / Size);
+        int endColumn = (int)Math.Ceiling((region.X + region.Width) * scale / Size);
+        int endRow = (int)Math.Ceiling((region.Y + region.Height) * scale / Size);
+        for (int row = firstRow; row < endRow; row++)
+            for (int column = firstColumn; column < endColumn; column++)
+                yield return new PageTile(column, row);
+    }
+
+    internal PageViewport Viewport(double pageWidth, double pageHeight, double scale, double zoom)
+    {
+        double x = Column * (double)Size / scale;
+        double y = Row * (double)Size / scale;
+        double right = Math.Min(pageWidth, (Column + 1.0) * Size / scale);
+        double bottom = Math.Min(pageHeight, (Row + 1.0) * Size / scale);
+        return new PageViewport(new RenderRegion(x, y, right - x, bottom - y), scale, scale / zoom);
+    }
+
+    internal static bool Overlaps(RenderRegion left, RenderRegion right) =>
+        left.X < right.X + right.Width && left.X + left.Width > right.X &&
+        left.Y < right.Y + right.Height && left.Y + left.Height > right.Y;
+}

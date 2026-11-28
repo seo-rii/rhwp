@@ -164,10 +164,12 @@ internal sealed partial class NativeWorkerDispatcher
         ulong handle = EnsureWorker();
         string fullPath = Path.GetFullPath(path);
         byte[] contents = ReadFile(fullPath);
-        DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         using var submitted = Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
+        // The accepted worker request already owns its input. Checksum the same
+        // file snapshot for conflict detection while Native opens the document.
+        DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
         JsonElement opened = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
         return new OpenedDocument(InitialPage(handle, GetCompleted(opened), cancellation), location);
     }
