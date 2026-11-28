@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal enum DocumentMarkupFormat { Html, WordCompatible }
+internal enum DocumentMarkupFormat { Html, WordCompatible, Docx }
 
 internal sealed partial class NativeWorkerDispatcher
 {
@@ -22,6 +22,7 @@ internal sealed partial class NativeWorkerDispatcher
         {
             DocumentMarkupFormat.Html => "html",
             DocumentMarkupFormat.WordCompatible => "wordHtml",
+            DocumentMarkupFormat.Docx => "docx",
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
         };
         JsonElement receipt = Submit(EnsureWorker(), new
