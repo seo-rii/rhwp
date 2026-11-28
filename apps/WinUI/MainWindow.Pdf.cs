@@ -19,6 +19,7 @@ public sealed partial class MainWindow
     private const ulong MaxPdfPreviewImageBytes = 12 * 1024 * 1024;
     private LivePdfLimits? pdfLimits;
     private CancellationTokenSource? pdfCancellation;
+    private bool exportingDocumentPdf;
 
     private async Task LoadPdfCapabilityAsync()
     {
@@ -37,13 +38,8 @@ public sealed partial class MainWindow
 
     private async void OnExportPdfClicked(object sender, RoutedEventArgs args)
     {
-        if (pdfCancellation is CancellationTokenSource pending)
-        {
-            pending.Cancel();
-            StatusText.Text = "PDF 작업 취소 중…";
-            RefreshButtons();
+        if (!exportingDocumentPdf && CancelPdfOperation())
             return;
-        }
 
         if (!DocumentActionsAvailable || page is not PageInfo current ||
             pdfLimits is not LivePdfLimits limits)
@@ -84,14 +80,7 @@ public sealed partial class MainWindow
             }
 
             token.ThrowIfCancellationRequested();
-            var picker = new FileSavePicker(AppWindow.Id)
-            {
-                SuggestedFileName = $"{Path.GetFileNameWithoutExtension(fileName)} - {current.Page + 1}쪽",
-                DefaultFileExtension = ".pdf",
-                ShowOverwritePrompt = false,
-            };
-            picker.FileTypeChoices.Add("PDF 문서", new List<string> { ".pdf" });
-            var destination = await picker.PickSaveFileAsync();
+            string? destination = await PickPdfSavePathAsync($"{Path.GetFileNameWithoutExtension(fileName)} - {current.Page + 1}쪽");
             if (destination is null)
             {
                 StatusText.Text = "PDF 저장을 취소했습니다.";
@@ -101,13 +90,8 @@ public sealed partial class MainWindow
             token.ThrowIfCancellationRequested();
             if (page != current)
                 throw new InvalidOperationException("저장할 문서 또는 쪽이 바뀌었습니다.");
-            if (!string.Equals(Path.GetExtension(destination.Path), ".pdf", StringComparison.OrdinalIgnoreCase))
-                throw new IOException("파일 이름에 .pdf 확장자를 지정하세요.");
-            if (File.Exists(destination.Path))
-                throw new DocumentFileConflictException(destination.Path);
-
             StatusText.Text = "PDF 저장 중…";
-            DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination.Path, prepared,
+            DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination, prepared,
                 expectedDestination: null, cancellationToken: token);
             StatusText.Text = "PDF를 저장했습니다. " + Path.GetFileName(saved.Path);
         }
@@ -129,6 +113,36 @@ public sealed partial class MainWindow
             editorBusy = false;
             RefreshButtons();
         }
+    }
+
+    private async Task<string?> PickPdfSavePathAsync(string suggestedName)
+    {
+        var picker = new FileSavePicker(AppWindow.Id)
+        {
+            SuggestedFileName = suggestedName,
+            DefaultFileExtension = ".pdf",
+            ShowOverwritePrompt = false,
+        };
+        picker.FileTypeChoices.Add("PDF 문서", new List<string> { ".pdf" });
+        string? path = (await picker.PickSaveFileAsync())?.Path;
+        if (path is null)
+            return null;
+        if (!string.Equals(Path.GetExtension(path), ".pdf", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("파일 이름에 .pdf 확장자를 지정하세요.");
+        if (File.Exists(path))
+            throw new DocumentFileConflictException(path);
+        return path;
+    }
+
+    private bool CancelPdfOperation()
+    {
+        if (pdfCancellation is not { } pending)
+            return false;
+
+        pending.Cancel();
+        StatusText.Text = "PDF 작업 취소 중…";
+        RefreshButtons();
+        return true;
     }
 
     private static async Task<ImageSource> RenderPdfPreviewAsync(IBuffer bytes, double rasterizationScale,
