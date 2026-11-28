@@ -15,6 +15,9 @@ env:
   RHWP_SKIA_SOURCE: a0e58278cc2cdc64c71758f18b0b50b6a7f7d591
   RHWP_SKIA_TREE: b853f10509125e56af1f81653c81a2be0884138c
   RHWP_SKIA_RUN: '46149055463'
+  RHWP_APP_REUSE_RUN: '46150908644'
+  RHWP_APP_REUSE_ID: '15266165778'
+  RHWP_APP_REUSE_SHA256: 65a4c83a90d6a8b2a702595a7948f18c42982b3a353132b5ec6706a6c3e66986
 
 jobs:
   publish:
@@ -50,16 +53,19 @@ jobs:
           path: source
 
       - name: Make the stable .NET 10 SDK available
+        if: env.RHWP_APP_REUSE_RUN == ''
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '10.0.x'
 
       - name: Select and record the .NET 10 SDK without editing app source
+        if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
 
       - name: Download the validated Windows Native Skia DLL and provenance
+        if: env.RHWP_APP_REUSE_RUN == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -69,22 +75,26 @@ jobs:
           path: native
 
       - name: Verify the exact Skia editing DLL and contract receipts
+        if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
 
       - name: Publish the standalone native WinUI executable and compile its XAML
+        if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
 
       - name: Verify native HWP/HWPX rendering and runtime payload
+        if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
           Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
 
       - name: Run the managed table object smoke against the new Windows Native DLL
+        if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -92,6 +102,7 @@ jobs:
           dotnet $smoke --table-object-contract-only
 
       - name: Preserve the exact compiled standalone editor and licenses
+        if: env.RHWP_APP_REUSE_RUN == ''
         id: package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -101,6 +112,7 @@ jobs:
           retention-days: 7
 
       - name: Record archived download size and checksum
+        if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         env:
           PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
@@ -109,9 +121,55 @@ jobs:
           "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
           "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Check the cached Windows artifact source and digest
+        if: env.RHWP_APP_REUSE_RUN != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $artifact = gh api "repos/seo-rii/rhwp/actions/artifacts/$env:RHWP_APP_REUSE_ID" | ConvertFrom-Json
+          if ($artifact.expired -or $artifact.name -cne 'rhwp-winui-native-x64' -or
+              $artifact.workflow_run.id -ne [long]$env:RHWP_APP_REUSE_RUN -or
+              $artifact.digest -cne "sha256:$env:RHWP_APP_REUSE_SHA256") {
+              throw 'The cached Windows artifact digest or workflow provenance changed.'
+          }
+
+      - name: Download the exact self-contained package for a GUI-only retry
+        if: env.RHWP_APP_REUSE_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_APP_REUSE_RUN }}
+          artifact-ids: ${{ env.RHWP_APP_REUSE_ID }}
+          merge-multiple: true
+          path: rhwp-winui-native-x64
+
+      - name: Check the EXE SHA-256 and exact application and Native build pins
+        id: ready
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $receiptPath = './rhwp-winui-native-x64/build-receipt.json'
+          $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+          $exe = "./rhwp-winui-native-x64/$($receipt.executable)"
+          if ($receipt.executable -cne 'Rhwp.WinUI.exe' -or
+              (git -C source rev-parse HEAD) -cne $env:RHWP_APP_SOURCE -or
+              (git -C source rev-parse 'HEAD^{tree}') -cne $env:RHWP_APP_TREE -or
+              $receipt.sourceRevision -cne $env:RHWP_APP_SOURCE -or $receipt.sourceTree -cne $env:RHWP_APP_TREE -or
+              $receipt.nativeSourceRevision -cne $env:RHWP_SKIA_SOURCE -or
+              $receipt.nativeSourceTree -cne $env:RHWP_SKIA_TREE -or $receipt.nativeBuildRun -cne $env:RHWP_SKIA_RUN -or
+              -not $receipt.nativeModuleFromStandaloneBundle -or
+              (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $receipt.executableSha256) {
+              throw 'Unexpected editor provenance or bundled EXE.'
+          }
+          New-Item -Path './evidence' -ItemType Directory -Force | Out-Null
+          Copy-Item -LiteralPath $receiptPath './evidence/build-receipt.json' -Force
+
       - name: Verify that page and table properties open distinct owned top-level HWNDs
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.ready.outcome == 'success'
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PropertyWindows.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
@@ -122,7 +180,7 @@ jobs:
 
       - name: Open HWP and HWPX in the running native editor through an actual OLE file drag
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.ready.outcome == 'success'
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-ShellFileDrop.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
@@ -133,7 +191,7 @@ jobs:
 
       - name: Verify physical drag selection through two editable paragraphs in the same nested cell
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.ready.outcome == 'success'
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
@@ -144,7 +202,7 @@ jobs:
 
       - name: Verify real double and triple clicks in Korean body and nested cells
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.ready.outcome == 'success'
         run: |
           $fixture = './build-tools/text-selection.hwpx'
           if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne 'bcaf7e29acfd0c831f5c608044fde86946c9e9a7dfabd1bc125edba1589dba6e') {
@@ -156,7 +214,7 @@ jobs:
 
       - name: Verify system font selection and hexadecimal color persisted in a real HWPX
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.ready.outcome == 'success'
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-FontColor.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `

@@ -22,7 +22,7 @@ $result = [ordered]@{
     status = 'failed'
     sourceRevision = $env:RHWP_APP_SOURCE
     appSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-    transfer = 'OLE drag; DataFormats.FileDrop (CF_HDROP); Copy'
+    transfer = 'OLE drag using a native Windows Shell file IDataObject; Copy'
     documents = @()
 }
 $app = $null
@@ -59,7 +59,10 @@ try {
         $x = [int]($bounds.Left + $bounds.Width * 0.60)
         $y = [int]($bounds.Top + $bounds.Height * 0.45)
         $effect = [RhwpShellFileDrop]::Drop($editorHandle, $app.Id, $x, $y, [string[]]@($copy))
-        if ($effect -cne 'Copy') { throw "The native drag target returned $effect for $expectedTitle." }
+        if ($effect -cne 'Copy') {
+            $diagnostic = (Find-RhwpId $window 'DocumentStatus').Current.Name
+            throw "The native drag target returned $effect for $expectedTitle (editor status [$diagnostic])."
+        }
 
         $window = Wait-RhwpState $app "first opened page of $expectedTitle after the shell file drop" {
             param($w)

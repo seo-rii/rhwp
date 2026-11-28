@@ -16,7 +16,11 @@ $sample = '안녕 Hello 123'
 $font = 'Arial'
 $color = '#B00046'
 $app = $null
-$result = [ordered] @{ status = 'failed'; executableSha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() }
+$result = [ordered] @{
+    status = 'failed'
+    sourceRevision = $env:RHWP_APP_SOURCE
+    executableSha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 
 function Is-LiveControl($element) {
     return $element -and -not $element.Current.IsOffscreen -and $element.Current.IsEnabled -and
@@ -41,6 +45,13 @@ function Find-NamedFormattingControl($window, [string] $name, $kind) {
 
 function Find-AppearanceApply($window) {
     return Find-NamedFormattingControl $window '적용' ([System.Windows.Automation.ControlType]::Button)
+}
+
+function Invoke-FormattingButton($button) {
+    if (-not (Is-LiveControl $button) -or $button.Current.ProcessId -ne $app.Id) {
+        throw 'The expected formatting button is unavailable.'
+    }
+    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
 function Read-HwpxXml($zip, [string] $name) {
@@ -109,26 +120,35 @@ try {
     Click-LiveControl $app (Find-AppearanceApply $window)
     $window = Wait-RhwpState $app 'the installed font was committed and the color is available' {
         param($w)
-        $app.MainWindowTitle.Contains(' * ') -and (Is-LiveControl (Find-RhwpId $w 'FormattingTextColor'))
+        $app.MainWindowTitle.Contains(' * ') -and (Is-LiveControl (Find-RhwpId $w 'FormattingTextColor')) -and
+            -not (Is-LiveControl (Find-RhwpId $w 'FontFamilySearch'))
     } 12
     $result.fontWasCommitted = $true
 
     $result.stage = 'apply the exact visible hexadecimal character color'
-    Click-LiveControl $app (Find-RhwpId $window 'FormattingTextColor')
-    $window = Wait-RhwpState $app 'the native color picker is visible' {
+    $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
+        Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
+    Click-LiveControl $app $paragraph
+    $null = Wait-RhwpState $app 'direct editing focus after the font change' { Test-RhwpFocus $app 'DirectEditorInput' } 10
+    Send-RhwpKeys $app @(0x11, 0x41)
+    $window = Wait-RhwpState $app 'color action enabled for the full body selection' {
+        param($w) Is-LiveControl (Find-RhwpId $w 'FormattingTextColor')
+    } 10
+    Invoke-FormattingButton (Find-RhwpId $window 'FormattingTextColor')
+    $window = Wait-RhwpState $app 'the native color dialog is visible' {
         param($w)
-        (Is-LiveControl (Find-RhwpId $w 'TextColorPicker')) -and (Find-AppearanceApply $w)
+        (Find-AppearanceApply $w) -and (-not (Is-LiveControl (Find-RhwpId $w 'FontFamilySearch')))
     } 12
     $hex = Find-RhwpId $window 'HexTextBox'
     if (-not (Is-LiveControl $hex)) {
-        $picker = Find-RhwpId $window 'TextColorPicker'
-        $more = Find-RhwpId $picker 'MoreButton'
-        if (Is-LiveControl $more) { Click-LiveControl $app $more }
+        $more = Find-RhwpId $window 'MoreButton'
+        if (Is-LiveControl $more) { Invoke-FormattingButton $more }
         $window = Wait-RhwpState $app 'the hex color editor is visible' { param($w) Is-LiveControl (Find-RhwpId $w 'HexTextBox') } 8
         $hex = Find-RhwpId $window 'HexTextBox'
     }
     $hex.SetFocus()
     $hex.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($color)
+    Send-RhwpKeys $app @(0x09)
     Start-Sleep -Milliseconds 150
     Click-LiveControl $app (Find-AppearanceApply $window)
     $window = Wait-RhwpState $app 'color dialog has closed and document can save' {
@@ -149,6 +169,18 @@ try {
 }
 catch {
     $result.error = $_.Exception.Message
+    if ($app -and -not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+        try {
+            $editor = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $result.controls = @($editor.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+                -not $_.Current.IsOffscreen -and $_.Current.ClassName -notlike 'Document*'
+            } | Select-Object -Last 80 | ForEach-Object {
+                [ordered]@{ id = $_.Current.AutomationId; name = $_.Current.Name; class = $_.Current.ClassName }
+            })
+        }
+        catch { $result.diagnosticError = $_.Exception.Message }
+    }
     throw
 }
 finally {

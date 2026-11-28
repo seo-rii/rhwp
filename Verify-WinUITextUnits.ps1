@@ -2,12 +2,11 @@
 param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
-    [Parameter(Mandatory)][string] $Evidence,
-    [string] $Helpers = (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+    [Parameter(Mandatory)][string] $Evidence
 )
 
 $ErrorActionPreference = 'Stop'
-. $Helpers
+. (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Run the physical clipboard probe on a disposable Windows desktop.'

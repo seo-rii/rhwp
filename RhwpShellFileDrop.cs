@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -12,6 +13,10 @@ public static class RhwpShellFileDrop
     private const uint GaRoot = 2;
     private const uint LeftDown = 2;
     private const uint LeftUp = 4;
+    private const uint CopyEffect = 1;
+    private const int DragDrop = 0x00040100;
+    private const int DragCancel = 0x00040101;
+    private const int DragDefaultCursors = 0x00040102;
 
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(WinPoint point);
@@ -20,6 +25,44 @@ public static class RhwpShellFileDrop
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, MouseEvent[] inputs, int size);
+    [DllImport("ole32.dll")] private static extern int OleInitialize(IntPtr reserved);
+    [DllImport("ole32.dll")] private static extern void OleUninitialize();
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string path, IntPtr bindContext, out IntPtr pidl, uint inputFlags, out uint outputFlags);
+    [DllImport("shell32.dll")] private static extern IntPtr ILFindLastID(IntPtr pidl);
+    [DllImport("shell32.dll")]
+    private static extern int SHCreateDataObject(IntPtr folder, uint count, IntPtr[] children, IntPtr inner, ref Guid iid, out IntPtr data);
+    [DllImport("shell32.dll")]
+    private static extern int SHDoDragDrop(IntPtr sourceWindow, IntPtr data, IOleDropSource source, uint allowedEffects, out uint effect);
+
+    [ComImport, Guid("00000121-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IOleDropSource
+    {
+        [PreserveSig] int QueryContinueDrag([MarshalAs(UnmanagedType.Bool)] bool escapePressed, uint keyState);
+        [PreserveSig] int GiveFeedback(uint effect);
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public sealed class OleDropSource : IOleDropSource
+    {
+        private readonly ManualResetEventSlim cancel;
+
+        public OleDropSource(ManualResetEventSlim cancel)
+        {
+            this.cancel = cancel;
+        }
+
+        public int QueryContinueDrag(bool escapePressed, uint keyState)
+        {
+            if (escapePressed || cancel.IsSet) return DragCancel;
+            return (keyState & 1) == 0 ? DragDrop : 0;
+        }
+
+        public int GiveFeedback(uint effect)
+        {
+            return DragDefaultCursors;
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WinPoint { public int X, Y; }
@@ -67,19 +110,12 @@ public static class RhwpShellFileDrop
                 Exception failure = null;
                 Thread driver = null;
                 DragDropEffects effect = DragDropEffects.None;
-                source.QueryContinueDrag += delegate(object sender, QueryContinueDragEventArgs args)
-                {
-                    if (cancel.IsSet) args.Action = DragAction.Cancel;
-                };
                 source.MouseDown += delegate(object sender, MouseEventArgs args)
                 {
                     if (args.Button != MouseButtons.Left) return;
                     try
                     {
-                        var data = new DataObject();
-                        data.SetData(DataFormats.FileDrop, false, files);
-                        dragging.Set();
-                        effect = source.DoDragDrop(data, DragDropEffects.Copy);
+                        effect = DragShellFile(source.Handle, files[0], dragging, cancel);
                     }
                     catch (Exception error) { failure = error; }
                     finally { source.Close(); }
@@ -111,6 +147,35 @@ public static class RhwpShellFileDrop
             }
         }
         finally { if (priorDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(priorDpi); }
+    }
+
+    private static DragDropEffects DragShellFile(IntPtr window, string file, ManualResetEventSlim dragging,
+        ManualResetEventSlim cancel)
+    {
+        Marshal.ThrowExceptionForHR(OleInitialize(IntPtr.Zero));
+        IntPtr folder = IntPtr.Zero;
+        IntPtr item = IntPtr.Zero;
+        IntPtr data = IntPtr.Zero;
+        try
+        {
+            uint ignored;
+            Marshal.ThrowExceptionForHR(SHParseDisplayName(Path.GetDirectoryName(file), IntPtr.Zero, out folder, 0, out ignored));
+            Marshal.ThrowExceptionForHR(SHParseDisplayName(file, IntPtr.Zero, out item, 0, out ignored));
+            var iid = typeof(System.Runtime.InteropServices.ComTypes.IDataObject).GUID;
+            Marshal.ThrowExceptionForHR(SHCreateDataObject(folder, 1, new[] { ILFindLastID(item) }, IntPtr.Zero, ref iid, out data));
+            var source = new OleDropSource(cancel);
+            uint effect;
+            dragging.Set();
+            Marshal.ThrowExceptionForHR(SHDoDragDrop(window, data, source, CopyEffect, out effect));
+            return (DragDropEffects)effect;
+        }
+        finally
+        {
+            if (data != IntPtr.Zero) Marshal.Release(data);
+            if (item != IntPtr.Zero) Marshal.FreeCoTaskMem(item);
+            if (folder != IntPtr.Zero) Marshal.FreeCoTaskMem(folder);
+            OleUninitialize();
+        }
     }
 
     private static void Drag(Point origin, IntPtr source, int sourceProcess, Point destination, IntPtr target,
