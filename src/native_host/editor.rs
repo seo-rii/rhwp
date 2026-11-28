@@ -11,6 +11,7 @@ use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelec
 use crate::model::control::Control;
 use crate::DocumentCore;
 
+use super::commands::{format_inserted_text, NativeCharacterFormatting};
 use super::{NativeDocumentSession, NativeHostError};
 
 #[path = "ime_edit.rs"]
@@ -57,6 +58,7 @@ struct Composition {
     original_text: String,
     preview_text: Option<String>,
     changed: bool,
+    typing_format: NativeCharacterFormatting,
 }
 
 /// A single owner of document edits, selection, composition and bounded history.
@@ -70,6 +72,7 @@ struct Composition {
 pub struct NativeEditor {
     session: NativeDocumentSession,
     selection: NativeTextSelection,
+    pub(super) typing_format: NativeCharacterFormatting,
     undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     history_capacity: usize,
@@ -138,6 +141,7 @@ impl NativeEditor {
         Ok(Self {
             session,
             selection,
+            typing_format: NativeCharacterFormatting::default(),
             undo: VecDeque::new(),
             redo: Vec::new(),
             history_capacity,
@@ -230,8 +234,15 @@ impl NativeEditor {
         self.session.check_revision(expected_revision)?;
         self.require_no_composition()?;
         Self::validate_selection(&self.session.core, &selection)?;
-        self.selection = selection;
+        self.adopt_non_typing_selection(selection);
         Ok(self.outcome(false, false))
+    }
+
+    fn adopt_non_typing_selection(&mut self, selection: NativeTextSelection) {
+        if self.selection != selection {
+            self.typing_format = NativeCharacterFormatting::default();
+        }
+        self.selection = selection;
     }
 
     /// Insert at a collapsed selection, delete with an empty string, or replace a
@@ -262,18 +273,25 @@ impl NativeEditor {
         let joins_cell_paragraphs =
             !start.cell_path.is_empty() && start.leaf_paragraph() != end.leaf_paragraph();
         if !joins_cell_paragraphs && self.selected_text(selection) == text {
-            self.selection = selection_after;
+            self.adopt_non_typing_selection(selection_after);
             return Ok(self.outcome(false, false));
         }
+        let formatting = if selection == &self.selection {
+            self.typing_format.clone()
+        } else {
+            NativeCharacterFormatting::default()
+        };
         let edit = |core: &mut DocumentCore| {
-            Self::apply_replacement(core, selection, text)?;
+            Self::apply_replacement_with_format(core, selection, text, &formatting)?;
             Ok(selection_after)
         };
-        if joins_cell_paragraphs {
+        let outcome = if joins_cell_paragraphs {
             self.edit_explicit_ranges_transaction(expected_revision, edit)
         } else {
             self.edit_transaction(expected_revision, edit)
-        }
+        }?;
+        self.typing_format = formatting;
+        Ok(outcome)
     }
 
     pub(super) fn check_edit_ready(&self, expected_revision: u64) -> Result<(), NativeHostError> {
@@ -340,7 +358,7 @@ impl NativeEditor {
             return Err(self.rollback_and_discard(before, error));
         }
         let after = self.session.core.save_snapshot_native();
-        self.selection = selection_after.clone();
+        self.adopt_non_typing_selection(selection_after.clone());
         self.record(HistoryEntry {
             before,
             after,
@@ -379,6 +397,7 @@ impl NativeEditor {
             original_text,
             preview_text: None,
             changed: false,
+            typing_format: self.typing_format.clone(),
         });
         self.next_composition_id = next_id;
         Ok(self.outcome(false, false))
@@ -403,6 +422,7 @@ impl NativeEditor {
         let before = composition.before;
         let changed = text != composition.original_text;
         let needs_mutation = changed || composition.changed;
+        let formatting = composition.typing_format.clone();
         if needs_mutation {
             self.check_mutation_capacity()?;
             self.check_snapshot_slots(1)?;
@@ -414,7 +434,12 @@ impl NativeEditor {
                 .map_err(NativeHostError::from)
                 .and_then(|_| {
                     if changed {
-                        Self::apply_replacement(&mut self.session.core, &selection_before, text)
+                        Self::apply_replacement_with_format(
+                            &mut self.session.core,
+                            &selection_before,
+                            text,
+                            &formatting,
+                        )
                     } else {
                         Ok(())
                     }
@@ -509,6 +534,7 @@ impl NativeEditor {
         self.session.did_mutate()?;
         let entry = self.undo.pop_back().expect("checked history entry");
         self.selection = entry.selection_before.clone();
+        self.typing_format = NativeCharacterFormatting::default();
         self.redo.push(entry);
         Ok(self.outcome(true, true))
     }
@@ -524,6 +550,7 @@ impl NativeEditor {
         self.session.did_mutate()?;
         let entry = self.redo.pop().expect("checked history entry");
         self.selection = entry.selection_after.clone();
+        self.typing_format = NativeCharacterFormatting::default();
         self.undo.push_back(entry);
         Ok(self.outcome(true, true))
     }
@@ -731,6 +758,16 @@ impl NativeEditor {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn apply_replacement_with_format(
+        core: &mut DocumentCore,
+        selection: &NativeTextSelection,
+        text: &str,
+        formatting: &NativeCharacterFormatting,
+    ) -> Result<(), NativeHostError> {
+        Self::apply_replacement(core, selection, text)?;
+        format_inserted_text(core, selection.ordered().0, text, formatting)
     }
 
     pub(super) fn apply_replacement(

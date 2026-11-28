@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Test pending caret format through body typing and Korean composition in table cells."""
+
+import argparse
+
+from native_equation_contract import NativeWorker, caret
+
+
+def uniform(value):
+    return {"kind": "uniform", "value": value}
+
+
+def selection_at(position, start, end=None):
+    return {"anchor": {**position, "scalarOffset": start},
+            "focus": {**position, "scalarOffset": start if end is None else end}}
+
+
+def run(library):
+    with NativeWorker(library) as worker:
+        target = None
+        font_generation = 0
+
+        def call(op, **arguments):
+            request = {"op": op, **arguments}
+            if op not in {"new", "info", "cancelSave"}:
+                request["target"] = target
+            return worker.wait(worker.submit(request))
+
+        def accepted(op, **arguments):
+            reply = call(op, **arguments)
+            assert reply["ok"], reply
+            return reply
+
+        def new_document():
+            nonlocal target, font_generation
+            info = accepted("new", replace=target)["info"]
+            target = {name: info[name] for name in ("documentId", "revision")}
+            font_generation = info["fontGeneration"]
+            accepted("beginEdit", selection=caret(0))
+
+        def edit(op, **arguments):
+            outcome = accepted(op, **arguments)["outcome"]
+            target["revision"] = outcome["revision"]
+            return outcome
+
+        def command(command, **args):
+            return edit("executeCommand", command={"command": command, **args})
+
+        def set_format(**props):
+            original = accepted("info")["info"]
+            updated = command("formatCharacters", **props)
+            assert not updated["documentChanged"] and not updated["historyChanged"], updated
+            assert accepted("info")["info"] == original
+
+        def format_at(selection):
+            edit("setSelection", selection=selection)
+            return accepted("selectionFormatting", selection=selection,
+                            fontGeneration=font_generation)["formatting"]
+
+        def expect_context(text):
+            assert accepted("imeContext")["context"]["text"] == text
+
+        def save_and_verify(file_format, selection, expected):
+            prepared = accepted("prepareSave", format=file_format)
+            data = worker.copy_buffer(prepared)
+            accepted("cancelSave", documentId=target["documentId"], token=prepared["token"])
+            handle = worker.host.open_bytes(data)
+            try:
+                info = worker.host.request(handle, op="info")
+                worker.host.request(handle, op="beginEdit", expectedRevision=info["revision"],
+                                    selection=selection)
+                checked = worker.host.request(handle, op="selectionFormatting", selection=selection,
+                                              expectedRevision=info["revision"],
+                                              fontGeneration=info["fontGeneration"])["formatting"]
+                assert checked == expected, checked
+            finally:
+                worker.host.call("close", handle)
+
+        capabilities = worker.host.call("capabilities")
+        assert capabilities["characterTypingFormatting"]
+        new_document()
+        set_format(bold=True)
+        assert not accepted("info")["info"]["isDirty"]
+        assert format_at(caret(0))["bold"] == uniform(True)
+        assert not accepted("info")["info"]["canUndo"]
+
+        new_document()
+        edit("replace", text="앞😀뒤")
+        base = format_at(caret(0, 2))
+        set_format(fontName="Arial", fontSize=1650, textColor="#b00046", bold=True)
+        set_format(italic=True, underline=True, shadeColor="#FFF2A8")
+        applied = {**base, "fontNames": [uniform("Arial")] * 7,
+                   "fontSize": uniform(1650), "textColor": uniform("#b00046"),
+                   "shadeColor": uniform("#fff2a8"), "bold": uniform(True),
+                   "italic": uniform(True), "underline": uniform(True)}
+        assert format_at(caret(0, 2)) == applied
+        assert edit("replace", text="한")["selection"] == caret(0, 3)
+        assert format_at(caret(0, 3)) == applied
+        composed = edit("beginComposition")["compositionId"]
+        edit("updateComposition", compositionId=composed, text="ㄱ")
+        edit("updateComposition", compositionId=composed, text="글")
+        assert edit("commitComposition", compositionId=composed)["historyChanged"]
+        expect_context("앞😀한글뒤")
+        entered = selection_at(caret(0)["focus"], 2, 4)
+        for file_format in ("hwp", "hwpx"):
+            save_and_verify(file_format, entered, applied)
+        assert edit("undo")["selection"] == caret(0, 3)
+        expect_context("앞😀한뒤")
+        assert edit("redo")["selection"] == caret(0, 4)
+        assert format_at(entered) == applied
+        assert format_at(caret(0, 4)) == base
+        set_format(textColor="#abcd12")
+        command("moveLeft")
+        command("moveRight")
+        assert format_at(caret(0, 4)) == base
+
+        new_document()
+        cell = command("createTable", rows=1, columns=2)["selection"]["focus"]
+        if capabilities.get("createTableInCell"):
+            cell = command("createTable", rows=1, columns=1)["selection"]["focus"]
+        edit("replace", text="왼오")
+        starting_caret = selection_at(cell, 1)
+        base = format_at(starting_caret)
+        set_format(textColor="#531bd9", fontSize=1400, strikethrough=True)
+        applied = {**base, "textColor": uniform("#531bd9"), "fontSize": uniform(1400),
+                   "strikethrough": uniform(True)}
+
+        def replacement(start, end, text):
+            return {"range": {"start": start, "end": end}, "text": text}
+
+        def ime(kind, **arguments):
+            expected = accepted("imeEditContext")["context"]
+            return edit("applyImeEdit", expected=expected, edit={"kind": kind, **arguments})
+
+        composing = ime("commit", replacement=replacement(1, 1, ""),
+                        preedit={"replacement": replacement(1, 1, "ㅎ")})
+        assert not composing["historyChanged"]
+        assert ime("continue", replacement=replacement(1, 2, "하"))["compositionId"] == composing["compositionId"]
+        expect_context("왼하오")
+        composed = ime("commit", replacement=replacement(1, 2, "한"),
+                       preedit={"replacement": replacement(2, 2, "ㄱ")})
+        assert composed["historyChanged"] and composed["compositionId"] != composing["compositionId"]
+        expect_context("왼한ㄱ오")
+        assert edit("cancelComposition", compositionId=composed["compositionId"])["selection"] == selection_at(cell, 2)
+        expect_context("왼한오")
+        assert format_at(selection_at(cell, 2)) == applied
+        assert ime("commitBatch", replacements=[replacement(0, 1, "왼쪽"),
+                                                replacement(2, 2, "글")])["historyChanged"]
+        expect_context("왼쪽한글오")
+        assert format_at(selection_at(cell, 0, 2)) == base
+        entered = selection_at(cell, 2, 4)
+        assert format_at(entered) == applied
+        assert format_at(selection_at(cell, 4, 5)) == base
+        for file_format in ("hwp", "hwpx"):
+            save_and_verify(file_format, entered, applied)
+        edit("undo")
+        expect_context("왼한오")
+        edit("undo")
+        expect_context("왼오")
+        assert format_at(starting_caret) == base
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--library", required=True)
+    run(parser.parse_args().library)

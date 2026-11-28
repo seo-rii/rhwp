@@ -19,6 +19,7 @@ use crate::document_core::DocumentCore;
 use crate::error::HwpError;
 use crate::model::{
     color::opaque_rgb,
+    document::DocInfo,
     paragraph::Paragraph,
     style::{Alignment, CharShape, CharShapeMods, UnderlineType},
     ColorRef,
@@ -172,6 +173,49 @@ pub struct NativeCharacterFormatting {
     pub shade_color: Option<String>,
 }
 
+impl NativeCharacterFormatting {
+    fn merge(&mut self, newer: Self) {
+        self.bold = newer.bold.or(self.bold);
+        self.italic = newer.italic.or(self.italic);
+        self.underline = newer.underline.or(self.underline);
+        self.strikethrough = newer.strikethrough.or(self.strikethrough);
+        self.font_size = newer.font_size.or(self.font_size);
+        self.font_name = newer.font_name.or(self.font_name.take());
+        self.text_color = newer.text_color.or(self.text_color.take());
+        self.shade_color = newer.shade_color.or(self.shade_color.take());
+    }
+
+    fn overlay(&self, value: &mut NativeSelectionFormatting) {
+        fn apply<T>(change: Option<T>, value: &mut NativeFormattingValue<T>) {
+            if let Some(change) = change {
+                *value = NativeFormattingValue::Uniform(change);
+            }
+        }
+        apply(self.bold, &mut value.bold);
+        apply(self.italic, &mut value.italic);
+        apply(self.underline, &mut value.underline);
+        apply(self.strikethrough, &mut value.strikethrough);
+        apply(self.font_size, &mut value.font_size);
+        if let Some(name) = &self.font_name {
+            value.font_names =
+                std::array::from_fn(|_| NativeFormattingValue::Uniform(Some(name.clone())));
+        }
+        apply(self.text_color.clone().map(Some), &mut value.text_color);
+        apply(
+            self.shade_color.as_deref().map(|color| {
+                css_color_to_bgr(color)
+                    .and_then(highlight_color)
+                    .map(color_ref_to_css)
+            }),
+            &mut value.shade_color,
+        );
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "command",
@@ -245,8 +289,8 @@ pub enum NativeEditCommand {
         unit: NativeTextUnit,
         position: NativeTextPosition,
     },
-    /// Change at least one character property within a nonempty selection in one
-    /// plain paragraph. Font size is in HWPUNIT (100 units per point).
+    /// Format selected text in one plain paragraph, or set the next typing
+    /// format at a caret. Font size is in HWPUNIT (100 units per point).
     FormatCharacters(NativeCharacterFormatting),
     /// Align the paragraph that owns the selection. A collapsed caret is valid.
     SetParagraphAlignment {
@@ -576,7 +620,7 @@ impl NativeEditor {
             })?
             .alignment
             .into();
-        Ok(NativeSelectionFormatting {
+        let mut result = NativeSelectionFormatting {
             bold,
             italic,
             underline,
@@ -601,7 +645,11 @@ impl NativeEditor {
                 NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
             },
             alignment,
-        })
+        };
+        if start == end {
+            self.typing_format.overlay(&mut result);
+        }
+        Ok(result)
     }
 
     fn format_characters(
@@ -609,7 +657,7 @@ impl NativeEditor {
         revision: u64,
         mut formatting: NativeCharacterFormatting,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        if formatting == NativeCharacterFormatting::default() {
+        if formatting.is_empty() {
             return Err(NativeHostError::InvalidArgument(
                 "formatCharacters requires at least one character property".into(),
             ));
@@ -638,73 +686,37 @@ impl NativeEditor {
                 *name = trimmed.to_owned();
             }
         }
-        let requested_family = formatting.font_name.as_deref().map(str::to_lowercase);
-        let parse_color = |value: Option<&str>, property| {
-            value
-                .map(|value| {
-                    if value.bytes().skip(1).all(|byte| byte.is_ascii_hexdigit()) {
-                        if let Some(color) = css_color_to_bgr(value) {
-                            return Ok(color);
-                        }
-                    }
-                    Err(NativeHostError::InvalidArgument(format!(
+        for (value, property) in [
+            (&mut formatting.text_color, "textColor"),
+            (&mut formatting.shade_color, "shadeColor"),
+        ] {
+            if let Some(value) = value {
+                if !value.bytes().skip(1).all(|byte| byte.is_ascii_hexdigit())
+                    || css_color_to_bgr(value).is_none()
+                {
+                    return Err(NativeHostError::InvalidArgument(format!(
                         "{property} must be #RRGGBB"
-                    )))
-                })
-                .transpose()
-        };
-        let text_color = parse_color(formatting.text_color.as_deref(), "textColor")?;
-        let shade_color = parse_color(formatting.shade_color.as_deref(), "shadeColor")?;
-        let mods = CharShapeMods {
-            bold: formatting.bold,
-            italic: formatting.italic,
-            underline: formatting.underline,
-            strikethrough: formatting.strikethrough,
-            base_size: formatting.font_size,
-            text_color,
-            ..Default::default()
-        };
+                    )));
+                }
+                value.make_ascii_lowercase();
+            }
+        }
         let paragraph = self.formatting_paragraph()?;
         let (start, end) = self.selection().ordered();
         let range = start.scalar_offset as usize..end.scalar_offset as usize;
         if range.is_empty() {
-            return Err(NativeHostError::InvalidArgument(
-                "formatCharacters requires a nonempty text selection".into(),
-            ));
-        }
-        let doc_info = &self.session().document().document().doc_info;
-        let ids = paragraph.char_shape_ids_in_range(range.start, range.end);
-        if ids.is_empty() {
-            return Err(NativeHostError::InvalidArgument(
-                "invalid character format range".into(),
-            ));
-        }
-        let mut changes_style = false;
-        for id in ids {
-            let shape = doc_info.char_shapes.get(id as usize).ok_or_else(|| {
-                NativeHostError::InvalidArgument("unknown character shape in selection".into())
-            })?;
-            changes_style |= mods.apply_to(shape) != *shape
-                || shade_color.is_some_and(|color| {
-                    highlight_color(shape.shade_color) != highlight_color(color)
-                })
-                || requested_family.as_deref().is_some_and(|requested| {
-                    (0..7).any(|language| {
-                        doc_info
-                            .font_faces
-                            .get(language)
-                            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
-                            .is_none_or(|font| font.name.to_lowercase() != requested)
-                    })
-                });
-        }
-        if !changes_style {
+            self.typing_format.merge(formatting);
             return Ok(self.outcome(false, false));
         }
-        let properties = serde_json::to_string(&formatting).map_err(|error| {
-            NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
-        })?;
-        self.apply_format(revision, Some(range), &properties)
+        let doc_info = &self.session().document().document().doc_info;
+        if !changes_character_runs(paragraph, doc_info, &range, &formatting)? {
+            return Ok(self.outcome(false, false));
+        }
+        let selection = self.selection().clone();
+        self.edit_transaction(revision, |core| {
+            apply_character_runs(core, &selection.focus, range, &formatting)?;
+            Ok(selection)
+        })
     }
 
     fn set_paragraph_alignment(
@@ -723,42 +735,18 @@ impl NativeEditor {
             return Ok(self.outcome(false, false));
         }
         let properties = serde_json::json!({"alignment": alignment});
-        self.apply_format(revision, None, &properties.to_string())
-    }
-
-    fn apply_format(
-        &mut self,
-        revision: u64,
-        characters: Option<Range<usize>>,
-        properties: &str,
-    ) -> Result<NativeEditOutcome, NativeHostError> {
         let selection = self.selection().clone();
         let position = &selection.focus;
         let section = position.section as usize;
         let paragraph = position.paragraph as usize;
         let path = legacy_cell_path(&position.cell_path);
-        self.edit_transaction(revision, move |core| {
-            match (path.is_empty(), characters) {
-                (true, Some(range)) => core.apply_char_format_native(
-                    section,
-                    paragraph,
-                    range.start,
-                    range.end,
-                    properties,
-                ),
-                (false, Some(range)) => core.apply_char_format_in_cell_by_path(
-                    section,
-                    paragraph,
-                    &path,
-                    range.start,
-                    range.end,
-                    properties,
-                ),
-                (true, None) => core.apply_para_format_native(section, paragraph, properties),
-                (false, None) => {
-                    core.apply_para_format_in_cell_by_path(section, paragraph, &path, properties)
-                }
-            }?;
+        let properties = properties.to_string();
+        self.edit_transaction(revision, |core| {
+            if path.is_empty() {
+                core.apply_para_format_native(section, paragraph, &properties)?;
+            } else {
+                core.apply_para_format_in_cell_by_path(section, paragraph, &path, &properties)?;
+            }
             Ok(selection)
         })
     }
@@ -1145,6 +1133,98 @@ fn split_at_position(
             offset,
             None,
         )?;
+    }
+    Ok(())
+}
+
+fn changes_character_runs(
+    paragraph: &Paragraph,
+    doc_info: &DocInfo,
+    range: &Range<usize>,
+    formatting: &NativeCharacterFormatting,
+) -> Result<bool, NativeHostError> {
+    let ids = paragraph.char_shape_ids_in_range(range.start, range.end);
+    if ids.is_empty() {
+        return Err(NativeHostError::InvalidArgument(
+            "invalid character format range".into(),
+        ));
+    }
+    let requested_family = formatting.font_name.as_deref().map(str::to_lowercase);
+    let shade_color = formatting.shade_color.as_deref().and_then(css_color_to_bgr);
+    let mods = CharShapeMods {
+        bold: formatting.bold,
+        italic: formatting.italic,
+        underline: formatting.underline,
+        strikethrough: formatting.strikethrough,
+        base_size: formatting.font_size,
+        text_color: formatting.text_color.as_deref().and_then(css_color_to_bgr),
+        ..Default::default()
+    };
+    let mut changes_style = false;
+    for id in ids {
+        let shape = doc_info.char_shapes.get(id as usize).ok_or_else(|| {
+            NativeHostError::InvalidArgument("unknown character shape in selection".into())
+        })?;
+        changes_style |= mods.apply_to(shape) != *shape
+            || shade_color
+                .is_some_and(|color| highlight_color(shape.shade_color) != highlight_color(color))
+            || requested_family.as_deref().is_some_and(|requested| {
+                (0..7).any(|language| {
+                    doc_info
+                        .font_faces
+                        .get(language)
+                        .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
+                        .is_none_or(|font| font.name.to_lowercase() != requested)
+                })
+            });
+    }
+    Ok(changes_style)
+}
+
+fn apply_character_runs(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+    range: Range<usize>,
+    formatting: &NativeCharacterFormatting,
+) -> Result<(), NativeHostError> {
+    let properties = serde_json::to_string(formatting).map_err(|error| {
+        NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
+    })?;
+    let section = position.section as usize;
+    let paragraph = position.paragraph as usize;
+    if position.cell_path.is_empty() {
+        core.apply_char_format_native(section, paragraph, range.start, range.end, &properties)?;
+    } else {
+        core.apply_char_format_in_cell_by_path(
+            section,
+            paragraph,
+            &legacy_cell_path(&position.cell_path),
+            range.start,
+            range.end,
+            &properties,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn format_inserted_text(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+    text: &str,
+    formatting: &NativeCharacterFormatting,
+) -> Result<(), NativeHostError> {
+    if text.is_empty() || formatting.is_empty() {
+        return Ok(());
+    }
+    let start = position.scalar_offset as usize;
+    let end = start.checked_add(text.chars().count()).ok_or_else(|| {
+        NativeHostError::LimitExceeded("inserted text exceeds the scalar address range".into())
+    })?;
+    let range = start..end;
+    let paragraph = core.native_text_paragraph(position)?;
+    let doc_info = &core.document().doc_info;
+    if changes_character_runs(paragraph, doc_info, &range, formatting)? {
+        apply_character_runs(core, position, range, formatting)?;
     }
     Ok(())
 }

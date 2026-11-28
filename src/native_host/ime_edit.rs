@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use super::{Composition, HistoryEntry, NativeEditOutcome, NativeEditor};
 use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
 use crate::native_host::accessibility::{native_scalar_to_utf16, native_utf16_to_scalar};
-use crate::native_host::commands::{NativeImeContext, NATIVE_IME_CONTEXT_SCALARS};
+use crate::native_host::commands::{
+    NativeCharacterFormatting, NativeImeContext, NATIVE_IME_CONTEXT_SCALARS,
+};
 use crate::native_host::NativeHostError;
 use crate::DocumentCore;
 
@@ -260,18 +262,34 @@ impl NativeEditor {
         let selection = plan_selection(expected, &result, selection, default_caret)?;
         self.check_next_ime_window(expected, &result, &selection, None)?;
         if planned.is_empty() {
-            self.selection = selection;
+            self.adopt_non_typing_selection(selection);
             return Ok(self.outcome(false, false));
         }
 
-        self.edit_transaction(expected.revision, |core| {
+        let formatting = self.typing_format.clone();
+        let caret = &expected.selection.focus;
+        let typed_here = planned
+            .iter()
+            .any(|(range, _)| contains_caret(range, caret));
+        let no_format = NativeCharacterFormatting::default();
+        let outcome = self.edit_transaction(expected.revision, |core| {
             // Each range refers to the original context. Apply from right to
-            // left so earlier scalar offsets remain valid.
+            // left so earlier scalar offsets remain valid. Surrounding-text
+            // corrections away from the caret keep their own formatting.
             for (range, text) in planned.into_iter().rev() {
-                Self::apply_replacement(core, &range, text)?;
+                let style = if contains_caret(&range, caret) {
+                    &formatting
+                } else {
+                    &no_format
+                };
+                Self::apply_replacement_with_format(core, &range, text, style)?;
             }
             Ok(selection)
-        })
+        })?;
+        if typed_here {
+            self.typing_format = formatting;
+        }
+        Ok(outcome)
     }
 
     fn continue_ime_edit(
@@ -311,13 +329,14 @@ impl NativeEditor {
             .expect("validated composition context");
         let baseline = composition.before;
         let range = composition.replacement_range.clone();
+        let formatting = composition.typing_format.clone();
         let changed = preview != composition.original_text;
         let mutation = replacement.changed;
         let (_, rollback) = self.ime_transaction(usize::from(mutation), mutation, |core, _| {
             if mutation {
                 core.restore_snapshot_native(baseline)?;
                 if changed {
-                    Self::apply_replacement(core, &range, &preview)?;
+                    Self::apply_replacement_with_format(core, &range, &preview, &formatting)?;
                 }
             }
             Ok(())
@@ -411,18 +430,46 @@ impl NativeEditor {
             .as_ref()
             .map(|value| value.selection_before.clone())
             .unwrap_or_else(|| self.selection.clone());
+        let typed_here = contains_caret(&committed.range, &expected.selection.focus);
+        let next_preedit_here = preview
+            .as_ref()
+            .is_some_and(|preview| contains_caret(&preview.range, &committed_selection.focus));
+        let no_format = NativeCharacterFormatting::default();
+        let committed_format = if typed_here {
+            self.composition.as_ref().map_or_else(
+                || self.typing_format.clone(),
+                |composition| composition.typing_format.clone(),
+            )
+        } else {
+            no_format.clone()
+        };
+        let preview_format = if next_preedit_here {
+            self.typing_format.clone()
+        } else {
+            no_format
+        };
         let ((after, preview_before), rollback) =
             self.ime_transaction(slots, mutation, |core, allocated| {
                 if restore_baseline {
                     core.restore_snapshot_native(old_before.expect("restoring composition"))?;
                 } else if committed.changed {
-                    Self::apply_replacement(core, &committed.range, &replacement.text)?;
+                    Self::apply_replacement_with_format(
+                        core,
+                        &committed.range,
+                        &replacement.text,
+                        &committed_format,
+                    )?;
                 }
                 let after = history_changed.then(|| retain_snapshot(core, allocated));
                 let preview_before = preview.as_ref().map(|_| retain_snapshot(core, allocated));
                 if let Some(preview) = &preview {
                     if preview.changed {
-                        Self::apply_replacement(core, &preview.range, &preview.text)?;
+                        Self::apply_replacement_with_format(
+                            core,
+                            &preview.range,
+                            &preview.text,
+                            &preview_format,
+                        )?;
                     }
                 }
                 Ok((after, preview_before))
@@ -444,7 +491,11 @@ impl NativeEditor {
                 self.session.core.discard_snapshot_native(rollback);
             }
         }
-        self.selection = committed_selection.clone();
+        if typed_here || next_preedit_here {
+            self.selection = committed_selection.clone();
+        } else {
+            self.adopt_non_typing_selection(committed_selection.clone());
+        }
         if let Some(preview) = preview {
             self.composition = Some(Composition {
                 id: self.next_composition_id,
@@ -454,6 +505,7 @@ impl NativeEditor {
                 original_text: preview.original,
                 preview_text: Some(preview.text),
                 changed: preview.changed,
+                typing_format: preview_format,
             });
             self.next_composition_id = next_id.expect("new composition identifier");
             self.selection = preview.selection;
@@ -542,6 +594,12 @@ fn retain_snapshot(core: &mut DocumentCore, allocated: &mut Vec<u32>) -> u32 {
 
 fn same_text_address(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
     a.section == b.section && a.paragraph == b.paragraph && a.cell_path == b.cell_path
+}
+
+fn contains_caret(range: &NativeTextSelection, caret: &NativeTextPosition) -> bool {
+    let (start, end) = range.ordered();
+    same_text_address(start, caret)
+        && (start.scalar_offset..=end.scalar_offset).contains(&caret.scalar_offset)
 }
 
 fn same_paragraph(selection: &NativeTextSelection) -> Result<(), NativeHostError> {
