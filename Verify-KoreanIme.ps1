@@ -23,7 +23,7 @@ $result = [ordered] @{
     lastCheck = 'interactive Windows PowerShell prerequisites'
     windowsReferencePassed = $false
     koreanIMETested = $false
-    nestedCell = [ordered] @{ status = 'not-requested' }
+    nestedCell = [ordered] @{ status = $(if ($CellFixture) { 'not-reached' } else { 'not-requested' }) }
 }
 $originalLanguages = $null
 $originalDefault = ''
@@ -158,6 +158,22 @@ function Test-WindowsKoreanReference {
     }
 }
 
+function Set-RhwpInitialHangulMode($app) {
+    if ($result.referenceRightAltSent -ne $true) { return $false }
+
+    # The hosted runner started in Latin in both controls. The WinForms toggle
+    # does not carry over to the new WinUI edit control on that runner.
+    if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
+        throw 'The native editor lost keyboard focus before changing IME mode.'
+    }
+    Send-KoreanKeys $app.MainWindowHandle @(0xA5) # Physical Right Alt
+    Start-Sleep -Milliseconds 235
+    $null = Wait-RhwpState $app 'native editor retains focus after Hangul mode toggle' {
+        Test-RhwpFocus $app 'DirectEditorInput'
+    } 3
+    return $true
+}
+
 function Find-NestedCellTarget($window, [string] $label) {
     $canvas = Find-RhwpId $window 'DocumentCanvas'
     if (-not $canvas) { return }
@@ -263,6 +279,8 @@ try {
     }
     $null = Wait-RhwpState $app 'native editor input still focused' { Test-RhwpFocus $app 'DirectEditorInput' }
 
+    $result.lastCheck = 'set the native document IME mode for the new editor control'
+    $result.editorRightAltSent = Set-RhwpInitialHangulMode $app
     $result.lastCheck = 'two consecutive physical Dubeolsik phrases commit in the native document'
     Send-KoreanPhrase $app.MainWindowHandle $noPump
     Send-KoreanPhrase $app.MainWindowHandle $noPump
@@ -326,9 +344,11 @@ try {
         }
         $null = Wait-RhwpState $app 'nested cell still focused after profile selection' { Test-RhwpFocus $app 'DirectEditorInput' }
 
-        $result.lastCheck = 'two consecutive Dubeolsik phrases commit before original text in the same nested cell'
+        $result.lastCheck = 'set IME mode in the focused nested-cell editor'
         Send-KoreanKeys $app.MainWindowHandle @(0x24) # Home
         Start-Sleep -Milliseconds 140
+        $result.nestedCell.editorRightAltSent = Set-RhwpInitialHangulMode $app
+        $result.lastCheck = 'two consecutive Dubeolsik phrases commit before original text in the same nested cell'
         Send-KoreanPhrase $app.MainWindowHandle $noPump
         Send-KoreanPhrase $app.MainWindowHandle $noPump
         try {

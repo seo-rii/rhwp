@@ -68,10 +68,11 @@ function Find-VisibleNestedParagraph($window, [string] $label) {
     $canvas = Find-RhwpId $window 'DocumentCanvas'
     if (-not $canvas) { return }
 
+    $clip = [System.Windows.Rect]::Intersect($canvas.Current.BoundingRectangle, $window.Current.BoundingRectangle)
     $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     foreach ($candidate in (Find-RhwpClass $canvas 'DocumentParagraph')) {
-        if ($candidate.Current.Name -cne $label -or $candidate.Current.IsOffscreen) { continue }
-        $rect = $candidate.Current.BoundingRectangle
+        if ($candidate.Current.Name -cne $label) { continue }
+        $rect = [System.Windows.Rect]::Intersect($candidate.Current.BoundingRectangle, $clip)
         if ($rect.IsEmpty -or $rect.Width -lt 6 -or $rect.Height -lt 6) { continue }
 
         $depth = 0
@@ -80,14 +81,33 @@ function Find-VisibleNestedParagraph($window, [string] $label) {
             if ($ancestor.Current.ClassName -eq 'DocumentCell') { $depth++ }
             $ancestor = $walker.GetParent($ancestor)
         }
-        if ($depth -ge 2) {
-            return [PSCustomObject] @{
-                Depth = $depth
-                X = [int]($rect.Left + [Math]::Min(3, $rect.Width / 4))
-                Y = [int]($rect.Top + $rect.Height / 2)
+        return [PSCustomObject] @{
+            AutomationDepth = $depth
+            AutomationId = $candidate.Current.AutomationId
+            X = [int]($rect.Left + [Math]::Min(3, $rect.Width / 4))
+            Y = [int]($rect.Top + $rect.Height / 2)
+        }
+    }
+}
+
+function Assert-NestedFixtureLabel([string] $path, [string] $label) {
+    # WinUI's ControlViewWalker is allowed to omit grouping peers. Prove the
+    # selected paragraph really belongs to a nested cell from the exact HWPX.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $doc = [System.IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $reader = [IO.StreamReader]::new($doc.GetEntry('Contents/section0.xml').Open())
+        try { [xml]$section = $reader.ReadToEnd() }
+        finally { $reader.Dispose() }
+        $nodes = @($section.SelectNodes("//*[local-name()='t']") | Where-Object InnerText -CEQ $label)
+        if ($nodes.Count -ne 2) { throw 'The HWPX fixture does not have exactly two known nested-cell labels.' }
+        foreach ($node in $nodes) {
+            if ($node.SelectNodes("ancestor::*[local-name()='tc']").Count -ne 2) {
+                throw 'A matching HWPX label is outside the expected second-level table cell.'
             }
         }
     }
+    finally { $doc.Dispose() }
 }
 
 function Confirm-Paragraph($app, [string] $text) {
@@ -196,16 +216,45 @@ try {
         $cellCopy = Join-Path $scratch 'nested-cell-keys.hwpx'
         Copy-Item -LiteralPath $hwpx -Destination $cellCopy
         $label = '생년월일'
+        Assert-NestedFixtureLabel $cellCopy $label
+        $result.nestedCell.fixtureTableDepth = 2
         $result.lastCheck = 'select a visible paragraph inside the nested HWPX table'
         $app = Start-RhwpProbe $exe $cellCopy
-        $window = Wait-RhwpState $app $result.lastCheck {
+        $window = Wait-RhwpState $app 'the nested HWPX page is rendered' {
             param($window)
-            $app.MainWindowTitle.Contains('nested-cell-keys.hwpx') -and (Find-VisibleNestedParagraph $window $label)
-        } 90
-        $point = Find-VisibleNestedParagraph $window $label
-        $result.nestedCell.label = $label
-        $result.nestedCell.depth = $point.Depth
+            $status = Find-RhwpId $window 'DocumentStatus'
+            return $app.MainWindowTitle.Contains('nested-cell-keys.hwpx') -and $status -and
+                [string]::IsNullOrEmpty($status.Current.Name) -and (Find-RhwpViewportPoint $window)
+        } 30
         Set-RhwpForeground $app
+        $point = $null
+        for ($wheel = 0; $wheel -le 20; $wheel++) {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $point = Find-VisibleNestedParagraph $window $label
+            if ($point) { break }
+            Assert-RhwpForeground $app
+            $viewport = Find-RhwpViewportPoint $window
+            if (-not $viewport) { break }
+            [RhwpAcceptanceInput]::Wheel($viewport.X, $viewport.Y, $app.Id, -120)
+            Start-Sleep -Milliseconds 180
+        }
+        if (-not $point) {
+            $canvas = Find-RhwpId $window 'DocumentCanvas'
+            $result.nestedCell.automationParagraphs = @((Find-RhwpClass $canvas 'DocumentParagraph') |
+                Select-Object -First 30 | ForEach-Object {
+                    [PSCustomObject]@{
+                        Name = $_.Current.Name
+                        Bounds = $_.Current.BoundingRectangle.ToString()
+                        Id = $_.Current.AutomationId
+                        IsOffscreen = $_.Current.IsOffscreen
+                    }
+                })
+            throw 'The nested HWPX fixture label is absent from the reachable Windows viewport.'
+        }
+        $result.nestedCell.label = $label
+        $result.nestedCell.automationDepth = $point.AutomationDepth
+        $result.nestedCell.automationId = $point.AutomationId
+        $result.nestedCell.wheelNotchesToTarget = $wheel
         Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
         $null = Wait-RhwpState $app 'nested cell native input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
