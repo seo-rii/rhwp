@@ -158,11 +158,7 @@ function Test-WindowsKoreanReference {
     }
 }
 
-function Set-RhwpInitialHangulMode($app) {
-    if ($result.referenceRightAltSent -ne $true) { return $false }
-
-    # The hosted runner started in Latin in both controls. The WinForms toggle
-    # does not carry over to the new WinUI edit control on that runner.
+function Send-RhwpHangulToggle($app) {
     if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
         throw 'The native editor lost keyboard focus before changing IME mode.'
     }
@@ -171,33 +167,170 @@ function Set-RhwpInitialHangulMode($app) {
     $null = Wait-RhwpState $app 'native editor retains focus after Hangul mode toggle' {
         Test-RhwpFocus $app 'DirectEditorInput'
     } 3
-    return $true
+}
+
+function Read-RhwpTypingText($window, [string] $paragraphId) {
+    if (-not $paragraphId) {
+        Read-RhwpParagraphs $window
+        return
+    }
+    $canvas = Find-RhwpId $window 'DocumentCanvas'
+    if (-not $canvas) { return }
+    $address = $paragraphId -creplace '^paragraph:r[0-9]+:', 'paragraph:'
+    foreach ($paragraph in (Find-RhwpClass $canvas 'DocumentParagraph')) {
+        $candidate = $paragraph.Current.AutomationId -creplace '^paragraph:r[0-9]+:', 'paragraph:'
+        if ($candidate -ceq $address) { $paragraph.Current.Name }
+    }
+}
+
+function Get-RhwpTypingText($app, [string] $paragraphId) {
+    $app.Refresh()
+    if (-not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        Read-RhwpTypingText $window $paragraphId
+    }
+}
+
+function Confirm-RhwpKoreanTyping($app, $record, [string] $expected, [string] $originalText, [string] $paragraphId) {
+    $latin = ('gksrmf gksrmf ' + $originalText).TrimEnd()
+    $record.expectedText = $expected
+    $record.editorRightAltSent = $false
+    if ($result.referenceRightAltSent -eq $true) {
+        # Windows started in Latin in both controls on the hosted runner.
+        Send-RhwpHangulToggle $app
+        $record.editorRightAltSent = $true
+    }
+
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
+            throw 'The document input does not own keyboard focus before IME typing.'
+        }
+        Send-KoreanPhrase $app.MainWindowHandle $noPump
+        Send-KoreanPhrase $app.MainWindowHandle $noPump
+
+        try {
+            $null = Wait-RhwpState $app 'exact Hangul or known Latin scan-code text in the native paragraph' {
+                param($window)
+                if (-not $app.MainWindowTitle.Contains(' * ')) { return $false }
+                $observed = @(Read-RhwpTypingText $window $paragraphId | ForEach-Object { $_.TrimEnd() })
+                return $observed -ccontains $expected -or $observed -ccontains $latin
+            } 15
+        }
+        finally {
+            $record.observedParagraphs = @(Get-RhwpTypingText $app $paragraphId)
+        }
+        $normalized = @($record.observedParagraphs | ForEach-Object { $_.TrimEnd() })
+        if ($normalized -ccontains $expected) {
+            $record.committedText = $expected
+            return
+        }
+        if ($attempt -ne 1 -or -not $ProvisionRunnerKorean -or $normalized -cnotcontains $latin) {
+            throw 'The native paragraph did not commit the exact Korean text after physical input.'
+        }
+
+        # Remove only the exact ASCII prefix that this probe just inserted.
+        # In a blank document, require the trailing space too before erasing.
+        $ascii = 'gksrmf gksrmf '
+        $rawLatin = $ascii + $originalText
+        if ($record.observedParagraphs -cnotcontains $rawLatin) {
+            throw 'The raw Latin trial differed from the exact scratch text. Retry was withheld.'
+        }
+        $record.firstLatinAttempt = $rawLatin
+        $record.retryRemovedCharacters = $ascii.Length
+        if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
+            throw 'The native editor lost keyboard focus before Latin trial cleanup.'
+        }
+        for ($character = 0; $character -lt $ascii.Length; $character++) {
+            Send-KoreanKeys $app.MainWindowHandle @(0x08) # Backspace
+            Start-Sleep -Milliseconds 85
+        }
+        $null = Wait-RhwpState $app 'restore exact original text before Korean IME retry' {
+            param($window)
+            $restored = @(Read-RhwpTypingText $window $paragraphId)
+            if ($paragraphId) { return $restored.Count -eq 1 -and $restored[0] -ceq $originalText }
+            return $restored.Count -eq 1 -and $restored[0] -ceq '빈 문단'
+        } 8
+        $record.restoredBeforeRetry = $true
+        Send-RhwpHangulToggle $app
+        $record.retryRightAltSent = $true
+    }
+}
+
+function Get-NestedFixtureDepths([string] $path, [string] $label) {
+    Add-Type -AssemblyName 'System.IO.Compression'
+    Add-Type -AssemblyName 'System.IO.Compression.FileSystem'
+    $zip = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $section = $zip.GetEntry('Contents/section0.xml')
+        if (-not $section -or $section.Length -gt 4000000) { throw 'The HWPX fixture section is absent or too large.' }
+        $settings = [System.Xml.XmlReaderSettings]::new()
+        $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $settings.MaxCharactersInDocument = 4000000
+        $stream = $section.Open()
+        try {
+            $reader = [System.Xml.XmlReader]::Create($stream, $settings)
+            try {
+                $xml = [System.Xml.XmlDocument]::new()
+                $xml.Load($reader)
+                foreach ($text in $xml.SelectNodes("//*[local-name()='t']")) {
+                    if ($text.InnerText -ceq $label) {
+                        $text.SelectNodes("ancestor::*[local-name()='tc']").Count
+                    }
+                }
+            }
+            finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+    finally { $zip.Dispose() }
 }
 
 function Find-NestedCellTarget($window, [string] $label) {
     $canvas = Find-RhwpId $window 'DocumentCanvas'
-    if (-not $canvas) { return }
+    $viewport = Find-RhwpId $window 'DocumentViewport'
+    if (-not $canvas -or -not $viewport) { return }
 
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $bounds = $viewport.Current.BoundingRectangle
     foreach ($candidate in (Find-RhwpClass $canvas 'DocumentParagraph')) {
         if ($candidate.Current.Name -cne $label -or $candidate.Current.IsOffscreen) { continue }
         $rect = $candidate.Current.BoundingRectangle
-        if ($rect.IsEmpty -or $rect.Width -lt 6 -or $rect.Height -lt 6) { continue }
-
-        $depth = 0
-        $ancestor = $walker.GetParent($candidate)
-        while ($ancestor -and $ancestor.Current.AutomationId -ne 'DocumentCanvas') {
-            if ($ancestor.Current.ClassName -eq 'DocumentCell') { $depth++ }
-            $ancestor = $walker.GetParent($ancestor)
-        }
-        if ($depth -ge 2) {
+        $left = [Math]::Max($rect.Left, $bounds.Left + 4)
+        $right = [Math]::Min($rect.Right, $bounds.Right - 18)
+        $top = [Math]::Max($rect.Top, $bounds.Top + 4)
+        $bottom = [Math]::Min($rect.Bottom, $bounds.Bottom - 6)
+        if ($rect.IsEmpty -or $right - $left -lt 6 -or $bottom - $top -lt 6) { continue }
+        $id = $candidate.Current.AutomationId
+        if ($id) {
             return [PSCustomObject]@{
-                Depth = $depth
-                X = [int]($rect.Left + [Math]::Min(3, $rect.Width / 4))
-                Y = [int]($rect.Top + $rect.Height / 2)
+                AutomationId = $id
+                X = [int]($left + [Math]::Min(3, ($right - $left) / 4))
+                Y = [int](($top + $bottom) / 2)
             }
         }
     }
+}
+
+function Find-VisibleFixtureLabel($app, $window, [string] $label, $record) {
+    $record.wheelNotches = 0
+    for ($step = 0; $step -le 16; $step++) {
+        Assert-RhwpForeground $app
+        $target = Find-NestedCellTarget $window $label
+        if ($target) { return $target }
+        if ($step -eq 16) { break }
+
+        $viewport = Find-RhwpId $window 'DocumentViewport'
+        $bounds = $viewport.Current.BoundingRectangle
+        if ($bounds.IsEmpty -or $bounds.Width -lt 45 -or $bounds.Height -lt 45) {
+            throw 'The document viewport lacks a guarded wheel target.'
+        }
+        [RhwpAcceptanceInput]::Wheel([int]($bounds.Left + $bounds.Width / 2),
+            [int]($bounds.Top + $bounds.Height / 2), $app.Id, -120)
+        $record.wheelNotches++
+        Start-Sleep -Milliseconds 190
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    }
+    $record.visibleParagraphs = @(Read-RhwpParagraphs $window)
+    throw 'No visible exact nested-cell label was available inside the document viewport.'
 }
 
 try {
@@ -279,29 +412,8 @@ try {
     }
     $null = Wait-RhwpState $app 'native editor input still focused' { Test-RhwpFocus $app 'DirectEditorInput' }
 
-    $result.lastCheck = 'set the native document IME mode for the new editor control'
-    $result.editorRightAltSent = Set-RhwpInitialHangulMode $app
     $result.lastCheck = 'two consecutive physical Dubeolsik phrases commit in the native document'
-    Send-KoreanPhrase $app.MainWindowHandle $noPump
-    Send-KoreanPhrase $app.MainWindowHandle $noPump
-    try {
-        $window = Wait-RhwpState $app $result.lastCheck {
-            param($window)
-            $app.MainWindowTitle.Contains(' * ') -and
-                @(Read-RhwpParagraphs $window | ForEach-Object { $_.TrimEnd() }) -ccontains '한글 한글'
-        } 15
-        $result.observedParagraphs = @(Read-RhwpParagraphs $window)
-    }
-    catch {
-        $app.Refresh()
-        if (-not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
-            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-            $result.observedParagraphs = @(Read-RhwpParagraphs $window)
-        }
-        throw
-    }
-
-    $result.committedText = '한글 한글'
+    Confirm-RhwpKoreanTyping $app $result '한글 한글' '' ''
     $result.koreanIMETested = $true
 
     if ($CellFixture) {
@@ -319,18 +431,28 @@ try {
         $label = '생년월일'
         $expected = '한글 한글 ' + $label
         $result.nestedCell.originalText = $label
-        $result.nestedCell.expectedText = $expected
+        $result.lastCheck = 'prove that all occurrences of the target label are in nested HWPX XML cells'
+        $depths = @(Get-NestedFixtureDepths $fixtureCopy $label)
+        $result.nestedCell.xmlCellDepths = $depths
+        if ($depths.Count -eq 0 -or @($depths | Where-Object { $_ -lt 2 }).Count -ne 0) {
+            throw 'The fixture does not identify the exact label exclusively inside nested cells.'
+        }
         $app = Start-RhwpProbe $exe $fixtureCopy
 
-        $result.lastCheck = 'find the editable paragraph in a visible nested cell'
+        $result.lastCheck = 'open and paint the nested-cell HWPX'
         $window = Wait-RhwpState $app $result.lastCheck {
             param($window)
+            $status = Find-RhwpId $window 'DocumentStatus'
             $app.MainWindowTitle.Contains([IO.Path]::GetFileName($fixtureCopy)) -and
-                (Find-NestedCellTarget $window $label)
+                (-not $status -or [string]::IsNullOrWhiteSpace($status.Current.Name)) -and
+                (Find-RhwpId $window 'DocumentViewport') -and
+                (Find-RhwpId $window 'DocumentCanvas')
         } 60
-        $point = Find-NestedCellTarget $window $label
-        $result.nestedCell.depth = $point.Depth
         Set-RhwpForeground $app
+        $result.lastCheck = 'find the exact nested-cell label in the visible document area'
+        $point = Find-VisibleFixtureLabel $app $window $label $result.nestedCell
+        $result.nestedCell.paragraphAutomationId = $point.AutomationId
+        $result.nestedCell.clickCoordinates = @($point.X, $point.Y)
         Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
         $null = Wait-RhwpState $app 'nested cell native editor input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
@@ -344,27 +466,10 @@ try {
         }
         $null = Wait-RhwpState $app 'nested cell still focused after profile selection' { Test-RhwpFocus $app 'DirectEditorInput' }
 
-        $result.lastCheck = 'set IME mode in the focused nested-cell editor'
+        $result.lastCheck = 'two consecutive Dubeolsik phrases commit before original text in the same nested cell'
         Send-KoreanKeys $app.MainWindowHandle @(0x24) # Home
         Start-Sleep -Milliseconds 140
-        $result.nestedCell.editorRightAltSent = Set-RhwpInitialHangulMode $app
-        $result.lastCheck = 'two consecutive Dubeolsik phrases commit before original text in the same nested cell'
-        Send-KoreanPhrase $app.MainWindowHandle $noPump
-        Send-KoreanPhrase $app.MainWindowHandle $noPump
-        try {
-            $window = Wait-RhwpState $app $result.lastCheck {
-                param($window)
-                $app.MainWindowTitle.Contains(' * ') -and (Find-NestedCellTarget $window $expected)
-            } 15
-        }
-        finally {
-            $app.Refresh()
-            if (-not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
-                $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-                $result.nestedCell.observedParagraphs = @(Read-RhwpParagraphs $window)
-            }
-        }
-        $result.nestedCell.committedText = $expected
+        Confirm-RhwpKoreanTyping $app $result.nestedCell $expected $label $point.AutomationId
         $result.nestedCell.status = 'passed'
     }
     $result.status = 'passed'
