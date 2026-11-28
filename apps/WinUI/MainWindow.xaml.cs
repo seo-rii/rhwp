@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnOpenClicked(object sender, RoutedEventArgs args)
     {
+        await SettleDirectInputAsync();
         if (!DocumentActionsAvailable)
             return;
 
@@ -192,9 +193,6 @@ public sealed partial class MainWindow : Window
 
     private async void OnCloseClicked(object sender, RoutedEventArgs args)
     {
-        if (!DocumentActionsAvailable)
-            return;
-
         UnsavedDecision decision = await ResolveUnsavedChangesAsync();
         if (decision == UnsavedDecision.Cancel)
             return;

@@ -16,14 +16,15 @@ public sealed partial class MainWindow
     private bool? replaceAllAvailable;
     private (DocumentTarget Target, ulong FontGeneration, SearchRectangle[] Rectangles)? searchHighlight;
 
-    private void OnFindClicked(object sender, RoutedEventArgs args) => ShowSearchPanel(replace: false);
-    private void OnFindReplaceClicked(object sender, RoutedEventArgs args) => ShowSearchPanel(replace: true);
+    private async void OnFindClicked(object sender, RoutedEventArgs args) => await ShowSearchPanelAsync(replace: false);
+    private async void OnFindReplaceClicked(object sender, RoutedEventArgs args) => await ShowSearchPanelAsync(replace: true);
     private void OnToggleReplaceClicked(object sender, RoutedEventArgs args) =>
         UpdateSearchMode(ReplaceOptionsButton.IsChecked == true);
     private void OnCloseSearchClicked(object sender, RoutedEventArgs args) => CloseSearchPanel();
 
-    private void ShowSearchPanel(bool replace)
+    private async Task ShowSearchPanelAsync(bool replace)
     {
+        await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || page is null)
             return;
 
