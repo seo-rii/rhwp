@@ -313,8 +313,14 @@ try {
             $editor = Wait-FixtureEditor $app $copy
             $editorHandle = $app.MainWindowHandle
             $dialog = Open-EditableProperty $app $editor $editorHandle $kind
-            $evidence = [ordered]@{ original = $before; handle = $dialog.handle.ToInt64(); ownerHandle = $editorHandle.ToInt64() }
-            $result.persistence[$kind] = $evidence
+            $propertyProof = [ordered]@{
+                original = $before
+                handle = $dialog.handle.ToInt64()
+                ownerHandle = $editorHandle.ToInt64()
+                saved = $null
+                reopened = $false
+            }
+            $result.persistence[$kind] = $propertyProof
             if ($kind -eq 'page') {
                 if ($before.orientation -cne 'WIDELY' -or (Read-Orientation $dialog.element) -cne '세로') {
                     throw 'The original page fixture does not present the expected portrait orientation.'
@@ -346,7 +352,7 @@ try {
                     (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -cne $result.fixtures[$kind]
             } 18
             $saved = Read-PropertyPackage $copy $kind
-            $evidence.saved = $saved
+            $propertyProof.saved = $saved
             if ($kind -eq 'page') {
                 if ($saved.orientation -cne 'NARROWLY' -or $saved.left -ne 6520 -or $saved.right -ne $before.right -or
                     $saved.width -ne $before.width -or $saved.height -ne $before.height -or $saved.bodyText -cne $before.bodyText) {
@@ -376,7 +382,7 @@ try {
             $null = Wait-ProbeValue $app 'the reopened owned property window closed' {
                 -not [RhwpPropertyProbeWindow]::IsWindow($dialog.handle)
             }
-            $evidence.reopened = $true
+            $propertyProof.reopened = $true
             if (-not (Stop-RhwpProbe $app)) { throw "The reopened $kind fixture did not close cleanly." }
             $app = $null
         }
