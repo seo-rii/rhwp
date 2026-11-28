@@ -580,6 +580,7 @@ public sealed partial class DocumentEditor
         platformComposing = true;
         platformCompositionFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         previewVersion++;
+        owner?.UpdateTabDragAvailability();
     }
 
     private void OnDirectCompositionChanged(TextBox sender, TextCompositionChangedEventArgs args)

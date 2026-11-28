@@ -31,7 +31,7 @@ public sealed partial class MainWindow
         try
         {
             await editor.SettleForTabSwitchAsync();
-            if (!editor.CanSwitchAway)
+            if (!editor.CanTransferView)
                 return;
 
             bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument;
@@ -43,6 +43,14 @@ public sealed partial class MainWindow
                 await target.OpenNewDocumentAtStartupAsync();
             else
                 await target.ReplaceWithNewDocumentAsync();
+
+            if (inNewTab && !target.HasDocument && FindTab(target) is { } failedTab)
+            {
+                await target.FinishCloseAsync();
+                RemoveTab(failedTab);
+                ShowTab(FindTab(editor));
+                editor.ShowDocumentOpenError(target);
+            }
         }
         finally
         {
@@ -86,7 +94,7 @@ public sealed partial class MainWindow
             TabViewItem? prior = activeTab;
             if (ActiveEditor is { } editor)
                 await editor.SettleForTabSwitchAsync();
-            if (ActiveEditor is { CanSwitchAway: false })
+            if (ActiveEditor is { CanTransferView: false })
                 return;
 
             ShowTab(tab);
@@ -115,6 +123,12 @@ public sealed partial class MainWindow
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         args.Cancel = true;
+        if (restoreAfterTransferFailure)
+        {
+            restoreAfterTransferFailure = false;
+            AppWindow.Show();
+            return;
+        }
         if (managingDocuments || closingWindow)
             return;
 
@@ -177,7 +191,7 @@ public sealed partial class MainWindow
         {
             if (ActiveEditor is { } editor)
                 await editor.SettleForTabSwitchAsync();
-            if (ActiveEditor is not { CanSwitchAway: false })
+            if (ActiveEditor is not { CanTransferView: false })
                 ShowTab(selected);
             else
                 SetSelectedItem(activeTab);
@@ -282,6 +296,13 @@ public sealed partial class MainWindow
 
     internal void FinishWindowMove()
     {
+        if (tabs.TabItems.Count == 0)
+        {
+            CloseWindow();
+            return;
+        }
+        if (restoreAfterTransferFailure && !AppWindow.IsVisible)
+            AppWindow.Show();
         showingTearOutStrip = false;
         UpdateTabStrip();
     }

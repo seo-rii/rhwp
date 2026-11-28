@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -5,6 +6,8 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
+    private bool restoreAfterTransferFailure;
+
     private void OnTabTearOutWindowRequested(TabView sender, TabViewTabTearOutWindowRequestedEventArgs args)
     {
         args.NewWindowId = app.CreateTabMoveWindow().AppWindow.Id;
@@ -34,7 +37,7 @@ public sealed partial class MainWindow
         ActiveEditor is not { CanTransferView: false };
 
     private bool CanTransfer(TabViewItem tab) => !managingDocuments && !closingWindow && tabs.TabItems.Contains(tab) &&
-        tab.Tag is DocumentEditor { HasDocument: true, CanTransferView: true };
+        tab.Tag is DocumentEditor { CanTransferView: true };
 
     private void MoveTabTo(MainWindow destination, TabViewItem tab, int index)
     {
@@ -43,8 +46,25 @@ public sealed partial class MainWindow
 
         // Both windows use the same dispatcher. Removing the presenters
         // releases their visual parents while the editor and worker stay alive.
+        int sourceIndex = tabs.TabItems.IndexOf(tab);
+        var editor = (DocumentEditor)tab.Tag;
         RemoveTab(tab);
-        destination.InsertTab(tab, Math.Clamp(index, 0, destination.tabs.TabItems.Count));
+        try
+        {
+            destination.InsertTab(tab, Math.Clamp(index, 0, destination.tabs.TabItems.Count));
+        }
+        catch (Exception error) when (error is InvalidOperationException or COMException or ArgumentException)
+        {
+            // Preserve the live editor even if XAML rejects a cross-root attach.
+            if (destination.tabs.TabItems.Contains(tab))
+                destination.RemoveTab(tab);
+            else if (editor.WindowOwner == destination)
+                editor.DetachFromWindow();
+            InsertTab(tab, sourceIndex);
+            restoreAfterTransferFailure = tabs.TabItems.Count == 1;
+            editor.ReportTabTransferFailure();
+            System.Diagnostics.Debug.WriteLine(error);
+        }
     }
 
     internal void UpdateTabDragAvailability()

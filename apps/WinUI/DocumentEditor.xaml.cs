@@ -88,11 +88,19 @@ public sealed partial class DocumentEditor : UserControl
 
     internal void SuspendView()
     {
-        suspendedView = (PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
+        suspendedView ??= (PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
         viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         SetWindowActivation(false);
         renderRequest?.Cancel();
         renderTimer.Stop();
+    }
+
+    internal void ReportTabTransferFailure() => StatusText.Text = "문서 탭을 다른 창으로 옮길 수 없습니다.";
+
+    internal void ShowDocumentOpenError(DocumentEditor failed)
+    {
+        if (failed.documentError is { } error)
+            StatusText.Text = error;
     }
 
     private async void OnOpenClicked(object sender, RoutedEventArgs args)
@@ -406,6 +414,7 @@ public sealed partial class DocumentEditor : UserControl
         }
         QueueRender();
         viewLoaded.TrySetResult();
+        owner?.UpdateTabDragAvailability();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args)

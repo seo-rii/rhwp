@@ -77,7 +77,7 @@ public partial class App : Application
 
         moveSource = null;
         TabMoveWindow = null;
-        foreach (MainWindow window in windows)
+        foreach (MainWindow window in windows.ToArray())
             window.FinishWindowMove();
     }
 
