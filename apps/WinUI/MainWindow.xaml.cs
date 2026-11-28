@@ -427,6 +427,7 @@ public sealed partial class MainWindow : Window
             return;
 
         closing = true;
+        chatRequest?.Cancel();
         recoveryTimer.Stop();
         documentRequest?.Cancel();
         printCancellation?.Cancel();
