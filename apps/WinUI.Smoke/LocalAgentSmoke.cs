@@ -15,6 +15,7 @@ internal static class LocalAgentSmoke
         try
         {
             CheckLauncherResolution(workspace.FullName);
+            await CheckChatAndMcpAsync();
             string prompt = LocalAgentCli.CreatePrompt(Literal, "새 문단\n" + Literal, rewrite: true);
             ProcessStartInfo echo = Stub(workspace.FullName, "echo", "", Literal);
             string output = await LocalAgentCli.RunProcessAsync(echo, prompt, Timeout, CancellationToken.None);
@@ -46,6 +47,86 @@ internal static class LocalAgentSmoke
         finally
         {
             workspace.Delete(recursive: true);
+        }
+    }
+
+    private static async Task CheckChatAndMcpAsync()
+    {
+        const string selection = "문서의 한글 선택 범위 123";
+        var context = new LocalAgentContext("selection", selection, Truncated: false, CanPropose: true);
+        var session = new LocalAgentChatSession(LocalAgentProvider.Codex);
+        await session.SendAsync("첫 질문", context, (_, prompt, attached, _) =>
+        {
+            Assert(ReferenceEquals(attached, context) && !prompt.Contains(selection, StringComparison.Ordinal),
+                "document context is attached explicitly and only sourced through MCP");
+            return Task.FromResult(new LocalAgentReply("첫 대답"));
+        }, CancellationToken.None);
+        await session.SendAsync("둘째 질문", context, (_, prompt, _, _) =>
+        {
+            using JsonDocument payload = JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
+            JsonElement first = payload.RootElement.GetProperty("history")[0];
+            Assert(first.GetProperty("Instruction").GetString() == "첫 질문" &&
+                first.GetProperty("Reply").GetString() == "첫 대답" &&
+                payload.RootElement.GetProperty("instruction").GetString() == "둘째 질문",
+                "the second message sees completed history in order");
+            return Task.FromResult(new LocalAgentReply("둘째 대답"));
+        }, CancellationToken.None);
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        await RejectAsync<OperationCanceledException>(CanceledTurnAsync());
+        Assert(session.History.Count == 2, "canceled turns are not included in the transcript");
+
+        async Task<string> CanceledTurnAsync() =>
+            (await session.SendAsync("취소", context, (_, _, _, _) => throw new InvalidOperationException("Unexpected transport"),
+                canceled.Token)).Text;
+
+        string digest = context.ComputeHash();
+        using var requests = new StringReader(string.Join('\n',
+        [
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""",
+            """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
+            """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""",
+            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_context","arguments":{}}}""",
+            ProposalRequest(4, new string('0', 64)),
+            ProposalRequest(5, digest),
+            ProposalRequest(6, digest),
+        ]));
+        using var response = new StringWriter();
+        var proposals = new List<LocalAgentProposal>();
+        LocalAgentMcpServer.Run(requests, response, context, proposals.Add);
+        JsonElement[] replies = response.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(ParseLine).ToArray();
+        JsonElement document = ParseLine(replies[2].GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!);
+        Assert(replies.Length == 6 && replies[0].GetProperty("result").GetProperty("protocolVersion").GetString() == "2025-06-18" &&
+            replies[1].GetProperty("result").GetProperty("tools").GetArrayLength() == 2 &&
+            document.GetProperty("text").GetString() == selection && document.GetProperty("sha256").GetString() == digest &&
+            replies[3].GetProperty("result").GetProperty("isError").GetBoolean() &&
+            !replies[4].GetProperty("result").GetProperty("isError").GetBoolean() &&
+            replies[5].GetProperty("result").GetProperty("isError").GetBoolean() &&
+            proposals is [{ ContextSha256: var hash, Replacement: "새 문장" }] && hash == digest,
+            "stdio discovery and read work, stale or duplicate proposals fail and a valid proposal is only recorded");
+
+        const string app = @"C:\문서 도구\Rhwp.WinUI.exe";
+        const string id = "12448574312c4a57a70fd6b5a46cff95";
+        string[] codex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, canPropose: true);
+        string[] claude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, canPropose: false);
+        JsonElement claudeConfig = ParseLine(claude[Array.IndexOf(claude, "--mcp-config") + 1]);
+        Assert(codex.Any(argument => argument.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal) &&
+            argument.Contains(@"C:\\문서 도구\\Rhwp.WinUI.exe", StringComparison.Ordinal)) &&
+            claudeConfig.GetProperty("mcpServers").GetProperty("rhwp").GetProperty("command").GetString() == app &&
+            claude.Contains("--strict-mcp-config") && !claude.Any(argument => argument.Contains("propose_replacement", StringComparison.Ordinal)),
+            "configured providers launch only the scoped stdio server, preserving paths with spaces");
+        Console.WriteLine("Local agent chat and MCP contracts passed.");
+
+        static string ProposalRequest(int id, string expectedSha256) => JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0", id, method = "tools/call",
+            @params = new { name = "propose_replacement", arguments = new { expectedSha256, replacement = "새 문장" } },
+        });
+
+        static JsonElement ParseLine(string line)
+        {
+            using JsonDocument document = JsonDocument.Parse(line);
+            return document.RootElement.Clone();
         }
     }
 

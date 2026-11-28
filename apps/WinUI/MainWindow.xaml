@@ -160,6 +160,10 @@
                                     IsEnabled="False" AutomationProperties.AutomationId="Zoom100Percent" />
                 </MenuBarItem>
                 <MenuBarItem Title="AI" AutomationProperties.AutomationId="LocalAgentMenu">
+                    <MenuFlyoutItem x:Name="LocalAgentChatMenuItem" Text="AI 채팅…"
+                                    IsEnabled="False" Click="OnLocalAgentChatClicked"
+                                    AutomationProperties.AutomationId="OpenLocalAgentChat" />
+                    <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="CodexSelectionMenuItem" Text="Codex에 선택한 텍스트 보내기…"
                                     IsEnabled="False" Click="OnCodexSelectionClicked"
                                     AutomationProperties.AutomationId="CodexSelectedText" />
