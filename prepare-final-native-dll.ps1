@@ -12,10 +12,11 @@ $tree = git -C $Repository rev-parse 'HEAD^{tree}'
 if ($head -ne $env:RHWP_APP_SOURCE -or $tree -ne $env:RHWP_APP_TREE) {
     throw "Unexpected app revision $head with tree $tree."
 }
-git -C $Repository merge-base --is-ancestor $env:RHWP_SKIA_SOURCE $head
-$changes = @(git -C $Repository diff --name-only $env:RHWP_SKIA_SOURCE $head)
+$appNativeBase = if ($env:RHWP_APP_NATIVE_BASE) { $env:RHWP_APP_NATIVE_BASE } else { $env:RHWP_SKIA_SOURCE }
+git -C $Repository merge-base --is-ancestor $appNativeBase $head
+$changes = @(git -C $Repository diff --name-only $appNativeBase $head)
 if ($changes | Where-Object { $_ -notmatch '^apps/WinUI(\.Smoke)?/' }) {
-    throw 'The integrated app differs from the separately validated Native DLL source outside WinUI.'
+    throw 'The independently pinned app has changes outside WinUI since its Native base.'
 }
 
 $artifact = (Resolve-Path -LiteralPath $NativeArtifact).Path
@@ -26,6 +27,8 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     $receipt.target -ne 'x86_64-pc-windows-msvc' -or
     $receipt.profile -ne 'release' -or
     $receipt.nativeCellParagraphCommandsContract -ne 'passed' -or
+    $receipt.nativeSelectionFormattingContract -ne 'passed' -or
+    -not $receipt.nativeCapabilities.selectionFormatting -or
     -not $receipt.nativeCapabilities.tableCellTextNavigation -or
     $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or
     (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash -ne $env:RHWP_SKIA_SHA256) {
