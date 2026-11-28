@@ -61,7 +61,7 @@ public sealed partial class MainWindow
         return new TableContext(current, position, table);
     }
 
-    private async Task SelectTableObjectAsync(TableContext context)
+    private async Task SelectTableObjectAsync(TableContext context, bool preservePointer = false)
     {
         if (!IsCurrentTablePage(context.Page) || HasActiveComposition)
             return;
@@ -89,7 +89,7 @@ public sealed partial class MainWindow
 
         if (!IsCurrentTablePage(context.Page))
             return;
-        DismissDirectEditor();
+        DismissDirectEditor(preservePointer);
         ClearPictureObjectSelection();
         selectedTable = new SelectedTable(context);
         DrawTableObjectSelection();

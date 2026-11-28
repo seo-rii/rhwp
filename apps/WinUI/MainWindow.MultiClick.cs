@@ -11,14 +11,25 @@ public sealed partial class MainWindow
     private const int DragWidthMetric = 68;
     private const int DragHeightMetric = 69;
 
-    private readonly record struct TextClick(DocumentTarget Target, uint Page, ulong Timestamp, Point Origin, int Count);
+    private sealed record PageClick(DocumentTarget Target, uint Page, ulong Timestamp, Point Origin, PageClick? Previous)
+    {
+        public int Count { get; } = (Previous?.Count ?? 0) + 1;
+        public TableContext? Table { get; set; }
+        public PictureContext? Picture { get; set; }
+        public NativeTextUnit? TextUnit => Previous switch
+        {
+            null or { Table: not null } or { Picture: not null } => null,
+            { Previous: { Table: null, Picture: null } } => NativeTextUnit.Sentence,
+            _ => NativeTextUnit.Word,
+        };
+    }
 
-    private TextClick? lastTextClick;
+    private PageClick? lastPageClick;
     private Point mouseDownPosition;
     private Size mouseDragTolerance;
     private bool textDragStarted;
 
-    private NativeTextUnit? BeginTextClick(PageInfo page, Point position, ulong timestamp)
+    private PageClick? BeginPageClick(PageInfo page, Point position, ulong timestamp)
     {
         double scale = Root.XamlRoot?.RasterizationScale ?? 1;
         uint dpi = (uint)Math.Round(96 * scale);
@@ -28,23 +39,41 @@ public sealed partial class MainWindow
 
         if (KeyDown(VirtualKey.Control) || KeyDown(VirtualKey.Shift) || KeyDown(VirtualKey.Menu))
         {
-            lastTextClick = null;
+            lastPageClick = null;
             return null;
         }
 
-        int count = 1;
-        Point origin = position;
+        PageClick? previous = null;
         Size tolerance = GetMouseTolerance(DoubleClickWidthMetric, DoubleClickHeightMetric, dpi, scale);
-        if (lastTextClick is { Count: < 3 } previous && previous.Target == page.Target && previous.Page == page.Page &&
-            timestamp >= previous.Timestamp && timestamp - previous.Timestamp <= 1000UL * GetDoubleClickTime() &&
-            WithinMouseTolerance(previous.Origin, position, tolerance))
-        {
-            count = previous.Count + 1;
-            origin = previous.Origin;
-        }
+        if (lastPageClick is { Count: < 3 } last && last.Target == page.Target && last.Page == page.Page &&
+            timestamp >= last.Timestamp && timestamp - last.Timestamp <= 1000UL * GetDoubleClickTime() &&
+            WithinMouseTolerance(last.Origin, position, tolerance))
+            previous = last;
 
-        lastTextClick = new TextClick(page.Target, page.Page, timestamp, origin, count);
-        return count switch { 2 => NativeTextUnit.Word, 3 => NativeTextUnit.Sentence, _ => null };
+        return lastPageClick = new PageClick(page.Target, page.Page, timestamp, previous?.Origin ?? position, previous);
+    }
+
+    private async Task ShowDoubleClickedObjectPropertiesAsync(PageClick click)
+    {
+        // Property commands settle the direct-input queue themselves. Wait for the
+        // queued hit tests here so a command never waits on its own queue entry.
+        await pendingDirectEdits;
+        if (!ReferenceEquals(lastPageClick, click) || !DocumentActionsAvailable)
+            return;
+
+        if (click is { Table: { } table, Previous.Table: { } previousTable } &&
+            IsSelectedTable(table) && IsSelectedTable(previousTable))
+        {
+            lastPageClick = null;
+            await ShowTableObjectDialogAsync(table, resize: false);
+        }
+        else if (click is { Picture: { } picture, Previous.Picture: { } previousPicture } &&
+            ReferenceEquals(selectedPicture, picture) && IsCurrentPicture(previousPicture) &&
+            picture.Picture.Address.Matches(previousPicture.Picture.Address))
+        {
+            lastPageClick = null;
+            await ShowPicturePropertiesAsync(picture);
+        }
     }
 
     private bool ContinueTextDrag(Point position)
@@ -52,7 +81,7 @@ public sealed partial class MainWindow
         if (!textDragStarted && !WithinMouseTolerance(mouseDownPosition, position, mouseDragTolerance))
         {
             textDragStarted = true;
-            lastTextClick = null;
+            lastPageClick = null;
         }
         return textDragStarted;
     }

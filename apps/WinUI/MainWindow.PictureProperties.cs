@@ -31,13 +31,13 @@ public sealed partial class MainWindow
     private bool IsCurrentPicture(PictureContext context) => !closing && page is { } active &&
         context.Page.Target == active.Target && context.Page.FontGeneration == active.FontGeneration;
 
-    private void SelectPictureObject(PictureContext context)
+    private void SelectPictureObject(PictureContext context, bool preservePointer = false)
     {
         if (!IsCurrentPicture(context) || HasActiveComposition)
             return;
 
         ClearTableObjectSelection();
-        DismissDirectEditor();
+        DismissDirectEditor(preservePointer);
         selectedPicture = context;
         DrawPictureObjectSelection();
         StatusText.Text = PictureSelectedStatus;
