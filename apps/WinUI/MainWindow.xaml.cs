@@ -255,8 +255,7 @@ public sealed partial class MainWindow : Window
 
             fileName = name;
             page = result;
-            if (onCommitted is not null)
-                await onCommitted(result);
+            Task? bookkeeping = onCommitted?.Invoke(result);
             UpdateTitle();
             if (result is null)
                 StatusText.Text = IdleStatus;
@@ -269,6 +268,8 @@ public sealed partial class MainWindow : Window
                 StatusText.Text = RenderingStatus;
                 QueueRender(priorityPage: result.Page);
             }
+            if (bookkeeping is not null)
+                await bookkeeping;
             return true;
         }
         catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
