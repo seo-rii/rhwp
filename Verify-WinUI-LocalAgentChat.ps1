@@ -54,8 +54,16 @@ function Read-ChatLayout($window) {
 }
 
 function Read-Transcript($window) {
-    return (Find-Visible $window 'LocalAgentChatTranscript').GetCurrentPattern(
-        [System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    $transcript = Find-RhwpId $window 'LocalAgentChatTranscript'
+    if (-not $transcript) { return '' }
+    $pattern = $null
+    if ($transcript.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+        return $pattern.Current.Value
+    }
+    if ($transcript.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+        return $pattern.DocumentRange.GetText(-1)
+    }
+    return ''
 }
 
 function Select-ChatProvider($window, [string] $provider) {

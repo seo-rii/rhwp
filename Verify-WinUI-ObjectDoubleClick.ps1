@@ -92,14 +92,23 @@ function Wait-ObjectPane([string] $title, [string[]] $controls) {
 
 function Wait-ObjectWindow([string] $title, [string[]] $controls) {
     $editorHandle = $app.MainWindowHandle
+    $element = [System.Windows.Automation.AutomationElement]
+    $process = [System.Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty, $app.Id)
+    $script:foundObjectWindow = $null
     $null = Wait-RhwpState $app "the owned $title property window is visible" {
-        $foreground = [RhwpAcceptanceInput]::GetForegroundWindow()
-        if ([RhwpObjectDoubleClick]::Owner($foreground) -ne $editorHandle) { return $false }
-        $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($foreground)
-        $dialog.Current.ProcessId -eq $app.Id -and $dialog.Current.Name -ceq $title -and
-            (Test-PropertyFields $dialog ($controls + @('ObjectPropertiesDock')))
+        $dialogs = $element::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $process)
+        foreach ($dialog in $dialogs) {
+            $handle = [IntPtr]$dialog.Current.NativeWindowHandle
+            if ($dialog.Current.Name -ceq $title -and -not $dialog.Current.IsOffscreen -and
+                [RhwpObjectDoubleClick]::Owner($handle) -eq $editorHandle -and
+                (Test-PropertyFields $dialog ($controls + @('ObjectPropertiesDock')))) {
+                $script:foundObjectWindow = $dialog
+                return $true
+            }
+        }
+        $false
     } 15
-    return [System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+    return $script:foundObjectWindow
 }
 
 function Invoke-ObjectPropertyControl($container, [string] $id) {
