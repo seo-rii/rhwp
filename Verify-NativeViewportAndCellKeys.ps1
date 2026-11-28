@@ -12,6 +12,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ViewportOnly')]
     [switch] $ViewportOnly,
 
+    [Parameter(ParameterSetName = 'Full')]
+    [switch] $CellOnly,
+
     [Parameter(Mandatory)]
     [string] $Evidence
 )
@@ -118,6 +121,25 @@ function Confirm-Paragraph($app, [string] $text) {
     } 12
 }
 
+function Read-NestedGuiDiagnostics($app) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $canvas = Find-RhwpId $window 'DocumentCanvas'
+    $inputBox = Find-RhwpId $window 'DirectEditorInput'
+    $valuePattern = $null
+    $value = if ($inputBox -and $inputBox.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)) {
+        $valuePattern.Current.Value
+    }
+    $all = @(Find-RhwpClass $canvas 'DocumentParagraph' | ForEach-Object {
+        [PSCustomObject]@{ Id = $_.Current.AutomationId; Name = $_.Current.Name; Bounds = $_.Current.BoundingRectangle.ToString() }
+    })
+    return [PSCustomObject]@{
+        InputValue = $value
+        FocusedId = [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId
+        Paragraphs = $all
+        DocumentStatus = (Find-RhwpId $window 'DocumentStatus').Current.Name
+    }
+}
+
 try {
     $exe = (Resolve-Path -LiteralPath $AppPath).Path
     $hwp = (Resolve-Path -LiteralPath $MultipageHwp).Path
@@ -135,82 +157,84 @@ try {
     $pagesCopy = Join-Path $scratch 'multipage-wheel.hwp'
     Copy-Item -LiteralPath $hwp -Destination $pagesCopy
 
-    $result.lastCheck = 'start native application without arguments'
-    $app = Start-RhwpProbe $exe
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($window)
-        $position = Read-RhwpPosition $window
-        $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and
-            $position -and $position.Page -eq 1 -and $position.Count -eq 1
-    } 90
-    $result.noArguments.title = $app.MainWindowTitle
-    $result.noArguments.pagePosition = (Read-RhwpPosition $window).Name
+    if (-not $CellOnly) {
+        $result.lastCheck = 'start native application without arguments'
+        $app = Start-RhwpProbe $exe
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $position = Read-RhwpPosition $window
+            $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and
+                $position -and $position.Page -eq 1 -and $position.Count -eq 1
+        } 90
+        $result.noArguments.title = $app.MainWindowTitle
+        $result.noArguments.pagePosition = (Read-RhwpPosition $window).Name
 
-    Set-RhwpForeground $app
-    $null = Wait-RhwpState $app 'blank document receives native editing focus on launch' {
-        Test-RhwpFocus $app 'DirectEditorInput'
-    }
-    $result.noArguments.initialEditingFocus = $true
-    Send-RhwpDigits $app '7429'
-    Confirm-Paragraph $app '7429'
-    $result.noArguments.committedText = '7429'
-    $closed = Stop-RhwpProbe $app
-    $app = $null
-    if (-not $closed) { throw 'Blank document did not close cleanly after discarding the probe edit.' }
+        Set-RhwpForeground $app
+        $null = Wait-RhwpState $app 'blank document receives native editing focus on launch' {
+            Test-RhwpFocus $app 'DirectEditorInput'
+        }
+        $result.noArguments.initialEditingFocus = $true
+        Send-RhwpDigits $app '7429'
+        Confirm-Paragraph $app '7429'
+        $result.noArguments.committedText = '7429'
+        $closed = Stop-RhwpProbe $app
+        $app = $null
+        if (-not $closed) { throw 'Blank document did not close cleanly after discarding the probe edit.' }
 
-    $result.lastCheck = 'multipage HWP at page one'
-    $app = Start-RhwpProbe $exe $pagesCopy
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($window)
-        $position = Read-RhwpPosition $window
-        $position -and $position.Page -eq 1 -and $position.Count -gt 1 -and
-            (Find-RhwpViewportPoint $window)
-    } 90
-    $result.wheel.before = (Read-RhwpPosition $window).Name
-    Set-RhwpForeground $app
-    $result.lastCheck = 'physical wheel changes active page without any click'
-    for ($wheel = 1; $wheel -le 26; $wheel++) {
+        $result.lastCheck = 'multipage HWP at page one'
+        $app = Start-RhwpProbe $exe $pagesCopy
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $position = Read-RhwpPosition $window
+            $position -and $position.Page -eq 1 -and $position.Count -gt 1 -and
+                (Find-RhwpViewportPoint $window)
+        } 90
+        $result.wheel.before = (Read-RhwpPosition $window).Name
+        Set-RhwpForeground $app
+        $result.lastCheck = 'physical wheel changes active page without any click'
+        for ($wheel = 1; $wheel -le 26; $wheel++) {
+            Assert-RhwpForeground $app
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $point = Find-RhwpViewportPoint $window
+            if (-not $point) { throw 'The visible document viewport has no in-window pointer target.' }
+            [RhwpAcceptanceInput]::Wheel($point.X, $point.Y, $app.Id, -120)
+            Start-Sleep -Milliseconds 180
+            $position = Read-RhwpPosition $window
+            if ($position -and $position.Page -gt 1) { break }
+        }
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $position = Read-RhwpPosition $window
+            $position -and $position.Page -gt 1
+        } 12
+        $result.wheel.after = (Read-RhwpPosition $window).Name
+        $result.wheel.wheelNotches = $wheel
+
+        $result.lastCheck = 'native View menu advances to the next page'
+        $pageBeforeMenu = (Read-RhwpPosition $window).Page
+        $viewBounds = (Find-RhwpId $window 'ViewMenu').Current.BoundingRectangle
         Assert-RhwpForeground $app
-        $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-        $point = Find-RhwpViewportPoint $window
-        if (-not $point) { throw 'The visible document viewport has no in-window pointer target.' }
-        [RhwpAcceptanceInput]::Wheel($point.X, $point.Y, $app.Id, -120)
-        Start-Sleep -Milliseconds 180
-        $position = Read-RhwpPosition $window
-        if ($position -and $position.Page -gt 1) { break }
+        [RhwpAcceptanceInput]::Click([int]($viewBounds.Left + $viewBounds.Width / 2),
+            [int]($viewBounds.Top + $viewBounds.Height / 2), $app.Id)
+        $window = Wait-RhwpState $app 'View menu shows next page' {
+            param($w)
+            $next = Find-NextPageMenuItem $w
+            return $next -and $next.Current.IsEnabled -and -not $next.Current.IsOffscreen
+        } 10
+        $next = Find-NextPageMenuItem $window
+        $invoke = $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $invoke.Invoke()
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($w)
+            $position = Read-RhwpPosition $w
+            return $position -and $position.Page -eq ($pageBeforeMenu + 1)
+        } 12
+        $result.wheel.afterNextPageMenu = (Read-RhwpPosition $window).Name
+
+        $closed = Stop-RhwpProbe $app
+        $app = $null
+        if (-not $closed) { throw 'Multipage document did not close cleanly after the wheel probe.' }
     }
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($window)
-        $position = Read-RhwpPosition $window
-        $position -and $position.Page -gt 1
-    } 12
-    $result.wheel.after = (Read-RhwpPosition $window).Name
-    $result.wheel.wheelNotches = $wheel
-
-    $result.lastCheck = 'native View menu advances to the next page'
-    $pageBeforeMenu = (Read-RhwpPosition $window).Page
-    $viewBounds = (Find-RhwpId $window 'ViewMenu').Current.BoundingRectangle
-    Assert-RhwpForeground $app
-    [RhwpAcceptanceInput]::Click([int]($viewBounds.Left + $viewBounds.Width / 2),
-        [int]($viewBounds.Top + $viewBounds.Height / 2), $app.Id)
-    $window = Wait-RhwpState $app 'View menu shows next page' {
-        param($w)
-        $next = Find-NextPageMenuItem $w
-        return $next -and $next.Current.IsEnabled -and -not $next.Current.IsOffscreen
-    } 10
-    $next = Find-NextPageMenuItem $window
-    $invoke = $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $invoke.Invoke()
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($w)
-        $position = Read-RhwpPosition $w
-        return $position -and $position.Page -eq ($pageBeforeMenu + 1)
-    } 12
-    $result.wheel.afterNextPageMenu = (Read-RhwpPosition $window).Name
-
-    $closed = Stop-RhwpProbe $app
-    $app = $null
-    if (-not $closed) { throw 'Multipage document did not close cleanly after the wheel probe.' }
 
     if (-not $ViewportOnly) {
         $cellCopy = Join-Path $scratch 'nested-cell-keys.hwpx'
@@ -255,13 +279,18 @@ try {
         $result.nestedCell.automationDepth = $point.AutomationDepth
         $result.nestedCell.automationId = $point.AutomationId
         $result.nestedCell.wheelNotchesToTarget = $wheel
+        $result.nestedCell.mouseClick = $point
         Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
         $null = Wait-RhwpState $app 'nested cell native input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
 
+        $result.nestedCell.afterClick = Read-NestedGuiDiagnostics $app
         Send-RhwpKeys $app @(0x24) # Home
+        Start-Sleep -Milliseconds 350
+        $result.nestedCell.afterHome = Read-NestedGuiDiagnostics $app
         Send-RhwpDigits $app '4186'
-        Confirm-Paragraph $app ('4186' + $label)
+        try { Confirm-Paragraph $app ('4186' + $label) }
+        finally { $result.nestedCell.afterTyping = Read-NestedGuiDiagnostics $app }
         foreach ($key in @(0x25, 0x25, 0x08, 0x27, 0x2E)) { # Left, Left, Backspace, Right, Delete.
             Send-RhwpKeys $app @([UInt16]$key)
             Start-Sleep -Milliseconds 90

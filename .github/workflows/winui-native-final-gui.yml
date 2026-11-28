@@ -1,0 +1,85 @@
+name: Recheck the final native WinUI executable on a Windows desktop
+
+on:
+  push:
+    branches:
+      - task/8701-winui-final-gui-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 3457ddfc871a355e79dc726c26f8635d609077e3
+  RHWP_APP_TREE: f2a558731b728712bd4a31cd6068af2d7bcb8fa3
+  RHWP_SKIA_SHA256: d1919c7151269672c772bc7c380faf4761dbe309eff46be9a10d7bbc368bdf7e
+  RHWP_APP_RUN: '46127911718'
+  RHWP_EXE_SHA256: be0a65d1a8c5deae1782c8ae13e82d333206999ed9f52c7f5b065022b96eabc5
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out the isolated Windows test helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out public test fixtures from the exact app source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the exact compiled Windows editor
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_APP_RUN }}
+          name: rhwp-winui-native-x64
+          path: editor
+
+      - name: Verify immutable editor provenance
+        id: provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = Get-Content -Raw -LiteralPath './editor/build-receipt.json' | ConvertFrom-Json
+          $exe = './editor/Rhwp.WinUI.exe'
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne $env:RHWP_APP_TREE -or
+              $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or
+              $receipt.executableSha256 -ne $env:RHWP_EXE_SHA256 -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $env:RHWP_EXE_SHA256) {
+              throw 'The Windows package did not match the expected exact executable.'
+          }
+          New-Item -ItemType Directory -Path './evidence' | Out-Null
+          Copy-Item -LiteralPath './editor/build-receipt.json' -Destination './evidence/'
+
+      - name: Diagnose real nested cell click, caret navigation, and insertion
+        shell: pwsh
+        if: always() && steps.provenance.outcome == 'success'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
+            -AppPath './editor/Rhwp.WinUI.exe' -CellOnly `
+            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-nested-diagnostics.json'
+
+      - name: Preserve Windows verification evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-final-gui-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
