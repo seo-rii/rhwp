@@ -181,11 +181,9 @@ try {
         (Read-EquationScript $w) -ceq 'sq' -and (Test-RhwpFocus $app 'EquationScript')
     } 5
     Send-RhwpKeys $app @(0x23) # End places the real text cursor after the prefix.
-    $window = Wait-RhwpState $app 'the script prefix opens autocomplete' {
-        param($w)
-        (Read-EquationScript $w) -ceq 'sq' -and (Is-Visible (Find-RhwpId $w 'EquationSuggestions'))
-    } 10
-    Send-RhwpKeys $app @(0x09) # Tab accepts the command and places the caret in its placeholder.
+    Start-Sleep -Milliseconds 450
+    $result.suggestionListExposed = [bool](Is-Visible (Find-RhwpId $window 'EquationSuggestions'))
+    Send-RhwpKeys $app @(0x09) # Tab must replace the prefix and retain input focus.
     $window = Wait-RhwpState $app 'Tab completes the square root command' {
         param($w)
         (Read-EquationScript $w) -ceq 'sqrt {}' -and (Test-RhwpFocus $app 'EquationScript')

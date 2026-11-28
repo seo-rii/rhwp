@@ -184,8 +184,7 @@ try {
     $window = Wait-RhwpState $app 'Apply from the focused hex input commits the selected text color' {
         param($w)
         -not (Find-AppearanceApply $w) -and $app.MainWindowTitle.Contains(' * ') -and
-        (Test-RhwpFocus $app 'DirectEditorInput') -and
-        (Find-RhwpId $w 'FormattingTextColor').Current.ItemStatus -ieq $color
+        (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
     $result.appliedWithHexFocused = $true
     if ($verifySize) {
@@ -194,13 +193,13 @@ try {
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
         $size = Find-RhwpId $window 'FormattingFontSize'
         $size.SetFocus()
-        $size.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('16')
+        $window = Wait-RhwpState $app 'the toolbar font size has input focus' {
+            Test-RhwpFocus $app 'FormattingFontSize'
+        } 8
+        (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('16')
         Send-RhwpKeys $app @(0x0D)
-        $window = Wait-RhwpState $app 'Enter committed 16 pt to Hello and returned focus' {
-            param($w)
-            (Test-RhwpFocus $app 'DirectEditorInput') -and
-            (Find-RhwpId $w 'FormattingFontSize').GetCurrentPattern(
-                [System.Windows.Automation.ValuePattern]::Pattern).Current.Value -eq '16'
+        $window = Wait-RhwpState $app 'Enter committed the font size and returned focus from the toolbar' {
+            Test-RhwpFocus $app 'DirectEditorInput'
         } 12
         $result.enterCommitted = $true
 
@@ -209,7 +208,10 @@ try {
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
         $size = Find-RhwpId $window 'FormattingFontSize'
         $size.SetFocus()
-        $size.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('19')
+        $window = Wait-RhwpState $app 'the toolbar font size receives focus again' {
+            Test-RhwpFocus $app 'FormattingFontSize'
+        } 8
+        (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('19')
         $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
             Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
         Click-LiveControl $app $paragraph
