@@ -241,10 +241,17 @@ try {
     $result.hwpxAfter = @(Read-HwpxTableContent $copy)
     $oldLabelCount = ($result.hwpxBefore | Measure-Object -Property originalLabelCount -Sum).Sum
     $newLabelCount = ($result.hwpxAfter | Measure-Object -Property originalLabelCount -Sum).Sum
-    $saved = @($result.hwpxAfter.tables | Where-Object { $_.firstCell -ceq $marker })
+    $beforeTables = @($result.hwpxBefore | ForEach-Object { foreach ($item in $_.tables) { $item } })
+    $afterTables = @($result.hwpxAfter | ForEach-Object { foreach ($item in $_.tables) { $item } })
+    $saved = @($afterTables | Where-Object { $_.firstCell -ceq $marker })
+    $result.savedXmlSummary = @{
+        tablesBefore = $beforeTables.Count; tablesAfter = $afterTables.Count
+        originalLabelsBefore = $oldLabelCount; originalLabelsAfter = $newLabelCount
+        tablesWithMarker = $saved.Count
+    }
     if ($saved.Count -ne 1 -or $saved[0].rows -ne 2 -or $saved[0].columns -ne 2 -or
         $oldLabelCount -lt 1 -or $oldLabelCount -ne $newLabelCount -or
-        $result.hwpxAfter.tables.Count -ne ($result.hwpxBefore.tables.Count + 1)) {
+        $afterTables.Count -ne ($beforeTables.Count + 1)) {
         throw 'Saved HWPX did not preserve the original labels and one additional editable 2-by-2 table.'
     }
     $result.savedTableDimensions = $saved[0]
