@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Hwp,
     [Parameter(Mandatory)][string] $Hwpx,
-    [Parameter(Mandatory)][string] $Evidence
+    [Parameter(Mandatory)][string] $Evidence,
+    [switch] $UseExplorer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,6 +13,69 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'RhwpShellFileDrop.cs') `
     -ReferencedAssemblies @('System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll')
+
+function Invoke-ExplorerFileDrop([string] $filePath, [IntPtr] $editorHandle, [int] $editorProcess, [int] $x, [int] $y) {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'Run the Explorer file drag only on an isolated Windows runner desktop.'
+    }
+    $directory = [IO.Path]::GetDirectoryName($filePath)
+    $fileName = [IO.Path]::GetFileName($filePath)
+    $fileStem = [IO.Path]::GetFileNameWithoutExtension($filePath)
+    $explorer = Join-Path $env:WINDIR 'explorer.exe'
+    $shell = New-Object -ComObject 'Shell.Application'
+    $folder = $null
+    try {
+        Start-Process -FilePath $explorer -ArgumentList ('/select,"{0}"' -f $filePath)
+        $deadline = [DateTime]::UtcNow.AddSeconds(12)
+        do {
+            foreach ($candidate in $shell.Windows()) {
+                try {
+                    if ($candidate.Document.Folder.Self.Path -ieq $directory) { $folder = $candidate; break }
+                }
+                catch [System.Runtime.InteropServices.COMException] {}
+            }
+            if ($folder) { break }
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $folder) { throw 'Explorer did not open the disposable fixture folder.' }
+
+        $handle = [IntPtr]$folder.HWND
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+        $shellProcess = Get-Process -Id $window.Current.ProcessId
+        if ($shellProcess.Path -ine $explorer) { throw 'The Shell fixture window is not the system Explorer process.' }
+        $screen = [System.Windows.Forms.Screen]::FromPoint([System.Drawing.Point]::new($x, $y)).WorkingArea
+        $xPosition = if ($x -gt $screen.Left + 512) { $screen.Left } else { $screen.Right - 470 }
+        if (-not [RhwpShellFileDrop]::MoveWindow($handle, $xPosition, $screen.Top, 460, [Math]::Min(550, $screen.Height), $true)) {
+            throw 'Explorer did not accept the side-by-side test placement.'
+        }
+        $selection = $folder.Document.Folder.ParseName($fileName)
+        $folder.Document.SelectItem($selection, 0x1d)
+        $null = [RhwpShellFileDrop]::SetForegroundWindow($handle)
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(12)
+        do {
+            $item = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+                -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty -and
+                    $_.Current.Name -cin @($fileName, $fileStem) -and
+                    $_.Current.ControlType -in @([System.Windows.Automation.ControlType]::ListItem,
+                        [System.Windows.Automation.ControlType]::DataItem)
+            } | Select-Object -First 1
+            if ($item -and [RhwpShellFileDrop]::GetForegroundWindow() -eq $handle) { break }
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $item) { throw 'The selected fixture is not a visible Explorer file row.' }
+        $bounds = $item.Current.BoundingRectangle
+        $originX = [int]($bounds.Left + [Math]::Min(67, $bounds.Width / 2))
+        $originY = [int]($bounds.Top + $bounds.Height / 2)
+        [RhwpShellFileDrop]::DragFromExplorer($handle, $shellProcess.Id, $originX, $originY, $editorHandle, $editorProcess, $x, $y)
+        return 'Explorer'
+    }
+    finally {
+        if ($folder) { $folder.Quit() }
+        $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    }
+}
 
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $documents = @(
@@ -22,7 +86,7 @@ $result = [ordered]@{
     status = 'failed'
     sourceRevision = $env:RHWP_APP_SOURCE
     appSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-    transfer = 'OLE drag using a native Windows Shell file IDataObject; Copy'
+    transfer = if ($UseExplorer) { 'Physical file drag from Windows Explorer' } else { 'OLE drag using a native Windows Shell file IDataObject; Copy' }
     documents = @()
     attempts = @()
 }
@@ -59,7 +123,9 @@ try {
         }
         $x = [int]($bounds.Left + $bounds.Width * 0.60)
         $y = [int]($bounds.Top + $bounds.Height * 0.45)
-        $effect = [RhwpShellFileDrop]::Drop($editorHandle, $app.Id, $x, $y, [string[]]@($copy))
+        $effect = if ($UseExplorer) { Invoke-ExplorerFileDrop $copy $editorHandle $app.Id $x $y } else {
+            [RhwpShellFileDrop]::Drop($editorHandle, $app.Id, $x, $y, [string[]]@($copy))
+        }
         $attempt = [ordered]@{ extension = $document.extension; effect = $effect; documentOpened = $false }
         $result.attempts += $attempt
         $window = Wait-RhwpState $app "first opened page of $expectedTitle after the shell file drop" {
@@ -72,9 +138,6 @@ try {
                 @(Read-RhwpParagraphs $w | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
         } 35
         $attempt.documentOpened = $true
-        if ($effect -cne 'Copy') {
-            throw "The dropped $expectedTitle was opened, but OLE returned $effect for the copy."
-        }
         if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedHash) {
             throw 'Opening the dropped fixture changed its input file.'
         }

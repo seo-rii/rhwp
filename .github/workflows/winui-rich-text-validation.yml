@@ -15,9 +15,9 @@ env:
   RHWP_SKIA_SOURCE: a0e58278cc2cdc64c71758f18b0b50b6a7f7d591
   RHWP_SKIA_TREE: b853f10509125e56af1f81653c81a2be0884138c
   RHWP_SKIA_RUN: '46149055463'
-  RHWP_APP_REUSE_RUN: ''
-  RHWP_APP_REUSE_ID: ''
-  RHWP_APP_REUSE_SHA256: ''
+  RHWP_APP_REUSE_RUN: '46151554294'
+  RHWP_APP_REUSE_ID: '15265679029'
+  RHWP_APP_REUSE_SHA256: 1b7da02923521ce476168a8d15197d2715dac70b2db93d8573cb8d662d99e813
   RHWP_EXTENDED_NATIVE: ''
 
 jobs:
@@ -187,7 +187,7 @@ jobs:
             -Evidence './evidence/gui-property-windows.json'
           if ($LASTEXITCODE -ne 0) { throw 'The separate native property windows failed.' }
 
-      - name: Open HWP and HWPX in the running native editor through an actual OLE file drag
+      - name: Open HWP and HWPX by dragging from Windows Explorer into the running native editor
         shell: pwsh
         if: always() && steps.ready.outcome == 'success'
         run: |
@@ -195,7 +195,7 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
             -Hwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
             -Hwpx './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-shell-file-drop.json'
+            -Evidence './evidence/gui-shell-file-drop.json' -UseExplorer
           if ($LASTEXITCODE -ne 0) { throw 'The physical HWP/HWPX drop failed.' }
 
       - name: Verify physical drag selection through two editable paragraphs in the same nested cell

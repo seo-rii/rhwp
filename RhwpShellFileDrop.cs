@@ -23,6 +23,9 @@ public static class RhwpShellFileDrop
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint command);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr window, int x, int y, int width, int height, bool repaint);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, MouseEvent[] inputs, int size);
     [DllImport("ole32.dll")] private static extern int OleInitialize(IntPtr reserved);
@@ -145,6 +148,43 @@ public static class RhwpShellFileDrop
                 if (failure != null) throw new InvalidOperationException("The controlled file drag failed.", failure);
                 return effect.ToString();
             }
+        }
+        finally { if (priorDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(priorDpi); }
+    }
+
+    public static void DragFromExplorer(IntPtr explorer, int explorerProcess, int sourceX, int sourceY,
+        IntPtr target, int targetProcess, int x, int y)
+    {
+        IntPtr priorDpi = SetThreadDpiAwarenessContext(PerMonitorV2);
+        var origin = new Point(sourceX, sourceY);
+        try
+        {
+            if (GetForegroundWindow() != explorer || GetAsyncKeyState(1) < 0)
+                throw new InvalidOperationException("Explorer does not own the foreground and an idle pointer.");
+            AssertHit(origin, explorer, explorerProcess);
+            AssertHit(new Point(x, y), target, targetProcess);
+            if (!SetCursorPos(origin.X, origin.Y)) throw new InvalidOperationException("Cannot reach the Explorer file.");
+            Mouse(LeftDown);
+            try
+            {
+                Thread.Sleep(170);
+                for (int step = 1; step <= 12; step++)
+                {
+                    int nextX = origin.X + (x - origin.X) * step / 12;
+                    int nextY = origin.Y + (y - origin.Y) * step / 12;
+                    if (!SetCursorPos(nextX, nextY))
+                        throw new InvalidOperationException("Unable to move the item dragged from Explorer.");
+                    Thread.Sleep(60);
+                }
+                Thread.Sleep(450);
+                AssertHit(new Point(x, y), target, targetProcess);
+            }
+            catch
+            {
+                SetCursorPos(origin.X, origin.Y);
+                throw;
+            }
+            finally { Mouse(LeftUp); }
         }
         finally { if (priorDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(priorDpi); }
     }
