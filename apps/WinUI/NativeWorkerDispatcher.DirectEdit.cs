@@ -132,6 +132,10 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<EditResult> BeginCompositionAsync(DocumentTarget expected, CancellationToken cancellation) =>
         ApplyEdit(expected, new { op = "beginComposition", target = expected }, cancellation);
 
+    public Task<EditResult> UpdateCompositionAsync(DocumentTarget expected, ulong compositionId, string text,
+        CancellationToken cancellation) =>
+        ApplyEdit(expected, new { op = "updateComposition", target = expected, compositionId, text }, cancellation);
+
     public Task<EditResult> ContinueCompositionAsync(DocumentTarget expected, ImeEditContext context,
         ImeReplacement replacement, Utf16Selection? selection, CancellationToken cancellation) =>
         ApplyEdit(expected, new

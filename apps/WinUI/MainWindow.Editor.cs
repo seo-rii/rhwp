@@ -52,7 +52,6 @@ public sealed partial class MainWindow
         }
 
         page = previous with { Target = edit.Target };
-        CancellationToken token = CancellationToken.None;
         if (editorInfo is NativeDocumentInfo prior && prior.DocumentId == edit.Target.DocumentId)
         {
             // A selection change can keep the same revision. Composition changes
@@ -67,23 +66,16 @@ public sealed partial class MainWindow
                 return;
         }
 
-        NativeDocumentInfo info = await worker.GetDocumentInfoAsync(edit.Target, token);
+        var (info, updated) = await worker.ReadEditedPageAsync(previous, edit.Target, CancellationToken.None);
         editorInfo = info;
         documentError = null;
         UpdateTitle();
         if (edit.Outcome.HistoryChanged && info.IsDirty)
             ScheduleCommittedRecovery();
 
-        if (info.PageCount == 0 || edit.Target == previous.Target)
+        if (updated is null)
             return;
 
-        uint index = Math.Min(previous.Page, info.PageCount - 1);
-        PageInfo updated = await worker.GetPageAsync(previous with
-        {
-            Target = info.Target,
-            PageCount = info.PageCount,
-            FontGeneration = info.FontGeneration,
-        }, index, token);
         page = updated;
         SetPageSize(updated);
         QueueRender(priorityPage: editedPage ?? updated.Page);

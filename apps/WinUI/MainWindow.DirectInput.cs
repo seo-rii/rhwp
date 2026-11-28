@@ -25,7 +25,7 @@ public sealed partial class MainWindow
     private string compositionInputPrefix = "";
     private bool platformComposing;
     private TaskCompletionSource? platformCompositionFinished;
-    private bool nativePreviewAvailable;
+    private bool nativePreviewDisabled;
     private string previewText = "";
     private long previewVersion;
     private uint? dragPointer;
@@ -466,7 +466,6 @@ public sealed partial class MainWindow
         platformComposing = true;
         platformCompositionFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         previewVersion++;
-        EnqueueDirectEdit(BeginNativePreviewAsync);
     }
 
     private void OnDirectCompositionChanged(TextBox sender, TextCompositionChangedEventArgs args)
@@ -478,12 +477,18 @@ public sealed partial class MainWindow
         string current = sender.Text;
         if (!current.StartsWith(compositionInputPrefix, StringComparison.Ordinal))
         {
-            EnqueueDirectEdit(() => version == previewVersion ? CancelNativePreviewAsync() : Task.CompletedTask);
+            EnqueueDirectEdit(async () =>
+            {
+                if (version != previewVersion)
+                    return;
+                nativePreviewDisabled = true;
+                await CancelNativePreviewAsync();
+            });
             return;
         }
 
         string text = current[compositionInputPrefix.Length..];
-        EnqueueDirectEdit(() => version == previewVersion ? SetNativePreviewAsync(text, updateView: true) :
+        EnqueueDirectEdit(() => version == previewVersion ? SetNativePreviewAsync(text, live: true) :
             Task.CompletedTask);
     }
 
@@ -503,83 +508,80 @@ public sealed partial class MainWindow
         finished?.TrySetResult();
     }
 
-    private async Task BeginNativePreviewAsync()
+    private async Task SetNativePreviewAsync(string text, bool live)
     {
-        previewText = "";
-        nativePreviewAvailable = false;
-        if (page is not PageInfo current ||
-            editorInfo?.Selection is not { } selection || !SharesTextLeaf(selection.Anchor, selection.Focus))
-            return;
-
-        EditResult started = await worker.BeginCompositionAsync(current.Target, CancellationToken.None);
-        await RefreshEditedPageAsync(current, started);
-        nativePreviewAvailable = true;
-    }
-
-    private async Task SetNativePreviewAsync(string text, bool updateView)
-    {
-        if (!nativePreviewAvailable || previewText == text ||
-            page is not PageInfo current || editorInfo?.CompositionId is null)
+        if (nativePreviewDisabled || previewText == text || page is not PageInfo current)
             return;
 
         CancellationToken token = CancellationToken.None;
-        EditResult preview;
         try
         {
-            ImeEditContext context = await worker.ReadImeEditContextAsync(current.Target, token);
-            Utf16Range range = context.Preedit ?? throw new InvalidOperationException("입력기 조합 범위가 없습니다.");
-            preview = await worker.ContinueCompositionAsync(current.Target, context,
-                new ImeReplacement(range, text), null, token);
+            if (editorInfo?.CompositionId is null)
+            {
+                if (!live || editorInfo?.Selection is not { } selection ||
+                    !SharesTextLeaf(selection.Anchor, selection.Focus))
+                    return;
+
+                // Short compositions may finish before a preedit is drawn. Leave those
+                // as a single committed edit and avoid taking a speculative snapshot.
+                EditResult started = await worker.BeginCompositionAsync(current.Target, token);
+                await RefreshEditedPageAsync(current, started);
+            }
+
+            if (editorInfo?.CompositionId is not ulong composition)
+                return;
+            EditResult preview = await worker.UpdateCompositionAsync(current.Target, composition, text, token);
+            previewText = text;
+            await RefreshEditedPageAsync(current, preview);
         }
-        catch (InvalidOperationException error) when (
-            error.Message.EndsWith("(limitExceeded)", StringComparison.Ordinal) ||
-            error.Message.EndsWith("(unsupported)", StringComparison.Ordinal))
+        catch (NativeRequestException error) when (error.Code is "limitExceeded" or "unsupported")
         {
-            // Preedit is optional. Restore the original range so the IME's
-            // final text can still be inserted in one committed operation.
+            nativePreviewDisabled = true;
             await CancelNativePreviewAsync();
             return;
         }
 
-        previewText = text;
-        await RefreshEditedPageAsync(current, preview);
-        if (updateView)
-            await UpdateDirectGeometryAsync(followCaret: true);
+        if (live)
+            directCaretUpdatesPending++;
     }
 
     private async Task FinishNativePreviewAsync(DirectInputChange change)
     {
-        if (change.RemovedSuffix.Length != 0)
+        try
         {
-            await CancelNativePreviewAsync();
-            await ApplyDirectInputChangeAsync(change);
-            return;
-        }
-
-        string text = change.InsertedSuffix;
-        if (text.Length == 0)
-        {
-            await CancelNativePreviewAsync();
-        }
-        else
-        {
-            await SetNativePreviewAsync(text, updateView: false);
-            if (nativePreviewAvailable && page is PageInfo current &&
-                editorInfo?.CompositionId is ulong composition)
+            if (change.RemovedSuffix.Length != 0)
             {
-                EditResult edit = await worker.CommitCompositionAsync(current.Target, composition, CancellationToken.None);
-                await RefreshEditedPageAsync(current, edit);
+                await CancelNativePreviewAsync();
+                await ApplyDirectInputChangeAsync(change);
+                return;
+            }
+
+            string text = change.InsertedSuffix;
+            if (text.Length == 0)
+            {
+                await CancelNativePreviewAsync();
             }
             else
             {
-                await InsertDirectTextAsync(text);
+                await SetNativePreviewAsync(text, live: false);
+                if (page is PageInfo current && editorInfo?.CompositionId is ulong composition)
+                {
+                    EditResult edit = await worker.CommitCompositionAsync(current.Target, composition, CancellationToken.None);
+                    await RefreshEditedPageAsync(current, edit);
+                }
+                else
+                {
+                    await InsertDirectTextAsync(text);
+                }
             }
         }
-
-        nativePreviewAvailable = false;
-        previewText = "";
-        preferredX = null;
-        await UpdateDirectGeometryAsync(followCaret: true);
+        finally
+        {
+            nativePreviewDisabled = false;
+            previewText = "";
+            preferredX = null;
+            directCaretUpdatesPending++;
+        }
     }
 
     private async Task CancelNativePreviewAsync()
@@ -589,7 +591,6 @@ public sealed partial class MainWindow
             EditResult cancelled = await worker.CancelCompositionAsync(current.Target, composition, CancellationToken.None);
             await RefreshEditedPageAsync(current, cancelled);
         }
-        nativePreviewAvailable = false;
         previewText = "";
     }
 
@@ -792,6 +793,8 @@ public sealed partial class MainWindow
         platformCompositionFinished?.TrySetResult();
         platformCompositionFinished = null;
         compositionInputPrefix = "";
+        nativePreviewDisabled = false;
+        previewText = "";
         dragPointer = null;
         dragAnchor = null;
         dragTextUnit = null;

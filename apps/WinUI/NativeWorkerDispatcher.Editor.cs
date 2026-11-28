@@ -87,6 +87,18 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => AdoptInfo(Submit(EnsureWorker(), new { op = "info" }, token, interactive: true), expected),
             cancellation);
 
+    public Task<(NativeDocumentInfo Info, PageInfo? Page)> ReadEditedPageAsync(PageInfo previous,
+        DocumentTarget edited, CancellationToken cancellation) => Dispatch(token =>
+    {
+        ulong handle = EnsureWorker();
+        NativeDocumentInfo info = AdoptInfo(Submit(handle, new { op = "info" }, token, interactive: true), edited);
+        PageInfo? updated = info.PageCount > 0 && previous.Target != edited
+            ? ReadPage(handle, info.Target, info.FontGeneration, Math.Min(previous.Page, info.PageCount - 1),
+                info.PageCount, token)
+            : null;
+        return (info, updated);
+    }, cancellation);
+
     public Task<NativeDocumentInfo> BeginEditAsync(DocumentTarget expected, TextSelection selection,
         CancellationToken cancellation) =>
         Dispatch(token => AdoptInfo(Submit(EnsureWorker(),
