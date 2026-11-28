@@ -175,10 +175,11 @@ function Confirm-ParagraphDragSelection($process, [string] $first, [string] $sec
             Start-Sleep -Milliseconds 100
             $copied = [System.Windows.Forms.Clipboard]::GetText().Replace("`r`n", "`n")
         } while ($copied -ceq $sentinel -and [DateTime]::UtcNow -lt $deadline)
+        $selectedText = if ($copied -cne $sentinel) { $copied }
         $selection = [PSCustomObject]@{
             firstAutomationId = $a.AutomationId
             secondAutomationId = $b.AutomationId
-            copied = if ($copied -cne $sentinel) { $copied }
+            copied = $selectedText
             complete = ($copied -ceq $expected)
         }
         return $selection
