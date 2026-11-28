@@ -16,6 +16,13 @@ public partial class App : Application
 
     protected override async void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
+        string[] commandLine = Environment.GetCommandLineArgs();
+        if (commandLine.Length > 1 && commandLine[1] == LocalAgentMcpServer.Command)
+        {
+            Environment.Exit(await Task.Run(() => LocalAgentMcpServer.RunChild(commandLine)));
+            return;
+        }
+
         MainWindow current = window ??= new MainWindow();
         current.Activate();
         await current.WaitForWindowLoadedAsync();
@@ -25,7 +32,7 @@ public partial class App : Application
         var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
         string? path = activation?.Data is IFileActivatedEventArgs files
             ? FileActivation.FirstDocumentPath(files.Files.OfType<StorageFile>().Select(file => file.Path))
-            : FileActivation.FirstDocumentPath(Environment.GetCommandLineArgs().Skip(1));
+            : FileActivation.FirstDocumentPath(commandLine.Skip(1));
         if (path is not null)
             await current.OpenFileAsync(path);
         else

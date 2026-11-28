@@ -17,6 +17,7 @@ public sealed partial class MainWindow
 
     private void RefreshLocalAgentActions(bool available)
     {
+        LocalAgentChatMenuItem.IsEnabled = available;
         bool canSend = available && directEditing && dragPointer is null && editorInfo?.Selection is { } selection &&
             !SamePosition(selection.Anchor, selection.Focus);
         CodexSelectionMenuItem.IsEnabled = canSend;
