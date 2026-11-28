@@ -71,8 +71,8 @@ function Locate-ScreenPoint($window, [double] $x, [double] $y) {
 }
 
 function Select-DrawnRectangle($window, $drawing) {
-    $probe = [ordered]@{ geometry = $drawing; status = ''; mode = '' }
-    $result.drawingProbe = $probe
+    $drawingProbe = [ordered]@{ geometry = $drawing; status = ''; mode = '' }
+    $result.drawingProbe = $drawingProbe
     $fit = Find-RhwpId $window 'StatusFitPage'
     $fit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     try {
@@ -80,9 +80,9 @@ function Select-DrawnRectangle($window, $drawing) {
             param($w)
             $canvas = (Find-RhwpId $w 'DocumentCanvas').Current.BoundingRectangle
             $viewport = (Find-RhwpId $w 'DocumentViewport').Current.BoundingRectangle
-            $probe.canvas = $canvas.ToString()
-            $probe.viewport = $viewport.ToString()
-            $probe.zoom = (Find-RhwpId $w 'ZoomValue').Current.Name
+            $drawingProbe.canvas = $canvas.ToString()
+            $drawingProbe.viewport = $viewport.ToString()
+            $drawingProbe.zoom = (Find-RhwpId $w 'ZoomValue').Current.Name
             $widthScale = $canvas.Width / $drawing.pageWidth
             $heightScale = $canvas.Height / $drawing.pageHeight
             $widthScale -gt 0 -and [Math]::Abs($widthScale - $heightScale) -lt 0.01 -and
@@ -92,19 +92,19 @@ function Select-DrawnRectangle($window, $drawing) {
         $canvas = (Find-RhwpId $window 'DocumentCanvas').Current.BoundingRectangle
         $x = [int][Math]::Round($canvas.Left + $drawing.x * $canvas.Width / $drawing.pageWidth)
         $y = [int][Math]::Round($canvas.Top + $drawing.y * $canvas.Height / $drawing.pageHeight)
-        $probe.screenPoint = [ordered]@{ x = $x; y = $y }
+        $drawingProbe.screenPoint = [ordered]@{ x = $x; y = $y }
         $element = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
         if ($element) {
-            $probe.hitElement = [ordered]@{ id = $element.Current.AutomationId; class = $element.Current.ClassName }
+            $drawingProbe.hitElement = [ordered]@{ id = $element.Current.AutomationId; class = $element.Current.ClassName }
         }
 
         Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($x, $y, $app.Id)
         $null = Wait-RhwpState $app 'the rectangle is selected with no document mutation' {
             param($w)
-            $probe.status = (Find-RhwpId $w 'DocumentStatus').Current.Name
-            $probe.mode = (Find-RhwpId $w 'DocumentMode').Current.Name
-            $probe.status -ceq '도형 선택됨' -and $probe.mode -ceq '도형 선택' -and
+            $drawingProbe.status = (Find-RhwpId $w 'DocumentStatus').Current.Name
+            $drawingProbe.mode = (Find-RhwpId $w 'DocumentMode').Current.Name
+            $drawingProbe.status -ceq '도형 선택됨' -and $drawingProbe.mode -ceq '도형 선택' -and
                 -not $app.MainWindowTitle.Contains(' * ')
         } 15
     }
@@ -118,11 +118,11 @@ function Select-DrawnRectangle($window, $drawing) {
                 finally { $graphics.Dispose() }
                 $screenshot = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), 'drawing.png')
                 $image.Save($screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
-                $probe.screenshot = [IO.Path]::GetFileName($screenshot)
+                $drawingProbe.screenshot = [IO.Path]::GetFileName($screenshot)
             }
             finally { $image.Dispose() }
         }
-        catch { $probe.screenshotError = $_.Exception.Message }
+        catch { $drawingProbe.screenshotError = $_.Exception.Message }
         throw
     }
 }
