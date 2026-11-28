@@ -7,7 +7,9 @@ param(
     [string] $Evidence,
 
     [ValidateRange(1, 15)]
-    [int] $Trials = 5
+    [int] $Trials = 5,
+
+    [switch] $DiagnoseCrop
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,9 +77,49 @@ function Wait-PrefixPaint($app, $crop) {
             if ($prefixInk.AdjacentColumns -ge $crop.MinColumns -and $prefixInk.AddedPixels -ge 20) { return }
             Start-Sleep -Milliseconds 45
         } while ([DateTime]::UtcNow -lt $deadline)
-        throw 'The known prefix never appeared as visible ink in the guarded document.'
+        throw ('The known prefix never appeared as visible ink in the guarded document. Pixels {0}, adjacent columns {1}.' -f `
+            $prefixInk.AddedPixels, $prefixInk.AdjacentColumns)
     }
     finally { $prefixSampler.Dispose() }
+}
+
+function Save-CropDiagnostic($process, $window, $paragraph, $crop, [string] $path) {
+    Assert-RhwpForeground $process
+    Add-Type -AssemblyName System.Drawing
+    $viewport = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
+    $inputBounds = (Find-RhwpId $window 'DirectEditorInput').Current.BoundingRectangle
+    $textBounds = $paragraph.Current.BoundingRectangle
+    $windowBounds = $window.Current.BoundingRectangle
+    $left = [int][Math]::Max(0, [Math]::Ceiling($windowBounds.Left) + 10)
+    $top = [int][Math]::Max(0, [Math]::Ceiling($windowBounds.Top) + 10)
+    $width = [int]([Math]::Floor($windowBounds.Right) - 10 - $left)
+    $height = [int]([Math]::Floor($windowBounds.Bottom) - 10 - $top)
+    if ($width -le 30 -or $height -le 30) { throw 'The owned window is too small to diagnose the crop.' }
+    $owned = [NativeKeyPaintSampler]::new($process.MainWindowHandle, [uint32]$process.Id, $width, $height)
+    $capture = [System.Drawing.Bitmap]::new($width, $height)
+    try {
+        foreach ($point in @(@{x=$left; y=$top}, @{x=$left+$width-1; y=$top},
+            @{x=$left; y=$top+$height-1}, @{x=$left+$width-1; y=$top+$height-1})) {
+            if (-not $owned.TargetOwns($point.x, $point.y)) {
+                throw 'The app did not own all edges of the diagnostic screenshot.'
+            }
+        }
+        $nativePixels = $owned.ReadPixels($left, $top)
+        [IO.File]::WriteAllBytes([IO.Path]::ChangeExtension($path, 'bgra'), $nativePixels)
+        $graphics = [System.Drawing.Graphics]::FromImage($capture)
+        try { $graphics.CopyFromScreen($left, $top, 0, 0, $capture.Size) }
+        finally { $graphics.Dispose() }
+        Assert-RhwpForeground $process
+        $capture.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    finally {
+        $capture.Dispose()
+        $owned.Dispose()
+    }
+    [PSCustomObject]@{
+        screenLeft = $left; screenTop = $top; width = $width; height = $height
+        paragraph = $textBounds.ToString(); viewport = $viewport.ToString(); directInput = $inputBounds.ToString()
+    }
 }
 
 try {
@@ -117,6 +159,15 @@ try {
         $crop = Select-BodyCrop $window (Find-Paragraph $window $prefix)
         $trial.crop = $crop
         $trial.lastCheck = 'confirm the transmitted prefix actually painted'
+        if ($DiagnoseCrop) {
+            try {
+                $destination = [IO.Path]::GetFullPath($Evidence)
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+                $trial.diagnostic = Save-CropDiagnostic $app $window (Find-Paragraph $window $prefix) $crop `
+                    ([IO.Path]::Combine([IO.Path]::GetDirectoryName($destination), 'paint-calibration.png'))
+            }
+            catch { $trial.diagnosticError = $_.Exception.Message }
+        }
         Wait-PrefixPaint $app $crop
 
         $trial.lastCheck = 'establish a stable guarded baseline in the next digit region'
