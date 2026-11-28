@@ -278,7 +278,7 @@
                                 <TextBlock Text="S" TextDecorations="Strikethrough" FontSize="16" />
                             </Button>
                             <TextBox x:Name="FormattingFontSize" Width="62" Height="32" MinWidth="0" MaxLength="7"
-                                     VerticalAlignment="Center" Padding="8,4"
+                                     VerticalAlignment="Center" Padding="8,6,8,4"
                                      PlaceholderText="pt" InputScope="Number" IsEnabled="False"
                                      KeyDown="OnFormattingSizeKeyDown" TextChanged="OnFormattingSizeTextChanged"
                                      AutomationProperties.Name="글자 크기(포인트)"
