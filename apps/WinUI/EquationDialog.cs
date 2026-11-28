@@ -178,6 +178,8 @@ internal sealed class EquationDialog
         dialog.KeyboardAccelerators.Add(confirm);
 
         script.TextChanged += OnScriptChanged;
+        script.SelectionChanged += (_, _) => ScheduleSuggestionsRefresh();
+        script.GotFocus += (_, _) => ScheduleSuggestionsRefresh();
         script.PreviewKeyDown += OnScriptKeyDown;
         script.TextCompositionStarted += (_, _) =>
         {
@@ -297,6 +299,13 @@ internal sealed class EquationDialog
     private void RefreshInput()
     {
         SchedulePreview();
+        ScheduleSuggestionsRefresh();
+    }
+
+    private void ScheduleSuggestionsRefresh()
+    {
+        // The text and caret can change in separate XAML notifications. In both
+        // cases, read the script only after the current input event finishes.
         if (!insertingTemplate && !composing)
             dialog.DispatcherQueue.TryEnqueue(RefreshSuggestions);
     }
@@ -304,16 +313,15 @@ internal sealed class EquationDialog
     private void RefreshSuggestions()
     {
         if (!active || composing || script.FocusState == FocusState.Unfocused ||
-            script.SelectionLength != 0 || CommandPrefixStart() is not int start)
+            script.SelectionLength != 0 || CommandPrefix() is not { } prefix)
         {
             HideSuggestions();
             return;
         }
 
-        string prefix = script.Text[start..script.SelectionStart];
         EquationTemplate[] options = EquationTemplates.Groups.SelectMany(group => group.Items)
-            .Where(item => item.Command.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(item.Script, prefix, StringComparison.Ordinal))
+            .Where(item => item.Command.StartsWith(prefix.Text, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(item.Script, prefix.Text, StringComparison.Ordinal))
             .Take(8).ToArray();
         suggestions.ItemsSource = options;
         suggestions.Visibility = options.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -321,14 +329,16 @@ internal sealed class EquationDialog
             suggestions.SelectedIndex = 0;
     }
 
-    private int? CommandPrefixStart()
+    private (int Start, string Text)? CommandPrefix()
     {
-        int start = script.SelectionStart;
-        while (start > 0 && char.IsAsciiLetter(script.Text[start - 1]))
+        string text = script.Text;
+        int end = Math.Min(script.SelectionStart, text.Length);
+        int start = end;
+        while (start > 0 && char.IsAsciiLetter(text[start - 1]))
             start--;
 
-        return script.SelectionStart - start >= 2 && (start == 0 || script.Text[start - 1] != '\\')
-            ? start : null;
+        return end - start >= 2 && (start == 0 || text[start - 1] != '\\')
+            ? (start, text[start..end]) : null;
     }
 
     private void HideSuggestions()
@@ -366,8 +376,8 @@ internal sealed class EquationDialog
         args.Handled = true;
     }
 
-    private bool Complete(EquationTemplate item) => CommandPrefixStart() is int start &&
-        string.IsNullOrEmpty(script.SelectedText) && Insert(item, start, script.SelectionStart - start, separate: false);
+    private bool Complete(EquationTemplate item) => CommandPrefix() is { } prefix &&
+        script.SelectionLength == 0 && Insert(item, prefix.Start, prefix.Text.Length, separate: false);
 
     private bool Insert(EquationTemplate item, int start, int length, bool separate)
     {
