@@ -1,0 +1,71 @@
+name: Verify native WinUI SDK payload exclusions
+
+on:
+  push:
+    branches:
+      - task/8701-winui-native-sdk-audit
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 62269db708abd39e91c2339779f25f6f5077bfc2
+  RHWP_APP_TREE: 23ab1e3b10982bc94cfe4d9ca725c648fc05d1de
+  RHWP_SKIA_SOURCE: a7f959f446f49224766fb7aea617858c8eb7644f
+
+jobs:
+  sdk-audit:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Check out audit tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: audit-tools
+
+      - name: Check out the exact native app and the matching Rust baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 4
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the already verified matching Native Skia package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46103808068
+          name: rhwp-winui-x64-a7f959f446f49224766fb7aea617858c8eb7644f
+          path: baseline
+
+      - name: Extract and validate the source-matched Native DLL and SDK inventory
+        shell: pwsh
+        run: |
+          & './audit-tools/prepare-native-sdk-audit.ps1' -Repository './source' -Baseline './baseline' -Evidence './evidence'
+
+      - name: Test SDK exclusions in an isolated native WinUI publish
+        shell: pwsh
+        run: |
+          & './audit-tools/test-webview-sdk-exclusion.ps1' -Repository './source' -StandardOutput './evidence' -Evidence './evidence'
+
+      - name: Preserve SDK exclusion verification
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-sdk-exclusion-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
