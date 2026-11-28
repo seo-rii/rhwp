@@ -7,7 +7,9 @@ param(
     [string] $Evidence,
 
     [ValidateRange(1, 15)]
-    [int] $Trials = 5
+    [int] $Trials = 5,
+
+    [string] $TwoPageFixture
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +23,7 @@ $result = [ordered]@{
     captureDeadlineMs = 2400
     darkenedPixel = [ordered]@{ maximumLuminance = 191; minimumDifference = 36 }
     trials = @()
+    twoPageFixture = [bool]$TwoPageFixture
 }
 $app = $null
 $sampler = $null
@@ -33,6 +36,62 @@ function Find-Paragraph($window, [string] $text) {
     if (-not $canvas) { return }
     foreach ($element in (Find-RhwpClass $canvas 'DocumentParagraph')) {
         if ($element.Current.Name -ceq $text) { return $element }
+    }
+}
+
+function Read-TwoVisiblePaperSheets($app, $window, $paragraph) {
+    $viewport = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
+    $textBounds = $paragraph.Current.BoundingRectangle
+    $x = [int]($viewport.Left + $viewport.Width / 2)
+    $top = [int]($viewport.Top + 10)
+    $end = [int]($textBounds.Bottom + 20)
+    if ($end -gt $viewport.Bottom -or $end - $top -lt 160) { throw 'Two page sheets were not in view.' }
+    $line = [NativeKeyPaintSampler]::new($app.MainWindowHandle, [UInt32]$app.Id, 1, $end - $top)
+    try { $pixels = $line.ReadPixels($x, $top) }
+    finally { $line.Dispose() }
+    $runs = @()
+    $start = -1
+    for ($y = 0; $y -lt $pixels.Length / 4; $y++) {
+        $offset = $y * 4
+        $paper = $pixels[$offset] -ge 253 -and $pixels[$offset + 1] -ge 253 -and $pixels[$offset + 2] -ge 253
+        if ($paper -and $start -eq -1) { $start = $y }
+        if ($start -ge 0 -and (-not $paper -or $y -eq $pixels.Length / 4 - 1)) {
+            if ($y - $start -ge 32) { $runs += [PSCustomObject]@{ top = $top + $start; bottom = $top + $y } }
+            $start = -1
+        }
+    }
+    if ($runs.Count -ne 2 -or $textBounds.Top -lt $runs[1].top -or $textBounds.Bottom -gt $runs[1].bottom) {
+        throw 'Two painted white page bands separated by the page gap were not visible at the measured caret.'
+    }
+    return $runs
+}
+
+function Enter-SecondPageText($app, $window, $trial) {
+    $viewport = Find-RhwpId $window 'DocumentViewport'
+    $scroll = $viewport.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+    if (-not $scroll.Current.VerticallyScrollable) { throw 'The two-sheet fixture did not expose native vertical scrolling.' }
+    $scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100)
+    $window = Wait-RhwpState $app 'the second sheet automation geometry' {
+        param($window)
+        $page = Find-RhwpId $window 'PagePosition'
+        $page.Current.Name -match '^2\s*/\s*2' -and (Find-Paragraph $window '731')
+    }
+    Start-Sleep -Milliseconds 300
+    $paragraph = Find-Paragraph $window '731'
+    $trial.visiblePaperBands = @(Read-TwoVisiblePaperSheets $app $window $paragraph)
+    $textBounds = $paragraph.Current.BoundingRectangle
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::Click([int]($textBounds.Left + $textBounds.Width / 2),
+        [int]($textBounds.Top + $textBounds.Height / 2), $app.Id)
+    $null = Wait-RhwpState $app 'the second sheet accepts physical document focus' {
+        Test-RhwpFocus $app 'DirectEditorInput'
+    }
+    Send-RhwpKeys $app @(0x23) # End
+    $null = Wait-RhwpState $app 'the Native caret reached the end of the second sheet line' {
+        param($window)
+        $caret = (Find-RhwpId $window 'DirectEditorInput').Current.BoundingRectangle
+        $caret.Left -ge $textBounds.Right - 4 -and
+            $caret.Top -ge $trial.visiblePaperBands[1].top -and $caret.Bottom -lt $trial.visiblePaperBands[1].bottom + 20
     }
 }
 
@@ -98,25 +157,45 @@ try {
     $exe = (Resolve-Path -LiteralPath $AppPath).Path
     $result.executableSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
 
+    if ($TwoPageFixture) { $TwoPageFixture = (Resolve-Path -LiteralPath $TwoPageFixture).Path }
     for ($i = 1; $i -le $Trials; $i++) {
         $trial = [ordered]@{ trial = $i; lastCheck = 'start a disposable blank document' }
         $result.trials += $trial
-        $app = Start-RhwpProbe $exe
-        $window = Wait-RhwpState $app $trial.lastCheck {
-            param($window)
-            $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and
-                (Find-RhwpId $window 'DocumentCanvas') -and (Find-RhwpId $window 'DocumentViewport')
-        } 60
-        Set-RhwpForeground $app
-        if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
-            (Find-RhwpId $window 'DocumentCanvas').SetFocus()
-            $null = Wait-RhwpState $app 'blank document canvas focus' { Test-RhwpFocus $app 'DocumentCanvas' }
-            Send-RhwpKeys $app @(0x71) # F2
+        if ($TwoPageFixture) {
+            $trial.lastCheck = 'start a known two-sheet document'
+            $app = Start-RhwpProbe $exe $TwoPageFixture
+            $window = Wait-RhwpState $app $trial.lastCheck {
+                param($window)
+                $page = Find-RhwpId $window 'PagePosition'
+                $app.MainWindowTitle.Contains([IO.Path]::GetFileName($TwoPageFixture)) -and
+                    $page -and $page.Current.Name -match '^1\s*/\s*2'
+            } 60
+            Set-RhwpForeground $app
+            $pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+            if ($pattern.Current.CanMaximize) {
+                $pattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+                Start-Sleep -Milliseconds 300
+            }
+            $trial.lastCheck = 'position the caret on sheet two while sheet one remains on screen'
+            Enter-SecondPageText $app $window $trial
         }
-        $null = Wait-RhwpState $app 'native editor typing focus' { Test-RhwpFocus $app 'DirectEditorInput' }
-
-        $trial.lastCheck = 'seed an exact physical numeric prefix and find its glyph bounds'
-        Send-RhwpDigits $app $prefix
+        else {
+            $app = Start-RhwpProbe $exe
+            $window = Wait-RhwpState $app $trial.lastCheck {
+                param($window)
+                $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and
+                    (Find-RhwpId $window 'DocumentCanvas') -and (Find-RhwpId $window 'DocumentViewport')
+            } 60
+            Set-RhwpForeground $app
+            if (-not (Test-RhwpFocus $app 'DirectEditorInput')) {
+                (Find-RhwpId $window 'DocumentCanvas').SetFocus()
+                $null = Wait-RhwpState $app 'blank document canvas focus' { Test-RhwpFocus $app 'DocumentCanvas' }
+                Send-RhwpKeys $app @(0x71) # F2
+            }
+            $null = Wait-RhwpState $app 'native editor typing focus' { Test-RhwpFocus $app 'DirectEditorInput' }
+            $trial.lastCheck = 'seed an exact physical numeric prefix and find its glyph bounds'
+            Send-RhwpDigits $app $prefix
+        }
         $window = Wait-RhwpState $app $trial.lastCheck {
             param($window)
             $paragraph = Find-Paragraph $window $prefix
