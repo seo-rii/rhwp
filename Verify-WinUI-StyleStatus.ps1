@@ -49,6 +49,16 @@ function Read-Language($window) {
     }
 }
 
+function Find-ConfirmationButton($window, [string] $name) {
+    $type = [System.Windows.Automation.AutomationElement]
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($type::NameProperty, $name),
+        [System.Windows.Automation.PropertyCondition]::new($type::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button))
+    $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
+        Where-Object { Test-UsableControl $_ } | Select-Object -First 1
+}
+
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $app = $null
 $result = [ordered]@{
@@ -112,6 +122,13 @@ try {
             $app.MainWindowTitle.Contains(' * ')
     } 15
     $result.appliedParagraphStyle = (Find-RhwpId $window 'ParagraphStyleButton').Current.ItemStatus
+    $window = Wait-RhwpState $app 'the style command returns focus to the editor' {
+        Test-RhwpFocus $app 'DirectEditorInput'
+    } 12
+    Send-RhwpKeys $app @(0x31)
+    $window = Wait-RhwpState $app 'the document has unsaved content' {
+        param($w) (Read-RhwpParagraphs $w) -contains '1'
+    } 12
 
     $result.stage = 'select the English font language scope'
     $window = Wait-RhwpState $app 'the font language is a ComboBox with the representative value selected' {
@@ -143,6 +160,26 @@ try {
     if ($result.zoomAfterFitWidth -notmatch '^\d+%$' -or $result.zoomAfterFitPage -notmatch '^\d+%$') {
         throw 'A fit command did not leave a readable zoom percentage.'
     }
+
+    $result.stage = 'cancel and discard a dirty close'
+    if (-not $app.CloseMainWindow()) { throw 'Could not close the edited window.' }
+    $window = Wait-RhwpState $app 'the close prompt offers Cancel and Discard' {
+        param($w) (Find-ConfirmationButton $w '취소') -and (Find-ConfirmationButton $w '저장 안함')
+    } 12
+    Click-Control (Find-ConfirmationButton $window '취소')
+    $window = Wait-RhwpState $app 'cancel leaves the content and process active' {
+        param($w) -not (Find-ConfirmationButton $w '저장 안함') -and ((Read-RhwpParagraphs $w) -contains '1')
+    } 12
+    $result.cancelKeptDocument = $true
+    if (-not $app.CloseMainWindow()) { throw 'Could not close the edited window again.' }
+    $window = Wait-RhwpState $app 'the close prompt returns' {
+        param($w) Find-ConfirmationButton $w '저장 안함'
+    } 12
+    Click-Control (Find-ConfirmationButton $window '저장 안함')
+    if (-not $app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+        throw 'The edited application did not exit normally after discarding.'
+    }
+    $result.discardedAndExited = $true
     $result.status = 'passed'
 }
 catch {
