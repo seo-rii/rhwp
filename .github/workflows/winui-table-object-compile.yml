@@ -1,4 +1,4 @@
-name: Compile Native WinUI table object editing on Windows x64
+name: Compile the corrected cumulative WinUI editor on Windows x64
 
 on:
   push:
@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 2a43d1a424e3b2a4053d780123b4ae667422e1cc
-  RHWP_APP_TREE: ac643b8fbaa786ffbce9ee635817e2366c85ece5
+  RHWP_APP_SOURCE: e1e5597dd16f6d434865ec21f3d1fc1304aca109
+  RHWP_APP_TREE: 0be22aa6978bc5e839d8a6a308dcb5b79118be9b
   RHWP_SKIA_SOURCE: 3db1374f9974639bf64d19001af761f5e7cac8e6
   RHWP_SKIA_TREE: b567d474d87017a6eef9edc3a8c4f5a09c1fbc8a
   RHWP_SKIA_SHA256: 5033d365c417e02df25cb8735c99c3c44f1e9206b0257575b67f138226c89c36
