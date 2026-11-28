@@ -414,6 +414,12 @@ try {
     if ($result.narrow.window.widthDip -lt 520 -or $result.narrow.window.widthDip -gt 600) {
         throw 'The narrow toolbar capture did not reach the requested 520–600 logical pixels.'
     }
+    foreach ($requiredId in @('NewDocument', 'OpenDocument', 'SaveDocument')) {
+        if (-not ($result.narrow.actions | Where-Object { $_.id -eq $requiredId -and $_.visible })) {
+            throw "Priority command $requiredId was hidden at the narrow width."
+        }
+    }
+    if (-not $result.narrow.overflowOpened) { throw 'The narrow toolbar did not open native command overflow.' }
     if ($result.formattingCaretMoves.discontinuityCount -ne 0) {
         throw 'The toolbar lost its bounds or enabled formatting during a valid selection move.'
     }

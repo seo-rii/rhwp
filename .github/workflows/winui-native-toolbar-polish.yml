@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 2c987e855d31ea90da72ec05bf80c6bf5dfa62d0
-  RHWP_APP_TREE: 8da2154c096ef487b9d5f34867d9f27cdf564d3b
+  RHWP_APP_SOURCE: b77db9732965e00897c2be4dc690175e8d1ab8b5
+  RHWP_APP_TREE: 612aed44a989fca6078a2188645744d6358c16fe
   RHWP_BASELINE_SOURCE: ba6b3562b1545d1bc343aaef2089b3cd7f9df646
   RHWP_BASELINE_TREE: 10e3e6ec3f8638c4f419e9933c01f5092fd2e095
   RHWP_BASELINE_SHA256: e0280e03aa436b3fbdf7a34df219981c0279a9d3643f0305a409326c09ae935b
@@ -66,7 +66,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46129246169'
+          run-id: '46132961993'
           name: rhwp-winui-native-x64
           path: input-baseline
 
@@ -150,7 +150,7 @@ jobs:
               '-Evidence', './evidence/ascii-input-latency.json'
           )
           if ($env:INPUT_BASELINE_AVAILABLE -eq 'true') {
-              $expected = '9eda5481d06d978207a2af894be4bec63de3275c2a772279868b4f4242aeca29'
+              $expected = 'd2eb336cb1c526f9c30100401b47bbc63b824913cd0821cd312028c62349d022'
               if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne $expected) {
                   throw 'Unexpected previous executable for latency comparison.'
               }

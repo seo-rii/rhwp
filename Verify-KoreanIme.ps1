@@ -204,6 +204,12 @@ function Measure-KoreanCommit($app, $measurement, [Diagnostics.Stopwatch] $clock
     $measurement.observation = 'first exact committed UI Automation text after physical final Space'
     $measurement.sampleCount = 0
     $measurement.maxPollStartGapMs = 0
+    # Include the actual final Space in the exact body string. Without this,
+    # UI Automation may already show the complete composition before Space.
+    if (-not $paragraphId) {
+        $expected += ' '
+        $latin += ' '
+    }
     $previous = $null
     while ($clock.ElapsedMilliseconds -lt 15000) {
         $started = $clock.Elapsed.TotalMilliseconds
@@ -213,7 +219,7 @@ function Measure-KoreanCommit($app, $measurement, [Diagnostics.Stopwatch] $clock
         $previous = $started
         $measurement.sampleCount++
         try {
-            $actual = @(Get-RhwpTypingText $app $paragraphId | ForEach-Object { $_.TrimEnd() })
+            $actual = @(Get-RhwpTypingText $app $paragraphId)
             if ($app.HasExited) { throw 'RHWP exited before the IME measurement completed.' }
             if ($app.MainWindowTitle.Contains(' * ')) {
                 if ($actual -ccontains $expected) {
