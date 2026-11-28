@@ -43,6 +43,7 @@ function Invoke-ExplorerFileDrop([string] $filePath, [IntPtr] $editorHandle, [in
         $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
         $shellProcess = Get-Process -Id $window.Current.ProcessId
         if ($shellProcess.Path -ine $explorer) { throw 'The Shell fixture window is not the system Explorer process.' }
+        $result.explorerAuthority = Get-ProcessAuthority $shellProcess.Id
         $screen = [System.Windows.Forms.Screen]::FromPoint([System.Drawing.Point]::new($x, $y)).WorkingArea
         $xPosition = if ($x -gt $screen.Left + 512) { $screen.Left } else { $screen.Right - 470 }
         if (-not [RhwpShellFileDrop]::MoveWindow($handle, $xPosition, $screen.Top, 460, [Math]::Min(550, $screen.Height), $true)) {
@@ -57,7 +58,7 @@ function Invoke-ExplorerFileDrop([string] $filePath, [IntPtr] $editorHandle, [in
             $item = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
                 [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
                 -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty -and
-                    $_.Current.Name -cin @($fileName, $fileStem) -and
+                    @($fileName, $fileStem) -ccontains $_.Current.Name -and
                     $_.Current.ControlType -in @([System.Windows.Automation.ControlType]::ListItem,
                         [System.Windows.Automation.ControlType]::DataItem)
             } | Select-Object -First 1
@@ -77,6 +78,11 @@ function Invoke-ExplorerFileDrop([string] $filePath, [IntPtr] $editorHandle, [in
     }
 }
 
+function Get-ProcessAuthority([int] $processId) {
+    try { return [RhwpShellFileDrop]::ReadProcessAuthority($processId) }
+    catch { return [ordered]@{ error = $_.Exception.GetBaseException().Message } }
+}
+
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $documents = @(
     @{ path = (Resolve-Path -LiteralPath $Hwp).Path; extension = '.hwp' },
@@ -89,6 +95,7 @@ $result = [ordered]@{
     transfer = if ($UseExplorer) { 'Physical file drag from Windows Explorer' } else { 'OLE drag using a native Windows Shell file IDataObject; Copy' }
     documents = @()
     attempts = @()
+    harnessAuthority = Get-ProcessAuthority $PID
 }
 $app = $null
 $temp = $null
@@ -96,6 +103,7 @@ try {
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-shell-drop-' + [Guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($temp)
     $app = Start-RhwpProbe $exe
+    $result.receiverAuthority = Get-ProcessAuthority $app.Id
     $window = Wait-RhwpState $app 'editor ready before a dropped document' {
         param($w)
         $viewport = Find-RhwpId $w 'DocumentViewport'

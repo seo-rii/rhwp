@@ -37,6 +37,15 @@ public static class RhwpShellFileDrop
     private static extern int SHCreateDataObject(IntPtr folder, uint count, IntPtr[] children, IntPtr inner, ref Guid iid, out IntPtr data);
     [DllImport("shell32.dll")]
     private static extern int SHDoDragDrop(IntPtr sourceWindow, IntPtr data, IOleDropSource source, uint allowedEffects, out uint effect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr data, uint length, out uint required);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
 
     [ComImport, Guid("00000121-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IOleDropSource
@@ -80,6 +89,55 @@ public static class RhwpShellFileDrop
         public int X, Y;
         public uint Data, Flags, Time;
         public UIntPtr ExtraInfo;
+    }
+
+    public sealed class ProcessAuthority
+    {
+        public int IntegrityRid { get; private set; }
+        public bool Elevated { get; private set; }
+        public bool UiAccess { get; private set; }
+
+        public ProcessAuthority(int integrityRid, bool elevated, bool uiAccess)
+        {
+            IntegrityRid = integrityRid;
+            Elevated = elevated;
+            UiAccess = uiAccess;
+        }
+    }
+
+    public static ProcessAuthority ReadProcessAuthority(int processId)
+    {
+        const uint queryLimitedInformation = 0x1000;
+        const uint queryToken = 0x0008;
+        IntPtr process = OpenProcess(queryLimitedInformation, false, processId);
+        if (process == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr token = IntPtr.Zero;
+        IntPtr label = IntPtr.Zero;
+        IntPtr flag = IntPtr.Zero;
+        try
+        {
+            if (!OpenProcessToken(process, queryToken, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            uint size;
+            GetTokenInformation(token, 25, IntPtr.Zero, 0, out size); // TokenIntegrityLevel
+            if (size == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            label = Marshal.AllocHGlobal(checked((int)size));
+            if (!GetTokenInformation(token, 25, label, size, out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            IntPtr sid = Marshal.ReadIntPtr(label);
+            uint last = (uint)Marshal.ReadByte(GetSidSubAuthorityCount(sid)) - 1;
+            int integrity = Marshal.ReadInt32(GetSidSubAuthority(sid, last));
+            flag = Marshal.AllocHGlobal(sizeof(int));
+            if (!GetTokenInformation(token, 20, flag, sizeof(int), out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            bool elevated = Marshal.ReadInt32(flag) != 0;
+            if (!GetTokenInformation(token, 26, flag, sizeof(int), out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return new ProcessAuthority(integrity, elevated, Marshal.ReadInt32(flag) != 0);
+        }
+        finally
+        {
+            if (flag != IntPtr.Zero) Marshal.FreeHGlobal(flag);
+            if (label != IntPtr.Zero) Marshal.FreeHGlobal(label);
+            if (token != IntPtr.Zero) CloseHandle(token);
+            CloseHandle(process);
+        }
     }
 
     public static string Drop(IntPtr target, int targetProcess, int x, int y, string[] files)
