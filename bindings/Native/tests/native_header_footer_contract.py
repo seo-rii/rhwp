@@ -49,7 +49,7 @@ def run(library):
         for file_format in ("hwp", "hwpx"):
             prepared = accepted(op="prepareSave", target=target, format=file_format)
             data = worker.copy_buffer(prepared)
-            accepted(op="cancelSave", documentId=target["documentId"], token=prepared["token"])
+            accepted(op="acknowledgeSave", documentId=target["documentId"], token=prepared["token"])
             opened = worker.wait(worker.open_bytes(data, replace=target))["info"]
             target = {key: opened[key] for key in ("documentId", "revision")}
             assert texts(True) == ["머리말 😀"]
