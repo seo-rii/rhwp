@@ -13,18 +13,55 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 
 Add-Type -TypeDefinition @'
 using System;
+using Accessibility;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class RhwpPrintProbeWindow
 {
+    private const uint ObjIdClient = 0xFFFFFFFC;
+    private const int TakeSelection = 2;
+    private const int StateSelected = 2;
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
+
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
     public static extern IntPtr SetEditText(IntPtr window, uint message, IntPtr unused, string text);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
     public static extern IntPtr GetEditText(IntPtr window, uint message, IntPtr capacity, StringBuilder text);
+
+    public static string VerifyPrinter(IntPtr window, string name, bool select)
+    {
+        var iid = typeof(IAccessible).GUID;
+        IAccessible printers;
+        var result = AccessibleObjectFromWindow(window, ObjIdClient, ref iid, out printers);
+        if (result != 0 || printers == null) return "MSAA access failed: " + result.ToString("X8");
+        try
+        {
+            var childCount = printers.accChildCount;
+            for (int child = 1; child <= childCount; ++child)
+            {
+                var candidate = printers.get_accName(child);
+                if (!string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (select) printers.accSelect(TakeSelection, child);
+                return (Convert.ToInt32(printers.get_accState(child)) & StateSelected) != 0
+                    ? "selected" : "verified queue was not selected";
+            }
+            return "verified queue not available in the native list (" + childCount + " items)";
+        }
+        catch (COMException error)
+        {
+            return "MSAA queue check failed: " + error.ErrorCode.ToString("X8");
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(printers);
+        }
+    }
 }
-'@
+'@ -ReferencedAssemblies 'Accessibility.dll'
 
 function Test-Visible($element) {
     return $element -and -not $element.Current.IsOffscreen -and -not $element.Current.BoundingRectangle.IsEmpty
@@ -234,13 +271,29 @@ try {
     else {
         $printer = Find-Named $dialog ([System.Windows.Automation.ControlType]::ListItem) $queue.Name
         $selected = $null
-        if (-not $printer -or -not $printer.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selected)) {
-            $result.virtualOutput = 'printer selection control unavailable'
+        $printerList = $null
+        if ($printer -and $printer.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selected)) {
+            $selected.Select()
+            if (-not $selected.Current.IsSelected) { throw 'The virtual queue was not positively selected.' }
+            $result.printerSelection = 'UI Automation selected the exact virtual queue'
+        }
+        else {
+            $printerList = $dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+                $_.Current.ClassName -eq 'SysListView32' -and $_.Current.AutomationId -eq '1' -and
+                    $_.Current.ProcessId -eq $app.Id -and $_.Current.NativeWindowHandle -ne 0 -and (Test-Visible $_)
+            } | Select-Object -First 1
+            if ($printerList) {
+                $result.printerSelection = [RhwpPrintProbeWindow]::VerifyPrinter(
+                    [IntPtr]$printerList.Current.NativeWindowHandle, $queue.Name, $true)
+                if ($result.printerSelection -ne 'selected') { $printerList = $null }
+            }
+        }
+        if (-not $selected -and -not $printerList) {
+            $result.virtualOutput = 'exact virtual queue selection unavailable'
             Click-Expected (Find-Named $dialog $buttonType 'Cancel') $app.Id
         }
         else {
-            $selected.Select()
-            if (-not $selected.Current.IsSelected) { throw 'The virtual queue was not positively selected.' }
             $pages = Find-Named $dialog $radioType 'Pages'
             Click-Expected $pages $app.Id
             $pageRange = Wait-Value 'the enabled page range field' {
@@ -253,7 +306,11 @@ try {
                 } | Select-Object -First 1
             }
             Set-ExactValue $pageRange '2'
-            if (-not $selected.Current.IsSelected) { throw 'The virtual queue selection changed before submission.' }
+            if (($selected -and -not $selected.Current.IsSelected) -or
+                ($printerList -and [RhwpPrintProbeWindow]::VerifyPrinter(
+                    [IntPtr]$printerList.Current.NativeWindowHandle, $queue.Name, $false) -ne 'selected')) {
+                throw 'The virtual queue selection changed before submission.'
+            }
             $print = Find-Named $dialog $buttonType 'Print'
             if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne [IntPtr]$dialog.Current.NativeWindowHandle) {
                 throw 'The previously checked print dialog is no longer in the foreground.'
