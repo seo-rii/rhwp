@@ -10,8 +10,7 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 965f52b7e22643605ae84241fd1916345728883e
-  RHWP_APP_SHA256: c13b82a2bccd671b10888ba453d66352cd85253f7a47de2ad884f9417433729a
+  RHWP_APP_SOURCE: 9ac3e7c4a2d8ff20ba901b2269c12a491962ac94
   RHWP_NATIVE_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
 
 jobs:
@@ -36,8 +35,8 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46164232538'
-          name: rhwp-winui-native-x64
+          run-id: '46164838915'
+          artifact-ids: '15270714471'
           path: candidate
       - name: Verify input, autocomplete, live RGB ink, and stored equation
         shell: powershell
@@ -45,12 +44,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $exe = './candidate/Rhwp.WinUI.exe'
           $receipt = Get-Content -Raw './candidate/build-receipt.json' | ConvertFrom-Json
+          $sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($receipt.sourceRevision -cne $env:RHWP_APP_SOURCE -or
               $receipt.nativeSourceRevision -cne $env:RHWP_NATIVE_SOURCE -or
               -not $receipt.nativeCapabilities.equationColor -or
-              (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
+              $sha256 -cne $receipt.executableSha256) {
               throw 'Downloaded equation candidate differs from the preflight build.'
           }
+          $null = New-Item -ItemType Directory -Path './evidence' -Force
+          Copy-Item -LiteralPath './candidate/build-receipt.json' -Destination './evidence/build-receipt.json'
           $tokens = $null
           $errors = $null
           $probe = (Resolve-Path './Verify-WinUI-EquationPopup.ps1').Path
@@ -59,7 +61,7 @@ jobs:
             throw ($errors | ForEach-Object { "${probe}:$($_.Extent.StartLineNumber): $($_.Message)" } | Out-String)
           }
           & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-equation-popup.json' -RequireColor -VerifyPointerInsert
+            -Evidence './evidence/gui-equation-popup.json' -RequireColor -RequireUnscrolledPreview -VerifyPointerInsert
       - name: Preserve the Windows equation proof
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

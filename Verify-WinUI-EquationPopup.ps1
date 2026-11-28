@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Evidence,
     [switch] $RequireColor,
+    [switch] $RequireUnscrolledPreview,
     [switch] $VerifyPointerInsert,
     [switch] $VerifyKeyboardInsert
 )
@@ -24,6 +25,7 @@ $result = [ordered]@{
     executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     fixtureSha256 = $fixtureHash.ToLowerInvariant()
     requireColor = $RequireColor.IsPresent
+    requireUnscrolledPreview = $RequireUnscrolledPreview.IsPresent
 }
 
 function Is-Visible($control) {
@@ -78,7 +80,7 @@ function Read-PreviewLayout($window) {
     $image = Find-RhwpId $window 'EquationPreviewImage'
     $status = Find-RhwpId $window 'EquationPreviewStatus'
     $imageBounds = if ($image) { $image.Current.BoundingRectangle.ToString() }
-    $statusName = if ($status) { $status.Current.Name }
+    $statusName = if ($status) { [string]$status.Current.Name }
     [ordered]@{
         imagePresent = [bool]$image
         imageVisible = [bool](Is-Visible $image)
@@ -132,7 +134,7 @@ function Save-EquationPreview($app, $window, [string] $file, [string] $expectedC
                 }
             }
         }
-        if ($matchingInk -lt 3) { throw "The equation preview contained no measurable $expectedColor ink." }
+        if ($matchingInk -lt 3) { return $null }
         $nil = New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force
         $bitmap.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
         [ordered]@{ width = $width; height = $height; matchingInk = $matchingInk; image = $file }
@@ -193,7 +195,8 @@ try {
     } 10
     $window = Wait-RhwpState $app 'inserting a search result renders the alpha preview' {
         param($w)
-        [bool](Find-RhwpId $w 'EquationPreviewImage')
+        $image = Find-RhwpId $w 'EquationPreviewImage'
+        $image -and (-not $RequireUnscrolledPreview -or (Is-Visible $image))
     } 15
     $result.alphaPreviewBeforeScrolling = Read-PreviewLayout $window
     if (-not $result.alphaPreviewBeforeScrolling.imageVisible) {
@@ -254,6 +257,7 @@ try {
         [System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(18)
     $expectedColor = '#000000'
     if ($RequireColor) {
+        $result.stage = 'select and dismiss the formula color picker'
         $window = Wait-RhwpState $app 'the formula color button is visible' {
             param($w)
             $button = Find-RhwpId $w 'EquationColorButton'
@@ -267,29 +271,37 @@ try {
         $field = Find-RhwpId $window 'HexTextBox'
         $field.SetFocus()
         $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('#123456')
-        Send-RhwpKeys $app @(0x09)
         $window = Wait-RhwpState $app 'the formula color swatch is updated' {
             param($w)
             (Find-RhwpId $w 'EquationColorButton').Current.Name.EndsWith('#123456')
         } 10
-        Click-EquationControl $app (Find-RhwpId $window 'EquationScript')
+        $result.selectedColor = '#123456'
+        Send-RhwpKeys $app @(0x1B) # Dismiss the flyout above the dialog before capturing the preview.
+        $window = Wait-RhwpState $app 'the color flyout is closed and the equation dialog remains open' {
+            param($w)
+            (Is-Visible (Find-RhwpId $w 'EquationColorButton')) -and
+            (-not (Is-Visible (Find-RhwpId $w 'HexTextBox')))
+        } 10
         $expectedColor = '#123456'
     }
+    $result.stage = 'capture the equation preview ink'
     $window = Wait-RhwpState $app 'the configured fraction is rendered before inserting' {
         param($w)
-        (Find-RhwpId $w 'EquationPreviewImage') -and
-        (-not (Is-Visible (Find-RhwpId $w 'EquationColorPicker')))
+        [bool](Find-RhwpId $w 'EquationPreviewImage')
     } 15
     $result.fractionPreviewBeforeScrolling = Read-PreviewLayout $window
-    if (-not $result.fractionPreviewBeforeScrolling.imageVisible) {
+    if (-not $RequireUnscrolledPreview) {
         $result.scrolledToFractionPreview = Move-EquationScroll $window 100
-        $window = Wait-RhwpState $app 'the rendered fraction preview is visible after scrolling' {
-            param($w)
-            Is-Visible (Find-RhwpId $w 'EquationPreviewImage')
-        } 10
     }
     $previewPath = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), 'preview.png')
-    $result.preview = Save-EquationPreview $app $window $previewPath $expectedColor
+    $window = Wait-RhwpState $app "the equation preview shows $expectedColor ink" {
+        param($w)
+        if (Is-Visible (Find-RhwpId $w 'EquationPreviewImage')) {
+            $result.preview = Save-EquationPreview $app $w $previewPath $expectedColor
+        }
+        [bool]$result.preview
+    } 8
+    $result.stage = 'insert the configured equation'
     if ($VerifyKeyboardInsert) {
         (Find-RhwpId $window 'EquationScript').SetFocus()
         $null = Wait-RhwpState $app 'the equation script has focus before confirming by keyboard' {
