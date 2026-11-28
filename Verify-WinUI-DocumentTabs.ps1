@@ -12,6 +12,21 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'RhwpShellFileDrop.cs') `
     -ReferencedAssemblies @('System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll')
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class RhwpTabProbeWindow
+{
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr window, int command);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y,
+        int width, int height, uint flags);
+}
+'@
+
 function Get-DocumentTabs($window) {
     $view = Find-RhwpId $window 'DocumentTabs'
     if (-not $view -or $view.Current.IsOffscreen) { return }
@@ -54,11 +69,16 @@ function Wait-DocumentWindows([string] $description, [scriptblock] $condition) {
 }
 
 function Position-EditorWindow($window, [double] $x, [double] $y, [double] $width, [double] $height) {
-    $visual = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
-    $visual.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
-    $position = $window.GetCurrentPattern([System.Windows.Automation.TransformPattern]::Pattern)
-    $position.Resize($width, $height)
-    $position.Move($x, $y)
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
+    if ($handle -eq [IntPtr]::Zero -or $window.Current.ProcessId -ne $app.Id) {
+        throw 'Could not identify the editor window to position.'
+    }
+    [void][RhwpTabProbeWindow]::ShowWindow($handle, 9) # SW_RESTORE
+    if (-not [RhwpTabProbeWindow]::SetWindowPos($handle, [IntPtr]::Zero, [int]$x, [int]$y,
+        [int]$width, [int]$height, 0x14)) { # SWP_NOZORDER | SWP_NOACTIVATE
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+    Start-Sleep -Milliseconds 200
 }
 
 function Drag-DocumentTab($tab, [int] $endX, [int] $endY) {
