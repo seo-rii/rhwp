@@ -214,11 +214,11 @@ function Read-RhwpParagraphs($window) {
     }
 }
 
-function Wait-RhwpState($app, [string] $label, [scriptblock] $probe, [int] $seconds = 30) {
+function Wait-RhwpState($app, [string] $checkDescription, [scriptblock] $probe, [int] $seconds = 30) {
     $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
     while ([DateTime]::UtcNow -lt $deadline) {
         $app.Refresh()
-        if ($app.HasExited) { throw "RHWP exited while checking $label with code $($app.ExitCode)." }
+        if ($app.HasExited) { throw "RHWP exited while checking $checkDescription with code $($app.ExitCode)." }
         if ($app.MainWindowHandle -ne [IntPtr]::Zero) {
             try {
                 $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
@@ -240,7 +240,7 @@ function Wait-RhwpState($app, [string] $label, [scriptblock] $probe, [int] $seco
         }
         catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
-    throw "Timed out checking $label. Title [$($app.MainWindowTitle)] Status [$status]."
+    throw "Timed out checking $checkDescription. Title [$($app.MainWindowTitle)] Status [$status]."
 }
 
 function Start-RhwpProbe([string] $exe, [string] $document = '') {

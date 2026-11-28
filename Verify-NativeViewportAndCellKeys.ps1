@@ -12,6 +12,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'ViewportOnly')]
     [switch] $ViewportOnly,
 
+    [Parameter(ParameterSetName = 'Full')]
+    [switch] $CellOnly,
+
     [Parameter(Mandatory)]
     [string] $Evidence
 )
@@ -84,7 +87,8 @@ function Find-VisibleNestedParagraph($window, [string] $label) {
         return [PSCustomObject] @{
             AutomationDepth = $depth
             AutomationId = $candidate.Current.AutomationId
-            X = [int]($rect.Left + [Math]::Min(3, $rect.Width / 4))
+            Rect = $rect.ToString()
+            X = [int]($rect.Left + [Math]::Min(20, $rect.Width / 3))
             Y = [int]($rect.Top + $rect.Height / 2)
         }
     }
@@ -118,6 +122,45 @@ function Confirm-Paragraph($app, [string] $text) {
     } 12
 }
 
+function Read-NestedGuiDiagnostics($app) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $canvas = Find-RhwpId $window 'DocumentCanvas'
+    $inputBox = Find-RhwpId $window 'DirectEditorInput'
+    $valuePattern = $null
+    $value = if ($inputBox -and $inputBox.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valuePattern)) {
+        $valuePattern.Current.Value
+    }
+    $all = @(Find-RhwpClass $canvas 'DocumentParagraph' | ForEach-Object {
+        [PSCustomObject]@{ Id = $_.Current.AutomationId; Name = $_.Current.Name; Bounds = $_.Current.BoundingRectangle.ToString() }
+    })
+    return [PSCustomObject]@{
+        InputValue = $value
+        FocusedId = [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId
+        Paragraphs = $all
+        DocumentStatus = (Find-RhwpId $window 'DocumentStatus').Current.Name
+    }
+}
+
+function Save-NestedGuiScreenshot($app, [string] $name) {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $bounds = $root.Current.BoundingRectangle
+    $windowArea = [System.Drawing.Rectangle]::new([int]$bounds.Left, [int]$bounds.Top, [int]$bounds.Width, [int]$bounds.Height)
+    $display = [System.Windows.Forms.Screen]::FromRectangle($windowArea).Bounds
+    $area = [System.Drawing.Rectangle]::Intersect($display, $windowArea)
+    $frame = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+    try {
+        $drawing = [System.Drawing.Graphics]::FromImage($frame)
+        try { $drawing.CopyFromScreen($area.Left, $area.Top, 0, 0, $frame.Size) }
+        finally { $drawing.Dispose() }
+        $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Evidence))
+        [void][IO.Directory]::CreateDirectory($directory)
+        $frame.Save((Join-Path $directory $name), [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    finally { $frame.Dispose() }
+}
+
 try {
     $exe = (Resolve-Path -LiteralPath $AppPath).Path
     $hwp = (Resolve-Path -LiteralPath $MultipageHwp).Path
@@ -135,82 +178,84 @@ try {
     $pagesCopy = Join-Path $scratch 'multipage-wheel.hwp'
     Copy-Item -LiteralPath $hwp -Destination $pagesCopy
 
-    $result.lastCheck = 'start native application without arguments'
-    $app = Start-RhwpProbe $exe
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($window)
-        $position = Read-RhwpPosition $window
-        $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and
-            $position -and $position.Page -eq 1 -and $position.Count -eq 1
-    } 90
-    $result.noArguments.title = $app.MainWindowTitle
-    $result.noArguments.pagePosition = (Read-RhwpPosition $window).Name
+    if (-not $CellOnly) {
+        $result.lastCheck = 'start native application without arguments'
+        $app = Start-RhwpProbe $exe
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $position = Read-RhwpPosition $window
+            $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and
+                $position -and $position.Page -eq 1 -and $position.Count -eq 1
+        } 90
+        $result.noArguments.title = $app.MainWindowTitle
+        $result.noArguments.pagePosition = (Read-RhwpPosition $window).Name
 
-    Set-RhwpForeground $app
-    $null = Wait-RhwpState $app 'blank document receives native editing focus on launch' {
-        Test-RhwpFocus $app 'DirectEditorInput'
-    }
-    $result.noArguments.initialEditingFocus = $true
-    Send-RhwpDigits $app '7429'
-    Confirm-Paragraph $app '7429'
-    $result.noArguments.committedText = '7429'
-    $closed = Stop-RhwpProbe $app
-    $app = $null
-    if (-not $closed) { throw 'Blank document did not close cleanly after discarding the probe edit.' }
+        Set-RhwpForeground $app
+        $null = Wait-RhwpState $app 'blank document receives native editing focus on launch' {
+            Test-RhwpFocus $app 'DirectEditorInput'
+        }
+        $result.noArguments.initialEditingFocus = $true
+        Send-RhwpDigits $app '7429'
+        Confirm-Paragraph $app '7429'
+        $result.noArguments.committedText = '7429'
+        $closed = Stop-RhwpProbe $app
+        $app = $null
+        if (-not $closed) { throw 'Blank document did not close cleanly after discarding the probe edit.' }
 
-    $result.lastCheck = 'multipage HWP at page one'
-    $app = Start-RhwpProbe $exe $pagesCopy
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($window)
-        $position = Read-RhwpPosition $window
-        $position -and $position.Page -eq 1 -and $position.Count -gt 1 -and
-            (Find-RhwpViewportPoint $window)
-    } 90
-    $result.wheel.before = (Read-RhwpPosition $window).Name
-    Set-RhwpForeground $app
-    $result.lastCheck = 'physical wheel changes active page without any click'
-    for ($wheel = 1; $wheel -le 26; $wheel++) {
+        $result.lastCheck = 'multipage HWP at page one'
+        $app = Start-RhwpProbe $exe $pagesCopy
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $position = Read-RhwpPosition $window
+            $position -and $position.Page -eq 1 -and $position.Count -gt 1 -and
+                (Find-RhwpViewportPoint $window)
+        } 90
+        $result.wheel.before = (Read-RhwpPosition $window).Name
+        Set-RhwpForeground $app
+        $result.lastCheck = 'physical wheel changes active page without any click'
+        for ($wheel = 1; $wheel -le 26; $wheel++) {
+            Assert-RhwpForeground $app
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $point = Find-RhwpViewportPoint $window
+            if (-not $point) { throw 'The visible document viewport has no in-window pointer target.' }
+            [RhwpAcceptanceInput]::Wheel($point.X, $point.Y, $app.Id, -120)
+            Start-Sleep -Milliseconds 180
+            $position = Read-RhwpPosition $window
+            if ($position -and $position.Page -gt 1) { break }
+        }
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $position = Read-RhwpPosition $window
+            $position -and $position.Page -gt 1
+        } 12
+        $result.wheel.after = (Read-RhwpPosition $window).Name
+        $result.wheel.wheelNotches = $wheel
+
+        $result.lastCheck = 'native View menu advances to the next page'
+        $pageBeforeMenu = (Read-RhwpPosition $window).Page
+        $viewBounds = (Find-RhwpId $window 'ViewMenu').Current.BoundingRectangle
         Assert-RhwpForeground $app
-        $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-        $point = Find-RhwpViewportPoint $window
-        if (-not $point) { throw 'The visible document viewport has no in-window pointer target.' }
-        [RhwpAcceptanceInput]::Wheel($point.X, $point.Y, $app.Id, -120)
-        Start-Sleep -Milliseconds 180
-        $position = Read-RhwpPosition $window
-        if ($position -and $position.Page -gt 1) { break }
+        [RhwpAcceptanceInput]::Click([int]($viewBounds.Left + $viewBounds.Width / 2),
+            [int]($viewBounds.Top + $viewBounds.Height / 2), $app.Id)
+        $window = Wait-RhwpState $app 'View menu shows next page' {
+            param($w)
+            $next = Find-NextPageMenuItem $w
+            return $next -and $next.Current.IsEnabled -and -not $next.Current.IsOffscreen
+        } 10
+        $next = Find-NextPageMenuItem $window
+        $invoke = $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $invoke.Invoke()
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($w)
+            $position = Read-RhwpPosition $w
+            return $position -and $position.Page -eq ($pageBeforeMenu + 1)
+        } 12
+        $result.wheel.afterNextPageMenu = (Read-RhwpPosition $window).Name
+
+        $closed = Stop-RhwpProbe $app
+        $app = $null
+        if (-not $closed) { throw 'Multipage document did not close cleanly after the wheel probe.' }
     }
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($window)
-        $position = Read-RhwpPosition $window
-        $position -and $position.Page -gt 1
-    } 12
-    $result.wheel.after = (Read-RhwpPosition $window).Name
-    $result.wheel.wheelNotches = $wheel
-
-    $result.lastCheck = 'native View menu advances to the next page'
-    $pageBeforeMenu = (Read-RhwpPosition $window).Page
-    $viewBounds = (Find-RhwpId $window 'ViewMenu').Current.BoundingRectangle
-    Assert-RhwpForeground $app
-    [RhwpAcceptanceInput]::Click([int]($viewBounds.Left + $viewBounds.Width / 2),
-        [int]($viewBounds.Top + $viewBounds.Height / 2), $app.Id)
-    $window = Wait-RhwpState $app 'View menu shows next page' {
-        param($w)
-        $next = Find-NextPageMenuItem $w
-        return $next -and $next.Current.IsEnabled -and -not $next.Current.IsOffscreen
-    } 10
-    $next = Find-NextPageMenuItem $window
-    $invoke = $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $invoke.Invoke()
-    $window = Wait-RhwpState $app $result.lastCheck {
-        param($w)
-        $position = Read-RhwpPosition $w
-        return $position -and $position.Page -eq ($pageBeforeMenu + 1)
-    } 12
-    $result.wheel.afterNextPageMenu = (Read-RhwpPosition $window).Name
-
-    $closed = Stop-RhwpProbe $app
-    $app = $null
-    if (-not $closed) { throw 'Multipage document did not close cleanly after the wheel probe.' }
 
     if (-not $ViewportOnly) {
         $cellCopy = Join-Path $scratch 'nested-cell-keys.hwpx'
@@ -227,6 +272,14 @@ try {
                 [string]::IsNullOrEmpty($status.Current.Name) -and (Find-RhwpViewportPoint $window)
         } 30
         Set-RhwpForeground $app
+        $windowPattern = $null
+        if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern)) {
+            if ($windowPattern.Current.CanMaximize) {
+                $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+                Start-Sleep -Milliseconds 600
+                $result.nestedCell.probeMaximizedWindow = $true
+            }
+        }
         $point = $null
         for ($wheel = 0; $wheel -le 20; $wheel++) {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
@@ -236,7 +289,7 @@ try {
             $viewport = Find-RhwpViewportPoint $window
             if (-not $viewport) { break }
             [RhwpAcceptanceInput]::Wheel($viewport.X, $viewport.Y, $app.Id, -120)
-            Start-Sleep -Milliseconds 180
+            Start-Sleep -Milliseconds 430
         }
         if (-not $point) {
             $canvas = Find-RhwpId $window 'DocumentCanvas'
@@ -251,17 +304,29 @@ try {
                 })
             throw 'The nested HWPX fixture label is absent from the reachable Windows viewport.'
         }
+        Start-Sleep -Milliseconds 300
+        $point = Find-VisibleNestedParagraph $window $label
+        if (-not $point) { throw 'Nested HWPX label changed location before the guarded click.' }
         $result.nestedCell.label = $label
         $result.nestedCell.automationDepth = $point.AutomationDepth
         $result.nestedCell.automationId = $point.AutomationId
         $result.nestedCell.wheelNotchesToTarget = $wheel
+        $result.nestedCell.mouseClick = $point
         Assert-RhwpForeground $app
+        Save-NestedGuiScreenshot $app 'nested-target-before-click.png'
         [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
-        $null = Wait-RhwpState $app 'nested cell native input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
+        try { $null = Wait-RhwpState $app 'nested cell native input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 5 }
+        finally {
+            $result.nestedCell.afterClick = Read-NestedGuiDiagnostics $app
+            Save-NestedGuiScreenshot $app 'nested-target-after-click.png'
+        }
 
         Send-RhwpKeys $app @(0x24) # Home
+        Start-Sleep -Milliseconds 350
+        $result.nestedCell.afterHome = Read-NestedGuiDiagnostics $app
         Send-RhwpDigits $app '4186'
-        Confirm-Paragraph $app ('4186' + $label)
+        try { Confirm-Paragraph $app ('4186' + $label) }
+        finally { $result.nestedCell.afterTyping = Read-NestedGuiDiagnostics $app }
         foreach ($key in @(0x25, 0x25, 0x08, 0x27, 0x2E)) { # Left, Left, Backspace, Right, Delete.
             Send-RhwpKeys $app @([UInt16]$key)
             Start-Sleep -Milliseconds 90
@@ -275,12 +340,19 @@ try {
         Confirm-Paragraph $app ('47' + $label)
         $result.nestedCell.extendSelection = 'Shift+Left replaced the last prefix digit'
 
+        $result.nestedCell.beforeEnter = Read-NestedGuiDiagnostics $app
         Send-RhwpKeys $app @(0x0D) # Enter creates another paragraph in this same cell.
-        $null = Wait-RhwpState $app 'new nested cell paragraph' {
-            param($window)
-            $paragraphs = @(Read-RhwpParagraphs $window)
-            $paragraphs -ccontains '47' -and $paragraphs -ccontains $label
-        } 12
+        try {
+            $null = Wait-RhwpState $app 'new nested cell paragraph' {
+                param($window)
+                $paragraphs = @(Read-RhwpParagraphs $window)
+                $paragraphs -ccontains '47' -and $paragraphs -ccontains $label
+            } 12
+        }
+        finally {
+            $result.nestedCell.afterEnter = Read-NestedGuiDiagnostics $app
+            Save-NestedGuiScreenshot $app 'nested-target-after-enter.png'
+        }
         Send-RhwpDigits $app '93'
         Confirm-Paragraph $app ('93' + $label)
         Send-RhwpKeys $app @(0x26) # Up
