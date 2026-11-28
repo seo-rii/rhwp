@@ -28,9 +28,9 @@ internal sealed class HeaderAcrylicBackdrop : SystemBackdrop
 
     protected override void OnTargetDisconnected(ICompositionSupportsSystemBackdrop target)
     {
-        base.OnTargetDisconnected(target);
         controller?.RemoveSystemBackdropTarget(target);
         controller?.Dispose();
         controller = null;
+        base.OnTargetDisconnected(target);
     }
 }
