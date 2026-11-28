@@ -82,16 +82,22 @@ try {
         throw 'The contract source or compiled input inventory differs from the approved candidate.'
     }
 
-    $receipt.lastCheck = 'page setup, selection formatting, table properties, cell selection, and equation insertion'
+    $receipt.lastCheck = 'validate editing, formatting, drawing, and picture ABI contracts'
     Invoke-NativeContract 'selection-formatting-and-table' 'bindings/Native/tests/native_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-keys' 'bindings/Native/tests/native_cell_paragraph_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
     Invoke-NativeContract 'worker-wait' 'bindings/Native/tests/native_worker_contract.py'
     Invoke-NativeContract 'equation-insertion' 'bindings/Native/tests/native_equation_contract.py' -LibraryOption
+    Invoke-NativeContract 'shape-insertion' 'bindings/Native/tests/native_shapes_contract.py' -LibraryOption
+    Invoke-NativeContract 'paragraph-styles' 'bindings/Native/tests/native_paragraph_style_contract.py' -LibraryOption
+    Invoke-NativeContract 'picture-insertion-and-properties' 'bindings/Native/tests/native_picture_contract.py' -LibraryOption
 
     $failed = @($receipt.contracts.Keys | Where-Object { $receipt.contracts[$_].status -cne 'passed' })
     if ($failed.Count -ne 0) { throw ('Native contracts failed: ' + ($failed -join ', ')) }
-    foreach ($name in @('tableCellParagraphSelection', 'pageSetup', 'tableObjectProperties', 'insertEquation', 'textUnitSelection', 'characterFontColorFormatting', 'systemFontFamilies')) {
+    foreach ($name in @('tableCellParagraphSelection', 'pageSetup', 'tableObjectProperties', 'insertEquation',
+                        'textUnitSelection', 'characterFontColorFormatting', 'systemFontFamilies',
+                        'characterDecorationFormatting', 'characterHighlightFormatting', 'insertShape',
+                        'paragraphStyles', 'insertPicture', 'pictureObjectProperties')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }
@@ -111,6 +117,6 @@ finally {
 }
 Copy-Item -LiteralPath $receiptPath -Destination $Output -Force
 if ($env:GITHUB_STEP_SUMMARY) {
-    'Cell paragraph selection, page setup, table object editing, and equation insertion passed through the exact Windows C ABI.' |
+    'Cell selection, page and table properties, equation, shape and picture insertion, picture properties, paragraph styles, and character styling passed through the exact Windows C ABI.' |
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 }
