@@ -136,14 +136,15 @@ internal sealed class EquationDialog
         }
         var fields = new StackPanel
         {
-            Spacing = 8, Children = { tools, palette, script, suggestions, previewPanel, formatting, validation },
+            Spacing = 8, Children = { tools, palette, script, suggestions, previewPanel },
         };
-        var content = new ScrollViewer
+        var scroll = new ScrollViewer
         {
-            Content = fields, MaxHeight = Math.Max(160, root.Size.Height - 144),
+            Content = fields, MaxHeight = Math.Max(120, root.Size.Height - 208),
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
+        var content = new StackPanel { Spacing = 8, Children = { scroll, formatting, validation } };
         dialog = new ContentDialog
         {
             XamlRoot = root, Title = "수식 삽입", PrimaryButtonText = "삽입", CloseButtonText = "취소",
