@@ -87,7 +87,8 @@ function Find-VisibleNestedParagraph($window, [string] $label) {
         return [PSCustomObject] @{
             AutomationDepth = $depth
             AutomationId = $candidate.Current.AutomationId
-            X = [int]($rect.Left + [Math]::Min(3, $rect.Width / 4))
+            Rect = $rect.ToString()
+            X = [int]($rect.Left + [Math]::Min(20, $rect.Width / 3))
             Y = [int]($rect.Top + $rect.Height / 2)
         }
     }
@@ -138,6 +139,26 @@ function Read-NestedGuiDiagnostics($app) {
         Paragraphs = $all
         DocumentStatus = (Find-RhwpId $window 'DocumentStatus').Current.Name
     }
+}
+
+function Save-NestedGuiScreenshot($app, [string] $name) {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $bounds = $root.Current.BoundingRectangle
+    $windowArea = [System.Drawing.Rectangle]::new([int]$bounds.Left, [int]$bounds.Top, [int]$bounds.Width, [int]$bounds.Height)
+    $display = [System.Windows.Forms.Screen]::FromRectangle($windowArea).Bounds
+    $area = [System.Drawing.Rectangle]::Intersect($display, $windowArea)
+    $frame = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+    try {
+        $drawing = [System.Drawing.Graphics]::FromImage($frame)
+        try { $drawing.CopyFromScreen($area.Left, $area.Top, 0, 0, $frame.Size) }
+        finally { $drawing.Dispose() }
+        $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Evidence))
+        [void][IO.Directory]::CreateDirectory($directory)
+        $frame.Save((Join-Path $directory $name), [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    finally { $frame.Dispose() }
 }
 
 try {
@@ -251,6 +272,14 @@ try {
                 [string]::IsNullOrEmpty($status.Current.Name) -and (Find-RhwpViewportPoint $window)
         } 30
         Set-RhwpForeground $app
+        $windowPattern = $null
+        if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern)) {
+            if ($windowPattern.Current.CanMaximize) {
+                $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+                Start-Sleep -Milliseconds 600
+                $result.nestedCell.probeMaximizedWindow = $true
+            }
+        }
         $point = $null
         for ($wheel = 0; $wheel -le 20; $wheel++) {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
@@ -260,7 +289,7 @@ try {
             $viewport = Find-RhwpViewportPoint $window
             if (-not $viewport) { break }
             [RhwpAcceptanceInput]::Wheel($viewport.X, $viewport.Y, $app.Id, -120)
-            Start-Sleep -Milliseconds 180
+            Start-Sleep -Milliseconds 430
         }
         if (-not $point) {
             $canvas = Find-RhwpId $window 'DocumentCanvas'
@@ -275,16 +304,23 @@ try {
                 })
             throw 'The nested HWPX fixture label is absent from the reachable Windows viewport.'
         }
+        Start-Sleep -Milliseconds 300
+        $point = Find-VisibleNestedParagraph $window $label
+        if (-not $point) { throw 'Nested HWPX label changed location before the guarded click.' }
         $result.nestedCell.label = $label
         $result.nestedCell.automationDepth = $point.AutomationDepth
         $result.nestedCell.automationId = $point.AutomationId
         $result.nestedCell.wheelNotchesToTarget = $wheel
         $result.nestedCell.mouseClick = $point
         Assert-RhwpForeground $app
+        Save-NestedGuiScreenshot $app 'nested-target-before-click.png'
         [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
-        $null = Wait-RhwpState $app 'nested cell native input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
+        try { $null = Wait-RhwpState $app 'nested cell native input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 5 }
+        finally {
+            $result.nestedCell.afterClick = Read-NestedGuiDiagnostics $app
+            Save-NestedGuiScreenshot $app 'nested-target-after-click.png'
+        }
 
-        $result.nestedCell.afterClick = Read-NestedGuiDiagnostics $app
         Send-RhwpKeys $app @(0x24) # Home
         Start-Sleep -Milliseconds 350
         $result.nestedCell.afterHome = Read-NestedGuiDiagnostics $app
