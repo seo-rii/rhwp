@@ -21,20 +21,24 @@ use crate::model::{
     color::opaque_rgb,
     document::DocInfo,
     paragraph::Paragraph,
-    style::{Alignment, CharShape, CharShapeMods, UnderlineType},
+    style::{Alignment, CharShape, CharShapeMods, CharacterMetricChanges, UnderlineType},
     ColorRef,
 };
 
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::page_setup::NativePageSetupSettings;
-use super::picture_object::NativePictureObjectAddress;
+use super::header_footer_edit::NativeHeaderFooterTextEdit;
+use super::page_setup::{NativePageColumnSettings, NativePageSetupSettings};
+use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
+#[path = "table_grid.rs"]
+mod table_grid;
 #[path = "table_navigation.rs"]
 mod table_navigation;
+pub use table_grid::NativeTableGridAction;
 
 pub const MAX_CREATE_TABLE_ROWS: u16 = 256;
 pub const MAX_CREATE_TABLE_COLUMNS: u16 = 256;
@@ -141,6 +145,33 @@ impl<T: PartialEq> NativeFormattingValue<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCharacterMetricsValue {
+    pub ratio: NativeFormattingValue<u8>,
+    pub spacing: NativeFormattingValue<i8>,
+    pub relative_size: NativeFormattingValue<u8>,
+    pub offset: NativeFormattingValue<i8>,
+}
+
+impl NativeCharacterMetricsValue {
+    fn from_shape(shape: &CharShape, index: usize) -> Self {
+        Self {
+            ratio: NativeFormattingValue::Uniform(shape.ratios[index]),
+            spacing: NativeFormattingValue::Uniform(shape.spacings[index]),
+            relative_size: NativeFormattingValue::Uniform(shape.relative_sizes[index]),
+            offset: NativeFormattingValue::Uniform(shape.char_offsets[index]),
+        }
+    }
+
+    fn include(&mut self, shape: &CharShape, index: usize) {
+        self.ratio.include(shape.ratios[index]);
+        self.spacing.include(shape.spacings[index]);
+        self.relative_size.include(shape.relative_sizes[index]);
+        self.offset.include(shape.char_offsets[index]);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSelectionFormatting {
@@ -152,6 +183,8 @@ pub struct NativeSelectionFormatting {
     pub font_size: NativeFormattingValue<i32>,
     /// Names of the seven HWP language slots, in document order.
     pub font_names: [NativeFormattingValue<Option<String>>; 7],
+    pub paragraph_style_name: Option<String>,
+    pub metrics: [NativeCharacterMetricsValue; 7],
     /// An explicit RGB color as #RRGGBB. None is an automatic color.
     pub text_color: NativeFormattingValue<Option<String>>,
     /// The Studio highlight (character shade) color. White clears the shade.
@@ -169,6 +202,10 @@ pub struct NativeCharacterFormatting {
     pub strikethrough: Option<bool>,
     pub font_size: Option<i32>,
     pub font_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_slot_names: Option<[Option<String>; 7]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric_slots: Option<[CharacterMetricChanges; 7]>,
     pub text_color: Option<String>,
     pub shade_color: Option<String>,
 }
@@ -180,7 +217,28 @@ impl NativeCharacterFormatting {
         self.underline = newer.underline.or(self.underline);
         self.strikethrough = newer.strikethrough.or(self.strikethrough);
         self.font_size = newer.font_size.or(self.font_size);
-        self.font_name = newer.font_name.or(self.font_name.take());
+        if let Some(name) = newer.font_name {
+            self.font_name = Some(name);
+            self.font_slot_names = None;
+        }
+        if let Some(new_slots) = newer.font_slot_names {
+            let slots = self.font_slot_names.get_or_insert_with(Default::default);
+            for (current, replacement) in slots.iter_mut().zip(new_slots) {
+                if replacement.is_some() {
+                    *current = replacement;
+                }
+            }
+        }
+        if let Some(changes) = newer.metric_slots {
+            for (slot, change) in self
+                .metric_slots
+                .get_or_insert_with(Default::default)
+                .iter_mut()
+                .zip(changes)
+            {
+                slot.merge(change);
+            }
+        }
         self.text_color = newer.text_color.or(self.text_color.take());
         self.shade_color = newer.shade_color.or(self.shade_color.take());
     }
@@ -196,9 +254,18 @@ impl NativeCharacterFormatting {
         apply(self.underline, &mut value.underline);
         apply(self.strikethrough, &mut value.strikethrough);
         apply(self.font_size, &mut value.font_size);
-        if let Some(name) = &self.font_name {
-            value.font_names =
-                std::array::from_fn(|_| NativeFormattingValue::Uniform(Some(name.clone())));
+        for (index, slot) in value.font_names.iter_mut().enumerate() {
+            if let Some(name) = self.font_at(index) {
+                *slot = NativeFormattingValue::Uniform(Some(name.to_owned()));
+            }
+        }
+        if let Some(changes) = self.metric_slots {
+            for (slot, change) in value.metrics.iter_mut().zip(changes) {
+                apply(change.ratio, &mut slot.ratio);
+                apply(change.spacing, &mut slot.spacing);
+                apply(change.relative_size, &mut slot.relative_size);
+                apply(change.offset, &mut slot.offset);
+            }
         }
         apply(self.text_color.clone().map(Some), &mut value.text_color);
         apply(
@@ -209,6 +276,13 @@ impl NativeCharacterFormatting {
             }),
             &mut value.shade_color,
         );
+    }
+
+    fn font_at(&self, language: usize) -> Option<&str> {
+        self.font_slot_names
+            .as_ref()
+            .and_then(|slots| slots[language].as_deref())
+            .or(self.font_name.as_deref())
     }
 
     fn is_empty(&self) -> bool {
@@ -310,10 +384,29 @@ pub enum NativeEditCommand {
         rows: u16,
         columns: u16,
     },
+    EditTableGrid {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+        action: NativeTableGridAction,
+    },
     /// Apply full paper settings to one explicit, zero-based section.
     SetPageSetup {
         section: u32,
         settings: NativePageSetupSettings,
+    },
+    InsertLayoutBreak {
+        column: bool,
+    },
+    SetPageColumns {
+        section: u32,
+        columns: NativePageColumnSettings,
+    },
+    SetHeaderFooterText {
+        section: u32,
+        is_header: bool,
+        apply_to: u8,
+        paragraphs: Vec<NativeHeaderFooterTextEdit>,
     },
     SetTableObjectProperties {
         table: NativeTableObjectAddress,
@@ -326,6 +419,13 @@ pub enum NativeEditCommand {
         table: NativeTableObjectAddress,
         width: Option<u32>,
         height: Option<u32>,
+    },
+    UpdatePictureObject {
+        picture: NativePictureObjectAddress,
+        width: Option<u32>,
+        height: Option<u32>,
+        placement: Option<NativePicturePlacement>,
+        caption_text: Option<String>,
     },
 }
 
@@ -439,9 +539,46 @@ impl NativeEditor {
             NativeEditCommand::CreateTable { rows, columns } => {
                 self.create_table(expected_revision, rows, columns)?
             }
+            NativeEditCommand::EditTableGrid {
+                selection,
+                all,
+                action,
+            } => self.edit_table_grid(expected_revision, selection, all, action)?,
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }
+            NativeEditCommand::UpdatePictureObject {
+                picture,
+                width,
+                height,
+                placement,
+                caption_text,
+            } => self.update_picture_object(
+                expected_revision,
+                picture,
+                width,
+                height,
+                placement,
+                caption_text,
+            )?,
+            NativeEditCommand::InsertLayoutBreak { column } => {
+                self.insert_layout_break(expected_revision, column)?
+            }
+            NativeEditCommand::SetPageColumns { section, columns } => {
+                self.set_page_columns(expected_revision, section, columns)?
+            }
+            NativeEditCommand::SetHeaderFooterText {
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            } => self.set_header_footer_text(
+                expected_revision,
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            )?,
             NativeEditCommand::SetTableObjectProperties { table, properties } => {
                 self.set_table_object_properties(expected_revision, table, properties)?
             }
@@ -613,6 +750,9 @@ impl NativeEditor {
         let mut font_names = std::array::from_fn(|language| {
             NativeFormattingValue::Uniform(font_name(first, language))
         });
+        let mut metrics = std::array::from_fn(|language| {
+            NativeCharacterMetricsValue::from_shape(first, language)
+        });
         let mut text_color = NativeFormattingValue::Uniform(opaque_rgb(first.text_color));
         let mut shade_color = NativeFormattingValue::Uniform(highlight_color(first.shade_color));
         for id in ids {
@@ -624,6 +764,7 @@ impl NativeEditor {
             font_size.include(shape.base_size);
             for (language, name) in font_names.iter_mut().enumerate() {
                 name.include(font_name(shape, language));
+                metrics[language].include(shape, language);
             }
             text_color.include(opaque_rgb(shape.text_color));
             shade_color.include(highlight_color(shape.shade_color));
@@ -642,12 +783,23 @@ impl NativeEditor {
             underline,
             strikethrough,
             font_size,
+            metrics,
             font_names: font_names.map(|name| match name {
                 NativeFormattingValue::Uniform(name) => {
                     NativeFormattingValue::Uniform(name.map(str::to_owned))
                 }
                 NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
             }),
+            paragraph_style_name: doc_info
+                .styles
+                .get(paragraph.style_id as usize)
+                .map(|style| {
+                    if style.local_name.trim().is_empty() {
+                        style.english_name.clone()
+                    } else {
+                        style.local_name.clone()
+                    }
+                }),
             text_color: match text_color {
                 NativeFormattingValue::Uniform(color) => {
                     NativeFormattingValue::Uniform(color.map(color_ref_to_css))
@@ -689,17 +841,38 @@ impl NativeEditor {
             ));
         }
         if let Some(name) = &mut formatting.font_name {
-            let trimmed = name.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().count() > 64
-                || name.chars().any(char::is_control)
-            {
+            normalize_font_name(name)?;
+        }
+        if let Some(slots) = &mut formatting.font_slot_names {
+            if slots.iter().all(Option::is_none) {
                 return Err(NativeHostError::InvalidArgument(
-                    "fontName must contain 1 to 64 non-control characters".into(),
+                    "fontSlotNames must name at least one font".into(),
                 ));
             }
-            if trimmed.len() != name.len() {
-                *name = trimmed.to_owned();
+            for name in slots.iter_mut().flatten() {
+                normalize_font_name(name)?;
+            }
+        }
+        if let Some(slots) = &formatting.metric_slots {
+            if slots
+                .iter()
+                .all(|slot| *slot == CharacterMetricChanges::default())
+                || slots.iter().any(|slot| {
+                    slot.ratio.is_some_and(|value| !(50..=200).contains(&value))
+                        || slot
+                            .spacing
+                            .is_some_and(|value| !(-50..=50).contains(&value))
+                        || slot
+                            .relative_size
+                            .is_some_and(|value| !(10..=250).contains(&value))
+                        || slot
+                            .offset
+                            .is_some_and(|value| !(-100..=100).contains(&value))
+                })
+            {
+                return Err(NativeHostError::InvalidArgument(
+                    "metricSlots requires a valid ratio, spacing, relative size or offset".into(),
+                ));
             }
         }
         for (value, property) in [
@@ -1173,9 +1346,11 @@ fn changes_character_runs(
             "invalid character format range".into(),
         ));
     }
-    let requested_family = formatting.font_name.as_deref().map(str::to_lowercase);
+    let requested_families: [Option<String>; 7] =
+        std::array::from_fn(|language| formatting.font_at(language).map(str::to_lowercase));
     let shade_color = formatting.shade_color.as_deref().and_then(css_color_to_bgr);
     let mods = CharShapeMods {
+        metric_slots: formatting.metric_slots,
         bold: formatting.bold,
         italic: formatting.italic,
         underline: formatting.underline,
@@ -1192,17 +1367,33 @@ fn changes_character_runs(
         changes_style |= mods.apply_to(shape) != *shape
             || shade_color
                 .is_some_and(|color| highlight_color(shape.shade_color) != highlight_color(color))
-            || requested_family.as_deref().is_some_and(|requested| {
-                (0..7).any(|language| {
-                    doc_info
-                        .font_faces
-                        .get(language)
-                        .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
-                        .is_none_or(|font| font.name.to_lowercase() != requested)
-                })
-            });
+            || requested_families
+                .iter()
+                .enumerate()
+                .any(|(language, requested)| {
+                    requested.as_ref().is_some_and(|requested| {
+                        doc_info
+                            .font_faces
+                            .get(language)
+                            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
+                            .is_none_or(|font| font.name.to_lowercase() != *requested)
+                    })
+                });
     }
     Ok(changes_style)
+}
+
+fn normalize_font_name(name: &mut String) -> Result<(), NativeHostError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(NativeHostError::InvalidArgument(
+            "font names must contain 1 to 64 non-control characters".into(),
+        ));
+    }
+    if trimmed.len() != name.len() {
+        *name = trimmed.to_owned();
+    }
+    Ok(())
 }
 
 fn apply_character_runs(

@@ -155,15 +155,35 @@ fn execute(
                 .insert_picture(target.revision, &bytes)
                 .map(O::Edited)
         }
-        C::PictureObjectAt { target, page, x, y } => {
+        C::PictureObjectAt {
+            target,
+            page,
+            x,
+            y,
+            include_shapes,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             let session = doc.session();
+            use crate::native_host::picture_object::DrawingObjectHit;
+            let (picture, shape) = if include_shapes {
+                match session.drawing_object_at(target.revision, page, x, y)? {
+                    Some(DrawingObjectHit::Picture(picture)) => (Some(picture), None),
+                    Some(DrawingObjectHit::Shape(shape)) => (None, Some(shape)),
+                    None => (None, None),
+                }
+            } else {
+                (
+                    session.picture_object_at(target.revision, page, x, y)?,
+                    None,
+                )
+            };
             Ok(O::PictureObject {
                 target,
                 font_generation: session.font_generation(),
                 page,
-                picture: session.picture_object_at(target.revision, page, x, y)?,
+                picture,
+                shape,
             })
         }
         C::PictureObject {
@@ -179,6 +199,7 @@ fn execute(
                 font_generation: session.font_generation(),
                 page,
                 picture: session.picture_object(target.revision, page, address)?,
+                shape: None,
             })
         }
         C::SelectionFormatting {
@@ -208,6 +229,21 @@ fn execute(
                 target,
                 selection,
                 paragraph_styles,
+            })
+        }
+        C::HeaderFooter {
+            target,
+            page,
+            is_header,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let header_footer = doc
+                .session()
+                .header_footer(target.revision, page, is_header)?;
+            Ok(O::HeaderFooter {
+                target,
+                header_footer,
             })
         }
         C::PageSetup {
@@ -436,8 +472,12 @@ fn execute(
         C::ExportPdf {
             target,
             font_generation,
-            first_page,
-            page_count,
+            max_output_bytes,
+            ..
+        }
+        | C::ExportDocumentPdf {
+            target,
+            font_generation,
             max_output_bytes,
         } => {
             let doc = document(owner)?;
@@ -453,20 +493,35 @@ fn execute(
                         "complete the active composition before exporting PDF".into(),
                     ));
                 }
-                let bytes = doc
-                    .session()
-                    .export_pdf(first_page, page_count, max_output_bytes)?;
-                Ok(O::ExportedPdf {
-                    target,
-                    font_generation,
+                let session = doc.session();
+                let (first_page, page_count) = if let C::ExportPdf {
                     first_page,
                     page_count,
-                    bytes,
+                    ..
+                } = command
+                {
+                    (first_page, page_count)
+                } else {
+                    (0, session.document().page_count())
+                };
+                let bytes = session.export_pdf(first_page, page_count, max_output_bytes, || {
+                    phase.load(Ordering::Acquire) != CANCELLED
+                        && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+                })?;
+                Ok(match bytes {
+                    Some(bytes) => O::ExportedPdf {
+                        target,
+                        font_generation,
+                        first_page,
+                        page_count,
+                        bytes,
+                    },
+                    None => O::Cancelled,
                 })
             }
             #[cfg(not(feature = "native-skia"))]
             {
-                let _ = (first_page, page_count, max_output_bytes);
+                let _ = (command, max_output_bytes);
                 Err(NativeHostError::FeatureDisabled)
             }
         }
@@ -848,7 +903,7 @@ pub(super) fn worker_loop(
                 NativeRuntimeSkipReason::SupersededRender,
             ));
         }
-        // A running tiled cancellation either wins before this transition and
+        // A running cooperative cancellation either wins before this transition and
         // receives Cancelled, or observes COMPLETED and reports TooLate.
         if request.phase.swap(COMPLETED, Ordering::AcqRel) == CANCELLED {
             result = Ok(NativeRuntimeOutput::Cancelled);

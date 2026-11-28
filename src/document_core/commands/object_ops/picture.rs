@@ -550,6 +550,28 @@ impl DocumentCore {
             let had_caption = pic.caption.is_some();
             let caption_width_before = picture_caption_text_width(pic);
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
+            let caption_text = crate::document_core::helpers::json_str(props_json, "captionText");
+            if let Some(text) = caption_text.as_deref() {
+                let width = picture_caption_text_width(pic);
+                if let (Some(width), Some(caption)) = (width, pic.caption.as_mut()) {
+                    let (paragraph, start) =
+                        Self::picture_caption_edit_span(caption).ok_or_else(|| {
+                            HwpError::RenderError(
+                                "캡션의 번호와 서식을 보존하며 편집할 수 없습니다.".into(),
+                            )
+                        })?;
+                    let paragraph = &mut caption.paragraphs[paragraph];
+                    let count = paragraph.text.chars().count() - start;
+                    paragraph.replace_text_keeping_slots(start, count, text, None, true);
+                    super::super::text_editing::reflow_caption_to_width(
+                        caption,
+                        width,
+                        &caption_styles,
+                        dpi,
+                        hwp3_layout,
+                    );
+                }
+            }
             reflow_picture_caption_if_width_changed(
                 pic,
                 caption_width_before,
@@ -713,6 +735,28 @@ impl DocumentCore {
         } else {
             Ok("{\"ok\":true}".to_string())
         }
+    }
+    pub(crate) fn picture_caption_edit_span(
+        caption: &crate::model::shape::Caption,
+    ) -> Option<(usize, usize)> {
+        let [paragraph] = caption.paragraphs.as_slice() else {
+            return None;
+        };
+        if !paragraph.field_ranges.is_empty()
+            || !paragraph.orphan_field_ends.is_empty()
+            || paragraph
+                .controls
+                .iter()
+                .any(|control| !matches!(control, Control::AutoNumber(_)))
+        {
+            return None;
+        }
+        let start = paragraph
+            .control_text_positions()
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        (start <= paragraph.text.chars().count()).then_some((0, start))
     }
     /// [Task #825] 머리말/꼬리말 안 그림 속성 변경.
     /// path: section[si].paragraphs[outer_para].controls[outer_ctrl] = Header/Footer

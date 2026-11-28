@@ -151,6 +151,19 @@ def run(library):
             finally:
                 worker.host.call("close", reopened)
 
+            if capabilities.get("picturePlacement"):
+                settings = {**resized_picture["properties"]["placement"], "allowOverlap": True}
+                command = {"command": "updatePictureObject", "picture": address, "placement": settings,
+                           "captionText": "그림 설명"}
+                advance(accepted(op="executeCommand", target=target, command=command)["outcome"])
+                assert query()["properties"]["caption"] == {"exists": True, "text": "그림 설명"}
+                with ZipFile(BytesIO(save())) as package:
+                    section = ElementTree.fromstring(package.read("Contents/section0.xml"))
+                    caption = section.find(".//hp:caption", PARAGRAPH_NS)
+                    assert caption is not None and "그림 설명" in "".join(caption.itertext())
+                advance(accepted(op="undo", target=target)["outcome"])
+                assert query() == resized_picture
+
             if capabilities.get("deleteTableAndPictureObjects"):
                 delete = {"command": "deletePictureObject", "picture": address}
                 old_target = dict(target)

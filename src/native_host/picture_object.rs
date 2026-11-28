@@ -18,7 +18,7 @@ use crate::model::{
 use crate::renderer::{
     page_layout::PageLayoutInfo,
     px_to_hwpunit,
-    render_tree::{BoundingBox, RenderNode, RenderNodeType},
+    render_tree::{BoundingBox, RenderNode, RenderNodeType, ShapeTransform},
 };
 use crate::{DocumentCore, HwpError};
 
@@ -77,6 +77,80 @@ pub struct NativePictureObjectProperties {
     pub treat_as_char: bool,
     pub size_protect: bool,
     pub locked: bool,
+    pub placement: Option<NativePicturePlacement>,
+    pub caption: Option<NativePictureCaption>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativePictureCaption {
+    pub text: String,
+    pub exists: bool,
+}
+
+fn read_picture_caption(picture: &Picture) -> Option<NativePictureCaption> {
+    let Some(caption) = &picture.caption else {
+        return Some(NativePictureCaption {
+            text: String::new(),
+            exists: false,
+        });
+    };
+    let (index, start) = DocumentCore::picture_caption_edit_span(caption)?;
+    Some(NativePictureCaption {
+        text: caption.paragraphs[index].text.chars().skip(start).collect(),
+        exists: true,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativePicturePlacement {
+    pub treat_as_char: bool,
+    pub horz_rel_to: String,
+    pub horz_align: String,
+    pub horz_offset: i32,
+    pub vert_rel_to: String,
+    pub vert_align: String,
+    pub vert_offset: i32,
+    pub text_wrap: String,
+    pub allow_overlap: bool,
+}
+
+impl NativePicturePlacement {
+    fn from_picture(picture: &Picture) -> Self {
+        let attr = &picture.common;
+        Self {
+            treat_as_char: attr.treat_as_char,
+            horz_rel_to: format!("{:?}", attr.horz_rel_to),
+            horz_align: format!("{:?}", attr.horz_align),
+            horz_offset: attr.horizontal_offset as i32,
+            vert_rel_to: format!("{:?}", attr.vert_rel_to),
+            vert_align: format!("{:?}", attr.vert_align),
+            vert_offset: attr.vertical_offset as i32,
+            text_wrap: format!("{:?}", attr.text_wrap),
+            allow_overlap: attr.allow_overlap,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        matches!(
+            self.horz_rel_to.as_str(),
+            "Paper" | "Page" | "Column" | "Para"
+        ) && matches!(
+            self.horz_align.as_str(),
+            "Left" | "Center" | "Right" | "Inside" | "Outside"
+        ) && matches!(self.vert_rel_to.as_str(), "Paper" | "Page" | "Para")
+            && matches!(
+                self.vert_align.as_str(),
+                "Top" | "Center" | "Bottom" | "Inside" | "Outside"
+            )
+            && matches!(
+                self.text_wrap.as_str(),
+                "Square" | "Tight" | "Through" | "TopAndBottom" | "BehindText" | "InFrontOfText"
+            )
+            && self.horz_offset.unsigned_abs() <= MAX_PICTURE_SIZE
+            && self.vert_offset.unsigned_abs() <= MAX_PICTURE_SIZE
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -88,7 +162,47 @@ pub struct NativePictureObject {
     pub can_resize: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDrawingObject {
+    pub address: NativePictureObjectAddress,
+    pub bounds: NativeInteractionBounds,
+    pub shape_type: &'static str,
+}
+
+pub(super) enum DrawingObjectHit {
+    Picture(NativePictureObject),
+    Shape(NativeDrawingObject),
+}
+
 impl NativeDocumentSession {
+    pub(super) fn drawing_object_at(
+        &self,
+        revision: u64,
+        page: u32,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<DrawingObjectHit>, NativeHostError> {
+        self.check_revision(revision)?;
+        self.check_page(page)?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(NativeHostError::InvalidArgument(
+                "drawing hit coordinates must be finite".into(),
+            ));
+        }
+        let core = self.document();
+        let point = BoundingBox::new(x, y, 0.0, 0.0);
+        Ok(core.with_page_tree_cached(page, |tree| {
+            Ok(find_drawn_object(&tree.root, &|node| {
+                drawing_shape(core, node, x, y)
+                    .map(DrawingObjectHit::Shape)
+                    .or_else(|| {
+                        picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
+                            .map(DrawingObjectHit::Picture)
+                    })
+            }))
+        })?)
+    }
     pub fn picture_object_at(
         &self,
         revision: u64,
@@ -195,17 +309,25 @@ fn find_picture(
     node: &RenderNode,
     matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
 ) -> Option<NativePictureObject> {
+    find_drawn_object(node, &|node| picture_from_node(core, node, matches))
+}
+
+fn find_drawn_object<T>(node: &RenderNode, hit: &impl Fn(&RenderNode) -> Option<T>) -> Option<T> {
     if node.node_type.is_page_area() || matches!(node.node_type, RenderNodeType::FootnoteArea) {
         return None;
     }
-    if let Some(hit) = node
-        .children
+    node.children
         .iter()
         .rev()
-        .find_map(|child| find_picture(core, child, matches))
-    {
-        return Some(hit);
-    }
+        .find_map(|child| find_drawn_object(child, hit))
+        .or_else(|| hit(node))
+}
+
+fn picture_from_node(
+    core: &DocumentCore,
+    node: &RenderNode,
+    matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
+) -> Option<NativePictureObject> {
     let address = picture_address(node)?;
     let bounds = node.bbox;
     if ![bounds.x, bounds.y, bounds.width, bounds.height]
@@ -218,6 +340,15 @@ fn find_picture(
         return None;
     }
     let (picture, owner_editable) = address.resolve(core)?;
+    let placement = address
+        .cell_path
+        .is_empty()
+        .then(|| NativePicturePlacement::from_picture(picture));
+    let caption = address
+        .cell_path
+        .is_empty()
+        .then(|| read_picture_caption(picture))
+        .flatten();
     Some(NativePictureObject {
         address,
         bounds: NativeInteractionBounds {
@@ -234,8 +365,149 @@ fn find_picture(
             treat_as_char: picture.common.treat_as_char,
             size_protect: picture.common.size_protect,
             locked: picture.common.locked || picture.lock || !owner_editable,
+            placement,
+            caption,
         },
         can_resize: owner_editable && can_resize(picture),
+    })
+}
+
+fn drawing_shape(
+    core: &DocumentCore,
+    node: &RenderNode,
+    x: f64,
+    y: f64,
+) -> Option<NativeDrawingObject> {
+    macro_rules! address {
+        ($shape:expr) => {{
+            let shape = $shape;
+            (
+                shape.section_index?,
+                shape.para_index?,
+                shape.control_index?,
+                shape.cell_index,
+                shape.cell_para_index,
+                shape.outer_table_control_index,
+            )
+        }};
+    }
+    let (address, transform, line) = match &node.node_type {
+        RenderNodeType::Line(shape) => (
+            address!(shape),
+            shape.transform,
+            Some((shape.x1, shape.y1, shape.x2, shape.y2)),
+        ),
+        RenderNodeType::Rectangle(shape) if !shape.picture_border => {
+            (address!(shape), shape.transform, None)
+        }
+        RenderNodeType::Ellipse(shape) => (address!(shape), shape.transform, None),
+        RenderNodeType::Path(shape) => {
+            (address!(shape), shape.transform, shape.connector_endpoints)
+        }
+        _ => return None,
+    };
+    let (section, paragraph, control, cell, cell_paragraph, table) = address;
+    let cell_path = match (cell, cell_paragraph, table) {
+        (None, None, None) => Vec::new(),
+        (Some(cell), Some(para), Some(table)) => vec![NativeCellPathEntry {
+            control: u32::try_from(table).ok()?,
+            cell: u32::try_from(cell).ok()?,
+            paragraph: u32::try_from(para).ok()?,
+        }],
+        _ => return None,
+    };
+    let position = NativeTextPosition {
+        section: u32::try_from(section).ok()?,
+        paragraph: u32::try_from(paragraph).ok()?,
+        scalar_offset: 0,
+        cell_path,
+    };
+    let model = core.native_text_paragraph(&position).ok()?;
+    let Control::Shape(shape) = model.controls.get(control)? else {
+        return None;
+    };
+    let shape_type = match shape.as_ref() {
+        ShapeObject::Line(_) => "line",
+        ShapeObject::Rectangle(_) => "rectangle",
+        ShapeObject::Ellipse(_) => "ellipse",
+        ShapeObject::Arc(_) => "arc",
+        ShapeObject::Polygon(_) => "polygon",
+        ShapeObject::Curve(_) => "curve",
+        _ => return None,
+    };
+    let bbox = node.bbox;
+    let transform: ShapeTransform = transform;
+    let [a, b, c, d, e, f] = transform.matrix_about(bbox);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let (local_x, local_y) = (
+        (d * (x - e) - c * (y - f)) / det,
+        (a * (y - f) - b * (x - e)) / det,
+    );
+    let hit = if let Some((x1, y1, x2, y2)) = line {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let length = dx * dx + dy * dy;
+        let fraction = if length > 0.0 {
+            (((local_x - x1) * dx + (local_y - y1) * dy) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (local_x - x1 - fraction * dx).hypot(local_y - y1 - fraction * dy) <= 4.0
+    } else if matches!(node.node_type, RenderNodeType::Ellipse(_))
+        && bbox.width > 0.0
+        && bbox.height > 0.0
+    {
+        ((local_x - bbox.x) * 2.0 / bbox.width - 1.0)
+            .hypot((local_y - bbox.y) * 2.0 / bbox.height - 1.0)
+            <= 1.0
+    } else {
+        bbox.contains(&BoundingBox::new(local_x, local_y, 0.0, 0.0))
+    };
+    if !hit {
+        return None;
+    }
+    let points = [
+        (bbox.x, bbox.y),
+        (bbox.x + bbox.width, bbox.y),
+        (bbox.x, bbox.y + bbox.height),
+        (bbox.x + bbox.width, bbox.y + bbox.height),
+    ];
+    let corners = points.map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+    if !corners.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let left = corners
+        .iter()
+        .map(|point| point.0)
+        .fold(f64::INFINITY, f64::min);
+    let top = corners
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::INFINITY, f64::min);
+    let right = corners
+        .iter()
+        .map(|point| point.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bottom = corners
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    Some(NativeDrawingObject {
+        address: NativePictureObjectAddress {
+            section: position.section,
+            paragraph: position.paragraph,
+            control: u32::try_from(control).ok()?,
+            cell_path: position.cell_path,
+        },
+        bounds: NativeInteractionBounds {
+            x: left,
+            y: top,
+            width: (right - left).max(1.0),
+            height: (bottom - top).max(1.0),
+        },
+        shape_type,
     })
 }
 
@@ -390,11 +662,23 @@ impl NativeEditor {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.update_picture_object(revision, address, width, height, None, None)
+    }
+
+    pub(super) fn update_picture_object(
+        &mut self,
+        revision: u64,
+        address: NativePictureObjectAddress,
+        width: Option<u32>,
+        height: Option<u32>,
+        placement: Option<NativePicturePlacement>,
+        caption_text: Option<String>,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
         let (picture, owner_editable) =
             address.resolve(self.session().document()).ok_or_else(|| {
                 NativeHostError::InvalidArgument("picture address is outside the document".into())
             })?;
-        if !owner_editable || !can_resize(picture) {
+        if (width.is_some() || height.is_some()) && (!owner_editable || !can_resize(picture)) {
             return Err(NativeHostError::Unsupported(
                 "picture resizing requires an unprotected picture with absolute dimensions".into(),
             ));
@@ -410,14 +694,56 @@ impl NativeEditor {
         }
         let width = width.filter(|v| *v != picture.common.width);
         let height = height.filter(|v| *v != picture.common.height);
-        if width.is_none() && height.is_none() {
+        if (placement.is_some() || caption_text.is_some())
+            && (!address.cell_path.is_empty() || picture.common.locked || picture.lock)
+        {
+            return Err(NativeHostError::Unsupported(
+                "placement and caption editing require an unlocked picture in the body".into(),
+            ));
+        }
+        if placement.as_ref().is_some_and(|value| !value.valid()) {
+            return Err(NativeHostError::InvalidArgument(
+                "invalid picture placement".into(),
+            ));
+        }
+        let placement =
+            placement.filter(|value| *value != NativePicturePlacement::from_picture(picture));
+        let caption_text = if let Some(text) = caption_text {
+            if text.len() > 4096 || text.chars().any(char::is_control) {
+                return Err(NativeHostError::InvalidArgument(
+                    "caption must be a single text paragraph up to 4096 bytes".into(),
+                ));
+            }
+            let previous = read_picture_caption(picture).ok_or_else(|| {
+                NativeHostError::Unsupported(
+                    "caption editing cannot include non-numbering controls".into(),
+                )
+            })?;
+            (text != previous.text).then_some(text)
+        } else {
+            None
+        };
+        if width.is_none() && height.is_none() && placement.is_none() && caption_text.is_none() {
             return Ok(self.outcome(false, false));
         }
         let section = address.section as usize;
         let paragraph = address.paragraph as usize;
         let control = address.control as usize;
         let selection = self.selection().clone();
-        let properties = json!({"width": width, "height": height}).to_string();
+        let mut properties = json!({"width": width, "height": height});
+        if let Some(placement) = placement {
+            let serde_json::Value::Object(fields) = json!(placement) else {
+                unreachable!()
+            };
+            for (key, value) in fields {
+                properties[key] = value;
+            }
+        }
+        if let Some(caption_text) = caption_text {
+            properties["hasCaption"] = json!(true);
+            properties["captionText"] = json!(caption_text);
+        }
+        let properties = properties.to_string();
         self.edit_explicit_ranges_transaction(revision, |core| {
             if address.cell_path.is_empty() {
                 core.set_picture_properties_native(section, paragraph, control, &properties)?;

@@ -2503,32 +2503,48 @@ pub(crate) fn write_layer_trees_pdf_with_annotations(
     if links.len() != layer_trees.len() {
         return Err("PDF 페이지와 링크 목록의 길이가 다릅니다".into());
     }
+
+    let pages = layer_trees
+        .iter()
+        .zip(links)
+        .enumerate()
+        .map(|(index, (tree, links))| {
+            Ok((
+                tree.borrow(),
+                links.as_slice(),
+                destinations.get(index).map_or(&[][..], Vec::as_slice),
+            ))
+        });
+    write_pdf_pages(pages, options, output, create_renderer, |error| error)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn write_pdf_pages<Tree, Links, Destinations, Error>(
+    pages: impl Iterator<Item = Result<(Tree, Links, Destinations), Error>>,
+    options: &DirectPdfExportOptions,
+    output: &mut impl std::io::Write,
+    create_renderer: impl FnOnce() -> crate::renderer::skia::SkiaLayerRenderer,
+    render_error: impl Fn(String) -> Error,
+) -> Result<(), Error>
+where
+    Tree: std::borrow::Borrow<crate::paint::PageLayerTree>,
+    Links: AsRef<[super::hyperlinks::PdfLink]>,
+    Destinations: AsRef<[super::hyperlinks::PdfNamedDestination]>,
+{
     use direct_pdf_validation::CSS_PX_TO_PDF_POINT;
 
-    if layer_trees.is_empty() {
-        return Err("direct PDF export requires at least one page".to_string());
-    }
-    if !options.raster_dpi.is_finite() || options.raster_dpi <= 0.0 {
-        return Err(format!(
-            "invalid direct PDF raster dpi: {}",
-            options.raster_dpi
+    let mut pages = pages.peekable();
+    if pages.peek().is_none() {
+        return Err(render_error(
+            "direct PDF export requires at least one page".into(),
         ));
     }
-
-    let page_sizes = layer_trees
-        .iter()
-        .enumerate()
-        .map(|(page_index, tree)| {
-            let tree = tree.borrow();
-            validate_direct_pdf_tree(tree, page_index)?;
-            Ok((
-                direct_pdf_validation::page_dimension(tree.page_width, true)
-                    .map_err(|error| error.message)?,
-                direct_pdf_validation::page_dimension(tree.page_height, false)
-                    .map_err(|error| error.message)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    if !options.raster_dpi.is_finite() || options.raster_dpi <= 0.0 {
+        return Err(render_error(format!(
+            "invalid direct PDF raster dpi: {}",
+            options.raster_dpi
+        )));
+    }
 
     let metadata = skia_safe::pdf::Metadata {
         title: options.title.clone().unwrap_or_default(),
@@ -2543,21 +2559,22 @@ pub(crate) fn write_layer_trees_pdf_with_annotations(
     let renderer = create_renderer().for_pdf();
     {
         let mut document = skia_safe::pdf::new_document(output, Some(&metadata));
-        for (page_index, ((tree, &(width, height)), links)) in layer_trees
-            .iter()
-            .zip(page_sizes.iter())
-            .zip(links)
-            .enumerate()
-        {
+        for (page_index, prepared) in pages.enumerate() {
+            let (tree, links, destinations) = prepared?;
             let tree = tree.borrow();
+            validate_direct_pdf_tree(tree, page_index).map_err(&render_error)?;
+            let width = direct_pdf_validation::page_dimension(tree.page_width, true)
+                .map_err(|error| render_error(error.message))?;
+            let height = direct_pdf_validation::page_dimension(tree.page_height, false)
+                .map_err(|error| render_error(error.message))?;
             let mut page = document.begin_page((width, height), None);
             let canvas = page.canvas();
             canvas.clear(skia_safe::Color::WHITE);
             canvas.scale((CSS_PX_TO_PDF_POINT as f32, CSS_PX_TO_PDF_POINT as f32));
             renderer
                 .render_page_to_canvas_strict(canvas, tree, options.raster_dpi / 96.0)
-                .map_err(|error| format!("direct PDF page replay failed: {error}"))?;
-            for destination in destinations.get(page_index).into_iter().flatten() {
+                .map_err(|error| render_error(format!("direct PDF page replay failed: {error}")))?;
+            for destination in destinations.as_ref() {
                 if destination.x.is_finite() && destination.y.is_finite() {
                     let mut name =
                         super::hyperlinks::pdf_destination_key(&destination.name).into_bytes();
@@ -2568,10 +2585,12 @@ pub(crate) fn write_layer_trees_pdf_with_annotations(
                     );
                 }
             }
-            for link in super::hyperlinks::page_links(links, tree.page_width, tree.page_height) {
+            for link in
+                super::hyperlinks::page_links(links.as_ref(), tree.page_width, tree.page_height)
+            {
                 let r = link.rect;
                 let mut uri = super::hyperlinks::export_uri(&link.uri)
-                    .ok_or("invalid PDF link destination")?
+                    .ok_or_else(|| render_error("invalid PDF link destination".into()))?
                     .into_bytes();
                 uri.push(0); // Skia URL annotation payload는 NUL 종료 문자열이다.
                 let rect = skia_safe::Rect::from_xywh(

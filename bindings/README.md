@@ -55,6 +55,11 @@ target 및 font generation을 현재 값과 비교한다. Worker는 출력 파�
 `livePdfExport`가 활성화된 `native-skia` 빌드에서 실행할 수 있다. 상한은 capabilities의
 `maxLivePdfPages`와 `maxLivePdfBytes`로 조회한다.
 
+`exportDocumentPdf`는 같은 revision 및 글꼴 세대의 전체 문서를 하나의 PDF로 완성한다.
+`target`, `fontGeneration`, `maxOutputBytes`를 지정하며 페이지 범위는 worker가 결정한다.
+`documentPdfExport`와 `maxDocumentPdfBytes`로 지원 여부와 출력 상한을 조회한다. 완료 형식은
+`exportPdf`와 같으며, 실행 중 취소는 쪽 경계에서 처리한다.
+
 ## 지속 문서 세션 (P51)
 
 Rust의 `native_host::NativeDocumentSession`은 `DocumentCore`와 Skia renderer를 소유한다.

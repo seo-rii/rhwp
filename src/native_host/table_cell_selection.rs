@@ -12,6 +12,7 @@ use crate::renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType, Tabl
 use crate::DocumentCore;
 
 use super::accessibility::clip_box;
+use super::table_object::can_edit_table;
 use super::{NativeDocumentSession, NativeHostError};
 
 pub(crate) const CELL_SELECTION_RESERVATION: usize = 1024 * 1024;
@@ -55,6 +56,8 @@ pub struct NativeTableCellSelection {
     pub row_count: u16,
     pub column_count: u16,
     pub selected_cell_count: usize,
+    pub grid_editable: bool,
+    pub focus_merged: bool,
 }
 
 impl NativeDocumentSession {
@@ -92,21 +95,15 @@ impl NativeDocumentSession {
             let point = query
                 .point
                 .ok_or_else(|| invalid("table border hit test requires a page point"))?;
-            let hit = core.with_page_tree_cached(query.page, |tree| {
-                Ok(
-                    table_border_at_point(core, &tree.root, tree.root.bbox, point, tolerance).map(
-                        |(position, bounds, rows, columns)| NativeTableCellSelection {
-                            anchor: position.clone(),
-                            focus: position,
-                            bounds: vec![bounds],
-                            row_count: rows,
-                            column_count: columns,
-                            selected_cell_count: 1,
-                        },
-                    ),
-                )
-            })?;
-            return Ok(hit);
+            return Ok(core.with_page_tree_cached(query.page, |tree| {
+                Ok(table_border_at_point(
+                    core,
+                    &tree.root,
+                    tree.root.bbox,
+                    point,
+                    tolerance,
+                ))
+            })?);
         }
 
         let anchor = query.anchor;
@@ -137,14 +134,9 @@ impl NativeDocumentSession {
             ));
         }
         let table = resolve_table(core, &anchor)?;
-        let mut range = CellRange::between(table, cell_index(&anchor)?, cell_index(&focus)?)?;
-        if query.all {
-            range = CellRange {
-                top: 0,
-                left: 0,
-                bottom: table.row_count,
-                right: table.col_count,
-            };
+        let range = if query.all {
+            let range =
+                CellRange::selection(table, cell_index(&anchor)?, cell_index(&focus)?, true)?;
             if let Some(first) = table.cell_index_at(0, 0) {
                 if let Some(position) = position_in_cell(core, &anchor, table, first) {
                     anchor = position;
@@ -155,9 +147,13 @@ impl NativeDocumentSession {
                     focus = position;
                 }
             }
+            range
         } else {
             if let Some(direction) = query.movement {
-                let cell = &table.cells[cell_index(&focus)?];
+                let cell = table
+                    .cells
+                    .get(cell_index(&focus)?)
+                    .ok_or_else(|| invalid("invalid focus cell"))?;
                 if let Some(next) = adjacent_cell(table, cell, direction) {
                     if let Some(position) = position_in_cell(core, &focus, table, next) {
                         focus = position;
@@ -166,10 +162,9 @@ impl NativeDocumentSession {
                 if !query.extend {
                     anchor = focus.clone();
                 }
-                range = CellRange::between(table, cell_index(&anchor)?, cell_index(&focus)?)?;
             }
-            range.include_merged_cells(table);
-        }
+            CellRange::selection(table, cell_index(&anchor)?, cell_index(&focus)?, false)?
+        };
         let bounds = core.with_page_tree_cached(query.page, |tree| {
             let mut bounds = Vec::new();
             walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip| {
@@ -190,11 +185,9 @@ impl NativeDocumentSession {
             });
             Ok(bounds)
         })?;
-        let selected_cell_count = table
-            .cells
-            .iter()
-            .filter(|cell| range.intersects(cell))
-            .count();
+        let selected_cell_count = range.count_cells(table);
+        let focus_merged = is_merged(&table.cells[cell_index(&focus)?]);
+        let grid_editable = focus.cell_path.len() == 1 && can_edit_table(table);
         Ok(Some(NativeTableCellSelection {
             anchor,
             focus,
@@ -202,6 +195,8 @@ impl NativeDocumentSession {
             row_count: table.row_count,
             column_count: table.col_count,
             selected_cell_count,
+            grid_editable,
+            focus_merged,
         }))
     }
 }
@@ -210,7 +205,7 @@ fn invalid(message: &str) -> NativeHostError {
     NativeHostError::InvalidArgument(message.into())
 }
 
-fn resolve_table<'a>(
+pub(super) fn resolve_table<'a>(
     core: &'a DocumentCore,
     position: &NativeTextPosition,
 ) -> Result<&'a Table, NativeHostError> {
@@ -221,7 +216,7 @@ fn resolve_table<'a>(
     )?)
 }
 
-fn cell_index(position: &NativeTextPosition) -> Result<usize, NativeHostError> {
+pub(super) fn cell_index(position: &NativeTextPosition) -> Result<usize, NativeHostError> {
     position
         .cell_path
         .last()
@@ -229,7 +224,7 @@ fn cell_index(position: &NativeTextPosition) -> Result<usize, NativeHostError> {
         .ok_or_else(|| invalid("cell selection requires a table cell"))
 }
 
-fn same_table(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
+pub(super) fn same_table(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
     match (a.cell_path.split_last(), b.cell_path.split_last()) {
         (Some((a_leaf, a_parents)), Some((b_leaf, b_parents))) => {
             a.section == b.section
@@ -241,7 +236,7 @@ fn same_table(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
     }
 }
 
-fn position_in_cell(
+pub(super) fn position_in_cell(
     core: &DocumentCore,
     template: &NativeTextPosition,
     table: &Table,
@@ -279,14 +274,42 @@ fn adjacent_cell(table: &Table, cell: &Cell, direction: NativeTableCellMove) -> 
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct CellRange {
-    top: u16,
-    left: u16,
-    bottom: u16,
-    right: u16,
+pub(super) struct CellRange {
+    pub(super) top: u16,
+    pub(super) left: u16,
+    pub(super) bottom: u16,
+    pub(super) right: u16,
 }
 
 impl CellRange {
+    pub(super) fn selection(
+        table: &Table,
+        anchor: usize,
+        focus: usize,
+        all: bool,
+    ) -> Result<Self, NativeHostError> {
+        let mut range = Self::between(table, anchor, focus)?;
+        if all {
+            range = Self {
+                top: 0,
+                left: 0,
+                bottom: table.row_count,
+                right: table.col_count,
+            };
+        } else {
+            range.include_merged_cells(table);
+        }
+        Ok(range)
+    }
+
+    pub(super) fn count_cells(self, table: &Table) -> usize {
+        table
+            .cells
+            .iter()
+            .filter(|cell| self.intersects(cell))
+            .count()
+    }
+
     fn between(table: &Table, anchor: usize, focus: usize) -> Result<Self, NativeHostError> {
         let a = table
             .cells
@@ -503,13 +526,17 @@ fn cell_at_point(
     hit
 }
 
+fn is_merged(cell: &Cell) -> bool {
+    cell.row_span > 1 || cell.col_span > 1
+}
+
 fn table_border_at_point(
     core: &DocumentCore,
     node: &RenderNode,
     clip: BoundingBox,
     point: NativeTableCellPoint,
     tolerance: f64,
-) -> Option<(NativeTextPosition, NativeInteractionBounds, u16, u16)> {
+) -> Option<NativeTableCellSelection> {
     use RenderNodeType as Node;
     if !node.visible || node.editor_only || node.node_type.is_page_area() {
         return None;
@@ -558,17 +585,21 @@ fn table_border_at_point(
             let model = resolve_table(core, &position).ok()?;
             let position = position_in_cell(core, &position, model, index)?;
             core.check_native_interaction_support(&position).ok()?;
-            Some((
-                position,
-                NativeInteractionBounds {
+            Some(NativeTableCellSelection {
+                anchor: position.clone(),
+                focus: position,
+                bounds: vec![NativeInteractionBounds {
                     x: node.bbox.x,
                     y: node.bbox.y,
                     width: node.bbox.width,
                     height: node.bbox.height,
-                },
-                model.row_count,
-                model.col_count,
-            ))
+                }],
+                row_count: model.row_count,
+                column_count: model.col_count,
+                selected_cell_count: 1,
+                grid_editable: can_edit_table(model),
+                focus_merged: is_merged(model.cells.get(index)?),
+            })
         });
     }
     node.children

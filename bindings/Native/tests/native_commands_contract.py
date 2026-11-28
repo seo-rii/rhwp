@@ -130,7 +130,8 @@ def selection_formatting(library):
         assert empty["formatting"]["bold"]["kind"] == "uniform", empty
         assert empty["formatting"]["fontSize"]["kind"] == "uniform", empty
         unchanged = {name: empty["formatting"][name]
-                     for name in ("fontNames", "textColor", "italic", "underline", "strikethrough", "shadeColor")}
+                     for name in ("fontNames", "textColor", "italic", "underline", "strikethrough", "shadeColor",
+                                  "paragraphStyleName", "metrics")}
         assert accepted(op="info")["info"] == before
         composing = accepted(op="beginComposition", target=target)["outcome"]
         assert send(**query)["code"] == "invalidArgument"
@@ -473,7 +474,8 @@ def page_setup(library):
         assert outcome["documentChanged"] and outcome["historyChanged"], outcome
         target["revision"] = outcome["revision"]
         assert read(page=0)["settings"] == settings
-        assert accepted(op="pageSize", target=target, page=0)["size"] == {"width": 1200.0, "height": 900.0}
+        assert accepted(op="pageSize", target=target, page=0)["size"] == {"width": 1200.0, "height": 900.0,
+                                                                          "section": 0, "sectionCount": 1}
         assert send(op="pageSetup", target=stale, page=0)["code"] == "staleRevision"
 
         for file_format in ("hwp", "hwpx"):
@@ -506,6 +508,29 @@ def page_setup(library):
             assert read_back["pageSetup"]["settings"] == settings, read_back
         finally:
             worker.host.call("close", handle)
+
+        assert worker.host.call("capabilities")["pageLayoutCommands"]
+        args = dict(command="setPageColumns", section=0,
+                    columns=dict(count=2, kind=0, sameWidth=True, gap=2268))
+        invalid = {**args, "columns": {**args["columns"], "count": 9}}
+        assert send(op="executeCommand", target=target, command=invalid)["code"] == "invalidArgument"
+        outcome = accepted(op="executeCommand", target=target, command=args)["outcome"]
+        target["revision"] = outcome["revision"]
+        assert outcome["historyChanged"] and read(page=0)["columns"] == args["columns"]
+        undone = accepted(op="undo", target=target)["outcome"]
+        target["revision"] = undone["revision"]
+        assert read(page=0)["columns"] == initial["columns"]
+
+        for column in (True, False):
+            outcome = accepted(op="executeCommand", target=target,
+                               command={"command": "insertLayoutBreak", "column": column})["outcome"]
+            target["revision"] = outcome["revision"]
+            assert outcome["historyChanged"] and outcome["selection"]["focus"]["paragraph"] == 1
+            assert outcome["selection"]["focus"]["scalarOffset"] == 0
+            if not column:
+                assert accepted(op="info")["info"]["pageCount"] == 2
+            target["revision"] = accepted(op="undo", target=target)["outcome"]["revision"]
+            assert accepted(op="info")["info"]["pageCount"] == 1
 
         # Duplicate the existing blank section in memory. Applying settings to
         # its page must keep the original section's paper and selection intact.
