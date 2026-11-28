@@ -65,6 +65,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /bindings/Native/tests/
+            /bindings/Native/examples/
           path: native-contracts
 
       - name: Make the stable .NET 10 SDK available
