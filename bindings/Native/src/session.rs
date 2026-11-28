@@ -965,6 +965,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "livePdfExport":cfg!(feature="native-skia"),
         "maxLivePdfPages":rhwp_core::native_host::runtime::MAX_LIVE_PDF_PAGES,
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
+        "documentPdfExport":cfg!(feature="native-skia"),
+        "maxDocumentPdfBytes":rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();

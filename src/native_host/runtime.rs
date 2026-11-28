@@ -9,9 +9,9 @@
 //! Limits cover outstanding request count and retained input/output byte buffers,
 //! not the expanded document, editor snapshots, serializer reports or Skia working
 //! memory. Hosts must also bound runtime count and their own received buffers.
-//! Cancellation covers queued commands and executing tiled renders at tile
-//! boundaries. `close`/Drop discard queued work and unread completions without
-//! joining, and stop tiled work at the next boundary. An active synchronous
+//! Cancellation covers queued commands, executing tiled renders at tile boundaries,
+//! and whole-document PDF exports at page boundaries. `close`/Drop discard queued
+//! work and unread completions without joining. An active synchronous
 //! parse/serialization/Skia call finishes on its owner thread before its document
 //! and memory are released. No running native call is forcibly interrupted.
 
@@ -59,6 +59,7 @@ use worker::worker_loop;
 const MAX_OUTSTANDING: usize = 16;
 pub const MAX_LIVE_PDF_PAGES: u32 = 32;
 pub const MAX_LIVE_PDF_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DOCUMENT_PDF_BYTES: usize = 128 * 1024 * 1024;
 // Reserve text, structural addresses/keys and optional geometry, including Vec
 // and String allocator slack. Actual retained allocations are checked below.
 const ACCESSIBILITY_RESERVATION_BYTES: usize = 8 * 1024 * 1024;
@@ -101,7 +102,7 @@ pub struct NativeRuntimeConfig {
     pub max_outstanding: usize,
     /// Aggregate buffer reservations (1..=128 MiB). Renders reserve their exact
     /// enclosing RGBA output size; a save reserves 128 MiB, copy/cut 1 MiB,
-    /// and accessibility 8 MiB before acceptance. ExportPdf reserves the
+    /// and accessibility 8 MiB before acceptance. PDF exports reserve the
     /// caller's capped output budget. Render snapshot input estimates
     /// are charged after the bounded query, with its ceiling clamped to this
     /// quota. These estimates exclude transient layout/native memory and RSS.
@@ -298,6 +299,12 @@ pub enum NativeRuntimeCommand {
         page_count: u32,
         max_output_bytes: usize,
     },
+    /// Print all pages of the designated live revision into one PDF.
+    ExportDocumentPdf {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        max_output_bytes: usize,
+    },
     RenderRegion {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -397,21 +404,31 @@ impl NativeRuntimeCommand {
                 .map_err(|_| NativeRuntimeError::InvalidArgument)?;
             return Ok(0);
         }
-        if let Self::ExportPdf {
-            first_page,
-            page_count,
-            max_output_bytes,
-            ..
-        } = self
-        {
-            if !(1..=MAX_LIVE_PDF_PAGES).contains(page_count)
-                || first_page.checked_add(*page_count).is_none()
-                || !(1..=MAX_LIVE_PDF_BYTES).contains(max_output_bytes)
-            {
+        let pdf_budget = match self {
+            Self::ExportPdf {
+                first_page,
+                page_count,
+                max_output_bytes,
+                ..
+            } => {
+                if !(1..=MAX_LIVE_PDF_PAGES).contains(page_count)
+                    || first_page.checked_add(*page_count).is_none()
+                {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                Some((*max_output_bytes, MAX_LIVE_PDF_BYTES))
+            }
+            Self::ExportDocumentPdf {
+                max_output_bytes, ..
+            } => Some((*max_output_bytes, MAX_DOCUMENT_PDF_BYTES)),
+            _ => None,
+        };
+        if let Some((bytes, limit)) = pdf_budget {
+            if !(1..=limit).contains(&bytes) {
                 return Err(NativeRuntimeError::InvalidArgument);
             }
             return Ok(if cfg!(feature = "native-skia") {
-                *max_output_bytes
+                bytes
             } else {
                 0
             });
@@ -1000,7 +1017,7 @@ struct Request {
 }
 struct InFlight {
     render: bool,
-    tiled: bool,
+    cooperative_cancel: bool,
     phase: Arc<AtomicU8>,
     reservation: Arc<ByteReservation>,
 }
@@ -1097,7 +1114,11 @@ impl NativeRuntime {
         };
         let phase = Arc::new(AtomicU8::new(QUEUED));
         let render = command.is_render();
-        let tiled = matches!(command, NativeRuntimeCommand::RenderTiledRegion { .. });
+        let cooperative_cancel = matches!(
+            command,
+            NativeRuntimeCommand::RenderTiledRegion { .. }
+                | NativeRuntimeCommand::ExportDocumentPdf { .. }
+        );
         let request = Request {
             id,
             command,
@@ -1113,7 +1134,7 @@ impl NativeRuntime {
                     id,
                     InFlight {
                         render,
-                        tiled,
+                        cooperative_cancel,
                         phase,
                         reservation,
                     },
@@ -1149,7 +1170,7 @@ impl NativeRuntime {
             .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) | Err(CANCELLED) => NativeRuntimeCancelOutcome::Cancelled,
-            Err(CLAIMED) if request.tiled => match request.phase.compare_exchange(
+            Err(CLAIMED) if request.cooperative_cancel => match request.phase.compare_exchange(
                 CLAIMED,
                 CANCELLED,
                 Ordering::AcqRel,
@@ -1254,7 +1275,7 @@ impl NativeRuntime {
         }
     }
 
-    /// Cancel queued work, stop tiled work at its next tile boundary and discard
+    /// Cancel queued work, stop cooperative work at its next boundary and discard
     /// unread outputs. Does not persist edits, acknowledge saves, join, or
     /// interrupt an executing native call.
     pub fn close(&mut self) {
