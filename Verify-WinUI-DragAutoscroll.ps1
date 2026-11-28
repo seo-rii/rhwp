@@ -21,16 +21,60 @@ public static class RhwpDragMouse
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetCursorPos(int x, int y);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, Input[] input, int size);
+
     [DllImport("user32.dll")]
-    private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    private static extern short GetAsyncKeyState(int key);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input
+    {
+        public uint Type;
+        public MouseInput Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public UIntPtr Extra;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public int Left, Top, Right, Bottom;
+    }
 
     public static void Move(int x, int y)
     {
         if (!SetCursorPos(x, y)) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    public static void Begin() { mouse_event(2, 0, 0, 0, UIntPtr.Zero); }
-    public static void End() { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+    public static void Begin() { SendButton(2); }
+    public static void End() { SendButton(4); }
+
+    public static string State()
+    {
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        bool available = GetGUIThreadInfo(0, ref info);
+        return String.Format("pressed={0}; captured={1}; focus={2}", GetAsyncKeyState(1) < 0,
+            available ? info.Capture.ToInt64() : -1, available ? info.Focus.ToInt64() : -1);
+    }
+
+    private static void SendButton(uint flags)
+    {
+        var packet = new Input { Mouse = new MouseInput { Flags = flags } };
+        if (SendInput(1, new[] { packet }, Marshal.SizeOf(typeof(Input))) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
 }
 '@
 
@@ -60,7 +104,7 @@ function Read-DragViewport($window) {
     $rect = $element.Current.BoundingRectangle
     if (-not $state.VerticallyScrollable -or $state.VerticalViewSize -le 0 -or $rect.Height -le 0) { return }
     $top = $rect.Height * ($state.VerticalScrollPercent / 100) * (100 / $state.VerticalViewSize - 1)
-    [PSCustomObject] @{ top = [Math]::Round($top, 2); rect = $rect }
+    [PSCustomObject] @{ top = [Math]::Round($top, 2); rect = $rect; range = $rect.Height * (100 / $state.VerticalViewSize - 1) }
 }
 
 function Read-Markers($window, [string] $namePattern) {
@@ -90,6 +134,13 @@ function Invoke-HeldDrag($start, [ValidateSet('down','up')][string] $direction, 
     if (($sign -gt 0 -and $outsideY -le $initial.rect.Bottom) -or
         ($sign -lt 0 -and $outsideY -ge $initial.rect.Top)) { throw 'The viewport has no reachable exterior edge.' }
 
+    $trace = [ordered] @{
+        direction = $direction; initial = $initial.top; range = $initial.range; requestedDistance = $distance;
+        startX = $start.x; startY = $start.y; outsideY = $outsideY; windowHandle = $app.MainWindowHandle.ToInt64();
+        viewportTop = $initial.rect.Top; viewportBottom = $initial.rect.Bottom; observedTop = $initial.top
+    }
+    $proof.pointerTrace.Add($trace)
+
     # The preliminary click verifies the pointer coordinates belong to the app.
     # Move away from that click so a double click does not select a whole word.
     [RhwpAcceptanceInput]::Click($start.x, $start.y, $app.Id)
@@ -97,12 +148,20 @@ function Invoke-HeldDrag($start, [ValidateSet('down','up')][string] $direction, 
     [RhwpDragMouse]::Move($start.x, $start.y)
     [RhwpDragMouse]::Begin()
     try {
-        Start-Sleep -Milliseconds 220
+        Start-Sleep -Milliseconds 150
+        $trace.started = [RhwpDragMouse]::State()
+        $insideY = [int] [Math]::Max($initial.rect.Top + 8, [Math]::Min($initial.rect.Bottom - 8, $start.y + $sign * 25))
+        [RhwpDragMouse]::Move($start.x, $insideY)
+        Start-Sleep -Milliseconds 140
+        $trace.inside = [RhwpDragMouse]::State()
         [RhwpDragMouse]::Move($start.x, [int] $outsideY)
+        Start-Sleep -Milliseconds 150
+        $trace.outside = [RhwpDragMouse]::State()
         $null = Wait-RhwpState $app "stationary held mouse autoscrolls $direction" {
             param($w)
             Assert-RhwpForeground $app
             $view = Read-DragViewport $w
+            if ($view) { $trace.observedTop = $view.top }
             $view -and ($view.top - $initial.top) * $sign -ge $distance
         } 10
         $whileHeld = Read-DragViewport (Get-EditorWindow)
@@ -131,7 +190,7 @@ function Read-CopiedMarkers {
     throw 'Ctrl+C did not copy the held-drag document selection.'
 }
 
-$proof = [ordered] @{ status = 'failed'; source = $env:RHWP_APP_SOURCE }
+$proof = [ordered] @{ status = 'failed'; source = $env:RHWP_APP_SOURCE; pointerTrace = [Collections.Generic.List[object]]::new() }
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $proof.sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
 $app = $null

@@ -168,9 +168,13 @@ try {
     } 10
     $result.templatePlaceholder = $true
 
-    Set-EquationText $window 'EquationScript' ''
-    Send-RhwpKeys $app @(0x53) # s
-    Send-RhwpKeys $app @(0x51) # q
+    Set-EquationText $window 'EquationScript' 'sq'
+    (Find-RhwpId $window 'EquationScript').SetFocus()
+    $window = Wait-RhwpState $app 'the equation script contains the autocomplete prefix and has focus' {
+        param($w)
+        (Read-EquationScript $w) -ceq 'sq' -and (Test-RhwpFocus $app 'EquationScript')
+    } 5
+    Send-RhwpKeys $app @(0x23) # End places the real text cursor after the prefix.
     $window = Wait-RhwpState $app 'the script prefix opens autocomplete' {
         param($w)
         (Read-EquationScript $w) -ceq 'sq' -and (Is-Visible (Find-RhwpId $w 'EquationSuggestions'))
@@ -207,7 +211,7 @@ try {
             param($w)
             (Find-RhwpId $w 'EquationColorButton').Current.Name.EndsWith('#123456')
         } 10
-        Send-RhwpKeys $app @(0x1B)
+        Click-EquationControl $app (Find-RhwpId $window 'EquationScript')
         $expectedColor = '#123456'
     }
     $window = Wait-RhwpState $app 'the configured fraction is rendered before inserting' {
@@ -250,6 +254,21 @@ try {
 }
 catch {
     $result.error = $_.Exception.Message
+    if ($app -and -not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+        try {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+            $script = Find-RhwpId $window 'EquationScript'
+            $result.activeDialog = [ordered] @{
+                script = if ($script) { Read-EquationScript $window }
+                scriptFocused = Test-RhwpFocus $app 'EquationScript'
+                focusedId = if ($focused) { $focused.Current.AutomationId }
+                suggestionsVisible = [bool](Is-Visible (Find-RhwpId $window 'EquationSuggestions'))
+                previewVisible = [bool](Is-Visible (Find-RhwpId $window 'EquationPreviewImage'))
+            }
+        }
+        catch { $result.dialogDiagnosticError = $_.Exception.Message }
+    }
     throw
 }
 finally {
