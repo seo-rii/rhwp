@@ -253,6 +253,27 @@ function Read-ToolbarField([IntPtr] $handle, [string] $id) {
     }
 }
 
+function Set-ToolbarProbeWidth([IntPtr] $handle) {
+    if (-not ('RhwpImeToolbarWindow' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class RhwpImeToolbarWindow
+{
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int left, int top,
+        int width, int height, uint flags);
+}
+'@
+    }
+    # Keep the primary formatting cluster inside the hosted desktop even if the
+    # right side of this disposable test window extends past the desktop edge.
+    if ([RhwpImeToolbarWindow]::SetWindowPos($handle, [IntPtr]::Zero, 0, 0, 1440, 700, 0x0014)) {
+        Start-Sleep -Milliseconds 350
+    }
+}
+
 function Confirm-RhwpKoreanTyping($app, $record, [string] $expected, [string] $originalText, [string] $paragraphId) {
     $latin = ('gksrmf gksrmf ' + $originalText).TrimEnd()
     $record.expectedText = $expected
@@ -485,6 +506,7 @@ try {
             (Find-RhwpId $window 'DocumentCanvas')
     } 90
     Set-RhwpForeground $app
+    if ($VerifyStableToolbar) { Set-ToolbarProbeWidth $app.MainWindowHandle }
     (Find-RhwpId $window 'DocumentCanvas').SetFocus()
     $null = Wait-RhwpState $app 'blank document canvas focus' { Test-RhwpFocus $app 'DocumentCanvas' }
     Send-RhwpKeys $app @(0x71) # F2
