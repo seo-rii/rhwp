@@ -1,0 +1,91 @@
+name: Verify table and replacement in the already built native WinUI editor
+
+on:
+  push:
+    branches:
+      - task/8701-winui-gui-acceptance
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: 72b551a2d704b719ab9e26f10fedc526fcf97eb1
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out the isolated Windows test helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the immutable public HWPX fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the compiled exact x64 Windows editor
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46142297670'
+          name: rhwp-winui-native-x64
+          path: editor
+
+      - name: Verify executable, Native DLL receipt and public fixture hashes
+        id: pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = Get-Content -Raw './editor/build-receipt.json' | ConvertFrom-Json
+          $expected = '7c6a2d2ad8502a782f1f0cd2edcb26fb9b5133bff76e0ad8b5b83e19299ba67b'
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne '0d3834a0c80e4efe104687a94b8c71999c1645bc' -or
+              $receipt.nativeSha256 -ne '5033d365c417e02df25cb8735c99c3c44f1e9206b0257575b67f138226c89c36' -or
+              $receipt.executableSha256 -ne $expected -or
+              (Get-FileHash -LiteralPath './editor/Rhwp.WinUI.exe' -Algorithm SHA256).Hash -ne $expected) {
+              throw 'The existing editor is not the exact previously built executable.'
+          }
+          $fixture = './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx'
+          if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne '0b250ddb5a578a6a278cbbc90779d2236fcfa454b9e455124d033bf9cec1df8b') {
+              throw 'The public fixture changed from the original Windows acceptance run.'
+          }
+
+      - name: Verify Replace All with omitted-content message and exactly one undo
+        if: always() && steps.pins.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ReplaceAll.ps1' `
+            -AppPath './editor/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-replace-all.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows Replace All or one-step undo failed.' }
+
+      - name: Verify table first-cell input, undo, HWPX data and unsaved protection
+        if: always() && steps.pins.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-InsertTable.ps1' `
+            -AppPath './editor/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-insert-table.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows table insertion or persistence failed.' }
+
+      - name: Preserve exact same-binary Windows evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-table-and-replace-verified-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7

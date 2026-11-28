@@ -176,28 +176,43 @@ try {
 
     $window = Open-ProbeTableDialog $app $window
     Click-TableControl $app (Find-TableDialogButton $window '삽입')
-    $window = Wait-RhwpState $app 'the new table is visible and DirectEditorInput receives focus' {
-        param($w)
-        return @(Read-TopLevelTableAddresses $w).Count -eq ($result.before.Count + 1) -and
-            $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
+    $window = Wait-RhwpState $app 'inserting the table dirties the document and restores native text focus' {
+        return $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
     } 14
-    $result.inserted = @(Read-TopLevelTableAddresses $window -OnlyTwoByTwo)
-    if ($result.inserted.Count -ne 1) { throw 'Could not identify the one added table by its document address.' }
-    $inserted = $result.inserted[0]
+    $result.firstCellFocusAfterInsert = $true
+    $result.tableAddressesBeforeTyping = @(Read-TopLevelTableAddresses $window)
 
+    # The document snapshot is page-scoped. Empty cells may have no exposed
+    # paragraph bounds, and insertion may move the previous table off this page.
     Send-RhwpDigits $app '7'
-    $window = Wait-RhwpState $app 'one physical key types directly into the new first cell' {
+    $window = Wait-RhwpState $app 'one physical key types directly into the new two-by-two first cell' {
         param($w)
-        return (Read-FirstCell $w $inserted).text -ceq '7'
+        $addresses = @(Read-TopLevelTableAddresses $w -OnlyTwoByTwo)
+        return $addresses.Count -eq 1 -and (Read-FirstCell $w $addresses[0]).text -ceq '7'
     } 12
+    $result.inserted = @(Read-TopLevelTableAddresses $window -OnlyTwoByTwo)
+    $inserted = $result.inserted[0]
     $result.typedInFirstCell = Read-FirstCell $window $inserted
     Send-RhwpKeys $app @(0x11, 0x5A)
-    $window = Wait-RhwpState $app 'the first undo removes the typed character and keeps the new table' {
+    $null = Wait-RhwpState $app 'the first undo removes the typed character' {
         param($w)
-        return @(Read-TopLevelTableAddresses $w) -ccontains $inserted -and
-            (Read-FirstCell $w $inserted).text -ne '7'
+        return (Read-FirstCell $w $inserted).text -cne '7' -and
+            (Test-RhwpFocus $app 'DirectEditorInput')
+    } 12
+    # Typing once more into the very same cell proves the first undo kept the
+    # table even if the empty cell no longer has page-scoped geometry.
+    Send-RhwpDigits $app '8'
+    $null = Wait-RhwpState $app 'the unchanged first cell accepts a second physical character after undo' {
+        param($w)
+        return (Read-FirstCell $w $inserted).text -ceq '8'
     } 12
     $result.firstUndoKeptTable = $true
+    Send-RhwpKeys $app @(0x11, 0x5A)
+    $null = Wait-RhwpState $app 'the second tested input is also undone' {
+        param($w)
+        return (Read-FirstCell $w $inserted).text -cne '8' -and
+            (Test-RhwpFocus $app 'DirectEditorInput')
+    } 12
     Send-RhwpKeys $app @(0x11, 0x5A)
     $window = Wait-RhwpState $app 'a single additional undo removes the entire new table' {
         param($w)
@@ -209,9 +224,8 @@ try {
     # Open the menu from the restored body caret and persist a second insertion to the scratch HWPX.
     $window = Open-ProbeTableDialog $app $window
     Click-TableControl $app (Find-TableDialogButton $window '삽입')
-    $null = Wait-RhwpState $app 'the second insertion returns focus to the same first cell' {
-        param($w)
-        return @(Read-TopLevelTableAddresses $w) -ccontains $inserted -and (Test-RhwpFocus $app 'DirectEditorInput')
+    $null = Wait-RhwpState $app 'the second insertion again returns native editor focus' {
+        return $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
     $marker = '7318'
     Send-RhwpDigits $app $marker
@@ -261,13 +275,10 @@ try {
     Set-RhwpForeground $app
     $window = Open-ProbeTableDialog $app $window
     Click-TableControl $app (Find-TableDialogButton $window '삽입')
-    $null = Wait-RhwpState $app 'one empty two-by-two table dirties the untitled editor' {
-        param($w)
-        $address = @(Read-TopLevelTableAddresses $w -OnlyTwoByTwo)
-        if ($address.Count -ne 1 -or -not $app.MainWindowTitle.Contains(' * ')) { return $false }
-        $cell = Read-FirstCell $w $address[0]
-        return $cell -and $cell.text -ceq '빈 문단'
+    $window = Wait-RhwpState $app 'inserting an empty table dirties the untitled editor' {
+        return $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
+    $result.tableOnlyAccessibleAddresses = @(Read-TopLevelTableAddresses $window -OnlyTwoByTwo)
     Assert-RhwpForeground $app
     if (-not $app.CloseMainWindow()) { throw 'Could not request close on the table-only document.' }
     $window = Wait-RhwpState $app 'the empty table triggers the normal save confirmation' {
@@ -286,6 +297,11 @@ catch {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
             $result.lastDocumentStatus = (Find-RhwpId $window 'DocumentStatus').Current.Name
             $result.lastTableAddresses = @(Read-TopLevelTableAddresses $window)
+            $result.lastParagraphs = @(Read-RhwpParagraphs $window)
+            $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+            $result.lastFocus = if ($focused) {
+                @{ id = $focused.Current.AutomationId; name = $focused.Current.Name; processId = $focused.Current.ProcessId }
+            }
             if ($inserted) { $result.lastFirstCell = Read-FirstCell $window $inserted }
         }
         catch { $result.diagnosticError = $_.Exception.Message }

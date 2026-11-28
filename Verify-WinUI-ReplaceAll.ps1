@@ -116,7 +116,11 @@ try {
     $window = Wait-RhwpState $app 'the native UI confirms two replaced paragraphs' {
         param($w)
         $status = Find-RhwpId $w 'SearchStatus'
-        return $status -and $status.Current.Name -ceq '2개 항목을 바꿨습니다.' -and
+        $expectedStatuses = @(
+            '2개 항목을 바꿨습니다.',
+            '2개 항목을 바꿨습니다. · 검색할 수 없는 문서 내용이 있습니다.'
+        )
+        return $status -and $expectedStatuses -ccontains $status.Current.Name -and
             @(Read-ReplacementNodes $w $replacementTextForProbe).Count -eq 2 -and
             @(Read-ReplacementNodes $w $queryText).Count -eq 0
     } 12
