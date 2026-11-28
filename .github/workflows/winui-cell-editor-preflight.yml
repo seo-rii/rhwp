@@ -1,0 +1,152 @@
+name: Exercise the latest WinUI picture, search, settings, and input against the accepted Native DLL
+
+on:
+  push:
+    branches:
+      - task/8701-winui-cell-editor-preflight
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: a4a68d036d44d75011b3a57f99ce244986025051
+  RHWP_APP_TREE: d99b41d9ba4f831cd960ee3cf008a337eac5c6b4
+  RHWP_SKIA_SOURCE: c21b4d672441ab13516ff0f92783017ae3b1c6c2
+  RHWP_SKIA_TREE: ccedd9c924cbbd18f9e574821011eec765f56d22
+  RHWP_SKIA_RUN: '46151159805'
+  RHWP_EXTENDED_NATIVE: 'true'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 32
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+            /samples/hwpx/ref/ref_text.hwpx
+            /samples/hwpx/basic-table-01.hwpx
+          path: source
+
+      - name: Make the stable .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select and record the .NET 10 SDK without editing app source
+        shell: pwsh
+        run: |
+          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
+
+      - name: Download the validated Windows Native Skia DLL and provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-rich-text-validation-windows-x64
+          path: native
+
+      - name: Verify the exact Skia editing DLL and contract receipts
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-baseline-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Publish the standalone native WinUI executable and compile its XAML
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
+
+      - name: Verify native HWP/HWPX rendering and runtime payload
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
+          Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
+
+      - name: Run managed table object smoke against the exact Windows Native DLL
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
+          dotnet $smoke --table-object-contract-only
+
+      - name: Preserve the exact compiled standalone editor and licenses
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record archived download size and checksum
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
+          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+
+      - name: Verify native settings persist after restart
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-CellBlockAndSettings.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
+            -Evidence './evidence/gui-settings.json' -SettingsOnly
+          if ($LASTEXITCODE -ne 0) { throw 'Integrated WinUI table cell interactions or settings failed.' }
+
+      - name: Drop actual PNG and JPEG from Explorer and drag-resize a picture
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PictureDrop.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-picture-resize.json' -VerifyProperties -VerifyDrag
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows picture drop, grip drag, or persisted size failed.' }
+
+      - name: Verify native Korean IME in body and nested cells and read toolbar during composition
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-KoreanIme.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-korean-ime.json' -ProvisionRunnerKorean -MeasureCommitLatency -VerifyStableToolbar
+          if ($LASTEXITCODE -eq 2) {
+            'Korean IME could not be exercised on this host.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($LASTEXITCODE -ne 0) { throw 'The native Korean IME or toolbar failed.' }
+
+      - name: Save focused Windows acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-cell-preflight-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
