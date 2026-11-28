@@ -27,7 +27,6 @@ try {
     $app = Start-RhwpProbe $exe $document
     $window = Wait-RhwpState $app 'a ready document with the search command' {
         param($w)
-        $command = Find-RhwpId $w 'FindInDocument'
         $viewport = Find-VisibleControl $w 'DocumentViewport'
         return $viewport -and @(Read-RhwpParagraphs $w).Count -gt 0
     }
@@ -48,11 +47,21 @@ try {
     }
     $proof.checks.ctrlFFocusesQuery = $true
 
-    foreach ($letter in 'HELLO'.ToCharArray()) { Send-RhwpKeys $app @([UInt16]$letter) }
+    foreach ($letter in 'HELLO'.ToCharArray()) {
+        Send-RhwpKeys $app @([UInt16]$letter)
+        Start-Sleep -Milliseconds 55
+    }
+    $window = Wait-RhwpState $app 'the query contains the typed Hello text' {
+        param($w)
+        $typed = Find-VisibleControl $w 'SearchQuery'
+        $typed -and $typed.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -ieq 'Hello'
+    }
+    $proof.checks.queryTyped = $true
     Send-RhwpKeys $app @(0x0d)
     $window = Wait-RhwpState $app 'the native search finds Hello' {
         param($w)
         $status = Find-VisibleControl $w 'SearchStatus'
+        if ($status) { $proof.checks.latestSearchStatus = $status.Current.Name }
         $status -and $status.Current.Name -match '^1 / '
     }
     $proof.checks.nativeSearch = (Find-VisibleControl $window 'SearchStatus').Current.Name
