@@ -1,0 +1,105 @@
+name: Verify captured WinUI document selection outside the page on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-winui-pointer-selection-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: b51def2424c180ce84f509d8cd50a502d9b64ca0
+  RHWP_APP_TREE: db0413f762633c75bb7714666d564023ca27ff01
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+            /samples/hwpx/ref/ref_text.hwpx
+          path: source
+
+      - name: Download the verified standalone build from the exact same source tree
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46145254099'
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64
+
+      - name: Verify the standalone executable checksum and build provenance
+        id: package
+        shell: pwsh
+        run: |
+          $receipt = Get-Content './rhwp-winui-native-x64/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or $receipt.sourceTree -ne $env:RHWP_APP_TREE -or
+              (Get-FileHash -LiteralPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Algorithm SHA256).Hash -ne $receipt.executableSha256) {
+              throw 'Unexpected executable provenance or checksum.'
+          }
+          New-Item -ItemType Directory './evidence' | Out-Null
+          Copy-Item './rhwp-winui-native-x64/build-receipt.json' './evidence/build-receipt.json'
+
+      - name: Download the fixed previous verified executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46142297670'
+          name: rhwp-winui-native-x64
+          path: baseline
+
+      - name: Observe the previous editor with the same physical margin gesture
+        shell: pwsh
+        run: |
+          if ((Get-FileHash -LiteralPath './baseline/Rhwp.WinUI.exe' -Algorithm SHA256).Hash -ne '7c6a2d2ad8502a782f1f0cd2edcb26fb9b5133bff76e0ad8b5b83e19299ba67b') {
+              throw 'Unexpected baseline executable.'
+          }
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-MarginSelection.ps1' `
+            -AppPath './baseline/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/baseline-margin-selection.json' -ObserveOnly
+          if ($LASTEXITCODE -ne 0) { throw 'The fixed baseline could not run the margin selection probe.' }
+
+      - name: Verify the native pointer held outside the page selects and copies the complete line
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-MarginSelection.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/candidate-margin-selection.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The captured Native selection did not extend into the sheet margin.' }
+
+      - name: Preserve the Windows verification receipt and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-pointer-selection-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7

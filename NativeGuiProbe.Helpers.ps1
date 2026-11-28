@@ -143,6 +143,19 @@ public static class RhwpAcceptanceInput
         finally { Send(new[] { MouseButton(4) }); }
     }
 
+    public static void JumpDrag(int x, int y, int process, int endX, int endY)
+    {
+        MovePointer(x, y, process);
+        Send(new[] { MouseButton(2) });
+        try
+        {
+            Thread.Sleep(220);
+            MovePointer(endX, endY, process);
+            Thread.Sleep(220);
+        }
+        finally { Send(new[] { MouseButton(4) }); }
+    }
+
     public static void Wheel(int x, int y, int process, int delta)
     {
         MovePointer(x, y, process);
