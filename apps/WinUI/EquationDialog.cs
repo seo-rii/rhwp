@@ -67,8 +67,9 @@ internal sealed class EquationDialog
         AutomationProperties.SetAutomationId(size, "EquationFontSize");
         category = new ComboBox
         {
-            Header = "기호 분류", Width = 130, SelectedIndex = 0,
+            Header = "기호 분류", Width = 130,
             ItemsSource = EquationTemplates.Groups.Select(group => group.Name).ToArray(),
+            SelectedIndex = 0,
         };
         AutomationProperties.SetAutomationId(category, "EquationTemplateCategory");
         search = new TextBox
