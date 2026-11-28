@@ -179,7 +179,10 @@ try {
     }
     $hex.SetFocus()
     $hex.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($color)
-    if (-not (Test-RhwpFocus $app 'HexTextBox')) { throw 'The hex field lost focus before Apply.' }
+    $window = Wait-RhwpState $app 'the entered color enables Apply without losing hex input focus' {
+        param($w)
+        (Test-RhwpFocus $app 'HexTextBox') -and (Find-AppearanceApply $w)
+    } 8
     Click-LiveControl $app (Find-AppearanceApply $window)
     $window = Wait-RhwpState $app 'Apply from the focused hex input commits the selected text color' {
         param($w)
@@ -187,7 +190,21 @@ try {
         (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
     $result.appliedWithHexFocused = $true
+    $previousSavedHash = $fontHash
     if ($verifySize) {
+        $result.stage = 'verify selected color in the HWPX before testing size'
+        Click-LiveControl $app (Find-RhwpId $window 'SaveDocument')
+        $window = Wait-RhwpState $app 'the selected color has been saved before testing size' {
+            -not $app.MainWindowTitle.Contains(' * ') -and
+            (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $fontHash
+        } 12
+        $result.persistedColor = Read-PersistedAppearance $copy
+        $onlySelectedText = @($result.persistedColor.runs | Where-Object { $_.color -ieq $color })
+        if ($result.persistedColor.font -ine $font -or $result.persistedColor.body -cne $sample -or
+            $onlySelectedText.Count -ne 1 -or $onlySelectedText[0].text -cne 'Hello') {
+            throw 'The saved color before font size testing did not match the original selection.'
+        }
+        $previousSavedHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
         $result.stage = 'commit font size with Enter and click-away'
         if (Find-RhwpId $window 'ApplyFontSize') { throw 'The former font size Apply button is still present.' }
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
@@ -277,7 +294,7 @@ try {
     $result.stage = 'verify the saved HWPX run, font record, and color'
     Click-LiveControl $app (Find-RhwpId $window 'SaveDocument')
     $null = Wait-RhwpState $app 'the chosen appearance is saved to the original scratch HWPX' {
-        -not $app.MainWindowTitle.Contains(' * ') -and (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $fontHash
+        -not $app.MainWindowTitle.Contains(' * ') -and (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $previousSavedHash
     } 15
     $result.persisted = Read-PersistedAppearance $copy
     if ($result.persisted.font -ine $font -or $result.persisted.color -ine $color -or $result.persisted.body -cne $sample) {

@@ -40,6 +40,12 @@ public static class RhwpAcceptanceInput
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
+    public static bool IsForegroundProcess(int process)
+    {
+        uint owner;
+        return GetWindowThreadProcessId(GetForegroundWindow(), out owner) != 0 && owner == (uint)process;
+    }
+
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);
 
@@ -271,7 +277,7 @@ function Set-RhwpForeground($app) {
 function Assert-RhwpForeground($app) {
     $app.Refresh()
     if ($app.HasExited -or $app.MainWindowHandle -eq [IntPtr]::Zero -or
-        [RhwpAcceptanceInput]::GetForegroundWindow() -ne $app.MainWindowHandle) {
+        -not [RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
         throw 'RHWP does not own the foreground window. Input was withheld.'
     }
 }
