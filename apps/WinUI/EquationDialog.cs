@@ -125,6 +125,10 @@ internal sealed class EquationDialog
             Background = new SolidColorBrush(Colors.White), CornerRadius = new CornerRadius(4),
         };
         previewStatus.Foreground = new SolidColorBrush(Colors.DimGray);
+        var editorRow = new Grid { ColumnSpacing = 12, Children = { script, previewPanel } };
+        editorRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+        editorRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(previewPanel, 1);
         validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
 
@@ -136,7 +140,7 @@ internal sealed class EquationDialog
         }
         var fields = new StackPanel
         {
-            Spacing = 8, Children = { tools, palette, script, suggestions, previewPanel },
+            Spacing = 8, Children = { tools, palette, editorRow, suggestions },
         };
         var scroll = new ScrollViewer
         {
