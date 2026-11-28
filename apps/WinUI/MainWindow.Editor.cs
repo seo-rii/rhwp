@@ -49,6 +49,7 @@ public sealed partial class MainWindow
             UpdateAutomationDocument(null);
             DrawSearchHighlight(null);
             ClearDirectGeometry();
+            ClearTableCellBlock();
         }
 
         page = previous with { Target = edit.Target };

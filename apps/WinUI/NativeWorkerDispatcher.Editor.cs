@@ -73,9 +73,10 @@ internal sealed partial class NativeWorkerDispatcher
                 return Submit(EnsureWorker(), new { op = "hitTest", target = page.Target, page.Page, x, y },
                     token, interactive: true).GetProperty("hit").Deserialize<TextHit>(WireJson);
             }
-            catch (NativeRequestException error) when (error.Code == "unsupported")
+            catch (NativeRequestException error) when (error.Code == "unsupported" || error.IsUnmappedTextPosition)
             {
-                // Text hit testing has no caret for object controls or text boxes.
+                // Pointer routing can separately query object and cell geometry when
+                // a rendered item has no addressable text caret.
                 return null;
             }
         }, cancellation);

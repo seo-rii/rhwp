@@ -48,6 +48,7 @@ public sealed partial class MainWindow
 
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
+        ClearTableCellBlock();
         if (!AcceptPageInput(point.Position, out PageInfo current, out Point location))
         {
             lastTextClick = null;
@@ -109,6 +110,12 @@ public sealed partial class MainWindow
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (TryHandleTableCellKey(args))
+        {
+            args.Handled = true;
+            return;
+        }
+
         if (KeyDown(VirtualKey.Control) && !KeyDown(VirtualKey.Shift) && !KeyDown(VirtualKey.Menu) &&
             TryZoomFromKey(args.Key))
         {
@@ -206,14 +213,33 @@ public sealed partial class MainWindow
             return false;
         }
 
+        if (extend && selectedTableCells is not null)
+            return await ExtendTableCellBlockAsync(current, location);
+
         TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
-        if (hit?.Caret is not PageCaret caret || caret.Page != current.Page)
+        if (hit?.Caret?.Page != current.Page)
         {
-            if (!extend && await FindPictureContextAsync(current, location) is { } picture)
+            if (extend)
+                return await ExtendTableCellBlockAsync(current, location);
+            if (await FindPictureContextAsync(current, location) is { } picture)
+            {
                 SelectPictureObject(picture);
-            return false;
+                return false;
+            }
+            if (await worker.SelectTableCellsAsync(current, token, point: new(location.X, location.Y)) is not { } cell)
+                return false;
+            PageCaret? cellCaret = await TryGetCellCaretAsync(current, cell.Focus, token);
+            if (cellCaret?.Page != current.Page)
+            {
+                dragAnchor = cell.Anchor;
+                SetTableCellBlock(current, cell, CellSelectionPhase.Cell);
+                return false;
+            }
+            hit = new TextHit(cell.Focus, cellCaret);
         }
 
+        if (hit is null)
+            return false;
         if (!extend)
             dragAnchor = hit.Position;
         if (dragAnchor is not TextPosition anchor || anchor.Section != hit.Position.Section)
@@ -221,7 +247,7 @@ public sealed partial class MainWindow
         if ((anchor.CellPath.Length != 0 || hit.Position.CellPath.Length != 0) &&
             !SharesTextLeaf(anchor, hit.Position) &&
             (!SharesTableCell(anchor, hit.Position) || !await worker.SupportsCellParagraphSelectionAsync(token)))
-            return false;
+            return extend && await ExtendTableCellBlockAsync(current, location);
 
         var selection = new TextSelection(anchor, hit.Position);
         if (extend && dragTextUnit is { } selectedUnit)
@@ -256,6 +282,7 @@ public sealed partial class MainWindow
         {
             ClearTableObjectSelection();
             ClearPictureObjectSelection();
+            ClearTableCellBlock();
             EmptyInputControl();
         }
         preferredX = null;
@@ -611,6 +638,12 @@ public sealed partial class MainWindow
         if (platformComposing)
             return;
 
+        if (TryHandleTableCellKey(args))
+        {
+            args.Handled = true;
+            return;
+        }
+
         if (control && !shift && TryZoomFromKey(args.Key))
         {
             args.Handled = true;
@@ -767,7 +800,8 @@ public sealed partial class MainWindow
         Canvas.SetTop(DirectInput, y * zoom);
     }
 
-    private void DrawMark(double x, double y, double width, double height, Brush brush, double opacity)
+    private void DrawMark(double x, double y, double width, double height, Brush brush, double opacity,
+        Canvas? overlay = null)
     {
         if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height))
             return;
@@ -775,7 +809,7 @@ public sealed partial class MainWindow
         var mark = new Rectangle { Width = width, Height = height, Fill = brush, Opacity = opacity };
         Canvas.SetLeft(mark, x * zoom);
         Canvas.SetTop(mark, y * zoom);
-        DirectEditOverlay.Children.Add(mark);
+        (overlay ?? DirectEditOverlay).Children.Add(mark);
     }
 
     private void ClearDirectGeometry()
@@ -803,6 +837,7 @@ public sealed partial class MainWindow
         preferredX = null;
         previewVersion++;
         ClearDirectGeometry();
+        ClearTableCellBlock();
         DirectInput.Visibility = Visibility.Collapsed;
         EmptyInputControl();
     }

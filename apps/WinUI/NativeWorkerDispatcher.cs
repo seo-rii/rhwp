@@ -6,6 +6,7 @@ namespace Rhwp.WinUI;
 internal sealed class NativeRequestException(string? code, string? detail) : InvalidOperationException($"{detail} ({code})")
 {
     public string? Code { get; } = code;
+    public bool IsUnmappedTextPosition => Code == "invalidArgument" && detail == "text position is outside the document";
     public bool IsUnsupportedTextPosition => Code == "unsupported" && detail is not null &&
         (detail.Contains("inline-object affinity", StringComparison.Ordinal) ||
          detail.Contains("object/textbox hits", StringComparison.Ordinal));

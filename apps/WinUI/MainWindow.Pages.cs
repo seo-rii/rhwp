@@ -25,6 +25,7 @@ public sealed partial class MainWindow
         firstPaintDocument = null;
         pendingPriorityRenderPage = null;
         ClearPictureObjectSelection();
+        ClearTableCellBlock();
         pageSurfaces.Clear();
         PageLayers.Children.Clear();
         PageCanvas.Width = 0;
@@ -55,6 +56,7 @@ public sealed partial class MainWindow
         DrawDirectGeometry();
         DrawPictureObjectSelection();
         DrawTableObjectSelection();
+        DrawTableCellBlock();
     }
 
     private Task GoToPageAsync(PageInfo current, uint index)
@@ -115,6 +117,8 @@ public sealed partial class MainWindow
         UpdateViewportPage();
         if (ReferenceEquals(page, previous) && selectedTable is not null)
             DrawTableObjectSelection();
+        if (ReferenceEquals(page, previous) && selectedTableCells is not null)
+            DrawTableCellBlock();
         QueueRender();
     }
 

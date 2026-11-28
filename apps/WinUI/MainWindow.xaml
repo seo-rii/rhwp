@@ -447,6 +447,8 @@
                                              Color="{ThemeResource SystemColorHighlightColor}" />
                         </Canvas.Resources>
                     </Canvas>
+                    <Canvas x:Name="TableCellOverlay" IsHitTestVisible="False"
+                            AutomationProperties.AccessibilityView="Raw" />
                     <Canvas x:Name="TableObjectOverlay" IsHitTestVisible="False"
                             AutomationProperties.AccessibilityView="Raw" />
                     <Canvas x:Name="PictureObjectOverlay" IsHitTestVisible="False"
