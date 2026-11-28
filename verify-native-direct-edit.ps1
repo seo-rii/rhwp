@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string] $AppPath,
@@ -489,6 +489,13 @@ public static class RhwpSmokeKeyboard
 
     if ($VerifyFormatting) {
         try {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $pattern = $null
+            if ($root.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$pattern) -and
+                $pattern.Current.CanMaximize) {
+                $pattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+                Start-Sleep -Milliseconds 550
+            }
             Wait-NativeRaster $app
             $result.preview = Save-NativeEditorPreview $app (Join-Path (Split-Path -Parent $Evidence) 'native-editor-window.png')
         }

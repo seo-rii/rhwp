@@ -298,12 +298,13 @@ function Find-NestedCellTarget($window, [string] $label) {
         $right = [Math]::Min($rect.Right, $bounds.Right - 18)
         $top = [Math]::Max($rect.Top, $bounds.Top + 4)
         $bottom = [Math]::Min($rect.Bottom, $bounds.Bottom - 6)
-        if ($rect.IsEmpty -or $right - $left -lt 6 -or $bottom - $top -lt 6) { continue }
+        if ($rect.IsEmpty -or $right - $left -lt 6 -or $bottom - $top -lt 12) { continue }
         $id = $candidate.Current.AutomationId
         if ($id) {
             return [PSCustomObject]@{
                 AutomationId = $id
-                X = [int]($left + [Math]::Min(3, ($right - $left) / 4))
+                Rect = $rect.ToString()
+                X = [int]($left + [Math]::Min(20, ($right - $left) / 3))
                 Y = [int](($top + $bottom) / 2)
             }
         }
@@ -326,7 +327,7 @@ function Find-VisibleFixtureLabel($app, $window, [string] $label, $record) {
         [RhwpAcceptanceInput]::Wheel([int]($bounds.Left + $bounds.Width / 2),
             [int]($bounds.Top + $bounds.Height / 2), $app.Id, -120)
         $record.wheelNotches++
-        Start-Sleep -Milliseconds 190
+        Start-Sleep -Milliseconds 430
         $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     }
     $record.visibleParagraphs = @(Read-RhwpParagraphs $window)
@@ -449,10 +450,18 @@ try {
                 (Find-RhwpId $window 'DocumentCanvas')
         } 60
         Set-RhwpForeground $app
+        $windowPattern = $null
+        if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern) -and
+            $windowPattern.Current.CanMaximize) {
+            $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+            Start-Sleep -Milliseconds 600
+            $result.nestedCell.probeMaximizedWindow = $true
+        }
         $result.lastCheck = 'find the exact nested-cell label in the visible document area'
         $point = Find-VisibleFixtureLabel $app $window $label $result.nestedCell
         $result.nestedCell.paragraphAutomationId = $point.AutomationId
         $result.nestedCell.clickCoordinates = @($point.X, $point.Y)
+        $result.nestedCell.targetRectangle = $point.Rect
         Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
         $null = Wait-RhwpState $app 'nested cell native editor input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
@@ -469,7 +478,16 @@ try {
         $result.lastCheck = 'two consecutive Dubeolsik phrases commit before original text in the same nested cell'
         Send-KoreanKeys $app.MainWindowHandle @(0x24) # Home
         Start-Sleep -Milliseconds 140
-        Confirm-RhwpKoreanTyping $app $result.nestedCell $expected $label $point.AutomationId
+        try {
+            Confirm-RhwpKoreanTyping $app $result.nestedCell $expected $label $point.AutomationId
+        }
+        catch {
+            $failedWindow = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $canvas = Find-RhwpId $failedWindow 'DocumentCanvas'
+            $result.nestedCell.observedDocumentParagraphs = @((Find-RhwpClass $canvas 'DocumentParagraph') |
+                ForEach-Object { [PSCustomObject]@{ Id = $_.Current.AutomationId; Text = $_.Current.Name } })
+            throw
+        }
         $result.nestedCell.status = 'passed'
     }
     $result.status = 'passed'

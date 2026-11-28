@@ -1,0 +1,203 @@
+name: Publish and verify native WinUI toolbar and icon on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-winui-toolbar-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 310fb4c2f89d1e3fe4297de1f534de7b940d3195
+  RHWP_APP_TREE: 6c84b683a28f813df96dd9f267937b8d763de331
+  RHWP_BASELINE_SOURCE: ba6b3562b1545d1bc343aaef2089b3cd7f9df646
+  RHWP_BASELINE_TREE: 10e3e6ec3f8638c4f419e9933c01f5092fd2e095
+  RHWP_BASELINE_SHA256: e0280e03aa436b3fbdf7a34df219981c0279a9d3643f0305a409326c09ae935b
+  RHWP_SKIA_SOURCE: 280c662cd7898b389b8e86b5c24bc416bb5c8d8b
+  RHWP_SKIA_TREE: 093edfa3ba297bd6bad8435bf384ca1360a02525
+  RHWP_SKIA_SHA256: d1919c7151269672c772bc7c380faf4761dbe309eff46be9a10d7bbc368bdf7e
+  RHWP_SKIA_RUN: '46124673758'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the validated reference build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46123064255'
+          name: rhwp-winui-native-x64
+          path: baseline
+
+      - name: Download the validated Windows Native Skia DLL and provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-table-windows-x64
+          path: native
+
+      - name: Verify the exact table-navigation Skia DLL
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Publish the standalone native WinUI executable and compile its XAML
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
+
+      - name: Verify native HWP/HWPX rendering and runtime payload
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
+
+      - name: Record the WinUI package graph, AI payload inventory, and measured resident memory
+        shell: pwsh
+        run: |
+          & './build-tools/verify-preview-footprint.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Baseline './baseline' -Evidence './evidence'
+          powershell.exe -NoLogo -NoProfile -File './build-tools/Measure-WinUI-Footprint.ps1' `
+            -Baseline './baseline/Rhwp.WinUI.exe' -Candidate './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' -OutputPath './evidence/runtime-memory.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The same-runner memory comparison failed.' }
+
+      - name: Preserve the exact compiled standalone editor and licenses
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record archived download size and checksum
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
+          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify the executable and live Windows app icon
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-AppIcon.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-app-icon.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows app icon smoke failed.' }
+
+      - name: Verify wide and narrow toolbar and capture observed app theme
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Toolbar.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence' -CaptureDark
+          if ($LASTEXITCODE -ne 0) { throw 'Toolbar smoke failed.' }
+
+      - name: Check physical Korean IME input when the hosted Windows profile supports it
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-KoreanIme.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-korean-ime.json' -ProvisionRunnerKorean
+          $imeStatus = $LASTEXITCODE
+          if ($imeStatus -eq 2) {
+              'Korean IME verification was blocked by the hosted Windows profile or OS reference.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($imeStatus -ne 0) {
+              throw "Korean IME editor input or settings restoration failed: $imeStatus"
+          }
+
+      - name: Verify new document, continuous scrolling, and nested cell keys on the Windows desktop
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-viewport-and-cell.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows UIA viewport smoke failed.' }
+
+      - name: Verify native title bar, menu, and caption drag and capture the desktop
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -File './build-tools/Verify-WinUI-TitleBar.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence'
+          if ($LASTEXITCODE -ne 0) { throw 'The native chrome UIA smoke failed.' }
+
+      - name: Verify direct typing and persisted body formatting on a temporary copy
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -File './build-tools/verify-native-direct-edit.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-direct-edit.json' -VerifyFormatting
+          if ($LASTEXITCODE -ne 0) { throw 'The direct input Windows smoke failed.' }
+          $receipt = Get-Content './evidence/gui-direct-edit.json' -Raw | ConvertFrom-Json
+          if ($receipt.status -ne 'passed' -or $receipt.formatting.Status -ne 'passed') {
+              throw ('Keyboard or formatting verification failed: ' + ($receipt.formatting | ConvertTo-Json -Compress))
+          }
+
+      - name: Check rendered document remains visible during physical editor clicks
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeClickPaint.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-click-paint.json'
+          $clickStatus = $LASTEXITCODE
+          if ($clickStatus -eq 2) {
+              'The hosted Windows desktop did not provide the click rendering measurement prerequisites.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($clickStatus -ne 0) {
+              throw 'Guarded physical clicks reproduced a visually blank HWPX page.'
+          }
+
+      - name: Preserve the Windows verification receipt and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-toolbar-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7

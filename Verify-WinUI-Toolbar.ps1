@@ -1,0 +1,385 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $AppPath,
+    [Parameter(Mandatory)][string] $Fixture,
+    [Parameter(Mandatory)][string] $Evidence,
+    [switch] $CaptureDark
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class RhwpToolbarWindow
+{
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern uint GetDpiForWindow(IntPtr window);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr window, IntPtr ordering, int left, int top,
+        int width, int height, uint flags);
+}
+'@
+
+$exe = (Resolve-Path -LiteralPath $AppPath).Path
+$originalDocument = (Resolve-Path -LiteralPath $Fixture).Path
+$scratch = $null
+$document = $null
+$evidenceDirectory = (Resolve-Path -LiteralPath $Evidence).Path
+$knownCommands = @('NewDocument', 'OpenDocument', 'SaveDocument', 'UndoButton', 'RedoButton', 'FindToolbar',
+    'FormattingToolbar', 'ApplyBold', 'FormattingFontSize', 'ApplyFontSize', 'AlignLeft', 'AlignCenter',
+    'AlignRight', 'AlignJustify', 'MoreAlignment')
+$result = [ordered] @{
+    status = 'failed'
+    sourceRevision = $env:RHWP_APP_SOURCE
+    executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$app = $null
+$originalDpiContext = [RhwpToolbarWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
+
+function Get-ToolbarWindow($process) {
+    [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+}
+
+function Test-VisibleElement($element) {
+    if (-not $element -or $element.Current.IsOffscreen) { return $false }
+    $rect = $element.Current.BoundingRectangle
+    return -not $rect.IsEmpty -and $rect.Width -ge 2 -and $rect.Height -ge 2
+}
+
+function Resize-ToolbarWindow($process, [int] $widthDip, [int] $heightDip = 680) {
+    Assert-RhwpForeground $process
+    $window = Get-ToolbarWindow $process
+    $windowPattern = $null
+    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$windowPattern) -and
+        $windowPattern.Current.WindowVisualState -ne [System.Windows.Automation.WindowVisualState]::Normal) {
+        $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+        Start-Sleep -Milliseconds 350
+    }
+
+    $dpi = [RhwpToolbarWindow]::GetDpiForWindow($process.MainWindowHandle)
+    if ($dpi -eq 0) { throw 'Could not determine the live WinUI window DPI.' }
+    $bounds = $window.Current.BoundingRectangle
+    $current = [System.Drawing.Rectangle]::new([int]$bounds.Left, [int]$bounds.Top, [int]$bounds.Width, [int]$bounds.Height)
+    $screen = [System.Windows.Forms.Screen]::FromRectangle($current).WorkingArea
+    $width = [int][Math]::Min([Math]::Round($widthDip * $dpi / 96.0), $screen.Width - 16)
+    $height = [int][Math]::Min([Math]::Round($heightDip * $dpi / 96.0), $screen.Height - 16)
+    $left = $screen.Left + [int](($screen.Width - $width) / 2)
+    $top = $screen.Top + [int](($screen.Height - $height) / 2)
+
+    # Keep this already foreground test app's z-order and active state.
+    if (-not [RhwpToolbarWindow]::SetWindowPos($process.MainWindowHandle, [IntPtr]::Zero,
+            $left, $top, $width, $height, 0x0014)) {
+        throw [System.ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+    Start-Sleep -Milliseconds 500
+    $bounds = (Get-ToolbarWindow $process).Current.BoundingRectangle
+    [PSCustomObject]@{
+        widthDip = [Math]::Round($bounds.Width * 96.0 / $dpi)
+        heightDip = [Math]::Round($bounds.Height * 96.0 / $dpi)
+        desktopWidthDip = [Math]::Round($screen.Width * 96.0 / $dpi)
+        dpi = $dpi
+    }
+}
+
+function Capture-ToolbarWindow($process, [string] $fileName) {
+    Assert-RhwpForeground $process
+    $window = Get-ToolbarWindow $process
+    $bounds = $window.Current.BoundingRectangle
+    $box = [System.Drawing.Rectangle]::new([int]$bounds.Left, [int]$bounds.Top, [int]$bounds.Width, [int]$bounds.Height)
+    $display = [System.Windows.Forms.Screen]::FromRectangle($box).Bounds
+    $area = [System.Drawing.Rectangle]::Intersect($display, $box)
+    $bitmap = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try { $graphics.CopyFromScreen($area.Left, $area.Top, 0, 0, $area.Size) }
+        finally { $graphics.Dispose() }
+        $bitmap.Save((Join-Path $evidenceDirectory $fileName), [System.Drawing.Imaging.ImageFormat]::Png)
+
+        $element = Find-RhwpId $window 'FormattingToolbar'
+        if (-not (Test-VisibleElement $element)) { $element = Find-RhwpId $window 'DocumentCommands' }
+        $toolbar = $element.Current.BoundingRectangle
+        $sampleLeft = [Math]::Max(0, [int]($toolbar.Left - $area.Left + 6))
+        $sampleTop = [Math]::Max(0, [int]($toolbar.Top - $area.Top + 3))
+        $sampleRight = [Math]::Min($bitmap.Width, [int]($toolbar.Right - $area.Left - 6))
+        $sampleBottom = [Math]::Min($bitmap.Height, [int]($toolbar.Bottom - $area.Top - 3))
+        $luma = @(for ($y = $sampleTop; $y -lt $sampleBottom; $y += 4) {
+            for ($x = $sampleLeft; $x -lt $sampleRight; $x += 6) {
+                $color = $bitmap.GetPixel($x, $y)
+                [Math]::Round(0.2126 * $color.R + 0.7152 * $color.G + 0.0722 * $color.B)
+            }
+        })
+        $luma = @($luma | Sort-Object)
+        [PSCustomObject]@{
+            file = $fileName
+            pixelWidth = $bitmap.Width
+            pixelHeight = $bitmap.Height
+            toolbarMedianLuminance = if ($luma.Count) { $luma[[int][Math]::Floor($luma.Count / 2)] } else { $null }
+        }
+    }
+    finally { $bitmap.Dispose() }
+}
+
+function Read-ToolbarActions($window) {
+    @(
+        foreach ($id in $knownCommands) {
+            $element = Find-RhwpId $window $id
+            if ($element) {
+                [PSCustomObject]@{
+                    id = $id
+                    name = $element.Current.Name
+                    visible = (Test-VisibleElement $element)
+                    enabled = $element.Current.IsEnabled
+                }
+            }
+        }
+    )
+}
+
+function Read-ToolbarButtons($bar) {
+    if (-not $bar) { return }
+    $buttons = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    $bar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttons)
+}
+
+function Find-ToolbarMoreButton($window) {
+    foreach ($owner in @('FormattingToolbar', 'DocumentCommands')) {
+        $bar = Find-RhwpId $window $owner
+        foreach ($button in (Read-ToolbarButtons $bar)) {
+            if ((Test-VisibleElement $button) -and $button.Current.IsEnabled -and
+                ($button.Current.AutomationId -eq 'MoreButton' -or
+                    $button.Current.Name -match '(?i)^more( options| commands)?$|^(더 보기|기타 명령)$')) {
+                $button
+            }
+        }
+    }
+}
+
+function Click-ToolbarAction($process, $element) {
+    if (-not (Test-VisibleElement $element) -or -not $element.Current.IsEnabled) {
+        throw 'The expected toolbar action is unavailable.'
+    }
+    Assert-RhwpForeground $process
+    $rect = $element.Current.BoundingRectangle
+    [RhwpAcceptanceInput]::Click([int]($rect.Left + $rect.Width / 2),
+        [int]($rect.Top + $rect.Height / 2), $process.Id)
+}
+
+function Find-UnsavedDialogButton($window, [string] $buttonName) {
+    $type = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $buttonName)
+    $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.AndCondition]::new($type, $name))
+}
+
+function Enable-ToolbarFormatting($process) {
+    $window = Wait-RhwpState $process 'the HWPX and formatting toolbar' {
+        param($w)
+        $canvas = Find-RhwpId $w 'DocumentCanvas'
+        $toolbar = Find-RhwpId $w 'FormattingToolbar'
+        $status = Find-RhwpId $w 'DocumentStatus'
+        return $canvas -and $toolbar -and $status -and [string]::IsNullOrEmpty($status.Current.Name) -and
+            $process.MainWindowTitle.Contains([IO.Path]::GetFileName($document))
+    }
+    Set-RhwpForeground $process
+    (Find-RhwpId $window 'DocumentCanvas').SetFocus()
+    Send-RhwpKeys $process @(0x71) # F2 enters the document at the initial caret.
+    $null = Wait-RhwpState $process 'native editing focus before selecting a character' {
+        Test-RhwpFocus $process 'DirectEditorInput'
+    }
+    Send-RhwpKeys $process @(0x10, 0x27) # Shift+Right
+    Wait-RhwpState $process 'enabled native formatting' {
+        param($w)
+        $bold = Find-RhwpId $w 'ApplyBold'
+        $size = Find-RhwpId $w 'FormattingFontSize'
+        return $bold -and $size -and $bold.Current.IsEnabled -and $size.Current.IsEnabled
+    }
+}
+
+function Save-DarkToolbarProof {
+    $record = [ordered] @{ status = 'unavailable' }
+    $result.dark = $record
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        $record.reason = 'Dark-theme capture only changes the disposable hosted runner profile.'
+        return
+    }
+
+    $personalize = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    $name = 'AppsUseLightTheme'
+    if (-not (Test-Path -LiteralPath $personalize)) {
+        $record.reason = 'Windows did not expose the app-mode preference.'
+        return
+    }
+
+    $values = Get-ItemProperty -LiteralPath $personalize
+    $entry = $values.PSObject.Properties[$name]
+    $darkApp = $null
+    try {
+        New-ItemProperty -LiteralPath $personalize -Name $name -Value 0 -PropertyType DWord -Force | Out-Null
+        $darkApp = Start-RhwpProbe $exe $document
+        $null = Wait-RhwpState $darkApp 'the fresh application follows the OS app-mode preference' {
+            param($w)
+            return (Find-RhwpId $w 'DocumentCommands') -and
+                $darkApp.MainWindowTitle.Contains([IO.Path]::GetFileName($document))
+        }
+        Set-RhwpForeground $darkApp
+        $record.window = Resize-ToolbarWindow $darkApp 1080
+        $null = Enable-ToolbarFormatting $darkApp
+        $record.capture = Capture-ToolbarWindow $darkApp 'toolbar-wide-dark-request.png'
+        $luma = $record.capture.toolbarMedianLuminance
+        $light = $result.wide.capture.toolbarMedianLuminance
+        if ($null -ne $luma -and $null -ne $light -and $luma -lt 115 -and $light - $luma -ge 25) {
+            $record.status = 'passed'
+            Rename-Item -LiteralPath (Join-Path $evidenceDirectory $record.capture.file) -NewName 'toolbar-wide-dark.png'
+            $record.capture.file = 'toolbar-wide-dark.png'
+        }
+        else { $record.reason = 'The desktop capture did not show an observable dark toolbar.' }
+    }
+    catch { $record.reason = $_.Exception.Message }
+    finally {
+        try {
+            if ($darkApp) { $record.closed = Stop-RhwpProbe $darkApp }
+        }
+        finally {
+            if ($null -ne $entry) {
+                New-ItemProperty -LiteralPath $personalize -Name $name -Value $entry.Value -PropertyType DWord -Force | Out-Null
+            }
+            else { Remove-ItemProperty -LiteralPath $personalize -Name $name }
+            $after = (Get-ItemProperty -LiteralPath $personalize).PSObject.Properties[$name]
+            $record.preferenceRestored = if ($null -eq $entry) { $null -eq $after } else { $after.Value -eq $entry.Value }
+            if (-not $record.preferenceRestored) { throw 'The runner theme preference was not restored.' }
+        }
+    }
+}
+
+try {
+    $fixtureHash = (Get-FileHash -LiteralPath $originalDocument -Algorithm SHA256).Hash
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-toolbar-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($scratch)
+    $document = Join-Path $scratch ([IO.Path]::GetFileName($originalDocument))
+    Copy-Item -LiteralPath $originalDocument -Destination $document
+    $app = Start-RhwpProbe $exe $document
+    $null = Wait-RhwpState $app 'the native document toolbar' {
+        param($w)
+        return (Find-RhwpId $w 'DocumentCommands') -and
+            $app.MainWindowTitle.Contains([IO.Path]::GetFileName($document))
+    }
+    Set-RhwpForeground $app
+    $result.wide = [ordered] @{ window = Resize-ToolbarWindow $app 1080 }
+    $window = Enable-ToolbarFormatting $app
+    $result.wide.actions = Read-ToolbarActions $window
+    $result.wide.capture = Capture-ToolbarWindow $app 'toolbar-wide-light.png'
+
+    $result.narrow = [ordered] @{ window = Resize-ToolbarWindow $app 560 }
+    $window = Get-ToolbarWindow $app
+    $result.narrow.actions = Read-ToolbarActions $window
+    $result.narrow.capture = Capture-ToolbarWindow $app 'toolbar-narrow-light.png'
+    $result.narrow.overflowCandidates = @(
+        foreach ($owner in @('FormattingToolbar', 'DocumentCommands')) {
+            foreach ($button in (Read-ToolbarButtons (Find-RhwpId $window $owner))) {
+                if (Test-VisibleElement $button) {
+                    [PSCustomObject]@{ owner = $owner; id = $button.Current.AutomationId; name = $button.Current.Name }
+                }
+            }
+        }
+    )
+    $more = Find-ToolbarMoreButton $window | Select-Object -First 1
+    $result.narrow.overflowOpened = $false
+    if ($more) {
+        Click-ToolbarAction $app $more
+        Start-Sleep -Milliseconds 350
+        $result.narrow.overflowOpened = $true
+        $result.narrow.overflowActions = Read-ToolbarActions (Get-ToolbarWindow $app)
+        $result.narrow.overflowCapture = Capture-ToolbarWindow $app 'toolbar-narrow-overflow-light.png'
+        Send-RhwpKeys $app @(0x1B) # Escape closes the native popup.
+    }
+
+    $null = Resize-ToolbarWindow $app 1080
+    $window = Get-ToolbarWindow $app
+    Click-ToolbarAction $app (Find-RhwpId $window 'FindToolbar')
+    $window = Wait-RhwpState $app 'toolbar Find opens a visible search field' {
+        param($w)
+        return (Test-VisibleElement (Find-RhwpId $w 'SearchQuery'))
+    } 12
+    $result.findOpenedSearch = $true
+    Send-RhwpKeys $app @(0x1B)
+    $window = Get-ToolbarWindow $app
+    (Find-RhwpId $window 'DocumentCanvas').SetFocus()
+    Send-RhwpKeys $app @(0x71)
+    $null = Wait-RhwpState $app 'focus before a disposable dirty edit' { Test-RhwpFocus $app 'DirectEditorInput' }
+    Send-RhwpDigits $app '9162'
+    $window = Wait-RhwpState $app 'the scratch document has an unsaved change' {
+        param($w)
+        return $app.MainWindowTitle.Contains(' * ') -and
+            @(Read-RhwpParagraphs $w | Where-Object { $_ -match '9162' }).Count -gt 0
+    }
+    Click-ToolbarAction $app (Find-RhwpId $window 'NewDocument')
+    $window = Wait-RhwpState $app 'toolbar New asks about unsaved changes' {
+        param($w)
+        return (Test-VisibleElement (Find-UnsavedDialogButton $w '취소')) -and
+            (Test-VisibleElement (Find-UnsavedDialogButton $w '폐기'))
+    } 12
+    Click-ToolbarAction $app (Find-UnsavedDialogButton $window '취소')
+    $window = Wait-RhwpState $app 'cancelling New preserves the previous unsaved document' {
+        param($w)
+        return $app.MainWindowTitle.Contains([IO.Path]::GetFileName($document)) -and
+            $app.MainWindowTitle.Contains(' * ') -and
+            -not (Test-VisibleElement (Find-UnsavedDialogButton $w '취소'))
+    } 12
+    $result.cancelNewPreservedDirtyDocument = $true
+    Click-ToolbarAction $app (Find-RhwpId $window 'NewDocument')
+    $window = Wait-RhwpState $app 'the second New request shows Discard' {
+        param($w)
+        return (Test-VisibleElement (Find-UnsavedDialogButton $w '폐기'))
+    } 12
+    Click-ToolbarAction $app (Find-UnsavedDialogButton $window '폐기')
+    $null = Wait-RhwpState $app 'discarding through toolbar New opens an editable blank document' {
+        param($w)
+        $page = Find-RhwpId $w 'PagePosition'
+        return $app.MainWindowTitle.StartsWith('새 문서', [StringComparison]::Ordinal) -and $page -and
+            $page.Current.Name -match '^1\s*/\s*1' -and (Test-RhwpFocus $app 'DirectEditorInput')
+    } 12
+    $result.newOpenedBlank = $true
+
+    $result.closed = Stop-RhwpProbe $app
+    $app = $null
+    if (-not $result.closed) { throw 'The toolbar probe did not close the blank document cleanly.' }
+
+    if ($CaptureDark) { Save-DarkToolbarProof }
+
+    $result.originalFixtureUnchanged = $fixtureHash -eq (Get-FileHash -LiteralPath $originalDocument -Algorithm SHA256).Hash
+    if (-not $result.originalFixtureUnchanged) { throw 'The toolbar probe modified the fixture.' }
+    if ($result.wide.window.desktopWidthDip -ge 996 -and $result.wide.window.widthDip -lt 980) {
+        throw 'The wide toolbar capture did not reach 980 logical pixels.'
+    }
+    if ($result.narrow.window.widthDip -lt 520 -or $result.narrow.window.widthDip -gt 600) {
+        throw 'The narrow toolbar capture did not reach the requested 520–600 logical pixels.'
+    }
+    $result.status = 'passed'
+}
+catch {
+    $result.error = $_.Exception.Message
+    throw
+}
+finally {
+    try { if ($app) { $result.closed = Stop-RhwpProbe $app } }
+    finally {
+        if ($originalDpiContext -ne [IntPtr]::Zero) {
+            [void][RhwpToolbarWindow]::SetThreadDpiAwarenessContext($originalDpiContext)
+        }
+        if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-RhwpEvidence (Join-Path $evidenceDirectory 'gui-toolbar.json') $result
+    }
+}
