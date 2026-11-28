@@ -50,6 +50,8 @@ public sealed partial class MainWindow
 
         editorWindowActive = active;
         viewportCaretVersion++;
+        if (!active)
+            StopPageDragScroll();
     }
 
     private void OnPageBringIntoViewRequested(UIElement sender, BringIntoViewRequestedEventArgs args)
@@ -85,9 +87,20 @@ public sealed partial class MainWindow
 
     private void OnPagePointerMoved(object sender, PointerRoutedEventArgs args)
     {
-        if (dragPointer != args.Pointer.PointerId || !ContinueTextDrag(args.GetCurrentPoint(Root).Position) ||
-            !AcceptPageInput(args.GetCurrentPoint(PageCanvas).Position, out PageInfo current, out Point location,
-                extend: true))
+        if (dragPointer != args.Pointer.PointerId || !ContinueTextDrag(args.GetCurrentPoint(Root).Position))
+            return;
+
+        PointerPoint pointer = args.GetCurrentPoint(PageScroll);
+        if (!pointer.Properties.IsLeftButtonPressed)
+        {
+            StopPageDragScroll();
+            return;
+        }
+
+        TrackPageDragScroll(pointer.Position);
+        Point point = OutsidePageViewport(pointer.Position)
+            ? PageDragEdgePoint(pointer.Position) : args.GetCurrentPoint(PageCanvas).Position;
+        if (!AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
             return;
 
         args.Handled = true;
@@ -100,9 +113,11 @@ public sealed partial class MainWindow
             return;
 
         args.Handled = true;
+        StopPageDragScroll();
+        Point pointer = args.GetCurrentPoint(PageScroll).Position;
+        Point point = OutsidePageViewport(pointer) ? PageDragEdgePoint(pointer) : args.GetCurrentPoint(PageCanvas).Position;
         if (ContinueTextDrag(args.GetCurrentPoint(Root).Position) &&
-            AcceptPageInput(args.GetCurrentPoint(PageCanvas).Position, out PageInfo current, out Point location,
-                extend: true))
+            AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
             QueuePointerSelection(current, location, extend: true, final: true);
         dragPointer = null;
         PageCanvas.ReleasePointerCapture(args.Pointer);
@@ -113,6 +128,7 @@ public sealed partial class MainWindow
     {
         if (dragPointer == args.Pointer.PointerId)
         {
+            StopPageDragScroll();
             dragPointer = null;
             lastTextClick = null;
             RefreshFormattingActions();
@@ -871,6 +887,7 @@ public sealed partial class MainWindow
         compositionInputPrefix = "";
         nativePreviewDisabled = false;
         previewText = "";
+        StopPageDragScroll();
         dragPointer = null;
         dragAnchor = null;
         dragTextUnit = null;
