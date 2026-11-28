@@ -11,6 +11,19 @@ $ErrorActionPreference = 'Stop'
 $verifySize = $VerifyAutomaticFontSize -or $VerifyFontSizeCommandContinuity
 . (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+if ($verifySize) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class RhwpFormattingWindow
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+}
+'@
+}
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $source = (Resolve-Path -LiteralPath $Fixture).Path
 $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
@@ -82,6 +95,26 @@ function Invoke-FormattingSave($process) {
     Invoke-FormattingButton (Find-RhwpId $editor 'SaveDocument')
 }
 
+function Save-FormattingEdit($process, [string] $previousHash, [string] $description) {
+    Invoke-FormattingSave $process
+    return Wait-RhwpState $process $description {
+        -not $process.MainWindowTitle.Contains(' * ') -and
+        (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $previousHash
+    } 15
+}
+
+function Find-SampleParagraph($editor) {
+    Find-RhwpClass (Find-RhwpId $editor 'DocumentCanvas') 'DocumentParagraph' |
+        Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
+}
+
+function Assert-PersistedSize($appearance, [int] $size, [string] $text) {
+    $matching = @($appearance.runs | Where-Object { $_.sizeHwpUnits -eq $size })
+    if ($matching.Count -ne 1 -or $matching[0].text -cne $text) {
+        throw "The saved HWPX did not apply size $size only to '$text'."
+    }
+}
+
 function Read-HwpxXml($zip, [string] $name) {
     $reader = [IO.StreamReader]::new($zip.GetEntry($name).Open())
     try {
@@ -132,14 +165,26 @@ try {
         @(Read-RhwpParagraphs $w) -ccontains $sample
     }
     $state = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
-    if ($state.Current.CanMaximize) {
+    if ($verifySize) {
+        # Keep the formatting controls and the page available for the same pointer gesture.
+        # On a small desktop, the right edge can extend beyond the visible work area.
+        $state.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+        $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        if (-not [RhwpFormattingWindow]::SetWindowPos($app.MainWindowHandle, [IntPtr]::Zero,
+                $screen.Left, $screen.Top, [Math]::Max($screen.Width, 1440), $screen.Height, 0x0014)) {
+            throw [System.ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+        $window = Wait-RhwpState $app 'the paragraph is visible in the resized editor' {
+            param($w) Is-LiveControl (Find-SampleParagraph $w)
+        } 12
+        $result.editorWidth = $window.Current.BoundingRectangle.Width
+    }
+    elseif ($state.Current.CanMaximize) {
         $state.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
         Start-Sleep -Milliseconds 350
     }
     Set-RhwpForeground $app
-    $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
-        Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
-    Click-LiveControl $app $paragraph
+    Click-LiveControl $app (Find-SampleParagraph $window)
     $null = Wait-RhwpState $app 'direct editing focus' { Test-RhwpFocus $app 'DirectEditorInput' } 10
     Send-RhwpKeys $app @(0x11, 0x41)
     $result.stage = 'select Arial from the installed Windows list'
@@ -169,9 +214,7 @@ try {
     $fontHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
 
     $result.stage = 'apply the exact hexadecimal color to Hello only'
-    $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
-        Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
-    Click-LiveControl $app $paragraph
+    Click-LiveControl $app (Find-SampleParagraph $window)
     $null = Wait-RhwpState $app 'direct editing focus after the font change' { Test-RhwpFocus $app 'DirectEditorInput' } 10
     Send-RhwpKeys $app @(0x23) # End.
     1..4 | ForEach-Object { Send-RhwpKeys $app @(0x25) }
@@ -206,11 +249,7 @@ try {
     $previousSavedHash = $fontHash
     if ($verifySize) {
         $result.stage = 'verify selected color in the HWPX before testing size'
-        Invoke-FormattingSave $app
-        $window = Wait-RhwpState $app 'the selected color has been saved before testing size' {
-            -not $app.MainWindowTitle.Contains(' * ') -and
-            (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $fontHash
-        } 12
+        $window = Save-FormattingEdit $app $fontHash 'the selected color has been saved before testing size'
         $result.persistedColor = Read-PersistedAppearance $copy
         $onlySelectedText = @($result.persistedColor.runs | Where-Object { $_.color -ieq $color })
         if ($result.persistedColor.font -ine $font -or $result.persistedColor.body -cne $sample -or
@@ -218,7 +257,7 @@ try {
             throw 'The saved color before font size testing did not match the original selection.'
         }
         $previousSavedHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
-        $result.stage = 'commit font size with Enter and click-away'
+        $result.stage = 'commit and save font size with Enter'
         if (Find-RhwpId $window 'ApplyFontSize') { throw 'The former font size Apply button is still present.' }
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
         $size = Find-RhwpId $window 'FormattingFontSize'
@@ -231,16 +270,18 @@ try {
         $window = Wait-RhwpState $app 'Enter commits a font-size edit' {
             $app.MainWindowTitle.Contains(' * ')
         } 12
-        $result.enterCommitted = $true
         $result.enterReturnedEditorFocus = (Test-RhwpFocus $app 'DirectEditorInput')
-        if (-not $result.enterReturnedEditorFocus) {
-            Set-RhwpForeground $app
-            (Find-RhwpId $window 'DirectEditorInput').SetFocus()
-            $window = Wait-RhwpState $app 'the existing document selection can receive keyboard input again' {
-                Test-RhwpFocus $app 'DirectEditorInput'
-            } 8
-        }
+        $window = Save-FormattingEdit $app $previousSavedHash 'the font size entered with Enter is saved'
+        $result.persistedAfterEnter = Read-PersistedAppearance $copy
+        Assert-PersistedSize $result.persistedAfterEnter 1600 'Hello'
+        $result.enterCommitted = $true
+        $previousSavedHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
 
+        $result.stage = 'commit and save font size with click-away'
+        Click-LiveControl $app (Find-SampleParagraph $window)
+        $null = Wait-RhwpState $app 'the paragraph accepts keyboard input after saving' {
+            Test-RhwpFocus $app 'DirectEditorInput'
+        } 8
         Send-RhwpKeys $app @(0x23)
         1..3 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x25) } # Select 123 only.
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
@@ -250,18 +291,23 @@ try {
             Test-RhwpFocus $app 'FormattingFontSize'
         } 8
         (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('19')
-        $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
-            Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
-        Click-LiveControl $app $paragraph
+        Click-LiveControl $app (Find-SampleParagraph $window)
         $window = Wait-RhwpState $app 'click-away left font-size focus and committed a document edit' {
-            param($w)
             -not (Test-RhwpFocus $app 'FormattingFontSize') -and
-            $app.MainWindowTitle.Contains(' * ') -and (Is-LiveControl (Find-RhwpId $w 'SaveDocument'))
+            $app.MainWindowTitle.Contains(' * ')
         } 15
+        $window = Save-FormattingEdit $app $previousSavedHash 'the font size entered before clicking away is saved'
+        $result.persistedAfterClickAway = Read-PersistedAppearance $copy
+        Assert-PersistedSize $result.persistedAfterClickAway 1900 '123'
         $result.focusLossCommitted = $true
+        $previousSavedHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
     }
     if ($VerifyFontSizeCommandContinuity) {
         $result.stage = 'apply a pending font size before opening the right-click menu'
+        Click-LiveControl $app (Find-SampleParagraph $window)
+        $null = Wait-RhwpState $app 'the paragraph accepts keyboard input before the context command' {
+            Test-RhwpFocus $app 'DirectEditorInput'
+        } 8
         Send-RhwpKeys $app @(0x24) # Home
         1..2 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x27) } # Select 안녕.
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
@@ -271,14 +317,12 @@ try {
         $null = Wait-RhwpState $app 'font-size input remains focused before right-click' {
             Test-RhwpFocus $app 'FormattingFontSize'
         } 5
-        $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
-            Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
-        Click-LiveControl $app $paragraph -Right
+        Click-LiveControl $app (Find-SampleParagraph $window) -Right
         $window = Wait-RhwpState $app 'context menu opens on the updated document revision' {
             param($w)
             Is-LiveControl (Find-RhwpId $w 'ContextFind')
         } 12
-        Click-LiveControl $app (Find-RhwpId $window 'ContextFind')
+        Invoke-FormattingButton (Find-RhwpId $window 'ContextFind')
         $null = Wait-RhwpState $app 'the context Find command opens the search panel' {
             Test-RhwpFocus $app 'SearchQuery'
         } 12
@@ -287,8 +331,16 @@ try {
             Test-RhwpFocus $app 'DirectEditorInput'
         } 12
         $result.contextCommandAfterFontSize = $true
+        $window = Save-FormattingEdit $app $previousSavedHash 'the font size entered before the right-click is saved'
+        $result.persistedAfterContextCommand = Read-PersistedAppearance $copy
+        Assert-PersistedSize $result.persistedAfterContextCommand 2100 '안녕'
+        $previousSavedHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
 
         $result.stage = 'open the New command after a pending toolbar font size'
+        Click-LiveControl $app (Find-SampleParagraph $window)
+        $null = Wait-RhwpState $app 'the paragraph accepts keyboard input before New' {
+            Test-RhwpFocus $app 'DirectEditorInput'
+        } 8
         Send-RhwpKeys $app @(0x23) # End
         1..4 | ForEach-Object { Send-RhwpKeys $app @(0x25) }
         1..5 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x25) } # Select Hello.
@@ -314,10 +366,9 @@ try {
         $result.newCommandAfterFontSize = $true
     }
     $result.stage = 'verify the saved HWPX run, font record, and color'
-    Invoke-FormattingSave $app
-    $null = Wait-RhwpState $app 'the chosen appearance is saved to the original scratch HWPX' {
-        -not $app.MainWindowTitle.Contains(' * ') -and (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $previousSavedHash
-    } 15
+    if (-not $VerifyAutomaticFontSize -or $VerifyFontSizeCommandContinuity) {
+        $null = Save-FormattingEdit $app $previousSavedHash 'the chosen appearance is saved to the original scratch HWPX'
+    }
     $result.persisted = Read-PersistedAppearance $copy
     if ($result.persisted.font -ine $font -or $result.persisted.color -ine $color -or $result.persisted.body -cne $sample) {
         throw 'The body text, installed font, or hexadecimal color did not persist.'
@@ -328,18 +379,11 @@ try {
     }
     if ($verifySize) {
         $helloSize = if ($VerifyFontSizeCommandContinuity) { 2300 } else { 1600 }
-        $enter = @($result.persisted.runs | Where-Object { $_.sizeHwpUnits -eq $helloSize })
-        $blur = @($result.persisted.runs | Where-Object { $_.sizeHwpUnits -eq 1900 })
-        if ($enter.Count -ne 1 -or $enter[0].text -cne 'Hello' -or
-            $blur.Count -ne 1 -or $blur[0].text -cne '123') {
-            throw 'Enter or focus loss did not save its font size to the original selection only.'
-        }
+        Assert-PersistedSize $result.persisted $helloSize 'Hello'
+        Assert-PersistedSize $result.persisted 1900 '123'
     }
     if ($VerifyFontSizeCommandContinuity) {
-        $contextSize = @($result.persisted.runs | Where-Object { $_.sizeHwpUnits -eq 2100 })
-        if ($contextSize.Count -ne 1 -or $contextSize[0].text -cne '안녕') {
-            throw 'The context click did not save the pending font size within its original selection.'
-        }
+        Assert-PersistedSize $result.persisted 2100 '안녕'
     }
     $result.originalFixtureUnchanged = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -eq $sourceHash
     $result.status = 'passed'

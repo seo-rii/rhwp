@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: f322eca4c735d59f5afc9938b1a0b94b6db6d723
-  RHWP_APP_SHA256: f30d6575cd2dbc609db2d4dc50120774422751b0765b7673f1d8884bdafe3ed8
+  RHWP_APP_SOURCE: 2cb80744cceb4a19bb405d48bfe01600afe33d8c
+  RHWP_APP_SHA256: 514d2df90055dc4120d065d966bef1d8e3d6f11fbe9d1f1c56cfc3ec8567599d
 
 jobs:
   equation-popup:
@@ -35,7 +35,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46162329685'
+          run-id: '46162664970'
           name: rhwp-winui-native-x64
           path: candidate
       - name: Verify input, autocomplete, live ink, and stored equation
@@ -70,7 +70,7 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
           if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
           & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyAutomaticFontSize
+            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyFontSizeCommandContinuity
       - name: Preserve the Windows equation proof
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
