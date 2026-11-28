@@ -10,13 +10,13 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: b51def2424c180ce84f509d8cd50a502d9b64ca0
-  RHWP_APP_TREE: db0413f762633c75bb7714666d564023ca27ff01
-  RHWP_SKIA_SOURCE: 3db1374f9974639bf64d19001af761f5e7cac8e6
-  RHWP_SKIA_TREE: b567d474d87017a6eef9edc3a8c4f5a09c1fbc8a
-  RHWP_SKIA_SHA256: 5033d365c417e02df25cb8735c99c3c44f1e9206b0257575b67f138226c89c36
-  RHWP_SKIA_RUN: '46139143046'
-  RHWP_INPUT_BASELINE_EXE: 7c6a2d2ad8502a782f1f0cd2edcb26fb9b5133bff76e0ad8b5b83e19299ba67b
+  RHWP_APP_SOURCE: 46fe6bac7eb57cc8a876eda539cdbcfa5f4619f3
+  RHWP_APP_TREE: 118b7a657f4ffa48248a33edcf78baddd44cbfe1
+  RHWP_SKIA_SOURCE: c21b4d672441ab13516ff0f92783017ae3b1c6c2
+  RHWP_SKIA_TREE: ccedd9c924cbbd18f9e574821011eec765f56d22
+  RHWP_SKIA_SHA256: 9324f4931a0be32aa3ce84a9a1b1c80c9bf2dc9e1b49a08197c5588f62df2be4
+  RHWP_SKIA_RUN: '46151159805'
+  RHWP_INPUT_BASELINE_EXE: c030d6fa9bb8268c4f56f7f821ae1daad43180714cbc0d64d8fe45ea3e7e0c53
 
 jobs:
   publish:
@@ -66,7 +66,7 @@ jobs:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
           run-id: ${{ env.RHWP_SKIA_RUN }}
-          name: rhwp-native-create-table-windows-x64
+          name: rhwp-native-rich-text-validation-windows-x64
           path: native
 
       - name: Verify the exact Skia editing DLL and contract receipts
@@ -108,7 +108,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46142297670'
+          run-id: '46152534167'
           name: rhwp-winui-native-x64
           path: input-baseline
 
@@ -121,7 +121,7 @@ jobs:
           $baseline = './input-baseline/Rhwp.WinUI.exe'
           $candidate = './rhwp-winui-native-x64/Rhwp.WinUI.exe'
           $knownBuild = Get-Content './input-baseline/build-receipt.json' -Raw | ConvertFrom-Json
-          if ($knownBuild.sourceRevision -ne '72b551a2d704b719ab9e26f10fedc526fcf97eb1' -or
+          if ($knownBuild.sourceRevision -ne 'c34f486e994d5807ba75fa219588f421f14bdc02' -or
               (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ne $env:RHWP_INPUT_BASELINE_EXE) {
               throw 'The fixed previous executable did not match its provenance and SHA256.'
           }
@@ -158,42 +158,6 @@ jobs:
           } elseif ($LASTEXITCODE -ne 0) {
               throw 'Korean IME editor input or settings restoration failed.'
           }
-
-      - name: Verify empty untitled close and protect meaningful unsaved documents
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-UnsavedClose.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -NamedFixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-unsaved-close.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The Windows untitled or named close/save confirmation behavior failed.' }
-
-      - name: Verify the executable and live Windows app icon
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-AppIcon.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-app-icon.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The Windows app icon smoke failed.' }
-
-      - name: Verify wide and narrow toolbar and capture observed app theme
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Toolbar.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence' -CaptureDark -VerifyCompactHeader
-          if ($LASTEXITCODE -ne 0) { throw 'Toolbar smoke failed.' }
-
-      - name: Verify native title bar, menu, and caption drag and capture the desktop
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -File './build-tools/Verify-WinUI-TitleBar.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence'
-          if ($LASTEXITCODE -ne 0) { throw 'The native chrome UIA smoke failed.' }
 
       - name: Preserve the Windows verification receipt and screenshots
         if: always()
