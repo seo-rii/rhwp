@@ -162,7 +162,7 @@ function Find-BodyParagraphPoint($window, [string] $token = '') {
         if (-not $insideCell) {
             return [PSCustomObject]@{
                 X = [int]($bounds.Left + [Math]::Min(6, $bounds.Width / 3))
-                Y = [int]($bounds.Top + $bounds.Height / 2)
+                Y = [int]($bounds.Top + [Math]::Min(8, $bounds.Height / 2))
                 Left = [int]$bounds.Left
                 Right = [int]$bounds.Right
             }

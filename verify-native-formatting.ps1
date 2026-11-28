@@ -106,15 +106,14 @@ function Confirm-NativeFormatting($app, [string] $copy, [string] $persisted) {
     $align = if ($before.Alignment -eq 'RIGHT') { 'Center' } else { 'Right' }
     $beforeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $copy).Hash
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-    $point = Find-BodyParagraphPoint $window $persisted
-    if (-not $point -or [RhwpSmokeKeyboard]::GetForegroundWindow() -ne $app.MainWindowHandle) {
-        throw 'The reopened formatting fixture has no foreground body paragraph target.'
-    }
-    [RhwpSmokeKeyboard]::Click($point.X, $point.Y, $app.Id)
-    Wait-AppState $app 'direct editor focus at the reopened body paragraph' {
+    [void][RhwpSmokeKeyboard]::SetForegroundWindow($app.MainWindowHandle)
+    (Find-AutomationId $window 'DocumentCanvas').SetFocus()
+    Wait-AppState $app 'document canvas focus before body formatting' { Test-FocusedId $app 'DocumentCanvas' }
+    Send-AppKeys $app @(0x71) # F2 chooses the first body caret on the reopened fixture.
+    Wait-AppState $app 'direct editor focus at the first body caret' {
         Test-FocusedId $app 'DirectEditorInput'
     }
-    $result.formattingObservations = [ordered]@{ AfterBodyClick = (Read-FormattingUi $app) }
+    $result.formattingObservations = [ordered]@{ AfterBodyF2 = (Read-FormattingUi $app) }
     $marker = '48276130'
     if (Test-ParagraphToken $window $marker) { throw 'Formatting marker is already present in the fixture.' }
     Send-AppDigits $app $marker
