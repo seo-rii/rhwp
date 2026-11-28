@@ -25,6 +25,17 @@ public sealed partial class DocumentEditor
             RequestedTheme = theme;
     }
 
+    internal void ApplyPreferences(EditorPreferences updated)
+    {
+        bool recoveryChanged = updated.RecoveryEnabled != preferences.RecoveryEnabled ||
+            updated.RecoveryIntervalMinutes != preferences.RecoveryIntervalMinutes ||
+            updated.IdleSaveEnabled != preferences.IdleSaveEnabled ||
+            updated.IdleDelaySeconds != preferences.IdleDelaySeconds;
+        ApplyEditorPreferences(updated);
+        if (recoveryChanged && !closing)
+            RefreshRecoverySchedule();
+    }
+
     private async void OnSettingsClicked(object sender, RoutedEventArgs args)
     {
         await SettleDirectInputAsync();
@@ -53,7 +64,13 @@ public sealed partial class DocumentEditor
                 Items = { "오른쪽 패널", "별도 창" }, SelectedIndex = (int)preferences.ObjectProperties,
             };
             AutomationProperties.SetAutomationId(objectProperties, "ObjectPropertiesPresentation");
-            var general = new StackPanel { Spacing = 16, Children = { theme, provider, objectProperties } };
+            var openDocumentsInTabs = new CheckBox
+            {
+                Content = "새 문서와 열기를 탭에서 실행",
+                IsChecked = preferences.OpenDocumentsInTabs,
+            };
+            AutomationProperties.SetAutomationId(openDocumentsInTabs, "OpenDocumentsInTabs");
+            var general = new StackPanel { Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs } };
 
             var showRecent = new CheckBox { Content = "최근에 사용한 글꼴 보이기", IsChecked = preferences.ShowRecentFonts };
             AutomationProperties.SetAutomationId(showRecent, "ShowRecentFonts");
@@ -106,6 +123,7 @@ public sealed partial class DocumentEditor
                     Theme = (EditorTheme)theme.SelectedIndex,
                     DefaultAgent = (LocalAgentProvider)provider.SelectedIndex,
                     ObjectProperties = (ObjectPropertiesPresentation)objectProperties.SelectedIndex,
+                    OpenDocumentsInTabs = openDocumentsInTabs.IsChecked == true,
                     ShowRecentFonts = showRecent.IsChecked == true,
                     RecentFontCount = count,
                     FontSets = fontSets.ToArray(),
@@ -120,17 +138,7 @@ public sealed partial class DocumentEditor
             if (!await PropertyWindow.ShowAsync(OwnerWindow, "설정", tabs, CaptureSettings, height: 500) || closing || proposed is null)
                 return;
 
-            await proposed.SaveAsync();
-            if (!closing)
-            {
-                bool recoveryChanged = proposed.RecoveryEnabled != preferences.RecoveryEnabled ||
-                    proposed.RecoveryIntervalMinutes != preferences.RecoveryIntervalMinutes ||
-                    proposed.IdleSaveEnabled != preferences.IdleSaveEnabled ||
-                    proposed.IdleDelaySeconds != preferences.IdleDelaySeconds;
-                ApplyEditorPreferences(proposed);
-                if (recoveryChanged)
-                    RefreshRecoverySchedule();
-            }
+            await OwnerWindow.SavePreferencesAsync(current => proposed with { RecentFonts = current.RecentFonts });
         }
         catch (Exception error)
         {

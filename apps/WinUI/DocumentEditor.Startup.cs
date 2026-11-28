@@ -9,7 +9,10 @@ public sealed partial class DocumentEditor
     internal Task OpenNewDocumentAtStartupAsync() =>
         page is null ? CreateNewDocumentAsync(discardChanges: false) : Task.CompletedTask;
 
-    private async void OnNewDocumentClicked(object sender, RoutedEventArgs args)
+    private async void OnNewDocumentClicked(object sender, RoutedEventArgs args) =>
+        await OwnerWindow.OpenDocumentAsync(path: null);
+
+    internal async Task ReplaceWithNewDocumentAsync()
     {
         UnsavedDecision decision = await ResolveUnsavedChangesAsync();
         if (decision != UnsavedDecision.Cancel)

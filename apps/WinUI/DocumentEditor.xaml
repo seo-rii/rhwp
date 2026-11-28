@@ -41,15 +41,7 @@
                 Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
                 AutomationProperties.AccessibilityView="Raw" />
 
-        <TitleBar x:Name="EditorTitleBar" Background="Transparent" Visibility="Collapsed"
-                  AutomationProperties.AutomationId="EditorTitleBar">
-            <TitleBar.Resources>
-                <HorizontalAlignment x:Key="TitleBarContentHorizontalAlignment">Left</HorizontalAlignment>
-            </TitleBar.Resources>
-        </TitleBar>
-
-        <Border x:Name="MenuBarFallback" Background="Transparent"
-                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
+        <Border x:Name="MenuBarPlaceholder" Visibility="Collapsed">
             <Grid x:Name="TitleBarLeadingContent" ColumnDefinitions="Auto,Auto" ColumnSpacing="8"
                   Margin="16,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
                 <Image x:Name="RhwpTitleLogo" Width="20" Height="20" VerticalAlignment="Center"

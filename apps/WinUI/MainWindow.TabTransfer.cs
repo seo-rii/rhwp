@@ -1,0 +1,59 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+
+namespace Rhwp.WinUI;
+
+public sealed partial class MainWindow
+{
+    private void OnTabTearOutWindowRequested(TabView sender, TabViewTabTearOutWindowRequestedEventArgs args)
+    {
+        args.NewWindowId = app.CreateTabMoveWindow().AppWindow.Id;
+    }
+
+    private void OnTabTearOutRequested(TabView sender, TabViewTabTearOutRequestedEventArgs args)
+    {
+        // The same native move can merge a tab and then tear it out again.
+        // Keep using the window that WinUI is already moving.
+        if (args.Tabs.FirstOrDefault() is TabViewItem tab && app.TabMoveWindow is { } destination)
+            MoveTabTo(destination, tab, index: 0);
+    }
+
+    private void OnExternalTornOutTabsDropping(TabView sender, TabViewExternalTornOutTabsDroppingEventArgs args)
+    {
+        args.AllowDrop = CanAcceptTransfer && args.Tabs.FirstOrDefault() is TabViewItem tab &&
+            tab.Tag is DocumentEditor { WindowOwner: { } source } && source != this && source.CanTransfer(tab);
+    }
+
+    private void OnExternalTornOutTabsDropped(TabView sender, TabViewExternalTornOutTabsDroppedEventArgs args)
+    {
+        if (args.Tabs.FirstOrDefault() is TabViewItem tab && tab.Tag is DocumentEditor { WindowOwner: { } source })
+            source.MoveTabTo(this, tab, args.DropIndex);
+    }
+
+    private bool CanAcceptTransfer => !managingDocuments && !closingWindow &&
+        ActiveEditor is not { CanTransferView: false };
+
+    private bool CanTransfer(TabViewItem tab) => !managingDocuments && !closingWindow && tabs.TabItems.Contains(tab) &&
+        tab.Tag is DocumentEditor { HasDocument: true, CanTransferView: true };
+
+    private void MoveTabTo(MainWindow destination, TabViewItem tab, int index)
+    {
+        if (destination == this || !tabs.TabItems.Contains(tab))
+            return;
+
+        // Both windows use the same dispatcher. Removing the presenters
+        // releases their visual parents while the editor and worker stay alive.
+        RemoveTab(tab);
+        destination.InsertTab(tab, Math.Clamp(index, 0, destination.tabs.TabItems.Count));
+    }
+
+    internal void UpdateTabDragAvailability()
+    {
+        if (app.TabMoveWindow is null && !windowClosed)
+        {
+            tabs.CanTearOutTabs = tabs.Visibility == Visibility.Visible && tabs.TabItems.Count != 0 &&
+                !managingDocuments && !closingWindow &&
+                tabs.TabItems.OfType<TabViewItem>().All(CanTransfer);
+        }
+    }
+}

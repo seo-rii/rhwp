@@ -125,7 +125,7 @@ public sealed partial class DocumentEditor
 
     private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
-        if (HandleGestureZoom(args.IsIntermediate))
+        if (suspendedView is not null || HandleGestureZoom(args.IsIntermediate))
             return;
         double top = PageScroll.VerticalOffset;
         if (top != scrollTop)
@@ -172,7 +172,7 @@ public sealed partial class DocumentEditor
 
     private void ScheduleRender(bool immediate)
     {
-        if (closing || renderRequest is not null || renderPosted || page is not { } current ||
+        if (closing || suspendedView is not null || renderRequest is not null || renderPosted || page is not { } current ||
             continuousPages?.Matches(current) != true || PinchOwnsViewport)
             return;
 
@@ -200,7 +200,7 @@ public sealed partial class DocumentEditor
 
     private async Task RenderPagesAsync()
     {
-        if (closing || renderRequest is not null || page is not PageInfo current ||
+        if (closing || suspendedView is not null || renderRequest is not null || page is not PageInfo current ||
             continuousPages is not { } layout || !layout.Matches(current) ||
             PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport)
             return;

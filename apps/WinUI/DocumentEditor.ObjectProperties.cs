@@ -55,12 +55,10 @@ public sealed partial class DocumentEditor
 
                 ObjectPropertiesPresentation next = presentation == ObjectPropertiesPresentation.Window
                     ? ObjectPropertiesPresentation.Side : ObjectPropertiesPresentation.Window;
-                EditorPreferences updated = preferences with { ObjectProperties = next };
-                ApplyEditorPreferences(updated);
                 editorBusy = true;
                 try
                 {
-                    await updated.SaveAsync();
+                    await OwnerWindow.SavePreferencesAsync(current => current with { ObjectProperties = next });
                 }
                 catch (Exception error)
                 {

@@ -18,7 +18,7 @@ public sealed partial class DocumentEditor : UserControl
     private const double MaxZoom = 4;
     private static readonly TimeSpan WindowCloseTimeout = TimeSpan.FromSeconds(12);
     private readonly NativeWorkerDispatcher worker = new();
-    private readonly TaskCompletionSource loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource viewLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly DispatcherQueueTimer renderTimer;
     private CancellationTokenSource? documentRequest;
     private CancellationTokenSource? renderRequest;
@@ -30,9 +30,11 @@ public sealed partial class DocumentEditor : UserControl
     private bool picking;
     private bool confirmingClose;
     private bool closing;
-    private Window? owner;
+    private MainWindow? owner;
     private XamlRoot? observedXamlRoot;
-    private Window OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
+    private (double Left, double Top)? suspendedView;
+    private bool capabilitiesStarted;
+    private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
     private bool DocumentActionsAvailable => !closing && !editorBusy && !directQueueRunning && !picking &&
         documentRequest is null && !HasActiveComposition;
@@ -40,7 +42,7 @@ public sealed partial class DocumentEditor : UserControl
     public DocumentEditor()
     {
         InitializeComponent();
-        ApplyEditorPreferences(EditorPreferences.Load());
+        ApplyEditorPreferences(EditorPreferences.Default);
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
         searchUiReady = true;
@@ -53,19 +55,44 @@ public sealed partial class DocumentEditor : UserControl
         recoveryTimer.Tick += OnRecoveryTick;
     }
 
-    internal void AttachToWindow(Window window)
+    internal void AttachToWindow(MainWindow window)
     {
         if (owner is not null)
             throw new InvalidOperationException("The document editor already belongs to a window.");
 
         owner = window;
-        UpdateTitle();
     }
 
     internal void DetachFromWindow()
     {
         SetWindowActivation(false);
         owner = null;
+    }
+
+    internal MainWindow? WindowOwner => owner;
+    internal bool HasDocument => fileName is not null;
+    internal string DocumentTitle => (fileName ?? UntitledDocumentName) + (editorInfo?.IsDirty == true ? " *" : "");
+    internal bool CanSwitchAway => !closing && !confirmingClose && !picking && !objectPropertiesOpen &&
+        documentRequest is null && (!editorBusy || directQueueRunning);
+    internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
+        dragPointer is null && !PinchOwnsViewport;
+
+    internal Task SettleForTabSwitchAsync() => SettleDirectInputAsync();
+
+    internal FrameworkElement GetTitleBarContent(bool hasBackdrop)
+    {
+        MenuBarPlaceholder.Child = null;
+        HeaderFallback.Visibility = hasBackdrop ? Visibility.Collapsed : Visibility.Visible;
+        return TitleBarLeadingContent;
+    }
+
+    internal void SuspendView()
+    {
+        suspendedView = (PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
+        viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SetWindowActivation(false);
+        renderRequest?.Cancel();
+        renderTimer.Stop();
     }
 
     private async void OnOpenClicked(object sender, RoutedEventArgs args)
@@ -95,10 +122,10 @@ public sealed partial class DocumentEditor : UserControl
         }
 
         if (path is not null && !closing)
-            await OpenFileAsync(path);
+            await OwnerWindow.OpenDocumentAsync(path);
     }
 
-    internal async Task OpenFileAsync(string path)
+    internal async Task OpenFileInEditorAsync(string path)
     {
         if (!DocumentActionsAvailable)
             return;
@@ -184,7 +211,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private Task UseFileDropAsync(FileDropAction action) => action.PicturePage is { } sheet
         ? QueuePictureInsertionAsync(action.Path, sheet, dropLocation: action.PicturePosition)
-        : OpenFileAsync(action.Path);
+        : OwnerWindow.OpenDocumentAsync(action.Path);
 
     internal void OnShellFileDrop(IReadOnlyList<string> paths, Point? clientPoint)
     {
@@ -206,7 +233,9 @@ public sealed partial class DocumentEditor : UserControl
         });
     }
 
-    private async void OnCloseClicked(object sender, RoutedEventArgs args)
+    private async void OnCloseClicked(object sender, RoutedEventArgs args) => await OwnerWindow.CloseDocumentAsync(this);
+
+    internal async Task CloseDocumentInEditorAsync()
     {
         UnsavedDecision decision = await ResolveUnsavedChangesAsync();
         if (decision == UnsavedDecision.Cancel)
@@ -351,24 +380,32 @@ public sealed partial class DocumentEditor : UserControl
         ResetContinuousPages();
     }
 
-    internal Task WaitForLoadedAsync() => loaded.Task;
+    internal Task WaitForLoadedAsync() => viewLoaded.Task;
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
         observedXamlRoot = Root.XamlRoot;
         if (observedXamlRoot is { } root)
             root.Changed += OnXamlRootChanged;
-        if (!loaded.Task.IsCompleted)
+        if (!capabilitiesStarted)
         {
+            capabilitiesStarted = true;
             _ = LoadTitleBarLogoAsync();
             _ = LoadPdfCapabilityAsync();
             _ = LoadInsertCapabilitiesAsync();
             _ = LoadTableToolbarAsync();
             _ = LoadPageSetupCapabilityAsync();
             _ = LoadHeaderFooterCapabilityAsync();
-            loaded.TrySetResult();
+        }
+        if (suspendedView is { } view)
+        {
+            suspendedView = null;
+            PageScroll.UpdateLayout();
+            PageScroll.ChangeView(view.Left, view.Top, null, true);
+            RestorePageEditFocus();
         }
         QueueRender();
+        viewLoaded.TrySetResult();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args)
@@ -382,6 +419,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private void RefreshButtons()
     {
+        owner?.UpdateTabDragAvailability();
         DirectInput.IsReadOnly = closing || picking || documentRequest is not null ||
             (editorBusy && !directQueueRunning);
         // Keep the command surface steady as a sequence of edits or preedits
@@ -444,7 +482,7 @@ public sealed partial class DocumentEditor : UserControl
             control.Visibility = visibility;
     }
 
-    internal async Task<bool> TryCloseAsync()
+    internal async Task<bool> CanCloseAsync()
     {
         if (confirmingClose || closing || picking || documentRequest is not null)
             return false;
@@ -474,6 +512,11 @@ public sealed partial class DocumentEditor : UserControl
             confirmingClose = false;
         }
 
+        return true;
+    }
+
+    internal async Task FinishCloseAsync()
+    {
         closing = true;
         try
         {
@@ -495,6 +538,5 @@ public sealed partial class DocumentEditor : UserControl
         {
             Debug.WriteLine(error);
         }
-        return true;
     }
 }

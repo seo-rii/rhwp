@@ -143,6 +143,6 @@ public sealed partial class DocumentEditor
     private void UpdateTitle()
     {
         if (owner is { } window)
-            window.Title = fileName is null ? "RHWP" : fileName + (editorInfo?.IsDirty == true ? " * — RHWP" : " — RHWP");
+            window.UpdateTitle(this);
     }
 }

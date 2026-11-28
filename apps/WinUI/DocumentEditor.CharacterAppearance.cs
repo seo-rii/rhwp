@@ -107,14 +107,13 @@ public sealed partial class DocumentEditor
     {
         if (string.Equals(preferences.RecentFonts.FirstOrDefault(), family, StringComparison.OrdinalIgnoreCase))
             return;
-        preferences = preferences with
-        {
-            RecentFonts = preferences.RecentFonts.Prepend(family).Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(EditorPreferences.MaxRecentFonts).ToArray(),
-        };
         try
         {
-            await preferences.SaveAsync();
+            await OwnerWindow.SavePreferencesAsync(current => current with
+            {
+                RecentFonts = current.RecentFonts.Prepend(family).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(EditorPreferences.MaxRecentFonts).ToArray(),
+            });
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
