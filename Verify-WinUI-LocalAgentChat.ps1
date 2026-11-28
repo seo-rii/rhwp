@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
@@ -94,10 +94,20 @@ switch (data.GetProperty("instruction").GetString())
     } 10
     $proof.checks.optInSharing = $true
     $scope = Find-RhwpId $window 'LocalAgentChatScope'
-    $scope.SetFocus()
-    Send-RhwpKeys $app @(0x12, 0x28)
-    Send-RhwpKeys $app @(0x23)
-    Send-RhwpKeys $app @(0x0d)
+    $expand = $scope.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expand.Expand()
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, '1쪽의 텍스트')
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    $option = $null
+    do {
+        $option = $scope.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        if ($option) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not $option) { throw 'The current page scope was not exposed by the expanded selector.' }
+    $option.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    $expand.Collapse()
     $window = Wait-RhwpState $app 'explicit current page sharing' {
         param($w)
         $current = (Find-RhwpId $w 'LocalAgentChatScope').GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
