@@ -158,7 +158,165 @@ def run(library):
             inspect(save(), ["앞뒤"])
 
 
+def cell_insertion(library):
+    def save(worker, target, file_format):
+        reply = worker.wait(worker.submit({"op": "prepareSave", "target": target, "format": file_format}))
+        assert reply["ok"], reply
+        data = worker.copy_buffer(reply)
+        canceled = worker.wait(worker.submit({
+            "op": "cancelSave", "documentId": target["documentId"], "token": reply["token"],
+        }))
+        assert canceled["ok"], canceled
+        return data
+
+    def cell_paragraphs(table):
+        return table.findall("hp:tr/hp:tc/hp:subList/hp:p", PARAGRAPH_NS)
+
+    def direct_texts(paragraphs):
+        return [
+            "".join(node.text or "" for node in paragraph.findall("hp:run/hp:t", PARAGRAPH_NS))
+            for paragraph in paragraphs
+        ]
+
+    def inspect_cell_contents(hwpx, nested, prefix, tail, image=None):
+        with ZipFile(BytesIO(hwpx)) as package:
+            section = ElementTree.fromstring(package.read("Contents/section0.xml"))
+            outer, = section.findall("hp:p/hp:run/hp:tbl", PARAGRAPH_NS)
+            parent = cell_paragraphs(outer)
+            if nested:
+                assert direct_texts(parent) == ["앞😀", "", "뒤", "이웃"], direct_texts(parent)
+                inner, = parent[1].findall("hp:run/hp:tbl", PARAGRAPH_NS)
+                assert (inner.get("rowCnt"), inner.get("colCnt")) == ("1", "1")
+                paragraphs = cell_paragraphs(inner)
+            else:
+                paragraphs = parent[:-1]
+                assert direct_texts(parent[-1:]) == ["이웃"]
+            images = section.findall(".//hp:pic", PARAGRAPH_NS)
+            resources = [name for name in package.namelist() if name.lower().startswith("bindata/")]
+            if image is None:
+                assert direct_texts(paragraphs) == [prefix + tail], direct_texts(paragraphs)
+                assert not images and not resources, (images, resources)
+                return
+            assert direct_texts(paragraphs) == ([prefix] if prefix else []) + ["", tail]
+            picture, = images
+            asset, = resources
+            assert picture in paragraphs[-2].findall("hp:run/hp:pic", PARAGRAPH_NS)
+            assert picture.find("hp:pos", PARAGRAPH_NS).get("treatAsChar") == "1"
+            size = picture.find("hp:sz", PARAGRAPH_NS)
+            assert (size.get("width"), size.get("height")) == ("300", "150")
+            assert package.read(asset) == image
+
+    with NativeWorker(library) as worker:
+        def call(op, **arguments):
+            return worker.wait(worker.submit({"op": op, "target": target, **arguments}))
+
+        def accepted(op, **arguments):
+            reply = call(op, **arguments)
+            assert reply["ok"], reply
+            return reply
+
+        def advance(reply):
+            outcome = reply["outcome"]
+            assert outcome["revision"] == target["revision"] + 1, reply
+            assert outcome["historyChanged"] and outcome["documentChanged"], reply
+            target["revision"] = outcome["revision"]
+            return outcome["selection"]
+
+        def select(anchor, focus=None):
+            selection = {"anchor": anchor, "focus": focus or anchor}
+            accepted("setSelection", selection=selection)
+            return selection
+
+        def create(rows, columns):
+            return call("executeCommand", command={"command": "createTable", "rows": rows, "columns": columns})
+
+        def insert(data, stamp=None):
+            reply = worker.host.host_request(
+                op="workerInsertPicture", worker=worker.worker, target=stamp or target, data=data,
+            )
+            return worker.wait(reply["requestId"])
+
+        capabilities = worker.host.call("capabilities")
+        assert capabilities["createTableInCell"] and capabilities["insertPictureInCell"]
+        target = None
+        for nested, prefix, tail, image in (
+            (False, "", "첫 문단", PNG),
+            (True, "안i\u0301😀", "쪽", JPEG),
+        ):
+            opened = worker.wait(worker.submit({"op": "new", "replace": target}))
+            assert opened["ok"], opened
+            target = {key: opened["info"][key] for key in ("documentId", "revision")}
+            accepted("beginEdit", selection=caret(0))
+            left = advance(create(1, 2))["focus"]
+            right = {**left, "cellPath": [{**left["cellPath"][0], "cell": 1}]}
+            select(right)
+            advance(accepted("replace", text="이웃"))
+            select(left)
+
+            if nested:
+                advance(accepted("replace", text="앞😀뒤"))
+                outer_caret = {**left, "scalarOffset": 2}
+                outer_selection = select(outer_caret)
+                inner = advance(create(1, 1))["focus"]
+                assert inner == {**left, "cellPath": [
+                    {**left["cellPath"][0], "paragraph": 1},
+                    {"control": 0, "cell": 0, "paragraph": 0},
+                ]}, inner
+                assert advance(accepted("undo")) == outer_selection
+                assert accepted("imeContext")["context"]["text"] == "앞😀뒤"
+                assert advance(accepted("redo")) == {"anchor": inner, "focus": inner}
+            else:
+                inner = left
+
+            advance(accepted("replace", text=prefix + tail))
+            select(inner, {**inner, "scalarOffset": 1})
+            assert create(1, 1)["code"] == "invalidArgument"
+            assert insert(image)["code"] == "invalidArgument"
+            if nested:
+                select({**inner, "scalarOffset": 2})  # between i and its combining accent
+                assert create(1, 1)["code"] == "invalidArgument"
+                assert insert(image)["code"] == "invalidArgument"
+
+            before = select({**inner, "scalarOffset": len(prefix)})
+            previous = dict(target)
+            after = advance(insert(image))
+            next_point = {**inner, "cellPath": inner["cellPath"][:-1] + [
+                {**inner["cellPath"][-1], "paragraph": 1 + bool(prefix)},
+            ]}
+            assert after == {"anchor": next_point, "focus": next_point}, after
+            assert insert(image, previous)["code"] == "staleRevision"
+            assert accepted("imeContext")["context"]["text"] == tail
+            cell_caret = accepted("caretRect", position=next_point)["caret"]
+            cell_bounds = cell_caret["cellBounds"]
+            assert cell_bounds is not None
+            if capabilities["renderTiledRegion"]:
+                frame = accepted("renderRegion", page=cell_caret["page"], fontGeneration=0,
+                                 region=cell_bounds, scale=2)
+                pixels = worker.copy_buffer(frame)
+                assert any(
+                    r >= 205 and 55 <= g <= 90 and 20 <= b <= 50 and a == 255
+                    for r, g, b, a in zip(pixels[0::4], pixels[1::4], pixels[2::4], pixels[3::4])
+                ), "the inserted picture should be visible inside its table cell"
+
+            inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image)
+            for file_format in ("hwp", "hwpx"):
+                reopened = worker.host.open_bytes(save(worker, target, file_format))
+                try:
+                    prepared = worker.host.request(reopened, op="prepareSave", format="hwpx")
+                    inspect_cell_contents(worker.host.copy_buffer(prepared), nested, prefix, tail, image)
+                    worker.host.request(reopened, op="cancelSave", token=prepared["token"])
+                finally:
+                    worker.host.call("close", reopened)
+
+            assert advance(accepted("undo")) == before
+            inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail)
+            assert advance(accepted("redo")) == after
+            inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True)
-    run(parser.parse_args().library)
+    library = parser.parse_args().library
+    run(library)
+    cell_insertion(library)

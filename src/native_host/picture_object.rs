@@ -6,7 +6,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::document_core::native_interaction::NativeInteractionBounds;
+use crate::document_core::native_interaction::{legacy_cell_path, NativeInteractionBounds};
 use crate::model::{
     control::Control,
     image::Picture,
@@ -221,7 +221,7 @@ fn can_resize(picture: &Picture) -> bool {
 }
 
 impl NativeEditor {
-    /// Insert original encoded bytes at a collapsed body caret as one undoable operation.
+    /// Insert encoded picture bytes at a collapsed body or table-cell caret.
     pub fn insert_picture(
         &mut self,
         revision: u64,
@@ -229,18 +229,30 @@ impl NativeEditor {
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
         let (extension, natural_width, natural_height) = validate_image(bytes)?;
-        self.insert_display_object(revision, "insertPicture", |core, section, paragraph| {
+        self.insert_display_object(revision, "insertPicture", |core, position| {
+            let section = position.section as usize;
+            let paragraph = position.paragraph as usize;
+            let path = legacy_cell_path(&position.cell_path);
             let model = &core.document().sections[section];
             let columns = DocumentCore::find_column_def_for_paragraph(&model.paragraphs, paragraph);
             let layout =
                 PageLayoutInfo::from_page_def(&model.section_def.page_def, &columns, core.dpi);
-            let content_width = core
-                .get_column_area_for_paragraph(section, paragraph)
-                .map_or(layout.body_area.width, |(_, _, width)| width);
+            let content_width = if path.is_empty() {
+                let width = core
+                    .get_column_area_for_paragraph(section, paragraph)
+                    .map_or(layout.body_area.width, |(_, _, width)| width);
+                px_to_hwpunit(width, core.dpi)
+            } else {
+                let metrics = core
+                    .resolve_innermost_cell_metrics(section, paragraph, &path)
+                    .ok_or_else(|| {
+                        HwpError::RenderError("picture cell width is unavailable".into())
+                    })?;
+                metrics.width.saturating_sub(metrics.horizontal_padding)
+            };
             let natural_width_hu = f64::from(natural_width * HWPUNIT_PER_PIXEL);
             let natural_height_hu = f64::from(natural_height * HWPUNIT_PER_PIXEL);
-            let max_width =
-                px_to_hwpunit(content_width, core.dpi).clamp(1, MAX_PICTURE_SIZE as i32);
+            let max_width = content_width.clamp(1, MAX_PICTURE_SIZE as i32);
             let max_height =
                 px_to_hwpunit(layout.body_area.height, core.dpi).clamp(1, MAX_PICTURE_SIZE as i32);
             let scale = (f64::from(max_width) / natural_width_hu)
@@ -248,11 +260,17 @@ impl NativeEditor {
                 .min(1.0);
             let width = (natural_width_hu * scale).round().max(1.0) as u32;
             let height = (natural_height_hu * scale).round().max(1.0) as u32;
-            let inserted = core.insert_picture_native(
+            let insert = if path.is_empty() {
+                DocumentCore::insert_picture_native
+            } else {
+                DocumentCore::insert_picture_in_cell_native
+            };
+            let inserted = insert(
+                core,
                 section,
                 paragraph,
                 0,
-                &[],
+                &path,
                 bytes,
                 width,
                 height,
@@ -270,14 +288,26 @@ impl NativeEditor {
             }
             let result: InsertedPicture = serde_json::from_str(&inserted)
                 .map_err(|error| HwpError::RenderError(error.to_string()))?;
-            // The core insertion defaults to floating on the paper. Inline ownership
-            // places the picture at the selected paragraph in the text flow.
-            core.set_picture_properties_native(
-                section,
-                paragraph,
-                result.control_idx,
-                r#"{"treatAsChar":true}"#,
-            )?;
+            // Both core constructors create floating pictures. Inline placement
+            // follows the inserted paragraph in the text flow.
+            if path.is_empty() {
+                core.set_picture_properties_native(
+                    section,
+                    paragraph,
+                    result.control_idx,
+                    r#"{"treatAsChar":true}"#,
+                )?;
+            } else {
+                core.set_cell_picture_properties_by_path_native(
+                    section,
+                    paragraph,
+                    &DocumentCore::format_path_json(&path),
+                    result.control_idx,
+                    // Inline layout sizes the cell through its paragraphs. The floating
+                    // placement flag would resize it to this picture alone.
+                    r#"{"treatAsChar":true,"restrictInPage":false}"#,
+                )?;
+            }
             Ok(())
         })
     }

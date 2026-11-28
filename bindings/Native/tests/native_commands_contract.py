@@ -670,7 +670,7 @@ def table_creation(library):
                         command={"command": "createTable", "rows": rows, "columns": columns})
 
         caps = worker.host.call("capabilities")
-        assert caps["createTable"] is True, caps
+        assert caps["createTable"] is True and caps["createTableInCell"] is True, caps
         assert (caps["maxCreateTableRows"], caps["maxCreateTableColumns"],
                 caps["maxCreateTableCells"]) == (256, 256, 4096), caps
         info = accepted(op="new", replace=None)["info"]
@@ -699,8 +699,17 @@ def table_creation(library):
         rejected = send(op="executeCommand", target=target, command=select_text_unit("word", caption))
         assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
         assert accepted(op="info")["info"] == before
-        rejected = create(1, 1)
-        assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
+        nested = create(1, 1)
+        assert nested["ok"], nested
+        outcome = nested["outcome"]
+        target["revision"] = outcome["revision"]
+        expected = {**first, "cellPath": first["cellPath"] + [
+            {"control": 0, "cell": 0, "paragraph": 0},
+        ]}
+        assert outcome["selection"] == collapsed(expected), outcome
+        undone_nested = accepted(op="undo", target=target)["outcome"]
+        target["revision"] = undone_nested["revision"]
+        assert undone_nested["selection"] == collapsed(first), undone_nested
         undone = accepted(op="undo", target=target)["outcome"]
         target["revision"] = undone["revision"]
         assert undone["selection"] == collapsed(body), undone

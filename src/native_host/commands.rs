@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::document_core::helpers::{color_ref_to_css, css_color_to_bgr};
 use crate::document_core::native_interaction::{
     legacy_cell_path, same_container, NativeCellPathEntry, NativeTextPosition, NativeTextSelection,
-    NativeVerticalDirection,
+    NativeVerticalDirection, NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::document_core::DocumentCore;
 use crate::error::HwpError;
@@ -256,7 +256,7 @@ pub enum NativeEditCommand {
     ApplyParagraphStyle {
         style_id: u8,
     },
-    /// Create a default table at a collapsed, editable body caret.
+    /// Create a table at a collapsed caret in the body or an editable table cell.
     CreateTable {
         rows: u16,
         columns: u16,
@@ -410,12 +410,11 @@ impl NativeEditor {
         rows: u16,
         columns: u16,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.require_body_selection("createTable")?;
-        let selection = self.selection();
-        if selection.anchor != selection.focus {
-            return Err(NativeHostError::InvalidArgument(
-                "createTable requires a collapsed body caret".into(),
-            ));
+        let caret = self.object_insertion_caret("createTable")?;
+        if caret.cell_path.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
+            return Err(NativeHostError::LimitExceeded(format!(
+                "createTable supports nesting up to {NATIVE_CELL_PATH_MAX_DEPTH} tables"
+            )));
         }
         if !(1..=MAX_CREATE_TABLE_ROWS).contains(&rows)
             || !(1..=MAX_CREATE_TABLE_COLUMNS).contains(&columns)
@@ -430,38 +429,46 @@ impl NativeEditor {
             )));
         }
 
-        Self::check_editable_text_span(self.session().document(), selection)?;
-        let caret = selection.focus.clone();
         self.edit_explicit_ranges_transaction(revision, |core| {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct TableLocation {
-                para_idx: u32,
+                #[serde(rename = "paraIdx", alias = "cellParaIdx")]
+                paragraph: u32,
                 control_idx: u32,
             }
 
             // With semantic controls excluded, the scalar caret is also the
-            // logical caret used by the existing table constructor.
-            let created = core.create_table_native(
-                caret.section as usize,
-                caret.paragraph as usize,
-                caret.scalar_offset as usize,
-                rows,
-                columns,
-            )?;
-            let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
-                crate::HwpError::RenderError(format!("invalid table creation location: {error}"))
-            })?;
-            let first_cell = NativeTextPosition {
-                section: caret.section,
-                paragraph: location.para_idx,
-                scalar_offset: 0,
-                cell_path: vec![NativeCellPathEntry {
-                    control: location.control_idx,
-                    cell: 0,
-                    paragraph: 0,
-                }],
+            // logical caret used by both core table constructors.
+            let section = caret.section as usize;
+            let paragraph = caret.paragraph as usize;
+            let offset = caret.scalar_offset as usize;
+            let created = if caret.cell_path.is_empty() {
+                core.create_table_native(section, paragraph, offset, rows, columns)?
+            } else {
+                core.create_table_in_cell_by_path_native(
+                    section,
+                    paragraph,
+                    &legacy_cell_path(&caret.cell_path),
+                    offset,
+                    rows,
+                    columns,
+                    None,
+                    None,
+                    true,
+                )?
             };
+            let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
+                HwpError::RenderError(format!("invalid table creation location: {error}"))
+            })?;
+            let mut first_cell = caret;
+            first_cell.set_leaf_paragraph(location.paragraph);
+            first_cell.scalar_offset = 0;
+            first_cell.cell_path.push(NativeCellPathEntry {
+                control: location.control_idx,
+                cell: 0,
+                paragraph: 0,
+            });
             Ok(NativeTextSelection {
                 anchor: first_cell.clone(),
                 focus: first_cell,
@@ -952,8 +959,16 @@ impl NativeEditor {
         } else {
             script
         };
-        self.insert_display_object(revision, "insertEquation", |core, section, paragraph| {
-            core.insert_equation_native(section, paragraph, 0, &script, font_size, 0)?;
+        self.require_body_selection("insertEquation")?;
+        self.insert_display_object(revision, "insertEquation", |core, position| {
+            core.insert_equation_native(
+                position.section as usize,
+                position.paragraph as usize,
+                0,
+                &script,
+                font_size,
+                0,
+            )?;
             Ok(())
         })
     }
@@ -971,10 +986,11 @@ impl NativeEditor {
                 "shape dimensions must be {MIN_SHAPE_SIZE}..={MAX_SHAPE_SIZE} HWPUNIT"
             )));
         }
-        self.insert_display_object(revision, "insertShape", |core, section, paragraph| {
+        self.require_body_selection("insertShape")?;
+        self.insert_display_object(revision, "insertShape", |core, position| {
             core.create_shape_control_native(
-                section,
-                paragraph,
+                position.section as usize,
+                position.paragraph as usize,
                 0,
                 width,
                 height,
@@ -991,24 +1007,24 @@ impl NativeEditor {
         })
     }
 
-    pub(super) fn insert_display_object(
-        &mut self,
-        revision: u64,
-        command: &str,
-        insert: impl FnOnce(&mut DocumentCore, usize, usize) -> Result<(), HwpError>,
-    ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.require_body_selection(command)?;
+    fn object_insertion_caret(&self, command: &str) -> Result<NativeTextPosition, NativeHostError> {
         let selection = self.selection();
         if selection.anchor != selection.focus {
             return Err(NativeHostError::InvalidArgument(format!(
-                "{command} requires a collapsed body caret"
+                "{command} requires a collapsed caret"
             )));
         }
 
         let core = self.session().document();
         Self::check_editable_text_span(core, selection)?;
         let caret = selection.focus.clone();
-        let text = &core.native_text_paragraph(&caret)?.text;
+        let paragraph = core.native_text_paragraph(&caret)?;
+        if !paragraph.field_ranges.is_empty() || !paragraph.orphan_field_ends.is_empty() {
+            return Err(NativeHostError::Unsupported(format!(
+                "{command} cannot split a paragraph with field boundaries"
+            )));
+        }
+        let text = &paragraph.text;
         if caret.scalar_offset < scalar_len(text)?
             && grapheme_span(text, caret.scalar_offset, false).0 != caret.scalar_offset
         {
@@ -1016,32 +1032,35 @@ impl NativeEditor {
                 "{command} requires a grapheme boundary"
             )));
         }
+        Ok(caret)
+    }
+
+    pub(super) fn insert_display_object(
+        &mut self,
+        revision: u64,
+        command: &str,
+        insert: impl FnOnce(&mut DocumentCore, &NativeTextPosition) -> Result<(), HwpError>,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let caret = self.object_insertion_caret(command)?;
         let paragraphs_added = 1 + u32::from(caret.scalar_offset != 0);
         let after_paragraph = caret
-            .paragraph
+            .leaf_paragraph()
             .checked_add(paragraphs_added)
             .ok_or_else(|| {
                 NativeHostError::LimitExceeded("paragraph address range exhausted".into())
             })?;
-        let object_paragraph = after_paragraph - 1;
-        let after = NativeTextPosition {
-            paragraph: after_paragraph,
-            scalar_offset: 0,
-            ..caret.clone()
-        };
-        let section = caret.section as usize;
+        let mut object = caret.clone();
+        object.set_leaf_paragraph(after_paragraph - 1);
+        object.scalar_offset = 0;
+        let mut after = object.clone();
+        after.set_leaf_paragraph(after_paragraph);
         self.edit_explicit_ranges_transaction(revision, |core| {
             // The addressable caret continues in the text tail after the object.
-            core.split_paragraph_native(
-                section,
-                caret.paragraph as usize,
-                caret.scalar_offset as usize,
-                None,
-            )?;
-            if caret.paragraph != object_paragraph {
-                core.split_paragraph_native(section, object_paragraph as usize, 0, None)?;
+            split_at_position(core, &caret)?;
+            if caret.leaf_paragraph() != object.leaf_paragraph() {
+                split_at_position(core, &object)?;
             }
-            insert(core, section, object_paragraph as usize)?;
+            insert(core, &object)?;
             Ok(NativeTextSelection {
                 anchor: after.clone(),
                 focus: after,
@@ -1107,6 +1126,27 @@ impl NativeEditor {
             })
         })
     }
+}
+
+fn split_at_position(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+) -> Result<(), HwpError> {
+    let section = position.section as usize;
+    let paragraph = position.paragraph as usize;
+    let offset = position.scalar_offset as usize;
+    if position.cell_path.is_empty() {
+        core.split_paragraph_native(section, paragraph, offset, None)?;
+    } else {
+        core.split_paragraph_in_cell_by_path(
+            section,
+            paragraph,
+            &legacy_cell_path(&position.cell_path),
+            offset,
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
