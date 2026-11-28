@@ -10,11 +10,11 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 6e0ad07a23816ca1c2acf638e8d09d004f8c4c40
-  RHWP_APP_TREE: 1b2b692a77c5962b40d8332ae68ef4216b63b7fc
+  RHWP_APP_SOURCE: 87068d7492ea651aa78a722f1467c1e46634d1ff
+  RHWP_APP_TREE: 951f625931256cfb46813fd04873641f75210e40
   RHWP_SKIA_SHA256: d1919c7151269672c772bc7c380faf4761dbe309eff46be9a10d7bbc368bdf7e
-  RHWP_APP_RUN: '46128502251'
-  RHWP_EXE_SHA256: 4fca3b75b45046bb8f6b7d8de1ef565bdddb62e41394f25bfe96ef4461eeaa24
+  RHWP_APP_RUN: '46129246169'
+  RHWP_EXE_SHA256: 9eda5481d06d978207a2af894be4bec63de3275c2a772279868b4f4242aeca29
 
 jobs:
   verify:
@@ -64,16 +64,21 @@ jobs:
           New-Item -ItemType Directory -Path './evidence' | Out-Null
           Copy-Item -LiteralPath './editor/build-receipt.json' -Destination './evidence/'
 
-      - name: Diagnose real nested cell click, caret navigation, and insertion
+      - name: Verify physical Korean IME in the blank document and a fully visible nested cell
         shell: pwsh
         if: always() && steps.provenance.outcome == 'success'
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
-            -AppPath './editor/Rhwp.WinUI.exe' -CellOnly `
-            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-KoreanIme.ps1' `
+            -AppPath './editor/Rhwp.WinUI.exe' `
             -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
-            -Evidence './evidence/gui-nested-diagnostics.json'
+            -Evidence './evidence/gui-korean-ime.json' -ProvisionRunnerKorean
+          $imeStatus = $LASTEXITCODE
+          if ($imeStatus -eq 2) {
+              'The hosted Windows profile or the actual IME reference did not support this smoke.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($imeStatus -ne 0) {
+              throw "Korean IME or isolated fixture verification failed: $imeStatus"
+          }
 
       - name: Preserve Windows verification evidence
         if: always()
