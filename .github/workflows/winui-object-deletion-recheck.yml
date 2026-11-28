@@ -10,8 +10,10 @@ permissions:
   contents: read
 
 env:
-  RHWP_APP_SOURCE: 2cb80744cceb4a19bb405d48bfe01600afe33d8c
-  RHWP_APP_SHA256: f01e0e431e5976f60208ced338f8a1cdae1ff2683196960356ae4f3831a2e8ae
+  RHWP_APP_SOURCE: 965f52b7e22643605ae84241fd1916345728883e
+  RHWP_APP_TREE: 64ad841953266480d8174a1a2e4850d32362437e
+  RHWP_PACKAGE_ID: '15270802544'
+  RHWP_PACKAGE_SHA256: f96a840b8fd5bc9ff6a813c958e277c64564d37b7cf746884d91a0c4b0871fae
   RHWP_NATIVE_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
   RHWP_NATIVE_SHA256: 182cbc54fe405824da114a62e55b0402d7cfdf18bec810bd4d3471d795f96cc4
 
@@ -42,14 +44,19 @@ jobs:
             /bindings/Native/examples/
           path: native-contracts
 
-      - name: Download the existing Windows executable
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          repository: seo-rii/rhwp
-          run-id: 46163336219
-          name: rhwp-winui-native-x64
-          path: package
+      - name: Download and verify the final Windows archive by artifact ID
+        shell: pwsh
+        env:
+          RHWP_PACKAGE_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'rhwp-winui-native-x64.zip'
+          $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:RHWP_PACKAGE_ID/zip"
+          Invoke-WebRequest -Uri $uri -Headers @{ Authorization = "Bearer $env:RHWP_PACKAGE_TOKEN" } -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_PACKAGE_SHA256) {
+            throw 'The exact final Windows package hash differs.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath './package'
 
       - name: Download the exact matching Native fixture library
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -63,12 +70,19 @@ jobs:
       - name: Verify object selection, properties, and deletion on the exact executable
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $env:PYTHONUTF8 = '1'
           $exe = './package/Rhwp.WinUI.exe'
           $dll = './native/rhwp_native_ffi.dll'
-          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
-            throw 'The standalone executable hash differs.'
+          $buildReceipt = Get-Content -LiteralPath './package/build-receipt.json' -Raw | ConvertFrom-Json
+          $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($buildReceipt.sourceRevision -cne $env:RHWP_APP_SOURCE -or
+              $buildReceipt.sourceTree -cne $env:RHWP_APP_TREE -or
+              $buildReceipt.executableSha256 -cne $exeHash -or
+              $buildReceipt.nativeSourceRevision -cne $env:RHWP_NATIVE_SOURCE -or
+              $buildReceipt.nativeSha256 -cne $env:RHWP_NATIVE_SHA256) {
+            throw 'The standalone executable or its build provenance differs.'
           }
           if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_NATIVE_SHA256) {
             throw 'The Native fixture library hash differs.'
@@ -78,10 +92,14 @@ jobs:
           python './build-tools/New-ObjectDeletionFixture.py' --tests './native-contracts/bindings/Native/tests' `
             --library $dll --output $fixture --geometry $geometry
           $null = New-Item -ItemType Directory './evidence' -Force
+          Copy-Item -LiteralPath './package/build-receipt.json' -Destination './evidence'
+          "$env:RHWP_PACKAGE_SHA256  rhwp-winui-native-x64.zip" | Set-Content './evidence/package.sha256' -Encoding ascii
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ObjectDeletion.ps1' `
             -AppPath $exe -Fixture $fixture -Geometry $geometry -Evidence './evidence/gui-object-deletion.json'
           $receipt = Get-Content './evidence/gui-object-deletion.json' -Raw | ConvertFrom-Json
-          if ($receipt.status -cne 'passed' -or -not $receipt.propertyDialogCanceled -or -not $receipt.cleanExit) {
+          if ($receipt.status -cne 'passed' -or $receipt.applicationSha256 -cne $exeHash -or
+              $receipt.sourceRevision -cne $env:RHWP_APP_SOURCE -or
+              -not $receipt.propertyDialogCanceled -or -not $receipt.cleanExit) {
             throw 'The object interaction receipt is incomplete.'
           }
 
