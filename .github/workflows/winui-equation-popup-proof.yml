@@ -70,7 +70,18 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
           if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
           & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyFontSizeCommandContinuity
+            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyAutomaticFontSize
+      - name: Verify pending font size before contextual Find and New
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = './candidate/Rhwp.WinUI.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
+              throw 'Downloaded formatting candidate differs from the preflight build.'
+          }
+          & './Verify-WinUI-SelectedTextColor.ps1' -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-font-size-command-continuity.json' -VerifyFontSizeCommandContinuity
       - name: Preserve the Windows equation proof
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

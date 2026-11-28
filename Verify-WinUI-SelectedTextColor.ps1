@@ -167,11 +167,11 @@ try {
     $state = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
     if ($verifySize) {
         # Keep the formatting controls and the page available for the same pointer gesture.
-        # On a small desktop, the right edge can extend beyond the visible work area.
+        # SWP_NOSENDCHANGING lets the right edge extend past a narrow desktop.
         $state.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
         $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
         if (-not [RhwpFormattingWindow]::SetWindowPos($app.MainWindowHandle, [IntPtr]::Zero,
-                $screen.Left, $screen.Top, [Math]::Max($screen.Width, 1440), $screen.Height, 0x0014)) {
+                $screen.Left, $screen.Top, [Math]::Max($screen.Width, 1440), $screen.Height, 0x0414)) {
             throw [System.ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
         }
         $window = Wait-RhwpState $app 'the paragraph is visible in the resized editor' {
@@ -312,6 +312,7 @@ try {
         1..2 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x27) } # Select 안녕.
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
         $size = Find-RhwpId $window 'FormattingFontSize'
+        $result.contextFontSizeWindow = $size.Current.BoundingRectangle.ToString()
         $size.SetFocus()
         $size.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('21')
         $null = Wait-RhwpState $app 'font-size input remains focused before right-click' {
