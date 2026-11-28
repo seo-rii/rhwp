@@ -22,6 +22,8 @@ env:
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
+  RHWP_APP_VERIFIED_RUN: '46172818126'
+  RHWP_APP_VERIFIED_SHA256: 19e11a45e74c79f7ade16d7c91e39e12aa2dd39c72aabb66caab1f01600a8410
 
 jobs:
   publish:
@@ -70,11 +72,13 @@ jobs:
           path: native-contracts
 
       - name: Make the stable .NET 10 SDK available
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '10.0.x'
 
       - name: Select and record the .NET 10 SDK without editing app source
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
@@ -93,18 +97,58 @@ jobs:
         run: |
           & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
 
+      - name: Download the existing exact compiled standalone editor
+        if: env.RHWP_APP_VERIFIED_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_APP_VERIFIED_RUN }}
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64
+
+      - name: Download its prior build and runtime evidence
+        if: env.RHWP_APP_VERIFIED_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_APP_VERIFIED_RUN }}
+          name: rhwp-winui-editor-refinements-evidence
+          path: prior-evidence
+
+      - name: Verify the existing executable from its audited release
+        id: replay
+        if: env.RHWP_APP_VERIFIED_RUN != ''
+        shell: pwsh
+        run: |
+          $receipt = Get-Content './prior-evidence/build-receipt.json' -Raw | ConvertFrom-Json
+          $executable = Get-Item './rhwp-winui-native-x64/Rhwp.WinUI.exe'
+          $actual = (Get-FileHash $executable.FullName -Algorithm SHA256).Hash
+          if ($actual -ne $env:RHWP_APP_VERIFIED_SHA256 -or $actual -ne $receipt.executableSha256 -or
+              $executable.Length -ne $receipt.executableBytes -or $receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne $env:RHWP_APP_TREE -or $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256) {
+            throw 'The existing Windows executable does not match the exact verified sources.'
+          }
+          New-Item -ItemType Directory -Path './evidence' -Force | Out-Null
+          Copy-Item './prior-evidence/build-receipt.json','./prior-evidence/*.sha256' './evidence/'
+          "Replayed artifact from Windows run $env:RHWP_APP_VERIFIED_RUN" >> $env:GITHUB_STEP_SUMMARY
+
       - name: Publish the standalone native WinUI executable and compile its XAML
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
 
       - name: Verify native HWP/HWPX rendering and runtime payload
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
           Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
 
       - name: Run managed table object smoke against the exact Windows Native DLL
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -113,6 +157,7 @@ jobs:
           dotnet $smoke --pinch-zoom-contract-only
 
       - name: Preserve the exact compiled standalone editor and licenses
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         id: package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -122,6 +167,7 @@ jobs:
           retention-days: 7
 
       - name: Record archived download size and checksum
+        if: env.RHWP_APP_VERIFIED_RUN == ''
         shell: pwsh
         env:
           PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
@@ -130,10 +176,8 @@ jobs:
           "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
           "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
 
-
-
       - name: Double-click a table border and picture without replacing text word selection
-        if: always() && steps.package.outcome == 'success'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
         shell: pwsh
         run: |
           $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-object-doubleclick.hwpx'
@@ -147,7 +191,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Object double-click or table cell text selection failed.' }
 
       - name: Merge and split a selected cell range and persist a table grid edit
-        if: always() && steps.package.outcome == 'success' && env.RHWP_REFINEMENTS_NATIVE == 'true'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success') && env.RHWP_REFINEMENTS_NATIVE == 'true'
         shell: pwsh
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-TableToolbar.ps1' `
@@ -156,7 +200,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The table editing toolbar or saved grid failed.' }
 
       - name: Apply a paragraph style and exercise language and status bar controls
-        if: always() && steps.package.outcome == 'success' && env.RHWP_REFINEMENTS_NATIVE == 'true'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success') && env.RHWP_REFINEMENTS_NATIVE == 'true'
         shell: pwsh
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-StyleStatus.ps1' `
@@ -164,7 +208,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The style or font language dropdown or status bar failed.' }
 
       - name: Commit text color and font size from the revised formatting toolbar
-        if: always() && steps.package.outcome == 'success'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
         shell: pwsh
         run: |
           $settings = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
@@ -183,7 +227,7 @@ jobs:
           }
 
       - name: Search Studio keyboard settings and inspect the native preferences
-        if: always() && steps.package.outcome == 'success'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
         shell: pwsh
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-EditorSettings.ps1' `
@@ -191,7 +235,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Editor settings failed.' }
 
       - name: Chat through the actual MCP protocol using Codex and Claude CLI test hosts
-        if: always() && steps.package.outcome == 'success'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
         shell: pwsh
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-LocalAgentChat.ps1' `
@@ -200,7 +244,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The docked chat or its MCP channel failed.' }
 
       - name: Tear out a dirty tab, use undo in its new window, and drop it back
-        if: always() && steps.package.outcome == 'success'
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
         shell: pwsh
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `

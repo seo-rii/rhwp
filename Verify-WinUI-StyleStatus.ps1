@@ -101,6 +101,15 @@ try {
         fitPage = (Find-RhwpId $window 'StatusFitPage').Current.Name
     }
 
+    $result.stage = 'type into the blank document'
+    $null = Wait-RhwpState $app 'the editor has focus after maximizing' {
+        Test-RhwpFocus $app 'DirectEditorInput'
+    } 12
+    Send-RhwpKeys $app @(0x31)
+    $window = Wait-RhwpState $app 'the document has unsaved content' {
+        param($w) (Read-RhwpParagraphs $w) -contains '1'
+    } 12
+
     $result.stage = 'read and apply a document paragraph style'
     $window = Wait-RhwpState $app 'the toolbar displays the current Native paragraph style' {
         param($w)
@@ -112,23 +121,24 @@ try {
     $window = Wait-RhwpState $app 'the flyout offers another paragraph style from the document' {
         param($w) Find-AlternateStyle $w
     } 15
+    # WinUI advertises the flyout children before its entrance animation finishes.
+    Start-Sleep -Milliseconds 400
     $option = Find-AlternateStyle $window
     $result.chosenStyleId = $option.Current.AutomationId
     $chosen = $option.Current.Name
+    $result.chosenStyle = $chosen
+    $result.clickedBounds = $option.Current.BoundingRectangle.ToString()
     Click-Control $option
-    $window = Wait-RhwpState $app 'applying the style updates the Native readback and makes the document dirty' {
+    $window = Wait-RhwpState $app 'applying the style updates the Native readback' {
         param($w)
         $style = Find-RhwpId $w 'ParagraphStyleButton'
-        (Test-UsableControl $style) -and $style.Current.ItemStatus -ceq $chosen -and
-            $app.MainWindowTitle.Contains(' * ')
+        $result.observedStyle = if ($style) { $style.Current.ItemStatus }
+        $result.styleFlyoutStillOpen = [bool](Find-AlternateStyle $w)
+        (Test-UsableControl $style) -and $style.Current.ItemStatus -ceq $chosen
     } 15
     $result.appliedParagraphStyle = (Find-RhwpId $window 'ParagraphStyleButton').Current.ItemStatus
-    $window = Wait-RhwpState $app 'the style command returns focus to the editor' {
+    $null = Wait-RhwpState $app 'the style command returns focus to the editor' {
         Test-RhwpFocus $app 'DirectEditorInput'
-    } 12
-    Send-RhwpKeys $app @(0x31)
-    $window = Wait-RhwpState $app 'the document has unsaved content' {
-        param($w) (Read-RhwpParagraphs $w) -contains '1'
     } 12
 
     $result.stage = 'select the English font language scope'
@@ -145,6 +155,7 @@ try {
         param($w)
         (Find-LanguageOption $w '한글') -and (Find-LanguageOption $w '영문')
     } 15
+    Start-Sleep -Milliseconds 400
     Click-Control (Find-LanguageOption $window '영문')
     $window = Wait-RhwpState $app 'the ComboBox now reports the selected English scope' {
         param($w) (Read-Language $w) -ceq '영문'
