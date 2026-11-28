@@ -35,7 +35,7 @@ internal sealed class PrintPreviewDialog : IDisposable
     private readonly Button next = new() { Content = "다음 쪽" };
     private readonly Grid previewArea = new()
     {
-        Height = 340,
+        Height = 280,
         Background = new SolidColorBrush(Colors.Gray) { Opacity = 0.15 },
     };
     private readonly Canvas paper = new()
@@ -92,6 +92,7 @@ internal sealed class PrintPreviewDialog : IDisposable
         AutomationProperties.SetAutomationId(previous, "PrintPreviewPreviousPage");
         AutomationProperties.SetAutomationId(next, "PrintPreviewNextPage");
         AutomationProperties.SetAutomationId(image, "PrintPreviewImage");
+        AutomationProperties.SetAutomationId(previewStatus, "PrintPreviewStatus");
         AutomationProperties.SetName(image, "인쇄할 쪽");
 
         scope.ItemsSource = new[] { "모든 쪽", $"현재 쪽 ({number}쪽)", "직접 지정" };
@@ -108,6 +109,14 @@ internal sealed class PrintPreviewDialog : IDisposable
         printerRow.Children.Add(printers);
         printerRow.Children.Add(preferences);
 
+        var rangeRow = new Grid { ColumnSpacing = 8 };
+        rangeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        rangeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        custom.MinWidth = 140;
+        Grid.SetColumn(custom, 1);
+        rangeRow.Children.Add(scope);
+        rangeRow.Children.Add(custom);
+
         var pageRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         pageRow.Children.Add(previous);
         pageRow.Children.Add(pageLabel);
@@ -115,17 +124,18 @@ internal sealed class PrintPreviewDialog : IDisposable
         var controls = new StackPanel { Spacing = 8, MinWidth = 320 };
         controls.Children.Add(printerRow);
         controls.Children.Add(printerStatus);
-        controls.Children.Add(scope);
-        controls.Children.Add(custom);
+        controls.Children.Add(rangeRow);
         controls.Children.Add(paperLabel);
         controls.Children.Add(pageRow);
         controls.Children.Add(previewArea);
-        dialog.Content = new ScrollViewer
+        var scroll = new ScrollViewer
         {
             Content = controls,
             HorizontalScrollMode = ScrollMode.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         };
+        AutomationProperties.SetAutomationId(scroll, "PrintPreviewScroll");
+        dialog.Content = scroll;
 
         printers.IsEnabled = false;
         preferences.IsEnabled = false;
