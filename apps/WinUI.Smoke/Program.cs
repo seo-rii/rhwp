@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--pinch-zoom-contract-only"])
+{
+    PinchZoomSmoke.Run();
+    return;
+}
+
 if (args is ["--local-agent-contract-only"])
 {
     await LocalAgentSmoke.RunAsync();
@@ -28,6 +34,8 @@ if (args is ["--table-object-contract-only"])
 bool testLivePdf = args.Length == 3 && args[2] == "--live-pdf";
 if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
+
+PinchZoomSmoke.Run();
 
 var dispatcher = new NativeWorkerDispatcher();
 try

@@ -60,7 +60,8 @@ public sealed partial class MainWindow
 
     private Task GoToPageAsync(PageInfo current, uint index)
     {
-        if (continuousPages is { } layout && layout.TryGet(index, out PagePlacement destination))
+        if (!PinchOwnsViewport && continuousPages is { } layout &&
+            layout.TryGet(index, out PagePlacement destination))
         {
             page = layout.Describe(current, destination);
             PageScroll.UpdateLayout();
@@ -93,6 +94,9 @@ public sealed partial class MainWindow
 
     private void ShowDocumentPoint(PagePlacement placement, double localX, double localY, double height)
     {
+        if (PinchOwnsViewport)
+            return;
+
         double x = (placement.Left + localX) * zoom;
         double y = (placement.Top + localY) * zoom;
         double left = PageScroll.HorizontalOffset;
@@ -180,7 +184,7 @@ public sealed partial class MainWindow
     {
         if (closing || renderRequest is not null || page is not PageInfo current ||
             continuousPages is not { } layout || !layout.Matches(current) ||
-            PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PageScroll.ZoomFactor != 1)
+            PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport)
             return;
 
         bool firstPaint = firstPaintDocument == current.Target.DocumentId;
@@ -298,6 +302,9 @@ public sealed partial class MainWindow
 
     private bool ApplyPageMeasurements(ContinuousPageLayout layout, IEnumerable<PageInfo> measuredPages)
     {
+        if (PinchOwnsViewport)
+            return false;
+
         bool changed = false;
         foreach (PageInfo measured in measuredPages)
             changed |= layout.Measure(measured);
@@ -329,7 +336,7 @@ public sealed partial class MainWindow
         !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
         layout.PlacementVersion == placementVersion && page is { } active &&
         active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
-        zoom == renderZoom && PageScroll.ZoomFactor == 1 && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
+        zoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
 
     private IEnumerable<PagePlacement> VisiblePages(ContinuousPageLayout layout)
     {

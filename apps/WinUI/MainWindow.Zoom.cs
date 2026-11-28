@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Windows.System;
 
@@ -11,7 +12,15 @@ public sealed partial class MainWindow
     private ZoomFitMode? zoomFitMode;
     private bool fitResizeScheduled;
     private ulong zoomRequest;
-    private bool applyingGestureZoom;
+    private readonly PinchZoomState pinchZoom = new();
+    private PinchZoomTarget? pinchZoomTarget;
+    private bool requestingPinchReset;
+    private bool discardPinchZoom;
+
+    private sealed record PinchZoomTarget(ContinuousPageLayout Layout, ulong DocumentId,
+        double Zoom, double Left, double Top);
+
+    private bool PinchOwnsViewport => pinchZoom.OwnsViewport || PageScroll.ZoomFactor != 1;
 
     private void OnZoomOutClicked(object sender, RoutedEventArgs args) => ZoomTo(zoom / 1.25);
     private void OnZoomInClicked(object sender, RoutedEventArgs args) => ZoomTo(zoom * 1.25);
@@ -28,7 +37,7 @@ public sealed partial class MainWindow
 
     private bool TryZoomFromKey(VirtualKey key)
     {
-        if (!DocumentActionsAvailable || page is null)
+        if (!DocumentActionsAvailable || page is null || PinchOwnsViewport)
             return false;
 
         double? next = key switch
@@ -45,49 +54,140 @@ public sealed partial class MainWindow
         return true;
     }
 
+    private void OnViewChanging(object? sender, ScrollViewerViewChangingEventArgs args) =>
+        ObservePinchScale(args.NextView.ZoomFactor);
+
+    private void ObservePinchScale(float factor)
+    {
+        if (!closing && pinchZoom.ObserveScale(factor))
+        {
+            zoomRequest++;
+            renderRequest?.Cancel();
+        }
+    }
+
     private bool HandleGestureZoom(bool isIntermediate)
     {
-        if (applyingGestureZoom)
-            return true;
-        float factor = PageScroll.ZoomFactor;
-        if (factor == 1)
-            return false;
-        if (isIntermediate || closing)
+        if (closing || requestingPinchReset)
             return true;
 
-        applyingGestureZoom = true;
+        float factor = PageScroll.ZoomFactor;
+        ObservePinchScale(factor);
+        switch (pinchZoom.ViewChanged(factor, isIntermediate))
+        {
+            case PinchZoomAction.Scroll:
+                discardPinchZoom = false;
+                return false;
+            case PinchZoomAction.Reset:
+                QueuePinchZoomReset();
+                break;
+            case PinchZoomAction.Apply:
+                double left = PageScroll.HorizontalOffset;
+                double top = PageScroll.VerticalOffset;
+                DispatcherQueue.TryEnqueue(() => ApplyPinchZoom(left, top));
+                break;
+        }
+        return true;
+    }
+
+    private void QueuePinchZoomReset(bool retry = true)
+    {
+        ulong settlement = pinchZoom.Settlement;
+        DispatcherQueue.TryEnqueue(() => ResetPinchZoom(settlement, retry));
+    }
+
+    private void ResetPinchZoom(ulong settlement, bool retry)
+    {
+        if (closing || !pinchZoom.BeginReset(settlement))
+            return;
+
+        float factor = PageScroll.ZoomFactor;
+        if (!discardPinchZoom && factor != 1 && page is { } current &&
+            continuousPages is { } layout && layout.Matches(current))
+        {
+            var result = PinchZoomState.Fold(zoom, factor, MinZoom, MaxZoom,
+                PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
+            pinchZoomTarget = new(layout, current.Target.DocumentId, result.Zoom, result.Left, result.Top);
+        }
+
+        // WinUI can report the native reset later. Keep the existing extent until then,
+        // and preserve the panned offsets before resetting can clamp them.
+        bool accepted = true;
+        requestingPinchReset = true;
         try
         {
-            if (page is not { } current || continuousPages is not { } layout || !layout.Matches(current))
-            {
-                PageScroll.ChangeView(null, null, 1, true);
-                return true;
-            }
-
-            // WinUI scales the current visual during the pinch. Fold its scale into
-            // the document's zoom at the end so Skia redraws crisp pixels at that scale.
-            double transient = zoom * factor;
-            double next = Math.Clamp(transient, Math.Min(MinZoom, zoom), MaxZoom);
-            double ratio = next / transient;
-            double left = PageScroll.HorizontalOffset * ratio;
-            double top = PageScroll.VerticalOffset * ratio;
-            zoomRequest++;
-            zoomFitMode = null;
-            renderRequest?.Cancel();
-            zoom = next;
-            UpdatePageExtent(layout);
-            PageScroll.UpdateLayout();
-            PageScroll.ChangeView(left, top, 1, true);
-            UpdateViewportPage();
-            RefreshViewportOverlays(page);
-            RefreshButtons();
-            QueueRender();
-            return true;
+            if (factor != 1)
+                accepted = PageScroll.ChangeView(pinchZoomTarget?.Left, pinchZoomTarget?.Top, 1, true);
         }
         finally
         {
-            applyingGestureZoom = false;
+            requestingPinchReset = false;
         }
+
+        float applied = PageScroll.ZoomFactor;
+        if (pinchZoom.ResetObserved(applied) == PinchZoomAction.Apply)
+            ApplyPinchZoom(PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
+        else if (!accepted)
+        {
+            pinchZoomTarget = null;
+            pinchZoom.RetryLater();
+            if (retry && pinchZoom.ViewChanged(applied, intermediate: false) == PinchZoomAction.Reset)
+                QueuePinchZoomReset(retry: false);
+        }
+    }
+
+    private void ApplyPinchZoom(double resetLeft, double resetTop)
+    {
+        if (closing)
+            return;
+
+        PinchZoomTarget? target = pinchZoomTarget;
+        pinchZoomTarget = null;
+        if (PageScroll.ZoomFactor != 1)
+        {
+            // A new native gesture started before the deferred commit could run.
+            pinchZoom.RetryLater();
+            return;
+        }
+
+        try
+        {
+            if (target is not null && page?.Target.DocumentId == target.DocumentId &&
+                ReferenceEquals(continuousPages, target.Layout))
+            {
+                double left = target.Left + (PageScroll.HorizontalOffset - resetLeft);
+                double top = target.Top + (PageScroll.VerticalOffset - resetTop);
+                zoomFitMode = null;
+                zoom = target.Zoom;
+                UpdatePageExtent(target.Layout);
+                PageScroll.UpdateLayout();
+                PageScroll.ChangeView(Math.Max(0, left), Math.Max(0, top), null, true);
+            }
+            UpdateNativeZoomLimits();
+        }
+        finally
+        {
+            discardPinchZoom = false;
+            pinchZoom.Release();
+        }
+
+        UpdateViewportPage();
+        RefreshViewportOverlays(page);
+        RefreshButtons();
+        QueueRender();
+    }
+
+    private void DiscardPendingPinchZoom()
+    {
+        pinchZoomTarget = null;
+        discardPinchZoom = PinchOwnsViewport;
+    }
+
+    private void UpdateNativeZoomLimits()
+    {
+        // Keep the native transform within the document limits throughout the gesture.
+        PageScroll.MinZoomFactor = (float)(Math.Min(MinZoom, zoom) / zoom);
+        PageScroll.MaxZoomFactor = (float)(MaxZoom / zoom);
     }
 
     private async void OnFitWidthClicked(object sender, RoutedEventArgs args)
@@ -104,7 +204,8 @@ public sealed partial class MainWindow
 
     private void ZoomTo(double value)
     {
-        if (!DocumentActionsAvailable || page is not PageInfo current || continuousPages is not { } layout)
+        if (!DocumentActionsAvailable || PinchOwnsViewport || page is not PageInfo current ||
+            continuousPages is not { } layout)
             return;
 
         zoomRequest++;
@@ -114,14 +215,15 @@ public sealed partial class MainWindow
 
     private async Task FitZoomAsync(ZoomFitMode mode, bool userInitiated)
     {
-        if (closing || page is not PageInfo current || continuousPages is not { } layout)
+        if (closing || PinchOwnsViewport || page is not PageInfo current || continuousPages is not { } layout)
             return;
 
         ulong request = userInitiated ? ++zoomRequest : zoomRequest;
         try
         {
             PagePlacement? placement = await EnsurePagePlacementAsync(current, current.Page, CancellationToken.None);
-            if (closing || request != zoomRequest || (userInitiated ? !DocumentActionsAvailable : zoomFitMode != mode) ||
+            if (closing || PinchOwnsViewport || request != zoomRequest ||
+                (userInitiated ? !DocumentActionsAvailable : zoomFitMode != mode) ||
                 placement is not { } sheet || !ReferenceEquals(continuousPages, layout) ||
                 page is not { } active || active.Target != current.Target || active.Page != current.Page ||
                 active.FontGeneration != current.FontGeneration ||
@@ -157,6 +259,7 @@ public sealed partial class MainWindow
         {
             renderRequest?.Cancel();
             zoom = nextZoom;
+            UpdateNativeZoomLimits();
             UpdatePageExtent(layout);
             RefreshViewportOverlays(current);
             PageScroll.UpdateLayout();
@@ -180,7 +283,7 @@ public sealed partial class MainWindow
     private void OnViewportSizeChanged(object sender, SizeChangedEventArgs args)
     {
         QueueRender();
-        if (zoomFitMode is null || fitResizeScheduled)
+        if (zoomFitMode is null || fitResizeScheduled || PinchOwnsViewport)
             return;
 
         // SizeChanged runs during layout. Read the actual viewport after that pass.

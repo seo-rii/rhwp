@@ -248,6 +248,8 @@ public sealed partial class MainWindow : Window
             {
                 zoom = 1;
                 zoomFitMode = null;
+                if (!PinchOwnsViewport)
+                    UpdateNativeZoomLimits();
                 editorInfo = null;
                 InvalidateSearchResults();
             }
@@ -263,7 +265,8 @@ public sealed partial class MainWindow : Window
             {
                 firstPaintDocument = result.Target.DocumentId;
                 SetPageSize(result);
-                PageScroll.ChangeView(0, 0, null, true);
+                if (!PinchOwnsViewport)
+                    PageScroll.ChangeView(0, 0, null, true);
                 StatusText.Text = RenderingStatus;
                 QueueRender(priorityPage: result.Page);
             }
@@ -308,6 +311,8 @@ public sealed partial class MainWindow : Window
             fileName = name;
             zoom = priorZoom;
             zoomFitMode = priorFitMode;
+            if (!PinchOwnsViewport)
+                UpdateNativeZoomLimits();
             SetPageSize(restored);
             UpdateTitle();
             QueueRender();
@@ -321,6 +326,7 @@ public sealed partial class MainWindow : Window
 
     private void ClearPage()
     {
+        DiscardPendingPinchZoom();
         DismissDirectEditor();
         page = null;
         UpdateAutomationDocument(null);

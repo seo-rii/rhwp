@@ -373,11 +373,11 @@
 
         <Grid Grid.Row="2" Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
             <ScrollViewer x:Name="PageScroll" Margin="16,12,16,0" AllowDrop="True"
-                          ZoomMode="Enabled" MinZoomFactor="0.125" MaxZoomFactor="8" IsZoomChainingEnabled="False"
+                          ZoomMode="Enabled" MinZoomFactor="0.5" MaxZoomFactor="4" IsZoomChainingEnabled="False"
                           HorizontalContentAlignment="Center" VerticalContentAlignment="Top"
                           HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled"
                           VerticalScrollBarVisibility="Auto" VerticalScrollMode="Enabled"
-                          SizeChanged="OnViewportSizeChanged" ViewChanged="OnViewChanged"
+                          SizeChanged="OnViewportSizeChanged" ViewChanging="OnViewChanging" ViewChanged="OnViewChanged"
                           AutomationProperties.AutomationId="DocumentViewport">
                 <local:DocumentCanvas x:Name="PageCanvas" HorizontalAlignment="Center" VerticalAlignment="Top"
                                       Width="0" Height="0" IsTabStop="True" AllowDrop="True" KeyDown="OnPageEditKeyDown"

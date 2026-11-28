@@ -154,8 +154,8 @@ public sealed partial class MainWindow
     {
         current = null!;
         location = default;
-        if (page is not { PageCount: > 0 } active || PageScroll.ZoomFactor != 1 || HasActiveComposition || !CanQueueDirectEdit ||
-            continuousPages is not { } layout || !layout.Matches(active))
+        if (page is not { PageCount: > 0 } active || PinchOwnsViewport || HasActiveComposition ||
+            !CanQueueDirectEdit || continuousPages is not { } layout || !layout.Matches(active))
             return false;
 
         double x = point.X / zoom;
