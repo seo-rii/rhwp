@@ -1,0 +1,228 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $AppPath,
+    [Parameter(Mandatory)][string] $BlankHwpx,
+    [string] $TableFixture,
+    [Parameter(Mandatory)][string] $Evidence
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class RhwpDragMouse
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+
+    public static void Move(int x, int y)
+    {
+        if (!SetCursorPos(x, y)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public static void Begin() { mouse_event(2, 0, 0, 0, UIntPtr.Zero); }
+    public static void End() { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+}
+'@
+
+function New-DragFixture([string] $source, [string] $destination, [scriptblock] $editSection) {
+    Copy-Item -LiteralPath $source -Destination $destination
+    $archive = [IO.Compression.ZipFile]::Open($destination, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $entry = $archive.GetEntry('Contents/section0.xml')
+        $reader = [IO.StreamReader]::new($entry.Open())
+        try { [xml] $section = $reader.ReadToEnd() }
+        finally { $reader.Dispose() }
+        & $editSection $section
+        $entry.Delete()
+        $stream = $archive.CreateEntry('Contents/section0.xml').Open()
+        try { $section.Save($stream) }
+        finally { $stream.Dispose() }
+    }
+    finally { $archive.Dispose() }
+}
+
+function Read-DragViewport($window) {
+    $element = Find-RhwpId $window 'DocumentViewport'
+    $scroll = $null
+    if (-not $element -or -not $element.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern,
+            [ref] $scroll)) { return }
+    $state = $scroll.Current
+    $rect = $element.Current.BoundingRectangle
+    if (-not $state.VerticallyScrollable -or $state.VerticalViewSize -le 0 -or $rect.Height -le 0) { return }
+    $top = $rect.Height * ($state.VerticalScrollPercent / 100) * (100 / $state.VerticalViewSize - 1)
+    [PSCustomObject] @{ top = [Math]::Round($top, 2); rect = $rect }
+}
+
+function Read-Markers($window, [string] $namePattern) {
+    $canvas = Find-RhwpId $window 'DocumentCanvas'
+    $viewport = Read-DragViewport $window
+    if (-not $canvas -or -not $viewport) { return }
+    foreach ($paragraph in Find-RhwpClass $canvas 'DocumentParagraph') {
+        if ($paragraph.Current.IsOffscreen -or $paragraph.Current.Name -notmatch $namePattern) { continue }
+        $id = [int] $Matches[1]
+        $rect = [System.Windows.Rect]::Intersect($viewport.rect, $paragraph.Current.BoundingRectangle)
+        if ($rect.IsEmpty -or $rect.Width -lt 8 -or $rect.Height -lt 8) { continue }
+        [PSCustomObject] @{ id = $id; x = [int] ($rect.Left + $rect.Width / 2); y = [int] ($rect.Top + $rect.Height / 2) }
+    }
+}
+
+function Get-EditorWindow {
+    return [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+}
+
+function Invoke-HeldDrag($start, [ValidateSet('down','up')][string] $direction, [double] $distance) {
+    Set-RhwpForeground $app
+    $initial = Read-DragViewport (Get-EditorWindow)
+    $sign = if ($direction -eq 'down') { 1 } else { -1 }
+    $screen = [Windows.Forms.SystemInformation]::VirtualScreen
+    $outsideY = if ($sign -gt 0) { [Math]::Min($initial.rect.Bottom + 75, $screen.Bottom - 5) }
+        else { [Math]::Max($initial.rect.Top - 75, $screen.Top + 5) }
+    if (($sign -gt 0 -and $outsideY -le $initial.rect.Bottom) -or
+        ($sign -lt 0 -and $outsideY -ge $initial.rect.Top)) { throw 'The viewport has no reachable exterior edge.' }
+
+    # The preliminary click verifies the pointer coordinates belong to the app.
+    # Move away from that click so a double click does not select a whole word.
+    [RhwpAcceptanceInput]::Click($start.x, $start.y, $app.Id)
+    Start-Sleep -Milliseconds 550
+    [RhwpDragMouse]::Move($start.x, $start.y)
+    [RhwpDragMouse]::Begin()
+    try {
+        Start-Sleep -Milliseconds 220
+        [RhwpDragMouse]::Move($start.x, [int] $outsideY)
+        $null = Wait-RhwpState $app "stationary held mouse autoscrolls $direction" {
+            param($w)
+            Assert-RhwpForeground $app
+            $view = Read-DragViewport $w
+            $view -and ($view.top - $initial.top) * $sign -ge $distance
+        } 10
+        $whileHeld = Read-DragViewport (Get-EditorWindow)
+    }
+    finally { [RhwpDragMouse]::End() }
+
+    Start-Sleep -Milliseconds 275
+    $after = Read-DragViewport (Get-EditorWindow)
+    Start-Sleep -Milliseconds 500
+    $settled = Read-DragViewport (Get-EditorWindow)
+    if ([Math]::Abs($settled.top - $after.top) -gt 2) { throw "The viewport still moved after the $direction mouse release." }
+    return [PSCustomObject] @{ before = $initial.top; held = $whileHeld.top; released = $settled.top; stopped = $true }
+}
+
+function Read-CopiedMarkers {
+    [Windows.Forms.Clipboard]::Clear()
+    Send-RhwpKeys $app @(0x11, 0x43)
+    $deadline = [DateTime]::UtcNow.AddSeconds(6)
+    do {
+        $text = [Windows.Forms.Clipboard]::GetText()
+        if ($text) {
+            return @([regex]::Matches($text, 'DRAG-([0-9]+)') | ForEach-Object { [int] $_.Groups[1].Value })
+        }
+        Start-Sleep -Milliseconds 125
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Ctrl+C did not copy the held-drag document selection.'
+}
+
+$proof = [ordered] @{ status = 'failed'; source = $env:RHWP_APP_SOURCE }
+$exe = (Resolve-Path -LiteralPath $AppPath).Path
+$proof.sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
+$app = $null
+$scratch = $null
+$clipboard = $null
+$clipboardRead = $false
+try {
+    $clipboard = [Windows.Forms.Clipboard]::GetDataObject()
+    $clipboardRead = $true
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-drag-scroll-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $scratch
+    $textFixture = Join-Path $scratch 'drag-text.hwpx'
+    New-DragFixture (Resolve-Path -LiteralPath $BlankHwpx).Path $textFixture {
+        param($section)
+        $root = $section.DocumentElement
+        $first = $root.FirstChild
+        $namespace = $first.NamespaceURI
+        $first.SelectSingleNode("*[local-name()='run']/*[local-name()='t']").InnerText = 'DRAG-001'
+        [void] $first.RemoveChild($first.SelectSingleNode("*[local-name()='linesegarray']"))
+        for ($id = 2; $id -le 90; $id++) {
+            $paragraph = $first.CloneNode($false)
+            $paragraph.SetAttribute('id', (3121190097 + $id).ToString())
+            $run = $section.CreateElement('hp', 'run', $namespace)
+            $run.SetAttribute('charPrIDRef', '0')
+            $text = $section.CreateElement('hp', 't', $namespace)
+            $text.InnerText = ('DRAG-{0:000}' -f $id)
+            [void] $run.AppendChild($text)
+            [void] $paragraph.AppendChild($run)
+            [void] $root.AppendChild($paragraph)
+        }
+    }
+    $app = Start-RhwpProbe $exe $textFixture
+    $window = Wait-RhwpState $app 'text fixture has several visible markers' {
+        param($w) @(Read-Markers $w '^DRAG-(\d+)$').Count -ge 5
+    } 45
+    $markers = @(Read-Markers $window '^DRAG-(\d+)$' | Sort-Object id)
+    $first = $markers[0]
+    $lastBefore = $markers[-1].id
+    $proof.down = Invoke-HeldDrag $first 'down' 590
+    $proof.downCopiedRows = @(Read-CopiedMarkers)
+    if (-not ($proof.downCopiedRows | Where-Object { $_ -gt $lastBefore })) {
+        throw 'The downward selection never reached a row that started outside the viewport.'
+    }
+
+    $window = Wait-RhwpState $app 'scrolled fixture exposes visible text for upward selection' {
+        param($w) @(Read-Markers $w '^DRAG-(\d+)$').Count -ge 3
+    } 15
+    $markers = @(Read-Markers $window '^DRAG-(\d+)$' | Sort-Object id)
+    $firstBefore = $markers[0].id
+    $proof.up = Invoke-HeldDrag $markers[-1] 'up' 240
+    $proof.upCopiedRows = @(Read-CopiedMarkers)
+    if (-not ($proof.upCopiedRows | Where-Object { $_ -lt $firstBefore })) {
+        throw 'The upward selection never reached a row that started outside the viewport.'
+    }
+
+    if ($TableFixture) {
+        if (-not (Stop-RhwpProbe $app)) { throw 'The text editor did not close cleanly.' }
+        $app = $null
+        $table = Join-Path $scratch 'drag-tall-table.hwpx'
+        New-DragFixture (Resolve-Path -LiteralPath $TableFixture).Path $table {
+            param($section)
+            $grid = $section.SelectSingleNode("//*[local-name()='tbl']")
+            $grid.SelectSingleNode("*[local-name()='sz']").SetAttribute('height', '66000')
+            foreach ($size in $grid.SelectNodes(".//*[local-name()='cellSz']")) { $size.SetAttribute('height', '22000') }
+            foreach ($layout in $section.SelectNodes("//*[local-name()='linesegarray']")) { [void] $layout.ParentNode.RemoveChild($layout) }
+        }
+        $app = Start-RhwpProbe $exe $table
+        $window = Wait-RhwpState $app 'tall table first cell is visible' {
+            param($w) @(Read-Markers $w '^(1)$').Count -eq 1
+        } 45
+        $start = Read-Markers $window '^(1)$'
+        $proof.tableDown = Invoke-HeldDrag $start 'down' 200
+        $window = Wait-RhwpState $app 'held table drag selects several cells' {
+            param($w)
+            $status = Find-RhwpId $w 'DocumentStatus'
+            $status -and $status.Current.Name -match '셀 ([2-9]|[1-9][0-9]+)개 선택됨'
+        } 12
+        $proof.tableSelection = (Find-RhwpId $window 'DocumentStatus').Current.Name
+    }
+    $proof.status = 'passed'
+}
+catch {
+    $proof.error = $_.Exception.Message
+    throw
+}
+finally {
+    Write-RhwpEvidence $Evidence $proof
+    if ($app) { $null = Stop-RhwpProbe $app }
+    if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    if ($clipboardRead) {
+        if ($clipboard) { [Windows.Forms.Clipboard]::SetDataObject($clipboard, $true) }
+        else { [Windows.Forms.Clipboard]::Clear() }
+    }
+}
