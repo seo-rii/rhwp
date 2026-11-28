@@ -172,14 +172,10 @@ internal sealed class EquationDialog
             args.Cancel = result is null;
         };
         var confirm = new KeyboardAccelerator { Key = VirtualKey.Enter, Modifiers = VirtualKeyModifiers.Control };
-        confirm.Invoked += (sender, args) =>
+        confirm.Invoked += (_, args) =>
         {
             args.Handled = true;
-            if (!composing && ReadInput(out _) is { } equation)
-            {
-                result = equation;
-                dialog.Hide();
-            }
+            ConfirmFromKeyboard();
         };
         dialog.KeyboardAccelerators.Add(confirm);
 
@@ -355,9 +351,19 @@ internal sealed class EquationDialog
 
     private void OnScriptKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (composing || suggestions.Visibility != Visibility.Visible ||
-            InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down) ||
-            InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down))
+        if (composing)
+            return;
+
+        bool control = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
+        bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+        // The multiline TextBox can consume Enter before the dialog accelerator.
+        if (control && !shift && args.Key == VirtualKey.Enter)
+        {
+            args.Handled = true;
+            ConfirmFromKeyboard();
+            return;
+        }
+        if (control || shift || suggestions.Visibility != Visibility.Visible)
             return;
 
         switch (args.Key)
@@ -380,6 +386,15 @@ internal sealed class EquationDialog
                 return;
         }
         args.Handled = true;
+    }
+
+    private void ConfirmFromKeyboard()
+    {
+        if (active && !composing && ReadInput(out _) is { } equation)
+        {
+            result = equation;
+            dialog.Hide();
+        }
     }
 
     private bool Complete(EquationTemplate item) => CommandPrefix() is { } prefix &&
