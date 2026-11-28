@@ -14,7 +14,7 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
-    private const uint MaxPdfPreviewPixels = 1536;
+    private const int MaxPdfPreviewPixels = 1536;
     private const uint MaxPdfRasterPixels = 8192;
     private const ulong MaxPdfPreviewImageBytes = 12 * 1024 * 1024;
     private LivePdfLimits? pdfLimits;
