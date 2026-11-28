@@ -57,6 +57,11 @@
                     <MenuFlyoutItem Text="열기" Icon="OpenFile" Click="OnOpenClicked"
                                     IsEnabled="{x:Bind OpenButton.IsEnabled, Mode=OneWay}"
                                     KeyboardAcceleratorTextOverride="Ctrl+O" />
+                    <MenuFlyoutSubItem x:Name="RecentDocumentsMenu" Text="최근 문서" IsEnabled="False"
+                                       Loaded="OnRecentDocumentsMenuLoaded" AutomationProperties.AutomationId="RecentDocumentsMenu">
+                        <MenuFlyoutItem Text="최근 문서 없음" IsEnabled="False"
+                                        AutomationProperties.AutomationId="RecentDocumentsEmpty" />
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="저장" Icon="Save" Click="OnSaveClicked"
                                     IsEnabled="{x:Bind SaveButton.IsEnabled, Mode=OneWay}"
