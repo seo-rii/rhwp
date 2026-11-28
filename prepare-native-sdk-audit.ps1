@@ -29,6 +29,8 @@ $receiptPath = Join-Path $baseline 'build-receipt.json'
 $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json -AsHashtable
 $exe = Join-Path $baseline $receipt.executable
 if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or $receipt.sourceTree -ne $env:RHWP_SKIA_TREE -or
+    $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or $receipt.managedNativeSmoke -ne 'passed' -or
+    $receipt.renderedAndExposedThroughUIA.Count -ne 2 -or
     (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $receipt.executableSha256) {
     throw 'The prior executable did not match the trusted GitHub build receipt.'
 }
