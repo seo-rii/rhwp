@@ -25,8 +25,9 @@ public partial class App : Application
 
         MainWindow current = window ??= new MainWindow();
         current.Activate();
-        await current.WaitForWindowLoadedAsync();
-        if (await current.RestoreRecoveryAtStartupAsync())
+        DocumentEditor editor = current.Editor;
+        await editor.WaitForLoadedAsync();
+        if (await editor.RestoreRecoveryAtStartupAsync())
             return;
 
         var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
@@ -34,8 +35,8 @@ public partial class App : Application
             ? FileActivation.FirstDocumentPath(files.Files.OfType<StorageFile>().Select(file => file.Path))
             : FileActivation.FirstDocumentPath(commandLine.Skip(1));
         if (path is not null)
-            await current.OpenFileAsync(path);
+            await editor.OpenFileAsync(path);
         else
-            await current.OpenNewDocumentAtStartupAsync();
+            await editor.OpenNewDocumentAtStartupAsync();
     }
 }
