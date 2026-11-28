@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
-using Windows.Graphics.Imaging;
 
 namespace Rhwp.WinUI;
 
@@ -262,15 +261,7 @@ public sealed partial class MainWindow
                     !IsFrameUseful(measured, placement, viewport, deviceScale))
                     continue;
 
-                using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(frame.Bgra.AsBuffer(), BitmapPixelFormat.Bgra8,
-                    frame.PixelWidth, frame.PixelHeight, BitmapAlphaMode.Premultiplied);
-                var source = new SoftwareBitmapSource();
-                await source.SetBitmapAsync(bitmap);
-                if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request) ||
-                    !IsFrameUseful(measured, placement, viewport, deviceScale))
-                    continue;
-
-                surface.Commit(measured, viewport, renderZoom, deviceScale, frame, source);
+                surface.Commit(measured, viewport, renderZoom, deviceScale, frame);
                 ArrangePage(surface, placement);
                 CompleteFirstPaint(current.Target.DocumentId);
                 if (pdfCancellation is null && StatusText.Text == RenderingStatus)
@@ -438,14 +429,22 @@ public sealed partial class MainWindow
                 bounds.Bottom >= region.Y + region.Height - tolerance;
         }
 
-        public void Commit(PageInfo page, PageViewport viewport, double zoom, double deviceScale, PageFrame frame,
-            ImageSource source)
+        public void Commit(PageInfo page, PageViewport viewport, double zoom, double deviceScale, PageFrame frame)
         {
+            WriteableBitmap? previous = Raster.Source as WriteableBitmap;
+            WriteableBitmap bitmap = previous is not null && previous.PixelWidth == frame.PixelWidth &&
+                previous.PixelHeight == frame.PixelHeight
+                ? previous : new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);
+            using (Stream pixels = bitmap.PixelBuffer.AsStream())
+                pixels.Write(frame.Bgra, 0, frame.Bgra.Length);
+            bitmap.Invalidate();
+            if (!ReferenceEquals(bitmap, previous))
+                Raster.Source = bitmap;
+
             double scale = frame.DeviceScale * zoom;
             RenderedBounds = new Rect(frame.OriginX / scale, frame.OriginY / scale,
                 frame.PixelWidth / scale, frame.PixelHeight / scale);
             stamp = (page.Target, page.FontGeneration, zoom, deviceScale, viewport.Scale);
-            Raster.Source = source;
         }
     }
 }
