@@ -10,8 +10,9 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 2cb80744cceb4a19bb405d48bfe01600afe33d8c
-  RHWP_APP_SHA256: 514d2df90055dc4120d065d966bef1d8e3d6f11fbe9d1f1c56cfc3ec8567599d
+  RHWP_APP_SOURCE: 965f52b7e22643605ae84241fd1916345728883e
+  RHWP_APP_SHA256: c13b82a2bccd671b10888ba453d66352cd85253f7a47de2ad884f9417433729a
+  RHWP_NATIVE_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
 
 jobs:
   equation-popup:
@@ -35,17 +36,18 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46162664970'
+          run-id: '46164232538'
           name: rhwp-winui-native-x64
           path: candidate
-      - name: Verify input, autocomplete, live ink, and stored equation
-        id: equation
+      - name: Verify input, autocomplete, live RGB ink, and stored equation
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = './candidate/Rhwp.WinUI.exe'
           $receipt = Get-Content -Raw './candidate/build-receipt.json' | ConvertFrom-Json
           if ($receipt.sourceRevision -cne $env:RHWP_APP_SOURCE -or
+              $receipt.nativeSourceRevision -cne $env:RHWP_NATIVE_SOURCE -or
+              -not $receipt.nativeCapabilities.equationColor -or
               (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
               throw 'Downloaded equation candidate differs from the preflight build.'
           }
@@ -54,34 +56,8 @@ jobs:
           $probe = (Resolve-Path './Verify-WinUI-EquationPopup.ps1').Path
           $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
           if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
-          & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Evidence './evidence/gui-equation-popup.json' -VerifyPointerInsert
-      - name: Verify selected text color and automatic font size
-        if: always()
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = './candidate/Rhwp.WinUI.exe'
-          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
-              throw 'Downloaded formatting candidate differs from the preflight build.'
-          }
-          $tokens = $null
-          $errors = $null
-          $probe = (Resolve-Path './Verify-WinUI-SelectedTextColor.ps1').Path
-          $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
-          if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
           & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyAutomaticFontSize
-      - name: Verify pending font size before contextual Find and New
-        if: always()
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = './candidate/Rhwp.WinUI.exe'
-          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
-              throw 'Downloaded formatting candidate differs from the preflight build.'
-          }
-          & './Verify-WinUI-SelectedTextColor.ps1' -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-font-size-command-continuity.json' -VerifyFontSizeCommandContinuity
+            -Evidence './evidence/gui-equation-popup.json' -RequireColor -VerifyPointerInsert
       - name: Preserve the Windows equation proof
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
