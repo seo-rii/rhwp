@@ -1,0 +1,74 @@
+name: Preflight the WinUI object deletion fixture
+
+on:
+  push:
+    branches:
+      - task/8701-object-deletion-fixture-windows
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_NATIVE_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
+  RHWP_NATIVE_SHA256: 239524c833bede3768da81984dbd213422b67a8d724c9789acac465d7808ea1f
+
+jobs:
+  fixture:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out the two fixture probes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /New-ObjectDeletionFixture.py
+            /Verify-ObjectDeletionFixture.py
+          path: build-tools
+
+      - name: Check out the corresponding Native Python contracts and wrappers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_NATIVE_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /bindings/Native/tests/
+            /bindings/Native/examples/
+          path: native-source
+
+      - name: Download the already accepted Windows Native DLL
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46157648893
+          name: rhwp-native-cell-feature-windows-x64
+          path: native
+
+      - name: Generate, reopen, and verify the object fixture
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONUTF8 = '1'
+          $matches = @(Get-ChildItem './native' -Recurse -Filter rhwp_native_ffi.dll -File)
+          if ($matches.Count -ne 1) { throw 'The artifact DLL is ambiguous or unavailable.' }
+          $dll = $matches[0].FullName
+          $actual = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne $env:RHWP_NATIVE_SHA256) { throw 'Native DLL hash differs.' }
+          $null = New-Item -ItemType Directory './evidence' -Force
+          $tests = './native-source/bindings/Native/tests'
+          $fixture = './evidence/deletion-fixture.hwpx'
+          $geometry = './evidence/deletion-geometry.json'
+          python './build-tools/New-ObjectDeletionFixture.py' --tests $tests --library $dll --output $fixture --geometry $geometry
+          python './build-tools/Verify-ObjectDeletionFixture.py' --tests $tests --library $dll --fixture $fixture --geometry $geometry --evidence './evidence/reopen-verification.json'
+
+      - name: Save the verified fixture
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-object-deletion-fixture-evidence
+          path: evidence/
+          if-no-files-found: warn
