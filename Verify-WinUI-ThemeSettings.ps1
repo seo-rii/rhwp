@@ -13,29 +13,37 @@ function Invoke-NativeControl($control) {
     $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
-function Open-Settings {
+function Open-PropertyWindow([string] $menuId, [string] $commandId, [string] $title, [string] $fieldId) {
     Set-RhwpForeground $app
     $owner = $app.MainWindowHandle
-    $window = [System.Windows.Automation.AutomationElement]::FromHandle($owner)
-    $menu = Find-RhwpId $window 'FileMenu'
+    $window = Wait-RhwpState $app "visible $menuId menu" {
+        param($w)
+        $menu = Find-RhwpId $w $menuId
+        $menu -and -not $menu.Current.IsOffscreen
+    } 12
+    $menu = Find-RhwpId $window $menuId
     $bounds = $menu.Current.BoundingRectangle
     [RhwpAcceptanceInput]::Click([int] ($bounds.Left + $bounds.Width / 2),
         [int] ($bounds.Top + $bounds.Height / 2), $app.Id)
-    $window = Wait-RhwpState $app 'Settings is present in the File menu' { param($w) Find-RhwpId $w 'EditorSettings' }
-    Invoke-NativeControl (Find-RhwpId $window 'EditorSettings')
+    $window = Wait-RhwpState $app "enabled $commandId command" {
+        param($w)
+        $command = Find-RhwpId $w $commandId
+        $command -and $command.Current.IsEnabled
+    } 12
+    Invoke-NativeControl (Find-RhwpId $window $commandId)
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
         $app.Refresh()
-        if ($app.HasExited) { throw "Editor exited with code $($app.ExitCode) while opening Settings." }
+        if ($app.HasExited) { throw "Editor exited with code $($app.ExitCode) while opening $title." }
         $handle = [RhwpAcceptanceInput]::GetForegroundWindow()
         if ($handle -ne [IntPtr]::Zero -and $handle -ne $owner) {
             $element = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
-            if ($element.Current.ProcessId -eq $app.Id -and $element.Current.Name -ceq '설정' -and
-                (Find-RhwpId $element 'EditorTheme')) { return $element }
+            if ($element.Current.ProcessId -eq $app.Id -and $element.Current.Name -ceq $title -and
+                (Find-RhwpId $element $fieldId)) { return $element }
         }
         Start-Sleep -Milliseconds 125
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw 'The owned Settings window did not appear.'
+    throw "The owned $title window did not appear."
 }
 
 function Select-Theme($combo, [string] $name) {
@@ -69,12 +77,7 @@ function Wait-DocumentFocus([string] $stage) {
     } 25
 }
 
-function Read-WorkspaceColor($window) {
-    $bounds = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
-    # The page viewport has a 16-DIP margin. The surrounding workspace uses
-    # a theme resource and lies outside the rendered white document surface.
-    $x = [int] ($bounds.Left - 8)
-    $y = [int] ($bounds.Top + 36)
+function Read-Color([int] $x, [int] $y) {
     $sample = [Drawing.Bitmap]::new(1, 1)
     try {
         $graphics = [Drawing.Graphics]::FromImage($sample)
@@ -84,9 +87,38 @@ function Read-WorkspaceColor($window) {
         [PSCustomObject] @{
             hex = ('#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B)
             brightness = [Math]::Round($color.GetBrightness(), 4)
+            x = $x
+            y = $y
         }
     }
     finally { $sample.Dispose() }
+}
+
+function Read-WorkspaceColor($window) {
+    $bounds = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
+    # The page viewport has a 16-DIP margin. Sample the themed workspace
+    # outside the rendered white document surface.
+    return Read-Color ([int] ($bounds.Left - 8)) ([int] ($bounds.Top + 36))
+}
+
+function Read-PageSetupColors {
+    $dialog = Open-PropertyWindow 'PageMenu' 'PageSetup' '쪽 설정' 'PaperPreset'
+    Start-Sleep -Milliseconds 550
+    $preset = (Find-RhwpId $dialog 'PaperPreset').Current.BoundingRectangle
+    if ($preset.IsEmpty -or $preset.Height -le 0) { throw 'Page Setup paper preset has no rendered bounds.' }
+    # The field container has a 20-DIP margin. Sample the actual dialog fill
+    # beside a field, away from text and the translucent title bar.
+    $content = Read-Color ([int] ($preset.Left - 8)) ([int] ($preset.Top + $preset.Height / 2))
+    $title = Find-RhwpId $dialog 'PropertyTitleBar'
+    $header = if ($title -and -not $title.Current.IsOffscreen) {
+        $r = $title.Current.BoundingRectangle
+        Read-Color ([int] ($r.Left + $r.Width / 2)) ([int] ($r.Top + $r.Height / 2))
+    }
+    Invoke-NativeControl (Find-RhwpId $dialog 'PropertyClose')
+    $null = Wait-RhwpState $app 'Page Setup closes and returns to the owner' {
+        [RhwpAcceptanceInput]::GetForegroundWindow() -eq $app.MainWindowHandle
+    } 12
+    return [PSCustomObject] @{ content = $content; header = $header }
 }
 
 $proof = [ordered] @{
@@ -114,11 +146,12 @@ try {
     $proof.initialPid = $app.Id
     $window = Wait-DocumentFocus 'initial editable blank document'
     $proof.systemBefore = Read-WorkspaceColor $window
+    $proof.systemPageSetupBefore = Read-PageSetupColors
     $previousTheme = $themes[2].title
 
     foreach ($theme in $themes) {
         $proof.stage = "apply $($theme.title)"
-        $settings = Open-Settings
+        $settings = Open-PropertyWindow 'FileMenu' 'EditorSettings' '설정' 'EditorTheme'
         if ((Read-Theme $settings) -cne $previousTheme) { throw 'The previous theme selection was lost before restart.' }
         Select-Theme (Find-RhwpId $settings 'EditorTheme') $theme.title
         Invoke-NativeControl (Find-RhwpId $settings 'PropertyApply')
@@ -131,11 +164,14 @@ try {
         $window = Wait-DocumentFocus "editor remains active after applying $($theme.title)"
         Start-Sleep -Milliseconds 650
         Assert-RhwpForeground $app
+        $workspace = Read-WorkspaceColor $window
+        $pageSetup = Read-PageSetupColors
         $proof.transitions.Add([PSCustomObject] @{
             option = $theme.title
             savedValue = $theme.value
             pid = $app.Id
-            workspace = (Read-WorkspaceColor $window)
+            workspace = $workspace
+            pageSetup = $pageSetup
         })
         $previousTheme = $theme.title
     }
@@ -146,13 +182,22 @@ try {
         throw 'The editor survived, but the workspace colors did not track the selected themes.'
     }
 
+    $proof.stage = 'compare rendered Page Setup content across themes'
+    $darkDialog = $proof.transitions[0].pageSetup.content.brightness
+    $lightDialog = $proof.transitions[1].pageSetup.content.brightness
+    $systemDialog = $proof.transitions[2].pageSetup.content.brightness
+    if ($darkDialog -ge 0.45 -or $lightDialog -le 0.55 -or
+        [Math]::Abs($systemDialog - $proof.systemPageSetupBefore.content.brightness) -gt 0.1) {
+        throw 'The themed Page Setup content did not follow the owner window.'
+    }
+
     $proof.stage = 'relaunch the same executable and confirm the final selection'
     if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after the theme transitions.' }
     $app = $null
     $app = Start-RhwpProbe $exe
     $proof.restartedPid = $app.Id
     $null = Wait-DocumentFocus $proof.stage
-    $settings = Open-Settings
+    $settings = Open-PropertyWindow 'FileMenu' 'EditorSettings' '설정' 'EditorTheme'
     $proof.restartedOption = Read-Theme $settings
     if ($proof.restartedOption -cne $previousTheme) { throw 'The restarted editor did not load the saved theme.' }
     Invoke-NativeControl (Find-RhwpId $settings 'PropertyClose')
