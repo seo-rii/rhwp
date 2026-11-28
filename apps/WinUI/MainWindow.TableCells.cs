@@ -113,6 +113,9 @@ public sealed partial class MainWindow
     {
         if (!IsCurrentTablePage(current))
             return;
+        if (selectedTableCells is { } active && active.Sheet.Page == current.Page && active.Phase == phase &&
+            SamePosition(active.Selection.Anchor, cells.Anchor) && SamePosition(active.Selection.Focus, cells.Focus))
+            return;
 
         if (selectedTableCells is null)
         {
@@ -190,7 +193,10 @@ public sealed partial class MainWindow
         TableCellOverlay.Children.Clear();
         var pages = new List<uint>();
         Brush brush = (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"];
-        foreach (PagePlacement placement in VisiblePages(layout))
+        PagePlacement[] visible = VisiblePages(layout).ToArray();
+        foreach (uint cached in active.Fragments.Keys.Where(index => !visible.Any(p => p.Index == index)).ToArray())
+            active.Fragments.Remove(cached);
+        foreach (PagePlacement placement in visible)
         {
             if (!active.Fragments.TryGetValue(placement.Index, out CaretBounds[]? bounds))
             {
