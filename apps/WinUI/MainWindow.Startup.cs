@@ -11,9 +11,6 @@ public sealed partial class MainWindow
 
     private async void OnNewDocumentClicked(object sender, RoutedEventArgs args)
     {
-        if (!DocumentActionsAvailable)
-            return;
-
         UnsavedDecision decision = await ResolveUnsavedChangesAsync();
         if (decision != UnsavedDecision.Cancel)
             await CreateNewDocumentAsync(discardChanges: decision == UnsavedDecision.Discard);

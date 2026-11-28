@@ -5,7 +5,7 @@
     xmlns:local="using:Rhwp.WinUI"
     Title="RHWP">
     <Grid x:Name="Root" RowDefinitions="Auto,Auto,*,Auto" Loaded="OnLoaded" Unloaded="OnUnloaded"
-          Background="Transparent" AllowDrop="True">
+          Background="Transparent" AllowDrop="True" KeyboardAcceleratorPlacementMode="Hidden">
 
         <Grid.Resources>
             <Style x:Key="ToolbarIconButtonStyle" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
@@ -29,6 +29,7 @@
             <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="OnPrintAcceleratorInvoked" />
             <KeyboardAccelerator Key="I" Modifiers="Control" Invoked="OnCharacterDecorationAcceleratorInvoked" />
             <KeyboardAccelerator Key="U" Modifiers="Control" Invoked="OnCharacterDecorationAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F11" Invoked="OnFullScreenAcceleratorInvoked" />
         </Grid.KeyboardAccelerators>
 
         <Border Grid.Row="2" Grid.RowSpan="2" IsHitTestVisible="False"
@@ -72,6 +73,8 @@
                     <MenuFlyoutItem Text="{x:Bind ExportPdfButton.Label, Mode=OneWay}" Icon="View"
                                     IsEnabled="{x:Bind ExportPdfButton.IsEnabled, Mode=OneWay}"
                                     Click="OnExportPdfClicked" />
+                    <MenuFlyoutItem x:Name="PrintPreviewMenuItem" Text="인쇄 미리보기" Icon="Preview" IsEnabled="False"
+                                    Click="OnPrintClicked" AutomationProperties.AutomationId="PrintPreviewMenu" />
                     <MenuFlyoutItem x:Name="PrintMenuItem" Text="인쇄…" Icon="Print" IsEnabled="False"
                                     Click="OnPrintClicked" KeyboardAcceleratorTextOverride="Ctrl+P"
                                     AutomationProperties.AutomationId="PrintDocumentMenu" />
@@ -116,11 +119,52 @@
                 </MenuBarItem>
                 <MenuBarItem x:Name="FormattingMenu" Title="서식" Visibility="Collapsed"
                              AutomationProperties.AutomationId="FormattingMenu">
+                    <MenuFlyoutItem Text="진하게" Icon="Bold" Click="OnMenuToggleBoldClicked"
+                                    IsEnabled="{x:Bind ApplyBoldButton.IsEnabled, Mode=OneWay}"
+                                    AutomationProperties.AutomationId="FormatMenuBold" KeyboardAcceleratorTextOverride="Ctrl+B" />
+                    <MenuFlyoutItem Text="기울임" Icon="Italic" Tag="Italic" Click="OnCharacterDecorationClicked"
+                                    Visibility="{x:Bind ApplyItalicButton.Visibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind ApplyItalicButton.IsEnabled, Mode=OneWay}"
+                                    KeyboardAcceleratorTextOverride="Ctrl+I" />
+                    <MenuFlyoutItem Text="밑줄" Icon="Underline" Tag="Underline" Click="OnCharacterDecorationClicked"
+                                    Visibility="{x:Bind ApplyUnderlineButton.Visibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind ApplyUnderlineButton.IsEnabled, Mode=OneWay}"
+                                    KeyboardAcceleratorTextOverride="Ctrl+U" />
+                    <MenuFlyoutItem Text="취소선" Tag="Strikethrough" Click="OnCharacterDecorationClicked"
+                                    Visibility="{x:Bind ApplyStrikethroughButton.Visibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind ApplyStrikethroughButton.IsEnabled, Mode=OneWay}" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="글꼴…" Click="OnFormattingFontClicked"
+                                    Visibility="{x:Bind FormattingFontButton.Visibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind FormattingFontButton.IsEnabled, Mode=OneWay}" />
+                    <MenuFlyoutItem Text="글자색…" Click="OnFormattingTextColorClicked"
+                                    Visibility="{x:Bind FormattingTextColorButton.Visibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind FormattingTextColorButton.IsEnabled, Mode=OneWay}" />
+                    <MenuFlyoutItem Text="형광펜…" Click="OnFormattingHighlightClicked"
+                                    Visibility="{x:Bind FormattingHighlightButton.Visibility, Mode=OneWay}"
+                                    IsEnabled="{x:Bind FormattingHighlightButton.IsEnabled, Mode=OneWay}" />
+                    <MenuFlyoutItem x:Name="IncreaseFontSizeMenuItem" Text="글자 크기 크게" Tag="Increase"
+                                    IsEnabled="False" Click="OnRelativeFontSizeClicked" />
+                    <MenuFlyoutItem x:Name="DecreaseFontSizeMenuItem" Text="글자 크기 작게" Tag="Decrease"
+                                    IsEnabled="False" Click="OnRelativeFontSizeClicked" />
+                    <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="문단 양식…" Click="OnParagraphStyleClicked"
+                                    Visibility="{x:Bind ParagraphStyleButton.Visibility, Mode=OneWay}"
                                     IsEnabled="{x:Bind ParagraphStyleButton.IsEnabled, Mode=OneWay}"
                                     AutomationProperties.AutomationId="ParagraphStyleMenuItem" />
+                    <MenuFlyoutSubItem Text="문단 정렬" IsEnabled="{x:Bind AlignLeftButton.IsEnabled, Mode=OneWay}">
+                        <MenuFlyoutItem Text="왼쪽 정렬" Icon="AlignLeft" Tag="Left" Click="OnAlignmentClicked" />
+                        <MenuFlyoutItem Text="가운데 정렬" Icon="AlignCenter" Tag="Center" Click="OnAlignmentClicked" />
+                        <MenuFlyoutItem Text="오른쪽 정렬" Icon="AlignRight" Tag="Right" Click="OnAlignmentClicked" />
+                        <MenuFlyoutItem Text="양쪽 정렬" Tag="Justify" Click="OnAlignmentClicked" />
+                        <MenuFlyoutItem Text="배분 정렬" Tag="Distribute" Click="OnAlignmentClicked" />
+                        <MenuFlyoutItem Text="나눔 정렬" Tag="Split" Click="OnAlignmentClicked" />
+                    </MenuFlyoutSubItem>
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem x:Name="FormatObjectPropertiesMenuItem" Text="개체 속성…" IsEnabled="False"
+                                    Click="OnSelectedObjectPropertiesClicked" />
                 </MenuBarItem>
-                <MenuBarItem x:Name="InsertMenu" Title="삽입" AccessKey="I" Visibility="Collapsed"
+                <MenuBarItem Title="입력" AccessKey="I"
                              AutomationProperties.AutomationId="InsertMenu">
                     <MenuFlyoutItem x:Name="InsertTableMenuItem" Text="표 삽입…" Click="OnInsertTableClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertTable" />
@@ -130,6 +174,18 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertShape" />
                     <MenuFlyoutItem x:Name="InsertPictureMenuItem" Text="그림 삽입…" Click="OnInsertPictureClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertPicture" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem x:Name="SymbolMenuItem" Text="문자표…" IsEnabled="False" Click="OnInsertSymbolClicked"
+                                    AutomationProperties.AutomationId="InsertSymbols">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="F10" Modifiers="Menu" />
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem x:Name="InsertObjectPropertiesMenuItem" Text="개체 속성…" IsEnabled="False"
+                                    Click="OnSelectedObjectPropertiesClicked" AutomationProperties.AutomationId="ObjectPropertiesMenu" />
+                    <MenuFlyoutItem x:Name="DeleteObjectMenuItem" Text="개체 지우기" IsEnabled="False"
+                                    Click="OnDeleteSelectedObjectClicked" KeyboardAcceleratorTextOverride="Delete" />
                 </MenuBarItem>
                 <MenuBarItem x:Name="PageMenu" Title="쪽" Visibility="Collapsed"
                              AutomationProperties.AutomationId="PageMenu">
@@ -160,9 +216,24 @@
                     <MenuFlyoutItem x:Name="ActualSizeMenuItem" Text="100%" Click="OnActualSizeClicked"
                                     KeyboardAcceleratorTextOverride="Ctrl+0"
                                     IsEnabled="False" AutomationProperties.AutomationId="Zoom100Percent" />
+                    <MenuFlyoutSubItem Text="확대 비율" IsEnabled="{x:Bind ActualSizeMenuItem.IsEnabled, Mode=OneWay}"
+                                       AutomationProperties.AutomationId="ZoomPresets">
+                        <MenuFlyoutItem Text="50%" Tag="50" Click="OnZoomPresetClicked" />
+                        <MenuFlyoutItem Text="75%" Tag="75" Click="OnZoomPresetClicked" />
+                        <MenuFlyoutItem Text="125%" Tag="125" Click="OnZoomPresetClicked" />
+                        <MenuFlyoutItem Text="150%" Tag="150" Click="OnZoomPresetClicked" />
+                        <MenuFlyoutItem Text="200%" Tag="200" Click="OnZoomPresetClicked" />
+                        <MenuFlyoutItem Text="300%" Tag="300" Click="OnZoomPresetClicked" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="직접 지정…" Click="OnCustomZoomClicked"
+                                        AutomationProperties.AutomationId="CustomZoomMenu" />
+                    </MenuFlyoutSubItem>
+                    <MenuFlyoutSeparator />
+                    <ToggleMenuFlyoutItem x:Name="FullScreenMenuItem" Text="전체 화면" Click="OnFullScreenClicked"
+                                          KeyboardAcceleratorTextOverride="F11" AutomationProperties.AutomationId="FullScreenMenu" />
                 </MenuBarItem>
                 <MenuBarItem Title="AI" AutomationProperties.AutomationId="LocalAgentMenu">
-                    <MenuFlyoutItem x:Name="LocalAgentChatMenuItem" Text="AI 채팅…"
+                    <MenuFlyoutItem x:Name="LocalAgentChatMenuItem" Text="AI 채팅"
                                     IsEnabled="False" Click="OnLocalAgentChatClicked"
                                     AutomationProperties.AutomationId="OpenLocalAgentChat" />
                     <MenuFlyoutSeparator />
@@ -286,15 +357,10 @@
                             <TextBox x:Name="FormattingFontSize" Width="62" Height="32" MinWidth="0" MaxLength="7"
                                      VerticalAlignment="Center" Padding="8,6,8,4"
                                      PlaceholderText="pt" InputScope="Number" IsEnabled="False"
-                                     PreviewKeyDown="OnFormattingSizeKeyDown" TextChanged="OnFormattingSizeTextChanged"
+                                     PreviewKeyDown="OnFormattingSizeKeyDown" GotFocus="OnFormattingSizeGotFocus"
+                                     LostFocus="OnFormattingSizeLostFocus"
                                      AutomationProperties.Name="글자 크기(포인트)"
                                      AutomationProperties.AutomationId="FormattingFontSize" />
-                            <Button x:Name="ApplyFontSizeButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Click="OnApplyFontSizeClicked" IsEnabled="False"
-                                    ToolTipService.ToolTip="글자 크기 적용 (Enter)"
-                                    AutomationProperties.Name="글자 크기 적용" AutomationProperties.AutomationId="ApplyFontSize">
-                                <SymbolIcon Symbol="Accept" />
-                            </Button>
                             <Button x:Name="FormattingTextColorButton" Style="{StaticResource ToolbarIconButtonStyle}"
                                     Click="OnFormattingTextColorClicked" Visibility="Collapsed" IsEnabled="False"
                                     ToolTipService.ToolTip="글자색" AutomationProperties.Name="글자색"
@@ -371,7 +437,8 @@
             </CommandBar>
         </Border>
 
-        <Grid Grid.Row="2" Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
+              Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
             <ScrollViewer x:Name="PageScroll" Margin="16,12,16,0" AllowDrop="True"
                           ZoomMode="Enabled" MinZoomFactor="0.5" MaxZoomFactor="4" IsZoomChainingEnabled="False"
                           BringIntoViewOnFocusChange="False"
@@ -478,6 +545,53 @@
                                    AutomationProperties.AutomationId="SearchStatus"
                                    AutomationProperties.LiveSetting="Polite" />
                     </Grid>
+                </Grid>
+            </Border>
+
+            <Border x:Name="LocalAgentChatPane" Grid.Column="1" Width="392" Visibility="Collapsed" Padding="16,12"
+                    Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
+                    AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
+                <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="AI 채팅" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
+                                ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
+                                AutomationProperties.AutomationId="CloseLocalAgentChat">
+                            <SymbolIcon Symbol="Cancel" />
+                        </Button>
+                    </Grid>
+                    <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="8">
+                        <ComboBox x:Name="ChatProvider" Header="에이전트" HorizontalAlignment="Stretch"
+                                  AutomationProperties.AutomationId="LocalAgentChatProvider" />
+                        <ComboBox x:Name="ChatScope" Grid.Column="1" Header="문서 공유" HorizontalAlignment="Stretch"
+                                  AutomationProperties.AutomationId="LocalAgentChatScope" />
+                    </Grid>
+                    <TextBox x:Name="ChatTranscript" Grid.Row="2" Header="대화" IsReadOnly="True" AcceptsReturn="True"
+                             TextWrapping="Wrap" MinHeight="44" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             AutomationProperties.AutomationId="LocalAgentChatTranscript" />
+                    <StackPanel Grid.Row="3" Spacing="8">
+                        <TextBlock x:Name="ChatStatus" TextWrapping="Wrap" Visibility="Collapsed"
+                                   AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="LocalAgentChatStatus" />
+                        <TextBox x:Name="ChatProposal" Header="대체 제안" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                                 MaxHeight="104" Visibility="Collapsed" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                 AutomationProperties.AutomationId="LocalAgentChatProposal" />
+                        <Button x:Name="ChatApply" Content="선택한 텍스트 바꾸기" Visibility="Collapsed"
+                                Click="OnApplyChatProposalClicked" />
+                        <TextBox x:Name="ChatInstruction" Header="메시지" AcceptsReturn="True" TextWrapping="Wrap"
+                                 MinHeight="54" MaxHeight="96" TextChanged="OnChatInstructionChanged"
+                                 AutomationProperties.AutomationId="LocalAgentChatInstruction" />
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Button x:Name="ChatSend" Content="보내기" Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnSendChatClicked" AutomationProperties.AutomationId="LocalAgentChatSend" />
+                            <Button x:Name="ChatStop" Content="중지" Visibility="Collapsed" Click="OnStopChatClicked"
+                                    AutomationProperties.AutomationId="LocalAgentChatStop" />
+                            <Button x:Name="ChatReset" Content="새 대화" Click="OnResetChatClicked"
+                                    AutomationProperties.AutomationId="LocalAgentChatReset" />
+                        </StackPanel>
+                        <TextBlock Text="메시지와 공유를 선택한 문서 내용은 설치된 CLI를 통해 전송됩니다."
+                                   Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap" />
+                    </StackPanel>
                 </Grid>
             </Border>
         </Grid>

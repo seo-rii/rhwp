@@ -24,6 +24,7 @@ public sealed partial class MainWindow
 
     private async void OnSettingsClicked(object sender, RoutedEventArgs args)
     {
+        await SettleDirectInputAsync();
         if (!DocumentActionsAvailable)
             return;
 

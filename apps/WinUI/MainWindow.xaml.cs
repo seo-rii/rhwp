@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnOpenClicked(object sender, RoutedEventArgs args)
     {
+        await SettleDirectInputAsync();
         if (!DocumentActionsAvailable)
             return;
 
@@ -192,9 +193,6 @@ public sealed partial class MainWindow : Window
 
     private async void OnCloseClicked(object sender, RoutedEventArgs args)
     {
-        if (!DocumentActionsAvailable)
-            return;
-
         UnsavedDecision decision = await ResolveUnsavedChangesAsync();
         if (decision == UnsavedDecision.Cancel)
             return;
@@ -404,6 +402,7 @@ public sealed partial class MainWindow : Window
         RefreshFormattingActions();
         RefreshInsertActions();
         RefreshPageSetupAction();
+        RefreshEditorMenuActions(available);
     }
 
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
@@ -411,6 +410,11 @@ public sealed partial class MainWindow : Window
         args.Cancel = true;
         if (closing || picking || documentRequest is not null)
             return;
+        if (printPreview is { } preview)
+        {
+            preview.Hide();
+            return;
+        }
         if (localAgentDialog is { } agentDialog)
         {
             agentDialog.Hide();
@@ -422,8 +426,10 @@ public sealed partial class MainWindow : Window
             return;
 
         closing = true;
+        chatRequest?.Cancel();
         recoveryTimer.Stop();
         documentRequest?.Cancel();
+        printCancellation?.Cancel();
         ClearPage();
         RefreshButtons();
         StatusText.Text = "닫는 중…";

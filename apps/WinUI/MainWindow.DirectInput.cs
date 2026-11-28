@@ -50,6 +50,8 @@ public sealed partial class MainWindow
 
         editorWindowActive = active;
         viewportCaretVersion++;
+        if (!active)
+            CancelPageDrag();
     }
 
     private void OnPageBringIntoViewRequested(UIElement sender, BringIntoViewRequestedEventArgs args)
@@ -78,16 +80,27 @@ public sealed partial class MainWindow
         }
 
         args.Handled = true;
+        // The new document selection is queued before the textbox loses focus.
+        _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
         NativeTextUnit? unit = BeginTextClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp);
-        dragPointer = PageCanvas.CapturePointer(args.Pointer) ? args.Pointer.PointerId : null;
+        PageCanvas.CapturePointer(args.Pointer);
+        dragPointer = args.Pointer.PointerId;
+        StartPageDragScroll();
         QueuePointerSelection(current, location, extend: false, unit: unit);
     }
 
     private void OnPagePointerMoved(object sender, PointerRoutedEventArgs args)
     {
-        if (dragPointer != args.Pointer.PointerId || !ContinueTextDrag(args.GetCurrentPoint(Root).Position) ||
-            !AcceptPageInput(args.GetCurrentPoint(PageCanvas).Position, out PageInfo current, out Point location,
-                extend: true))
+        if (dragPointer != args.Pointer.PointerId || !ContinueTextDrag(args.GetCurrentPoint(Root).Position))
+            return;
+
+        PointerPoint pointer = args.GetCurrentPoint(PageScroll);
+        if (!pointer.Properties.IsLeftButtonPressed)
+            return;
+
+        Point point = OutsidePageViewport(pointer.Position)
+            ? PageDragEdgePoint(pointer.Position) : args.GetCurrentPoint(PageCanvas).Position;
+        if (!AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
             return;
 
         args.Handled = true;
@@ -100,9 +113,11 @@ public sealed partial class MainWindow
             return;
 
         args.Handled = true;
+        StopPageDragScroll();
+        Point pointer = args.GetCurrentPoint(PageScroll).Position;
+        Point point = OutsidePageViewport(pointer) ? PageDragEdgePoint(pointer) : args.GetCurrentPoint(PageCanvas).Position;
         if (ContinueTextDrag(args.GetCurrentPoint(Root).Position) &&
-            AcceptPageInput(args.GetCurrentPoint(PageCanvas).Position, out PageInfo current, out Point location,
-                extend: true))
+            AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
             QueuePointerSelection(current, location, extend: true, final: true);
         dragPointer = null;
         PageCanvas.ReleasePointerCapture(args.Pointer);
@@ -112,11 +127,7 @@ public sealed partial class MainWindow
     private void OnPagePointerCaptureLost(object sender, PointerRoutedEventArgs args)
     {
         if (dragPointer == args.Pointer.PointerId)
-        {
-            dragPointer = null;
-            lastTextClick = null;
-            RefreshFormattingActions();
-        }
+            CancelPageDrag();
     }
 
     private void OnPageTapped(object sender, TappedRoutedEventArgs args)
@@ -127,12 +138,13 @@ public sealed partial class MainWindow
 
         args.Handled = true;
         lastTextClick = null;
+        _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
         QueuePointerSelection(current, location, extend: false);
     }
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (TryHandleTableCellKey(args))
+        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
             return;
@@ -172,7 +184,8 @@ public sealed partial class MainWindow
         });
     }
 
-    private bool AcceptPageInput(Point point, out PageInfo current, out Point location, bool extend = false)
+    private bool AcceptPageInput(Point point, out PageInfo current, out Point location, bool extend = false,
+        bool allowUnmeasured = false)
     {
         current = null!;
         location = default;
@@ -190,7 +203,7 @@ public sealed partial class MainWindow
         }
 
         PageInfo? measured = layout.Measured(active, placement.Index);
-        if (measured is null && !extend)
+        if (measured is null && !extend && !allowUnmeasured)
             return false;
 
         current = measured ?? layout.Describe(active, placement);
@@ -205,12 +218,12 @@ public sealed partial class MainWindow
         long version = ++dragVersion;
         EnqueueDirectEdit(() =>
             !extend || final || (gesture == pointerGesture && version == dragVersion)
-                ? MovePointerSelectionAsync(current, location, extend, unit)
+                ? MovePointerSelectionAsync(current, location, extend, unit, selectTableBorder: !extend)
                 : Task.CompletedTask);
     }
 
     private async Task<bool> MovePointerSelectionAsync(PageInfo original, Point location, bool extend,
-        NativeTextUnit? unit = null)
+        NativeTextUnit? unit = null, bool selectTableBorder = false)
     {
         if (!extend)
         {
@@ -237,6 +250,14 @@ public sealed partial class MainWindow
 
         if (extend && selectedTableCells is not null)
             return await ExtendTableCellBlockAsync(current, location);
+
+        if (selectTableBorder &&
+            await FindTableContextAsync(current, location, borderOnly: true) is { } table)
+        {
+            lastTextClick = null;
+            await SelectTableObjectAsync(table);
+            return false;
+        }
 
         TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
         if (hit?.Caret?.Page != current.Page)
@@ -385,6 +406,7 @@ public sealed partial class MainWindow
         }
 
         await pendingDirectEdits;
+        await CommitFormattingFontSizeAsync(restoreEditorFocus: false);
     }
 
     private async Task DrainDirectEditsAsync()
@@ -675,7 +697,7 @@ public sealed partial class MainWindow
         if (platformComposing)
             return;
 
-        if (TryHandleTableCellKey(args))
+        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
             return;
@@ -871,6 +893,7 @@ public sealed partial class MainWindow
         compositionInputPrefix = "";
         nativePreviewDisabled = false;
         previewText = "";
+        StopPageDragScroll();
         dragPointer = null;
         dragAnchor = null;
         dragTextUnit = null;

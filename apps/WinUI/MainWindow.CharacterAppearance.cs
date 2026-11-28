@@ -68,7 +68,10 @@ public sealed partial class MainWindow
         }
 
         if (value is null)
+        {
+            RestorePageEditFocus();
             return;
+        }
 
         await QueueFormattingAsync(!typingFormattingAvailable, (current, _) => appearance switch
             {
@@ -143,23 +146,68 @@ public sealed partial class MainWindow
         var picker = new ColorPicker
         {
             Color = Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb),
-            IsAlphaEnabled = false, IsHexInputVisible = true,
+            IsAlphaEnabled = false, IsHexInputVisible = false,
+            IsMoreButtonVisible = false, IsColorChannelTextInputVisible = false,
         };
         AutomationProperties.SetAutomationId(picker, highlight ? "HighlightColorPicker" : "TextColorPicker");
+        var hex = new TextBox
+        {
+            Header = "16진수 색상", Text = FormatCharacterColor(picker.Color), MaxLength = 7,
+            IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
+        };
+        AutomationProperties.SetAutomationId(hex, "HexTextBox");
+        var panel = new StackPanel { Spacing = 8, Children = { picker, hex } };
         var dialog = new ContentDialog
         {
-            Title = highlight ? "형광펜" : "글자색", XamlRoot = Root.XamlRoot, Content = picker,
+            Title = highlight ? "형광펜" : "글자색", XamlRoot = Root.XamlRoot, Content = panel,
             PrimaryButtonText = "적용", SecondaryButtonText = highlight ? "색 없음" : "", CloseButtonText = "취소",
+        };
+        picker.ColorChanged += (_, args) =>
+        {
+            if (!TryParseCharacterColor(hex.Text, out Color typed) || typed != args.NewColor)
+                hex.Text = FormatCharacterColor(args.NewColor);
+        };
+        hex.TextChanged += (_, _) =>
+        {
+            bool valid = TryParseCharacterColor(hex.Text, out Color typed);
+            dialog.IsPrimaryButtonEnabled = valid;
+            if (valid && picker.Color != typed)
+                picker.Color = typed;
+        };
+
+        string? selected = null;
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            // Read the current text even when Apply is clicked while this field has focus.
+            if (TryParseCharacterColor(hex.Text, out Color typed))
+                selected = FormatCharacterColor(typed);
+            else
+                args.Cancel = true;
         };
         ContentDialogResult result = await dialog.ShowAsync();
         if (highlight && result == ContentDialogResult.Secondary)
             return NoHighlightColor;
         if (result != ContentDialogResult.Primary)
             return null;
-
-        Color color = picker.Color;
-        string selected = $"#{color.R:X2}{color.G:X2}{color.B:X2}";
         return highlight && string.Equals(current, selected, StringComparison.OrdinalIgnoreCase)
             ? NoHighlightColor : selected;
     }
+
+    private static bool TryParseCharacterColor(string text, out Color color)
+    {
+        ReadOnlySpan<char> digits = text.AsSpan().Trim();
+        if (!digits.IsEmpty && digits[0] == '#')
+            digits = digits[1..];
+
+        if (digits.Length == 6 &&
+            uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint rgb))
+        {
+            color = Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
+            return true;
+        }
+        color = default;
+        return false;
+    }
+
+    private static string FormatCharacterColor(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
 }

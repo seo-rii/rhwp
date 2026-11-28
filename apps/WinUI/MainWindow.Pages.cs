@@ -118,6 +118,7 @@ public sealed partial class MainWindow
             return;
         PageInfo? previous = page;
         UpdateViewportPage();
+        UpdateScrolledDragSelection();
         if (ReferenceEquals(page, previous) && selectedTable is not null)
             DrawTableObjectSelection();
         if (ReferenceEquals(page, previous) && selectedTableCells is not null)

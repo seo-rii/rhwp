@@ -37,9 +37,6 @@ public sealed partial class MainWindow
         bool canInsert = DocumentActionsAvailable && TryGetInsertionCaret(true, out _, out _);
         bool inCell = editorInfo?.Selection?.Focus.CellPath.Length > 0;
         bool hasPictureInsertion = pictureLimits is { InputBytes: > 0 };
-        InsertMenu.Visibility = tableLimits is not null || equationLimits is not null || shapeLimits is not null ||
-            hasPictureInsertion
-            ? Visibility.Visible : Visibility.Collapsed;
         InsertTableMenuItem.Visibility = tableLimits is not null ? Visibility.Visible : Visibility.Collapsed;
         InsertEquationMenuItem.Visibility = equationLimits is not null ? Visibility.Visible : Visibility.Collapsed;
         InsertShapeMenuItem.Visibility = shapeLimits is not null ? Visibility.Visible : Visibility.Collapsed;

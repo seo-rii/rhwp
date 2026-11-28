@@ -30,23 +30,35 @@ public sealed partial class MainWindow
         selected.Page.Target == context.Page.Target && selected.Page.FontGeneration == context.Page.FontGeneration &&
         selected.Table.Address == context.Table.Address;
 
-    private async Task<TableContext?> FindTableContextAsync(PageInfo current, Point location)
+    private async Task<TableContext?> FindTableContextAsync(PageInfo current, Point location,
+        bool borderOnly = false)
     {
         CancellationToken token = CancellationToken.None;
         if (!await worker.SupportsTableObjectsAsync(token))
             return null;
 
-        TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
-        if (hit is null || hit.Position.CellPath.Length != 1 || hit.Caret?.Page != current.Page)
+        double tolerance = 4 / zoom;
+        var point = new NativeTableCellPoint(location.X, location.Y);
+        NativeTableCellSelection? border = await worker.HitTestTableBorderAsync(current, point, tolerance, token);
+        TextPosition? position = border?.Focus;
+        if (position is null && !borderOnly)
+        {
+            TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
+            position = hit is { Caret.Page: var hitPage, Position.CellPath.Length: 1 } && hitPage == current.Page ? hit.Position :
+                (await worker.SelectTableCellsAsync(current, token, point: point))?.Focus;
+        }
+        if (position is not { CellPath.Length: 1 })
             return null;
 
-        NativeTableObject table = await worker.GetTableObjectAsync(current, hit.Position, token);
-        if (!IsCurrentTablePage(current) || table.Bounds is not { Width: > 0, Height: > 0 } bounds ||
-            location.X < bounds.X || location.X > bounds.X + bounds.Width ||
-            location.Y < bounds.Y || location.Y > bounds.Y + bounds.Height)
+        NativeTableObject table = await worker.GetTableObjectAsync(current, position, token);
+        if (!IsCurrentTablePage(current) || table.Bounds is not { Width: > 0, Height: > 0 } bounds)
+            return null;
+        double padding = border is null ? 0 : tolerance;
+        if (location.X < bounds.X - padding || location.X > bounds.X + bounds.Width + padding ||
+            location.Y < bounds.Y - padding || location.Y > bounds.Y + bounds.Height + padding)
             return null;
 
-        return new TableContext(current, hit.Position, table);
+        return new TableContext(current, position, table);
     }
 
     private async Task SelectTableObjectAsync(TableContext context)

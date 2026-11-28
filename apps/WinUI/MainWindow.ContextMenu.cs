@@ -12,11 +12,22 @@ public sealed partial class MainWindow
     private async void OnPageRightTapped(object sender, RightTappedRoutedEventArgs args)
     {
         lastTextClick = null;
-        Point position = args.GetPosition(PageCanvas);
-        if (dragPointer is not null || !AcceptPageInput(position, out PageInfo current, out Point location))
+        if (dragPointer is not null || page is not PageInfo requested || PinchOwnsViewport ||
+            HasActiveComposition || !CanQueueDirectEdit)
             return;
 
         args.Handled = true;
+        Point viewportPosition = args.GetPosition(PageScroll);
+        await SettleDirectInputAsync();
+        if (!DocumentActionsAvailable || dragPointer is not null ||
+            page?.Target.DocumentId != requested.Target.DocumentId)
+            return;
+
+        // Applying a focused font size can move the content below the pointer.
+        Point position = PageScroll.TransformToVisual(PageCanvas).TransformPoint(viewportPosition);
+        if (!AcceptPageInput(position, out PageInfo current, out Point location, allowUnmeasured: true))
+            return;
+
         bool textContext = false;
         TableContext? tableContext = null;
         PictureContext? pictureContext = null;
@@ -60,7 +71,7 @@ public sealed partial class MainWindow
             if (table.Table.CanResize)
                 menu.Items.Add(ContextAction("표 크기…", "ContextResizeTableObject",
                     async (_, _) => await ShowTableObjectDialogAsync(table, resize: true), true));
-            menu.Items.Add(ContextAction("표 속성…", "ContextTableObjectProperties",
+            menu.Items.Add(ContextAction("개체 속성…", "ContextTableObjectProperties",
                 async (_, _) => await ShowTableObjectDialogAsync(table, resize: false), true));
             menu.Items.Add(new MenuFlyoutSeparator());
         }
