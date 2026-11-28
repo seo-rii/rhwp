@@ -340,12 +340,19 @@ try {
         Confirm-Paragraph $app ('47' + $label)
         $result.nestedCell.extendSelection = 'Shift+Left replaced the last prefix digit'
 
+        $result.nestedCell.beforeEnter = Read-NestedGuiDiagnostics $app
         Send-RhwpKeys $app @(0x0D) # Enter creates another paragraph in this same cell.
-        $null = Wait-RhwpState $app 'new nested cell paragraph' {
-            param($window)
-            $paragraphs = @(Read-RhwpParagraphs $window)
-            $paragraphs -ccontains '47' -and $paragraphs -ccontains $label
-        } 12
+        try {
+            $null = Wait-RhwpState $app 'new nested cell paragraph' {
+                param($window)
+                $paragraphs = @(Read-RhwpParagraphs $window)
+                $paragraphs -ccontains '47' -and $paragraphs -ccontains $label
+            } 12
+        }
+        finally {
+            $result.nestedCell.afterEnter = Read-NestedGuiDiagnostics $app
+            Save-NestedGuiScreenshot $app 'nested-target-after-enter.png'
+        }
         Send-RhwpDigits $app '93'
         Confirm-Paragraph $app ('93' + $label)
         Send-RhwpKeys $app @(0x26) # Up
