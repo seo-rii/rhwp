@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  RHWP_APP_SOURCE: b45ee6c466ed647da60191dd80d557ad061a3aa0
-  RHWP_APP_TREE: 348804f8372e64ab0832cee055a748e4ec1adce8
+  RHWP_APP_SOURCE: 72b551a2d704b719ab9e26f10fedc526fcf97eb1
+  RHWP_APP_TREE: 0d3834a0c80e4efe104687a94b8c71999c1645bc
   RHWP_APP_NATIVE_BASE: 3db1374f9974639bf64d19001af761f5e7cac8e6
   RHWP_SKIA_SOURCE: 807edb7fbca9c2d3a6260ae7917f884e2901ecd0
   RHWP_SKIA_TREE: c3908027fffca298a3e1fea2544f0e64551f4044
@@ -46,6 +46,7 @@ jobs:
             /licenses/
             /samples/basic/issue2007_nested_cell_pagination_42065.hwp
             /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+            /samples/hwpx/ref/ref_text.hwpx
           path: source
 
       - name: Make the stable .NET 10 SDK available
@@ -93,6 +94,16 @@ jobs:
             -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
             -Evidence './evidence/gui-older-native-fallback.json'
           if ($LASTEXITCODE -ne 0) { throw 'The WinUI older Native library fallback did not work.' }
+
+      - name: Verify empty untitled close and protect meaningful unsaved documents
+        shell: pwsh
+        if: always() && steps.compile.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-UnsavedClose.ps1' `
+            -AppPath './preflight/Rhwp.WinUI.exe' `
+            -NamedFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-unsaved-close.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows untitled or named close/save confirmation behavior failed.' }
 
       - name: Verify the 560 DIP priority buttons and accessible toolbar overflow
         if: always() && steps.compile.outcome == 'success'

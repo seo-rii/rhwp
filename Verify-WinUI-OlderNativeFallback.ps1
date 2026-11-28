@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
@@ -42,6 +42,25 @@ try {
     if ($result.createTableVisible -or $result.replaceAllVisible -or -not $result.legacyReplaceVisible) {
         throw 'The old Native library exposed an unsupported capability or lost legacy replacement.'
     }
+    $openedDocument = $app
+    $app = $null
+    if (-not (Stop-RhwpProbe $openedDocument)) { throw 'The fallback HWPX did not close cleanly.' }
+    $app = Start-RhwpProbe $exe
+    $window = Wait-RhwpState $app 'an untitled fallback editor exposes enabled toolbar Find' {
+        param($w)
+        $find = Find-RhwpId $w 'FindToolbar'
+        return (Test-RhwpFocus $app 'DirectEditorInput') -and $find -and $find.Current.IsEnabled -and
+            (Is-ActionShown $w 'FindToolbar')
+    } 30
+    Set-RhwpForeground $app
+    Send-RhwpKeys $app @(0x11, 0x48)
+    $window = Wait-RhwpState $app 'Ctrl+H opens the legacy replacement panel in an untitled editor' {
+        param($w)
+        return (Is-ActionShown $w 'SearchQuery') -and (Is-ActionShown $w 'ReplacementText')
+    } 12
+    $result.untitledFindAndReplace = $true
+    $result.untitledReplaceAllVisible = Is-ActionShown $window 'ReplaceAll'
+    if ($result.untitledReplaceAllVisible) { throw 'Untitled fallback exposed an unsupported Replace All command.' }
     $result.status = 'passed'
 }
 catch {
