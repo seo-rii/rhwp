@@ -1,8 +1,4 @@
-using System.Text;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
-using Microsoft.UI.Xaml.Automation.Peers;
-using Microsoft.UI.Xaml.Controls;
 
 namespace Rhwp.WinUI;
 
@@ -17,7 +13,12 @@ public sealed partial class MainWindow
             !TryGetBodyInsertionCaret(out PageInfo? requestedPage, out TextPosition? requestedCaret))
             return;
 
-        if (await ShowEquationDialogAsync(limits) is not { } equation || !DocumentActionsAvailable)
+        if (await ShowEquationDialogAsync(limits) is not { } equation)
+        {
+            RestorePageEditFocus();
+            return;
+        }
+        if (!DocumentActionsAvailable)
             return;
 
         await EnqueueDirectEdit(async () =>
@@ -34,55 +35,13 @@ public sealed partial class MainWindow
         });
     }
 
-    private async Task<(string Script, int FontSize)?> ShowEquationDialogAsync(NativeEquationLimits limits)
+    private async Task<EquationInput?> ShowEquationDialogAsync(NativeEquationLimits limits)
     {
-        const int unitsPerPoint = 100;
-        var script = new TextBox
-        {
-            Header = "한글 수식 스크립트", PlaceholderText = "예  {a + b} over {c}",
-            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 96,
-            MaxLength = limits.ScriptBytes,
-        };
-        AutomationProperties.SetAutomationId(script, "EquationScript");
-        var size = new NumberBox
-        {
-            Header = "글자 크기 (pt)", Minimum = (double)limits.MinimumSize / unitsPerPoint,
-            Maximum = (double)limits.MaximumSize / unitsPerPoint,
-            Value = (double)Math.Clamp(10 * unitsPerPoint, limits.MinimumSize, limits.MaximumSize) / unitsPerPoint,
-            SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
-            HorizontalAlignment = HorizontalAlignment.Left, Width = 128,
-        };
-        AutomationProperties.SetAutomationId(size, "EquationFontSize");
-        var validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-        AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
-        var content = new StackPanel { Spacing = 12, Children = { script, size, validation } };
-        var dialog = new ContentDialog
-        {
-            XamlRoot = Root.XamlRoot, Title = "수식 삽입", Content = content,
-            PrimaryButtonText = "삽입", CloseButtonText = "취소",
-        };
-        (string Script, int FontSize)? equation = null;
-        dialog.PrimaryButtonClick += (_, args) =>
-        {
-            double fontSize = Math.Round(size.Value * unitsPerPoint);
-            string value = script.Text;
-            if (!string.IsNullOrWhiteSpace(value) && Encoding.UTF8.GetByteCount(value) <= limits.ScriptBytes &&
-                double.IsFinite(fontSize) && fontSize >= limits.MinimumSize && fontSize <= limits.MaximumSize)
-            {
-                equation = (value, (int)fontSize);
-                return;
-            }
-
-            args.Cancel = true;
-            validation.Text = $"수식 스크립트와 {size.Minimum:g}–{size.Maximum:g}pt 범위의 글자 크기를 입력하세요.";
-            validation.Visibility = Visibility.Visible;
-        };
-
         editorBusy = true;
         RefreshButtons();
         try
         {
-            return await dialog.ShowAsync() == ContentDialogResult.Primary ? equation : null;
+            return await new EquationDialog(Root.XamlRoot, DispatcherQueue, worker, limits).ShowAsync();
         }
         catch (Exception error)
         {
