@@ -1,0 +1,531 @@
+using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Foundation;
+
+namespace Rhwp.WinUI;
+
+public sealed partial class DocumentEditor
+{
+    private const double PageOverscan = 96;
+    private const int PagesPerRender = 4;
+    private const int PrefetchTiles = 8;
+    private const int ScaleFallbackTiles = 8;
+    private ContinuousPageLayout? continuousPages;
+    private readonly Dictionary<uint, PageSurface> pageSurfaces = [];
+    private ulong? firstPaintDocument;
+    private uint? pendingPriorityRenderPage;
+    private bool renderPosted;
+    private double? tileScale;
+    private double scrollTop;
+    private int scrollDirection;
+
+    private void ResetContinuousPages()
+    {
+        continuousPages = null;
+        firstPaintDocument = null;
+        pendingPriorityRenderPage = null;
+        tileScale = null;
+        scrollTop = 0;
+        scrollDirection = 0;
+        ClearPictureObjectSelection();
+        ClearShapeObjectSelection();
+        ClearTableCellBlock();
+        pageSurfaces.Clear();
+        PageLayers.Children.Clear();
+        PageCanvas.Width = 0;
+        PageCanvas.Height = 0;
+    }
+
+    private void SetPageSize(PageInfo current)
+    {
+        var layout = continuousPages ??= new ContinuousPageLayout();
+        if (layout.UpdateDocument(current))
+            UpdatePageExtent(layout);
+        RefreshViewportOverlays(current);
+    }
+
+    private void UpdatePageExtent(ContinuousPageLayout layout)
+    {
+        PageCanvas.Width = layout.Width * zoom;
+        PageCanvas.Height = layout.Height * zoom;
+        foreach (var (index, surface) in pageSurfaces)
+            if (layout.TryGet(index, out PagePlacement placement))
+                ArrangePage(surface, placement);
+    }
+
+    private void RefreshViewportOverlays(PageInfo? current)
+    {
+        UpdateAutomationDocument(current);
+        DrawSearchHighlight(current);
+        DrawDirectGeometry();
+        DrawPictureObjectSelection();
+        DrawShapeObjectSelection();
+        DrawTableObjectSelection();
+        DrawTableCellBlock();
+    }
+
+    private Task GoToPageAsync(PageInfo current, uint index)
+    {
+        if (!PinchOwnsViewport && continuousPages is { } layout &&
+            layout.TryGet(index, out PagePlacement destination))
+        {
+            ClearShapeObjectSelection();
+            page = layout.Describe(current, destination);
+            PageScroll.UpdateLayout();
+            PageScroll.ChangeView(null, destination.Top * zoom, null, true);
+            RefreshViewportOverlays(page);
+            RefreshButtons();
+            QueueRender();
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task<PagePlacement?> EnsurePagePlacementAsync(PageInfo current, uint index,
+        CancellationToken cancellation)
+    {
+        if (continuousPages is not { } layout || !layout.Matches(current) || !layout.TryGet(index, out _))
+            return null;
+
+        if (layout.Measured(current, index) is null)
+        {
+            PageInfo measured = await worker.GetPageAsync(current, index, cancellation);
+            if (closing || !ReferenceEquals(continuousPages, layout) || page is not { } active ||
+                !layout.Matches(active) || !layout.Matches(current))
+                return null;
+
+            if (ApplyPageMeasurements(layout, [measured]))
+                QueueRender();
+        }
+        return layout.TryGet(index, out PagePlacement placement) ? placement : null;
+    }
+
+    private void ShowDocumentPoint(PagePlacement placement, double localX, double localY, double height)
+    {
+        if (PinchOwnsViewport)
+            return;
+
+        double x = (placement.Left + localX) * zoom;
+        double y = (placement.Top + localY) * zoom;
+        double left = PageScroll.HorizontalOffset;
+        double top = PageScroll.VerticalOffset;
+        double? horizontal = x < left || x + 2 > left + PageScroll.ViewportWidth
+            ? Math.Max(0, x - 16) : null;
+        double? vertical = y < top || y + height * zoom > top + PageScroll.ViewportHeight
+            ? Math.Max(0, y - 24) : null;
+        if (horizontal is not null || vertical is not null)
+        {
+            PageScroll.UpdateLayout();
+            PageScroll.ChangeView(horizontal, vertical, null, true);
+        }
+    }
+
+    private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
+    {
+        if (suspendedView is not null || HandleGestureZoom(args.IsIntermediate))
+            return;
+        double top = PageScroll.VerticalOffset;
+        if (top != scrollTop)
+            scrollDirection = top > scrollTop ? 1 : -1;
+        scrollTop = top;
+        PageInfo? previous = page;
+        UpdateViewportPage();
+        UpdateScrolledDragSelection();
+        if (ReferenceEquals(page, previous) && selectedTable is not null)
+            DrawTableObjectSelection();
+        if (ReferenceEquals(page, previous) && selectedTableCells is not null)
+            DrawTableCellBlock();
+        QueueRender();
+    }
+
+    private void UpdateViewportPage()
+    {
+        if (page is not PageInfo current || continuousPages is not { } layout || !layout.Matches(current))
+            return;
+
+        double top = PageScroll.VerticalOffset / zoom;
+        PagePlacement visible = top > 0 && PageScroll.VerticalOffset >= PageScroll.ScrollableHeight - 0.5
+            ? layout.AtOffset(layout.Height)
+            : layout.AtOffset(top);
+        PageInfo shown = layout.Describe(current, visible);
+        if (current == shown)
+            return;
+
+        page = shown;
+        RefreshViewportOverlays(page);
+        RefreshButtons();
+    }
+
+    private void QueueRender(uint? priorityPage = null)
+    {
+        if (closing || page is not { } current || continuousPages?.Matches(current) != true)
+            return;
+
+        viewVersion++;
+        if (priorityPage is uint index)
+            pendingPriorityRenderPage = index;
+        ScheduleRender(immediate: true);
+    }
+
+    private void ScheduleRender(bool immediate)
+    {
+        if (closing || suspendedView is not null || renderRequest is not null || renderPosted || page is not { } current ||
+            continuousPages?.Matches(current) != true || PinchOwnsViewport)
+            return;
+
+        bool priority = pendingPriorityRenderPage is not null || firstPaintDocument == current.Target.DocumentId;
+        if (priority || immediate)
+        {
+            renderTimer.Stop();
+            renderPosted = DispatcherQueue.TryEnqueue(priority ? DispatcherQueuePriority.Normal : DispatcherQueuePriority.Low,
+                async () =>
+                {
+                    renderPosted = false;
+                    await RenderPagesAsync();
+                });
+            if (renderPosted)
+                return;
+        }
+
+        if (!renderTimer.IsRunning)
+            renderTimer.Start();
+    }
+
+    private async void OnRenderTick(DispatcherQueueTimer sender, object args) => await RenderPagesAsync();
+
+    private sealed record TileWork(PagePlacement Placement, PageTile Tile, PageViewport Viewport, bool Visible, double Distance);
+
+    private async Task RenderPagesAsync()
+    {
+        if (closing || suspendedView is not null || renderRequest is not null || page is not PageInfo current ||
+            continuousPages is not { } layout || !layout.Matches(current) ||
+            PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport)
+            return;
+
+        uint? priorityPage = pendingPriorityRenderPage ?? (firstPaintDocument == current.Target.DocumentId ? current.Page : null);
+        pendingPriorityRenderPage = null;
+        ulong version = viewVersion;
+        ulong placementVersion = layout.PlacementVersion;
+        double renderZoom = zoom;
+        double deviceScale = Root.XamlRoot?.RasterizationScale ?? 1;
+        double scale = CurrentTileScale(layout, deviceScale);
+        using var request = new CancellationTokenSource();
+        renderRequest = request;
+        bool more = false;
+        bool urgent = false;
+        try
+        {
+            List<TileWork> plan = PlanTiles(layout, scale, priorityPage);
+            RetainTileSurfaces(current, plan, scale);
+            TileWork? missing = plan.FirstOrDefault(item => !pageSurfaces.TryGetValue(item.Placement.Index, out PageSurface? surface) ||
+                !surface.Covers(current, item.Tile, scale));
+            if (missing is not { Placement: var placement, Tile: var tile, Viewport: var viewport, Visible: var visible })
+                return;
+
+            more = true;
+            urgent = visible;
+            if (layout.Measured(current, placement.Index) is not PageInfo measured)
+            {
+                measured = await worker.GetPageAsync(current, placement.Index, request.Token);
+                if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request))
+                    return;
+                ApplyPageMeasurements(layout, [measured]);
+                if (visible && priorityPage == placement.Index && viewVersion == version)
+                    pendingPriorityRenderPage ??= priorityPage;
+                return;
+            }
+
+            PageFrame frame = await worker.RenderAsync(measured, viewport, request.Token);
+            if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request) ||
+                scale != CurrentTileScale(layout, deviceScale) || (version != viewVersion && (GetPageRegion(placement, PrefetchMargin()) is not { } recent ||
+                    !PageTile.Overlaps(recent, viewport.Region))))
+                return;
+
+            PageSurface painted = GetPageSurface(placement);
+            painted.Commit(measured, tile, viewport, renderZoom, frame);
+            ArrangePage(painted, placement);
+            if (GetPageRegion(placement, 0) is { } currentVisible && PageTile.Overlaps(currentVisible, viewport.Region))
+            {
+                CompleteFirstPaint(current.Target.DocumentId);
+                if (pdfCancellation is null && StatusText.Text == RenderingStatus)
+                    StatusText.Text = documentError ?? string.Empty;
+            }
+        }
+        catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
+        {
+        }
+        catch (Exception error)
+        {
+            more = false;
+            if (!closing && !request.IsCancellationRequested)
+            {
+                StatusText.Text = "쪽을 표시할 수 없습니다. " + error.Message;
+                CompleteFirstPaint(current.Target.DocumentId);
+            }
+        }
+        finally
+        {
+            renderRequest = null;
+            if (more || version != viewVersion)
+                ScheduleRender(urgent || version != viewVersion);
+        }
+    }
+
+    private double CurrentTileScale(ContinuousPageLayout layout, double deviceScale) =>
+        PageTile.RasterScale(Math.Min(PageScroll.ViewportWidth, layout.Width * zoom),
+            PageScroll.ViewportHeight, zoom, deviceScale);
+
+    private double PrefetchMargin() => Math.Clamp(PageScroll.ViewportHeight * 0.75, 192, 640);
+
+    private List<TileWork> PlanTiles(ContinuousPageLayout layout, double scale, uint? priorityPage)
+    {
+        var visible = new List<TileWork>();
+        var ahead = new List<TileWork>();
+        double margin = PrefetchMargin();
+        double top = PageScroll.VerticalOffset / zoom;
+        double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / zoom;
+        double centerY = (top + bottom) / 2;
+        double centerX = (PageScroll.HorizontalOffset + PageScroll.ViewportWidth / 2) / zoom;
+        foreach (PagePlacement placement in layout.Intersecting(top - margin / zoom, bottom + margin / zoom))
+        {
+            if (GetPageRegion(placement, margin) is not { } near)
+                continue;
+            RenderRegion? shown = GetPageRegion(placement, 0);
+            foreach (PageTile tile in PageTile.Intersecting(near, scale))
+            {
+                PageViewport viewport = tile.Viewport(placement.Width, placement.Height, scale, zoom);
+                RenderRegion area = viewport.Region;
+                if (area.Width <= 0 || area.Height <= 0)
+                    continue;
+                bool onScreen = shown is not null && PageTile.Overlaps(shown, area);
+                double x = placement.Left + area.X + area.Width / 2;
+                double y = placement.Top + area.Y + area.Height / 2;
+                double distance = Math.Abs(x - centerX) + Math.Abs(y - centerY);
+                if (!onScreen && Math.Sign(y - centerY) == scrollDirection)
+                    distance *= 0.65;
+                (onScreen ? visible : ahead).Add(new TileWork(placement, tile, viewport, onScreen, distance));
+            }
+        }
+        return visible.OrderByDescending(item => item.Placement.Index == priorityPage)
+            .ThenBy(item => item.Distance).Concat(ahead.OrderBy(item => item.Distance).Take(PrefetchTiles)).ToList();
+    }
+
+    private void RetainTileSurfaces(PageInfo current, List<TileWork> plan, double scale)
+    {
+        var keep = plan.ToLookup(item => item.Placement.Index);
+        int fallbackBudget = ScaleFallbackTiles;
+        foreach (uint index in pageSurfaces.Keys.ToArray())
+        {
+            PageSurface surface = pageSurfaces[index];
+            if (!keep.Contains(index))
+            {
+                PageLayers.Children.Remove(surface.Layer);
+                pageSurfaces.Remove(index);
+                continue;
+            }
+
+            IEnumerable<TileWork> tiles = keep[index];
+            if (tileScale != scale)
+            {
+                RenderRegion? visible = GetPageRegion(tiles.First().Placement, 0);
+                fallbackBudget -= surface.HoldVisibleFallback(visible, fallbackBudget);
+            }
+            surface.Retain(tiles.Where(item => item.Visible || surface.Covers(current, item.Tile, scale))
+                .Select(item => item.Tile).ToHashSet());
+            if (tiles.Where(item => item.Visible).All(item => surface.Covers(current, item.Tile, scale)))
+                surface.ClearFallback();
+        }
+
+        tileScale = scale;
+        foreach (PagePlacement placement in plan.Where(item => item.Visible).Select(item => item.Placement).Distinct())
+            GetPageSurface(placement);
+    }
+
+    private void CompleteFirstPaint(ulong documentId)
+    {
+        if (firstPaintDocument != documentId || page is not { } active || active.Target.DocumentId != documentId)
+            return;
+
+        firstPaintDocument = null;
+        UpdateAutomationDocument(active);
+    }
+
+    private bool ApplyPageMeasurements(ContinuousPageLayout layout, IEnumerable<PageInfo> measuredPages)
+    {
+        if (PinchOwnsViewport)
+            return false;
+
+        bool changed = false;
+        foreach (PageInfo measured in measuredPages)
+            changed |= layout.Measure(measured);
+        if (!changed)
+        {
+            if (page is { } current)
+                RefreshDocumentStatusBar(current);
+            return false;
+        }
+
+        // Preserve the top visible sheet and the offset inside it when different paper sizes reflow the document.
+        double before = PageScroll.VerticalOffset;
+        PagePlacement anchor = layout.AtOffset(before / zoom);
+        double localOffset = before / zoom - anchor.Top;
+        layout.Rebuild();
+        UpdatePageExtent(layout);
+        if (layout.TryGet(anchor.Index, out PagePlacement updated))
+        {
+            double offset = (updated.Top + Math.Min(localOffset, updated.Height)) * zoom;
+            if (Math.Abs(before - offset) > 0.5)
+            {
+                PageScroll.UpdateLayout();
+                PageScroll.ChangeView(null, offset, null, true);
+            }
+        }
+        UpdateViewportPage();
+        RefreshViewportOverlays(page);
+        return true;
+    }
+
+    private bool OwnsRender(PageInfo current, ContinuousPageLayout layout, ulong placementVersion,
+        double renderZoom, double deviceScale, CancellationTokenSource request) =>
+        !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
+        layout.PlacementVersion == placementVersion && page is { } active &&
+        active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
+        zoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
+
+    private IEnumerable<PagePlacement> VisiblePages(ContinuousPageLayout layout)
+    {
+        double top = PageScroll.VerticalOffset / zoom;
+        double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / zoom;
+        double margin = PageOverscan / zoom;
+        return layout.Intersecting(top - margin, bottom + margin)
+            .OrderByDescending(placement => Math.Min(placement.Bottom, bottom) - Math.Max(placement.Top, top));
+    }
+
+    private RenderRegion? GetPageRegion(PagePlacement placement, double margin)
+    {
+        double pageX = placement.Left * zoom;
+        double pageY = placement.Top * zoom;
+        double horizontal = Math.Min(margin, 192);
+        double left = Math.Max(PageScroll.HorizontalOffset - horizontal, pageX);
+        double top = Math.Max(PageScroll.VerticalOffset - margin, pageY);
+        double right = Math.Min(PageScroll.HorizontalOffset + PageScroll.ViewportWidth + horizontal,
+            pageX + placement.Width * zoom);
+        double bottom = Math.Min(PageScroll.VerticalOffset + PageScroll.ViewportHeight + margin,
+            pageY + placement.Height * zoom);
+        return right > left && bottom > top
+            ? new RenderRegion((left - pageX) / zoom, (top - pageY) / zoom, (right - left) / zoom, (bottom - top) / zoom)
+            : null;
+    }
+
+    private PageSurface GetPageSurface(PagePlacement placement)
+    {
+        if (pageSurfaces.TryGetValue(placement.Index, out PageSurface? existing))
+            return existing;
+
+        var sheet = new Canvas
+        {
+            Background = (Brush)PageLayers.Resources["PagePaperBrush"],
+            Clip = new RectangleGeometry(),
+        };
+        var surface = new PageSurface(sheet);
+        pageSurfaces.Add(placement.Index, surface);
+        PageLayers.Children.Add(sheet);
+        ArrangePage(surface, placement);
+        return surface;
+    }
+
+    private void ArrangePage(PageSurface surface, PagePlacement placement)
+    {
+        surface.Layer.Width = placement.Width * zoom;
+        surface.Layer.Height = placement.Height * zoom;
+        ((RectangleGeometry)surface.Layer.Clip!).Rect = new Rect(0, 0, surface.Layer.Width, surface.Layer.Height);
+        Canvas.SetLeft(surface.Layer, placement.Left * zoom);
+        Canvas.SetTop(surface.Layer, placement.Top * zoom);
+        surface.Arrange(zoom);
+    }
+
+    private sealed class PageSurface(Canvas layer)
+    {
+        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale);
+        private readonly Dictionary<PageTile, Raster> rasters = [];
+        private readonly List<Raster> fallback = [];
+
+        public Canvas Layer { get; } = layer;
+
+        public bool Covers(PageInfo page, PageTile tile, double scale) => rasters.TryGetValue(tile, out Raster? raster) &&
+            raster.Target == page.Target && raster.FontGeneration == page.FontGeneration && raster.Scale == scale;
+
+        public void Retain(HashSet<PageTile> keep)
+        {
+            foreach (PageTile tile in rasters.Keys.Where(tile => !keep.Contains(tile)).ToArray())
+            {
+                Layer.Children.Remove(rasters[tile].Image);
+                rasters.Remove(tile);
+            }
+        }
+
+        public int HoldVisibleFallback(RenderRegion? visible, int limit)
+        {
+            foreach (Raster raster in rasters.Values)
+            {
+                if (visible is not null && fallback.Count < limit && PageTile.Overlaps(visible, raster.Bounds))
+                    fallback.Add(raster);
+                else
+                    Layer.Children.Remove(raster.Image);
+            }
+            rasters.Clear();
+            for (int index = fallback.Count - 1; index >= 0; index--)
+            {
+                Raster raster = fallback[index];
+                if (index >= limit || visible is null || !PageTile.Overlaps(visible, raster.Bounds))
+                {
+                    Layer.Children.Remove(raster.Image);
+                    fallback.RemoveAt(index);
+                }
+            }
+            return fallback.Count;
+        }
+
+        public void ClearFallback()
+        {
+            foreach (Raster raster in fallback)
+                Layer.Children.Remove(raster.Image);
+            fallback.Clear();
+        }
+
+        public void Commit(PageInfo page, PageTile tile, PageViewport viewport, double zoom, PageFrame frame)
+        {
+            bool cached = rasters.TryGetValue(tile, out Raster? previous);
+            Image image = previous?.Image ?? new Image { Stretch = Stretch.Fill };
+            var bitmap = image.Source as WriteableBitmap;
+            if (bitmap is null || bitmap.PixelWidth != frame.PixelWidth || bitmap.PixelHeight != frame.PixelHeight)
+                bitmap = new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);
+            using (Stream pixels = bitmap.PixelBuffer.AsStream())
+                pixels.Write(frame.Bgra, 0, frame.Bgra.Length);
+            bitmap.Invalidate();
+            if (!ReferenceEquals(image.Source, bitmap))
+                image.Source = bitmap;
+
+            double scale = frame.DeviceScale * zoom;
+            rasters[tile] = new Raster(image, new RenderRegion(frame.OriginX / scale, frame.OriginY / scale,
+                frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale);
+            if (!cached)
+                Layer.Children.Add(image);
+        }
+
+        public void Arrange(double zoom)
+        {
+            foreach (Raster raster in fallback.Concat(rasters.Values))
+            {
+                RenderRegion bounds = raster.Bounds;
+                Canvas.SetLeft(raster.Image, bounds.X * zoom);
+                Canvas.SetTop(raster.Image, bounds.Y * zoom);
+                raster.Image.Width = bounds.Width * zoom;
+                raster.Image.Height = bounds.Height * zoom;
+            }
+        }
+    }
+}

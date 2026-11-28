@@ -1,0 +1,110 @@
+using System.Runtime.InteropServices;
+using Windows.Foundation;
+using Windows.System;
+
+namespace Rhwp.WinUI;
+
+public sealed partial class DocumentEditor
+{
+    private const int DoubleClickWidthMetric = 36;
+    private const int DoubleClickHeightMetric = 37;
+    private const int DragWidthMetric = 68;
+    private const int DragHeightMetric = 69;
+
+    private sealed record PageClick(DocumentTarget Target, uint Page, ulong Timestamp, Point Origin, PageClick? Previous)
+    {
+        public int Count { get; } = (Previous?.Count ?? 0) + 1;
+        public TableContext? Table { get; set; }
+        public PictureContext? Picture { get; set; }
+        public bool Shape { get; set; }
+        public NativeTextUnit? TextUnit => Previous switch
+        {
+            null or { Table: not null } or { Picture: not null } or { Shape: true } => null,
+            { Previous: { Table: null, Picture: null, Shape: false } } => NativeTextUnit.Sentence,
+            _ => NativeTextUnit.Word,
+        };
+    }
+
+    private PageClick? lastPageClick;
+    private Point mouseDownPosition;
+    private Size mouseDragTolerance;
+    private bool textDragStarted;
+
+    private PageClick? BeginPageClick(PageInfo page, Point position, ulong timestamp)
+    {
+        double scale = Root.XamlRoot?.RasterizationScale ?? 1;
+        uint dpi = (uint)Math.Round(96 * scale);
+        mouseDownPosition = position;
+        mouseDragTolerance = GetMouseTolerance(DragWidthMetric, DragHeightMetric, dpi, scale);
+        textDragStarted = false;
+
+        if (IsKeyPressed(VirtualKey.Control) || IsKeyPressed(VirtualKey.Shift) || IsKeyPressed(VirtualKey.Menu))
+        {
+            lastPageClick = null;
+            return null;
+        }
+
+        PageClick? previous = null;
+        Size tolerance = GetMouseTolerance(DoubleClickWidthMetric, DoubleClickHeightMetric, dpi, scale);
+        if (lastPageClick is { Count: < 3 } last && last.Target == page.Target && last.Page == page.Page &&
+            timestamp >= last.Timestamp && timestamp - last.Timestamp <= 1000UL * GetDoubleClickTime() &&
+            WithinMouseTolerance(last.Origin, position, tolerance))
+            previous = last;
+
+        return lastPageClick = new PageClick(page.Target, page.Page, timestamp, previous?.Origin ?? position, previous);
+    }
+
+    private async Task ShowDoubleClickedObjectPropertiesAsync(PageClick click)
+    {
+        // Property commands settle the direct-input queue themselves. Wait for the
+        // queued hit tests here so a command never waits on its own queue entry.
+        await pendingDirectEdits;
+        if (!ReferenceEquals(lastPageClick, click) || !DocumentActionsAvailable)
+            return;
+
+        if (click is { Table: { } table, Previous.Table: { } previousTable } &&
+            IsSelectedTable(table) && IsSelectedTable(previousTable))
+        {
+            lastPageClick = null;
+            await ShowTableObjectDialogAsync(table, resize: false);
+        }
+        else if (click is { Picture: { } picture, Previous.Picture: { } previousPicture } &&
+            ReferenceEquals(selectedPicture, picture) && IsCurrentPicture(previousPicture) &&
+            picture.Picture.Address.Matches(previousPicture.Picture.Address))
+        {
+            lastPageClick = null;
+            await ShowPicturePropertiesAsync(picture);
+        }
+    }
+
+    private bool ContinueTextDrag(Point position)
+    {
+        if (!textDragStarted && !WithinMouseTolerance(mouseDownPosition, position, mouseDragTolerance))
+        {
+            textDragStarted = true;
+            lastPageClick = null;
+        }
+        return textDragStarted;
+    }
+
+    private static Size GetMouseTolerance(int width, int height, uint dpi, double scale) =>
+        new(Math.Max(1, GetSystemMetricsForDpi(width, dpi)) / (2 * scale),
+            Math.Max(1, GetSystemMetricsForDpi(height, dpi)) / (2 * scale));
+
+    private static bool WithinMouseTolerance(Point origin, Point position, Size tolerance) =>
+        Math.Abs(position.X - origin.X) <= tolerance.Width && Math.Abs(position.Y - origin.Y) <= tolerance.Height;
+
+    private static int CompareInTextContainer(TextPosition left, TextPosition right)
+    {
+        uint leftParagraph = left.CellPath.Length > 0 ? left.CellPath[^1].Paragraph : left.Paragraph;
+        uint rightParagraph = right.CellPath.Length > 0 ? right.CellPath[^1].Paragraph : right.Paragraph;
+        return leftParagraph == rightParagraph ? left.ScalarOffset.CompareTo(right.ScalarOffset) :
+            leftParagraph.CompareTo(rightParagraph);
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetDoubleClickTime();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+}

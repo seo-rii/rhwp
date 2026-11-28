@@ -38,6 +38,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public static readonly EditorPreferences Default = new(EditorTheme.System, LocalAgentProvider.Codex);
 
     public ObjectPropertiesPresentation ObjectProperties { get; init; } = ObjectPropertiesPresentation.Side;
+    public bool OpenDocumentsInTabs { get; init; } = true;
     public bool ShowRecentFonts { get; init; } = true;
     public int RecentFontCount { get; init; } = 3;
     public string[] RecentFonts { get; init; } = [];
