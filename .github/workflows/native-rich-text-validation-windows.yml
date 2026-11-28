@@ -49,6 +49,7 @@ jobs:
             /assets/
             /data/font-metrics/
             /saved/blank2010.hwp
+            /saved/blank_hwpx.hwpx
             /mydocs/manual/
             /mydocs/tech/agent_roadmap/
             /packaging/crates-io/
