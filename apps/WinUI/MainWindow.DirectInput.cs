@@ -68,11 +68,7 @@ public sealed partial class MainWindow
             return;
         PointerPoint point = args.GetCurrentPoint(PageCanvas);
         if (!point.Properties.IsLeftButtonPressed)
-        {
-            if (point.Properties.IsRightButtonPressed)
-                _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
             return;
-        }
 
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
@@ -409,6 +405,7 @@ public sealed partial class MainWindow
         }
 
         await pendingDirectEdits;
+        await CommitFormattingFontSizeAsync(restoreEditorFocus: false);
     }
 
     private async Task DrainDirectEditsAsync()

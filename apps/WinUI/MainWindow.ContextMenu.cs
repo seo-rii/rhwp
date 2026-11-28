@@ -12,11 +12,22 @@ public sealed partial class MainWindow
     private async void OnPageRightTapped(object sender, RightTappedRoutedEventArgs args)
     {
         lastTextClick = null;
-        Point position = args.GetPosition(PageCanvas);
-        if (dragPointer is not null || !AcceptPageInput(position, out PageInfo current, out Point location))
+        if (dragPointer is not null ||
+            !AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo requested, out _))
             return;
 
         args.Handled = true;
+        Point viewportPosition = args.GetPosition(PageScroll);
+        await SettleDirectInputAsync();
+        if (!DocumentActionsAvailable || dragPointer is not null ||
+            page?.Target.DocumentId != requested.Target.DocumentId)
+            return;
+
+        // Applying a focused font size can move the content below the pointer.
+        Point position = PageScroll.TransformToVisual(PageCanvas).TransformPoint(viewportPosition);
+        if (!AcceptPageInput(position, out PageInfo current, out Point location))
+            return;
+
         bool textContext = false;
         TableContext? tableContext = null;
         PictureContext? pictureContext = null;
