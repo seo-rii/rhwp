@@ -64,6 +64,22 @@ function Select-Theme($combo, [string] $name) {
     throw "Theme option unavailable: $name"
 }
 
+function Wait-EnabledApply([IntPtr] $handle) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $app.Refresh()
+        if ($app.HasExited) { throw "Editor exited with code $($app.ExitCode) before applying the theme." }
+        try {
+            $settings = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+            $apply = Find-RhwpId $settings 'PropertyApply'
+            if ($apply -and $apply.Current.IsEnabled -and -not $apply.Current.IsOffscreen) { return $apply }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {}
+        Start-Sleep -Milliseconds 125
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The Apply button did not become available after closing the theme selector.'
+}
+
 function Read-Theme($settings) {
     $combo = Find-RhwpId $settings 'EditorTheme'
     $selection = $combo.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
@@ -153,8 +169,11 @@ try {
         $proof.stage = "apply $($theme.title)"
         $settings = Open-PropertyWindow 'FileMenu' 'EditorSettings' '설정' 'EditorTheme'
         if ((Read-Theme $settings) -cne $previousTheme) { throw 'The previous theme selection was lost before restart.' }
+        $settingsHandle = [IntPtr] $settings.Current.NativeWindowHandle
+        $proof.stage = "select $($theme.title)"
         Select-Theme (Find-RhwpId $settings 'EditorTheme') $theme.title
-        Invoke-NativeControl (Find-RhwpId $settings 'PropertyApply')
+        $proof.stage = "invoke Apply for $($theme.title)"
+        Invoke-NativeControl (Wait-EnabledApply $settingsHandle)
         $null = Wait-RhwpState $app $proof.stage {
             if (Test-Path -LiteralPath $settingsPath) {
                 $saved = Get-Content -Raw -LiteralPath $settingsPath | ConvertFrom-Json
