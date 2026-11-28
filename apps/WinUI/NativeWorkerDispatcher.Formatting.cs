@@ -20,13 +20,13 @@ internal enum NativeCharacterDecoration
 }
 
 internal sealed record NativeFormattingCapabilities(bool Edit, bool Inspect, bool FontAndColor, bool SystemFonts,
-    bool ParagraphStyles, bool Decorations, bool Highlight, bool Typing);
+    bool ParagraphStyles, bool Decorations, bool Highlight, bool Typing, bool FontLanguageSlots);
 internal sealed record NativeFormattingValue<T>(string Kind, T Value);
 internal sealed record NativeSelectionFormatting(NativeFormattingValue<bool> Bold,
     NativeFormattingValue<int> FontSize, string Alignment,
     NativeFormattingValue<string?>[]? FontNames, NativeFormattingValue<string?>? TextColor,
     NativeFormattingValue<bool>? Italic, NativeFormattingValue<bool>? Underline, NativeFormattingValue<bool>? Strikethrough,
-    NativeFormattingValue<string?>? ShadeColor);
+    NativeFormattingValue<string?>? ShadeColor, string? ParagraphStyleName = null);
 
 internal sealed record NativeParagraphStyle(byte Id, string Name)
 {
@@ -58,7 +58,8 @@ internal sealed partial class NativeWorkerDispatcher
             HasCapability(report.RootElement, "paragraphStyles"),
             HasCapability(report.RootElement, "characterDecorationFormatting"),
             HasCapability(report.RootElement, "characterHighlightFormatting"),
-            HasCapability(report.RootElement, "characterTypingFormatting"));
+            HasCapability(report.RootElement, "characterTypingFormatting"),
+            HasCapability(report.RootElement, "characterFontLanguageSlots"));
         return formattingCapabilities;
     }
 
@@ -97,8 +98,15 @@ internal sealed partial class NativeWorkerDispatcher
         ApplyFormattingCommand(expected, new { command = "formatCharacters", bold, fontSize }, cancellation);
 
     public Task<EditResult> FormatCharacterAppearanceAsync(DocumentTarget expected, string? fontName, string? textColor,
-        CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new { command = "formatCharacters", fontName, textColor }, cancellation);
+        CancellationToken cancellation, int? language = null)
+    {
+        if (language is not int slot)
+            return ApplyFormattingCommand(expected, new { command = "formatCharacters", fontName, textColor }, cancellation);
+
+        var fontSlotNames = new string?[7];
+        fontSlotNames[slot] = fontName;
+        return ApplyFormattingCommand(expected, new { command = "formatCharacters", fontSlotNames, textColor }, cancellation);
+    }
 
     public Task<EditResult> SetCharacterHighlightAsync(DocumentTarget expected, string shadeColor,
         CancellationToken cancellation) =>

@@ -94,6 +94,7 @@ public sealed partial class MainWindow
         selectedTable = new SelectedTable(context);
         DrawTableObjectSelection();
         StatusText.Text = TableSelectionStatus(context.Table);
+        RefreshDocumentStatusBar(page);
         RestorePageEditFocus();
     }
 
@@ -240,6 +241,7 @@ public sealed partial class MainWindow
         TableObjectOverlay.Children.Clear();
         if (StatusText.Text == TableSelectionStatus(table))
             StatusText.Text = "";
+        RefreshDocumentStatusBar(page);
     }
 
     private static string TableSelectionStatus(NativeTableObject table) =>

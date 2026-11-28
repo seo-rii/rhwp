@@ -139,6 +139,7 @@ public sealed partial class MainWindow
         selectedTableCells = new TableCellBlock(current, cells, phase);
         DrawTableCellBlock();
         StatusText.Text = CellBlockStatus(cells);
+        RefreshDocumentStatusBar(page);
         PageCanvas.Focus(FocusState.Programmatic);
     }
 
@@ -189,6 +190,7 @@ public sealed partial class MainWindow
         TableCellOverlay.Children.Clear();
         if (StatusText.Text == CellBlockStatus(active.Selection))
             StatusText.Text = "";
+        RefreshDocumentStatusBar(page);
     }
 
     private void DrawTableCellBlock()

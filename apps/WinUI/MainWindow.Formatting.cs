@@ -42,6 +42,8 @@ public sealed partial class MainWindow
                 FormattingToolbar.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 FormattingFontButton.Visibility = appearanceFormattingAvailable && systemFontChooserAvailable
                     ? Visibility.Visible : Visibility.Collapsed;
+                FontLanguageScope.Visibility = capabilities.FontLanguageSlots
+                    ? FormattingFontButton.Visibility : Visibility.Collapsed;
                 FormattingTextColorButton.Visibility = appearanceFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 ParagraphStyleButton.Visibility = basicFormattingAvailable && capabilities.ParagraphStyles
                     ? Visibility.Visible : Visibility.Collapsed;
@@ -75,6 +77,7 @@ public sealed partial class MainWindow
         bool canFormatText = canAlign && (typingFormattingAvailable ||
             selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
         ParagraphStyleButton.IsEnabled = canAlign && selection!.Focus.CellPath.Length <= 1;
+        FontLanguageScope.IsEnabled = canFormatText;
         FormattingFontButton.IsEnabled = canFormatText;
         FormattingTextColorButton.IsEnabled = canFormatText;
         FormattingHighlightButton.IsEnabled = canFormatText && highlightFormattingAvailable;

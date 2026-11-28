@@ -11,6 +11,10 @@ public sealed partial class MainWindow
 {
     private const string NoHighlightColor = "#FFFFFF";
 
+    private int? SelectedFontLanguage =>
+        FontLanguageScope is { Visibility: Visibility.Visible, SelectedIndex: > 0 } scope
+            ? scope.SelectedIndex - 1 : null;
+
     private enum CharacterAppearance
     {
         Font,
@@ -27,6 +31,12 @@ public sealed partial class MainWindow
     private async void OnFormattingHighlightClicked(object sender, RoutedEventArgs args) =>
         await ChooseCharacterAppearanceAsync(CharacterAppearance.Highlight);
 
+    private void OnFontLanguageChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (FormattingFontLabel is not null)
+            DisplayFormattingFont(displayedFormatting);
+    }
+
     private async Task ChooseCharacterAppearanceAsync(CharacterAppearance appearance)
     {
         await SettleDirectInputAsync();
@@ -41,6 +51,7 @@ public sealed partial class MainWindow
             !TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? requested, out TextSelection? original))
             return;
 
+        int? language = SelectedFontLanguage;
         string? value;
         editorBusy = true;
         RefreshButtons();
@@ -50,7 +61,7 @@ public sealed partial class MainWindow
                 requested.FontGeneration, original, CancellationToken.None);
             value = appearance switch
             {
-                CharacterAppearance.Font => await ShowFontChooserAsync(requested.Target, current),
+                CharacterAppearance.Font => await ShowFontChooserAsync(requested.Target, current, language ?? 0),
                 CharacterAppearance.TextColor => await ShowCharacterColorAsync(current?.TextColor, highlight: false),
                 CharacterAppearance.Highlight => await ShowCharacterColorAsync(current?.ShadeColor, highlight: true),
                 _ => throw new ArgumentOutOfRangeException(nameof(appearance)),
@@ -76,7 +87,7 @@ public sealed partial class MainWindow
         await QueueFormattingAsync(!typingFormattingAvailable, (current, _) => appearance switch
             {
                 CharacterAppearance.Font => worker.FormatCharacterAppearanceAsync(current.Target, value,
-                    textColor: null, CancellationToken.None),
+                    textColor: null, CancellationToken.None, language),
                 CharacterAppearance.TextColor => worker.FormatCharacterAppearanceAsync(current.Target, fontName: null,
                     value, CancellationToken.None),
                 CharacterAppearance.Highlight => worker.SetCharacterHighlightAsync(current.Target, value,
@@ -86,14 +97,15 @@ public sealed partial class MainWindow
             new FormattingContext(requested.Target, requested.FontGeneration, original));
     }
 
-    private async Task<string?> ShowFontChooserAsync(DocumentTarget document, NativeSelectionFormatting? formatting)
+    private async Task<string?> ShowFontChooserAsync(DocumentTarget document, NativeSelectionFormatting? formatting,
+        int language)
     {
         string[] installed = await worker.GetSystemFontFamiliesAsync(document, CancellationToken.None);
         if (installed.Length == 0)
             throw new InvalidOperationException("사용 가능한 시스템 글꼴이 없습니다.");
 
-        string? current = formatting?.FontNames is { Length: > 0 } names && names[0].Kind == "uniform"
-            ? names[0].Value : null;
+        string? current = formatting?.FontNames is { } names && language < names.Length &&
+            names[language] is { Kind: "uniform" } name ? name.Value : null;
         var search = new TextBox { PlaceholderText = "글꼴 검색" };
         AutomationProperties.SetName(search, "글꼴 검색");
         AutomationProperties.SetAutomationId(search, "FontFamilySearch");

@@ -11,7 +11,7 @@ public sealed partial class MainWindow
 {
     private static readonly TimeSpan FormattingReadDelay = TimeSpan.FromMilliseconds(120);
     private bool formattingInspectionAvailable;
-    private bool showingFormatting;
+    private NativeSelectionFormatting? displayedFormatting;
     private FormattingContext? lastFormattingContext;
     private CancellationTokenSource? formattingRead;
 
@@ -31,7 +31,7 @@ public sealed partial class MainWindow
         {
             formattingRead?.Cancel();
             lastFormattingContext = null;
-            if (showingFormatting)
+            if (displayedFormatting is not null)
                 DisplaySelectionFormatting(null);
             return;
         }
@@ -87,19 +87,14 @@ public sealed partial class MainWindow
 
     private void DisplaySelectionFormatting(NativeSelectionFormatting? value)
     {
-        showingFormatting = value is not null;
+        displayedFormatting = value;
+        string style = value?.ParagraphStyleName is { Length: > 0 } name ? name : "문단 양식";
+        if (ParagraphStyleLabel.Text != style)
+            ParagraphStyleLabel.Text = style;
+        SetFormattingItemStatus(ParagraphStyleButton, style);
         if (appearanceFormattingAvailable)
         {
-            NativeFormattingValue<string?>? fontName = value?.FontNames is { Length: > 0 } names ? names[0] : null;
-            string label = fontName switch
-            {
-                { Kind: "uniform", Value: { Length: > 0 } family } => family,
-                { Kind: "mixed" } => "혼합",
-                _ => "글꼴",
-            };
-            if (FormattingFontLabel.Text != label)
-                FormattingFontLabel.Text = label;
-            SetFormattingItemStatus(FormattingFontButton, fontName?.Kind == "mixed" ? "글꼴이 혼합되어 있음" : label);
+            DisplayFormattingFont(value);
             SetFormattingItemStatus(FormattingTextColorButton, value?.TextColor?.Kind == "mixed"
                 ? "글자색이 혼합되어 있음" : value?.TextColor?.Value ?? "");
         }
@@ -139,6 +134,22 @@ public sealed partial class MainWindow
         ShowAlignment(AlignRightButton, alignment == "right");
         ShowAlignment(AlignJustifyButton, alignment == "justify");
         ShowAlignment(MoreAlignmentButton, alignment is "distribute" or "split");
+    }
+
+    private void DisplayFormattingFont(NativeSelectionFormatting? value)
+    {
+        int language = SelectedFontLanguage ?? 0;
+        NativeFormattingValue<string?>? fontName = value?.FontNames is { } names && language < names.Length
+            ? names[language] : null;
+        string label = fontName switch
+        {
+            { Kind: "uniform", Value: { Length: > 0 } family } => family,
+            { Kind: "mixed" } => "혼합",
+            _ => "글꼴",
+        };
+        if (FormattingFontLabel.Text != label)
+            FormattingFontLabel.Text = label;
+        SetFormattingItemStatus(FormattingFontButton, fontName?.Kind == "mixed" ? "글꼴이 혼합되어 있음" : label);
     }
 
     private void ShowAlignment(Control control, bool active) =>

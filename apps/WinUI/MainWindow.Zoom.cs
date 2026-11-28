@@ -307,6 +307,8 @@ public sealed partial class MainWindow
     {
         FitWidthMenuItem.IsEnabled = enabled;
         FitPageMenuItem.IsEnabled = enabled;
+        StatusFitWidthButton.IsEnabled = enabled;
+        StatusFitPageButton.IsEnabled = enabled;
         ActualSizeMenuItem.IsEnabled = enabled;
     }
 }

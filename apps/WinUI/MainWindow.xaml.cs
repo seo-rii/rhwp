@@ -398,7 +398,7 @@ public sealed partial class MainWindow : Window
         RefreshFitZoomActions(available && page is not null);
         UndoButton.IsEnabled = available && page is not null && editorInfo?.CanUndo == true;
         RedoButton.IsEnabled = available && page is not null && editorInfo?.CanRedo == true;
-        PagePositionText.Text = page is PageInfo shown ? $"{shown.Page + 1} / {shown.PageCount}쪽" : "";
+        RefreshDocumentStatusBar(page);
         ZoomValueText.Text = page is null ? "" : $"{(int)Math.Round(zoom * 100)}%";
         RefreshSearchActions();
         RefreshClipboardActions(available);
@@ -407,6 +407,33 @@ public sealed partial class MainWindow : Window
         RefreshInsertActions();
         RefreshPageSetupAction();
         RefreshEditorMenuActions(available);
+    }
+
+    private void RefreshDocumentStatusBar(PageInfo? shown)
+    {
+        if (shown is { } current)
+            shown = continuousPages?.Measured(current, current.Page) ?? current;
+
+        string pages = shown is { } count ? $"{count.Page + 1} / {count.PageCount}쪽" : "";
+        string section = shown is { Section: uint index, SectionCount: uint total }
+            ? $"구역 {index + 1} / {total}" : "";
+        string mode = shown is null ? "" :
+            selectedPicture is not null ? "그림 선택" :
+            selectedTable is not null ? "표 선택" :
+            selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :
+            directEditing ? "편집" : "보기";
+        SetStatusBarText(PagePositionText, pages);
+        SetStatusBarText(DocumentSectionText, section);
+        SetStatusBarText(DocumentModeText, mode);
+    }
+
+    private static void SetStatusBarText(TextBlock control, string text)
+    {
+        if (control.Text != text)
+            control.Text = text;
+        Visibility visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (control.Visibility != visibility)
+            control.Visibility = visibility;
     }
 
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)

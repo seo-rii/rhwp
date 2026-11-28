@@ -2,7 +2,11 @@ namespace Rhwp.WinUI;
 
 internal sealed record DocumentTarget(ulong DocumentId, ulong Revision);
 internal sealed record PageInfo(DocumentTarget Target, ulong FontGeneration, uint Page,
-    uint PageCount, double Width, double Height);
+    uint PageCount, double Width, double Height)
+{
+    public uint? Section { get; init; }
+    public uint? SectionCount { get; init; }
+}
 internal sealed record RenderRegion(double X, double Y, double Width, double Height);
 
 internal sealed record PageViewport(RenderRegion Region, double Scale, double DeviceScale)

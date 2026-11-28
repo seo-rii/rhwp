@@ -41,6 +41,7 @@ public sealed partial class MainWindow
         selectedPicture = context;
         DrawPictureObjectSelection();
         StatusText.Text = PictureSelectedStatus;
+        RefreshDocumentStatusBar(page);
         RestorePageEditFocus();
     }
 
@@ -92,6 +93,7 @@ public sealed partial class MainWindow
         PictureObjectOverlay.Children.Clear();
         if (StatusText.Text == PictureSelectedStatus)
             StatusText.Text = "";
+        RefreshDocumentStatusBar(page);
     }
 
     private async Task ShowPicturePropertiesAsync(PictureContext context)

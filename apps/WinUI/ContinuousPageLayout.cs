@@ -91,10 +91,12 @@ internal sealed class ContinuousPageLayout
             known.PageCount == current.PageCount ? known : null;
     }
 
-    public PageInfo Describe(PageInfo document, PagePlacement placement) => document with
-    {
-        Page = placement.Index, Width = placement.Width, Height = placement.Height,
-    };
+    public PageInfo Describe(PageInfo document, PagePlacement placement) =>
+        Measured(document, placement.Index) ?? document with
+        {
+            Page = placement.Index, Width = placement.Width, Height = placement.Height,
+            Section = placement.Index == document.Page ? document.Section : null,
+        };
 
     public PagePlacement AtOffset(double y)
     {
