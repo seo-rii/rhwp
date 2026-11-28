@@ -107,16 +107,20 @@ public sealed partial class MainWindow
         if (!DocumentActionsAvailable || !IsSelectedTable(context))
             return;
 
-        editorBusy = true;
-        RefreshButtons();
+        bool applying = false;
         try
         {
             var dialog = new TableObjectDialog(context.Table, resize);
-            if (!await PropertyWindow.ShowAsync(this, resize ? "표 크기" : "표 속성", dialog,
-                    dialog.CanApply ? dialog.TryApply : null, height: resize ? 212 : 580) ||
-                !IsCurrentTablePage(context.Page) || !IsSelectedTable(context) || page is not PageInfo active)
+            if (!await ShowObjectPropertiesAsync(resize ? "표 크기" : "표 속성", dialog,
+                    dialog.CanApply ? dialog.TryApply : null, height: resize ? 212 : 580,
+                    isCurrentSelection: () => IsCurrentTablePage(context.Page) && IsSelectedTable(context)) ||
+                !DocumentActionsAvailable || !IsCurrentTablePage(context.Page) || !IsSelectedTable(context) ||
+                page is not PageInfo active)
                 return;
 
+            applying = true;
+            editorBusy = true;
+            RefreshButtons();
             CancellationToken token = CancellationToken.None;
             EditResult edit;
             if (dialog.SizeChange is { } size)
@@ -147,9 +151,14 @@ public sealed partial class MainWindow
         }
         finally
         {
-            editorBusy = false;
-            RefreshButtons();
-            RestorePageEditFocus();
+            if (applying)
+                editorBusy = false;
+            if (!closing)
+            {
+                RefreshButtons();
+                if (DocumentActionsAvailable && dragPointer is null)
+                    RestorePageEditFocus();
+            }
         }
     }
 
@@ -237,6 +246,7 @@ public sealed partial class MainWindow
     {
         if (selectedTable is not { Context.Table: var table })
             return;
+        CancelObjectPropertiesPane();
         selectedTable = null;
         TableObjectOverlay.Children.Clear();
         if (StatusText.Text == TableSelectionStatus(table))

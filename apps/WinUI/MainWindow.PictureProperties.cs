@@ -36,6 +36,8 @@ public sealed partial class MainWindow
         if (!IsCurrentPicture(context) || HasActiveComposition)
             return;
 
+        if (!ReferenceEquals(selectedPicture, context))
+            CancelObjectPropertiesPane();
         ClearTableObjectSelection();
         DismissDirectEditor(preservePointer);
         selectedPicture = context;
@@ -87,6 +89,7 @@ public sealed partial class MainWindow
     {
         if (selectedPicture is null)
             return;
+        CancelObjectPropertiesPane();
         selectedPicture = null;
         CancelPictureResize();
         PictureObjectOverlay.IsHitTestVisible = false;
@@ -103,14 +106,17 @@ public sealed partial class MainWindow
             pictureLimits is not { MaxDimension: > 0 } limits)
             return;
 
-        editorBusy = true;
-        RefreshButtons();
+        bool applying = false;
         try
         {
-            if (await ReadPictureSizeAsync(context.Picture, (uint)limits.MaxDimension) is not { } size ||
-                !ReferenceEquals(selectedPicture, context) || !IsCurrentPicture(context) || page is not { } current)
+            if (await ReadPictureSizeAsync(context, (uint)limits.MaxDimension) is not { } size ||
+                !DocumentActionsAvailable || !ReferenceEquals(selectedPicture, context) || !IsCurrentPicture(context) ||
+                page is not { } current)
                 return;
 
+            applying = true;
+            editorBusy = true;
+            RefreshButtons();
             await ApplyPictureSizeAsync(context, current, size);
         }
         catch (Exception error)
@@ -119,9 +125,14 @@ public sealed partial class MainWindow
         }
         finally
         {
-            editorBusy = false;
-            RefreshButtons();
-            RestorePageEditFocus();
+            if (applying)
+                editorBusy = false;
+            if (!closing)
+            {
+                RefreshButtons();
+                if (DocumentActionsAvailable && dragPointer is null)
+                    RestorePageEditFocus();
+            }
         }
     }
 
@@ -151,8 +162,9 @@ public sealed partial class MainWindow
         StatusText.Text = edit.Outcome.DocumentChanged ? "그림 크기를 변경했습니다." : "그림 크기가 변경되지 않았습니다.";
     }
 
-    private async Task<(uint Width, uint Height)?> ReadPictureSizeAsync(NativePictureObject picture, uint limit)
+    private async Task<(uint Width, uint Height)?> ReadPictureSizeAsync(PictureContext context, uint limit)
     {
+        NativePictureObject picture = context.Picture;
         NativePictureProperties properties = picture.Properties;
         double maximum = limit / PictureUnitsPerMillimeter;
         var formatter = new DecimalFormatter { FractionDigits = 2 };
@@ -189,7 +201,8 @@ public sealed partial class MainWindow
         }
 
         (uint Width, uint Height)? result = null;
-        if (!await PropertyWindow.ShowAsync(this, "그림 속성", fields, picture.CanResize ? Apply : null, height: 210))
+        if (!await ShowObjectPropertiesAsync("그림 속성", fields, picture.CanResize ? Apply : null, height: 210,
+                isCurrentSelection: () => ReferenceEquals(selectedPicture, context) && IsCurrentPicture(context)))
             return null;
         return result;
 

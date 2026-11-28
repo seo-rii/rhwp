@@ -12,13 +12,15 @@ public sealed partial class PropertyWindow : Window
 {
     private const int WindowOwner = -8;
     private readonly Func<bool>? apply;
+    private readonly Action? dock;
     private readonly FrameworkElement? ownerRoot;
     private readonly TaskCompletionSource<bool> dismissed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool accepted;
 
-    private PropertyWindow(Window owner, string title, FrameworkElement content, Func<bool>? apply)
+    private PropertyWindow(Window owner, string title, FrameworkElement content, Func<bool>? apply, Action? dock)
     {
         this.apply = apply;
+        this.dock = dock;
         InitializeComponent();
         Title = title;
         ownerRoot = owner.Content as FrameworkElement;
@@ -30,6 +32,7 @@ public sealed partial class PropertyWindow : Window
         InitializeWindowChrome();
         Fields.Content = content;
         ApplyButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
+        DockButton.Visibility = dock is null ? Visibility.Collapsed : Visibility.Visible;
         CloseButton.Content = apply is null ? "닫기" : "취소";
         AppWindow.Closing += (_, _) => DetachWindowResources();
         Closed += (_, _) =>
@@ -41,9 +44,9 @@ public sealed partial class PropertyWindow : Window
     }
 
     internal static async Task<bool> ShowAsync(Window owner, string title, FrameworkElement content,
-        Func<bool>? apply, int height)
+        Func<bool>? apply, int height, Action? dock = null)
     {
-        var window = new PropertyWindow(owner, title, content, apply);
+        var window = new PropertyWindow(owner, title, content, apply, dock);
         try
         {
             window.PlaceOver(owner, height);
@@ -135,6 +138,13 @@ public sealed partial class PropertyWindow : Window
     }
 
     private void OnCloseClicked(object sender, RoutedEventArgs args) => Dismiss();
+
+    private void OnDockClicked(object sender, RoutedEventArgs args)
+    {
+        Fields.Content = null;
+        dock?.Invoke();
+        Dismiss();
+    }
 
     private void OnEscapeInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
