@@ -25,7 +25,7 @@ public sealed partial class DocumentEditor
     {
         try
         {
-            (pdfLimits, documentMarkupLimit) = await worker.GetDocumentExportCapabilitiesAsync(CancellationToken.None);
+            (pdfLimits, documentMarkupLimit, supportsDocx) = await worker.GetDocumentExportCapabilitiesAsync(CancellationToken.None);
         }
         catch (Exception error)
         {

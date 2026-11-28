@@ -1,34 +1,39 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 
 namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
-    private const string WordExportLabel = "Word 호환 문서(.doc)로 내보내기…";
-    private const string HtmlExportLabel = "HTML로 내보내기…";
-
     private int? documentMarkupLimit;
+    private bool supportsDocx;
     private (DocumentMarkupFormat Format, CancellationTokenSource Operation)? markupExport;
 
     private void RefreshMarkupExportActions(bool available)
     {
         bool supported = documentMarkupLimit is not null;
-        ExportWordDocumentMenuItem.Visibility = ExportHtmlDocumentMenuItem.Visibility =
-            supported ? Visibility.Visible : Visibility.Collapsed;
-        bool canExport = available && page is not null && supported;
-        bool wordActive = markupExport is { Format: DocumentMarkupFormat.WordCompatible };
-        bool htmlActive = markupExport is { Format: DocumentMarkupFormat.Html };
-        bool canCancel = markupExport is { Operation.IsCancellationRequested: false };
-        ExportWordDocumentMenuItem.Text = wordActive ? "Word 내보내기 취소" : WordExportLabel;
-        ExportHtmlDocumentMenuItem.Text = htmlActive ? "HTML 내보내기 취소" : HtmlExportLabel;
-        ExportWordDocumentMenuItem.IsEnabled = canExport || (wordActive && canCancel);
-        ExportHtmlDocumentMenuItem.IsEnabled = canExport || (htmlActive && canCancel);
+        Refresh(ExportDocxDocumentMenuItem, DocumentMarkupFormat.Docx, "Word 문서(.docx)로 내보내기…", supported && supportsDocx);
+        Refresh(ExportWordDocumentMenuItem, DocumentMarkupFormat.WordCompatible, "Word 호환 문서(.doc)로 내보내기…", supported);
+        Refresh(ExportHtmlDocumentMenuItem, DocumentMarkupFormat.Html, "HTML로 내보내기…", supported);
+
+        void Refresh(MenuFlyoutItem item, DocumentMarkupFormat format, string label, bool enabled)
+        {
+            bool active = markupExport?.Format == format;
+            item.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+            item.Text = active ? "내보내기 취소" : label;
+            item.IsEnabled = enabled && ((available && page is not null)
+                || (active && markupExport is { Operation.IsCancellationRequested: false }));
+        }
     }
 
     private async void OnExportMarkupClicked(object sender, RoutedEventArgs args)
     {
-        bool word = ReferenceEquals(sender, ExportWordDocumentMenuItem);
-        DocumentMarkupFormat format = word ? DocumentMarkupFormat.WordCompatible : DocumentMarkupFormat.Html;
+        var (format, label, extension) = sender switch
+        {
+            MenuFlyoutItem item when item == ExportDocxDocumentMenuItem => (DocumentMarkupFormat.Docx, "Word 문서", ".docx"),
+            MenuFlyoutItem item when item == ExportWordDocumentMenuItem => (DocumentMarkupFormat.WordCompatible, "Word 호환 문서 (HTML 기반)", ".doc"),
+            _ => (DocumentMarkupFormat.Html, "HTML 문서", ".html")
+        };
         if (markupExport is { } activeExport)
         {
             if (activeExport.Format == format)
@@ -45,9 +50,6 @@ public sealed partial class DocumentEditor
         if (!DocumentActionsAvailable || page is not { } current || documentMarkupLimit is not int limit)
             return;
 
-        string label = word ? "Word 호환 문서" : "HTML";
-        string extension = word ? ".doc" : ".html";
-        string fileType = word ? "Word 호환 문서 (HTML 기반)" : "HTML 문서";
         string suggestedName = Path.GetFileNameWithoutExtension(fileName) ?? UntitledDocumentName;
         using var operation = new CancellationTokenSource();
         markupExport = (format, operation);
@@ -56,7 +58,7 @@ public sealed partial class DocumentEditor
         try
         {
             CancellationToken token = operation.Token;
-            string? destination = await PickExportPathAsync(suggestedName, fileType, extension);
+            string? destination = await PickExportPathAsync(suggestedName, label, extension);
             token.ThrowIfCancellationRequested();
             if (destination is null)
             {

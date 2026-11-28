@@ -73,6 +73,9 @@
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="PDF로 저장…" Icon="Save" IsEnabled="False"
                                     Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
+                    <MenuFlyoutItem x:Name="ExportDocxDocumentMenuItem" Text="Word 문서(.docx)로 내보내기…"
+                                    Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
+                                    AutomationProperties.AutomationId="ExportDocxDocument" />
                     <MenuFlyoutItem x:Name="ExportWordDocumentMenuItem" Text="Word 호환 문서(.doc)로 내보내기…"
                                     Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
                                     AutomationProperties.AutomationId="ExportWordDocument"
