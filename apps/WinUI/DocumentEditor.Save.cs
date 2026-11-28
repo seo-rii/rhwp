@@ -83,6 +83,8 @@ public sealed partial class DocumentEditor
             documentError = null;
             UpdateTitle();
             StatusText.Text = "저장했습니다. " + fileName;
+            if (!replaceOriginal)
+                await RecordRecentDocumentAsync(saved.File.Path);
             if (!saved.Status.Dirty)
             {
                 try

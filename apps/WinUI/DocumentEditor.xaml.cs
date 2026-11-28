@@ -144,7 +144,7 @@ public sealed partial class DocumentEditor : UserControl
             return;
 
         OpenedDocument? opened = null;
-        await ChangeDocumentAsync(async token =>
+        bool committed = await ChangeDocumentAsync(async token =>
         {
             opened = await worker.OpenWithLocationAsync(path, token, discardChanges: decision == UnsavedDecision.Discard);
             return opened.Page;
@@ -153,6 +153,8 @@ public sealed partial class DocumentEditor : UserControl
             AdoptSaveLocation(result, opened?.Location);
             await ClearRecoveryAsync();
         });
+        if (committed && opened is not null)
+            await RecordRecentDocumentAsync(opened.Location.Path);
     }
 
     private void OnFilesDragOver(object sender, DragEventArgs args)
@@ -393,6 +395,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
+        _ = RefreshRecentDocumentsAsync();
         observedXamlRoot = Root.XamlRoot;
         if (observedXamlRoot is { } root)
             root.Changed += OnXamlRootChanged;
@@ -441,6 +444,7 @@ public sealed partial class DocumentEditor : UserControl
         bool available = DocumentActionsAvailable;
         NewButton.IsEnabled = available;
         OpenButton.IsEnabled = available;
+        RecentDocumentsMenu.IsEnabled = available && recentDocumentPaths.Length > 0;
         SaveButton.IsEnabled = available && SaveTarget is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
         RefreshPdfActions(available);
