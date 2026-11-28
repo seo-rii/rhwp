@@ -14,6 +14,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -Path (Join-Path $PSScriptRoot 'RhwpShellFileDrop.cs') `
     -ReferencedAssemblies @('System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll')
+. (Join-Path $PSScriptRoot 'RhwpExplorerDrop.Helpers.ps1')
 Add-Type -ReferencedAssemblies @('System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll') -TypeDefinition @'
 using System;
 using System.Drawing;
@@ -254,7 +255,7 @@ $result = [ordered]@{
     sourceRevision = $env:RHWP_APP_SOURCE
     appSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     fixtureSha256 = $originalHash
-    transfer = 'OLE drag; CF_HDROP; Copy'
+    transfer = 'Physical file drag from Windows Explorer'
     pictures = @()
 }
 $app = $null
@@ -279,9 +280,9 @@ try {
         if (-not $paragraph) { throw 'The fixture paragraph is not physically visible.' }
         $bounds = $paragraph.Current.BoundingRectangle
         Set-RhwpForeground $app
-        $effect = [RhwpShellFileDrop]::Drop($editorHandle, $app.Id, [int]($bounds.Left + $bounds.Width * 0.5),
-            [int]($bounds.Top + $bounds.Height * 0.5), [string[]]@($image))
-        if ($effect -cne 'Copy') { throw "The native receiver returned $effect for $($format.extension)." }
+        $dropX = [int]($bounds.Left + $bounds.Width * 0.5)
+        $dropY = [int]($bounds.Top + $bounds.Height * 0.5)
+        $effect = Invoke-ExplorerFileDrop $image $editorHandle $app.Id $dropX $dropY
         $editor = Wait-RhwpState $app "the dropped $($format.extension) marks this fixture dirty and returns the native editor" {
             param($w)
             $app.MainWindowHandle -eq $editorHandle -and $app.MainWindowTitle.Contains(' * ') -and

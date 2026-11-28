@@ -12,13 +12,13 @@ permissions:
 env:
   RHWP_APP_SOURCE: c34f486e994d5807ba75fa219588f421f14bdc02
   RHWP_APP_TREE: ff28914f3baca23ab82d899ecd178b101726b6cc
-  RHWP_SKIA_SOURCE: a0e58278cc2cdc64c71758f18b0b50b6a7f7d591
-  RHWP_SKIA_TREE: b853f10509125e56af1f81653c81a2be0884138c
-  RHWP_SKIA_RUN: '46149055463'
+  RHWP_SKIA_SOURCE: c21b4d672441ab13516ff0f92783017ae3b1c6c2
+  RHWP_SKIA_TREE: ccedd9c924cbbd18f9e574821011eec765f56d22
+  RHWP_SKIA_RUN: '46151159805'
   RHWP_APP_REUSE_RUN: ''
   RHWP_APP_REUSE_ID: ''
   RHWP_APP_REUSE_SHA256: ''
-  RHWP_EXTENDED_NATIVE: ''
+  RHWP_EXTENDED_NATIVE: 'true'
 
 jobs:
   publish:
@@ -249,6 +249,17 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-picture-drop.json' -VerifyProperties
           if ($LASTEXITCODE -ne 0) { throw 'PNG/JPEG file drop, saved image data, or owned picture properties failed.' }
+
+      - name: Verify owned native Print dialog, page range, and Microsoft Print to PDF
+        shell: pwsh
+        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true'
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-print-two-pages.hwpx'
+          & './build-tools/New-TwoPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Print.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture $fixture `
+            -Evidence './evidence/gui-native-print.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows printing or the virtual-only printer test failed.' }
 
       - name: Preserve the Windows verification receipt and screenshots
         if: always()
