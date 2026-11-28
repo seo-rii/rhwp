@@ -179,7 +179,10 @@ try {
     }
     $hex.SetFocus()
     $hex.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($color)
-    if (-not (Test-RhwpFocus $app 'HexTextBox')) { throw 'The hex field lost focus before Apply.' }
+    $window = Wait-RhwpState $app 'the entered color enables Apply without losing hex input focus' {
+        param($w)
+        (Test-RhwpFocus $app 'HexTextBox') -and (Find-AppearanceApply $w)
+    } 8
     Click-LiveControl $app (Find-AppearanceApply $window)
     $window = Wait-RhwpState $app 'Apply from the focused hex input commits the selected text color' {
         param($w)

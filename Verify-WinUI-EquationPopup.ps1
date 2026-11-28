@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [switch] $RequireColor
+    [switch] $RequireColor,
+    [switch] $VerifyPointerInsert
 )
 
 $ErrorActionPreference = 'Stop'
@@ -226,7 +227,21 @@ try {
     } 15
     $previewPath = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), 'preview.png')
     $result.preview = Save-EquationPreview $app $window $previewPath $expectedColor
-    Click-EquationControl $app (Find-EquationButton $window '삽입')
+    if ($VerifyPointerInsert) {
+        $window = Wait-RhwpState $app 'the visible primary insert button is enabled' {
+            param($w)
+            $button = Find-EquationButton $w '삽입'
+            (Is-Visible $button) -and $button.Current.IsEnabled
+        } 8
+        Click-EquationControl $app (Find-EquationButton $window '삽입')
+    }
+    else {
+        (Find-RhwpId $window 'EquationScript').SetFocus()
+        $null = Wait-RhwpState $app 'the equation script has focus before confirming by keyboard' {
+            Test-RhwpFocus $app 'EquationScript'
+        } 8
+        Send-RhwpKeys $app @(0x11, 0x0D) # Ctrl+Enter accepts the same equation.
+    }
     $window = Wait-RhwpState $app 'inserting the native equation commits and restores editing focus' {
         $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
