@@ -70,6 +70,63 @@ function Locate-ScreenPoint($window, [double] $x, [double] $y) {
     }
 }
 
+function Select-DrawnRectangle($window, $drawing) {
+    $probe = [ordered]@{ geometry = $drawing; status = ''; mode = '' }
+    $result.drawingProbe = $probe
+    $fit = Find-RhwpId $window 'StatusFitPage'
+    $fit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    try {
+        $window = Wait-RhwpState $app 'the complete first page is visible after Fit Page' {
+            param($w)
+            $canvas = (Find-RhwpId $w 'DocumentCanvas').Current.BoundingRectangle
+            $viewport = (Find-RhwpId $w 'DocumentViewport').Current.BoundingRectangle
+            $probe.canvas = $canvas.ToString()
+            $probe.viewport = $viewport.ToString()
+            $probe.zoom = (Find-RhwpId $w 'ZoomValue').Current.Name
+            $widthScale = $canvas.Width / $drawing.pageWidth
+            $heightScale = $canvas.Height / $drawing.pageHeight
+            $widthScale -gt 0 -and [Math]::Abs($widthScale - $heightScale) -lt 0.01 -and
+                $canvas.Left -ge ($viewport.Left - 2) -and $canvas.Right -le ($viewport.Right + 2) -and
+                $canvas.Top -ge ($viewport.Top - 2) -and $canvas.Bottom -le ($viewport.Bottom + 2)
+        } 10
+        $canvas = (Find-RhwpId $window 'DocumentCanvas').Current.BoundingRectangle
+        $x = [int][Math]::Round($canvas.Left + $drawing.x * $canvas.Width / $drawing.pageWidth)
+        $y = [int][Math]::Round($canvas.Top + $drawing.y * $canvas.Height / $drawing.pageHeight)
+        $probe.screenPoint = [ordered]@{ x = $x; y = $y }
+        $element = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
+        if ($element) {
+            $probe.hitElement = [ordered]@{ id = $element.Current.AutomationId; class = $element.Current.ClassName }
+        }
+
+        Assert-RhwpForeground $app
+        [RhwpAcceptanceInput]::Click($x, $y, $app.Id)
+        $null = Wait-RhwpState $app 'the rectangle is selected with no document mutation' {
+            param($w)
+            $probe.status = (Find-RhwpId $w 'DocumentStatus').Current.Name
+            $probe.mode = (Find-RhwpId $w 'DocumentMode').Current.Name
+            $probe.status -ceq '도형 선택됨' -and $probe.mode -ceq '도형 선택' -and
+                -not $app.MainWindowTitle.Contains(' * ')
+        } 15
+    }
+    catch {
+        try {
+            $viewport = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
+            $image = [System.Drawing.Bitmap]::new([int]$viewport.Width, [int]$viewport.Height)
+            try {
+                $graphics = [System.Drawing.Graphics]::FromImage($image)
+                try { $graphics.CopyFromScreen([int]$viewport.Left, [int]$viewport.Top, 0, 0, $image.Size) }
+                finally { $graphics.Dispose() }
+                $screenshot = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), 'drawing.png')
+                $image.Save($screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+                $probe.screenshot = [IO.Path]::GetFileName($screenshot)
+            }
+            finally { $image.Dispose() }
+        }
+        catch { $probe.screenshotError = $_.Exception.Message }
+        throw
+    }
+}
+
 function Send-DoubleClick([int] $x, [int] $y) {
     Assert-RhwpForeground $app
     [RhwpAcceptanceInput]::Click($x, $y, $app.Id)
@@ -192,23 +249,10 @@ try {
     $window = Start-Fixture
     if ($geometryData.drawing) {
         $result.stage = 'select the drawn rectangle through a physical click'
-        $point = Locate-ScreenPoint $window $geometryData.drawing.x $geometryData.drawing.y
-        $result.drawingProbe = [ordered]@{
-            geometry = $geometryData.drawing
-            screenPoint = $point
-            status = ''
-            mode = ''
-        }
-        Assert-RhwpForeground $app
-        [RhwpAcceptanceInput]::Click($point.x, $point.y, $app.Id)
-        $window = Wait-RhwpState $app 'the rectangle is selected with no document mutation' {
-            param($w)
-            $result.drawingProbe.status = (Find-RhwpId $w 'DocumentStatus').Current.Name
-            $result.drawingProbe.mode = (Find-RhwpId $w 'DocumentMode').Current.Name
-            $result.drawingProbe.status -ceq '도형 선택됨' -and $result.drawingProbe.mode -ceq '도형 선택' -and
-                -not $app.MainWindowTitle.Contains(' * ')
-        } 15
+        Select-DrawnRectangle $window $geometryData.drawing
         $result.drawingSelected = $true
+        if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after rectangle selection.' }
+        $window = Start-Fixture
     }
 
     $result.stage = 'open the default table side pane and move its draft between both hosts'

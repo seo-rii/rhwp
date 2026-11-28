@@ -11,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
+Add-Type -AssemblyName System.Windows.Forms
 $storageFileType = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
 $pdfDocumentType = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
 $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -29,9 +30,6 @@ public static class RhwpDocumentPdfPicker
 {
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr window, uint command);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
-    public static extern IntPtr SetEditText(IntPtr window, uint message, IntPtr unused, string text);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
     public static extern IntPtr GetEditText(IntPtr window, uint message, IntPtr capacity, StringBuilder text);
@@ -104,22 +102,50 @@ function Get-PdfSavePicker([IntPtr] $editorWindow) {
     }
 }
 
-function Set-PickerFileName($control, [string] $path) {
-    $value = $null
-    if ($control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value) -and
-        -not $value.Current.IsReadOnly) {
-        $value.SetValue($path)
-        $readBack = $value.Current.Value
+function Submit-PickerFileName($currentPicker, [string] $path) {
+    $field = $currentPicker.FileName
+    $handle = [IntPtr]$field.Current.NativeWindowHandle
+    $pickerProcess = $currentPicker.Dialog.Current.ProcessId
+    Click-Control $field $pickerProcess
+    $priorClipboard = [System.Windows.Forms.Clipboard]::GetDataObject()
+    try {
+        [System.Windows.Forms.Clipboard]::SetText($path)
+        $deadline = [DateTime]::UtcNow.AddSeconds(8)
+        $pasted = $false
+        do {
+            $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+            $nativeFocus = [RhwpAcceptanceInput]::NativeFocus()
+            if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $currentPicker.Handle) {
+                throw 'The save picker lost foreground focus.'
+            }
+            if ($field.Equals($focused) -or ($handle -ne [IntPtr]::Zero -and $handle -eq $nativeFocus)) {
+                if (-not $pasted) {
+                    # Native key input updates the shell filename model as well as the Edit text.
+                    [RhwpAcceptanceInput]::Press([UInt16[]]@(0x11, 0x41))
+                    [RhwpAcceptanceInput]::Press([UInt16[]]@(0x11, 0x56))
+                    $pasted = $true
+                }
+                if ($handle -ne [IntPtr]::Zero) {
+                    $text = [Text.StringBuilder]::new($path.Length + 32)
+                    $null = [RhwpDocumentPdfPicker]::GetEditText($handle, 0x000D, [IntPtr]$text.Capacity, $text)
+                    $readBack = $text.ToString()
+                }
+                else {
+                    $readBack = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+                }
+                if ($readBack -ceq $path) {
+                    [RhwpAcceptanceInput]::Press([UInt16[]]@(0x0D))
+                    return $readBack
+                }
+            }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw 'The save picker filename field did not receive the typed destination.'
     }
-    else {
-        $handle = [IntPtr]$control.Current.NativeWindowHandle
-        if ($handle -eq [IntPtr]::Zero) { throw 'The filename field has no native HWND.' }
-        $null = [RhwpDocumentPdfPicker]::SetEditText($handle, 0x000C, [IntPtr]::Zero, $path)
-        $text = [Text.StringBuilder]::new($path.Length + 32)
-        $null = [RhwpDocumentPdfPicker]::GetEditText($handle, 0x000D, [IntPtr]$text.Capacity, $text)
-        $readBack = $text.ToString()
+    finally {
+        if ($priorClipboard) { [System.Windows.Forms.Clipboard]::SetDataObject($priorClipboard, $true) }
+        else { [System.Windows.Forms.Clipboard]::Clear() }
     }
-    if ($readBack -cne $path) { throw 'The save picker did not retain the selected path.' }
 }
 
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
@@ -191,15 +217,19 @@ try {
     } while (-not $picker -and [DateTime]::UtcNow -lt $deadline)
     if (-not $picker) { throw 'The editor did not open an identifiable native PDF save picker.' }
     $result.savePicker = $picker.Dialog.Current.Name
-    Set-PickerFileName $picker.FileName $pdfPath
-    if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $picker.Handle) { throw 'The save picker lost focus.' }
-    Click-Control $picker.Save $picker.Dialog.Current.ProcessId
+    $result.pickerFileName = Submit-PickerFileName $picker $pdfPath
 
+    $expectedSaveStatus = "PDF를 저장했습니다. $([IO.Path]::GetFileName($pdfPath))"
     $null = Wait-RhwpState $app 'the published PDF and save confirmation' {
         param($w)
         $status = Find-RhwpId $w 'DocumentStatus'
-        $status -and $status.Current.Name.StartsWith('PDF를 저장했습니다.') -and
-            (Test-Path -LiteralPath $pdfPath -PathType Leaf)
+        if (-not $status) { return $false }
+        $message = $status.Current.Name
+        if ($message.StartsWith('PDF를 저장했습니다.') -and $message -cne $expectedSaveStatus) {
+            throw "The picker confirmed a different filename. Editor status [$message]."
+        }
+        if ($message.StartsWith('PDF 작업을 완료할 수 없습니다.')) { throw $message }
+        $message -ceq $expectedSaveStatus -and (Test-Path -LiteralPath $pdfPath -PathType Leaf)
     } 45
     $file = Receive-WindowsOperation ($storageFileType::GetFileFromPathAsync($pdfPath)) $storageFileType
     $pdf = Receive-WindowsOperation ($pdfDocumentType::LoadFromFileAsync($file)) $pdfDocumentType

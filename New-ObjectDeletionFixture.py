@@ -81,7 +81,9 @@ with NativeWorker(args.library) as worker:
     if supports_drawing:
         reopened = worker.wait(worker.open_bytes(saved, replace=target))
         assert reopened["ok"], reopened
+        assert reopened["info"]["pageCount"] == 1, reopened
         target = {key: reopened["info"][key] for key in ("documentId", "revision")}
+        page = call("pageSize", page=0)["size"]
         for y in range(78, 410, 10):
             for x in range(110, 300, 16):
                 shape = call("pictureObjectAt", page=0, x=x, y=y, includeShapes=True)["shape"]
@@ -92,7 +94,8 @@ with NativeWorker(args.library) as worker:
                               for axis, dimension in (("x", "width"), ("y", "height"))}
                     hit = call("pictureObjectAt", page=0, includeShapes=True, **center)["shape"]
                     assert hit == shape and not shape["address"].get("cellPath"), (shape, hit)
-                    drawing = {**center, "bounds": bounds, "address": shape["address"]}
+                    drawing = {**center, "bounds": bounds, "address": shape["address"],
+                               "pageWidth": page["width"], "pageHeight": page["height"]}
                     break
             if drawing is not None:
                 break
