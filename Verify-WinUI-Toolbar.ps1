@@ -128,6 +128,8 @@ function Capture-ToolbarWindow($process, [string] $fileName) {
 }
 
 function Read-ToolbarActions($window) {
+    $dpi = [RhwpToolbarWindow]::GetDpiForWindow([IntPtr]$window.Current.NativeWindowHandle)
+    if ($dpi -eq 0) { throw 'Could not measure native toolbar element DPI.' }
     @(
         foreach ($id in $knownCommands) {
             $element = Find-RhwpId $window $id
@@ -137,6 +139,8 @@ function Read-ToolbarActions($window) {
                     name = $element.Current.Name
                     visible = (Test-VisibleElement $element)
                     enabled = $element.Current.IsEnabled
+                    widthDip = [Math]::Round($element.Current.BoundingRectangle.Width * 96.0 / $dpi)
+                    heightDip = [Math]::Round($element.Current.BoundingRectangle.Height * 96.0 / $dpi)
                 }
             }
         }
@@ -252,6 +256,57 @@ function Measure-FormattingDuringCaretMoves($process) {
     }
 }
 
+function Read-ToolbarZoom($window) {
+    $control = Find-RhwpId $window 'ZoomValue'
+    if ($control -and $control.Current.Name -match '(\d+)\s*%') {
+        return [int]$Matches[1]
+    }
+    return 0
+}
+
+function Invoke-ToolbarViewCommand($process, [string] $commandId) {
+    $window = Get-ToolbarWindow $process
+    Click-ToolbarAction $process (Find-RhwpId $window 'ViewMenu')
+    $window = Wait-RhwpState $process "the View command $commandId" {
+        param($w)
+        $command = Find-RhwpId $w $commandId
+        return (Test-VisibleElement $command) -and $command.Current.IsEnabled
+    } 8
+    $command = Find-RhwpId $window $commandId
+    $invoke = $command.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $invoke.Invoke()
+    Start-Sleep -Milliseconds 450
+}
+
+function Verify-ToolbarFitCommands($process) {
+    $wide = Resize-ToolbarWindow $process 1080
+    Invoke-ToolbarViewCommand $process 'FitPageWidth'
+    $fitWidth = Read-ToolbarZoom (Get-ToolbarWindow $process)
+
+    Invoke-ToolbarViewCommand $process 'FitWholePage'
+    $fitPage = Read-ToolbarZoom (Get-ToolbarWindow $process)
+    $short = Resize-ToolbarWindow $process 1080 470
+    $shorterFitPage = Read-ToolbarZoom (Get-ToolbarWindow $process)
+
+    Invoke-ToolbarViewCommand $process 'Zoom100Percent'
+    $manual = Read-ToolbarZoom (Get-ToolbarWindow $process)
+    $null = Resize-ToolbarWindow $process 560 500
+    $manualAfterResize = Read-ToolbarZoom (Get-ToolbarWindow $process)
+    $null = Resize-ToolbarWindow $process 1080
+
+    [PSCustomObject]@{
+        wideHeightDip = $wide.heightDip
+        shortHeightDip = $short.heightDip
+        widthFitPercent = $fitWidth
+        wholePageFitPercent = $fitPage
+        wholePageAfterShortenPercent = $shorterFitPage
+        manualPercent = $manual
+        manualAfterResizePercent = $manualAfterResize
+        passed = ($fitWidth -gt $fitPage -and $fitPage -gt $shorterFitPage -and
+            $shorterFitPage -gt 0 -and $manual -eq 100 -and $manualAfterResize -eq 100)
+    }
+}
+
 function Save-DarkToolbarProof {
     $record = [ordered] @{ status = 'unavailable' }
     $result.dark = $record
@@ -346,11 +401,20 @@ try {
         Click-ToolbarAction $app $more
         Start-Sleep -Milliseconds 350
         $result.narrow.overflowOpened = $true
-        $result.narrow.overflowActions = Read-ToolbarActions (Get-ToolbarWindow $app)
+        $overflowWindow = Get-ToolbarWindow $app
+        $result.narrow.overflowActions = Read-ToolbarActions $overflowWindow
+        $visibleSaveAs = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty, '다른 이름으로 저장')
+        $saveAs = $overflowWindow.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $visibleSaveAs)
+        if (Test-VisibleElement $saveAs) {
+            $result.narrow.overflowSaveAsWidthDip = [Math]::Round(
+                $saveAs.Current.BoundingRectangle.Width * 96.0 / $result.narrow.window.dpi)
+        }
         $result.narrow.overflowCapture = Capture-ToolbarWindow $app 'toolbar-narrow-overflow-light.png'
         Send-RhwpKeys $app @(0x1B) # Escape closes the native popup.
     }
 
+    $result.zoomModes = Verify-ToolbarFitCommands $app
     $null = Resize-ToolbarWindow $app 1080
     $window = Get-ToolbarWindow $app
     Click-ToolbarAction $app (Find-RhwpId $window 'FindToolbar')
@@ -414,12 +478,29 @@ try {
     if ($result.narrow.window.widthDip -lt 520 -or $result.narrow.window.widthDip -gt 600) {
         throw 'The narrow toolbar capture did not reach the requested 520–600 logical pixels.'
     }
-    foreach ($requiredId in @('NewDocument', 'OpenDocument', 'SaveDocument')) {
+    foreach ($requiredId in @('NewDocument', 'OpenDocument', 'SaveDocument', 'UndoButton', 'RedoButton', 'FindToolbar')) {
         if (-not ($result.narrow.actions | Where-Object { $_.id -eq $requiredId -and $_.visible })) {
             throw "Priority command $requiredId was hidden at the narrow width."
         }
     }
     if (-not $result.narrow.overflowOpened) { throw 'The narrow toolbar did not open native command overflow.' }
+    if (-not ($result.narrow.overflowActions | Where-Object {
+        $_.id -eq 'FormattingFontSize' -and $_.visible
+    })) { throw 'Narrow native overflow did not expose the formatting group.' }
+    foreach ($primaryId in @('NewDocument', 'OpenDocument', 'SaveDocument')) {
+        $primary = $result.wide.actions | Where-Object id -eq $primaryId
+        if (-not $primary.visible -or [Math]::Abs($primary.widthDip - 40) -gt 2) {
+            throw "Expected a visible 40 DIP wide $primaryId button."
+        }
+    }
+    $fontField = $result.wide.actions | Where-Object id -eq 'FormattingFontSize'
+    if (-not $fontField.visible -or [Math]::Abs($fontField.heightDip - 34) -gt 2) {
+        throw 'Expected the visible 34 DIP font size field.'
+    }
+    if ($result.narrow.overflowSaveAsWidthDip -lt 100) {
+        throw 'The save-as command lacked enough visible width for the overflow label.'
+    }
+    if (-not $result.zoomModes.passed) { throw 'The View zoom modes did not respond correctly to resizing.' }
     if ($result.formattingCaretMoves.discontinuityCount -ne 0) {
         throw 'The toolbar lost its bounds or enabled formatting during a valid selection move.'
     }

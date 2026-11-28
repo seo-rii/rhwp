@@ -25,7 +25,19 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     $receipt.sourceTree -ne $env:RHWP_SKIA_TREE -or
     $receipt.target -ne 'x86_64-pc-windows-msvc' -or
     $receipt.profile -ne 'release' -or
-    $receipt.nativeCellParagraphCommandsContract -ne 'passed' -or
+    $receipt.status -ne 'passed' -or
+    $receipt.browserDependencyCheck -ne 'passed' -or
+    $receipt.contracts['selection-formatting-and-table'].status -ne 'passed' -or
+    $receipt.contracts['replace-all'].status -ne 'passed' -or
+    $receipt.contracts['worker-wait'].status -ne 'passed' -or
+    $receipt.contracts['table-cell-keys'].status -ne 'passed' -or
+    -not $receipt.nativeCapabilities.createTable -or
+    $receipt.nativeCapabilities.maxCreateTableRows -ne 256 -or
+    $receipt.nativeCapabilities.maxCreateTableColumns -ne 256 -or
+    $receipt.nativeCapabilities.maxCreateTableCells -ne 4096 -or
+    -not $receipt.nativeCapabilities.replaceAllMatches -or
+    -not $receipt.nativeCapabilities.workerWait -or
+    -not $receipt.nativeCapabilities.selectionFormatting -or
     -not $receipt.nativeCapabilities.tableCellTextNavigation -or
     $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or
     (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash -ne $env:RHWP_SKIA_SHA256) {
