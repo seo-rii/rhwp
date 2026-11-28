@@ -17,6 +17,65 @@ $proof = [ordered]@{
 }
 $app = $null
 $originalPath = $env:PATH
+
+function Find-Visible($window, [string] $id) {
+    $element = Find-RhwpId $window $id
+    if ($element -and -not $element.Current.IsOffscreen -and -not $element.Current.BoundingRectangle.IsEmpty) {
+        return $element
+    }
+}
+
+function Open-ChatPane($window) {
+    Assert-RhwpForeground $app
+    $menu = (Find-Visible $window 'LocalAgentMenu').Current.BoundingRectangle
+    [RhwpAcceptanceInput]::Click([int]($menu.Left + $menu.Width / 2), [int]($menu.Top + $menu.Height / 2), $app.Id)
+    $window = Wait-RhwpState $app 'the AI chat command' {
+        param($w)
+        $entry = Find-Visible $w 'OpenLocalAgentChat'
+        $entry -and $entry.Current.IsEnabled
+    }
+    (Find-RhwpId $window 'OpenLocalAgentChat').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    return Wait-RhwpState $app 'the docked chat, input, and sharing controls' {
+        param($w)
+        (Find-Visible $w 'LocalAgentChat') -and (Find-Visible $w 'CloseLocalAgentChat') -and
+            (Find-Visible $w 'LocalAgentChatScope') -and (Find-Visible $w 'LocalAgentChatInstruction')
+    }
+}
+
+function Read-ChatLayout($window) {
+    $view = (Find-Visible $window 'DocumentViewport').Current.BoundingRectangle
+    $pane = (Find-Visible $window 'LocalAgentChat').Current.BoundingRectangle
+    $close = (Find-Visible $window 'CloseLocalAgentChat').Current.BoundingRectangle
+    if ($view.IsEmpty -or $pane.IsEmpty -or $close.IsEmpty -or $view.Right -gt $pane.Left + 2 -or
+        -not $pane.Contains($close)) {
+        throw 'The chat pane and its Close button must be beside the independent document viewport.'
+    }
+    return [PSCustomObject]@{ viewport = $view.ToString(); pane = $pane.ToString(); close = $close.ToString(); viewportWidth = $view.Width }
+}
+
+function Read-Transcript($window) {
+    return (Find-Visible $window 'LocalAgentChatTranscript').GetCurrentPattern(
+        [System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+}
+
+function Click-DocumentWithChatOpen($window) {
+    $view = (Find-Visible $window 'DocumentViewport').Current.BoundingRectangle
+    $canvas = Find-Visible $window 'DocumentCanvas'
+    $paragraphs = Find-RhwpClass $canvas 'DocumentParagraph'
+    $text = $paragraphs | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.Name.Contains('Hello') } |
+        Select-Object -First 1
+    if (-not $text) { throw 'The known visible document paragraph is unavailable alongside chat.' }
+    $bounds = [System.Windows.Rect]::Intersect($view, $text.Current.BoundingRectangle)
+    if ($bounds.IsEmpty -or $bounds.Width -lt 8 -or $bounds.Height -lt 8) { throw 'The visible document text is not hittable.' }
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::Click([int]($bounds.Left + $bounds.Width / 2),
+        [int]($bounds.Top + $bounds.Height / 2), $app.Id)
+    return Wait-RhwpState $app 'the document receives direct edit focus while the pane remains open' {
+        param($w)
+        (Find-Visible $w 'LocalAgentChat') -and (Test-RhwpFocus $app 'DirectEditorInput')
+    }
+}
+
 try {
     $null = New-Item -ItemType Directory -Path $stubRoot
     @'
@@ -70,19 +129,12 @@ switch (data.GetProperty("instruction").GetString())
         (Find-RhwpId $w 'LocalAgentMenu') -and @(Read-RhwpParagraphs $w).Count -gt 0
     }
     Set-RhwpForeground $app
-    $menu = (Find-RhwpId $window 'LocalAgentMenu').Current.BoundingRectangle
-    [RhwpAcceptanceInput]::Click([int]($menu.Left + $menu.Width / 2), [int]($menu.Top + $menu.Height / 2), $app.Id)
-    $window = Wait-RhwpState $app 'the AI chat command' {
-        param($w)
-        $entry = Find-RhwpId $w 'OpenLocalAgentChat'
-        $entry -and $entry.Current.IsEnabled -and -not $entry.Current.IsOffscreen
+    $unopenedWidth = (Find-Visible $window 'DocumentViewport').Current.BoundingRectangle.Width
+    $window = Open-ChatPane $window
+    $proof.checks.dockedPane = Read-ChatLayout $window
+    if ($proof.checks.dockedPane.viewportWidth -ge $unopenedWidth - 40) {
+        throw 'Opening chat did not reserve space alongside the document.'
     }
-    (Find-RhwpId $window 'OpenLocalAgentChat').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    $window = Wait-RhwpState $app 'the native chat input and sharing controls' {
-        param($w)
-        (Find-RhwpId $w 'LocalAgentChatScope') -and (Find-RhwpId $w 'LocalAgentChatInstruction')
-    }
-    $proof.checks.dialog = $true
     $window = Wait-RhwpState $app 'the chat initially keeps document sharing off' {
         param($w)
         $field = Find-RhwpId $w 'LocalAgentChatScope'
@@ -131,6 +183,25 @@ switch (data.GetProperty("instruction").GetString())
             $transcript.Current.Value.Contains($turn.expected)
         }
         $proof.checks[$turn.instruction] = $true
+        if ($turn.instruction -ceq 'FIRST') {
+            $window = Click-DocumentWithChatOpen $window
+            $proof.checks.documentFocusWithPane = $true
+            $beforeClose = Read-Transcript $window
+            if (-not $beforeClose.Contains($turn.expected)) { throw 'Focusing the document cleared the transcript.' }
+            (Find-Visible $window 'CloseLocalAgentChat').GetCurrentPattern(
+                [System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $window = Wait-RhwpState $app 'closing chat returns its space to the document' {
+                param($w)
+                $view = Find-Visible $w 'DocumentViewport'
+                $view -and -not (Find-Visible $w 'LocalAgentChat') -and -not (Find-Visible $w 'CloseLocalAgentChat') -and
+                    [Math]::Abs($view.Current.BoundingRectangle.Width - $unopenedWidth) -le 8
+            }
+            $proof.checks.closedPane = $true
+            $window = Open-ChatPane $window
+            $null = Read-ChatLayout $window
+            if ((Read-Transcript $window) -cne $beforeClose) { throw 'The first conversation turn was lost on reopen.' }
+            $proof.checks.reopenedWithTranscript = $true
+        }
     }
     $proof.status = 'passed'
 }
