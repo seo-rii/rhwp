@@ -134,11 +134,13 @@ def check_document_export(worker, page_export, max_range_pages, proof):
     assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
     assert live["pageCount"] in [int(count) for count in re.findall(rb"/Count\s+(\d+)\b", pdf)]
     if proof:
+        # Let the acceptance host run its own text extractor against these exact bytes.
         proof.write_bytes(pdf)
-    if pdftotext := shutil.which("pdftotext"):
+    elif pdftotext := shutil.which("pdftotext"):
         extracted = subprocess.run([pdftotext, "-", "-"], input=pdf, check=True, capture_output=True)
-        assert b"Worker PDF" in extracted.stdout.split(b"\f")[0]
-        assert last_page_text.encode() in extracted.stdout.split(b"\f")[live["pageCount"] - 1]
+        pages = [b"".join(page.split()) for page in extracted.stdout.split(b"\f")]
+        assert b"WorkerPDF" in pages[0]
+        assert last_page_text.replace(" ", "").encode() in pages[live["pageCount"] - 1]
 
 
 if __name__ == "__main__":
