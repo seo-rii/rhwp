@@ -226,6 +226,7 @@ enum Request {
         anchor: Option<NativeTextPosition>,
         focus: Option<NativeTextPosition>,
         point: Option<NativeTableCellPoint>,
+        outer_border_tolerance: Option<f64>,
         movement: Option<NativeTableCellMove>,
         #[serde(default)]
         extend: bool,
@@ -968,6 +969,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
         capabilities["insertEquation"] = true.into();
         capabilities["maxEquationScriptBytes"] = MAX_EQUATION_SCRIPT_BYTES.into();
@@ -1083,9 +1085,9 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"kind":"tableObject","revision":expected_revision,
                         "fontGeneration":session.font_generation(),"page":page,"table":table}))
                 },
-                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, movement, extend, all } => {
+                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all } => {
                     let selection = session.table_cell_selection(expected_revision, NativeTableCellQuery {
-                        font_generation, page, anchor, focus, point, movement, extend, all,
+                        font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all,
                     })?;
                     Ok(json!({"ok":true,"kind":"tableCellSelection","revision":expected_revision,
                         "fontGeneration":font_generation,"page":page,"selection":selection}))

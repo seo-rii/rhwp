@@ -81,7 +81,9 @@ def verify(library, nested_fixture):
                 *template["cellPath"][:-1], {**template["cellPath"][-1], "cell": index, "paragraph": 0}
             ]}
 
-        assert worker.host.call("capabilities")["tableCellSelection"] is True
+        capabilities = worker.host.call("capabilities")
+        assert capabilities["tableCellSelection"] is True
+        assert capabilities["tableBorderHitTest"] is True
         info = accepted(op="new")["info"]
         target = make_target(info)
         font_generation = info["fontGeneration"]
@@ -113,6 +115,20 @@ def verify(library, nested_fixture):
         whole = select(anchor=anchor, all=True)
         assert whole["selectedCellCount"] == len(whole["bounds"]) == 9
         assert whole["anchor"] == anchor and whole["focus"] == cell(anchor, 8)
+        outer = accepted(op="tableObject", target=target, position=anchor, page=0)["table"]["bounds"]
+        middle_x = outer["x"] + outer["width"] / 2
+        middle_y = outer["y"] + outer["height"] / 2
+        for x, y in (
+            (middle_x, outer["y"] - 1),
+            (middle_x, outer["y"] + outer["height"] + 1),
+            (outer["x"] - 1, middle_y),
+            (outer["x"] + outer["width"] + 1, middle_y),
+        ):
+            hit = select(point={"x": x, "y": y}, outerBorderTolerance=4)
+            assert hit["focus"]["cellPath"][-1]["control"] == anchor["cellPath"][-1]["control"], hit
+            assert hit["bounds"] == [outer]
+        assert select(point=center(outer), outerBorderTolerance=4) is None
+        assert query(point=center(outer), outerBorderTolerance=100)["code"] == "invalidArgument"
         assert query(anchor=anchor, target={**target, "revision": target["revision"] - 1})["code"] == "staleRevision"
         for invalid in (
             dict(anchor=anchor, page=1),
