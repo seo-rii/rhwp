@@ -424,8 +424,7 @@
                     Margin="16,8,28,0" Padding="8" MaxWidth="440" CornerRadius="8"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
-                    PreviewKeyDown="OnSearchPreviewKeyDown" KeyDown="OnSearchKeyDown"
-                    AutomationProperties.AutomationId="SearchPanel">
+                    PreviewKeyDown="OnSearchPreviewKeyDown" AutomationProperties.AutomationId="SearchPanel">
                 <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
                     <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="4">
                         <ToggleButton x:Name="ReplaceOptionsButton" Click="OnToggleReplaceClicked"

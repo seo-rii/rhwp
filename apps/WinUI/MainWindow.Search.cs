@@ -77,22 +77,21 @@ public sealed partial class MainWindow
     private void OnSearchCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args) =>
         searchComposing = false;
 
-    private void OnSearchPreviewKeyDown(object sender, KeyRoutedEventArgs args)
+    private async void OnSearchPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (args.Key != VirtualKey.Escape || searchComposing || editorBusy)
+        if (searchComposing || editorBusy)
             return;
 
-        args.Handled = true;
-        CloseSearchPanel();
-    }
-
-    private async void OnSearchKeyDown(object sender, KeyRoutedEventArgs args)
-    {
-        if (args.Key != VirtualKey.Enter || searchComposing || editorBusy || SearchQuery.FocusState == FocusState.Unfocused)
-            return;
-
-        args.Handled = true;
-        await FindNextAsync(1);
+        if (args.Key == VirtualKey.Escape)
+        {
+            args.Handled = true;
+            CloseSearchPanel();
+        }
+        else if (args.Key == VirtualKey.Enter && SearchQuery.FocusState != FocusState.Unfocused)
+        {
+            args.Handled = true;
+            await FindNextAsync(1);
+        }
     }
 
     private async void OnPreviousMatchClicked(object sender, RoutedEventArgs args) => await FindNextAsync(-1);
