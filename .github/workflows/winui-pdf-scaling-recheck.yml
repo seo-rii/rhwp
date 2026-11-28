@@ -1,0 +1,66 @@
+name: Verify large-page PDF scaling on the exact WinUI binary
+
+on:
+  push:
+    branches: [task/8701-winui-pdf-scaling-recheck]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
+
+jobs:
+  proof:
+    if: github.repository == 'seo-rii/rhwp'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out the isolated test scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact source fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/ref/ref_text.hwpx
+          path: source
+
+      - name: Retrieve the unchanged WinUI x64 executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46161174611'
+          name: rhwp-winui-native-x64
+          path: app
+
+      - name: Exercise both current-page previews and the native Save dialog
+        shell: pwsh
+        run: |
+          $app = './app/Rhwp.WinUI.exe'
+          if ((Get-FileHash $app -Algorithm SHA256).Hash.ToLowerInvariant() -cne '846fd96a9991a73f48a5ccaeb68250ac9aab55c8a66e2546026d68d7ce8007e6') {
+            throw 'Expected the unchanged x64 executable.'
+          }
+          $text = './source/samples/hwpx/ref/ref_text.hwpx'
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-large-preview.hwpx'
+          & './build-tools/New-LargePdfPreviewFixture.ps1' -Source $text -Output $fixture
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ContextPdf.ps1' `
+            -AppPath $app -Scenario Pdf -TextFixture $text -PdfFixture $fixture `
+            -Evidence './evidence/large-pdf.json' -ExpectedPaper '73499×53113'
+          if ($LASTEXITCODE -ne 0) { throw 'Large-page PDF proof failed.' }
+
+      - name: Preserve visual PDF evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-large-pdf-proof
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
