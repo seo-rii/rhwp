@@ -26,7 +26,14 @@ jobs:
             /NativeGuiProbe.Helpers.ps1
             /RhwpExplorerDrop.Helpers.ps1
             /RhwpShellFileDrop.cs
-            /samples/hwpx/ref/ref_text.hwpx
+      - name: Check out the document fixture from the exact app source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/ref/ref_text.hwpx
+          path: source
       - name: Download fixed WinUI preflight package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -48,7 +55,7 @@ jobs:
           }
           New-Item -ItemType Directory -Path evidence | Out-Null
           powershell.exe -NoLogo -NoProfile -Sta -File './Verify-PictureDrop.ps1' `
-            -AppPath $exe -Fixture './samples/hwpx/ref/ref_text.hwpx' `
+            -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/picture-grip.json' -VerifyProperties -VerifyDrag
           if ($LASTEXITCODE -ne 0) { throw 'The picture grip proof failed.' }
       - name: Preserve picture evidence
