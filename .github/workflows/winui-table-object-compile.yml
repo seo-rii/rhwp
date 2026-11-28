@@ -1,0 +1,91 @@
+name: Compile Native WinUI table object editing on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-winui-table-object-compile
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 2a43d1a424e3b2a4053d780123b4ae667422e1cc
+  RHWP_APP_TREE: ac643b8fbaa786ffbce9ee635817e2366c85ece5
+  RHWP_SKIA_SOURCE: 3db1374f9974639bf64d19001af761f5e7cac8e6
+  RHWP_SKIA_TREE: b567d474d87017a6eef9edc3a8c4f5a09c1fbc8a
+  RHWP_SKIA_SHA256: 5033d365c417e02df25cb8735c99c3c44f1e9206b0257575b67f138226c89c36
+  RHWP_SKIA_RUN: '46139143046'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /licenses/
+          path: source
+
+      - name: Make the stable .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select and record the .NET 10 SDK without editing app source
+        shell: pwsh
+        run: |
+          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
+
+      - name: Download the validated Windows Native Skia DLL and provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-create-table-windows-x64
+          path: native
+
+      - name: Verify the exact Skia editing DLL and contract receipts
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Compile the WinUI XAML and managed table object bridges
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build ./apps/WinUI/Rhwp.WinUI.csproj -c Release -r win-x64 `
+            -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true `
+            "-p:RhwpNativeDll=$env:RHWP_VERIFIED_NATIVE_DLL"
+          $compiled = @(Get-ChildItem ./apps/WinUI/obj -Recurse -File -Filter MainWindow.xbf)
+          if (-not $compiled) { throw 'The WinUI XAML compiler did not produce MainWindow.xbf.' }
+          "MainWindow.xaml and table object dialogs compiled with the managed Native bridge at $env:RHWP_APP_SOURCE." >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile the managed table object contract entry point
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build ./apps/WinUI.Smoke/Rhwp.WinUI.Smoke.csproj -c Release
