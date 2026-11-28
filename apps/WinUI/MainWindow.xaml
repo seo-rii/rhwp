@@ -72,6 +72,8 @@
                     <MenuFlyoutItem Text="{x:Bind ExportPdfButton.Label, Mode=OneWay}" Icon="View"
                                     IsEnabled="{x:Bind ExportPdfButton.IsEnabled, Mode=OneWay}"
                                     Click="OnExportPdfClicked" />
+                    <MenuFlyoutItem x:Name="PrintPreviewMenuItem" Text="인쇄 미리보기" Icon="Preview" IsEnabled="False"
+                                    Click="OnPrintClicked" AutomationProperties.AutomationId="PrintPreviewMenu" />
                     <MenuFlyoutItem x:Name="PrintMenuItem" Text="인쇄…" Icon="Print" IsEnabled="False"
                                     Click="OnPrintClicked" KeyboardAcceleratorTextOverride="Ctrl+P"
                                     AutomationProperties.AutomationId="PrintDocumentMenu" />

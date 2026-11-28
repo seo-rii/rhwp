@@ -1,5 +1,6 @@
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 
 namespace Rhwp.WinUI;
@@ -7,13 +8,16 @@ namespace Rhwp.WinUI;
 public sealed partial class MainWindow
 {
     private CancellationTokenSource? printCancellation;
+    private PrintPreviewDialog? printPreview;
 
     private void RefreshPrintAction(bool available)
     {
+        bool canPrint = available && page is { PageCount: > 0 };
+        PrintPreviewMenuItem.IsEnabled = canPrint;
         PrintMenuItem.Text = printCancellation is null ? "인쇄…" : "인쇄 작업 취소";
         PrintMenuItem.IsEnabled = printCancellation is { } pending
             ? !pending.IsCancellationRequested
-            : available && page is { PageCount: > 0 };
+            : canPrint;
     }
 
     private async void OnPrintClicked(object sender, RoutedEventArgs args) => await PrintDocumentAsync();
@@ -39,25 +43,31 @@ public sealed partial class MainWindow
             return;
 
         using var operation = new CancellationTokenSource();
-        printCancellation = operation;
         editorBusy = true;
         RefreshButtons();
         try
         {
-            // Let the File menu dismiss before entering the Windows modal loop.
+            // Let the File flyout dismiss before opening a modal dialog.
             await Task.Yield();
-            operation.Token.ThrowIfCancellationRequested();
+            if (closing)
+                return;
+
             nint owner = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
-            using WindowsPrintJob? job = WindowsPrintJob.ShowDialog(owner, current);
-            if (job is null)
+            using var preview = new PrintPreviewDialog(Root.XamlRoot, owner, worker, current, operation.Token);
+            printPreview = preview;
+            var result = await preview.ShowAsync();
+            printPreview = null;
+            if (result != ContentDialogResult.Primary || preview.Job is not { } job)
                 return;
 
             if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
                 throw new InvalidOperationException("인쇄할 문서가 바뀌었습니다.");
 
             string title = fileName ?? "RHWP";
+            printCancellation = operation;
             StatusText.Text = "인쇄 중…";
-            await Task.Run(() => job.Print(worker, current, title, operation.Token));
+            RefreshButtons();
+            await Task.Run(() => job.Print(worker, current, preview.Ranges, title, operation.Token));
             StatusText.Text = "인쇄 작업을 프린터로 보냈습니다.";
         }
         catch (OperationCanceledException)
@@ -70,9 +80,14 @@ public sealed partial class MainWindow
         }
         finally
         {
+            printPreview = null;
             printCancellation = null;
             editorBusy = false;
-            RefreshButtons();
+            if (!closing)
+            {
+                RefreshButtons();
+                RestorePageEditFocus();
+            }
         }
     }
 }

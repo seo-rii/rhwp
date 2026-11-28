@@ -411,6 +411,11 @@ public sealed partial class MainWindow : Window
         args.Cancel = true;
         if (closing || picking || documentRequest is not null)
             return;
+        if (printPreview is { } preview)
+        {
+            preview.Hide();
+            return;
+        }
         if (localAgentDialog is { } agentDialog)
         {
             agentDialog.Hide();
@@ -424,6 +429,7 @@ public sealed partial class MainWindow : Window
         closing = true;
         recoveryTimer.Stop();
         documentRequest?.Cancel();
+        printCancellation?.Cancel();
         ClearPage();
         RefreshButtons();
         StatusText.Text = "닫는 중…";

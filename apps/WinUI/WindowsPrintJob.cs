@@ -1,19 +1,21 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace Rhwp.WinUI;
 
 internal sealed class WindowsPrintJob : IDisposable
 {
-    private const uint PageNumbers = 0x00000002;
-    private const uint NoSelection = 0x00000004;
-    private const uint ReturnDeviceContext = 0x00000100;
-    private const uint UseDriverCopiesAndCollation = 0x00040000;
-    private const uint CurrentPage = 0x00400000;
-    private const uint HidePrintToFile = 0x00100000;
-    private const uint ResultPrint = 1;
-    private const int MaxPageRanges = 32;
+    private const uint LocalAndConnectedPrinters = 0x00000002 | 0x00000004;
+    private const uint PrinterInfoLevel = 4;
+    private const uint ModeOutput = 2;
+    private const uint ModePrompt = 4;
+    private const uint ModeInput = 8;
+    private const int DialogOk = 1;
+    private const int DialogCancel = 2;
+    private const int ErrorInsufficientBuffer = 122;
 
     private const int HorzRes = 8;
     private const int VertRes = 10;
@@ -31,88 +33,145 @@ internal sealed class WindowsPrintJob : IDisposable
     private const double MaxRasterDpi = 300;
 
     private readonly PrinterDevice device;
-    private readonly PageRange[] ranges;
+    private readonly byte[]? driverSettings;
 
-    private WindowsPrintJob(PrinterDevice device, PageRange[] ranges)
+    private WindowsPrintJob(string name, PrinterDevice device, byte[]? driverSettings, PaperSize paper)
     {
+        Name = name;
         this.device = device;
-        this.ranges = ranges;
+        this.driverSettings = driverSettings;
+        Paper = paper;
     }
 
-    public static WindowsPrintJob? ShowDialog(nint owner, PageInfo current)
+    public string Name { get; }
+    public PaperSize Paper { get; }
+
+    public static string[] ListPrinters()
     {
-        var rangeBuffer = new PageRange[MaxPageRanges];
-        GCHandle pinned = GCHandle.Alloc(rangeBuffer, GCHandleType.Pinned);
-        var dialog = new PrintDialog
-        {
-            Size = (uint)Marshal.SizeOf<PrintDialog>(),
-            Owner = owner,
-            Flags = ReturnDeviceContext | UseDriverCopiesAndCollation | NoSelection | HidePrintToFile,
-            MaxPageRanges = MaxPageRanges,
-            PageRanges = pinned.AddrOfPinnedObject(),
-            MinPage = 1,
-            MaxPage = current.PageCount,
-            Copies = 1,
-            StartPage = uint.MaxValue, // START_PAGE_GENERAL
-        };
+        bool empty = EnumPrintersW(LocalAndConnectedPrinters, null, PrinterInfoLevel, 0, 0,
+            out uint required, out _);
+        if (empty)
+            return [];
+        if (Marshal.GetLastPInvokeError() != ErrorInsufficientBuffer || required == 0)
+            throw new Win32Exception();
+
+        nint buffer = Marshal.AllocHGlobal(checked((int)required));
         try
         {
-            int result = PrintDlgExW(ref dialog);
-            if (result < 0)
-                throw new ExternalException($"Windows 인쇄 창을 열 수 없습니다. (0x{result:X8})", result);
-            if (dialog.ResultAction != ResultPrint)
-                return null;
-            if (dialog.DeviceContext == 0)
-                throw new InvalidOperationException("선택한 프린터를 사용할 수 없습니다.");
+            if (!EnumPrintersW(LocalAndConnectedPrinters, null, PrinterInfoLevel, buffer, required,
+                    out _, out uint count))
+                throw new Win32Exception();
 
-            PageRange[] selected = ReadPageRanges(dialog, rangeBuffer, current);
-            var device = new PrinterDevice(dialog.DeviceContext);
-            dialog.DeviceContext = 0;
-            return new WindowsPrintJob(device, selected);
+            int stride = Marshal.SizeOf<PrinterInfo>();
+            var names = new List<string>();
+            for (int index = 0; index < count; index++)
+            {
+                var info = Marshal.PtrToStructure<PrinterInfo>(buffer + checked(index * stride));
+                if (Marshal.PtrToStringUni(info.Name) is { Length: > 0 } name)
+                    names.Add(name);
+            }
+
+            uint length = 0;
+            GetDefaultPrinterW(null, ref length);
+            string? defaultName = null;
+            if (length > 0)
+            {
+                var name = new StringBuilder(checked((int)length));
+                if (GetDefaultPrinterW(name, ref length))
+                    defaultName = name.ToString();
+            }
+
+            return names.Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(name => StringComparer.OrdinalIgnoreCase.Equals(name, defaultName))
+                .ThenBy(name => name, StringComparer.CurrentCultureIgnoreCase).ToArray();
         }
         finally
         {
-            pinned.Free();
-            if (dialog.DeviceMode != 0)
-                GlobalFree(dialog.DeviceMode);
-            if (dialog.DeviceNames != 0)
-                GlobalFree(dialog.DeviceNames);
-            if (dialog.DeviceContext != 0)
-                DeleteDC(dialog.DeviceContext);
+            Marshal.FreeHGlobal(buffer);
         }
     }
 
-    private static PageRange[] ReadPageRanges(PrintDialog dialog, PageRange[] rangeBuffer, PageInfo current)
+    public static WindowsPrintJob Open(string name, byte[]? settings)
     {
-        if ((dialog.Flags & CurrentPage) != 0)
-            return [new(current.Page + 1, current.Page + 1)];
-        if ((dialog.Flags & PageNumbers) == 0)
-            return [new(1, current.PageCount)];
-        if (dialog.PageRangeCount is 0 or > MaxPageRanges)
-            throw new InvalidDataException("선택한 인쇄 범위가 올바르지 않습니다.");
+        var device = new PrinterDevice(CreateDCW("WINSPOOL", name, null, settings));
+        try
+        {
+            if (device.IsInvalid)
+                throw new Win32Exception();
+            int dpiX = GetDeviceCaps(device, LogPixelsX);
+            int dpiY = GetDeviceCaps(device, LogPixelsY);
+            int printableWidth = GetDeviceCaps(device, HorzRes);
+            int printableHeight = GetDeviceCaps(device, VertRes);
+            if (dpiX <= 0 || dpiY <= 0 || printableWidth <= 0 || printableHeight <= 0)
+                throw new InvalidOperationException("프린터에서 인쇄 가능 영역을 확인할 수 없습니다.");
 
-        PageRange[] selected = rangeBuffer[..(int)dialog.PageRangeCount];
-        if (selected.Any(range => range.From == 0 || range.To < range.From || range.To > current.PageCount))
-            throw new InvalidDataException("선택한 인쇄 범위가 올바르지 않습니다.");
-        return selected.OrderBy(range => range.From).ToArray();
+            int offsetX = Math.Max(0, GetDeviceCaps(device, PhysicalOffsetX));
+            int offsetY = Math.Max(0, GetDeviceCaps(device, PhysicalOffsetY));
+            var paper = new PaperSize(dpiX, dpiY,
+                Math.Max(GetDeviceCaps(device, PhysicalWidth), checked(printableWidth + offsetX)),
+                Math.Max(GetDeviceCaps(device, PhysicalHeight), checked(printableHeight + offsetY)),
+                printableWidth, printableHeight, offsetX, offsetY);
+            return new WindowsPrintJob(name, device, settings, paper);
+        }
+        catch
+        {
+            device.Dispose();
+            throw;
+        }
     }
 
-    public void Print(NativeWorkerDispatcher worker, PageInfo current, string title, CancellationToken token)
+    public byte[]? ChoosePreferences(nint owner)
     {
-        // PrintDlgEx transferred the context. Spool on one background thread and keep
-        // the context alive until the job ends or AbortDoc has returned.
-        token.ThrowIfCancellationRequested();
-        int dpiX = GetDeviceCaps(device, LogPixelsX);
-        int dpiY = GetDeviceCaps(device, LogPixelsY);
-        int printableWidth = GetDeviceCaps(device, HorzRes);
-        int printableHeight = GetDeviceCaps(device, VertRes);
-        if (dpiX <= 0 || dpiY <= 0 || printableWidth <= 0 || printableHeight <= 0)
-            throw new InvalidOperationException("프린터에서 인쇄 가능 영역을 확인할 수 없습니다.");
+        if (!OpenPrinterW(Name, out PrinterHandle printer, 0))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            printer?.Dispose();
+            throw new Win32Exception(error);
+        }
 
-        int physicalWidth = GetDeviceCaps(device, PhysicalWidth);
-        int physicalHeight = GetDeviceCaps(device, PhysicalHeight);
-        int offsetX = GetDeviceCaps(device, PhysicalOffsetX);
-        int offsetY = GetDeviceCaps(device, PhysicalOffsetY);
+        using (printer)
+        {
+            int size = DocumentPropertiesW(owner, printer, Name, null, null, 0);
+            if (size <= 0)
+                throw new InvalidOperationException("프린터 속성을 읽을 수 없습니다.");
+
+            var settings = new byte[size];
+            int result = DocumentPropertiesW(owner, printer, Name, settings, driverSettings,
+                ModeOutput | ModePrompt | (driverSettings is null ? 0 : ModeInput));
+            return result switch
+            {
+                DialogOk => settings,
+                DialogCancel => null,
+                _ => throw new InvalidOperationException("프린터 속성을 열 수 없습니다."),
+            };
+        }
+    }
+
+    public static async Task<RenderedPage> RenderPageAsync(NativeWorkerDispatcher worker, PageInfo current,
+        uint number, PaperSize? printerPaper, CancellationToken token)
+    {
+        PageInfo page = await worker.GetPageAsync(current, number - 1, token).ConfigureAwait(false);
+        PaperSize paper = printerPaper ?? PaperSize.FromPage(page);
+        double fit = Math.Min(1, Math.Min(paper.PrintableWidth * PageUnitsPerInch / paper.DpiX / page.Width,
+            paper.PrintableHeight * PageUnitsPerInch / paper.DpiY / page.Height));
+        int width = Math.Clamp((int)Math.Round(page.Width * fit * paper.DpiX / PageUnitsPerInch),
+            1, paper.PrintableWidth);
+        int height = Math.Clamp((int)Math.Round(page.Height * fit * paper.DpiY / PageUnitsPerInch),
+            1, paper.PrintableHeight);
+        int x = Math.Clamp((paper.Width - width) / 2 - paper.OffsetX, 0, paper.PrintableWidth - width);
+        int y = Math.Clamp((paper.Height - height) / 2 - paper.OffsetY, 0, paper.PrintableHeight - height);
+
+        double scale = Math.Min(Math.Min(MaxRasterDpi, Math.Max(paper.DpiX, paper.DpiY) * fit) / PageUnitsPerInch,
+            (PageViewport.MaxRasterDimension - 2) / Math.Max(page.Width, page.Height));
+        var viewport = new PageViewport(new RenderRegion(0, 0, page.Width, page.Height), scale, 1);
+        PageFrame frame = await worker.RenderAsync(page, viewport, token).ConfigureAwait(false);
+        return new RenderedPage(paper, frame, x, y, width, height);
+    }
+
+    public void Print(NativeWorkerDispatcher worker, PageInfo current, PageRange[] ranges,
+        string title, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         var doc = new DocInfo { Size = Marshal.SizeOf<DocInfo>(), Name = title };
         AbortProcedure shouldContinue = (_, _) => token.IsCancellationRequested ? 0 : 1;
         bool started = false;
@@ -121,30 +180,15 @@ internal sealed class WindowsPrintJob : IDisposable
             Check(SetAbortProc(device, shouldContinue), "인쇄 취소 처리 설정", token);
             Check(StartDocW(device, ref doc), "인쇄 시작", token);
             started = true;
-            ulong nextPage = 1;
             foreach (PageRange range in ranges)
             {
-                // Merge overlaps while streaming; even a large range holds only one frame.
-                for (ulong number = Math.Max(nextPage, range.From); number <= range.To; number++)
+                for (ulong number = range.From; number <= range.To; number++)
                 {
                     token.ThrowIfCancellationRequested();
-                    PageInfo page = worker.GetPageAsync(current, (uint)(number - 1), token).GetAwaiter().GetResult();
-                    double fit = Math.Min(1, Math.Min(printableWidth * PageUnitsPerInch / dpiX / page.Width,
-                        printableHeight * PageUnitsPerInch / dpiY / page.Height));
-                    int width = Math.Clamp((int)Math.Round(page.Width * fit * dpiX / PageUnitsPerInch), 1, printableWidth);
-                    int height = Math.Clamp((int)Math.Round(page.Height * fit * dpiY / PageUnitsPerInch), 1, printableHeight);
-                    int x = Math.Clamp((Math.Max(physicalWidth, printableWidth) - width) / 2 - offsetX,
-                        0, printableWidth - width);
-                    int y = Math.Clamp((Math.Max(physicalHeight, printableHeight) - height) / 2 - offsetY,
-                        0, printableHeight - height);
-
-                    double scale = Math.Min(Math.Min(MaxRasterDpi, Math.Max(dpiX, dpiY) * fit) / PageUnitsPerInch,
-                        (PageViewport.MaxRasterDimension - 2) / Math.Max(page.Width, page.Height));
-                    var viewport = new PageViewport(new RenderRegion(0, 0, page.Width, page.Height), scale, 1);
-                    PageFrame frame = worker.RenderAsync(page, viewport, token).GetAwaiter().GetResult();
-                    SpoolPage(frame, x, y, width, height, token);
+                    RenderedPage page = RenderPageAsync(worker, current, (uint)number, Paper, token)
+                        .GetAwaiter().GetResult();
+                    SpoolPage(page, token);
                 }
-                nextPage = Math.Max(nextPage, (ulong)range.To + 1);
             }
 
             token.ThrowIfCancellationRequested();
@@ -159,8 +203,9 @@ internal sealed class WindowsPrintJob : IDisposable
         }
     }
 
-    private void SpoolPage(PageFrame frame, int x, int y, int width, int height, CancellationToken token)
+    private void SpoolPage(RenderedPage page, CancellationToken token)
     {
+        PageFrame frame = page.Frame;
         // The worker returns top-down premultiplied BGRA. BI_RGB ignores alpha,
         // so composite any transparent pixels onto the white paper first.
         byte[] pixels = frame.Bgra;
@@ -187,7 +232,7 @@ internal sealed class WindowsPrintJob : IDisposable
         Check(StartPage(device), "인쇄 쪽 시작", token);
         if (SetStretchBltMode(device, Halftone) != 0)
             SetBrushOrgEx(device, 0, 0, 0);
-        Check(StretchDIBits(device, x, y, width, height, 0, 0, frame.PixelWidth, frame.PixelHeight,
+        Check(StretchDIBits(device, page.X, page.Y, page.Width, page.Height, 0, 0, frame.PixelWidth, frame.PixelHeight,
             pixels, ref bitmap, 0, SrcCopy), "인쇄 쪽 그리기", token);
         Check(EndPage(device), "인쇄 쪽 완료", token);
     }
@@ -205,8 +250,64 @@ internal sealed class WindowsPrintJob : IDisposable
 
     public void Dispose() => device.Dispose();
 
-    [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct PageRange(uint From, uint To);
+    internal readonly record struct PageRange(uint From, uint To)
+    {
+        public const int MaxRanges = 32;
+
+        public bool Contains(uint number) => number >= From && number <= To;
+
+        public static PageRange[] Parse(string text, uint pageCount)
+        {
+            string[] parts = text.Split(',');
+            if (parts.Length > MaxRanges)
+                return [];
+
+            var ranges = new List<PageRange>(parts.Length);
+            foreach (string part in parts)
+            {
+                string[] bounds = part.Split('-');
+                if (bounds.Length > 2 || !ParseNumber(bounds[0], out uint first))
+                    return [];
+                uint last = first;
+                if (bounds.Length == 2 && !ParseNumber(bounds[1], out last))
+                    return [];
+                if (first == 0 || last < first || last > pageCount)
+                    return [];
+                ranges.Add(new(first, last));
+            }
+
+            ranges.Sort((left, right) => left.From.CompareTo(right.From));
+            var merged = new List<PageRange>(ranges.Count);
+            foreach (PageRange range in ranges)
+            {
+                if (merged.Count > 0 && range.From <= (ulong)merged[^1].To + 1)
+                    merged[^1] = new(merged[^1].From, Math.Max(merged[^1].To, range.To));
+                else
+                    merged.Add(range);
+            }
+
+            return merged.ToArray();
+        }
+
+        private static bool ParseNumber(string text, out uint number) =>
+            uint.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out number);
+    }
+
+    internal readonly record struct PaperSize(int DpiX, int DpiY, int Width, int Height,
+        int PrintableWidth, int PrintableHeight, int OffsetX, int OffsetY)
+    {
+        public double WidthInches => (double)Width / DpiX;
+        public double HeightInches => (double)Height / DpiY;
+
+        public static PaperSize FromPage(PageInfo page)
+        {
+            int width = Math.Max(1, (int)Math.Ceiling(page.Width));
+            int height = Math.Max(1, (int)Math.Ceiling(page.Height));
+            return new PaperSize((int)PageUnitsPerInch, (int)PageUnitsPerInch, width, height, width, height, 0, 0);
+        }
+    }
+
+    internal sealed record RenderedPage(PaperSize Paper, PageFrame Frame, int X, int Y, int Width, int Height);
 
     private sealed class PrinterDevice : SafeHandleZeroOrMinusOneIsInvalid
     {
@@ -215,30 +316,19 @@ internal sealed class WindowsPrintJob : IDisposable
         protected override bool ReleaseHandle() => DeleteDC(handle);
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PrintDialog
+    private sealed class PrinterHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
-        public uint Size;
-        public nint Owner;
-        public nint DeviceMode;
-        public nint DeviceNames;
-        public nint DeviceContext;
-        public uint Flags;
-        public uint Flags2;
-        public uint ExclusionFlags;
-        public uint PageRangeCount;
-        public uint MaxPageRanges;
-        public nint PageRanges;
-        public uint MinPage;
-        public uint MaxPage;
-        public uint Copies;
-        public nint Instance;
-        public nint PrintTemplateName;
-        public nint Callback;
-        public uint PropertyPageCount;
-        public nint PropertyPages;
-        public uint StartPage;
-        public uint ResultAction;
+        public PrinterHandle() : base(ownsHandle: true) { }
+
+        protected override bool ReleaseHandle() => ClosePrinter(handle);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PrinterInfo
+    {
+        public nint Name;
+        public nint Server;
+        public uint Attributes;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -270,11 +360,29 @@ internal sealed class WindowsPrintJob : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate int AbortProcedure(nint device, int error);
 
-    [DllImport("comdlg32.dll", ExactSpelling = true)]
-    private static extern int PrintDlgExW(ref PrintDialog dialog);
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumPrintersW(uint flags, string? name, uint level, nint buffer,
+        uint size, out uint required, out uint count);
 
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern nint GlobalFree(nint handle);
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetDefaultPrinterW(StringBuilder? name, ref uint size);
+
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenPrinterW(string name, out PrinterHandle printer, nint defaults);
+
+    [DllImport("winspool.drv", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ClosePrinter(nint printer);
+
+    [DllImport("winspool.drv", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int DocumentPropertiesW(nint owner, PrinterHandle printer, string name,
+        [Out] byte[]? output, [In] byte[]? input, uint mode);
+
+    [DllImport("gdi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateDCW(string driver, string name, string? port, [In] byte[]? settings);
 
     [DllImport("gdi32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
