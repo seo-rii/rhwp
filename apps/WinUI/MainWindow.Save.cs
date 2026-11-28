@@ -166,7 +166,7 @@ public sealed partial class MainWindow
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
-    private async Task<UnsavedDecision> ResolveUnsavedChangesAsync()
+    private async Task<UnsavedDecision> ResolveUnsavedChangesAsync(bool closingWindow = false)
     {
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable)
@@ -176,7 +176,7 @@ public sealed partial class MainWindow
         TextPosition? caret = editorInfo?.Selection?.Focus;
         PageInfo? blankCandidate = saveLocation is null && page is { PageCount: 1 } current &&
             (caret is null or { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 }) ? current : null;
-        if (!dirty && blankCandidate is null)
+        if (!dirty && (closingWindow || blankCandidate is null))
             return UnsavedDecision.Proceed;
 
         ContentDialogResult result;

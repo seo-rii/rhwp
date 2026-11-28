@@ -17,6 +17,7 @@ public sealed partial class MainWindow : Window
     private const string RenderingStatus = "쪽 표시 중…";
     private const double MinZoom = 0.5;
     private const double MaxZoom = 4;
+    private static readonly TimeSpan WindowCloseTimeout = TimeSpan.FromSeconds(12);
     private readonly NativeWorkerDispatcher worker = new();
     private readonly TaskCompletionSource windowLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly DispatcherQueueTimer renderTimer;
@@ -28,6 +29,7 @@ public sealed partial class MainWindow : Window
     private ulong viewVersion;
     private double zoom = 1;
     private bool picking;
+    private bool confirmingWindowClose;
     private bool closing;
     private WindowsFileDrop? shellFileDrop;
     private bool DocumentActionsAvailable => !closing && !editorBusy && !directQueueRunning && !picking &&
@@ -409,7 +411,7 @@ public sealed partial class MainWindow : Window
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         args.Cancel = true;
-        if (closing || picking || documentRequest is not null)
+        if (confirmingWindowClose || closing || picking || documentRequest is not null)
             return;
         if (printPreview is { } preview)
         {
@@ -422,22 +424,37 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        UnsavedDecision decision = await ResolveUnsavedChangesAsync();
-        if (decision == UnsavedDecision.Cancel)
-            return;
-
-        closing = true;
-        chatRequest?.Cancel();
-        recoveryTimer.Stop();
-        documentRequest?.Cancel();
-        printCancellation?.Cancel();
-        ClearPage();
-        RefreshButtons();
-        StatusText.Text = "닫는 중…";
+        confirmingWindowClose = true;
         try
         {
-            await worker.CloseAsync();
-            await ClearRecoveryAsync();
+            // Return the canceled native closing event before opening a modal
+            // prompt or destroying the window in a new dispatcher turn.
+            await Task.Yield();
+            UnsavedDecision decision = await ResolveUnsavedChangesAsync(closingWindow: true);
+            if (decision == UnsavedDecision.Cancel)
+                return;
+        }
+        finally
+        {
+            confirmingWindowClose = false;
+        }
+
+        closing = true;
+        try
+        {
+            Task agentCleanup = StopLocalAgentAsync();
+            recoveryTimer.Stop();
+            documentRequest?.Cancel();
+            printCancellation?.Cancel();
+            pdfCancellation?.Cancel();
+            ClearPage();
+            RefreshButtons();
+            StatusText.Text = "닫는 중…";
+
+            // The worker owns its native handles. Give it time to close and
+            // release them on its own thread while the remaining cleanup runs.
+            await Task.WhenAll(worker.CloseAsync(), ClearRecoveryAsync(), agentCleanup)
+                .WaitAsync(WindowCloseTimeout);
         }
         catch (Exception error)
         {
@@ -446,7 +463,15 @@ public sealed partial class MainWindow : Window
         finally
         {
             sender.Closing -= OnClosing;
-            Close();
+            try
+            {
+                SystemBackdrop = null;
+                Close();
+            }
+            finally
+            {
+                Application.Current.Exit();
+            }
         }
     }
 }

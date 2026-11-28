@@ -11,6 +11,7 @@ public sealed partial class MainWindow
     private ulong? chatDocumentId;
     private LocalAgentSelection? chatSelection;
     private CancellationTokenSource? chatRequest;
+    private Task<LocalAgentReply>? chatAgentRun;
     private (LocalAgentSelection Selection, string Text)? chatProposal;
     private (uint? Page, bool HasSelection)? chatScopes;
 
@@ -165,7 +166,8 @@ public sealed partial class MainWindow
                 chatSession = new LocalAgentChatSession((LocalAgentProvider)ChatProvider.SelectedIndex);
             }
 
-            LocalAgentReply reply = await chatSession.SendAsync(message, chatContext, LocalAgentCli.RunChatAsync, request.Token);
+            chatAgentRun = chatSession.SendAsync(message, chatContext, LocalAgentCli.RunChatAsync, request.Token);
+            LocalAgentReply reply = await chatAgentRun;
             if (closing)
                 return;
 
@@ -197,6 +199,7 @@ public sealed partial class MainWindow
         finally
         {
             chatRequest = null;
+            chatAgentRun = null;
             if (chatSession?.History.Count == 0)
             {
                 chatSession = null;
