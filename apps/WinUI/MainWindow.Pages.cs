@@ -207,7 +207,7 @@ public sealed partial class MainWindow
         ulong placementVersion = layout.PlacementVersion;
         double renderZoom = zoom;
         double deviceScale = Root.XamlRoot?.RasterizationScale ?? 1;
-        double scale = CurrentTileScale(deviceScale);
+        double scale = CurrentTileScale(layout, deviceScale);
         using var request = new CancellationTokenSource();
         renderRequest = request;
         bool more = false;
@@ -236,7 +236,7 @@ public sealed partial class MainWindow
 
             PageFrame frame = await worker.RenderAsync(measured, viewport, request.Token);
             if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request) ||
-                scale != CurrentTileScale(deviceScale) || (version != viewVersion && (GetPageRegion(placement, PrefetchMargin()) is not { } recent ||
+                scale != CurrentTileScale(layout, deviceScale) || (version != viewVersion && (GetPageRegion(placement, PrefetchMargin()) is not { } recent ||
                     !PageTile.Overlaps(recent, viewport.Region))))
                 return;
 
@@ -270,8 +270,9 @@ public sealed partial class MainWindow
         }
     }
 
-    private double CurrentTileScale(double deviceScale) =>
-        PageTile.RasterScale(PageScroll.ViewportWidth, PageScroll.ViewportHeight, zoom, deviceScale);
+    private double CurrentTileScale(ContinuousPageLayout layout, double deviceScale) =>
+        PageTile.RasterScale(Math.Min(PageScroll.ViewportWidth, layout.Width * zoom),
+            PageScroll.ViewportHeight, zoom, deviceScale);
 
     private double PrefetchMargin() => Math.Clamp(PageScroll.ViewportHeight * 0.75, 192, 640);
 
@@ -328,7 +329,8 @@ public sealed partial class MainWindow
                 RenderRegion? visible = GetPageRegion(tiles.First().Placement, 0);
                 fallbackBudget -= surface.HoldVisibleFallback(visible, fallbackBudget);
             }
-            surface.Retain(tiles.Select(item => item.Tile).ToHashSet());
+            surface.Retain(tiles.Where(item => item.Visible || surface.Covers(current, item.Tile, scale))
+                .Select(item => item.Tile).ToHashSet());
             if (tiles.Where(item => item.Visible).All(item => surface.Covers(current, item.Tile, scale)))
                 surface.ClearFallback();
         }
