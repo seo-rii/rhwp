@@ -83,12 +83,17 @@ switch (data.GetProperty("instruction").GetString())
         (Find-RhwpId $w 'LocalAgentChatScope') -and (Find-RhwpId $w 'LocalAgentChatInstruction')
     }
     $proof.checks.dialog = $true
-    $scope = Find-RhwpId $window 'LocalAgentChatScope'
-    $selectionPattern = $scope.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
-    if ($selectionPattern.Current.GetSelection()[0].Current.Name -cne '공유 안 함') {
-        throw 'The initial sharing scope was not off.'
-    }
+    $window = Wait-RhwpState $app 'the chat initially keeps document sharing off' {
+        param($w)
+        $field = Find-RhwpId $w 'LocalAgentChatScope'
+        $pattern = $null
+        if ($field -and $field.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$pattern)) {
+            return @($pattern.Current.GetSelection() | ForEach-Object { $_.Current.Name }) -ccontains '공유 안 함'
+        }
+        return $false
+    } 10
     $proof.checks.optInSharing = $true
+    $scope = Find-RhwpId $window 'LocalAgentChatScope'
     $scope.SetFocus()
     Send-RhwpKeys $app @(0x12, 0x28)
     Send-RhwpKeys $app @(0x23)

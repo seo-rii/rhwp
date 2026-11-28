@@ -141,7 +141,12 @@ try {
     $size = Find-RhwpId $window 'FormattingFontSize'
     $size.SetFocus()
     $size.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('18')
-    Send-RhwpKeys $app @(0x0D)
+    $window = Wait-RhwpState $app 'the size field enables its Apply command' {
+        param($w)
+        $apply = Find-RhwpId $w 'ApplyFontSize'
+        $apply -and $apply.Current.IsEnabled -and -not $apply.Current.IsOffscreen
+    }
+    Invoke-NativeControl (Find-RhwpId $window 'ApplyFontSize')
     $null = Wait-RhwpState $app 'caret regains keyboard focus after changing size' { Test-RhwpFocus $app 'DirectEditorInput' }
     if ($app.MainWindowTitle.Contains(' * ')) { throw 'The caret-only format dirtied the document.' }
     Send-RhwpDigits $app '7'
@@ -225,6 +230,10 @@ try {
     Invoke-NativeControl (Find-RhwpId $settings 'PropertyClose')
     $proof.settings = [ordered] @{ theme = 'dark'; provider = 'Claude Code'; persisted = $true; restarted = $true }
     $proof.status = 'passed'
+}
+catch {
+    $proof.error = $_.Exception.Message
+    throw
 }
 finally {
     if ($app) { $null = Stop-RhwpProbe $app }

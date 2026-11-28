@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 1ba01ef0155a57690ebe3c416f665a6d672136cb
-  RHWP_APP_TREE: aea68b6a086e69e32c19b36baee2eacc02c8caa5
+  RHWP_APP_SOURCE: a1e4b11aaa431db45a7eda12616ee3ab90e4a766
+  RHWP_APP_TREE: 8c92b3e29ae024c52e57f79eb689778369e8a35d
   RHWP_SKIA_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
   RHWP_SKIA_TREE: b27e06d3ae79caea951189bf9bb44bc7fdd79051
   RHWP_SKIA_RUN: '46157648893'
@@ -95,6 +95,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
           dotnet $smoke --table-object-contract-only
+          dotnet $smoke --pinch-zoom-contract-only
 
       - name: Preserve the exact compiled standalone editor and licenses
         id: package
@@ -184,6 +185,16 @@ jobs:
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeKeyPaint.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-first-ink.json' -Trials 4
           if ($LASTEXITCODE -ne 0) { throw 'The visible input paint probe failed.' }
+
+      - name: Exercise the pinch handoff with two injected touch contacts and a mouse wheel
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-pinch-two-pages.hwpx'
+          & './build-tools/New-TwoPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-PinchScroll.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture $fixture -Evidence './evidence/gui-pinch-scroll.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The synthetic touch and scroll sequence failed.' }
 
       - name: Save focused Windows acceptance evidence
         if: always()

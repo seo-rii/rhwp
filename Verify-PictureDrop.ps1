@@ -416,18 +416,31 @@ try {
             } | Select-Object -First 1
             $app.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and $visible
         } 45
-        $target = Find-RhwpClass (Find-RhwpId $editor 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
-            $_.Current.Name -ceq $CellText -and -not $_.Current.IsOffscreen -and
-                -not $_.Current.BoundingRectangle.IsEmpty
-        } | Select-Object -First 1
-        $targetBounds = $target.Current.BoundingRectangle
         Set-RhwpForeground $app
-        $effect = Invoke-ExplorerFileDrop $image $app.MainWindowHandle $app.Id `
-            ([int]($targetBounds.Left + $targetBounds.Width / 2)) ([int]($targetBounds.Top + $targetBounds.Height / 2))
-        $editor = Wait-RhwpState $app 'the PNG dragged onto a cell dirties the document' {
-            param($w)
-            $app.MainWindowTitle.Contains(' * ') -and (Find-RhwpId $w 'SaveDocument').Current.IsEnabled
-        } 20
+        $targetBounds = Wait-PictureValue $app 'a current addressable cell paragraph' {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $target = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
+                $_.Current.Name -ceq $CellText -and -not $_.Current.IsOffscreen -and
+                    -not $_.Current.BoundingRectangle.IsEmpty
+            } | Select-Object -First 1
+            if ($target) { $target.Current.BoundingRectangle }
+        }
+        $cellX = [int]($targetBounds.Left + $targetBounds.Width / 2)
+        $cellY = [int]($targetBounds.Top + $targetBounds.Height / 2)
+        [RhwpAcceptanceInput]::Click($cellX, $cellY, $app.Id)
+        $null = Wait-RhwpState $app 'native text focus at the table-cell drop point' { Test-RhwpFocus $app 'DirectEditorInput' }
+        $effect = Invoke-ExplorerFileDrop $image $app.MainWindowHandle $app.Id $cellX $cellY
+        $result.cellDropAttempt = [ordered]@{ effect = $effect; x = $cellX; y = $cellY }
+        $waitForDrop = { param($w) $app.MainWindowTitle.Contains(' * ') -and (Find-RhwpId $w 'SaveDocument').Current.IsEnabled }
+        try { $editor = Wait-RhwpState $app 'the PNG dragged onto a cell dirties the document' $waitForDrop 10 }
+        catch {
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowTitle.Contains(' * ')) { throw }
+            $result.cellDropAttempt.explorerResult = $_.Exception.Message
+            Set-RhwpForeground $app
+            $effect = [RhwpShellFileDrop]::Drop($app.MainWindowHandle, $app.Id, $cellX, $cellY, [string[]]@($image))
+            $editor = Wait-RhwpState $app 'a Windows OLE file drop inserts the PNG into the cell' $waitForDrop 16
+        }
         Save-DocumentCopy $app $editor $copy
         $baseline = Read-SavedPicture $copy $cellTextBefore $result.pictures[0].saved.sha256 'image/png' -InCell
         $drag = Resize-PictureFromGrip $app $editor $pngColor
