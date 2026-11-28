@@ -10,14 +10,15 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: f1e876e38460d510bbbaec1d1bc2888c5eb6f881
-  RHWP_APP_TREE: db861e666a686f3b47e3cfa0ee3f949826df10ac
+  RHWP_APP_SOURCE: dfe63d7bd594333558dbc07f33710469aa909e51
+  RHWP_APP_TREE: e7827bf3c2f98ca7d12ff447e221e26b4dd98be9
   RHWP_SKIA_SOURCE: a0e58278cc2cdc64c71758f18b0b50b6a7f7d591
   RHWP_SKIA_TREE: b853f10509125e56af1f81653c81a2be0884138c
   RHWP_SKIA_RUN: '46149055463'
-  RHWP_APP_REUSE_RUN: '46150908644'
-  RHWP_APP_REUSE_ID: '15266165778'
-  RHWP_APP_REUSE_SHA256: 65a4c83a90d6a8b2a702595a7948f18c42982b3a353132b5ec6706a6c3e66986
+  RHWP_APP_REUSE_RUN: ''
+  RHWP_APP_REUSE_ID: ''
+  RHWP_APP_REUSE_SHA256: ''
+  RHWP_EXTENDED_NATIVE: ''
 
 jobs:
   publish:
@@ -93,7 +94,7 @@ jobs:
           & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
           Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
 
-      - name: Run the managed table object smoke against the new Windows Native DLL
+      - name: Run managed table object smoke against the exact Windows Native DLL
         if: env.RHWP_APP_REUSE_RUN == ''
         shell: pwsh
         run: |
@@ -167,6 +168,14 @@ jobs:
           New-Item -Path './evidence' -ItemType Directory -Force | Out-Null
           Copy-Item -LiteralPath $receiptPath './evidence/build-receipt.json' -Force
 
+      - name: Run the local-agent stub on Windows without contacting an external service
+        if: always() && steps.ready.outcome == 'success' && env.RHWP_APP_REUSE_RUN == ''
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
+          dotnet $smoke --local-agent-contract-only
+
       - name: Verify that page and table properties open distinct owned top-level HWNDs
         shell: pwsh
         if: always() && steps.ready.outcome == 'success'
@@ -220,6 +229,15 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-font-color.json'
           if ($LASTEXITCODE -ne 0) { throw 'The actual Windows font/color controls or saved appearance failed.' }
+
+      - name: Drop actual PNG and JPEG and save the embedded pictures and resized geometry
+        shell: pwsh
+        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PictureDrop.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-picture-drop.json' -VerifyProperties
+          if ($LASTEXITCODE -ne 0) { throw 'PNG/JPEG file drop, saved image data, or owned picture properties failed.' }
 
       - name: Preserve the Windows verification receipt and screenshots
         if: always()

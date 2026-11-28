@@ -56,4 +56,14 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     throw 'The source-matched Native Skia DLL or validation receipt does not match the expected artifact.'
 }
 
+if ($env:RHWP_EXTENDED_NATIVE -ceq 'true') {
+    foreach ($contract in @('shape-insertion', 'paragraph-styles', 'picture-insertion-and-properties')) {
+        if ($receipt.contracts[$contract].status -cne 'passed') { throw "Missing Native ABI proof: $contract." }
+    }
+    foreach ($capability in @('insertShape', 'paragraphStyles', 'characterDecorationFormatting',
+                              'characterHighlightFormatting', 'insertPicture', 'pictureObjectProperties')) {
+        if ($receipt.nativeCapabilities[$capability] -ne $true) { throw "Missing Native capability: $capability." }
+    }
+}
+
 "RHWP_VERIFIED_NATIVE_DLL=$dll" >> $env:GITHUB_ENV

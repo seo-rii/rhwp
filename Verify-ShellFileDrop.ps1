@@ -24,6 +24,7 @@ $result = [ordered]@{
     appSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     transfer = 'OLE drag using a native Windows Shell file IDataObject; Copy'
     documents = @()
+    attempts = @()
 }
 $app = $null
 $temp = $null
@@ -59,11 +60,8 @@ try {
         $x = [int]($bounds.Left + $bounds.Width * 0.60)
         $y = [int]($bounds.Top + $bounds.Height * 0.45)
         $effect = [RhwpShellFileDrop]::Drop($editorHandle, $app.Id, $x, $y, [string[]]@($copy))
-        if ($effect -cne 'Copy') {
-            $diagnostic = (Find-RhwpId $window 'DocumentStatus').Current.Name
-            throw "The native drag target returned $effect for $expectedTitle (editor status [$diagnostic])."
-        }
-
+        $attempt = [ordered]@{ extension = $document.extension; effect = $effect; documentOpened = $false }
+        $result.attempts += $attempt
         $window = Wait-RhwpState $app "first opened page of $expectedTitle after the shell file drop" {
             param($w)
             $status = Find-RhwpId $w 'DocumentStatus'
@@ -73,6 +71,10 @@ try {
                 $page.Current.Name -match '^1\s*/\s*[1-9]' -and
                 @(Read-RhwpParagraphs $w | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
         } 35
+        $attempt.documentOpened = $true
+        if ($effect -cne 'Copy') {
+            throw "The dropped $expectedTitle was opened, but OLE returned $effect for the copy."
+        }
         if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedHash) {
             throw 'Opening the dropped fixture changed its input file.'
         }
