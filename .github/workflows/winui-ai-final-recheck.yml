@@ -1,0 +1,76 @@
+name: Exercise exact final WinUI local chat and MCP
+
+on:
+  push:
+    branches: [task/8701-winui-ai-final-recheck]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: a1e4b11aaa431db45a7eda12616ee3ab90e4a766
+
+jobs:
+  proof:
+    runs-on: windows-2025
+    timeout-minutes: 14
+    steps:
+      - name: Read the local chat and transport probes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Verify-WinUI-LocalAgentChat.ps1
+            /Verify-LocalAgentMcpChild.ps1
+            /Select-DotNet10.ps1
+            /NativeGuiProbe.Helpers.ps1
+      - name: Read the fixed document fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/ref/ref_text.hwpx
+          path: source
+      - name: Prepare .NET 10 for the offline provider stub
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - name: Select .NET 10
+        shell: pwsh
+        run: |
+          & './Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
+      - name: Download the exact Windows editor archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46158349941'
+          artifact-ids: '15268174403'
+          path: app
+      - name: Verify on the same Windows binary using an offline local stub
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = './app/Rhwp.WinUI.exe'
+          $receipt = Get-Content './app/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.nativeSourceRevision -ne '49b504d9b6154d467cc5ffdf0800c383bf9c3735' -or
+              (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() -cne '924ebde646556d1e70ac1cd5dbd0d06ce0e56282e2adea1fe875ce975d83040e') {
+              throw 'The final EXE identity failed.'
+          }
+          New-Item -ItemType Directory -Path evidence | Out-Null
+          & './Verify-LocalAgentMcpChild.ps1' -AppPath $exe -Evidence './evidence/mcp-child.json'
+          powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-LocalAgentChat.ps1' `
+            -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Evidence './evidence/gui-ai-chat.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The offline chat acceptance failed.' }
+      - name: Preserve the chat and transport proof
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-ai-final-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
