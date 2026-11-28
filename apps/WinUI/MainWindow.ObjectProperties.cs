@@ -107,6 +107,7 @@ public sealed partial class MainWindow
             Panel panel => panel.Children.OfType<FrameworkElement>(),
             Expander { Content: FrameworkElement content } => [content],
             UserControl { Content: FrameworkElement content } => [content],
+            ScrollViewer { Content: FrameworkElement content } => [content],
             _ => [],
         };
         foreach (FrameworkElement child in children)
