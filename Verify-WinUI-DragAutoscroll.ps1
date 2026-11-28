@@ -132,7 +132,8 @@ function Read-Markers($window, [string] $namePattern) {
         if ($paragraph.Current.IsOffscreen -or $paragraph.Current.Name -notmatch $namePattern) { continue }
         $id = [int] $Matches[1]
         $rect = [System.Windows.Rect]::Intersect($viewport.rect, $paragraph.Current.BoundingRectangle)
-        if ($rect.IsEmpty -or $rect.Width -lt 8 -or $rect.Height -lt 8) { continue }
+        # A single-digit table paragraph can occupy fewer than eight physical pixels.
+        if ($rect.IsEmpty -or $rect.Width -lt 2 -or $rect.Height -lt 4) { continue }
         [PSCustomObject] @{ id = $id; x = [int] ($rect.Left + $rect.Width / 2); y = [int] ($rect.Top + $rect.Height / 2) }
     }
 }
