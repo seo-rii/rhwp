@@ -1,0 +1,100 @@
+name: Verify native WinUI preview click rendering and physical Korean IME
+
+on:
+  push:
+    branches:
+      - task/8701-winui-korean-preview-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 93249e5173b78dd9437be1f8af54c905cdc0fa42
+  RHWP_APP_TREE: 095da98d5341ac04ea9e212788f3b6e64e1b59e7
+  RHWP_PREVIEW_RUN: '46126017178'
+  RHWP_PREVIEW_EXE_SHA: 63558a00c39901f494e6877c2df3152943d866639981d2e6edd7702edc78cfa0
+
+jobs:
+  ime:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out the isolated GUI verification helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Download the validated preview
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_PREVIEW_RUN }}
+          name: rhwp-winui-native-preview-x64
+          path: preview
+
+      - name: Check out the public HWPX test fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Verify the exact preview executable and check for click rendering loss
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = Get-Content -Raw -LiteralPath './preview/build-receipt.json' | ConvertFrom-Json
+          $exe = './preview/Rhwp.WinUI.exe'
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne $env:RHWP_APP_TREE -or
+              $receipt.executableSha256 -ne $env:RHWP_PREVIEW_EXE_SHA -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $env:RHWP_PREVIEW_EXE_SHA) {
+              throw 'The Windows package is not the expected native preview.'
+          }
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeClickPaint.ps1' `
+            -AppPath $exe -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-click-paint.json'
+          $result = $LASTEXITCODE
+          if ($result -eq 2) {
+              'The hosted Windows desktop did not provide the click rendering measurement prerequisites.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($result -ne 0) {
+              throw 'Guarded physical clicks reproduced a visually blank HWPX page.'
+          }
+
+      - name: Exercise Korean text composition in the exact preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = Get-Content -Raw -LiteralPath './preview/build-receipt.json' | ConvertFrom-Json
+          $exe = './preview/Rhwp.WinUI.exe'
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne $env:RHWP_APP_TREE -or
+              $receipt.executableSha256 -ne $env:RHWP_PREVIEW_EXE_SHA -or
+              (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $env:RHWP_PREVIEW_EXE_SHA) {
+              throw 'The Windows package is not the expected native preview.'
+          }
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-KoreanIme.ps1' `
+            -AppPath $exe -Evidence './evidence/gui-korean-ime.json' -ProvisionRunnerKorean
+          $imeStatus = $LASTEXITCODE
+          if ($imeStatus -eq 2) {
+              'Korean IME verification was blocked by the hosted Windows profile or OS reference.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($imeStatus -ne 0) {
+              throw "Korean IME editor input or settings restoration failed: $imeStatus"
+          }
+
+      - name: Preserve Korean IME verification and settings restoration receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-korean-ime-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
