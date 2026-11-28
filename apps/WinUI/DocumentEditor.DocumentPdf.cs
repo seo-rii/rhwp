@@ -39,7 +39,7 @@ public sealed partial class DocumentEditor
             await Task.Yield();
             token.ThrowIfCancellationRequested();
             string suggestedName = Path.GetFileNameWithoutExtension(fileName) ?? UntitledDocumentName;
-            string? destination = await PickPdfSavePathAsync(suggestedName);
+            string? destination = await PickExportPathAsync(suggestedName, "PDF 문서", ".pdf");
             if (destination is null)
             {
                 StatusText.Text = "PDF 저장을 취소했습니다.";

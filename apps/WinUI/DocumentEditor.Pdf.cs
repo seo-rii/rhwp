@@ -21,11 +21,11 @@ public sealed partial class DocumentEditor
     private CancellationTokenSource? pdfCancellation;
     private bool exportingDocumentPdf;
 
-    private async Task LoadPdfCapabilityAsync()
+    private async Task LoadDocumentExportCapabilitiesAsync()
     {
         try
         {
-            pdfLimits = await worker.GetLivePdfLimitsAsync(CancellationToken.None);
+            (pdfLimits, documentMarkupLimit) = await worker.GetDocumentExportCapabilitiesAsync(CancellationToken.None);
         }
         catch (Exception error)
         {
@@ -80,7 +80,7 @@ public sealed partial class DocumentEditor
             }
 
             token.ThrowIfCancellationRequested();
-            string? destination = await PickPdfSavePathAsync($"{Path.GetFileNameWithoutExtension(fileName)} - {current.Page + 1}쪽");
+            string? destination = await PickExportPathAsync($"{Path.GetFileNameWithoutExtension(fileName)} - {current.Page + 1}쪽", "PDF 문서", ".pdf");
             if (destination is null)
             {
                 StatusText.Text = "PDF 저장을 취소했습니다.";
@@ -115,20 +115,20 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private async Task<string?> PickPdfSavePathAsync(string suggestedName)
+    private async Task<string?> PickExportPathAsync(string suggestedName, string fileType, string extension)
     {
         var picker = new FileSavePicker(AppWindow.Id)
         {
             SuggestedFileName = suggestedName,
-            DefaultFileExtension = ".pdf",
+            DefaultFileExtension = extension,
             ShowOverwritePrompt = false,
         };
-        picker.FileTypeChoices.Add("PDF 문서", new List<string> { ".pdf" });
+        picker.FileTypeChoices.Add(fileType, new List<string> { extension });
         string? path = (await picker.PickSaveFileAsync())?.Path;
         if (path is null)
             return null;
-        if (!string.Equals(Path.GetExtension(path), ".pdf", StringComparison.OrdinalIgnoreCase))
-            throw new IOException("파일 이름에 .pdf 확장자를 지정하세요.");
+        if (!string.Equals(Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"파일 이름에 {extension} 확장자를 지정하세요.");
         if (File.Exists(path))
             throw new DocumentFileConflictException(path);
         return path;
