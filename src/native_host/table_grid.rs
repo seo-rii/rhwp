@@ -1,0 +1,213 @@
+//! Native edits over the same cell rectangle that the host highlights.
+
+use serde::{Deserialize, Serialize};
+
+use crate::document_core::native_interaction::NativeTextSelection;
+use crate::native_host::editor::{NativeEditOutcome, NativeEditor};
+use crate::native_host::table_cell_selection::{
+    cell_index, position_in_cell, resolve_table, same_table, CellRange,
+};
+use crate::native_host::table_object::can_edit_table;
+use crate::native_host::NativeHostError;
+
+use super::{MAX_CREATE_TABLE_CELLS, MAX_CREATE_TABLE_COLUMNS, MAX_CREATE_TABLE_ROWS};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum NativeTableGridAction {
+    Merge {},
+    Split {
+        rows: u16,
+        columns: u16,
+        equal_row_height: bool,
+        merge_first: bool,
+    },
+    Unmerge {},
+    InsertRowAbove {},
+    InsertRowBelow {},
+    InsertColumnLeft {},
+    InsertColumnRight {},
+    DeleteRow {},
+    DeleteColumn {},
+}
+
+impl NativeEditor {
+    pub(super) fn edit_table_grid(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        action: NativeTableGridAction,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let core = self.session().document();
+        let NativeTextSelection { anchor, focus } = selection;
+        let [leaf] = focus.cell_path.as_slice() else {
+            return Err(NativeHostError::Unsupported(
+                "grid editing requires a top-level table".into(),
+            ));
+        };
+        if !same_table(&anchor, &focus) {
+            return Err(invalid(
+                "cell selection endpoints belong to different tables",
+            ));
+        }
+        core.validate_native_text_position(&anchor)?;
+        core.validate_native_text_position(&focus)?;
+        let table = resolve_table(core, &focus)?;
+        if !can_edit_table(table) {
+            return Err(NativeHostError::Unsupported(
+                "locked tables and tables containing protected cells cannot be edited".into(),
+            ));
+        }
+        let index = cell_index(&focus)?;
+        let range = CellRange::selection(table, cell_index(&anchor)?, index, all)?;
+        let count = range.count_cells(table);
+        if count == 0 {
+            return Err(invalid("the selected range has no cells"));
+        }
+        let cell = &table.cells[index];
+        let (row, column) = (cell.row, cell.col);
+        let merged = cell.row_span > 1 || cell.col_span > 1;
+        use NativeTableGridAction as Action;
+        match action {
+            Action::Merge {} if count < 2 => {
+                return Err(invalid("select two or more cells to merge"))
+            }
+            Action::Unmerge {} if count != 1 || !merged => {
+                return Err(invalid("select one merged cell to unmerge"));
+            }
+            Action::Split {
+                rows,
+                columns,
+                merge_first,
+                ..
+            } => {
+                if rows == 0 || columns == 0 || (rows == 1 && columns == 1) {
+                    return Err(invalid("split dimensions must produce at least two cells"));
+                }
+                let increase = u32::from(rows) * u32::from(columns) - 1;
+                if rows > MAX_CREATE_TABLE_ROWS
+                    || columns > MAX_CREATE_TABLE_COLUMNS
+                    || count > (MAX_CREATE_TABLE_CELLS / increase) as usize
+                {
+                    return Err(NativeHostError::LimitExceeded(
+                        "splitting would add too many cells in a single edit".into(),
+                    ));
+                }
+                if merge_first && (count != 1 || !merged) {
+                    return Err(invalid("unmerge before splitting requires one merged cell"));
+                }
+            }
+            _ => {}
+        }
+
+        let (section, paragraph, control) = (
+            focus.section as usize,
+            focus.paragraph as usize,
+            leaf.control as usize,
+        );
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            let (new_row, new_column, keep_offset) = match action {
+                Action::Merge {} => {
+                    core.merge_table_cells_native(
+                        section,
+                        paragraph,
+                        control,
+                        range.top,
+                        range.left,
+                        range.bottom - 1,
+                        range.right - 1,
+                    )?;
+                    (range.top, range.left, false)
+                }
+                Action::Split {
+                    rows,
+                    columns,
+                    equal_row_height,
+                    merge_first,
+                } => {
+                    if count == 1 {
+                        core.split_table_cell_into_native(
+                            section,
+                            paragraph,
+                            control,
+                            row,
+                            column,
+                            rows,
+                            columns,
+                            equal_row_height,
+                            merge_first,
+                        )?;
+                        (row, column, true)
+                    } else {
+                        core.split_table_cells_in_range_native(
+                            section,
+                            paragraph,
+                            control,
+                            range.top,
+                            range.left,
+                            range.bottom - 1,
+                            range.right - 1,
+                            rows,
+                            columns,
+                            equal_row_height,
+                        )?;
+                        (range.top, range.left, false)
+                    }
+                }
+                Action::Unmerge {} => {
+                    core.split_table_cell_native(section, paragraph, control, row, column)?;
+                    (row, column, true)
+                }
+                Action::InsertRowAbove {} | Action::InsertRowBelow {} => {
+                    let below = matches!(action, Action::InsertRowBelow {});
+                    core.insert_table_row_native(section, paragraph, control, row, below)?;
+                    (row + u16::from(!below), column, true)
+                }
+                Action::InsertColumnLeft {} | Action::InsertColumnRight {} => {
+                    let right = matches!(action, Action::InsertColumnRight {});
+                    core.insert_table_column_native(section, paragraph, control, column, right)?;
+                    (row, column + u16::from(!right), true)
+                }
+                Action::DeleteRow {} => {
+                    core.delete_table_row_native(section, paragraph, control, row)?;
+                    (row, column, false)
+                }
+                Action::DeleteColumn {} => {
+                    core.delete_table_column_native(section, paragraph, control, column)?;
+                    (row, column, false)
+                }
+            };
+            let table = resolve_table(core, &focus)?;
+            let index = table
+                .cell_index_at(
+                    new_row.min(table.row_count - 1),
+                    new_column.min(table.col_count - 1),
+                )
+                .ok_or_else(|| invalid("edited cell is missing from the table grid"))?;
+            let mut next = focus.clone();
+            if keep_offset {
+                next.cell_path[0].cell = index
+                    .try_into()
+                    .map_err(|_| invalid("edited cell index is out of range"))?;
+            }
+            if !keep_offset || core.check_native_interaction_support(&next).is_err() {
+                next = position_in_cell(core, &focus, table, index)
+                    .ok_or_else(|| invalid("the edited cell has no caret position"))?;
+            }
+            Ok(NativeTextSelection {
+                anchor: next.clone(),
+                focus: next,
+            })
+        })
+    }
+}
+
+fn invalid(message: &str) -> NativeHostError {
+    NativeHostError::InvalidArgument(message.into())
+}

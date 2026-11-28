@@ -33,8 +33,11 @@ use super::NativeHostError;
 
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
+#[path = "table_grid.rs"]
+mod table_grid;
 #[path = "table_navigation.rs"]
 mod table_navigation;
+pub use table_grid::NativeTableGridAction;
 
 pub const MAX_CREATE_TABLE_ROWS: u16 = 256;
 pub const MAX_CREATE_TABLE_COLUMNS: u16 = 256;
@@ -332,6 +335,12 @@ pub enum NativeEditCommand {
         rows: u16,
         columns: u16,
     },
+    EditTableGrid {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+        action: NativeTableGridAction,
+    },
     /// Apply full paper settings to one explicit, zero-based section.
     SetPageSetup {
         section: u32,
@@ -461,6 +470,11 @@ impl NativeEditor {
             NativeEditCommand::CreateTable { rows, columns } => {
                 self.create_table(expected_revision, rows, columns)?
             }
+            NativeEditCommand::EditTableGrid {
+                selection,
+                all,
+                action,
+            } => self.edit_table_grid(expected_revision, selection, all, action)?,
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }

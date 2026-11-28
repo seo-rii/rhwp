@@ -970,6 +970,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["tableObjectProperties"] = true.into();
         capabilities["deleteTableAndPictureObjects"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["tableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
         capabilities["insertEquation"] = true.into();

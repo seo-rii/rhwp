@@ -462,6 +462,10 @@ impl NativeRuntimeCommand {
             Self::BeginEdit { selection, .. }
             | Self::SetSelection { selection, .. }
             | Self::SelectionFormatting { selection, .. }
+            | Self::ExecuteCommand {
+                command: NativeEditCommand::EditTableGrid { selection, .. },
+                ..
+            }
             | Self::ParagraphStyles { selection, .. } => selection_bytes(selection),
             Self::ReplaceRange {
                 selection, text, ..

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify read-only cell selection through the worker and session ABIs."""
+"""Verify cell selection and transactional grid edits through the Native ABIs."""
 
 import argparse
 from io import BytesIO
@@ -84,6 +84,7 @@ def verify(library, nested_fixture):
         capabilities = worker.host.call("capabilities")
         assert capabilities["tableCellSelection"] is True
         assert capabilities["tableBorderHitTest"] is True
+        assert capabilities["tableGridEditing"] is True
         info = accepted(op="new")["info"]
         target = make_target(info)
         font_generation = info["fontGeneration"]
@@ -96,6 +97,7 @@ def verify(library, nested_fixture):
         before = accepted(op="info")["info"]
         first = select(anchor=anchor)
         assert first["focus"] == anchor
+        assert first["gridEditable"] and not first["focusMerged"]
         assert (first["rowCount"], first["columnCount"], first["selectedCellCount"]) == (3, 3, 1)
         bounds, = first["bounds"]
         assert bounds["width"] > 0 and bounds["height"] > 0
@@ -165,6 +167,52 @@ def verify(library, nested_fixture):
         finally:
             worker.host.call("close", handle)
 
+        info = worker.wait(worker.open_bytes(generated, replace=target))["info"]
+        target = make_target(info)
+        font_generation = info["fontGeneration"]
+        accepted(op="beginEdit", target=target, selection={"anchor": anchor, "focus": anchor})
+
+        def grid(command, **action):
+            selection = {"anchor": action.pop("anchor", anchor), "focus": action.pop("focus", anchor)}
+            outcome = accepted(op="executeCommand", target=target, command={
+                "command": "editTableGrid", "selection": selection, "all": action.pop("all", False),
+                "action": {"kind": command, **action},
+            })["outcome"]
+            assert outcome["documentChanged"] and outcome["historyChanged"]
+            target["revision"] = outcome["revision"]
+            return outcome["selection"]["focus"]
+
+        merged_focus = grid("merge", anchor=cell(anchor, 4))
+        assert merged_focus == anchor
+        assert select(anchor=anchor)["focusMerged"]
+        assert select(anchor=anchor, all=True)["selectedCellCount"] == 6
+        outcome = accepted(op="undo", target=target)["outcome"]
+        target["revision"] = outcome["revision"]
+        assert select(anchor=anchor, all=True)["selectedCellCount"] == 9
+        outcome = accepted(op="redo", target=target)["outcome"]
+        target["revision"] = outcome["revision"]
+        assert select(anchor=anchor, all=True)["selectedCellCount"] == 6
+
+        stale = send(op="executeCommand", target={**target, "revision": target["revision"] - 1}, command={
+            "command": "editTableGrid", "selection": {"anchor": anchor, "focus": anchor},
+            "action": {"kind": "unmerge"},
+        })
+        assert stale["code"] == "staleRevision", stale
+        grid("unmerge")
+        assert select(anchor=anchor, all=True)["selectedCellCount"] == 9
+
+        focus = grid("split", focus=cell(anchor, 1), rows=1, columns=2, equalRowHeight=True, mergeFirst=False)
+        split = select(anchor=focus, all=True)
+        assert split["selectedCellCount"] == 11
+        focus = grid("insertRowAbove", anchor=focus, focus=focus)
+        assert select(anchor=focus)["rowCount"] == split["rowCount"] + 1
+        focus = grid("deleteRow", anchor=anchor, focus=anchor)
+        assert select(anchor=focus)["rowCount"] == split["rowCount"]
+        focus = grid("insertColumnLeft", anchor=focus, focus=focus)
+        assert select(anchor=focus)["columnCount"] == split["columnCount"] + 1
+        focus = grid("deleteColumn", anchor=anchor, focus=anchor)
+        assert select(anchor=focus)["columnCount"] == split["columnCount"]
+
         info = worker.wait(worker.open_bytes(nested_fixture.read_bytes(), replace=target))["info"]
         target = make_target(info)
         font_generation = info["fontGeneration"]
@@ -181,7 +229,7 @@ def verify(library, nested_fixture):
         second_center = center(select(anchor=second_label)["bounds"][0])
         assert select(anchor=first_label, point=second_center) is None
 
-    print("PASS: Native worker/session cell blocks, padding hits, merges, nested identity, and stale stamps")
+    print("PASS: Native cell blocks, padding hits, grid edits, history, nested identity, and stale stamps")
 
 
 if __name__ == "__main__":
