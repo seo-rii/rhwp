@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 2101eb766c24b8856d37f276f25ed35b89dcf57e
-  RHWP_APP_TREE: e2f39dfa4441dd6c83a627c1016087c3c366cad7
+  RHWP_APP_SOURCE: 50ed19f6750b828f3c86fb804e6063571d9ca08b
+  RHWP_APP_TREE: 9fc29ae62e72e431647bd5617b259cdaa3445b67
   RHWP_SKIA_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
   RHWP_SKIA_TREE: 69c9886bd453dc06c0008cfd88d8d8d0c1db2055
   RHWP_SKIA_RUN: '46161493323'
@@ -188,6 +188,15 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-ai-chat.json'
           if ($LASTEXITCODE -ne 0) { throw 'The docked chat or its MCP channel failed.' }
+
+      - name: Tear out a dirty tab, use undo in its new window, and drop it back
+        if: always() && steps.package.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-document-tabs.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Document tab transfer or opening files in tabs failed.' }
 
       - name: Save focused Windows acceptance evidence
         if: always()

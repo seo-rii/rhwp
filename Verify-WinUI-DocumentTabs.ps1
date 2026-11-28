@@ -1,0 +1,156 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $AppPath,
+    [Parameter(Mandatory)][string] $Fixture,
+    [Parameter(Mandatory)][string] $Evidence
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -Path (Join-Path $PSScriptRoot 'RhwpShellFileDrop.cs') `
+    -ReferencedAssemblies @('System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll')
+
+function Get-DocumentTabs($window) {
+    $view = Find-RhwpId $window 'DocumentTabs'
+    if (-not $view -or $view.Current.IsOffscreen) { return }
+    $element = [System.Windows.Automation.AutomationElement]
+    $condition = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, 'DocumentTab')
+    $view.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+}
+
+function Get-AppWindows {
+    $element = [System.Windows.Automation.AutomationElement]
+    $root = $element::RootElement
+    $condition = [System.Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty, $app.Id)
+    $root.FindAll([System.Windows.Automation.TreeScope]::Children, $condition) | Where-Object {
+        -not $_.Current.IsOffscreen -and (Find-RhwpId $_ 'DocumentTabs') -and (Get-DocumentTabs $_)
+    }
+}
+
+function Wait-DocumentWindows([string] $description, [scriptblock] $condition) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    do {
+        $app.Refresh()
+        if ($app.HasExited) { throw "WinUI exited while checking $description." }
+        try {
+            $windows = @(Get-AppWindows)
+            if (& $condition $windows) { return $windows }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {}
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Timed out while checking $description."
+}
+
+function Position-EditorWindow($window, [double] $x, [double] $y, [double] $width, [double] $height) {
+    $visual = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+    $visual.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+    $position = $window.GetCurrentPattern([System.Windows.Automation.TransformPattern]::Pattern)
+    $position.Resize($width, $height)
+    $position.Move($x, $y)
+}
+
+function Drag-DocumentTab($tab, [int] $endX, [int] $endY) {
+    $bounds = $tab.Current.BoundingRectangle
+    $x = [int]($bounds.Left + [Math]::Min($bounds.Width / 3, 35))
+    $y = [int]($bounds.Top + $bounds.Height / 2)
+    [RhwpAcceptanceInput]::Drag($x, $y, $app.Id, $endX - $x, $endY - $y)
+}
+
+function Invoke-EditorKeys($window, [UInt16[]] $keys) {
+    [void][RhwpAcceptanceInput]::SetForegroundWindow([IntPtr]$window.Current.NativeWindowHandle)
+    Start-Sleep -Milliseconds 150
+    Send-RhwpKeys $app $keys
+}
+
+$exe = (Resolve-Path -LiteralPath $AppPath).Path
+$app = $null
+$settingsPath = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
+$original = if (Test-Path -LiteralPath $settingsPath) { [IO.File]::ReadAllBytes($settingsPath) }
+$result = [ordered]@{
+    status = 'failed'
+    executableSha256 = (Get-FileHash -LiteralPath $exe).Hash
+}
+
+try {
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($settingsPath))
+    [IO.File]::WriteAllText($settingsPath, '{"Theme":0,"DefaultAgent":0}')
+    $app = Start-RhwpProbe $exe
+    $source = @(Wait-DocumentWindows 'one default document tab' {
+        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 1
+    })[0]
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $width = [Math]::Min(810, $area.Width * 0.66)
+    $height = [Math]::Min(620, $area.Height * 0.78)
+    Position-EditorWindow $source ($area.Left + 12) ($area.Top + 32) $width $height
+    Invoke-EditorKeys $source @(0x11, 0x4e)
+    $source = @(Wait-DocumentWindows 'Ctrl+N creates a second tab in the original window' {
+        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
+            (Test-RhwpFocus $app 'DirectEditorInput')
+    })[0]
+    Send-RhwpKeys $app @(0x32)
+    Send-RhwpKeys $app @(0x33)
+    $source = @(Wait-DocumentWindows 'the second tab contains unsaved text' {
+        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '23'
+    })[0]
+    $sourceHandle = $source.Current.NativeWindowHandle
+    $tabs = @(Get-DocumentTabs $source)
+    $result.sourceWindow = $sourceHandle
+    $result.stage = 'tear the dirty editor out of the original window'
+    Drag-DocumentTab $tabs[1] ($area.Right - 40) ([int]($area.Top + $height * 0.75))
+    $windows = @(Wait-DocumentWindows 'two live windows with one tab each and unsaved text in the moved tab' {
+        param($windows)
+        $moved = @($windows | Where-Object { $_.Current.NativeWindowHandle -ne $sourceHandle })
+        $windows.Count -eq 2 -and $moved.Count -eq 1 -and
+            (Read-RhwpParagraphs $moved[0]) -contains '23' -and
+            @($windows | Where-Object { @(Get-DocumentTabs $_).Count -eq 1 }).Count -eq 2
+    })
+    $source = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $sourceHandle })[0]
+    $moved = @($windows | Where-Object { $_.Current.NativeWindowHandle -ne $sourceHandle })[0]
+    $result.tornOutWindow = $moved.Current.NativeWindowHandle
+    $result.stage = 'undo in the moved document and drag it onto the original strip'
+    $canvas = (Find-RhwpId $moved 'DocumentCanvas').Current.BoundingRectangle
+    [RhwpAcceptanceInput]::Click([int]($canvas.Left + 80), [int]($canvas.Top + 110), $app.Id)
+    Invoke-EditorKeys $moved @(0x11, 0x5a)
+    $windows = @(Wait-DocumentWindows 'undo history remains available in the moved tab' {
+        param($windows) @($windows | Where-Object { (Read-RhwpParagraphs $_) -contains '2' }).Count -eq 1
+    })
+    $moved = @($windows | Where-Object { (Read-RhwpParagraphs $_) -contains '2' })[0]
+    $source = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $sourceHandle })[0]
+    $destination = @(Get-DocumentTabs $source)[0].Current.BoundingRectangle
+    Drag-DocumentTab (@(Get-DocumentTabs $moved)[0]) ([int]($destination.Right - 8)) ([int]($destination.Top + $destination.Height / 2))
+    $null = Wait-DocumentWindows 'both tabs are in the original window and the moved document still contains its undo result' {
+        param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $sourceHandle -and
+            @(Get-DocumentTabs $windows[0]).Count -eq 2 -and (Read-RhwpParagraphs $windows[0]) -contains '2'
+    }
+    $result.testedRoundTripAndUndo = $true
+    $result.stage = 'open a file in a third tab through the shell drop'
+    $source = @(Get-AppWindows)[0]
+    $viewport = (Find-RhwpId $source 'DocumentViewport').Current.BoundingRectangle
+    $x = [int]($viewport.Left + $viewport.Width * 0.6)
+    $y = [int]($viewport.Top + $viewport.Height * 0.45)
+    $file = (Resolve-Path -LiteralPath $Fixture).Path
+    $expected = [IO.Path]::GetFileName($file)
+    [void][RhwpShellFileDrop]::Drop([IntPtr]$sourceHandle, $app.Id, $x, $y, [string[]]@($file))
+    $null = Wait-DocumentWindows 'an HWPX file opens as a tab alongside unsaved work' {
+        param($windows)
+        $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 3 -and
+            @((Get-DocumentTabs $windows[0]) | Where-Object { $_.Current.Name.Contains($expected) }).Count -eq 1
+    }
+    $result.openedInNewTab = $true
+    $result.status = 'passed'
+}
+catch {
+    $result.error = $_.Exception.Message
+    throw
+}
+finally {
+    try { $result.cleanExit = Stop-RhwpProbe $app }
+    finally {
+        if ($original) { [IO.File]::WriteAllBytes($settingsPath, [byte[]]$original) }
+        else { [IO.File]::Delete($settingsPath) }
+        Write-RhwpEvidence $Evidence $result
+    }
+}
