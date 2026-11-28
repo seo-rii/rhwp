@@ -1,6 +1,5 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
-using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -56,15 +55,30 @@ public sealed partial class MainWindow
         }
 
         CaretBounds bounds = current.Picture.Bounds;
+        double left = (sheet.Left + bounds.X) * zoom;
+        double top = (sheet.Top + bounds.Y) * zoom;
+        if (pictureResizeDrag is { } drag)
+        {
+            if (ReferenceEquals(drag.Picture, current) && drag.Zoom == zoom &&
+                Canvas.GetLeft(drag.Outline) == left && Canvas.GetTop(drag.Outline) == top)
+                return;
+            CancelPictureResize();
+        }
+
         PictureObjectOverlay.Children.Clear();
+        PictureObjectOverlay.IsHitTestVisible = false;
+        PictureObjectOverlay.Width = PageCanvas.Width;
+        PictureObjectOverlay.Height = PageCanvas.Height;
         var outline = new Rectangle
         {
             Stroke = (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"], StrokeThickness = 2,
-            Width = bounds.Width * zoom, Height = bounds.Height * zoom,
+            Width = bounds.Width * zoom, Height = bounds.Height * zoom, IsHitTestVisible = false,
         };
-        Canvas.SetLeft(outline, (sheet.Left + bounds.X) * zoom);
-        Canvas.SetTop(outline, (sheet.Top + bounds.Y) * zoom);
+        Canvas.SetLeft(outline, left);
+        Canvas.SetTop(outline, top);
         PictureObjectOverlay.Children.Add(outline);
+        if (current.Picture.CanResize && current.Picture.Properties is { Width: > 0, Height: > 0 })
+            AddPictureResizeGrip(current, outline);
     }
 
     private void ClearPictureObjectSelection()
@@ -72,6 +86,8 @@ public sealed partial class MainWindow
         if (selectedPicture is null)
             return;
         selectedPicture = null;
+        CancelPictureResize();
+        PictureObjectOverlay.IsHitTestVisible = false;
         PictureObjectOverlay.Children.Clear();
         if (StatusText.Text == PictureSelectedStatus)
             StatusText.Text = "";
@@ -92,28 +108,7 @@ public sealed partial class MainWindow
                 !ReferenceEquals(selectedPicture, context) || !IsCurrentPicture(context) || page is not { } current)
                 return;
 
-            CancellationToken token = CancellationToken.None;
-            if (editorInfo is not { Editing: true } info || info.Target != current.Target)
-            {
-                NativePageSetup setup = await worker.GetPageSetupAsync(context.Page, token);
-                if (setup.StartPosition is not { } start)
-                {
-                    StatusText.Text = "그림 속성을 적용할 수 있는 본문 위치를 찾지 못했습니다.";
-                    return;
-                }
-                editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
-            }
-
-            EditResult edit = await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
-                size.Width, size.Height, token);
-            await RefreshEditedPageAsync(current, edit);
-            if (edit.Outcome.DocumentChanged && page is { PageCount: > 0 } updated && updated.Target == edit.Target)
-            {
-                var sheet = updated with { Page = Math.Min(context.Page.Page, updated.PageCount - 1) };
-                if (await worker.GetPictureObjectAsync(sheet, context.Picture.Address, token) is { } resized)
-                    SelectPictureObject(new PictureContext(sheet, resized));
-            }
-            StatusText.Text = edit.Outcome.DocumentChanged ? "그림 크기를 변경했습니다." : "그림 크기가 변경되지 않았습니다.";
+            await ApplyPictureSizeAsync(context, current, size);
         }
         catch (Exception error)
         {
@@ -125,6 +120,32 @@ public sealed partial class MainWindow
             RefreshButtons();
             RestorePageEditFocus();
         }
+    }
+
+    private async Task ApplyPictureSizeAsync(PictureContext context, PageInfo current, (uint Width, uint Height) size)
+    {
+        CancellationToken token = CancellationToken.None;
+        if (editorInfo is not { Editing: true } info || info.Target != current.Target)
+        {
+            NativePageSetup setup = await worker.GetPageSetupAsync(context.Page, token);
+            if (setup.StartPosition is not { } start)
+            {
+                StatusText.Text = "그림 속성을 적용할 수 있는 본문 위치를 찾지 못했습니다.";
+                return;
+            }
+            editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
+        }
+
+        EditResult edit = await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
+            size.Width, size.Height, token);
+        await RefreshEditedPageAsync(current, edit);
+        if (edit.Outcome.DocumentChanged && page is { PageCount: > 0 } updated && updated.Target == edit.Target)
+        {
+            var sheet = updated with { Page = Math.Min(context.Page.Page, updated.PageCount - 1) };
+            if (await worker.GetPictureObjectAsync(sheet, context.Picture.Address, token) is { } resized)
+                SelectPictureObject(new PictureContext(sheet, resized));
+        }
+        StatusText.Text = edit.Outcome.DocumentChanged ? "그림 크기를 변경했습니다." : "그림 크기가 변경되지 않았습니다.";
     }
 
     private async Task<(uint Width, uint Height)?> ReadPictureSizeAsync(NativePictureObject picture, uint limit)

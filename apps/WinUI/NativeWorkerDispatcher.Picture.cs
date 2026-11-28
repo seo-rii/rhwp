@@ -1,9 +1,16 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Rhwp.WinUI;
 
 internal sealed record NativePictureLimits(int InputBytes, int MaxDimension, bool SupportsCellInsertion);
-internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint Control);
+internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint Control,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CellPathEntry[]? CellPath = null)
+{
+    public bool Matches(NativePictureAddress other) =>
+        Section == other.Section && Paragraph == other.Paragraph && Control == other.Control &&
+        (CellPath ?? []).SequenceEqual(other.CellPath ?? []);
+}
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
     bool TreatAsChar, bool SizeProtect, bool Locked);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
@@ -35,13 +42,14 @@ internal sealed partial class NativeWorkerDispatcher
         }, cancellation);
 
     public Task<NativePictureObject?> GetPictureAtAsync(PageInfo page, double x, double y, CancellationToken cancellation) =>
-        QueryPictureAsync(page, new { op = "pictureObjectAt", target = page.Target, page.Page, x, y }, cancellation);
+        QueryPictureAsync(page, new { op = "pictureObjectAt", target = page.Target, page.Page, x, y }, null, cancellation);
 
     public Task<NativePictureObject?> GetPictureObjectAsync(PageInfo page, NativePictureAddress address,
         CancellationToken cancellation) =>
-        QueryPictureAsync(page, new { op = "pictureObject", target = page.Target, page.Page, address }, cancellation);
+        QueryPictureAsync(page, new { op = "pictureObject", target = page.Target, page.Page, address }, address, cancellation);
 
-    private Task<NativePictureObject?> QueryPictureAsync(PageInfo page, object query, CancellationToken cancellation) =>
+    private Task<NativePictureObject?> QueryPictureAsync(PageInfo page, object query, NativePictureAddress? expectedAddress,
+        CancellationToken cancellation) =>
         Dispatch<NativePictureObject?>(token =>
         {
             JsonElement reply = Submit(EnsureWorker(), query, token, interactive: true);
@@ -55,7 +63,9 @@ internal sealed partial class NativeWorkerDispatcher
             if (value.ValueKind == JsonValueKind.Null)
                 return null;
             NativePictureObject picture = Read<NativePictureObject>(value);
-            if (picture.Address is null || picture.Properties is null ||
+            if (picture.Address is null ||
+                (expectedAddress is not null && !picture.Address.Matches(expectedAddress)) ||
+                picture.Properties is null ||
                 picture.Bounds is not { Width: > 0, Height: > 0 } bounds ||
                 !double.IsFinite(bounds.X) || !double.IsFinite(bounds.Y) ||
                 !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height))
