@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  RHWP_APP_SOURCE: 6a5cd34d158e3524bff7278fa40326ddedc7d1cf
+  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
 
 jobs:
   proof:
@@ -42,14 +42,14 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46160402413'
-          artifact-ids: '15269580435'
+          run-id: '46161174611'
+          artifact-ids: '15269537565'
           path: app
       - name: Measure the real drag position, capture, and selection
         shell: pwsh
         run: |
           $exe = './app/Rhwp.WinUI.exe'
-          if ((Get-FileHash -LiteralPath $exe).Hash -cne '63124C4B82C26B52E44A2D3206E5F1BB456ECF1147E4E51E472B5D51E49B53EA') {
+          if ((Get-FileHash -LiteralPath $exe).Hash -cne '846FD96A9991A73F48A5CCAEB68250AC9AAB55C8A66E2546026D68D7CE8007E6') {
             throw 'The executable does not match the exact preflight run.'
           }
           powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-DragAutoscroll.ps1' `

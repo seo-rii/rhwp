@@ -30,6 +30,15 @@ public static class RhwpDragMouse
     [DllImport("user32.dll")]
     private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr window, out WindowRect bounds);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool MoveWindow(IntPtr window, int x, int y, int width, int height, bool repaint);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Input
     {
@@ -60,6 +69,14 @@ public static class RhwpDragMouse
 
     public static void Begin() { SendButton(2); }
     public static void End() { SendButton(4); }
+
+    public static void ReduceWindowHeight(IntPtr window, int amount)
+    {
+        WindowRect bounds;
+        if (!GetWindowRect(window, out bounds) || !MoveWindow(window, bounds.Left, bounds.Top,
+            bounds.Right - bounds.Left, bounds.Bottom - bounds.Top - amount, true))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
 
     public static string State()
     {
@@ -249,18 +266,28 @@ try {
     if ($TableFixture) {
         if (-not (Stop-RhwpProbe $app)) { throw 'The text editor did not close cleanly.' }
         $app = $null
-        $table = Join-Path $scratch 'drag-tall-table.hwpx'
-        New-DragFixture (Resolve-Path -LiteralPath $TableFixture).Path $table {
-            param($section)
-            $grid = $section.SelectSingleNode("//*[local-name()='tbl']")
-            $grid.SelectSingleNode("*[local-name()='sz']").SetAttribute('height', '66000')
-            foreach ($size in $grid.SelectNodes(".//*[local-name()='cellSz']")) { $size.SetAttribute('height', '22000') }
-            foreach ($layout in $section.SelectNodes("//*[local-name()='linesegarray']")) { [void] $layout.ParentNode.RemoveChild($layout) }
-        }
+        $table = Join-Path $scratch 'drag-table.hwpx'
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath $TableFixture).Path -Destination $table
         $app = Start-RhwpProbe $exe $table
-        $window = Wait-RhwpState $app 'tall table first cell is visible' {
-            param($w) @(Read-Markers $w '^(1)$').Count -eq 1
+        $window = Wait-RhwpState $app 'the original table fixture renders its first, second, and third rows' {
+            param($w)
+            @(Read-Markers $w '^(1|5|9)$').Count -eq 3
         } 45
+        $rows = @(Read-Markers $window '^(1|5|9)$' | Sort-Object id)
+        $uncropped = Read-DragViewport $window
+        $bottomBetweenRows = [int] (($rows[1].y + $rows[2].y) / 2)
+        $proof.tableGeometry = [ordered] @{
+            rowCenters = @($rows | ForEach-Object y); originalViewportBottom = $uncropped.rect.Bottom;
+            requestedBottom = $bottomBetweenRows
+        }
+        [RhwpDragMouse]::ReduceWindowHeight($app.MainWindowHandle, [int] ($uncropped.rect.Bottom - $bottomBetweenRows))
+        $window = Wait-RhwpState $app 'the resized viewport cuts the table between its second and third rows' {
+            param($w)
+            $view = Read-DragViewport $w
+            $view -and [Math]::Abs($view.rect.Bottom - $bottomBetweenRows) -le 8 -and
+                @(Read-Markers $w '^(1)$').Count -eq 1
+        } 12
+        $proof.tableGeometry.actualBottom = (Read-DragViewport $window).rect.Bottom
         $start = Read-Markers $window '^(1)$'
         $proof.tableDown = Invoke-HeldDrag $start 'down' 200
         $window = Wait-RhwpState $app 'held table drag selects several cells' {
