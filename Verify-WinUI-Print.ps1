@@ -78,12 +78,14 @@ function Read-PrintWindowDiagnostic {
     $window = Get-ForegroundElement
     if (-not $window) { return }
     $handle = [IntPtr]$window.Current.NativeWindowHandle
+    $ownerTarget = 0L
+    if ($editorHandle) { $ownerTarget = $editorHandle.ToInt64() }
     $info = [ordered]@{
         className = $window.Current.ClassName
         process = $window.Current.ProcessId
         matchesEditorProcess = ($app -and $window.Current.ProcessId -eq $app.Id)
         foregroundHandle = $handle.ToInt64()
-        editorHandle = if ($editorHandle) { $editorHandle.ToInt64() }
+        editorHandle = $ownerTarget
         ownerHandle = [RhwpPrintProbeWindow]::GetWindow($handle, 4).ToInt64()
         rootOwner = [RhwpPrintProbeWindow]::GetAncestor($handle, 3).ToInt64()
         ownedByEditor = Test-OwnedDialog $window
