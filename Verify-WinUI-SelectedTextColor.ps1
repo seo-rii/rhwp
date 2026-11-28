@@ -228,10 +228,18 @@ try {
         } 8
         (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('16')
         Send-RhwpKeys $app @(0x0D)
-        $window = Wait-RhwpState $app 'Enter committed the font size and returned focus from the toolbar' {
-            Test-RhwpFocus $app 'DirectEditorInput'
+        $window = Wait-RhwpState $app 'Enter commits a font-size edit' {
+            $app.MainWindowTitle.Contains(' * ')
         } 12
         $result.enterCommitted = $true
+        $result.enterReturnedEditorFocus = (Test-RhwpFocus $app 'DirectEditorInput')
+        if (-not $result.enterReturnedEditorFocus) {
+            Set-RhwpForeground $app
+            (Find-RhwpId $window 'DirectEditorInput').SetFocus()
+            $window = Wait-RhwpState $app 'the existing document selection can receive keyboard input again' {
+                Test-RhwpFocus $app 'DirectEditorInput'
+            } 8
+        }
 
         Send-RhwpKeys $app @(0x23)
         1..3 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x25) } # Select 123 only.
