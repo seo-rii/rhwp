@@ -157,6 +157,18 @@ public static class RhwpAcceptanceInput
         } } } });
     }
 
+    public static void ControlWheel(int x, int y, int process, int delta)
+    {
+        Send(new[] { Key(0x11, 0) });
+        try
+        {
+            Thread.Sleep(70);
+            Wheel(x, y, process, delta);
+            Thread.Sleep(100);
+        }
+        finally { Send(new[] { Key(0x11, 2) }); }
+    }
+
     public static int ActiveKeyboardLanguage(IntPtr window)
     {
         uint processId;

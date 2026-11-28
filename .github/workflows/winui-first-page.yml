@@ -1,0 +1,156 @@
+name: Compare first visible sheet paint and verify gestures on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-winui-first-page-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: fdebdf693a5f50fbc5856bc5a256e5b406001d51
+  RHWP_APP_TREE: ce667a0b6114e1555ecc14b968f06c8555965348
+  RHWP_SKIA_SOURCE: 3db1374f9974639bf64d19001af761f5e7cac8e6
+  RHWP_SKIA_TREE: b567d474d87017a6eef9edc3a8c4f5a09c1fbc8a
+  RHWP_SKIA_SHA256: 5033d365c417e02df25cb8735c99c3c44f1e9206b0257575b67f138226c89c36
+  RHWP_SKIA_RUN: '46139143046'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+            /samples/hwpx/ref/ref_text.hwpx
+          path: source
+
+      - name: Make the stable .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select and record the .NET 10 SDK without editing app source
+        shell: pwsh
+        run: |
+          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
+
+      - name: Download the validated Windows Native Skia DLL and provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-create-table-windows-x64
+          path: native
+
+      - name: Verify the exact Skia editing DLL and contract receipts
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Publish the standalone native WinUI executable and compile its XAML
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
+
+      - name: Verify native HWP/HWPX rendering and runtime payload
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
+          Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
+
+      - name: Preserve the exact compiled standalone editor and licenses
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record archived download size and checksum
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
+          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Download the baseline app with the same verified Native engine
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46145254099'
+          name: rhwp-winui-native-x64
+          path: first-page-baseline
+
+      - name: Compare actual first and distant sheet pixels in a 100-sheet HWPX
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          $baseline = './first-page-baseline/Rhwp.WinUI.exe'
+          $provenance = Get-Content './first-page-baseline/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($provenance.nativeSourceRevision -ne $env:RHWP_SKIA_SOURCE -or
+              $provenance.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or
+              (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ne 'cf9b18ed7dc2da1f5e43e3427e75bc4ce9dcf0a1b0535aadcd1e0484e489a55c') {
+              throw 'The previous app or its Native engine differs from the fixed comparison baseline.'
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-100-sheet-first-paint.hwpx'
+          & './build-tools/New-FirstPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture -Pages 100
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Compare-WinUI-FirstPagePaint.ps1' `
+            -Baseline $baseline -Candidate './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture $fixture -Evidence './evidence' -PageCount 100
+          if ($LASTEXITCODE -ne 0) { throw 'The first or final physically observed sheet did not validate.' }
+
+      - name: Verify physical Ctrl-arrow and Ctrl-wheel zoom along with App Info
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-GesturesAbout.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-gestures-about.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Physical WinUI zoom or App Info failed.' }
+
+      - name: Verify the compact toolbar and stable formatting during selection changes
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Toolbar.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence' -CaptureDark -VerifyCompactHeader
+          if ($LASTEXITCODE -ne 0) { throw 'The compact toolbar or selection formatting became unstable.' }
+
+      - name: Preserve the Windows verification receipt and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-first-page-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
