@@ -60,30 +60,43 @@ with NativeWorker(args.library) as worker:
     adopt(call("executeCommand", command={
         "command": "resizePictureObject", "picture": picture_address, "width": 7200, "height": 3600,
     }))
-    drawing = None
-    if worker.host.call("capabilities").get("drawingObjectSelection"):
+    supports_drawing = worker.host.call("capabilities").get("drawingObjectSelection")
+    if supports_drawing:
         choose(after_picture)
         adopt(call("executeCommand", command={
             "command": "insertShape", "shape": "rectangle", "width": 7200, "height": 3600,
         }))
-        for y in range(78, 410, 10):
-            for x in range(110, 300, 16):
-                shape = call("pictureObjectAt", page=0, x=x, y=y, includeShapes=True)["shape"]
-                if shape is not None:
-                    assert shape["shapeType"] == "rectangle", shape
-                    drawing = {"x": x, "y": y}
-                    break
-            if drawing is not None:
-                break
-        assert drawing is not None, "The inserted rectangle could not be hit through the Native ABI."
+
     picture = call("pictureObject", page=0, address=picture_address)["picture"]
     table = call("tableObject", page=0, position=first)["table"]
     (cell,) = [node for node in nodes() if node["text"] == "1" and node["start"]["cellPath"]]
     (cell_bounds,) = cell["pageBounds"]
     assert picture and table["bounds"] and cell_bounds
     prepared = call("prepareSave", format="hwpx")
-    args.output.write_bytes(worker.copy_buffer(prepared))
+    saved = worker.copy_buffer(prepared)
+    args.output.write_bytes(saved)
     call("cancelSave", documentId=target["documentId"], token=prepared["token"])
+
+    drawing = None
+    if supports_drawing:
+        reopened = worker.wait(worker.open_bytes(saved, replace=target))
+        assert reopened["ok"], reopened
+        target = {key: reopened["info"][key] for key in ("documentId", "revision")}
+        for y in range(78, 410, 10):
+            for x in range(110, 300, 16):
+                shape = call("pictureObjectAt", page=0, x=x, y=y, includeShapes=True)["shape"]
+                if shape is not None:
+                    assert shape["shapeType"] == "rectangle", shape
+                    bounds = shape["bounds"]
+                    center = {axis: bounds[axis] + bounds[dimension] / 2
+                              for axis, dimension in (("x", "width"), ("y", "height"))}
+                    hit = call("pictureObjectAt", page=0, includeShapes=True, **center)["shape"]
+                    assert hit == shape and not shape["address"].get("cellPath"), (shape, hit)
+                    drawing = {**center, "bounds": bounds, "address": shape["address"]}
+                    break
+            if drawing is not None:
+                break
+        assert drawing is not None, "The reopened rectangle could not be hit through the Native ABI."
     args.geometry.write_text(
         json.dumps({"table": table["bounds"], "picture": picture["bounds"], "cell": cell_bounds, "drawing": drawing}),
         encoding="utf-8",

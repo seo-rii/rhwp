@@ -193,9 +193,19 @@ try {
     if ($geometryData.drawing) {
         $result.stage = 'select the drawn rectangle through a physical click'
         $point = Locate-ScreenPoint $window $geometryData.drawing.x $geometryData.drawing.y
+        $result.drawingProbe = [ordered]@{
+            geometry = $geometryData.drawing
+            screenPoint = $point
+            status = ''
+            mode = ''
+        }
+        Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($point.x, $point.y, $app.Id)
         $window = Wait-RhwpState $app 'the rectangle is selected with no document mutation' {
-            param($w) (Find-RhwpId $w 'DocumentMode').Current.Name -ceq '도형 선택' -and
+            param($w)
+            $result.drawingProbe.status = (Find-RhwpId $w 'DocumentStatus').Current.Name
+            $result.drawingProbe.mode = (Find-RhwpId $w 'DocumentMode').Current.Name
+            $result.drawingProbe.status -ceq '도형 선택됨' -and $result.drawingProbe.mode -ceq '도형 선택' -and
                 -not $app.MainWindowTitle.Contains(' * ')
         } 15
         $result.drawingSelected = $true
