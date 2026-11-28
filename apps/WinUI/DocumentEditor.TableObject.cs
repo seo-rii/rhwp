@@ -110,9 +110,14 @@ public sealed partial class DocumentEditor
         bool applying = false;
         try
         {
-            var dialog = new TableObjectDialog(context.Table, resize);
-            if (!await ShowObjectPropertiesAsync(resize ? "표 크기" : "표 속성", dialog,
-                    dialog.CanApply ? dialog.TryApply : null, height: resize ? 212 : 580,
+            TableObjectDialog? dialog = null;
+            ObjectPropertiesForm CreateForm()
+            {
+                var form = new TableObjectDialog(context.Table, resize);
+                dialog = form;
+                return new ObjectPropertiesForm(form, form.CanApply ? form.TryApply : null);
+            }
+            if (!await ShowObjectPropertiesAsync(resize ? "표 크기" : "표 속성", CreateForm, height: resize ? 212 : 580,
                     isCurrentSelection: () => IsCurrentTablePage(context.Page) && IsSelectedTable(context)) ||
                 !DocumentActionsAvailable || !IsCurrentTablePage(context.Page) || !IsSelectedTable(context) ||
                 page is not PageInfo active)
@@ -123,12 +128,12 @@ public sealed partial class DocumentEditor
             RefreshButtons();
             CancellationToken token = CancellationToken.None;
             EditResult edit;
-            if (dialog.SizeChange is { } size)
+            if (dialog?.SizeChange is { } size)
             {
                 edit = await worker.ResizeTableObjectAsync(active.Target, context.Table.Address,
                     size.Width, size.Height, token);
             }
-            else if (dialog.PropertyChanges is { } properties)
+            else if (dialog?.PropertyChanges is { } properties)
             {
                 edit = await worker.SetTableObjectPropertiesAsync(active.Target, context.Table.Address, properties,
                     token);
