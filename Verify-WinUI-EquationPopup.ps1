@@ -111,24 +111,28 @@ function Save-EquationPreview($app, $window, [string] $file, [string] $expectedC
     finally { $bitmap.Dispose() }
 }
 
-function Read-PersistedEquation($path) {
+function Read-EquationSection($path) {
     $zip = [IO.Compression.ZipFile]::OpenRead($path)
     try {
         $reader = [IO.StreamReader]::new($zip.GetEntry('Contents/section0.xml').Open())
-        try { [xml]$section = $reader.ReadToEnd() }
+        try { [xml]$reader.ReadToEnd() }
         finally { $reader.Dispose() }
-        $equations = @($section.SelectNodes("//*[local-name()='equation']"))
-        if ($equations.Count -ne 1) { throw 'The saved HWPX did not contain exactly one equation object.' }
-        $object = $equations[0]
-        [PSCustomObject]@{
-            script = $object.SelectSingleNode("./*[local-name()='script']").InnerText
-            fontSizeHwpUnits = [int]$object.GetAttribute('baseUnit')
-            color = $object.GetAttribute('textColor').ToUpperInvariant()
-            bodyText = @($section.SelectNodes("/*/*[local-name()='p']/*[local-name()='run']/*[local-name()='t']") |
-                ForEach-Object InnerText)
-        }
     }
     finally { $zip.Dispose() }
+}
+
+function Read-PersistedEquation($path) {
+    $section = Read-EquationSection $path
+    $equations = @($section.SelectNodes("//*[local-name()='equation']"))
+    if ($equations.Count -ne 1) { throw 'The saved HWPX did not contain exactly one equation object.' }
+    $object = $equations[0]
+    [PSCustomObject]@{
+        script = $object.SelectSingleNode("./*[local-name()='script']").InnerText
+        fontSizeHwpUnits = [int]$object.GetAttribute('baseUnit')
+        color = $object.GetAttribute('textColor').ToUpperInvariant()
+        bodyText = @($section.SelectNodes("/*/*[local-name()='p']/*[local-name()='run']/*[local-name()='t']") |
+            ForEach-Object InnerText)
+    }
 }
 
 try {
@@ -255,10 +259,29 @@ try {
     $window = Wait-RhwpState $app 'inserting the native equation commits and restores editing focus' {
         $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
+    $result.insertedFromPopup = $true
+    $result.stage = 'store the document after undoing the equation'
     Send-RhwpKeys $app @(0x11, 0x5A) # Ctrl+Z reverts the single equation insertion.
-    $window = Wait-RhwpState $app 'one Undo reaches the clean source document' {
-        -not $app.MainWindowTitle.Contains(' * ')
+    $window = Wait-RhwpState $app 'one Undo enables Redo' {
+        param($w)
+        $redo = Find-RhwpId $w 'RedoButton'
+        $redo -and $redo.Current.IsEnabled -and (Test-RhwpFocus $app 'DirectEditorInput')
     } 12
+    Send-RhwpKeys $app @(0x11, 0x53) # Ctrl+S verifies that Undo removed the equation from the actual file.
+    $window = Wait-RhwpState $app 'the document after Undo is saved' {
+        param($w)
+        $status = Find-RhwpId $w 'DocumentStatus'
+        -not $app.MainWindowTitle.Contains(' * ') -and $status -and
+        $status.Current.Name.StartsWith('저장했습니다.') -and (Test-RhwpFocus $app 'DirectEditorInput')
+    } 15
+    $undone = Read-EquationSection $copy
+    $undoneText = (@($undone.SelectNodes("//*[local-name()='t']") | ForEach-Object InnerText) -join '')
+    if ($undone.SelectSingleNode("//*[local-name()='equation']") -or $undoneText -cne $originalText) {
+        throw 'One Undo did not remove the equation and retain the original body.'
+    }
+    $result.undoRemovedEquation = $true
+    $undoneHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
+    $result.stage = 'redo and store the inserted equation and trailing text'
     Send-RhwpKeys $app @(0x11, 0x10, 0x5A)
     $window = Wait-RhwpState $app 'Redo restores the equation and the body caret' {
         $app.MainWindowTitle.Contains(' * ') -and (Test-RhwpFocus $app 'DirectEditorInput')
@@ -270,9 +293,9 @@ try {
         $text -ccontains $originalText -and $text -ccontains '9182'
     } 12
     $result.undoRedoAndTyping = $true
-    Click-EquationControl $app (Find-RhwpId $window 'SaveDocument')
+    Send-RhwpKeys $app @(0x11, 0x53) # Ctrl+S
     $null = Wait-RhwpState $app 'the equation and trailing text were saved to the scratch HWPX' {
-        -not $app.MainWindowTitle.Contains(' * ') -and (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $fixtureHash
+        -not $app.MainWindowTitle.Contains(' * ') -and (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $undoneHash
     } 15
     $result.persisted = Read-PersistedEquation $copy
     if ($result.persisted.script -cne $expression -or $result.persisted.fontSizeHwpUnits -ne 1800 -or

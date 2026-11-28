@@ -17,7 +17,7 @@ from native_picture_contract import NativeWorker, PNG, caret
 with NativeWorker(args.library) as worker:
     def call(op, **arguments):
         request = {"op": op, **arguments}
-        if op != "new":
+        if op not in {"new", "cancelSave"}:
             request.setdefault("target", target)
         result = worker.wait(worker.submit(request))
         assert result["ok"], result

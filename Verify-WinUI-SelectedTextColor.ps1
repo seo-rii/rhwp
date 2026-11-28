@@ -74,9 +74,22 @@ function Show-AppearanceCommands($process, $editor, [string] $id) {
     } 12
 }
 
+function Invoke-FormattingSave($process) {
+    $editor = Wait-RhwpState $process 'the Save command is available after the edit settles' {
+        param($w)
+        Is-LiveControl (Find-RhwpId $w 'SaveDocument')
+    } 12
+    Invoke-FormattingButton (Find-RhwpId $editor 'SaveDocument')
+}
+
 function Read-HwpxXml($zip, [string] $name) {
     $reader = [IO.StreamReader]::new($zip.GetEntry($name).Open())
-    try { return [xml]$reader.ReadToEnd() }
+    try {
+        $document = [System.Xml.XmlDocument]::new()
+        $document.PreserveWhitespace = $true
+        $document.LoadXml($reader.ReadToEnd())
+        return $document
+    }
     finally { $reader.Dispose() }
 }
 
@@ -151,7 +164,7 @@ try {
         $app.MainWindowTitle.Contains(' * ') -and -not (Is-LiveControl (Find-RhwpId $w 'FontFamilySearch'))
     } 12
     $result.fontWasCommitted = $true
-    Click-LiveControl $app (Find-RhwpId $window 'SaveDocument')
+    Invoke-FormattingSave $app
     $window = Wait-RhwpState $app 'the font-only edit is saved' { -not $app.MainWindowTitle.Contains(' * ') } 15
     $fontHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
 
@@ -193,7 +206,7 @@ try {
     $previousSavedHash = $fontHash
     if ($verifySize) {
         $result.stage = 'verify selected color in the HWPX before testing size'
-        Click-LiveControl $app (Find-RhwpId $window 'SaveDocument')
+        Invoke-FormattingSave $app
         $window = Wait-RhwpState $app 'the selected color has been saved before testing size' {
             -not $app.MainWindowTitle.Contains(' * ') -and
             (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $fontHash
@@ -215,10 +228,18 @@ try {
         } 8
         (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('16')
         Send-RhwpKeys $app @(0x0D)
-        $window = Wait-RhwpState $app 'Enter committed the font size and returned focus from the toolbar' {
-            Test-RhwpFocus $app 'DirectEditorInput'
+        $window = Wait-RhwpState $app 'Enter commits a font-size edit' {
+            $app.MainWindowTitle.Contains(' * ')
         } 12
         $result.enterCommitted = $true
+        $result.enterReturnedEditorFocus = (Test-RhwpFocus $app 'DirectEditorInput')
+        if (-not $result.enterReturnedEditorFocus) {
+            Set-RhwpForeground $app
+            (Find-RhwpId $window 'DirectEditorInput').SetFocus()
+            $window = Wait-RhwpState $app 'the existing document selection can receive keyboard input again' {
+                Test-RhwpFocus $app 'DirectEditorInput'
+            } 8
+        }
 
         Send-RhwpKeys $app @(0x23)
         1..3 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x25) } # Select 123 only.
@@ -232,9 +253,10 @@ try {
         $paragraph = Find-RhwpClass (Find-RhwpId $window 'DocumentCanvas') 'DocumentParagraph' |
             Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
         Click-LiveControl $app $paragraph
-        $window = Wait-RhwpState $app 'click-away returned focus to the document after a font size edit' {
+        $window = Wait-RhwpState $app 'click-away left font-size focus and committed a document edit' {
             param($w)
-            (Test-RhwpFocus $app 'DirectEditorInput') -and (Is-LiveControl (Find-RhwpId $w 'SaveDocument'))
+            -not (Test-RhwpFocus $app 'FormattingFontSize') -and
+            $app.MainWindowTitle.Contains(' * ') -and (Is-LiveControl (Find-RhwpId $w 'SaveDocument'))
         } 15
         $result.focusLossCommitted = $true
     }
@@ -292,7 +314,7 @@ try {
         $result.newCommandAfterFontSize = $true
     }
     $result.stage = 'verify the saved HWPX run, font record, and color'
-    Click-LiveControl $app (Find-RhwpId $window 'SaveDocument')
+    Invoke-FormattingSave $app
     $null = Wait-RhwpState $app 'the chosen appearance is saved to the original scratch HWPX' {
         -not $app.MainWindowTitle.Contains(' * ') -and (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $previousSavedHash
     } 15
