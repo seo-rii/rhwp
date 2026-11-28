@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 2cb80744cceb4a19bb405d48bfe01600afe33d8c
-  RHWP_APP_TREE: 735a32ff8ec76b4f1e8be37b9cdd514be0a49215
+  RHWP_APP_SOURCE: 965f52b7e22643605ae84241fd1916345728883e
+  RHWP_APP_TREE: 64ad841953266480d8174a1a2e4850d32362437e
   RHWP_SKIA_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
   RHWP_SKIA_TREE: 69c9886bd453dc06c0008cfd88d8d8d0c1db2055
   RHWP_SKIA_RUN: '46161493323'
@@ -256,6 +256,29 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture $fixture -Geometry $geometry `
             -Evidence './evidence/gui-object-deletion.json'
           if ($LASTEXITCODE -ne 0) { throw 'The physical selected-object interactions failed.' }
+
+      - name: Download the exact prefetch baseline
+        if: always() && steps.package.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46163336219'
+          name: rhwp-winui-native-x64
+          path: scroll-baseline
+
+      - name: Compare real raster arrival within pages, across pages, and while zoomed
+        if: always() && steps.package.outcome == 'success'
+        shell: pwsh
+        run: |
+          $baseline = './scroll-baseline/Rhwp.WinUI.exe'
+          if ((Get-FileHash $baseline -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'f01e0e431e5976f60208ced338f8a1cdae1ff2683196960356ae4f3831a2e8ae') {
+            throw 'Expected the exact prefetch baseline used with the same Native DLL.'
+          }
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ScrollPrefetch.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -BaselineAppPath $baseline `
+            -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' -Evidence './evidence/gui-scroll-prefetch.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The physical raster arrival comparison failed.' }
 
       - name: Save focused Windows acceptance evidence
         if: always()

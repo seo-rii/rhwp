@@ -209,6 +209,11 @@ try {
         [System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(18)
     $expectedColor = '#000000'
     if ($RequireColor) {
+        $window = Wait-RhwpState $app 'the native equation color control is visible' {
+            param($w)
+            $button = Find-RhwpId $w 'EquationColorButton'
+            (Is-Visible $button) -and $button.Current.IsEnabled
+        } 10
         Click-EquationControl $app (Find-RhwpId $window 'EquationColorButton')
         $window = Wait-RhwpState $app 'the formula color picker and its RGB input' {
             param($w)
