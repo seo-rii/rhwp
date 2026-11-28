@@ -221,12 +221,12 @@ public sealed partial class MainWindow
         long version = ++dragVersion;
         EnqueueDirectEdit(() =>
             !extend || final || (gesture == pointerGesture && version == dragVersion)
-                ? MovePointerSelectionAsync(current, location, extend, unit)
+                ? MovePointerSelectionAsync(current, location, extend, unit, selectTableBorder: !extend)
                 : Task.CompletedTask);
     }
 
     private async Task<bool> MovePointerSelectionAsync(PageInfo original, Point location, bool extend,
-        NativeTextUnit? unit = null)
+        NativeTextUnit? unit = null, bool selectTableBorder = false)
     {
         if (!extend)
         {
@@ -253,6 +253,14 @@ public sealed partial class MainWindow
 
         if (extend && selectedTableCells is not null)
             return await ExtendTableCellBlockAsync(current, location);
+
+        if (selectTableBorder &&
+            await FindTableContextAsync(current, location, borderOnly: true) is { } table)
+        {
+            lastTextClick = null;
+            await SelectTableObjectAsync(table);
+            return false;
+        }
 
         TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
         if (hit?.Caret?.Page != current.Page)

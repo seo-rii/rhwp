@@ -60,7 +60,7 @@ public sealed partial class MainWindow
             if (table.Table.CanResize)
                 menu.Items.Add(ContextAction("표 크기…", "ContextResizeTableObject",
                     async (_, _) => await ShowTableObjectDialogAsync(table, resize: true), true));
-            menu.Items.Add(ContextAction("표 속성…", "ContextTableObjectProperties",
+            menu.Items.Add(ContextAction("개체 속성…", "ContextTableObjectProperties",
                 async (_, _) => await ShowTableObjectDialogAsync(table, resize: false), true));
             menu.Items.Add(new MenuFlyoutSeparator());
         }
