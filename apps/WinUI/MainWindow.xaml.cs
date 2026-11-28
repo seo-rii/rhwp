@@ -355,6 +355,7 @@ public sealed partial class MainWindow : Window
         _ = LoadTitleBarLogoAsync();
         _ = LoadPdfCapabilityAsync();
         _ = LoadInsertCapabilitiesAsync();
+        _ = LoadTableToolbarAsync();
         _ = LoadPageSetupCapabilityAsync();
         QueueRender();
         windowLoaded.TrySetResult();

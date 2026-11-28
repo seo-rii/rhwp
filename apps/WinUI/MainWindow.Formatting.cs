@@ -69,6 +69,7 @@ public sealed partial class MainWindow
             HasActiveComposition)
             return;
 
+        RefreshTableToolbar();
         bool canAlign = TryGetFormattingSelection(requireSelectedText: false, out _, out TextSelection? selection) &&
             DocumentActionsAvailable;
         bool canFormatText = canAlign && (typingFormattingAvailable ||

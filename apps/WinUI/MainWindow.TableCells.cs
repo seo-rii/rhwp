@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
@@ -35,6 +36,16 @@ public sealed partial class MainWindow
         }
         if (selectedTableCells is null)
             return false;
+
+        if (args.Key is VirtualKey.M or VirtualKey.S && tableToolbar is { } toolbar)
+        {
+            AppBarButton command = args.Key == VirtualKey.M ? toolbar.Merge : toolbar.Split;
+            if (!command.IsEnabled)
+                return false;
+
+            _ = RunTableToolbarEditAsync(args.Key == VirtualKey.M ? "merge" : "split");
+            return true;
+        }
 
         if (args.Key is VirtualKey.Escape or VirtualKey.Enter)
         {
