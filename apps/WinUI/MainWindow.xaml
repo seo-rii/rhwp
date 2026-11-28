@@ -79,6 +79,8 @@
                     <MenuFlyoutItem Text="문서 닫기" Icon="Cancel" Click="OnCloseClicked"
                                     IsEnabled="{x:Bind CloseButton.IsEnabled, Mode=OneWay}" />
                     <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="설정" Icon="Setting" Click="OnSettingsClicked"
+                                    AutomationProperties.AutomationId="EditorSettings" />
                     <MenuFlyoutItem Text="앱 정보" Click="OnAboutClicked" AutomationProperties.AutomationId="AboutApp" />
                 </MenuBarItem>
                 <MenuBarItem Title="편집" AccessKey="E" AutomationProperties.AutomationId="EditMenu">
