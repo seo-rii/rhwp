@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string] $Repository,
@@ -102,7 +102,8 @@ try {
                         'characterDecorationFormatting', 'characterHighlightFormatting', 'insertShape',
                         'paragraphStyles', 'insertPicture', 'pictureObjectProperties', 'tableCellSelection',
                         'insertPictureInCell', 'createTableInCell', 'characterTypingFormatting', 'cellPictureObjectProperties',
-                        'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor')) {
+                        'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor',
+                        'tableGridEditing', 'characterFontLanguageSlots')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }
