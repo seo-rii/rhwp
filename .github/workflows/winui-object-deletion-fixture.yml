@@ -53,9 +53,9 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:PYTHONUTF8 = '1'
-          $matches = @(Get-ChildItem './native' -Recurse -Filter rhwp_native_ffi.dll -File)
-          if ($matches.Count -ne 1) { throw 'The artifact DLL is ambiguous or unavailable.' }
-          $dll = $matches[0].FullName
+          $dllFiles = @(Get-ChildItem './native' -Recurse -Filter rhwp_native_ffi.dll -File)
+          if ($dllFiles.Count -ne 1) { throw 'The artifact DLL is ambiguous or unavailable.' }
+          $dll = $dllFiles[0].FullName
           $actual = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -cne $env:RHWP_NATIVE_SHA256) { throw 'Native DLL hash differs.' }
           $null = New-Item -ItemType Directory './evidence' -Force
