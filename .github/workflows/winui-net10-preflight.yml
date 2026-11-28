@@ -1,0 +1,115 @@
+name: Compile final Native WinUI with .NET 10 and check previous DLL fallback
+
+on:
+  push:
+    branches:
+      - task/8701-winui-net10-preflight
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: b45ee6c466ed647da60191dd80d557ad061a3aa0
+  RHWP_APP_TREE: 348804f8372e64ab0832cee055a748e4ec1adce8
+  RHWP_APP_NATIVE_BASE: 3db1374f9974639bf64d19001af761f5e7cac8e6
+  RHWP_SKIA_SOURCE: 807edb7fbca9c2d3a6260ae7917f884e2901ecd0
+  RHWP_SKIA_TREE: c3908027fffca298a3e1fea2544f0e64551f4044
+  RHWP_SKIA_SHA256: 6320317af77390652a13b8fa3bc1cf2239384eef9feaf3bbaaba8b6ad0ff1f45
+  RHWP_SKIA_RUN: '46133213028'
+
+jobs:
+  preflight:
+    runs-on: windows-2025
+    timeout-minutes: 14
+    steps:
+      - name: Check out isolated Windows validation tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact final app source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Make the stable .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select and record the .NET 10 SDK without editing app source
+        shell: pwsh
+        run: |
+          & './build-tools/Select-DotNet10.ps1' -Evidence './evidence/dotnet-sdk.json'
+
+      - name: Download the verified older Windows Native DLL for fallback only
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-selection-format-windows-x64
+          path: native
+
+      - name: Verify the exact fallback DLL receipt and app checkout
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Compile and publish .NET 10 WinUI XAML for local preflight
+        id: compile
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './preflight'
+          Copy-Item './preflight/build-receipt.json' './evidence/preflight-build-receipt.json'
+
+      - name: Build linked Net10 managed smoke and verify HWP and HWPX startup
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './preflight' -Evidence './compatibility' -VerifyManaged -RequireSdkPayloadExcluded
+
+      - name: Verify unavailable capabilities are hidden and legacy replacement works
+        if: always() && steps.compile.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-OlderNativeFallback.ps1' `
+            -AppPath './preflight/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-older-native-fallback.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The WinUI older Native library fallback did not work.' }
+
+      - name: Verify the 560 DIP priority buttons and accessible toolbar overflow
+        if: always() && steps.compile.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Toolbar.ps1' `
+            -AppPath './preflight/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence'
+          if ($LASTEXITCODE -ne 0) { throw 'The compact WinUI toolbar did not pass the fallback smoke.' }
+
+      - name: Preserve test receipts and screenshots only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-net10-preflight-evidence
+          path: |
+            evidence/
+            compatibility/
+          if-no-files-found: warn
+          retention-days: 7

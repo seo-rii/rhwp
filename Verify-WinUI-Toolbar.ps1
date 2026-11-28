@@ -478,12 +478,15 @@ try {
     if ($result.narrow.window.widthDip -lt 520 -or $result.narrow.window.widthDip -gt 600) {
         throw 'The narrow toolbar capture did not reach the requested 520–600 logical pixels.'
     }
-    foreach ($requiredId in @('NewDocument', 'OpenDocument', 'SaveDocument')) {
+    foreach ($requiredId in @('NewDocument', 'OpenDocument', 'SaveDocument', 'UndoButton', 'RedoButton', 'FindToolbar')) {
         if (-not ($result.narrow.actions | Where-Object { $_.id -eq $requiredId -and $_.visible })) {
             throw "Priority command $requiredId was hidden at the narrow width."
         }
     }
     if (-not $result.narrow.overflowOpened) { throw 'The narrow toolbar did not open native command overflow.' }
+    if (-not ($result.narrow.overflowActions | Where-Object {
+        $_.id -eq 'FormattingFontSize' -and $_.visible
+    })) { throw 'Narrow native overflow did not expose the formatting group.' }
     foreach ($primaryId in @('NewDocument', 'OpenDocument', 'SaveDocument')) {
         $primary = $result.wide.actions | Where-Object id -eq $primaryId
         if (-not $primary.visible -or [Math]::Abs($primary.widthDip - 40) -gt 2) {
