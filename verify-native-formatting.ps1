@@ -42,14 +42,63 @@ function Read-HwpxBodyFormat([string] $path, [string] $marker) {
     finally { $zip.Dispose() }
 }
 
-function Wait-FormatControl($app, [string] $id) {
+function Wait-NativeRaster($app) {
+    Wait-AppState $app 'rendered document viewport' {
+        param($window)
+        $status = Find-AutomationId $window 'DocumentStatus'
+        return $status -and [string]::IsNullOrEmpty($status.Current.Name) -and (Find-DocumentParagraphs $window)
+    }
+    Start-Sleep -Milliseconds 300
+}
+
+function Read-FormattingUi($app) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $focus = [System.Windows.Automation.AutomationElement]::FocusedElement
+    $snapshot = [ordered]@{ Focus = if ($focus) { $focus.Current.AutomationId } else { '' } }
+    foreach ($id in @('FormattingToolbar', 'ApplyBold', 'FormattingFontSize', 'AlignCenter', 'DocumentStatus')) {
+        $item = Find-AutomationId $window $id
+        $snapshot[$id] = if ($item) { [ordered]@{
+            Found = $true
+            Enabled = $item.Current.IsEnabled
+            Class = $item.Current.ClassName
+            Status = if ($id -eq 'DocumentStatus') { $item.Current.Name }
+        } } else { [ordered]@{ Found = $false } }
+    }
+    return $snapshot
+}
+
+function Wait-FormatControl($app, [string] $id, [int] $timeout = 30) {
     Wait-AppState $app "enabled formatting control $id" {
         param($window)
         $control = Find-AutomationId $window $id
         return $control -and $control.Current.IsEnabled
-    }
+    } $timeout
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     Find-AutomationId $window $id
+}
+
+function Invoke-NativeBold($app) {
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $bold = Find-AutomationId $window 'ApplyBold'
+    if (-not $bold) {
+        $toolbar = Find-AutomationId $window 'FormattingToolbar'
+        $class = [System.Windows.Automation.AutomationElement]::ClassNameProperty
+        $condition = [System.Windows.Automation.PropertyCondition]::new($class, 'SplitButton')
+        if ($toolbar) { $bold = $toolbar.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition) }
+    }
+    if (-not $bold -or -not $bold.Current.IsEnabled -or
+        [RhwpSmokeKeyboard]::GetForegroundWindow() -ne $app.MainWindowHandle) {
+        throw 'The native Bold split button is unavailable or the editor is not foreground.'
+    }
+    $invoke = $null
+    if ($bold.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+        $invoke.Invoke()
+        return 'InvokePattern'
+    }
+    $bounds = $bold.Current.BoundingRectangle
+    if ($bounds.IsEmpty -or $bounds.Width -lt 8 -or $bounds.Height -lt 4) { throw 'The Bold split button is not hittable.' }
+    [RhwpSmokeKeyboard]::Click([int]($bounds.Left + $bounds.Width / 4), [int]($bounds.Top + $bounds.Height / 2), $app.Id)
+    return 'left-half pointer hit'
 }
 
 function Confirm-NativeFormatting($app, [string] $copy, [string] $persisted) {
@@ -65,6 +114,7 @@ function Confirm-NativeFormatting($app, [string] $copy, [string] $persisted) {
     Wait-AppState $app 'direct editor focus at the reopened body paragraph' {
         Test-FocusedId $app 'DirectEditorInput'
     }
+    $result.formattingObservations = [ordered]@{ AfterBodyClick = (Read-FormattingUi $app) }
     $marker = '48276130'
     if (Test-ParagraphToken $window $marker) { throw 'Formatting marker is already present in the fixture.' }
     Send-AppDigits $app $marker
@@ -73,9 +123,23 @@ function Confirm-NativeFormatting($app, [string] $copy, [string] $persisted) {
         return (Test-ParagraphToken $activeWindow $marker) -and $app.MainWindowTitle.Contains(' * ')
     }
 
-    foreach ($digit in $marker.ToCharArray()) { Send-AppKeys $app @(0x10, 0x25) } # Shift+Left selects from the caret.
-    $null = Wait-FormatControl $app 'ApplyBold'
-    Send-AppKeys $app @(0x11, 0x42) # Ctrl+B
+    if ([RhwpSmokeKeyboard]::GetForegroundWindow() -ne $app.MainWindowHandle) { throw 'The editor lost foreground.' }
+    $result.formattingObservations.PhysicalShiftWasHeld = [RhwpSmokeKeyboard]::SelectLeft($marker.Length)
+    try {
+        $null = Wait-FormatControl $app 'FormattingFontSize' 8
+        $result.formattingObservations.Selection = 'physical Shift+Left'
+    }
+    catch {
+        $result.formattingObservations.AfterKeyboardSelection = Read-FormattingUi $app
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        $range = Find-BodyParagraphPoint $window $marker
+        if (-not $range -or [RhwpSmokeKeyboard]::GetForegroundWindow() -ne $app.MainWindowHandle) { throw }
+        [RhwpSmokeKeyboard]::Drag($range.Left + 1, $range.Right - 1, $range.Y, $app.Id)
+        $null = Wait-FormatControl $app 'FormattingFontSize' 8
+        $result.formattingObservations.Selection = 'native body pointer drag'
+    }
+    $result.formattingObservations.AfterSelection = Read-FormattingUi $app
+    $result.formattingObservations.BoldInvocation = Invoke-NativeBold $app
     Start-Sleep -Milliseconds 300
     $sizeField = Wait-FormatControl $app 'FormattingFontSize'
     $sizeField.SetFocus()

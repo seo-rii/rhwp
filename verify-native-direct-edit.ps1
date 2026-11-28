@@ -163,6 +163,8 @@ function Find-BodyParagraphPoint($window, [string] $token = '') {
             return [PSCustomObject]@{
                 X = [int]($bounds.Left + [Math]::Min(6, $bounds.Width / 3))
                 Y = [int]($bounds.Top + $bounds.Height / 2)
+                Left = [int]$bounds.Left
+                Right = [int]$bounds.Right
             }
         }
     }
@@ -246,6 +248,7 @@ try {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 public static class RhwpSmokeKeyboard
 {
@@ -272,6 +275,9 @@ public static class RhwpSmokeKeyboard
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Point { public int X, Y; }
@@ -349,15 +355,55 @@ public static class RhwpSmokeKeyboard
 
     public static void Click(int x, int y, int process)
     {
+        MovePointer(x, y, process);
+        Send(new[] { MouseButton(2), MouseButton(4) });
+    }
+
+    public static void Drag(int left, int right, int y, int process)
+    {
+        MovePointer(left, y, process);
+        Send(new[] { MouseButton(2) });
+        try
+        {
+            for (int step = 1; step <= 6; step++)
+            {
+                Thread.Sleep(65);
+                MovePointer(left + (right - left) * step / 6, y, process);
+            }
+            Thread.Sleep(150);
+        }
+        finally { Send(new[] { MouseButton(4) }); }
+    }
+
+    public static bool SelectLeft(int length)
+    {
+        Send(new[] { Key(0x10, 0) });
+        try
+        {
+            Thread.Sleep(75);
+            bool held = GetAsyncKeyState(0x10) < 0;
+            for (int index = 0; index < length; index++)
+            {
+                Press(new ushort[] { 0x25 });
+                Thread.Sleep(90);
+            }
+            Thread.Sleep(150);
+            return held;
+        }
+        finally { Send(new[] { Key(0x10, 2) }); }
+    }
+
+    private static void MovePointer(int x, int y, int process)
+    {
         uint owner;
-        var point = new Point { X = x, Y = y };
-        GetWindowThreadProcessId(WindowFromPoint(point), out owner);
+        GetWindowThreadProcessId(WindowFromPoint(new Point { X = x, Y = y }), out owner);
         if (owner != (uint)process || !SetCursorPos(x, y))
             throw new InvalidOperationException("The candidate rectangle is not hittable in the native editor.");
-        Send(new[] {
-            new Input { Data = new InputData { Mouse = new MouseInput { Flags = 2 } } },
-            new Input { Data = new InputData { Mouse = new MouseInput { Flags = 4 } } },
-        });
+    }
+
+    private static Input MouseButton(uint flags)
+    {
+        return new Input { Data = new InputData { Mouse = new MouseInput { Flags = flags } } };
     }
 }
 '@
@@ -442,10 +488,17 @@ public static class RhwpSmokeKeyboard
     Write-Output 'Windows direct-input smoke passed F2, ASCII keys, undo, Ctrl+S and reopened UI Automation text.'
 
     if ($VerifyFormatting) {
-        try { $result.preview = Save-NativeEditorPreview $app (Join-Path (Split-Path -Parent $Evidence) 'native-editor-window.png') }
+        try {
+            Wait-NativeRaster $app
+            $result.preview = Save-NativeEditorPreview $app (Join-Path (Split-Path -Parent $Evidence) 'native-editor-window.png')
+        }
         catch { $result.previewError = $_.Exception.Message }
         try { Confirm-NativeFormatting $app $copy $persisted }
-        catch { $result.formatting = [ordered]@{ Status = 'failed'; Error = $_.Exception.Message } }
+        catch {
+            $result.formatting = [ordered]@{ Status = 'failed'; Error = $_.Exception.Message }
+            try { $result.formattingFailureUi = Read-FormattingUi $app }
+            catch { $result.formattingFailureUiError = $_.Exception.Message }
+        }
     }
 }
 catch {
