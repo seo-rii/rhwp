@@ -988,6 +988,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["deleteTableAndPictureObjects"] = true.into();
         capabilities["maxDocumentMarkupBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
+        capabilities["documentDocxExport"] = true.into();
         capabilities["documentPdfExport"] = cfg!(feature = "native-skia").into();
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();

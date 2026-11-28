@@ -147,6 +147,7 @@ impl From<NativeRuntimeRegion> for RasterRegion {
 pub enum NativeMarkupFormat {
     Html,
     WordHtml,
+    Docx,
 }
 
 /// Typed transport commands; no engine or renderer crosses the thread boundary.
@@ -323,7 +324,7 @@ pub enum NativeRuntimeCommand {
         font_generation: u64,
         max_output_bytes: usize,
     },
-    /// Export the live revision as HTML or Word-compatible HTML.
+    /// Export the live revision as HTML, Word-compatible HTML, or a DOCX package.
     ExportDocumentMarkup {
         target: NativeRuntimeTarget,
         format: NativeMarkupFormat,

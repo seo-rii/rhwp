@@ -482,14 +482,22 @@ fn execute(
                     "complete the active composition before exporting document markup".into(),
                 ));
             }
-            let bytes = doc.session().document().export_document_markup(
-                format == NativeMarkupFormat::WordHtml,
-                max_output_bytes,
-                || {
-                    phase.load(Ordering::Acquire) != CANCELLED
-                        && shared.lifecycle.load(Ordering::Acquire) == RUNNING
-                },
-            )?;
+            let is_active = || {
+                phase.load(Ordering::Acquire) != CANCELLED
+                    && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+            };
+            let document = doc.session().document();
+            let bytes = match format {
+                NativeMarkupFormat::Docx => document
+                    .export_docx(max_output_bytes, || !is_active())?
+                    .map(Vec::into_boxed_slice),
+                NativeMarkupFormat::Html | NativeMarkupFormat::WordHtml => document
+                    .export_document_markup(
+                        format == NativeMarkupFormat::WordHtml,
+                        max_output_bytes,
+                        is_active,
+                    )?,
+            };
             Ok(match bytes {
                 Some(bytes) => O::ExportedDocumentMarkup {
                     target,
