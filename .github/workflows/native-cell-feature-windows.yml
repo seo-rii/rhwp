@@ -12,9 +12,10 @@ permissions:
 env:
   RHWP_NATIVE_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
   RHWP_NATIVE_TREE: b27e06d3ae79caea951189bf9bb44bc7fdd79051
-  RHWP_NATIVE_REUSE_RUN: ''
-  RHWP_NATIVE_TEST_SOURCE: ''
-  RHWP_NATIVE_TEST_TREE: ''
+  RHWP_NATIVE_REUSE_RUN: '46155174644'
+  RHWP_NATIVE_REUSE_ARCHIVE_SHA256: b9437bf0a615de1d7c180b068837d8fd76a17e88e930c1c69e309e0c9dba1a5c
+  RHWP_NATIVE_TEST_SOURCE: 1384142d67ff3abc974913ef90a7b8f16c52a26d
+  RHWP_NATIVE_TEST_TREE: d5efeb0e9d0a79d33d9135c58f9f8fdf5cbe685d
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
 
@@ -105,7 +106,7 @@ jobs:
       - name: Validate all independent Native ABI contracts
         shell: pwsh
         env:
-          RAW_CANDIDATE_DIGEST: ${{ steps.candidate.outputs.artifact-digest }}
+          RAW_CANDIDATE_DIGEST: ${{ steps.candidate.outputs.artifact-digest || env.RHWP_NATIVE_REUSE_ARCHIVE_SHA256 }}
         run: |
           & './build-tools/verify-native-replace-all-worker-wait.ps1' -Repository './source' -Candidate './candidate' -Output './native' -Evidence './evidence'
 
