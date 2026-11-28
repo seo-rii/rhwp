@@ -74,6 +74,7 @@ public sealed partial class MainWindow
 
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
+        ClearShapeObjectSelection();
         ClearTableCellBlock();
         if (!AcceptPageInput(point.Position, out PageInfo current, out Point location))
         {
@@ -136,14 +137,16 @@ public sealed partial class MainWindow
 
     private void OnPageTapped(object sender, TappedRoutedEventArgs args)
     {
-        if (args.PointerDeviceType == PointerDeviceType.Mouse ||
-            !AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location))
+        if (args.PointerDeviceType == PointerDeviceType.Mouse)
+            return;
+        ClearShapeObjectSelection();
+        if (!AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location))
             return;
 
         args.Handled = true;
         lastPageClick = null;
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-        QueuePointerSelection(current, location, extend: false);
+        QueuePointerSelection(current, location, extend: false, pickDrawingObject: true);
     }
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
@@ -161,7 +164,8 @@ public sealed partial class MainWindow
             return;
         }
 
-        bool exitObject = args.Key == VirtualKey.Escape && (selectedTable is not null || selectedPicture is not null);
+        bool exitObject = args.Key == VirtualKey.Escape &&
+            (selectedTable is not null || selectedPicture is not null || selectedShape is not null);
         if ((!exitObject && (args.Key != VirtualKey.F2 || KeyDown(VirtualKey.Control))) ||
             !DocumentActionsAvailable || page is not PageInfo current)
             return;
@@ -169,6 +173,7 @@ public sealed partial class MainWindow
         args.Handled = true;
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
+        ClearShapeObjectSelection();
         EnqueueDirectEdit(async () =>
         {
             if (editorInfo is { Editing: true, Selection: not null } info && info.Target == current.Target)
@@ -216,18 +221,19 @@ public sealed partial class MainWindow
     }
 
     private void QueuePointerSelection(PageInfo current, Point location, bool extend, bool final = false,
-        PageClick? click = null)
+        PageClick? click = null, bool pickDrawingObject = false)
     {
         long gesture = extend ? pointerGesture : ++pointerGesture;
         long version = ++dragVersion;
         EnqueueDirectEdit(() =>
             !extend || final || (gesture == pointerGesture && version == dragVersion)
-                ? MovePointerSelectionAsync(current, location, extend, click, selectTableBorder: !extend)
+                ? MovePointerSelectionAsync(current, location, extend, click, selectTableBorder: !extend,
+                    pickDrawingObject: click is not null || pickDrawingObject)
                 : Task.CompletedTask);
     }
 
     private async Task<bool> MovePointerSelectionAsync(PageInfo original, Point location, bool extend,
-        PageClick? click = null, bool selectTableBorder = false)
+        PageClick? click = null, bool selectTableBorder = false, bool pickDrawingObject = false)
     {
         if (!extend)
         {
@@ -264,11 +270,23 @@ public sealed partial class MainWindow
             return false;
         }
 
-        // The text hit can return a nearby caret even inside a floating picture.
-        if (click is not null && await FindPictureContextAsync(current, location) is { } clickedPicture)
+        // A text hit can return a nearby caret inside a floating drawing object.
+        if (pickDrawingObject && await worker.GetDrawingObjectAtAsync(current, location.X, location.Y,
+            pictureLimits is { MaxDimension: > 0 }, token) is { } drawing)
         {
-            click.Picture = clickedPicture;
-            SelectPictureObject(clickedPicture, preservePointer: true);
+            if (drawing.Shape is { } shape)
+            {
+                if (click is not null)
+                    click.Shape = true;
+                SelectShapeObject(new ShapeContext(current, shape), preservePointer: click is not null);
+            }
+            else if (drawing.Picture is { } picture)
+            {
+                var context = new PictureContext(current, picture);
+                if (click is not null)
+                    click.Picture = context;
+                SelectPictureObject(context, preservePointer: click is not null);
+            }
             return false;
         }
 
@@ -277,7 +295,7 @@ public sealed partial class MainWindow
         {
             if (extend)
                 return await ExtendTableCellBlockAsync(current, location);
-            if (click is null && await FindPictureContextAsync(current, location) is { } picture)
+            if (!pickDrawingObject && click is null && await FindPictureContextAsync(current, location) is { } picture)
             {
                 SelectPictureObject(picture);
                 return false;
@@ -338,6 +356,7 @@ public sealed partial class MainWindow
         {
             ClearTableObjectSelection();
             ClearPictureObjectSelection();
+            ClearShapeObjectSelection();
             ClearTableCellBlock();
             EmptyInputControl();
         }
@@ -710,6 +729,14 @@ public sealed partial class MainWindow
         if (platformComposing)
             return;
 
+        if (control && args.Key == VirtualKey.Enter && CanInsertLayoutBreak)
+        {
+            args.Handled = true;
+            EmptyInputControl();
+            _ = QueueLayoutBreakAsync(column: shift);
+            return;
+        }
+
         if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
@@ -892,6 +919,7 @@ public sealed partial class MainWindow
         directGeometry = null;
         DirectEditOverlay.Children.Clear();
         ClearTableObjectSelection();
+        ClearShapeObjectSelection();
     }
 
     private void DismissDirectEditor(bool preservePointer = false)

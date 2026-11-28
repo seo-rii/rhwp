@@ -7,13 +7,10 @@ namespace Rhwp.WinUI;
 public sealed partial class MainWindow
 {
     private LocalAgentChatSession? chatSession;
-    private LocalAgentContext? chatContext;
     private ulong? chatDocumentId;
-    private LocalAgentSelection? chatSelection;
     private CancellationTokenSource? chatRequest;
     private Task<LocalAgentReply>? chatAgentRun;
     private (LocalAgentSelection Selection, string Text)? chatProposal;
-    private (uint? Page, bool HasSelection)? chatScopes;
 
     private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
     {
@@ -71,31 +68,20 @@ public sealed partial class MainWindow
 
         bool idle = chatRequest is null;
         bool hasHistory = chatSession?.History.Count is > 0;
-        bool canConfigure = idle && !hasHistory;
-        if (canConfigure)
+        if (idle)
         {
-            var options = (Page: page?.Page, HasSelection: CurrentLocalAgentSelection() is not null);
-            if (chatScopes != options)
-            {
-                int previous = ChatScope.SelectedIndex;
-                chatScopes = options;
-                ChatScope.Items.Clear();
-                ChatScope.Items.Add("공유 안 함");
-                if (options.Page is uint pageNumber)
-                    ChatScope.Items.Add($"{pageNumber + 1}쪽의 텍스트");
-                if (options.HasSelection)
-                    ChatScope.Items.Add("선택한 텍스트");
-                ChatScope.SelectedIndex = Math.Clamp(previous, 0, ChatScope.Items.Count - 1);
-                if (previous >= ChatScope.Items.Count)
-                    ChatScope.SelectedIndex = 0;
-            }
+            string summary = CurrentLocalAgentSelection() is not null ? "문서 MCP · 선택한 텍스트"
+                : page is { } current ? $"문서 MCP · {current.Page + 1}쪽"
+                : "문서 MCP · 열린 문서 없음";
+            if (ChatContextSummary.Text != summary)
+                ChatContextSummary.Text = summary;
         }
 
         bool sameDocument = !hasHistory || chatDocumentId == page?.Target.DocumentId;
         if (!sameDocument && idle)
             SetChatStatus("다른 문서에서 이어가려면 새 대화를 시작하세요.");
 
-        ChatProvider.IsEnabled = ChatScope.IsEnabled = canConfigure;
+        ChatProvider.IsEnabled = idle && !hasHistory;
         ChatInstruction.IsReadOnly = !idle;
         ChatSend.IsEnabled = idle && sameDocument && DocumentActionsAvailable &&
             !string.IsNullOrWhiteSpace(ChatInstruction.Text);
@@ -126,8 +112,6 @@ public sealed partial class MainWindow
         if (chatRequest is not null)
             return;
         chatSession = null;
-        chatContext = null;
-        chatSelection = null;
         chatDocumentId = null;
         ChatTranscript.Text = "";
         SetChatStatus("");
@@ -157,16 +141,20 @@ public sealed partial class MainWindow
         RefreshLocalAgentChat();
         try
         {
+            PageInfo? current = page;
+            LocalAgentSelection? selection = CurrentLocalAgentSelection();
+            LocalAgentContext context = await CaptureLocalAgentContextAsync(current, selection, request.Token);
+            request.Token.ThrowIfCancellationRequested();
+            if (current?.Target != page?.Target || current?.Page != page?.Page ||
+                (selection is not null && !selection.Matches(editorInfo)))
+                throw new InvalidOperationException("문서가 바뀌었습니다. 메시지를 다시 보내세요.");
+
             if (chatSession is null)
             {
-                PageInfo? current = page;
-                chatSelection = ChatScope.SelectedIndex == 2 ? CurrentLocalAgentSelection() : null;
-                chatContext = await CaptureLocalAgentContextAsync(ChatScope.SelectedIndex, current, chatSelection, request.Token);
                 chatDocumentId = current?.Target.DocumentId;
                 chatSession = new LocalAgentChatSession((LocalAgentProvider)ChatProvider.SelectedIndex);
             }
-
-            chatAgentRun = chatSession.SendAsync(message, chatContext, LocalAgentCli.RunChatAsync, request.Token);
+            chatAgentRun = chatSession.SendAsync(message, context, LocalAgentCli.RunChatAsync, request.Token);
             LocalAgentReply reply = await chatAgentRun;
             if (closing)
                 return;
@@ -176,8 +164,8 @@ public sealed partial class MainWindow
             ChatInstruction.Text = "";
             SetChatStatus("");
 
-            if (chatSelection is { } selection && reply.Proposal is { } proposal &&
-                chatContext is { } snapshot && snapshot.Text != proposal.Replacement && selection.Matches(editorInfo))
+            if (selection is not null && reply.Proposal is { } proposal &&
+                context.Text != proposal.Replacement && selection.Matches(editorInfo))
             {
                 string? restriction = ReplacementRestriction(selection.Range, proposal.Replacement);
                 if (restriction is null)
@@ -203,34 +191,28 @@ public sealed partial class MainWindow
             if (chatSession?.History.Count == 0)
             {
                 chatSession = null;
-                chatContext = null;
-                chatSelection = null;
+                chatDocumentId = null;
             }
             if (!closing)
                 RefreshLocalAgentChat();
         }
     }
 
-    private async Task<LocalAgentContext?> CaptureLocalAgentContextAsync(int scope, PageInfo? current,
+    private async Task<LocalAgentContext> CaptureLocalAgentContextAsync(PageInfo? current,
         LocalAgentSelection? selected, CancellationToken cancellation)
     {
-        if (scope == 0)
-            return null;
-
-        if (scope == 2 && selected is not null && selected.Matches(editorInfo))
+        if (selected is not null)
         {
             ClipboardSelection captured = await worker.CopySelectionAsync(selected.Target, cancellation);
-            if (captured.PlainText is { Length: > 0 and <= LocalAgentCli.MaxSelectionLength } text)
-                return new LocalAgentContext("selection", text, Truncated: false, CanPropose: true);
-            throw new InvalidOperationException("더 짧은 텍스트를 선택해서 공유하세요.");
+            return LocalAgentContext.FromSelection(captured.PlainText);
         }
 
-        if (scope != 1 || current is null || page?.Target != current.Target)
-            throw new InvalidOperationException("공유할 문서 범위가 바뀌었습니다.");
+        if (current is null)
+            return LocalAgentContext.NoDocument;
 
         DocumentAutomationSnapshot? snapshot = await worker.GetAutomationPageAsync(current, cancellation);
         if (snapshot is null)
-            throw new InvalidOperationException("이 Native 라이브러리에서 현재 쪽의 텍스트를 읽을 수 없습니다.");
+            return new LocalAgentContext("page", "", Truncated: true, CanPropose: false, current.Page + 1);
 
         var content = new StringBuilder();
         bool truncated = snapshot.Truncated;
@@ -254,8 +236,6 @@ public sealed partial class MainWindow
             truncated |= !paragraph.TextComplete || length != paragraph.Text.Length;
         }
 
-        if (content.Length == 0)
-            throw new InvalidOperationException("현재 쪽에 공유할 텍스트가 없습니다.");
-        return new LocalAgentContext("page", content.ToString(), truncated, CanPropose: false);
+        return new LocalAgentContext("page", content.ToString(), truncated, CanPropose: false, current.Page + 1);
     }
 }

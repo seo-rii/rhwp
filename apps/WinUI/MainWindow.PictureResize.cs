@@ -116,7 +116,7 @@ public sealed partial class MainWindow
         RefreshButtons();
         try
         {
-            await ApplyPictureSizeAsync(picture, current, size);
+            await ApplyPictureSizeAsync(picture, current, new PictureChange(size.Width, size.Height, null, null));
         }
         catch (Exception error)
         {

@@ -37,21 +37,20 @@ internal static class LocalAgentCli
     }
 
     internal static Task<LocalAgentReply> RunChatAsync(LocalAgentProvider provider, string prompt,
-        LocalAgentContext? context, CancellationToken cancellation) => InWorkspaceAsync(provider, async (exe, workspace) =>
+        LocalAgentContext context, CancellationToken cancellation) => InWorkspaceAsync(provider, async (exe, workspace) =>
     {
-        string[] arguments = ProviderArguments(provider);
-        if (context is not null)
-        {
-            string app = Environment.ProcessPath ?? throw new InvalidOperationException("RHWP 실행 파일을 확인할 수 없습니다.");
-            arguments = ChatProviderArguments(provider, app, Path.GetFileName(workspace), context.CanPropose);
-            await File.WriteAllTextAsync(Path.Combine(workspace, LocalAgentMcpServer.ContextFile),
-                JsonSerializer.Serialize(context, PromptJson), Utf8, cancellation).ConfigureAwait(false);
-        }
+        string app = Environment.ProcessPath ?? throw new InvalidOperationException("RHWP 실행 파일을 확인할 수 없습니다.");
+        string[] arguments = ChatProviderArguments(provider, app, Path.GetFileName(workspace), context.CanPropose);
+        await File.WriteAllTextAsync(Path.Combine(workspace, LocalAgentMcpServer.ContextFile),
+            JsonSerializer.Serialize(context, PromptJson), Utf8, cancellation).ConfigureAwait(false);
         ProcessStartInfo start = CreateProviderStartInfo(provider, exe, workspace, arguments);
         string text = await RunProcessAsync(start, prompt, RunTimeout, cancellation).ConfigureAwait(false);
+        if (!File.Exists(Path.Combine(workspace, LocalAgentMcpServer.ReadyFile)))
+            throw new InvalidOperationException($"{DisplayName(provider)}에서 RHWP MCP 연결을 확인할 수 없습니다.");
+
         string proposalFile = Path.Combine(workspace, LocalAgentMcpServer.ProposalFile);
         LocalAgentProposal? proposal = null;
-        if (context?.CanPropose == true && File.Exists(proposalFile))
+        if (context.CanPropose && File.Exists(proposalFile))
         {
             proposal = LocalAgentMcpServer.ReadBoundedFile<LocalAgentProposal>(proposalFile);
             if (!string.Equals(proposal.ContextSha256, context.ComputeHash(), StringComparison.Ordinal) ||

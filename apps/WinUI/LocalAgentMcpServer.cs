@@ -8,6 +8,7 @@ internal static class LocalAgentMcpServer
     internal const string Command = "--rhwp-local-agent-mcp";
     internal const string ContextFile = "context.json";
     internal const string ProposalFile = "proposal.json";
+    internal const string ReadyFile = "mcp-ready";
     private const string Protocol = "2025-11-25";
     private const int MaxMessageLength = 256 * 1024;
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
@@ -29,9 +30,11 @@ internal static class LocalAgentMcpServer
         {
             string workspace = Path.Combine(WorkspaceRoot(), session.ToString("N"));
             LocalAgentContext context = ReadBoundedFile<LocalAgentContext>(Path.Combine(workspace, ContextFile));
-            if (context.Text is not { Length: > 0 and <= LocalAgentCli.MaxSelectionLength } ||
-                context.Scope is not ("page" or "selection") ||
-                (context.CanPropose && context.Scope != "selection"))
+            if (context.Text is not { Length: <= LocalAgentCli.MaxSelectionLength } ||
+                context.Scope is not ("none" or "page" or "selection") ||
+                (context.Scope == "none" && context != LocalAgentContext.NoDocument) ||
+                (context.CanPropose && (context.Scope != "selection" || context.Truncated ||
+                    string.IsNullOrWhiteSpace(context.Text))))
                 return 2;
 
             using var input = new StreamReader(Console.OpenStandardInput(), Utf8);
@@ -40,7 +43,7 @@ internal static class LocalAgentMcpServer
             {
                 using var file = File.Open(Path.Combine(workspace, ProposalFile), FileMode.CreateNew);
                 JsonSerializer.Serialize(file, proposal, LocalAgentCli.PromptJson);
-            });
+            }, () => File.WriteAllText(Path.Combine(workspace, ReadyFile), ""));
             return 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
@@ -62,7 +65,7 @@ internal static class LocalAgentMcpServer
         !text.Any(c => char.IsControl(c) && c is not ('\r' or '\n'));
 
     internal static void Run(TextReader input, TextWriter output, LocalAgentContext context,
-        Action<LocalAgentProposal> saveProposal)
+        Action<LocalAgentProposal> saveProposal, Action? markReady = null)
     {
         bool initialized = false;
         bool proposed = false;
@@ -110,6 +113,8 @@ internal static class LocalAgentMcpServer
                         break;
                     case "tools/list" when initialized:
                         result = new { tools = Tools(context.CanPropose) };
+                        markReady?.Invoke();
+                        markReady = null;
                         break;
                     case "tools/call" when initialized:
                         result = CallTool(parameters);
@@ -137,6 +142,7 @@ internal static class LocalAgentMcpServer
                     scope = context.Scope,
                     text = context.Text,
                     truncated = context.Truncated,
+                    page = context.PageNumber,
                     sha256 = digest,
                 }, LocalAgentCli.PromptJson));
             }
@@ -168,7 +174,8 @@ internal static class LocalAgentMcpServer
         var read = new
         {
             name = "read_context",
-            description = "Read the bounded RHWP document selection or visible page explicitly shared by the user.",
+            description = "Read the current RHWP selection or visible page excerpt for this chat turn. " +
+                "An empty context reports that no text is available.",
             inputSchema = new { type = "object", additionalProperties = false },
             annotations = new { readOnlyHint = true },
         };

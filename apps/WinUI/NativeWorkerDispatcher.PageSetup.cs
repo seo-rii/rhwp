@@ -6,7 +6,9 @@ internal sealed record NativePageSettings(uint Width, uint Height, uint MarginLe
     uint MarginTop, uint MarginBottom, uint MarginHeader, uint MarginFooter, uint MarginGutter,
     bool Landscape, uint Binding);
 
-internal sealed record NativePageSetup(uint Section, NativePageSettings Settings, TextPosition? StartPosition);
+internal sealed record NativePageColumns(int Count, int Kind, bool SameWidth, int Gap);
+internal sealed record NativePageSetup(uint Section, NativePageSettings Settings, TextPosition? StartPosition,
+    NativePageColumns? Columns = null);
 
 internal sealed partial class NativeWorkerDispatcher
 {
@@ -14,6 +16,12 @@ internal sealed partial class NativeWorkerDispatcher
     {
         using JsonDocument report = ReadSuccess(RhwpNative.SessionCapabilities());
         return HasCapability(report.RootElement, "pageSetup");
+    }, cancellation);
+
+    public Task<bool> SupportsPageLayoutCommandsAsync(CancellationToken cancellation) => Dispatch(_ =>
+    {
+        using JsonDocument report = ReadSuccess(RhwpNative.SessionCapabilities());
+        return HasCapability(report.RootElement, "pageLayoutCommands");
     }, cancellation);
 
     public Task<NativePageSetup> GetPageSetupAsync(PageInfo current, CancellationToken cancellation) => Dispatch(token =>
@@ -35,4 +43,11 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<EditResult> SetPageSetupAsync(DocumentTarget expected, uint section, NativePageSettings settings,
         CancellationToken cancellation) => Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected,
             new { command = "setPageSetup", section, settings }, token)), cancellation);
+
+    public Task<EditResult> InsertLayoutBreakAsync(DocumentTarget expected, bool column, CancellationToken cancellation) =>
+        ApplyFormattingCommand(expected, new { command = "insertLayoutBreak", column }, cancellation);
+
+    public Task<EditResult> SetPageColumnsAsync(DocumentTarget expected, uint section, NativePageColumns columns,
+        CancellationToken cancellation) =>
+        ApplyFormattingCommand(expected, new { command = "setPageColumns", section, columns }, cancellation);
 }

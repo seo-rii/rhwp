@@ -12,7 +12,11 @@ internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint C
         (CellPath ?? []).SequenceEqual(other.CellPath ?? []);
 }
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
-    bool TreatAsChar, bool SizeProtect, bool Locked);
+    bool TreatAsChar, bool SizeProtect, bool Locked, NativePicturePlacement? Placement = null,
+    NativePictureCaption? Caption = null);
+internal sealed record NativePictureCaption(string Text, bool Exists);
+internal sealed record NativePicturePlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
+    string VertRelTo, string VertAlign, int VertOffset, string TextWrap, bool AllowOverlap);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
     NativePictureProperties Properties, bool CanResize);
 
@@ -53,28 +57,34 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch<NativePictureObject?>(token =>
         {
             JsonElement reply = Submit(EnsureWorker(), query, token, interactive: true);
-            if (reply.GetProperty("kind").GetString() != "pictureObject" ||
-                Read<DocumentTarget>(reply.GetProperty("target")) != page.Target ||
-                reply.GetProperty("fontGeneration").GetUInt64() != page.FontGeneration ||
-                reply.GetProperty("page").GetUInt32() != page.Page)
+            ValidateDrawingObjectReply(page, reply);
+            NativePictureObject? picture = ReadPictureObject(reply);
+            if (expectedAddress is not null && picture is not null && !picture.Address.Matches(expectedAddress))
                 throw new InvalidDataException("Native 그림의 문서 위치가 일치하지 않습니다.");
-
-            JsonElement value = reply.GetProperty("picture");
-            if (value.ValueKind == JsonValueKind.Null)
-                return null;
-            NativePictureObject picture = Read<NativePictureObject>(value);
-            if (picture.Address is null ||
-                (expectedAddress is not null && !picture.Address.Matches(expectedAddress)) ||
-                picture.Properties is null ||
-                picture.Bounds is not { Width: > 0, Height: > 0 } bounds ||
-                !double.IsFinite(bounds.X) || !double.IsFinite(bounds.Y) ||
-                !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height))
-                throw new InvalidDataException("Native 그림 영역을 읽을 수 없습니다.");
             return picture;
         }, cancellation);
+
+    private static NativePictureObject? ReadPictureObject(JsonElement reply)
+    {
+        JsonElement value = reply.GetProperty("picture");
+        if (value.ValueKind == JsonValueKind.Null)
+            return null;
+        NativePictureObject picture = Read<NativePictureObject>(value);
+        if (picture.Address is null || picture.Properties is null ||
+            picture.Bounds is not { Width: > 0, Height: > 0 } bounds ||
+            !double.IsFinite(bounds.X) || !double.IsFinite(bounds.Y) ||
+            !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height))
+            throw new InvalidDataException("Native 그림 영역을 읽을 수 없습니다.");
+        return picture;
+    }
 
     public Task<EditResult> ResizePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
         uint width, uint height, CancellationToken cancellation) =>
         Dispatch(token => AdoptEditOutcome(expected,
             SubmitEditCommand(expected, new { command = "resizePictureObject", picture, width, height }, token)), cancellation);
+
+    public Task<EditResult> UpdatePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
+        uint? width, uint? height, NativePicturePlacement? placement, string? captionText, CancellationToken cancellation) =>
+        ApplyFormattingCommand(expected, new { command = "updatePictureObject", picture, width, height, placement, captionText },
+            cancellation);
 }

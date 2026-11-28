@@ -53,15 +53,22 @@ internal static class LocalAgentSmoke
     private static async Task CheckChatAndMcpAsync()
     {
         const string selection = "문서의 한글 선택 범위 123";
-        var context = new LocalAgentContext("selection", selection, Truncated: false, CanPropose: true);
+        var context = LocalAgentContext.FromSelection(selection);
+        var page = new LocalAgentContext("page", "다음 쪽", Truncated: false, CanPropose: false, PageNumber: 2);
+        LocalAgentContext longSelection = LocalAgentContext.FromSelection(
+            new string('a', LocalAgentCli.MaxSelectionLength - 1) + "🌱");
+        Assert(longSelection is { Truncated: true, CanPropose: false } &&
+            longSelection.Text.Length == LocalAgentCli.MaxSelectionLength - 1,
+            "selection limits preserve surrogate pairs and prohibit rewriting truncated text");
         var session = new LocalAgentChatSession(LocalAgentProvider.Codex);
         await session.SendAsync("첫 질문", context, (_, prompt, attached, _) =>
         {
-            Assert(ReferenceEquals(attached, context) && !prompt.Contains(selection, StringComparison.Ordinal),
-                "document context is attached explicitly and only sourced through MCP");
+            Assert(ReferenceEquals(attached, context) && !prompt.Contains(selection, StringComparison.Ordinal) &&
+                prompt.Contains("call the RHWP MCP read_context", StringComparison.Ordinal),
+                "document text is accessible through MCP without being inserted into the prompt");
             return Task.FromResult(new LocalAgentReply("첫 대답"));
         }, CancellationToken.None);
-        await session.SendAsync("둘째 질문", context, (_, prompt, _, _) =>
+        await session.SendAsync("둘째 질문", page, (_, prompt, attached, _) =>
         {
             using JsonDocument payload = JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
             JsonElement first = payload.RootElement.GetProperty("history")[0];
@@ -69,6 +76,8 @@ internal static class LocalAgentSmoke
                 first.GetProperty("Reply").GetString() == "첫 대답" &&
                 payload.RootElement.GetProperty("instruction").GetString() == "둘째 질문",
                 "the second message sees completed history in order");
+            Assert(ReferenceEquals(attached, page) && !prompt.Contains(page.Text, StringComparison.Ordinal),
+                "the next turn receives the latest page snapshot independently of history");
             return Task.FromResult(new LocalAgentReply("둘째 대답"));
         }, CancellationToken.None);
         using var canceled = new CancellationTokenSource();
@@ -93,10 +102,12 @@ internal static class LocalAgentSmoke
         ]));
         using var response = new StringWriter();
         var proposals = new List<LocalAgentProposal>();
-        LocalAgentMcpServer.Run(requests, response, context, proposals.Add);
+        bool discovered = false;
+        LocalAgentMcpServer.Run(requests, response, context, proposals.Add, () => discovered = true);
         JsonElement[] replies = response.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(ParseLine).ToArray();
         JsonElement document = ParseLine(replies[2].GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!);
-        Assert(replies.Length == 6 && replies[0].GetProperty("result").GetProperty("protocolVersion").GetString() == "2025-06-18" &&
+        Assert(discovered && replies.Length == 6 &&
+            replies[0].GetProperty("result").GetProperty("protocolVersion").GetString() == "2025-06-18" &&
             replies[1].GetProperty("result").GetProperty("tools").GetArrayLength() == 2 &&
             document.GetProperty("text").GetString() == selection && document.GetProperty("sha256").GetString() == digest &&
             replies[3].GetProperty("result").GetProperty("isError").GetBoolean() &&

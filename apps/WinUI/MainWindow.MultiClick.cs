@@ -16,10 +16,11 @@ public sealed partial class MainWindow
         public int Count { get; } = (Previous?.Count ?? 0) + 1;
         public TableContext? Table { get; set; }
         public PictureContext? Picture { get; set; }
+        public bool Shape { get; set; }
         public NativeTextUnit? TextUnit => Previous switch
         {
-            null or { Table: not null } or { Picture: not null } => null,
-            { Previous: { Table: null, Picture: null } } => NativeTextUnit.Sentence,
+            null or { Table: not null } or { Picture: not null } or { Shape: true } => null,
+            { Previous: { Table: null, Picture: null, Shape: false } } => NativeTextUnit.Sentence,
             _ => NativeTextUnit.Word,
         };
     }

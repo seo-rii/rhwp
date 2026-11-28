@@ -356,6 +356,7 @@ public sealed partial class MainWindow : Window
         _ = LoadInsertCapabilitiesAsync();
         _ = LoadTableToolbarAsync();
         _ = LoadPageSetupCapabilityAsync();
+        _ = LoadHeaderFooterCapabilityAsync();
         QueueRender();
         windowLoaded.TrySetResult();
     }
@@ -384,10 +385,7 @@ public sealed partial class MainWindow : Window
         OpenButton.IsEnabled = available;
         SaveButton.IsEnabled = available && SaveTarget is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
-        ExportPdfButton.Label = pdfCancellation is null ? "현재 쪽 PDF 미리보기" : "PDF 작업 취소";
-        ExportPdfButton.IsEnabled = pdfCancellation is CancellationTokenSource export
-            ? !export.IsCancellationRequested
-            : available && page is not null && pdfLimits is not null;
+        RefreshPdfActions(available);
         RefreshPrintAction(available);
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
@@ -405,6 +403,7 @@ public sealed partial class MainWindow : Window
         RefreshFormattingActions();
         RefreshInsertActions();
         RefreshPageSetupAction();
+        RefreshHeaderFooterActions();
         RefreshEditorMenuActions(available);
     }
 
@@ -418,6 +417,7 @@ public sealed partial class MainWindow : Window
             ? $"구역 {index + 1} / {total}" : "";
         string mode = shown is null ? "" :
             selectedPicture is not null ? "그림 선택" :
+            selectedShape is not null ? "도형 선택" :
             selectedTable is not null ? "표 선택" :
             selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :
             directEditing ? "편집" : "보기";

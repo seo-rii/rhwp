@@ -136,7 +136,9 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task ApplyPictureSizeAsync(PictureContext context, PageInfo current, (uint Width, uint Height) size)
+    private sealed record PictureChange(uint Width, uint Height, NativePicturePlacement? Placement, string? CaptionText);
+
+    private async Task ApplyPictureSizeAsync(PictureContext context, PageInfo current, PictureChange size)
     {
         CancellationToken token = CancellationToken.None;
         if (editorInfo is not { Editing: true } info || info.Target != current.Target)
@@ -150,8 +152,12 @@ public sealed partial class MainWindow
             editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
         }
 
-        EditResult edit = await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
-            size.Width, size.Height, token);
+        EditResult edit = size.Placement is not null || size.CaptionText is not null
+            ? await worker.UpdatePictureObjectAsync(current.Target, context.Picture.Address,
+                size.Width == context.Picture.Properties.Width ? null : size.Width,
+                size.Height == context.Picture.Properties.Height ? null : size.Height, size.Placement, size.CaptionText, token)
+            : await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
+                size.Width, size.Height, token);
         await RefreshEditedPageAsync(current, edit);
         if (edit.Outcome.DocumentChanged && page is { PageCount: > 0 } updated && updated.Target == edit.Target)
         {
@@ -159,10 +165,10 @@ public sealed partial class MainWindow
             if (await worker.GetPictureObjectAsync(sheet, context.Picture.Address, token) is { } resized)
                 SelectPictureObject(new PictureContext(sheet, resized));
         }
-        StatusText.Text = edit.Outcome.DocumentChanged ? "그림 크기를 변경했습니다." : "그림 크기가 변경되지 않았습니다.";
+        StatusText.Text = edit.Outcome.DocumentChanged ? "그림 속성을 변경했습니다." : "그림 속성이 변경되지 않았습니다.";
     }
 
-    private async Task<(uint Width, uint Height)?> ReadPictureSizeAsync(PictureContext context, uint limit)
+    private async Task<PictureChange?> ReadPictureSizeAsync(PictureContext context, uint limit)
     {
         NativePictureObject picture = context.Picture;
         NativePictureProperties properties = picture.Properties;
@@ -193,6 +199,24 @@ public sealed partial class MainWindow
         var validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
         var fields = new StackPanel { Spacing = 12, Children = { dimensions, keepAspect, validation } };
+        PicturePlacementEditor? placement = properties.Placement is { } initial
+            ? new PicturePlacementEditor(initial, !properties.Locked) : null;
+        if (placement is not null)
+            fields.Children.Add(placement.Content);
+        TextBox? captionBox = null;
+        if (properties.Caption is { } caption)
+        {
+            captionBox = new TextBox
+            {
+                Header = "캡션 텍스트",
+                PlaceholderText = caption.Exists ? "" : "텍스트를 입력하면 캡션을 추가합니다.",
+                Text = caption.Text,
+                IsReadOnly = properties.Locked,
+                MaxLength = 4096,
+            };
+            AutomationProperties.SetAutomationId(captionBox, "PictureCaptionText");
+            fields.Children.Add(captionBox);
+        }
         AutomationProperties.SetAutomationId(fields, "PictureProperties");
         if (!picture.CanResize)
         {
@@ -200,8 +224,9 @@ public sealed partial class MainWindow
             validation.Visibility = Visibility.Visible;
         }
 
-        (uint Width, uint Height)? result = null;
-        if (!await ShowObjectPropertiesAsync("그림 속성", fields, picture.CanResize ? Apply : null, height: 210,
+        PictureChange? result = null;
+        bool canApply = picture.CanResize || ((placement is not null || captionBox is not null) && !properties.Locked);
+        if (!await ShowObjectPropertiesAsync("그림 속성", fields, canApply ? Apply : null, height: placement is null ? 210 : 580,
                 isCurrentSelection: () => ReferenceEquals(selectedPicture, context) && IsCurrentPicture(context)))
             return null;
         return result;
@@ -210,9 +235,27 @@ public sealed partial class MainWindow
         {
             double w = ReadUnits(width, properties.Width);
             double h = ReadUnits(height, properties.Height);
-            if (w >= 1 && w <= limit && h >= 1 && h <= limit)
+            NativePicturePlacement? position = properties.Locked ? null : placement?.Read();
+            if (placement is not null && !properties.Locked && position is null)
             {
-                result = ((uint)w, (uint)h);
+                validation.Text = "가로와 세로 위치를 올바르게 입력하세요.";
+                validation.Visibility = Visibility.Visible;
+                return false;
+            }
+            if (!picture.CanResize || (w >= 1 && w <= limit && h >= 1 && h <= limit))
+            {
+                NativePicturePlacement? changed = position == properties.Placement ? null : position;
+                string? captionText = !properties.Locked && captionBox is { Text: var text } &&
+                    text != properties.Caption?.Text ? text : null;
+                if (captionText is not null && (captionText.Any(char.IsControl) ||
+                    System.Text.Encoding.UTF8.GetByteCount(captionText) > 4096))
+                {
+                    validation.Text = "캡션에는 한 줄의 텍스트를 입력하세요.";
+                    validation.Visibility = Visibility.Visible;
+                    return false;
+                }
+                if (picture.CanResize || changed is not null || captionText is not null)
+                    result = new ((uint)w, (uint)h, changed, captionText);
                 return true;
             }
             validation.Text = "너비와 높이를 0보다 큰 값으로 입력하세요.";
