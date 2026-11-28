@@ -7,6 +7,7 @@ use crate::document_core::native_interaction::{
     NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::model::table::{Cell, Table};
+use crate::renderer::layout::{CellContext, CellPathEntry};
 use crate::renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType, TableNode};
 use crate::DocumentCore;
 
@@ -141,8 +142,8 @@ impl NativeDocumentSession {
         }
         let bounds = core.with_page_tree_cached(query.page, |tree| {
             let mut bounds = Vec::new();
-            walk_table_cells(&tree.root, tree.root.bbox, &mut |node, index, clip| {
-                if matches_table(node, &anchor)
+            walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip| {
+                if owner.matches(&anchor)
                     && table
                         .cells
                         .get(index)
@@ -339,56 +340,105 @@ impl CellRange {
     }
 }
 
-fn matches_table(node: &TableNode, position: &NativeTextPosition) -> bool {
-    let Some((leaf, parents)) = position.cell_path.split_last() else {
-        return false;
-    };
-    if node.section_index != Some(position.section as usize)
-        || node.control_index != Some(leaf.control as usize)
-    {
-        return false;
-    }
-    match &node.cell_context {
-        None => parents.is_empty() && node.para_index == Some(position.paragraph as usize),
-        Some(context) => {
-            !context.in_textbox
-                && context.parent_para_index == position.paragraph as usize
-                && context.path.len() == parents.len()
-                && context.path.iter().zip(parents).all(|(a, b)| {
-                    a.control_index == b.control as usize
-                        && a.cell_index == b.cell as usize
-                        && a.cell_para_index == b.paragraph as usize
-                })
-        }
-    }
+struct LayoutTableAddress<'a> {
+    section: usize,
+    paragraph: usize,
+    control: usize,
+    parents: &'a [CellPathEntry],
 }
 
-fn table_position(node: &TableNode, index: usize) -> Option<NativeTextPosition> {
-    let mut position = NativeTextPosition {
-        section: node.section_index?.try_into().ok()?,
-        paragraph: node.para_index?.try_into().ok()?,
-        scalar_offset: 0,
-        cell_path: Vec::new(),
-    };
-    if let Some(context) = &node.cell_context {
-        if context.in_textbox || context.path.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
+impl<'a> LayoutTableAddress<'a> {
+    fn from_node(node: &'a RenderNode, table: &'a TableNode) -> Option<Self> {
+        let section = table.section_index?;
+        let paragraph = table.para_index?;
+        let control = table.control_index?;
+        let Some(context) = &table.cell_context else {
+            return Some(Self {
+                section,
+                paragraph,
+                control,
+                parents: &[],
+            });
+        };
+        if context.in_textbox || context.path.is_empty() {
             return None;
         }
-        position.paragraph = context.parent_para_index.try_into().ok()?;
-        for entry in &context.path {
-            position.cell_path.push(NativeCellPathEntry {
+        let (entry, preceding) = context.path.split_last()?;
+        // Recursive block layout adds a placeholder for the nested table itself.
+        // Inline layout keeps the host cell path, even when its indices happen
+        // to equal the placeholder. A direct text run disambiguates that case.
+        let recursive = entry.cell_index == 0
+            && entry.cell_para_index == 0
+            && context.nested_table_meta() == Some((paragraph, control))
+            && !node
+                .children
+                .iter()
+                .filter(|child| matches!(child.node_type, RenderNodeType::TableCell(_)))
+                .any(|cell| has_inline_table_text(cell, context, control));
+        Some(Self {
+            section,
+            paragraph: context.parent_para_index,
+            control,
+            parents: if recursive { preceding } else { &context.path },
+        })
+    }
+
+    fn matches(&self, position: &NativeTextPosition) -> bool {
+        let Some((leaf, parents)) = position.cell_path.split_last() else {
+            return false;
+        };
+        self.section == position.section as usize
+            && self.paragraph == position.paragraph as usize
+            && self.control == leaf.control as usize
+            && self.parents.len() == parents.len()
+            && self.parents.iter().zip(parents).all(|(a, b)| {
+                a.control_index == b.control as usize
+                    && a.cell_index == b.cell as usize
+                    && a.cell_para_index == b.paragraph as usize
+            })
+    }
+
+    fn cell_position(&self, index: usize) -> Option<NativeTextPosition> {
+        if self.parents.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
+            return None;
+        }
+        let mut path = Vec::with_capacity(self.parents.len() + 1);
+        for entry in self.parents {
+            path.push(NativeCellPathEntry {
                 control: entry.control_index.try_into().ok()?,
                 cell: entry.cell_index.try_into().ok()?,
                 paragraph: entry.cell_para_index.try_into().ok()?,
             });
         }
+        path.push(NativeCellPathEntry {
+            control: self.control.try_into().ok()?,
+            cell: index.try_into().ok()?,
+            paragraph: 0,
+        });
+        Some(NativeTextPosition {
+            section: self.section.try_into().ok()?,
+            paragraph: self.paragraph.try_into().ok()?,
+            scalar_offset: 0,
+            cell_path: path,
+        })
     }
-    position.cell_path.push(NativeCellPathEntry {
-        control: node.control_index?.try_into().ok()?,
-        cell: index.try_into().ok()?,
-        paragraph: 0,
-    });
-    Some(position)
+}
+
+fn has_inline_table_text(node: &RenderNode, host: &CellContext, control: usize) -> bool {
+    match &node.node_type {
+        RenderNodeType::Table(_) | RenderNodeType::TextBox => false,
+        RenderNodeType::TextRun(run) => run.cell_context.as_ref().is_some_and(|context| {
+            !context.in_textbox
+                && context.parent_para_index == host.parent_para_index
+                && context.path.split_last().is_some_and(|(leaf, parents)| {
+                    parents == host.path && leaf.control_index == control
+                })
+        }),
+        _ => node
+            .children
+            .iter()
+            .any(|child| has_inline_table_text(child, host, control)),
+    }
 }
 
 fn cell_at_point(
@@ -398,14 +448,14 @@ fn cell_at_point(
     anchor: Option<&NativeTextPosition>,
 ) -> Option<NativeTextPosition> {
     let mut hit: Option<NativeTextPosition> = None;
-    walk_table_cells(root, root.bbox, &mut |node, index, clip| {
+    walk_table_cells(root, root.bbox, &mut |owner, index, clip| {
         if point.x >= clip.x
             && point.y >= clip.y
             && point.x < clip.x + clip.width
             && point.y < clip.y + clip.height
-            && anchor.is_none_or(|position| matches_table(node, position))
+            && anchor.is_none_or(|position| owner.matches(position))
         {
-            if let Some(address) = table_position(node, index) {
+            if let Some(address) = owner.cell_position(index) {
                 if hit
                     .as_ref()
                     .is_none_or(|current| address.cell_path.len() > current.cell_path.len())
@@ -426,7 +476,7 @@ fn cell_at_point(
 fn walk_table_cells(
     node: &RenderNode,
     clip: BoundingBox,
-    visitor: &mut impl FnMut(&TableNode, usize, BoundingBox) -> bool,
+    visitor: &mut impl FnMut(&LayoutTableAddress<'_>, usize, BoundingBox) -> bool,
 ) -> bool {
     use RenderNodeType as Node;
     if !node.visible || node.editor_only || node.node_type.is_page_area() {
@@ -442,16 +492,18 @@ fn walk_table_cells(
     };
     let Some(clip) = clip else { return true };
     if let Node::Table(table) = &node.node_type {
-        for child in node.children.iter().rev() {
-            if !child.visible || child.editor_only {
-                continue;
-            }
-            if let Node::TableCell(cell) = &child.node_type {
-                if let (Some(index), Some(bounds)) =
-                    (cell.model_cell_index, clip_box(child.bbox, clip))
-                {
-                    if !visitor(table, index as usize, bounds) {
-                        return false;
+        if let Some(owner) = LayoutTableAddress::from_node(node, table) {
+            for child in node.children.iter().rev() {
+                if !child.visible || child.editor_only {
+                    continue;
+                }
+                if let Node::TableCell(cell) = &child.node_type {
+                    if let (Some(index), Some(bounds)) =
+                        (cell.model_cell_index, clip_box(child.bbox, clip))
+                    {
+                        if !visitor(&owner, index as usize, bounds) {
+                            return false;
+                        }
                     }
                 }
             }
