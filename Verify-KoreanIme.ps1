@@ -129,11 +129,10 @@ function Test-WindowsKoreanReference {
         Send-KoreanPhrase $form.Handle $pump
         $result.referenceInitialText = Read-WindowsReference $textbox
         if ($ProvisionRunnerKorean -and $result.referenceInitialText.TrimEnd() -ceq 'gksrmf') {
-            Send-KoreanKeys $form.Handle @(0x11, 0x41) # Ctrl+A
+            # Reset only the disposable WinForms control between physical input trials.
+            $textbox.Clear()
             & $pump
-            Send-KoreanKeys $form.Handle @(0x08) # Backspace
-            & $pump
-            if ($textbox.Text.Length -ne 0) { throw 'Could not reset the reference textbox with keyboard input.' }
+            if ($textbox.Text.Length -ne 0) { throw 'Could not clear the isolated WinForms reference textbox.' }
             Send-KoreanKeys $form.Handle @(0xA5) # Right Alt on the Korean 101-key Type 1 layout
             $result.referenceRightAltSent = $true
             Start-Sleep -Milliseconds 200

@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 93249e5173b78dd9437be1f8af54c905cdc0fa42
-  RHWP_APP_TREE: 095da98d5341ac04ea9e212788f3b6e64e1b59e7
+  RHWP_APP_SOURCE: 0867854220243c85ce458e2be396659f8c51f33a
+  RHWP_APP_TREE: c0fefa35288dd3cc54ffaf79bc31daa48822c08c
   RHWP_BASELINE_SOURCE: ba6b3562b1545d1bc343aaef2089b3cd7f9df646
   RHWP_BASELINE_TREE: 10e3e6ec3f8638c4f419e9933c01f5092fd2e095
   RHWP_BASELINE_SHA256: e0280e03aa436b3fbdf7a34df219981c0279a9d3643f0305a409326c09ae935b
@@ -98,6 +98,21 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
             -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence'
           if ($LASTEXITCODE -ne 0) { throw 'The native chrome UIA smoke failed.' }
+
+      - name: Check rendered document remains visible during physical editor clicks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeClickPaint.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-click-paint.json'
+          $clickStatus = $LASTEXITCODE
+          if ($clickStatus -eq 2) {
+              'The hosted Windows desktop did not provide the click rendering measurement prerequisites.' >> $env:GITHUB_STEP_SUMMARY
+          } elseif ($clickStatus -ne 0) {
+              throw 'Guarded physical clicks reproduced a visually blank HWPX page.'
+          }
 
       - name: Preserve the exact preview executable and licenses
         id: package

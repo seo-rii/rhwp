@@ -127,10 +127,10 @@ try {
     $result.noArguments.pagePosition = (Read-RhwpPosition $window).Name
 
     Set-RhwpForeground $app
-    (Find-RhwpId $window 'DocumentCanvas').SetFocus()
-    $null = Wait-RhwpState $app 'blank document canvas focus' { Test-RhwpFocus $app 'DocumentCanvas' }
-    Send-RhwpKeys $app @(0x71) # F2
-    $null = Wait-RhwpState $app 'blank document native input focus' { Test-RhwpFocus $app 'DirectEditorInput' }
+    $null = Wait-RhwpState $app 'blank document receives native editing focus on launch' {
+        Test-RhwpFocus $app 'DirectEditorInput'
+    }
+    $result.noArguments.initialEditingFocus = $true
     Send-RhwpDigits $app '7429'
     Confirm-Paragraph $app '7429'
     $result.noArguments.committedText = '7429'
