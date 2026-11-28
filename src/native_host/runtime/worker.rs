@@ -235,6 +235,39 @@ fn execute(
                 table: session.table_object(target.revision, &position, page)?,
             })
         }
+        C::TableCellSelection {
+            target,
+            font_generation,
+            page,
+            anchor,
+            focus,
+            point,
+            movement,
+            extend,
+            all,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let selection = doc.session().table_cell_selection(
+                target.revision,
+                crate::native_host::table_cell_selection::NativeTableCellQuery {
+                    font_generation,
+                    page,
+                    anchor,
+                    focus,
+                    point,
+                    movement,
+                    extend,
+                    all,
+                },
+            )?;
+            Ok(O::TableCellSelection {
+                target,
+                font_generation,
+                page,
+                selection,
+            })
+        }
         C::SystemFontFamilies { target } => {
             let doc = document(owner)?;
             doc.check(target)?;

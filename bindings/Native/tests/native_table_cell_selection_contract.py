@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Verify read-only cell selection through the worker and session ABIs."""
+
+import argparse
+from io import BytesIO
+from pathlib import Path
+from xml.dom import minidom
+from zipfile import ZipFile
+
+from native_equation_contract import NativeWorker, caret, point
+
+
+NESTED_FORM = (
+    Path(__file__).resolve().parents[3]
+    / "samples/issue5599_oracle/3191107_leave_request_form.hwpx"
+)
+
+
+def center(bounds):
+    return {"x": bounds["x"] + bounds["width"] / 2, "y": bounds["y"] + bounds["height"] / 2}
+
+
+def merged_fixture(data):
+    """Install two successive merges whose spans enlarge a rectangle on different axes."""
+    output = BytesIO()
+    with ZipFile(BytesIO(data)) as source, ZipFile(output, "w") as result:
+        for entry in source.infolist():
+            contents = source.read(entry)
+            if entry.filename == "Contents/section0.xml":
+                section = minidom.parseString(contents)
+                table, = section.getElementsByTagName("hp:tbl")
+                cells = {}
+                for cell in table.getElementsByTagName("hp:tc"):
+                    address, = cell.getElementsByTagName("hp:cellAddr")
+                    cells[int(address.getAttribute("rowAddr")), int(address.getAttribute("colAddr"))] = cell
+                for first, second, span_attribute, size_attribute in (
+                    ((0, 1), (0, 2), "colSpan", "width"),
+                    ((1, 2), (2, 2), "rowSpan", "height"),
+                ):
+                    cell, removed = cells[first], cells[second]
+                    span, = cell.getElementsByTagName("hp:cellSpan")
+                    size, = cell.getElementsByTagName("hp:cellSz")
+                    removed_size, = removed.getElementsByTagName("hp:cellSz")
+                    span.setAttribute(span_attribute, "2")
+                    size.setAttribute(size_attribute, str(
+                        int(size.getAttribute(size_attribute)) + int(removed_size.getAttribute(size_attribute))
+                    ))
+                    removed.parentNode.removeChild(removed)
+                contents = section.toxml(encoding="UTF-8")
+            result.writestr(entry, contents)
+    return output.getvalue()
+
+
+def verify(library, nested_fixture):
+    with NativeWorker(library) as worker:
+        def send(**command):
+            return worker.wait(worker.submit(command))
+
+        def accepted(**command):
+            result = send(**command)
+            assert result["ok"], result
+            return result
+
+        def make_target(info):
+            return {key: info[key] for key in ("documentId", "revision")}
+
+        def query(**arguments):
+            return send(**{
+                "op": "tableCellSelection", "target": target, "page": 0,
+                "fontGeneration": font_generation, **arguments,
+            })
+
+        def select(**arguments):
+            reply = query(**arguments)
+            assert reply["ok"] and reply["kind"] == "tableCellSelection", reply
+            assert (reply["target"], reply["page"], reply["fontGeneration"]) == (target, 0, font_generation)
+            return reply["selection"]
+
+        def cell(template, index):
+            return {**template, "scalarOffset": 0, "cellPath": [
+                *template["cellPath"][:-1], {**template["cellPath"][-1], "cell": index, "paragraph": 0}
+            ]}
+
+        assert worker.host.call("capabilities")["tableCellSelection"] is True
+        info = accepted(op="new")["info"]
+        target = make_target(info)
+        font_generation = info["fontGeneration"]
+        assert select(point={"x": 0, "y": 0}) is None
+        accepted(op="beginEdit", target=target, selection=caret(0))
+        created = accepted(op="executeCommand", target=target,
+                           command={"command": "createTable", "rows": 3, "columns": 3})["outcome"]
+        target["revision"] = created["revision"]
+        anchor = created["selection"]["focus"]
+        before = accepted(op="info")["info"]
+        first = select(anchor=anchor)
+        assert first["focus"] == anchor
+        assert (first["rowCount"], first["columnCount"], first["selectedCellCount"]) == (3, 3, 1)
+        bounds, = first["bounds"]
+        assert bounds["width"] > 0 and bounds["height"] > 0
+        assert select(point=center(bounds)) == first
+        across = select(anchor=anchor, movement="right", extend=True)
+        assert across["anchor"] == anchor and across["focus"] == cell(anchor, 1)
+        assert across["selectedCellCount"] == len(across["bounds"]) == 2
+        down = select(anchor=anchor, focus=across["focus"], movement="down", extend=True)
+        assert down["focus"] == cell(anchor, 4) and down["selectedCellCount"] == len(down["bounds"]) == 4
+        focused = select(anchor=anchor, focus=down["focus"], movement="down")
+        assert focused["anchor"] == focused["focus"] == cell(anchor, 7)
+        assert focused["selectedCellCount"] == len(focused["bounds"]) == 1
+        dragged = select(anchor=anchor, point=center(focused["bounds"][0]))
+        assert dragged["focus"] == cell(anchor, 7) and dragged["selectedCellCount"] == 6
+        assert select(anchor=anchor, focus=anchor, movement="up") == first
+        assert select(anchor=anchor, point={"x": 0, "y": 0}) is None
+        whole = select(anchor=anchor, all=True)
+        assert whole["selectedCellCount"] == len(whole["bounds"]) == 9
+        assert whole["anchor"] == anchor and whole["focus"] == cell(anchor, 8)
+        assert query(anchor=anchor, target={**target, "revision": target["revision"] - 1})["code"] == "staleRevision"
+        for invalid in (
+            dict(anchor=anchor, page=1),
+            dict(anchor=anchor, fontGeneration=font_generation + 1),
+            dict(anchor=point(0)),
+            dict(anchor=anchor, focus=point(0)),
+            dict(anchor=cell(anchor, 999)),
+        ):
+            assert query(**invalid)["code"] == "invalidArgument", invalid
+        assert accepted(op="info")["info"] == before
+
+        save = accepted(op="prepareSave", target=target, format="hwpx")
+        generated = worker.copy_buffer(save)
+        accepted(op="cancelSave", documentId=target["documentId"], token=save["token"])
+        merged = merged_fixture(generated)
+        info = worker.wait(worker.open_bytes(merged, replace=target))["info"]
+        target = make_target(info)
+        font_generation = info["fontGeneration"]
+        merged_range = select(anchor=anchor, focus=cell(anchor, 3))
+        assert merged_range["selectedCellCount"] == len(merged_range["bounds"]) == 7
+        assert select(anchor=cell(anchor, 1), movement="right")["focus"] == cell(anchor, 1)
+        second_row = select(anchor=cell(anchor, 1), movement="down")
+        assert second_row["focus"] == cell(anchor, 3)
+
+        handle = worker.host.open_bytes(merged)
+        try:
+            receipt = worker.host.request(handle, op="info")
+            direct = worker.host.request(
+                handle, op="tableCellSelection", expectedRevision=receipt["revision"],
+                fontGeneration=receipt["fontGeneration"], page=0, anchor=anchor, focus=cell(anchor, 3)
+            )
+            assert direct["selection"] == merged_range
+            assert worker.host.request(handle, op="info") == receipt
+        finally:
+            worker.host.call("close", handle)
+
+        info = worker.wait(worker.open_bytes(nested_fixture.read_bytes(), replace=target))["info"]
+        target = make_target(info)
+        font_generation = info["fontGeneration"]
+        labels = accepted(op="accessibility", target=target, request={})["snapshot"]["nodes"]
+        first_label, second_label = (
+            node["start"] for node in labels
+            if node["text"] == "생년월일" and len(node["start"]["cellPath"]) == 2
+        )
+        nested = select(anchor=first_label)
+        nested_center = center(nested["bounds"][0])
+        assert select(point=nested_center)["focus"] == first_label
+        assert select(anchor=first_label, point=nested_center) == nested
+        assert query(anchor=first_label, focus=second_label)["code"] == "invalidArgument"
+        second_center = center(select(anchor=second_label)["bounds"][0])
+        assert select(anchor=first_label, point=second_center) is None
+
+    print("PASS: Native worker/session cell blocks, padding hits, merges, nested identity, and stale stamps")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--library", required=True)
+    parser.add_argument("--nested-fixture", type=Path, default=NESTED_FORM)
+    options = parser.parse_args()
+    verify(options.library, options.nested_fixture)

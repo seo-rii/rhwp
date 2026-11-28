@@ -39,6 +39,9 @@ use super::render_snapshot::{NativeRenderSnapshot, NativeRenderSnapshotLimits};
 use super::save::NativeSaveCaretPolicy;
 use super::save::{NativeSaveFormat, NativeSaveStatus, NativeSaveToken, PreparedSave};
 use super::search::{NativeReplaceAllResult, NativeSearchRequest, NativeSearchResult};
+use super::table_cell_selection::{
+    NativeTableCellMove, NativeTableCellPoint, NativeTableCellSelection, CELL_SELECTION_RESERVATION,
+};
 use super::table_object::NativeTableObject;
 use super::NativePageSize;
 use super::{
@@ -196,6 +199,19 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
         page: u32,
+    },
+    TableCellSelection {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        anchor: Option<NativeTextPosition>,
+        focus: Option<NativeTextPosition>,
+        point: Option<NativeTableCellPoint>,
+        movement: Option<NativeTableCellMove>,
+        #[serde(default)]
+        extend: bool,
+        #[serde(default)]
+        all: bool,
     },
     SystemFontFamilies {
         target: NativeRuntimeTarget,
@@ -455,6 +471,17 @@ impl NativeRuntimeCommand {
                 .checked_mul(std::mem::size_of::<
                     crate::document_core::native_interaction::NativeCellPathEntry,
                 >()),
+            Self::TableCellSelection { anchor, focus, .. } => [anchor, focus]
+                .into_iter()
+                .flatten()
+                .map(|position| position.cell_path.capacity())
+                .try_fold(0usize, usize::checked_add)
+                .and_then(|length| {
+                    length.checked_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeCellPathEntry,
+                    >())
+                })
+                .map(|bytes| bytes.max(CELL_SELECTION_RESERVATION)),
             Self::SelectionRects { selection, .. } => {
                 selection_bytes(selection).map(|input| input.max(1024 * 1024))
             }
@@ -626,6 +653,12 @@ pub enum NativeRuntimeOutput {
         page: u32,
         table: NativeTableObject,
     },
+    TableCellSelection {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        selection: Option<NativeTableCellSelection>,
+    },
     PictureObject {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -718,6 +751,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
             Self::TableObject { .. } => "TableObject",
+            Self::TableCellSelection { .. } => "TableCellSelection",
             Self::PictureObject { .. } => "PictureObject",
             Self::SystemFontFamilies { .. } => "SystemFontFamilies",
             Self::ImeContext(_) => "ImeContext",

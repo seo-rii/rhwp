@@ -1,0 +1,464 @@
+//! Read-only cell-block selection against a document revision and its page layout.
+
+use serde::{Deserialize, Serialize};
+
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeCellPathEntry, NativeInteractionBounds, NativeTextPosition,
+    NATIVE_CELL_PATH_MAX_DEPTH,
+};
+use crate::model::table::{Cell, Table};
+use crate::renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType, TableNode};
+use crate::DocumentCore;
+
+use super::accessibility::clip_box;
+use super::{NativeDocumentSession, NativeHostError};
+
+pub(crate) const CELL_SELECTION_RESERVATION: usize = 1024 * 1024;
+const MAX_PAGE_CELL_RECTS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeTableCellPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeTableCellMove {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug)]
+pub struct NativeTableCellQuery {
+    pub page: u32,
+    pub font_generation: u64,
+    pub anchor: Option<NativeTextPosition>,
+    pub focus: Option<NativeTextPosition>,
+    pub point: Option<NativeTableCellPoint>,
+    pub movement: Option<NativeTableCellMove>,
+    pub extend: bool,
+    pub all: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTableCellSelection {
+    pub anchor: NativeTextPosition,
+    pub focus: NativeTextPosition,
+    pub bounds: Vec<NativeInteractionBounds>,
+    pub row_count: u16,
+    pub column_count: u16,
+    pub selected_cell_count: usize,
+}
+
+impl NativeDocumentSession {
+    pub fn table_cell_selection(
+        &self,
+        revision: u64,
+        query: NativeTableCellQuery,
+    ) -> Result<Option<NativeTableCellSelection>, NativeHostError> {
+        self.check_revision(revision)?;
+        if self.font_generation() != query.font_generation {
+            return Err(invalid("stale font generation"));
+        }
+        let core = self.document();
+        if query.page >= core.page_count() {
+            return Err(invalid("cell selection page is outside the document"));
+        }
+        if query
+            .point
+            .is_some_and(|point| !point.x.is_finite() || !point.y.is_finite())
+            || (query.point.is_some() && (query.focus.is_some() || query.movement.is_some()))
+            || (query.all && query.movement.is_some())
+        {
+            return Err(invalid("invalid table cell selection operation"));
+        }
+
+        let anchor = query.anchor;
+        let mut focus = query.focus;
+        for position in [&anchor, &focus].into_iter().flatten() {
+            core.validate_native_text_position(position)?;
+            if position.cell_path.is_empty() {
+                return Err(invalid("cell selection requires a table cell"));
+            }
+        }
+        if let Some(point) = query.point {
+            let hit = core.with_page_tree_cached(query.page, |tree| {
+                Ok(cell_at_point(core, &tree.root, point, anchor.as_ref()))
+            })?;
+            if hit.is_none() {
+                return Ok(None);
+            }
+            focus = hit;
+        }
+
+        let mut anchor = anchor
+            .or_else(|| focus.clone())
+            .ok_or_else(|| invalid("cell selection requires a cell address or page point"))?;
+        let mut focus = focus.unwrap_or_else(|| anchor.clone());
+        if !same_table(&anchor, &focus) {
+            return Err(invalid(
+                "cell selection endpoints belong to different tables",
+            ));
+        }
+        let table = resolve_table(core, &anchor)?;
+        let mut range = CellRange::between(table, cell_index(&anchor)?, cell_index(&focus)?)?;
+        if query.all {
+            range = CellRange {
+                top: 0,
+                left: 0,
+                bottom: table.row_count,
+                right: table.col_count,
+            };
+            if let Some(first) = table.cell_index_at(0, 0) {
+                if let Some(position) = position_in_cell(core, &anchor, table, first) {
+                    anchor = position;
+                }
+            }
+            if let Some(last) = table.cell_index_at(table.row_count - 1, table.col_count - 1) {
+                if let Some(position) = position_in_cell(core, &focus, table, last) {
+                    focus = position;
+                }
+            }
+        } else {
+            if let Some(direction) = query.movement {
+                let cell = &table.cells[cell_index(&focus)?];
+                if let Some(next) = adjacent_cell(table, cell, direction) {
+                    if let Some(position) = position_in_cell(core, &focus, table, next) {
+                        focus = position;
+                    }
+                }
+                if !query.extend {
+                    anchor = focus.clone();
+                }
+                range = CellRange::between(table, cell_index(&anchor)?, cell_index(&focus)?)?;
+            }
+            range.include_merged_cells(table);
+        }
+        let bounds = core.with_page_tree_cached(query.page, |tree| {
+            let mut bounds = Vec::new();
+            walk_table_cells(&tree.root, tree.root.bbox, &mut |node, index, clip| {
+                if matches_table(node, &anchor)
+                    && table
+                        .cells
+                        .get(index)
+                        .is_some_and(|cell| range.intersects(cell))
+                {
+                    bounds.push(NativeInteractionBounds {
+                        x: clip.x,
+                        y: clip.y,
+                        width: clip.width,
+                        height: clip.height,
+                    });
+                }
+                bounds.len() < MAX_PAGE_CELL_RECTS
+            });
+            Ok(bounds)
+        })?;
+        let selected_cell_count = table
+            .cells
+            .iter()
+            .filter(|cell| range.intersects(cell))
+            .count();
+        Ok(Some(NativeTableCellSelection {
+            anchor,
+            focus,
+            bounds,
+            row_count: table.row_count,
+            column_count: table.col_count,
+            selected_cell_count,
+        }))
+    }
+}
+
+fn invalid(message: &str) -> NativeHostError {
+    NativeHostError::InvalidArgument(message.into())
+}
+
+fn resolve_table<'a>(
+    core: &'a DocumentCore,
+    position: &NativeTextPosition,
+) -> Result<&'a Table, NativeHostError> {
+    Ok(core.resolve_table_by_path(
+        position.section as usize,
+        position.paragraph as usize,
+        &legacy_cell_path(&position.cell_path),
+    )?)
+}
+
+fn cell_index(position: &NativeTextPosition) -> Result<usize, NativeHostError> {
+    position
+        .cell_path
+        .last()
+        .map(|cell| cell.cell as usize)
+        .ok_or_else(|| invalid("cell selection requires a table cell"))
+}
+
+fn same_table(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
+    match (a.cell_path.split_last(), b.cell_path.split_last()) {
+        (Some((a_leaf, a_parents)), Some((b_leaf, b_parents))) => {
+            a.section == b.section
+                && a.paragraph == b.paragraph
+                && a_parents == b_parents
+                && a_leaf.control == b_leaf.control
+        }
+        _ => false,
+    }
+}
+
+fn position_in_cell(
+    core: &DocumentCore,
+    template: &NativeTextPosition,
+    table: &Table,
+    index: usize,
+) -> Option<NativeTextPosition> {
+    let cell = table.cells.get(index)?;
+    let mut position = template.clone();
+    position.scalar_offset = 0;
+    let mut first = None;
+    for paragraph in 0..cell.paragraphs.len() {
+        let leaf = position.cell_path.last_mut()?;
+        leaf.cell = index.try_into().ok()?;
+        leaf.paragraph = paragraph.try_into().ok()?;
+        if core.check_native_interaction_support(&position).is_ok() {
+            return Some(position);
+        }
+        if first.is_none() && core.validate_native_text_position(&position).is_ok() {
+            first = Some(position.clone());
+        }
+    }
+    first
+}
+
+fn adjacent_cell(table: &Table, cell: &Cell, direction: NativeTableCellMove) -> Option<usize> {
+    let (row, column) = match direction {
+        NativeTableCellMove::Up => (cell.row.checked_sub(1)?, cell.col),
+        NativeTableCellMove::Down => (cell.row.checked_add(cell.row_span)?, cell.col),
+        NativeTableCellMove::Left => (cell.row, cell.col.checked_sub(1)?),
+        NativeTableCellMove::Right => (cell.row, cell.col.checked_add(cell.col_span)?),
+    };
+    if row >= table.row_count || column >= table.col_count {
+        return None;
+    }
+    table.cell_index_at(row, column)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellRange {
+    top: u16,
+    left: u16,
+    bottom: u16,
+    right: u16,
+}
+
+impl CellRange {
+    fn between(table: &Table, anchor: usize, focus: usize) -> Result<Self, NativeHostError> {
+        let a = table
+            .cells
+            .get(anchor)
+            .ok_or_else(|| invalid("invalid anchor cell"))?;
+        let b = table
+            .cells
+            .get(focus)
+            .ok_or_else(|| invalid("invalid focus cell"))?;
+        if a.row >= table.row_count
+            || b.row >= table.row_count
+            || a.col >= table.col_count
+            || b.col >= table.col_count
+        {
+            return Err(invalid("cell position is outside the table grid"));
+        }
+        let mut range = Self {
+            top: a.row,
+            left: a.col,
+            bottom: a.row + 1,
+            right: a.col + 1,
+        };
+        range.include(a, table);
+        range.include(b, table);
+        Ok(range)
+    }
+
+    fn include(&mut self, cell: &Cell, table: &Table) {
+        self.top = self.top.min(cell.row);
+        self.left = self.left.min(cell.col);
+        self.bottom = self
+            .bottom
+            .max(cell.row.saturating_add(cell.row_span).min(table.row_count));
+        self.right = self
+            .right
+            .max(cell.col.saturating_add(cell.col_span).min(table.col_count));
+    }
+
+    fn intersects(self, cell: &Cell) -> bool {
+        cell.row < self.bottom
+            && cell.col < self.right
+            && cell.row.saturating_add(cell.row_span) > self.top
+            && cell.col.saturating_add(cell.col_span) > self.left
+    }
+
+    fn include_merged_cells(&mut self, table: &Table) {
+        let columns = usize::from(table.col_count);
+        let mut visited = *self;
+        let mut scan = |rows: std::ops::Range<u16>, left: u16, right: u16| {
+            // Some malformed documents omit trailing grid slots. Limit the work to
+            // materialized slots and avoid scanning a claimed-but-missing grid.
+            let present_rows = table.cell_grid.len().div_ceil(columns);
+            for row in rows.take_while(|row| usize::from(*row) < present_rows) {
+                let start = usize::from(row) * columns;
+                let available = table.cell_grid.len() - start;
+                let end = usize::from(right).min(available);
+                if usize::from(left) < end {
+                    for index in table.cell_grid[start + usize::from(left)..start + end]
+                        .iter()
+                        .flatten()
+                    {
+                        if let Some(cell) = table.cells.get(*index) {
+                            self.include(cell, table);
+                        }
+                    }
+                }
+            }
+            *self
+        };
+        let mut next = scan(visited.top..visited.bottom, visited.left, visited.right);
+        while next != visited {
+            // Each added strip belongs to the new rectangle and excludes the
+            // previously visited rectangle, even when another merge grows it.
+            scan(next.top..visited.top, next.left, next.right);
+            scan(visited.bottom..next.bottom, next.left, next.right);
+            scan(visited.top..visited.bottom, next.left, visited.left);
+            let expanded = scan(visited.top..visited.bottom, visited.right, next.right);
+            visited = next;
+            next = expanded;
+        }
+    }
+}
+
+fn matches_table(node: &TableNode, position: &NativeTextPosition) -> bool {
+    let Some((leaf, parents)) = position.cell_path.split_last() else {
+        return false;
+    };
+    if node.section_index != Some(position.section as usize)
+        || node.control_index != Some(leaf.control as usize)
+    {
+        return false;
+    }
+    match &node.cell_context {
+        None => parents.is_empty() && node.para_index == Some(position.paragraph as usize),
+        Some(context) => {
+            !context.in_textbox
+                && context.parent_para_index == position.paragraph as usize
+                && context.path.len() == parents.len()
+                && context.path.iter().zip(parents).all(|(a, b)| {
+                    a.control_index == b.control as usize
+                        && a.cell_index == b.cell as usize
+                        && a.cell_para_index == b.paragraph as usize
+                })
+        }
+    }
+}
+
+fn table_position(node: &TableNode, index: usize) -> Option<NativeTextPosition> {
+    let mut position = NativeTextPosition {
+        section: node.section_index?.try_into().ok()?,
+        paragraph: node.para_index?.try_into().ok()?,
+        scalar_offset: 0,
+        cell_path: Vec::new(),
+    };
+    if let Some(context) = &node.cell_context {
+        if context.in_textbox || context.path.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
+            return None;
+        }
+        position.paragraph = context.parent_para_index.try_into().ok()?;
+        for entry in &context.path {
+            position.cell_path.push(NativeCellPathEntry {
+                control: entry.control_index.try_into().ok()?,
+                cell: entry.cell_index.try_into().ok()?,
+                paragraph: entry.cell_para_index.try_into().ok()?,
+            });
+        }
+    }
+    position.cell_path.push(NativeCellPathEntry {
+        control: node.control_index?.try_into().ok()?,
+        cell: index.try_into().ok()?,
+        paragraph: 0,
+    });
+    Some(position)
+}
+
+fn cell_at_point(
+    core: &DocumentCore,
+    root: &RenderNode,
+    point: NativeTableCellPoint,
+    anchor: Option<&NativeTextPosition>,
+) -> Option<NativeTextPosition> {
+    let mut hit: Option<NativeTextPosition> = None;
+    walk_table_cells(root, root.bbox, &mut |node, index, clip| {
+        if point.x >= clip.x
+            && point.y >= clip.y
+            && point.x < clip.x + clip.width
+            && point.y < clip.y + clip.height
+            && anchor.is_none_or(|position| matches_table(node, position))
+        {
+            if let Some(address) = table_position(node, index) {
+                if hit
+                    .as_ref()
+                    .is_none_or(|current| address.cell_path.len() > current.cell_path.len())
+                {
+                    if let Ok(table) = resolve_table(core, &address) {
+                        if let Some(position) = position_in_cell(core, &address, table, index) {
+                            hit = Some(position);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    });
+    hit
+}
+
+fn walk_table_cells(
+    node: &RenderNode,
+    clip: BoundingBox,
+    visitor: &mut impl FnMut(&TableNode, usize, BoundingBox) -> bool,
+) -> bool {
+    use RenderNodeType as Node;
+    if !node.visible || node.editor_only || node.node_type.is_page_area() {
+        return true;
+    }
+    let clip = match &node.node_type {
+        Node::FootnoteArea | Node::TextBox => return true,
+        Node::Body {
+            clip_rect: Some(body),
+        } => clip_box(*body, clip),
+        Node::TableCell(cell) if cell.clip => clip_box(node.bbox, clip),
+        _ => Some(clip),
+    };
+    let Some(clip) = clip else { return true };
+    if let Node::Table(table) = &node.node_type {
+        for child in node.children.iter().rev() {
+            if !child.visible || child.editor_only {
+                continue;
+            }
+            if let Node::TableCell(cell) = &child.node_type {
+                if let (Some(index), Some(bounds)) =
+                    (cell.model_cell_index, clip_box(child.bbox, clip))
+                {
+                    if !visitor(table, index as usize, bounds) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    node.children
+        .iter()
+        .rev()
+        .all(|child| walk_table_cells(child, clip, visitor))
+}
