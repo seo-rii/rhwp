@@ -55,6 +55,15 @@ function Find-RhwpViewportPoint($window) {
     }
 }
 
+function Find-NextPageMenuItem($window) {
+    $automation = [System.Windows.Automation.AutomationElement]
+    $name = [System.Windows.Automation.PropertyCondition]::new($automation::NameProperty, '다음 쪽')
+    $kind = [System.Windows.Automation.PropertyCondition]::new($automation::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::MenuItem)
+    $condition = [System.Windows.Automation.AndCondition]::new($name, $kind)
+    return $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+}
+
 function Find-VisibleNestedParagraph($window, [string] $label) {
     $canvas = Find-RhwpId $window 'DocumentCanvas'
     if (-not $canvas) { return }
@@ -157,6 +166,28 @@ try {
     } 12
     $result.wheel.after = (Read-RhwpPosition $window).Name
     $result.wheel.wheelNotches = $wheel
+
+    $result.lastCheck = 'native View menu advances to the next page'
+    $pageBeforeMenu = (Read-RhwpPosition $window).Page
+    $viewBounds = (Find-RhwpId $window 'ViewMenu').Current.BoundingRectangle
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::Click([int]($viewBounds.Left + $viewBounds.Width / 2),
+        [int]($viewBounds.Top + $viewBounds.Height / 2), $app.Id)
+    $window = Wait-RhwpState $app 'View menu shows next page' {
+        param($w)
+        $next = Find-NextPageMenuItem $w
+        return $next -and $next.Current.IsEnabled -and -not $next.Current.IsOffscreen
+    } 10
+    $next = Find-NextPageMenuItem $window
+    $invoke = $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $invoke.Invoke()
+    $window = Wait-RhwpState $app $result.lastCheck {
+        param($w)
+        $position = Read-RhwpPosition $w
+        return $position -and $position.Page -eq ($pageBeforeMenu + 1)
+    } 12
+    $result.wheel.afterNextPageMenu = (Read-RhwpPosition $window).Name
+
     $closed = Stop-RhwpProbe $app
     $app = $null
     if (-not $closed) { throw 'Multipage document did not close cleanly after the wheel probe.' }
