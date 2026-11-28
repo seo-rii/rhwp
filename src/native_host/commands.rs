@@ -26,8 +26,9 @@ use crate::model::{
 };
 
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::header_footer_edit::NativeHeaderFooterTextEdit;
 use super::page_setup::{NativePageColumnSettings, NativePageSetupSettings};
-use super::picture_object::NativePictureObjectAddress;
+use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
@@ -401,6 +402,12 @@ pub enum NativeEditCommand {
         section: u32,
         columns: NativePageColumnSettings,
     },
+    SetHeaderFooterText {
+        section: u32,
+        is_header: bool,
+        apply_to: u8,
+        paragraphs: Vec<NativeHeaderFooterTextEdit>,
+    },
     SetTableObjectProperties {
         table: NativeTableObjectAddress,
         properties: NativeTableObjectPropertyChanges,
@@ -412,6 +419,13 @@ pub enum NativeEditCommand {
         table: NativeTableObjectAddress,
         width: Option<u32>,
         height: Option<u32>,
+    },
+    UpdatePictureObject {
+        picture: NativePictureObjectAddress,
+        width: Option<u32>,
+        height: Option<u32>,
+        placement: Option<NativePicturePlacement>,
+        caption_text: Option<String>,
     },
 }
 
@@ -533,12 +547,38 @@ impl NativeEditor {
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }
+            NativeEditCommand::UpdatePictureObject {
+                picture,
+                width,
+                height,
+                placement,
+                caption_text,
+            } => self.update_picture_object(
+                expected_revision,
+                picture,
+                width,
+                height,
+                placement,
+                caption_text,
+            )?,
             NativeEditCommand::InsertLayoutBreak { column } => {
                 self.insert_layout_break(expected_revision, column)?
             }
             NativeEditCommand::SetPageColumns { section, columns } => {
                 self.set_page_columns(expected_revision, section, columns)?
             }
+            NativeEditCommand::SetHeaderFooterText {
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            } => self.set_header_footer_text(
+                expected_revision,
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            )?,
             NativeEditCommand::SetTableObjectProperties { table, properties } => {
                 self.set_table_object_properties(expected_revision, table, properties)?
             }

@@ -130,7 +130,8 @@ def selection_formatting(library):
         assert empty["formatting"]["bold"]["kind"] == "uniform", empty
         assert empty["formatting"]["fontSize"]["kind"] == "uniform", empty
         unchanged = {name: empty["formatting"][name]
-                     for name in ("fontNames", "textColor", "italic", "underline", "strikethrough", "shadeColor")}
+                     for name in ("fontNames", "textColor", "italic", "underline", "strikethrough", "shadeColor",
+                                  "paragraphStyleName", "metrics")}
         assert accepted(op="info")["info"] == before
         composing = accepted(op="beginComposition", target=target)["outcome"]
         assert send(**query)["code"] == "invalidArgument"

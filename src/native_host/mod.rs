@@ -20,6 +20,7 @@ pub mod gpu_metal;
     all(feature = "native-skia-d3d", target_os = "windows"),
 ))]
 pub(crate) mod gpu_tiles;
+pub mod header_footer_edit;
 #[cfg(feature = "native-skia")]
 mod live_pdf;
 mod object_deletion;

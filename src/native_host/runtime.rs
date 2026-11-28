@@ -32,9 +32,12 @@ use super::commands::{
 };
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::header_footer_edit::NativeHeaderFooter;
 use super::page_setup::NativePageSetup;
 use super::paragraph_style::NativeParagraphStyles;
-use super::picture_object::{NativePictureObject, NativePictureObjectAddress, MAX_PICTURE_BYTES};
+use super::picture_object::{
+    NativeDrawingObject, NativePictureObject, NativePictureObjectAddress, MAX_PICTURE_BYTES,
+};
 use super::render_snapshot::{NativeRenderSnapshot, NativeRenderSnapshotLimits};
 use super::save::NativeSaveCaretPolicy;
 use super::save::{NativeSaveFormat, NativeSaveStatus, NativeSaveToken, PreparedSave};
@@ -176,6 +179,8 @@ pub enum NativeRuntimeCommand {
         page: u32,
         x: f64,
         y: f64,
+        #[serde(default)]
+        include_shapes: bool,
     },
     PictureObject {
         target: NativeRuntimeTarget,
@@ -190,6 +195,11 @@ pub enum NativeRuntimeCommand {
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+    },
+    HeaderFooter {
+        target: NativeRuntimeTarget,
+        page: u32,
+        is_header: bool,
     },
     PageSetup {
         target: NativeRuntimeTarget,
@@ -665,6 +675,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         paragraph_styles: NativeParagraphStyles,
     },
+    HeaderFooter {
+        target: NativeRuntimeTarget,
+        header_footer: NativeHeaderFooter,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
@@ -686,6 +700,7 @@ pub enum NativeRuntimeOutput {
         font_generation: u64,
         page: u32,
         picture: Option<NativePictureObject>,
+        shape: Option<NativeDrawingObject>,
     },
     SystemFontFamilies {
         target: NativeRuntimeTarget,
@@ -772,6 +787,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
+            Self::HeaderFooter { .. } => "HeaderFooter",
             Self::TableObject { .. } => "TableObject",
             Self::TableCellSelection { .. } => "TableCellSelection",
             Self::PictureObject { .. } => "PictureObject",

@@ -155,15 +155,35 @@ fn execute(
                 .insert_picture(target.revision, &bytes)
                 .map(O::Edited)
         }
-        C::PictureObjectAt { target, page, x, y } => {
+        C::PictureObjectAt {
+            target,
+            page,
+            x,
+            y,
+            include_shapes,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             let session = doc.session();
+            use crate::native_host::picture_object::DrawingObjectHit;
+            let (picture, shape) = if include_shapes {
+                match session.drawing_object_at(target.revision, page, x, y)? {
+                    Some(DrawingObjectHit::Picture(picture)) => (Some(picture), None),
+                    Some(DrawingObjectHit::Shape(shape)) => (None, Some(shape)),
+                    None => (None, None),
+                }
+            } else {
+                (
+                    session.picture_object_at(target.revision, page, x, y)?,
+                    None,
+                )
+            };
             Ok(O::PictureObject {
                 target,
                 font_generation: session.font_generation(),
                 page,
-                picture: session.picture_object_at(target.revision, page, x, y)?,
+                picture,
+                shape,
             })
         }
         C::PictureObject {
@@ -179,6 +199,7 @@ fn execute(
                 font_generation: session.font_generation(),
                 page,
                 picture: session.picture_object(target.revision, page, address)?,
+                shape: None,
             })
         }
         C::SelectionFormatting {
@@ -208,6 +229,21 @@ fn execute(
                 target,
                 selection,
                 paragraph_styles,
+            })
+        }
+        C::HeaderFooter {
+            target,
+            page,
+            is_header,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let header_footer = doc
+                .session()
+                .header_footer(target.revision, page, is_header)?;
+            Ok(O::HeaderFooter {
+                target,
+                header_footer,
             })
         }
         C::PageSetup {

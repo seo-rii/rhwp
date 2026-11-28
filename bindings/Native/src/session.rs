@@ -679,6 +679,12 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::PageSetup { target, page_setup } => {
                 json!({"ok":true,"kind":"pageSetup","target":target,"pageSetup":page_setup})
             }
+            NativeRuntimeOutput::HeaderFooter {
+                target,
+                header_footer,
+            } => {
+                json!({"ok":true,"kind":"headerFooter","target":target,"headerFooter":header_footer})
+            }
             NativeRuntimeOutput::TableObject {
                 target,
                 font_generation,
@@ -702,9 +708,10 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 font_generation,
                 page,
                 picture,
+                shape,
             } => {
                 json!({"ok":true,"kind":"pictureObject","target":target,
-                    "fontGeneration":font_generation,"page":page,"picture":picture})
+                    "fontGeneration":font_generation,"page":page,"picture":picture,"shape":shape})
             }
             NativeRuntimeOutput::SystemFontFamilies { target, families } => {
                 json!({"ok":true,"kind":"systemFontFamilies","target":target,"families":families})
@@ -976,6 +983,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
         capabilities["pageLayoutCommands"] = true.into();
+        capabilities["headerFooterEdit"] = true.into();
         capabilities["insertEquation"] = true.into();
         capabilities["maxEquationScriptBytes"] = MAX_EQUATION_SCRIPT_BYTES.into();
         capabilities["minEquationFontSize"] = MIN_EQUATION_FONT_SIZE.into();
@@ -998,6 +1006,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();
         capabilities["pictureObjectProperties"] = true.into();
+        capabilities["drawingObjectSelection"] = true.into();
+        capabilities["picturePlacement"] = true.into();
         capabilities["cellPictureObjectProperties"] = true.into();
         capabilities["maxPictureObjectSize"] = MAX_PICTURE_SIZE.into();
         Ok(capabilities)
