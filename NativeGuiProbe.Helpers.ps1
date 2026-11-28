@@ -143,6 +143,7 @@ public static class RhwpAcceptanceInput
         finally { Send(new[] { MouseButton(4) }); }
     }
 
+    public static void Wheel(int x, int y, int process, int delta)
     {
         MovePointer(x, y, process);
         Send(new[] { new Input { Data = new InputData { Mouse = new MouseInput {
