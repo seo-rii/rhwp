@@ -279,6 +279,24 @@ try {
         Compare-Viewport "cycle $cycle restored" $before $after
     }
 
+    $before = Scroll-ToBlankPage
+    Send-RhwpKeys $app @(0x11, 0x46)
+    $null = Wait-RhwpState $app 'Ctrl+F opens and focuses document search' {
+        param($w)
+        $query = Find-RhwpId $w 'SearchQuery'
+        $query -and -not $query.Current.IsOffscreen -and (Test-RhwpFocus $app 'SearchQuery')
+    } 10
+    $after = Wait-Viewport 'document search open without a query' { param($v) $true }
+    Compare-Viewport 'Ctrl+F opened document search' $before $after
+    Send-RhwpKeys $app @(0x1B)
+    $null = Wait-RhwpState $app 'Escape closes document search and returns editing focus' {
+        param($w)
+        $query = Find-RhwpId $w 'SearchQuery'
+        (-not $query -or $query.Current.IsOffscreen) -and (Test-RhwpFocus $app 'DirectEditorInput')
+    } 10
+    $after = Wait-Viewport 'document search closed without a query' { param($v) $true }
+    Compare-Viewport 'Escape closed document search' $before $after
+
     $proof.beforeCaretFollow = Scroll-ToBlankPage
     if ((Read-FocusId) -cne 'DirectEditorInput') {
         $proof.failures.Add('The document editor did not regain keyboard focus.')
