@@ -10,12 +10,13 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 46fe6bac7eb57cc8a876eda539cdbcfa5f4619f3
-  RHWP_APP_TREE: 118b7a657f4ffa48248a33edcf78baddd44cbfe1
+  RHWP_APP_SOURCE: 1ebf9fe9d92b3283c8702139a77069cedf3ecab5
+  RHWP_APP_TREE: 70abfc1768b2cc5e8df9fac4679d5a1599fd6166
   RHWP_SKIA_SOURCE: c21b4d672441ab13516ff0f92783017ae3b1c6c2
   RHWP_SKIA_TREE: ccedd9c924cbbd18f9e574821011eec765f56d22
   RHWP_SKIA_SHA256: 9324f4931a0be32aa3ce84a9a1b1c80c9bf2dc9e1b49a08197c5588f62df2be4
   RHWP_SKIA_RUN: '46151159805'
+  RHWP_INPUT_BASELINE_SOURCE: c34f486e994d5807ba75fa219588f421f14bdc02
   RHWP_INPUT_BASELINE_EXE: c030d6fa9bb8268c4f56f7f821ae1daad43180714cbc0d64d8fe45ea3e7e0c53
 
 jobs:
@@ -121,7 +122,7 @@ jobs:
           $baseline = './input-baseline/Rhwp.WinUI.exe'
           $candidate = './rhwp-winui-native-x64/Rhwp.WinUI.exe'
           $knownBuild = Get-Content './input-baseline/build-receipt.json' -Raw | ConvertFrom-Json
-          if ($knownBuild.sourceRevision -ne 'c34f486e994d5807ba75fa219588f421f14bdc02' -or
+          if ($knownBuild.sourceRevision -ne $env:RHWP_INPUT_BASELINE_SOURCE -or
               (Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ne $env:RHWP_INPUT_BASELINE_EXE) {
               throw 'The fixed previous executable did not match its provenance and SHA256.'
           }
@@ -135,7 +136,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-two-sheet-paint.hwpx'
           & './build-tools/New-TwoPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture
+          $candidateSource = $env:RHWP_APP_SOURCE
           foreach ($build in @('input-baseline', 'rhwp-winui-native-x64')) {
+              $env:RHWP_APP_SOURCE = if ($build -eq 'input-baseline') { $env:RHWP_INPUT_BASELINE_SOURCE } else { $candidateSource }
               powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeKeyPaint.ps1' `
                 -AppPath "./$build/Rhwp.WinUI.exe" -Evidence "./evidence/two-sheet-key-paint-$build.json" `
                 -Trials 2 -TwoPageFixture $fixture
@@ -152,12 +155,21 @@ jobs:
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-KoreanIme.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
             -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
-            -Evidence './evidence/gui-korean-ime.json' -ProvisionRunnerKorean -MeasureCommitLatency
+            -Evidence './evidence/gui-korean-ime.json' -ProvisionRunnerKorean -MeasureCommitLatency -VerifyStableToolbar
           if ($LASTEXITCODE -eq 2) {
               'Korean IME verification was blocked by the hosted Windows profile or OS reference.' >> $env:GITHUB_STEP_SUMMARY
           } elseif ($LASTEXITCODE -ne 0) {
               throw 'Korean IME editor input or settings restoration failed.'
           }
+
+      - name: Compare working set after opening the same document
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          & './build-tools/Measure-WinUI-Footprint.ps1' `
+            -Baseline './input-baseline/Rhwp.WinUI.exe' -Candidate './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -OutputPath './evidence/footprint.json'
 
       - name: Preserve the Windows verification receipt and screenshots
         if: always()

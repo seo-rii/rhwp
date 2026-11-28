@@ -16,7 +16,7 @@ $rounds = @(
     @{ Name = 'baseline-second'; Family = 'baseline'; Path = $Baseline }
 )
 $comparison = [ordered] @{
-    baselineSource = '72b551a2d704b719ab9e26f10fedc526fcf97eb1'
+    baselineSource = $env:RHWP_INPUT_BASELINE_SOURCE
     candidateSource = $env:RHWP_APP_SOURCE
     trialsPerRound = 4
     results = @()
