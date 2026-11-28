@@ -21,7 +21,19 @@ public sealed partial class DocumentEditor
     private async void OnSaveClicked(object sender, RoutedEventArgs args) => await SaveDocumentAsync(saveAs: false);
     private async void OnSaveCopyClicked(object sender, RoutedEventArgs args) => await SaveDocumentAsync(saveAs: true);
 
-    private async Task<bool> SaveDocumentAsync(bool saveAs)
+    private async void OnSaveAsFormatClicked(object sender, RoutedEventArgs args)
+    {
+        DocumentFormat? format = (sender as MenuFlyoutItem)?.Tag switch
+        {
+            "hwp" => DocumentFormat.Hwp,
+            "hwpx" => DocumentFormat.Hwpx,
+            _ => null,
+        };
+        if (format is not null)
+            await SaveDocumentAsync(saveAs: true, explicitFormat: format);
+    }
+
+    private async Task<bool> SaveDocumentAsync(bool saveAs, DocumentFormat? explicitFormat = null)
     {
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || SaveTarget is not DocumentTarget target)
@@ -38,11 +50,14 @@ public sealed partial class DocumentEditor
         RefreshButtons();
         try
         {
-            string? path = replaceOriginal ? current!.Path : await PickSavePathAsync(current?.Format);
+            string? path = replaceOriginal ? current!.Path : await PickSavePathAsync(current?.Format, explicitFormat);
             if (path is null)
                 return false;
             DocumentFormat format = (replaceOriginal ? current!.Format : DocumentFileLocation.FormatForPath(path))
                 ?? throw new IOException("파일 이름에 .hwp 또는 .hwpx 확장자를 지정하세요.");
+            if (explicitFormat is { } requested && format != requested)
+                throw new IOException($"파일 이름에 {SaveExtension(requested)} 확장자를 지정하세요.");
+
             StatusText.Text = "저장 중…";
             PreparedDocumentSave prepared = await worker.PrepareSaveAsync(target, format, CancellationToken.None);
             PublishedDocumentCopy? saved = await DocumentSaveCopy.PublishAsync(worker, prepared,
@@ -111,32 +126,34 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private async Task<string?> PickSavePathAsync(DocumentFormat? currentFormat)
+    private async Task<string?> PickSavePathAsync(DocumentFormat? currentFormat, DocumentFormat? explicitFormat)
     {
+        DocumentFormat preferred = explicitFormat ?? currentFormat ?? DocumentFormat.Hwpx;
         var picker = new FileSavePicker(AppWindow.Id)
         {
             SuggestedFileName = fileName is null || (saveLocation is null && fileName == UntitledDocumentName)
                 ? UntitledDocumentName
                 : Path.GetFileNameWithoutExtension(fileName) + " - 사본",
-            DefaultFileExtension = currentFormat == DocumentFormat.Hwp ? ".hwp" : ".hwpx",
+            DefaultFileExtension = SaveExtension(preferred),
             ShowOverwritePrompt = false,
         };
-        if (currentFormat == DocumentFormat.Hwp)
-        {
-            picker.FileTypeChoices.Add("한글 문서 (HWP)", new List<string> { ".hwp" });
-            picker.FileTypeChoices.Add("한글 문서 (HWPX)", new List<string> { ".hwpx" });
-        }
-        else
-        {
-            picker.FileTypeChoices.Add("한글 문서 (HWPX)", new List<string> { ".hwpx" });
-            picker.FileTypeChoices.Add("한글 문서 (HWP)", new List<string> { ".hwp" });
-        }
+        AddChoice(preferred);
+        if (explicitFormat is null)
+            AddChoice(preferred == DocumentFormat.Hwp ? DocumentFormat.Hwpx : DocumentFormat.Hwp);
 
         string? path = (await picker.PickSaveFileAsync())?.Path;
         if (path is not null && File.Exists(path))
             throw new DocumentFileConflictException(path);
         return path;
+
+        void AddChoice(DocumentFormat format)
+        {
+            string label = format == DocumentFormat.Hwp ? "한글 문서 (HWP)" : "한글 문서 (HWPX)";
+            picker.FileTypeChoices.Add(label, new List<string> { SaveExtension(format) });
+        }
     }
+
+    private static string SaveExtension(DocumentFormat format) => format == DocumentFormat.Hwp ? ".hwp" : ".hwpx";
 
     private async Task<bool> ApproveSaveLossAsync(SaveLossReport report)
     {

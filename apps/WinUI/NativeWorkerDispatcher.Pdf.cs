@@ -4,8 +4,13 @@ namespace Rhwp.WinUI;
 
 internal sealed partial class NativeWorkerDispatcher
 {
-    public Task<LivePdfLimits?> GetLivePdfLimitsAsync(CancellationToken cancellation) =>
-        Dispatch(_ => ReadLivePdfLimits(), cancellation);
+    public Task<(LivePdfLimits? Pdf, int? MarkupBytes)> GetDocumentExportCapabilitiesAsync(CancellationToken cancellation) =>
+        Dispatch(_ =>
+        {
+            using var response = ReadSuccess(RhwpNative.SessionCapabilities());
+            JsonElement capabilities = response.RootElement;
+            return (LivePdfContract.Limits(capabilities), ReadDocumentMarkupLimit(capabilities));
+        }, cancellation);
 
     public Task<byte[]> ExportPagePdfAsync(PageInfo page, int maxOutputBytes, CancellationToken cancellation) =>
         Dispatch(token => ExportPagePdf(page, maxOutputBytes, token), cancellation);

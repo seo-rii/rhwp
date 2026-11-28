@@ -64,11 +64,29 @@
                     <MenuFlyoutItem Text="다른 이름으로 저장" Icon="Copy" Click="OnSaveCopyClicked"
                                     IsEnabled="{x:Bind SaveCopyButton.IsEnabled, Mode=OneWay}"
                                     KeyboardAcceleratorTextOverride="Ctrl+Shift+S" />
+                    <MenuFlyoutSubItem Text="한글 형식으로 저장" IsEnabled="{x:Bind SaveCopyButton.IsEnabled, Mode=OneWay}">
+                        <MenuFlyoutItem Text="HWP 형식으로 저장…" Tag="hwp" Click="OnSaveAsFormatClicked"
+                                        AutomationProperties.AutomationId="SaveAsHwp" />
+                        <MenuFlyoutItem Text="HWPX 형식으로 저장…" Tag="hwpx" Click="OnSaveAsFormatClicked"
+                                        AutomationProperties.AutomationId="SaveAsHwpx" />
+                    </MenuFlyoutSubItem>
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="PDF로 저장…" Icon="Save" IsEnabled="False"
+                                    Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
+                    <MenuFlyoutItem x:Name="ExportWordDocumentMenuItem" Text="Word 호환 문서(.doc)로 내보내기…"
+                                    Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
+                                    AutomationProperties.AutomationId="ExportWordDocument"
+                                    AutomationProperties.HelpText="HTML 기반 Word 호환 형식입니다." />
+                    <MenuFlyoutItem x:Name="ExportHtmlDocumentMenuItem" Text="HTML로 내보내기…"
+                                    Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
+                                    AutomationProperties.AutomationId="ExportHtmlDocument" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="편집 용지…" Click="OnPageSetupClicked" KeyboardAcceleratorTextOverride="F7"
+                                    IsEnabled="{x:Bind PageSetupMenuItem.IsEnabled, Mode=OneWay}"
+                                    AutomationProperties.AutomationId="FilePageSetup" />
                     <MenuFlyoutItem Text="{x:Bind ExportPdfButton.Label, Mode=OneWay}" Icon="View"
                                     IsEnabled="{x:Bind ExportPdfButton.IsEnabled, Mode=OneWay}"
                                     Click="OnExportPdfClicked" />
-                    <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="PDF로 저장…" Icon="Save" IsEnabled="False"
-                                    Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
                     <MenuFlyoutItem x:Name="PrintPreviewMenuItem" Text="인쇄 미리보기" Icon="Preview" IsEnabled="False"
                                     Click="OnPrintClicked" AutomationProperties.AutomationId="PrintPreviewMenu" />
                     <MenuFlyoutItem x:Name="PrintMenuItem" Text="인쇄…" Icon="Print" IsEnabled="False"

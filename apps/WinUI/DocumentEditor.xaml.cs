@@ -400,7 +400,7 @@ public sealed partial class DocumentEditor : UserControl
         {
             capabilitiesStarted = true;
             _ = LoadTitleBarLogoAsync();
-            _ = LoadPdfCapabilityAsync();
+            _ = LoadDocumentExportCapabilitiesAsync();
             _ = LoadInsertCapabilitiesAsync();
             _ = LoadTableToolbarAsync();
             _ = LoadPageSetupCapabilityAsync();
@@ -444,6 +444,7 @@ public sealed partial class DocumentEditor : UserControl
         SaveButton.IsEnabled = available && SaveTarget is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
         RefreshPdfActions(available);
+        RefreshMarkupExportActions(available);
         RefreshPrintAction(available);
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
@@ -536,6 +537,7 @@ public sealed partial class DocumentEditor : UserControl
             documentRequest?.Cancel();
             printCancellation?.Cancel();
             pdfCancellation?.Cancel();
+            markupExport?.Operation.Cancel();
             ClearPage();
             RefreshButtons();
             StatusText.Text = "닫는 중…";
