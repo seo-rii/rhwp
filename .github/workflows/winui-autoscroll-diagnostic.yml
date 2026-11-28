@@ -1,8 +1,8 @@
-name: Diagnose the exact WinUI drag autoscroll preflight
+name: Verify physical drag autoscroll on the final WinUI package
 
 on:
   push:
-    branches: [task/8701-winui-viewport-activation-proof]
+    branches: [task/8701-winui-autoscroll-diagnostic]
     paths:
       - Verify-WinUI-DragAutoscroll.ps1
       - .github/workflows/winui-autoscroll-diagnostic.yml
@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 env:
-  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
+  RHWP_APP_SOURCE: 9ac3e7c4a2d8ff20ba901b2269c12a491962ac94
+  RHWP_APP_SHA256: C639C6242B98120085FF1F010525D8EAAEC5925FFFC0F7718EB8DAD99795E29A
 
 jobs:
   proof:
@@ -37,27 +38,27 @@ jobs:
             /samples/hwpx/blank_hwpx.hwpx
             /samples/hwpx/basic-table-01.hwpx
           path: source
-      - name: Download the preflight editor under diagnosis
+      - name: Download the final WinUI package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46161174611'
-          artifact-ids: '15269537565'
+          run-id: '46164838915'
+          artifact-ids: '15270714471'
           path: app
       - name: Measure the real drag position, capture, and selection
         shell: pwsh
         run: |
           $exe = './app/Rhwp.WinUI.exe'
-          if ((Get-FileHash -LiteralPath $exe).Hash -cne '846FD96A9991A73F48A5CCAEB68250AC9AAB55C8A66E2546026D68D7CE8007E6') {
-            throw 'The executable does not match the exact preflight run.'
+          if ((Get-FileHash -LiteralPath $exe).Hash -cne $env:RHWP_APP_SHA256) {
+            throw 'The executable does not match the final WinUI package.'
           }
           powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-DragAutoscroll.ps1' `
             -AppPath $exe -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' `
             -TableFixture './source/samples/hwpx/basic-table-01.hwpx' -Evidence './evidence/autoscroll.json'
           $probeExit = $LASTEXITCODE
           if (Test-Path './evidence/autoscroll.json') { Get-Content './evidence/autoscroll.json' }
-          if ($probeExit -ne 0) { throw 'The physical drag probe failed against the preflight build.' }
+          if ($probeExit -ne 0) { throw 'The physical drag probe failed against the final WinUI package.' }
       - name: Preserve drag offset and capture evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
