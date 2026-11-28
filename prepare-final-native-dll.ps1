@@ -77,4 +77,10 @@ foreach ($capability in @('tableCellSelection', 'createTableInCell', 'insertPict
     if ($receipt.nativeCapabilities[$capability] -ne $true) { throw "Missing Native editor capability: $capability." }
 }
 
+if ($env:RHWP_OBJECT_NATIVE -ceq 'true') {
+    foreach ($capability in @('tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor')) {
+        if ($receipt.nativeCapabilities[$capability] -ne $true) { throw "Missing Native object capability: $capability." }
+    }
+}
+
 "RHWP_VERIFIED_NATIVE_DLL=$dll" >> $env:GITHUB_ENV

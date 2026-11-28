@@ -27,16 +27,24 @@ try {
     $staleLayout = $first.SelectSingleNode('hp:linesegarray', $namespaces)
     [void]$first.RemoveChild($staleLayout)
 
-    $second = $first.CloneNode($false)
-    $second.SetAttribute('pageBreak', '1')
-    $second.SetAttribute('id', '3121190099')
-    $run = $section.CreateElement('hp', 'run', $paragraphNamespace)
-    $run.SetAttribute('charPrIDRef', '0')
-    $text = $section.CreateElement('hp', 't', $paragraphNamespace)
-    $text.InnerText = 'SECOND PAGE DISTINCT CONTENT 731'
-    [void]$run.AppendChild($text)
-    [void]$second.AppendChild($run)
-    [void]$root.AppendChild($second)
+    function Add-PdfMarker([string] $label, [uint32] $id, [string] $pageBreak) {
+        $paragraph = $first.CloneNode($false)
+        $paragraph.SetAttribute('pageBreak', $pageBreak)
+        $paragraph.SetAttribute('id', $id.ToString())
+        $run = $section.CreateElement('hp', 'run', $paragraphNamespace)
+        $run.SetAttribute('charPrIDRef', '0')
+        $text = $section.CreateElement('hp', 't', $paragraphNamespace)
+        $text.InnerText = $label
+        [void]$run.AppendChild($text)
+        [void]$paragraph.AppendChild($run)
+        [void]$root.AppendChild($paragraph)
+    }
+
+    Add-PdfMarker 'PAGE ONE MARKER 315' 3121190098 '0'
+    Add-PdfMarker 'FIRST PAGE DOCUMENT INK' 3121190099 '0'
+    Add-PdfMarker 'SECOND PAGE DISTINCT CONTENT 731' 3121190100 '1'
+    Add-PdfMarker 'PAGE TWO MARKER 502' 3121190101 '0'
+    Add-PdfMarker 'SECOND PAGE DOCUMENT INK' 3121190102 '0'
 
     $entry.Delete()
     $replacement = $document.CreateEntry('Contents/section0.xml')
