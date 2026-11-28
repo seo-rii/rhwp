@@ -7,7 +7,9 @@ param(
     [string] $Fixture,
 
     [Parameter(Mandatory)]
-    [string] $Evidence
+    [string] $Evidence,
+
+    [switch] $VerifyFormatting
 )
 
 $ErrorActionPreference = 'Stop'
@@ -135,7 +137,7 @@ function Test-RangeProtected([string] $status) {
     return $status -match 'protect|read.?only|lock' -or $status.Contains($koreanProtected)
 }
 
-function Find-BodyParagraphPoint($window) {
+function Find-BodyParagraphPoint($window, [string] $token = '') {
     $canvas = Find-AutomationId $window 'DocumentCanvas'
     if (-not $canvas) { return }
     $class = [System.Windows.Automation.AutomationElement]::ClassNameProperty
@@ -144,7 +146,8 @@ function Find-BodyParagraphPoint($window) {
     foreach ($candidate in $canvas.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
         $bounds = $candidate.Current.BoundingRectangle
         if ($candidate.Current.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -lt 4 -or
-            $bounds.Height -lt 4 -or -not $candidate.Current.Name) {
+            $bounds.Height -lt 4 -or -not $candidate.Current.Name -or
+            ($token -and -not $candidate.Current.Name.Contains($token))) {
             continue
         }
         $insideCell = $false
@@ -325,9 +328,11 @@ public static class RhwpSmokeKeyboard
 
     private static Input Key(ushort key, uint flags)
     {
-        ushort scan = (ushort)MapVirtualKey(key, 0);
+        uint mapped = MapVirtualKey(key, 4);
+        ushort scan = (ushort)(mapped & 0xFF);
+        uint extended = (mapped & 0xFF00) == 0xE000 ? 1u : 0u;
         if (scan == 0) throw new InvalidOperationException("No scan code for virtual key " + key);
-        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput { Scan = scan, Flags = flags | 8 } } };
+        return new Input { Type = 1, Data = new InputData { Keyboard = new KeyboardInput { Scan = scan, Flags = flags | 8 | extended } } };
     }
 
     private static void Send(Input[] events)
@@ -358,6 +363,12 @@ public static class RhwpSmokeKeyboard
 '@
     try { Confirm-RunnerKeyboard }
     catch { $result.runnerKeyboardControlError = $_.Exception.Message }
+
+    if ($VerifyFormatting) {
+        . (Join-Path $PSScriptRoot 'verify-native-formatting.ps1')
+        try { $result.runnerKoreanLayouts = Read-RunnerKoreanLayouts }
+        catch { $result.runnerKoreanLayoutsError = $_.Exception.Message }
+    }
 
     $exe = (Resolve-Path -LiteralPath $AppPath).Path
     $workingDirectory = Split-Path -LiteralPath $exe
@@ -429,6 +440,13 @@ public static class RhwpSmokeKeyboard
     if (-not $result.originalFixtureUnchanged) { throw 'The original fixture changed during the copy-only smoke.' }
     $result.status = 'passed'
     Write-Output 'Windows direct-input smoke passed F2, ASCII keys, undo, Ctrl+S and reopened UI Automation text.'
+
+    if ($VerifyFormatting) {
+        try { $result.preview = Save-NativeEditorPreview $app (Join-Path (Split-Path -Parent $Evidence) 'native-editor-window.png') }
+        catch { $result.previewError = $_.Exception.Message }
+        try { Confirm-NativeFormatting $app $copy $persisted }
+        catch { $result.formatting = [ordered]@{ Status = 'failed'; Error = $_.Exception.Message } }
+    }
 }
 catch {
     $result.status = 'failed'

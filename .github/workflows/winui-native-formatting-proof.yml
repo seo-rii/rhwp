@@ -1,0 +1,74 @@
+name: Verify native WinUI keyboard, body click and formatting
+
+on:
+  push:
+    branches:
+      - task/8701-winui-native-formatting-proof
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 5324e87762f4188181e8e171de4da8825895ccef
+  RHWP_APP_TREE: f60536f35c4cde8b40779311061fcc809838573e
+  RHWP_APP_SHA256: 295c3b57c6da96ab6c63d19ea7311fda1d78cbbef2079b0b635b58032c78bc25
+  RHWP_APP_RUN: '46120777025'
+
+jobs:
+  native-input:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: proof
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the exact verified Windows executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_APP_RUN }}
+          name: rhwp-winui-native-x64
+          path: artifact
+
+      - name: Verify physical input, toolbar formatting and saved style
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git -C source rev-parse HEAD) -ne $env:RHWP_APP_SOURCE -or
+              (git -C source rev-parse 'HEAD^{tree}') -ne $env:RHWP_APP_TREE) {
+              throw 'The fixture checkout does not match the verified app revision.'
+          }
+          $exe = './artifact/Rhwp.WinUI.exe'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $env:RHWP_APP_SHA256) {
+              throw 'Downloaded executable SHA-256 does not match the source-pinned build.'
+          }
+          New-Item -ItemType Directory -Path './evidence' | Out-Null
+          powershell.exe -NoLogo -NoProfile -File './proof/verify-native-direct-edit.ps1' `
+            -AppPath $exe -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-formatting.json' -VerifyFormatting
+          $receipt = Get-Content './evidence/gui-formatting.json' -Raw | ConvertFrom-Json
+          if ($receipt.status -ne 'passed' -or $receipt.formatting.Status -ne 'passed') {
+              throw ('Keyboard or formatting verification failed: ' + ($receipt.formatting | ConvertTo-Json -Compress))
+          }
+
+      - name: Preserve physical input, formatting, and Korean layout evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-formatting-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
