@@ -36,6 +36,7 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Activated += OnEditorWindowActivated;
         ApplyEditorPreferences(EditorPreferences.Load());
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);

@@ -12,25 +12,38 @@ public sealed partial class PropertyWindow : Window
 {
     private const int WindowOwner = -8;
     private readonly Func<bool>? apply;
+    private readonly FrameworkElement? ownerRoot;
     private readonly TaskCompletionSource<bool> dismissed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool accepted;
 
-    private PropertyWindow(string title, FrameworkElement content, Func<bool>? apply)
+    private PropertyWindow(Window owner, string title, FrameworkElement content, Func<bool>? apply)
     {
         this.apply = apply;
         InitializeComponent();
         Title = title;
+        ownerRoot = owner.Content as FrameworkElement;
+        if (ownerRoot is not null)
+        {
+            ApplyOwnerTheme();
+            ownerRoot.ActualThemeChanged += OnOwnerThemeChanged;
+        }
         InitializeWindowChrome();
         Fields.Content = content;
         ApplyButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
         CloseButton.Content = apply is null ? "닫기" : "취소";
-        Closed += (_, _) => dismissed.TrySetResult(accepted);
+        AppWindow.Closing += (_, _) => DetachWindowResources();
+        Closed += (_, _) =>
+        {
+            if (ownerRoot is not null)
+                ownerRoot.ActualThemeChanged -= OnOwnerThemeChanged;
+            dismissed.TrySetResult(accepted);
+        };
     }
 
     internal static async Task<bool> ShowAsync(Window owner, string title, FrameworkElement content,
         Func<bool>? apply, int height)
     {
-        var window = new PropertyWindow(title, content, apply);
+        var window = new PropertyWindow(owner, title, content, apply);
         try
         {
             window.PlaceOver(owner, height);
@@ -39,9 +52,26 @@ public sealed partial class PropertyWindow : Window
         }
         catch
         {
-            window.Close();
+            window.Dismiss();
             throw;
         }
+    }
+
+    private void ApplyOwnerTheme() => LayoutRoot.RequestedTheme = ownerRoot!.ActualTheme;
+
+    private void OnOwnerThemeChanged(FrameworkElement sender, object args) => ApplyOwnerTheme();
+
+    private void DetachWindowResources()
+    {
+        // Disconnect the acrylic controller while the composition target is still valid.
+        if (SystemBackdrop is not null)
+            SystemBackdrop = null;
+    }
+
+    private void Dismiss()
+    {
+        DetachWindowResources();
+        Close();
     }
 
     private void InitializeWindowChrome()
@@ -78,12 +108,7 @@ public sealed partial class PropertyWindow : Window
             presenter.IsMaximizable = false;
         }
 
-        double scale = 1;
-        if (owner.Content is FrameworkElement ownerRoot)
-        {
-            LayoutRoot.RequestedTheme = ownerRoot.RequestedTheme;
-            scale = ownerRoot.XamlRoot?.RasterizationScale ?? 1;
-        }
+        double scale = ownerRoot?.XamlRoot?.RasterizationScale ?? 1;
 
         double clientHeight = height;
         if (PropertyTitleBar.Visibility == Visibility.Visible)
@@ -105,16 +130,16 @@ public sealed partial class PropertyWindow : Window
         if (apply?.Invoke() == true)
         {
             accepted = true;
-            Close();
+            Dismiss();
         }
     }
 
-    private void OnCloseClicked(object sender, RoutedEventArgs args) => Close();
+    private void OnCloseClicked(object sender, RoutedEventArgs args) => Dismiss();
 
     private void OnEscapeInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
-        Close();
+        Dismiss();
     }
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]

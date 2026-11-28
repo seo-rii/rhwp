@@ -12,12 +12,14 @@ public sealed partial class MainWindow
     private void ApplyEditorPreferences(EditorPreferences updated)
     {
         preferences = updated;
-        Root.RequestedTheme = updated.Theme switch
+        ElementTheme theme = updated.Theme switch
         {
             EditorTheme.Light => ElementTheme.Light,
             EditorTheme.Dark => ElementTheme.Dark,
             _ => ElementTheme.Default,
         };
+        if (Root.RequestedTheme != theme)
+            Root.RequestedTheme = theme;
     }
 
     private async void OnSettingsClicked(object sender, RoutedEventArgs args)
@@ -43,11 +45,19 @@ public sealed partial class MainWindow
         RefreshButtons();
         try
         {
+            EditorPreferences? proposed = null;
+            bool CaptureSettings()
+            {
+                if (theme.SelectedIndex < 0 || provider.SelectedIndex < 0)
+                    return false;
+                proposed = new((EditorTheme)theme.SelectedIndex, (LocalAgentProvider)provider.SelectedIndex);
+                return true;
+            }
+
             if (!await PropertyWindow.ShowAsync(this, "설정", fields,
-                    () => theme.SelectedIndex >= 0 && provider.SelectedIndex >= 0, height: 258) || closing)
+                    CaptureSettings, height: 258) || closing || proposed is null)
                 return;
 
-            var proposed = new EditorPreferences((EditorTheme)theme.SelectedIndex, (LocalAgentProvider)provider.SelectedIndex);
             await proposed.SaveAsync();
             if (!closing)
                 ApplyEditorPreferences(proposed);

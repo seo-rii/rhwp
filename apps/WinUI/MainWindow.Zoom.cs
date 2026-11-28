@@ -238,7 +238,7 @@ public sealed partial class MainWindow
 
             // Fit can require less than 50% even for an ordinary page in a small window.
             zoomFitMode = mode;
-            ApplyZoom(active, layout, Math.Min(nextZoom, MaxZoom), sheet,
+            ApplyZoom(active, layout, Math.Min(nextZoom, MaxZoom), userInitiated ? sheet : null,
                 userInitiated && mode == ZoomFitMode.Page);
         }
         catch (Exception error)
@@ -282,6 +282,7 @@ public sealed partial class MainWindow
 
     private void OnViewportSizeChanged(object sender, SizeChangedEventArgs args)
     {
+        viewportCaretVersion++;
         QueueRender();
         if (zoomFitMode is null || fitResizeScheduled || PinchOwnsViewport)
             return;
