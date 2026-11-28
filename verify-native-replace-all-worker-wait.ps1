@@ -35,11 +35,12 @@ if ($receipt.acceptanceProfileOverrides.lto -cne 'thin' -or
     throw 'Candidate used a different Native Windows acceptance profile.'
 }
 
-function Invoke-NativeContract([string] $name, [string] $scriptPath, [switch] $LibraryOption, [switch] $NativeSkia) {
+function Invoke-NativeContract([string] $name, [string] $scriptPath, [switch] $LibraryOption, [switch] $NativeSkia, [switch] $Markup) {
     $contractArgs = @($scriptPath)
     if ($LibraryOption) { $contractArgs += '--library' }
     $contractArgs += $nativeDll
     if ($NativeSkia) { $contractArgs += @('--native-skia', 'enabled', '--document-proof', (Join-Path $Evidence 'full-document.pdf')) }
+    if ($Markup) { $contractArgs += @('--proof', (Join-Path $Evidence 'markup')) }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $item = [ordered]@{
         status = 'running'
@@ -90,6 +91,7 @@ try {
     Invoke-NativeContract 'native-ime-edit' 'bindings/Native/tests/native_ime_edit_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-keys' 'bindings/Native/tests/native_cell_paragraph_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
+    Invoke-NativeContract 'live-document-markup' 'bindings/Native/tests/native_document_markup_contract.py' -LibraryOption -Markup
     Invoke-NativeContract 'header-footer' 'bindings/Native/tests/native_header_footer_contract.py' -LibraryOption
     Invoke-NativeContract 'live-document-pdf' 'bindings/Native/tests/native_worker_pdf_contract.py' -LibraryOption -NativeSkia
     Invoke-NativeContract 'worker-wait' 'bindings/Native/tests/native_worker_contract.py'
