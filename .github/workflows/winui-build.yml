@@ -29,6 +29,27 @@ jobs:
         with:
           ref: ${{ env.RHWP_APP_SOURCE }}
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /src/
+            /crates/
+            /vendor/
+            /bindings/Native/
+            /bindings/csharp/
+            /tools/rhwp-subsecond/
+            /tools/batch-convert/
+            /tools/llm_verifier/
+            /apps/WinUI/
+            /assets/
+            /data/font-metrics/
+            /saved/blank2010.hwp
+            /mydocs/manual/
+            /mydocs/tech/agent_roadmap/
+            /packaging/crates-io/
+            /licenses/
+            /scripts/package-native-host.py
           path: source
 
       - name: Prepare MSVC Rust target
