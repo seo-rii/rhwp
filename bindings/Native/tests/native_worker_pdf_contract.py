@@ -13,7 +13,7 @@ from native_host import NativeCallError
 from native_worker import NativeWorker
 
 
-def run(library, native_skia):
+def run(library, native_skia, proof=None):
     with NativeWorker(library, {"maxPendingBytes": 1024 * 1024}) as worker:
         capabilities = worker.host.call("capabilities")
         assert capabilities["abiVersion"] == 1
@@ -81,7 +81,7 @@ def run(library, native_skia):
         assert exported["firstPage"] == 0 and exported["pageCount"] == 1
         assert worker.wait(worker.submit({"op": "info"}))["info"] == live
 
-        check_document_export(worker, command, capabilities["maxLivePdfPages"])
+        check_document_export(worker, command, capabilities["maxLivePdfPages"], proof)
 
         # Once received, the bytes use the host's retained-buffer contract.
         worker.wait_closed()
@@ -104,7 +104,7 @@ def document_export(page_export):
     }
 
 
-def check_document_export(worker, page_export, max_range_pages):
+def check_document_export(worker, page_export, max_range_pages, proof):
     command = document_export(page_export)
     target = command["target"]
     for _ in range(max_range_pages):
@@ -133,6 +133,8 @@ def check_document_export(worker, page_export, max_range_pages):
     pdf = worker.copy_buffer(exported)
     assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
     assert live["pageCount"] in [int(count) for count in re.findall(rb"/Count\s+(\d+)\b", pdf)]
+    if proof:
+        proof.write_bytes(pdf)
     if pdftotext := shutil.which("pdftotext"):
         extracted = subprocess.run([pdftotext, "-", "-"], input=pdf, check=True, capture_output=True)
         assert b"Worker PDF" in extracted.stdout.split(b"\f")[0]
@@ -143,6 +145,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--native-skia", choices=("enabled", "disabled"), required=True)
+    parser.add_argument("--document-proof", type=Path)
     args = parser.parse_args()
-    run(args.library, args.native_skia == "enabled")
+    run(args.library, args.native_skia == "enabled", args.document_proof)
     print("Native live PDF worker contract passed")
