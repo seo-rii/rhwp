@@ -20,6 +20,10 @@ public sealed partial class MainWindow
     private bool directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;
     private int directCaretUpdatesPending;
+    private bool editorWindowActive;
+    private ulong viewportCaretVersion;
+    private ulong? pendingCaretViewport;
+    private ulong? compositionCaretViewport;
     private bool changingInput;
     private string capturedInputText = "";
     private string compositionInputPrefix = "";
@@ -37,6 +41,24 @@ public sealed partial class MainWindow
     private (DocumentTarget Target, ulong FontGeneration, PageCaret? Caret, SelectionRectangle[] Selection)? directGeometry;
 
     private bool HasActiveComposition => platformComposing || editorInfo?.CompositionId is not null;
+
+    private void OnEditorWindowActivated(object sender, Microsoft.UI.Xaml.WindowActivatedEventArgs args)
+    {
+        bool active = args.WindowActivationState != WindowActivationState.Deactivated;
+        if (editorWindowActive == active)
+            return;
+
+        editorWindowActive = active;
+        viewportCaretVersion++;
+    }
+
+    private void OnPageBringIntoViewRequested(UIElement sender, BringIntoViewRequestedEventArgs args)
+    {
+        // The transparent input proxy can request forced scrolling when its native
+        // caret changes. The editor scrolls explicitly for document navigation.
+        if (ReferenceEquals(args.OriginalSource, DirectInput) || ReferenceEquals(args.TargetElement, DirectInput))
+            args.Handled = true;
+    }
 
     private void OnPagePointerPressed(object sender, PointerRoutedEventArgs args)
     {
@@ -379,7 +401,7 @@ public sealed partial class MainWindow
                     {
                         // Present the newest caret when idle and periodically
                         // while rapid input keeps the queue populated.
-                        await UpdateDirectGeometryAsync(followCaret: true);
+                        await UpdateDirectGeometryAsync(followCaret: pendingCaretViewport == viewportCaretVersion);
                     }
                     else if (directActions.TryDequeue(out Func<Task>? action))
                     {
@@ -424,7 +446,10 @@ public sealed partial class MainWindow
         DirectInputChange change = DirectInputChange.Between(capturedInputText, current);
         capturedInputText = current;
         if (change.RemovedSuffix.Length != 0 || change.InsertedSuffix.Length != 0)
-            EnqueueDirectEdit(() => ApplyDirectInputChangeAsync(change));
+        {
+            ulong? caretViewport = CaptureCaretViewport();
+            EnqueueDirectEdit(() => ApplyDirectInputChangeAsync(change, caretViewport));
+        }
     }
 
     private void EmptyInputControl()
@@ -443,7 +468,16 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task InsertDirectTextAsync(string text)
+    private ulong? CaptureCaretViewport() => editorWindowActive ? viewportCaretVersion : null;
+
+    private void DeferDirectGeometry(ulong? caretViewport)
+    {
+        directCaretUpdatesPending++;
+        if (caretViewport == viewportCaretVersion)
+            pendingCaretViewport = caretViewport;
+    }
+
+    private async Task InsertDirectTextAsync(string text, ulong? caretViewport)
     {
         if (!directEditing || page is not PageInfo current || editorInfo?.Editing != true)
             return;
@@ -451,14 +485,14 @@ public sealed partial class MainWindow
         EditResult edit = await worker.ReplaceAsync(current.Target, text, CancellationToken.None);
         preferredX = null;
         await RefreshEditedPageAsync(current, edit);
-        directCaretUpdatesPending++;
+        DeferDirectGeometry(caretViewport);
     }
 
-    private async Task ApplyDirectInputChangeAsync(DirectInputChange change)
+    private async Task ApplyDirectInputChangeAsync(DirectInputChange change, ulong? caretViewport)
     {
         if (change.RemovedSuffix.Length == 0)
         {
-            await InsertDirectTextAsync(change.InsertedSuffix);
+            await InsertDirectTextAsync(change.InsertedSuffix, caretViewport);
             return;
         }
 
@@ -480,7 +514,7 @@ public sealed partial class MainWindow
         EditResult edit = await worker.CommitImeAsync(current.Target, context, replacement, null, token);
         preferredX = null;
         await RefreshEditedPageAsync(current, edit);
-        directCaretUpdatesPending++;
+        DeferDirectGeometry(caretViewport);
     }
 
     private void OnDirectCompositionStarted(TextBox sender, TextCompositionStartedEventArgs args)
@@ -489,6 +523,7 @@ public sealed partial class MainWindow
             return;
 
         compositionInputPrefix = capturedInputText;
+        compositionCaretViewport = CaptureCaretViewport();
         platformComposing = true;
         platformCompositionFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         previewVersion++;
@@ -514,7 +549,8 @@ public sealed partial class MainWindow
         }
 
         string text = current[compositionInputPrefix.Length..];
-        EnqueueDirectEdit(() => version == previewVersion ? SetNativePreviewAsync(text, live: true) :
+        ulong? caretViewport = compositionCaretViewport;
+        EnqueueDirectEdit(() => version == previewVersion ? SetNativePreviewAsync(text, live: true, caretViewport) :
             Task.CompletedTask);
     }
 
@@ -527,14 +563,16 @@ public sealed partial class MainWindow
         TaskCompletionSource? finished = platformCompositionFinished;
         platformCompositionFinished = null;
         compositionInputPrefix = "";
+        ulong? caretViewport = compositionCaretViewport;
+        compositionCaretViewport = null;
         platformComposing = false;
         previewVersion++;
         capturedInputText = current;
-        EnqueueDirectEdit(() => FinishNativePreviewAsync(change));
+        EnqueueDirectEdit(() => FinishNativePreviewAsync(change, caretViewport));
         finished?.TrySetResult();
     }
 
-    private async Task SetNativePreviewAsync(string text, bool live)
+    private async Task SetNativePreviewAsync(string text, bool live, ulong? caretViewport)
     {
         if (nativePreviewDisabled || previewText == text || page is not PageInfo current)
             return;
@@ -568,17 +606,17 @@ public sealed partial class MainWindow
         }
 
         if (live)
-            directCaretUpdatesPending++;
+            DeferDirectGeometry(caretViewport);
     }
 
-    private async Task FinishNativePreviewAsync(DirectInputChange change)
+    private async Task FinishNativePreviewAsync(DirectInputChange change, ulong? caretViewport)
     {
         try
         {
             if (change.RemovedSuffix.Length != 0)
             {
                 await CancelNativePreviewAsync();
-                await ApplyDirectInputChangeAsync(change);
+                await ApplyDirectInputChangeAsync(change, caretViewport);
                 return;
             }
 
@@ -589,7 +627,7 @@ public sealed partial class MainWindow
             }
             else
             {
-                await SetNativePreviewAsync(text, live: false);
+                await SetNativePreviewAsync(text, live: false, caretViewport);
                 if (page is PageInfo current && editorInfo?.CompositionId is ulong composition)
                 {
                     EditResult edit = await worker.CommitCompositionAsync(current.Target, composition, CancellationToken.None);
@@ -597,7 +635,7 @@ public sealed partial class MainWindow
                 }
                 else
                 {
-                    await InsertDirectTextAsync(text);
+                    await InsertDirectTextAsync(text, caretViewport);
                 }
             }
         }
@@ -606,7 +644,7 @@ public sealed partial class MainWindow
             nativePreviewDisabled = false;
             previewText = "";
             preferredX = null;
-            directCaretUpdatesPending++;
+            DeferDirectGeometry(caretViewport);
         }
     }
 
@@ -743,9 +781,11 @@ public sealed partial class MainWindow
     private async Task UpdateDirectGeometryAsync(bool followCaret, bool focus = false)
     {
         directCaretUpdatesPending = 0;
+        pendingCaretViewport = null;
         if (!directEditing || page is not PageInfo current || editorInfo?.Selection is not { } selection)
             return;
 
+        ulong? caretViewport = CaptureCaretViewport();
         CancellationToken token = CancellationToken.None;
         PageCaret? caret = await worker.CaretAsync(current.Target, selection.Focus, token);
         SelectionRectangle[] rectangles = SamePosition(selection.Anchor, selection.Focus) ? [] :
@@ -754,11 +794,12 @@ public sealed partial class MainWindow
             return;
 
         directGeometry = (current.Target, current.FontGeneration, caret, rectangles);
-        if (followCaret && caret is not null &&
-            await EnsurePagePlacementAsync(current, caret.Page, token) is { } placement)
+        if (followCaret && caret is not null && caretViewport == viewportCaretVersion &&
+            await EnsurePagePlacementAsync(current, caret.Page, token) is { } placement &&
+            caretViewport == viewportCaretVersion)
             ShowDocumentPoint(placement, caret.X, caret.Y, caret.Height);
         DrawDirectGeometry();
-        if (focus && caret is not null)
+        if (focus && caret is not null && editorWindowActive)
         {
             PageCanvas.UpdateLayout();
             DirectInput.Focus(FocusState.Programmatic);
@@ -822,6 +863,8 @@ public sealed partial class MainWindow
     {
         directEditing = false;
         directCaretUpdatesPending = 0;
+        pendingCaretViewport = null;
+        compositionCaretViewport = null;
         platformComposing = false;
         platformCompositionFinished?.TrySetResult();
         platformCompositionFinished = null;
@@ -843,10 +886,12 @@ public sealed partial class MainWindow
 
     private void RestorePageEditFocus()
     {
+        if (closing || !editorWindowActive)
+            return;
         if (directEditing && DirectInput.Visibility == Visibility.Visible &&
             DirectInput.Focus(FocusState.Programmatic))
             return;
-        if (!closing && page is not null && PageCanvas.IsLoaded && !PageCanvas.Focus(FocusState.Programmatic))
+        if (page is not null && PageCanvas.IsLoaded && !PageCanvas.Focus(FocusState.Programmatic))
             PageScroll.Focus(FocusState.Programmatic);
     }
 }
