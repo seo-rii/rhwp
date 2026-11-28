@@ -23,6 +23,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /Verify-WinUI-ViewportActivation.ps1
+            /Verify-WinUI-ThemeSettings.ps1
             /NativeGuiProbe.Helpers.ps1
       - name: Read the blank HWPX template
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -40,7 +41,8 @@ jobs:
           run-id: '46158349941'
           artifact-ids: '15268174403'
           path: app
-      - name: Exercise focus loss and window resizing with a stale edit caret
+      - name: Verify the baseline executable identity
+        id: baseline
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -51,12 +53,25 @@ jobs:
               (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() -cne '924ebde646556d1e70ac1cd5dbd0d06ce0e56282e2adea1fe875ce975d83040e') {
               throw 'The baseline EXE identity failed.'
           }
+      - name: Exercise focus loss and window resizing with a stale edit caret
+        shell: pwsh
+        run: |
+          $exe = './app/Rhwp.WinUI.exe'
           powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-ViewportActivation.ps1' `
             -AppPath $exe -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' -Evidence './evidence/viewport-activation.json'
           $probeExit = $LASTEXITCODE
           if (Test-Path './evidence/viewport-activation.json') { Get-Content './evidence/viewport-activation.json' }
           if ($probeExit -ne 0) { throw 'The viewport activation probe failed.' }
-      - name: Preserve viewport and caret proof
+      - name: Apply and reload each editor theme
+        if: always() && steps.baseline.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-ThemeSettings.ps1' `
+            -AppPath './app/Rhwp.WinUI.exe' -Evidence './evidence/theme-settings.json'
+          $probeExit = $LASTEXITCODE
+          if (Test-Path './evidence/theme-settings.json') { Get-Content './evidence/theme-settings.json' }
+          if ($probeExit -ne 0) { throw 'The theme Settings probe failed.' }
+      - name: Preserve viewport, caret, and settings proof
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
