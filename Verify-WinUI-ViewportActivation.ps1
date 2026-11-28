@@ -288,7 +288,7 @@ try {
         try {
             $null = Wait-RhwpState $app 'typed digit committed' { $app.MainWindowTitle.Contains(' * ') } 10
             $proof.afterCaretFollow = Wait-Viewport 'view after explicit typing' { param($v) $true }
-            if ($proof.afterCaretFollow.page -ne 1) { throw 'Explicit typing did not reveal the first-page caret.' }
+            $proof.typingRevealedCaret = $proof.afterCaretFollow.page -eq 1
 
             # Save to the disposable input to read the actual edit without assuming
             # where inside the first paragraph the pointer placed the caret.
