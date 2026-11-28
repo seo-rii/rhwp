@@ -1,17 +1,17 @@
-name: Verify acrylic property title bars in the native Windows editor
+name: Verify WinUI chat and its standalone document MCP server
 
 on:
   push:
     branches:
-      - task/8701-winui-property-acrylic-windows
+      - task/8701-winui-local-mcp-chat-windows
 
 permissions:
   contents: read
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 622a748b170cc1e2ee02d84cbffcf8c03e736735
-  RHWP_APP_TREE: d91359eb2eba05051934a321c63c3420972834aa
+  RHWP_APP_SOURCE: b9e538b768fcec885a147d39f1963d60f4626b75
+  RHWP_APP_TREE: 303dc1d3abb7be902bd850f479d53c090a220f4f
   RHWP_SKIA_SOURCE: c21b4d672441ab13516ff0f92783017ae3b1c6c2
   RHWP_SKIA_TREE: ccedd9c924cbbd18f9e574821011eec765f56d22
   RHWP_SKIA_RUN: '46151159805'
@@ -132,90 +132,22 @@ jobs:
           $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
           dotnet $smoke --local-agent-contract-only
 
-      - name: Verify that page and table properties open distinct owned top-level HWNDs
+      - name: Check the same WinUI EXE serves document MCP over inherited stdio
         shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_PROPERTIES_ONLY != 'true'
+        if: always() && steps.ready.outcome == 'success'
         run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PropertyWindows.ps1' `
+          & './build-tools/Verify-LocalAgentMcpChild.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -PageFixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
-            -Evidence './evidence/gui-property-windows.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The separate native property windows failed.' }
+            -Evidence './evidence/gui-local-agent-mcp-child.json'
 
-      - name: Open HWP and HWPX by dragging from Windows Explorer into the running native editor
+      - name: Exercise two UI turns and current page sharing with an isolated local stub
         shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_PROPERTIES_ONLY != 'true'
+        if: always() && steps.ready.outcome == 'success'
         run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-ShellFileDrop.ps1' `
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-LocalAgentChat.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -Hwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
-            -Hwpx './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-shell-file-drop.json' -UseExplorer
-          if ($LASTEXITCODE -ne 0) { throw 'The physical HWP/HWPX drop failed.' }
-
-      - name: Verify physical drag selection through two editable paragraphs in the same nested cell
-        shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_PROPERTIES_ONLY != 'true'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
-            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
-            -Evidence './evidence/gui-cell-selection.json' -CellOnly -IncludeCellSelection
-          if ($LASTEXITCODE -ne 0) { throw 'The native nested cell selection range or keyboard editing failed.' }
-
-      - name: Verify real double and triple clicks in Korean body and nested cells
-        shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_PROPERTIES_ONLY != 'true'
-        run: |
-          $fixture = './build-tools/text-selection.hwpx'
-          if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne 'bcaf7e29acfd0c831f5c608044fde86946c9e9a7dfabd1bc125edba1589dba6e') {
-              throw 'Unexpected fixed text-unit selection fixture.'
-          }
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUITextUnits.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture $fixture -Evidence './evidence/gui-text-units.json'
-          if ($LASTEXITCODE -ne 0) { throw 'Physical Korean word/sentence selection failed.' }
-
-      - name: Verify system font selection and hexadecimal color persisted in a real HWPX
-        shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_PROPERTIES_ONLY != 'true'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-FontColor.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-font-color.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The actual Windows font/color controls or saved appearance failed.' }
-
-      - name: Apply page and table changes in their owned property windows and reopen the saved HWPX
-        shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PropertyWindows.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -PageFixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
-            -Evidence './evidence/gui-property-window-persistence.json' -VerifyPersistence -VerifyTitleBar
-          if ($LASTEXITCODE -ne 0) { throw 'A separately owned property window or its saved page or table edit failed.' }
-
-      - name: Drop actual PNG and JPEG and save the embedded pictures and resized geometry
-        shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PictureDrop.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-picture-drop.json' -VerifyProperties
-          if ($LASTEXITCODE -ne 0) { throw 'PNG/JPEG file drop, saved image data, or owned picture properties failed.' }
-
-      - name: Verify owned native Print dialog, page range, and Microsoft Print to PDF
-        shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true' && env.RHWP_PROPERTIES_ONLY != 'true'
-        run: |
-          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-print-two-pages.hwpx'
-          & './build-tools/New-TwoPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Print.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture $fixture `
-            -Evidence './evidence/gui-native-print.json'
-          if ($LASTEXITCODE -ne 0) { throw 'Native Windows printing or the virtual-only printer test failed.' }
+            -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Evidence './evidence/gui-local-agent-chat.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The offline native chat proof failed.' }
 
       - name: Preserve the Windows verification receipt and screenshots
         if: always()
