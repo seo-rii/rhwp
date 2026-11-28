@@ -1,0 +1,68 @@
+name: Diagnose the exact WinUI drag autoscroll preflight
+
+on:
+  push:
+    branches: [task/8701-winui-viewport-activation-proof]
+    paths:
+      - Verify-WinUI-DragAutoscroll.ps1
+      - .github/workflows/winui-autoscroll-diagnostic.yml
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: 6a5cd34d158e3524bff7278fa40326ddedc7d1cf
+
+jobs:
+  proof:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Read the drag probe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Verify-WinUI-DragAutoscroll.ps1
+            /NativeGuiProbe.Helpers.ps1
+      - name: Read the fixture templates
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /samples/hwpx/blank_hwpx.hwpx
+            /samples/hwpx/basic-table-01.hwpx
+          path: source
+      - name: Download the preflight editor under diagnosis
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46160402413'
+          artifact-ids: '15269580435'
+          path: app
+      - name: Measure the real drag position, capture, and selection
+        shell: pwsh
+        run: |
+          $exe = './app/Rhwp.WinUI.exe'
+          if ((Get-FileHash -LiteralPath $exe).Hash -cne '63124C4B82C26B52E44A2D3206E5F1BB456ECF1147E4E51E472B5D51E49B53EA') {
+            throw 'The executable does not match the exact preflight run.'
+          }
+          powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-DragAutoscroll.ps1' `
+            -AppPath $exe -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' `
+            -TableFixture './source/samples/hwpx/basic-table-01.hwpx' -Evidence './evidence/autoscroll.json'
+          $probeExit = $LASTEXITCODE
+          if (Test-Path './evidence/autoscroll.json') { Get-Content './evidence/autoscroll.json' }
+          if ($probeExit -ne 0) { throw 'The physical drag probe failed against the preflight build.' }
+      - name: Preserve drag offset and capture evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-autoscroll-diagnostic
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
