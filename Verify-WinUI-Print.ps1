@@ -1,0 +1,240 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $AppPath,
+    [Parameter(Mandatory)][string] $Fixture,
+    [Parameter(Mandatory)][string] $Evidence
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Run the physical print probe on the disposable Windows desktop.'
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RhwpPrintProbeWindow
+{
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
+}
+'@
+
+function Test-Visible($element) {
+    return $element -and -not $element.Current.IsOffscreen -and -not $element.Current.BoundingRectangle.IsEmpty
+}
+
+function Find-Controls($root, $type) {
+    $property = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
+    $condition = [System.Windows.Automation.PropertyCondition]::new($property, $type)
+    return $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
+        Where-Object { Test-Visible $_ }
+}
+
+function Find-Named($root, $type, [string] $name) {
+    return Find-Controls $root $type | Where-Object { $_.Current.Name.TrimEnd(':') -eq $name } |
+        Select-Object -First 1
+}
+
+function Wait-Value([string] $description, [scriptblock] $probe, [int] $seconds = 12) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    do {
+        try {
+            $value = & $probe
+            if ($value) { return $value }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {}
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Timed out checking $description."
+}
+
+function Get-ForegroundElement {
+    $handle = [RhwpAcceptanceInput]::GetForegroundWindow()
+    if ($handle -ne [IntPtr]::Zero) {
+        return [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    }
+}
+
+function Get-PrintDialog {
+    $window = Get-ForegroundElement
+    if ($window -and $window.Current.ProcessId -eq $app.Id -and $window.Current.Name -eq 'Print' -and
+        [RhwpPrintProbeWindow]::GetWindow([RhwpAcceptanceInput]::GetForegroundWindow(), 4) -eq $editorHandle) {
+        $cancel = Find-Named $window ([System.Windows.Automation.ControlType]::Button) 'Cancel'
+        $pages = Find-Named $window ([System.Windows.Automation.ControlType]::RadioButton) 'Pages'
+        if ($cancel -and $pages) { return $window }
+    }
+}
+
+function Click-Expected($control, [int] $processId) {
+    if (-not (Test-Visible $control) -or -not $control.Current.IsEnabled -or $control.Current.ProcessId -ne $processId) {
+        throw 'The expected clickable control is unavailable.'
+    }
+    $bounds = $control.Current.BoundingRectangle
+    [RhwpAcceptanceInput]::Click([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2), $processId)
+}
+
+function Set-ExactValue($control, [string] $value) {
+    $pattern = $control.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $pattern.SetValue($value)
+    if ($pattern.Current.Value -cne $value) { throw 'The dialog did not retain the exact requested value.' }
+}
+
+function Get-PrintSaveDialog {
+    $window = Get-ForegroundElement
+    if (-not $window -or $window.Current.Name -ne 'Save Print Output As') { return }
+    if ($window.Current.ProcessId -ne $app.Id) {
+        $process = Get-Process -Id $window.Current.ProcessId -ErrorAction SilentlyContinue
+        if (-not $process -or $process.ProcessName -notin @('splwow64', 'spoolsv', 'PrintIsolationHost', 'PrintDialog', 'PrintFilterPipelineSvc') -or
+            (Split-Path -Parent $process.Path) -notin @("$env:WINDIR\System32", "$env:WINDIR\SysWOW64", $env:WINDIR)) { return }
+        $signature = Get-AuthenticodeSignature -LiteralPath $process.Path
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft') { return }
+    }
+    $filename = Find-RhwpId $window '1001'
+    $save = Find-Named $window ([System.Windows.Automation.ControlType]::Button) 'Save'
+    if ($filename -and $filename.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $save) {
+        return $window
+    }
+}
+
+$app = $null
+$exe = (Resolve-Path -LiteralPath $AppPath).Path
+$document = (Resolve-Path -LiteralPath $Fixture).Path
+$result = [ordered] @{
+    status = 'failed'
+    sourceRevision = $env:RHWP_APP_SOURCE
+    applicationSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    fixtureSha256 = (Get-FileHash -LiteralPath $document -Algorithm SHA256).Hash.ToLowerInvariant()
+    ctrlP = $false
+    fileMenu = $false
+    menuCancelLeftDocumentClean = $false
+    virtualOutput = 'unavailable'
+}
+
+try {
+    $queue = $null
+    try {
+        $result.spooler = (Get-Service -Name Spooler).Status.ToString()
+        if ($result.spooler -eq 'Running') {
+            $queue = Get-CimInstance -ClassName Win32_Printer -Filter "Name = 'Microsoft Print to PDF'" |
+                Where-Object { $_.DriverName -eq 'Microsoft Print To PDF' -and $_.Local -and -not $_.Network -and
+                    $_.PortName -in @('PORTPROMPT:', 'FILE:') } | Select-Object -First 1
+        }
+    }
+    catch { $result.spoolerQueryError = $_.Exception.Message }
+    if ($queue) { $result.virtualQueue = @{ name = $queue.Name; driver = $queue.DriverName; port = $queue.PortName } }
+
+    $app = Start-RhwpProbe $exe $document
+    $window = Wait-RhwpState $app 'the two-page print fixture first paint' {
+        param($w)
+        $status = Find-RhwpId $w 'DocumentStatus'
+        $page = Find-RhwpId $w 'PagePosition'
+        $app.MainWindowTitle.Contains([IO.Path]::GetFileName($document)) -and $status -and
+            [string]::IsNullOrEmpty($status.Current.Name) -and $page -and $page.Current.Name -match '/\s*2'
+    } 35
+    $editorHandle = $app.MainWindowHandle
+    $cleanTitle = $app.MainWindowTitle
+    $buttonType = [System.Windows.Automation.ControlType]::Button
+    $radioType = [System.Windows.Automation.ControlType]::RadioButton
+    $editType = [System.Windows.Automation.ControlType]::Edit
+    Set-RhwpForeground $app
+    Send-RhwpKeys $app @(0x11, 0x50)
+    $dialog = Wait-Value 'Ctrl+P opens the owned Windows Print property sheet with a page range' { Get-PrintDialog }
+    $result.ctrlP = $true
+    $result.dialogClass = $dialog.Current.ClassName
+    $result.nativeCurrentPage = [bool](Find-Named $dialog $radioType 'Current Page')
+    Click-Expected (Find-Named $dialog $buttonType 'Cancel') $app.Id
+    $null = Wait-Value 'the keyboard-opened print dialog closed' {
+        [RhwpAcceptanceInput]::GetForegroundWindow() -eq $editorHandle
+    }
+
+    Click-Expected (Find-RhwpId $window 'FileMenu') $app.Id
+    $command = Wait-Value 'File > Print is visible and enabled' {
+        $item = Find-RhwpId $window 'PrintDocumentMenu'
+        if ((Test-Visible $item) -and $item.Current.IsEnabled) { $item }
+    }
+    Click-Expected $command $app.Id
+    $dialog = Wait-Value 'File > Print opens the owned Windows print property sheet' { Get-PrintDialog }
+    $result.fileMenu = $true
+
+    if (-not $queue) {
+        Click-Expected (Find-Named $dialog $buttonType 'Cancel') $app.Id
+    }
+    else {
+        $printer = Find-Named $dialog ([System.Windows.Automation.ControlType]::ListItem) $queue.Name
+        $selected = $null
+        if (-not $printer -or -not $printer.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selected)) {
+            $result.virtualOutput = 'printer selection control unavailable'
+            Click-Expected (Find-Named $dialog $buttonType 'Cancel') $app.Id
+        }
+        else {
+            $selected.Select()
+            if (-not $selected.Current.IsSelected) { throw 'The virtual queue was not positively selected.' }
+            $pages = Find-Named $dialog $radioType 'Pages'
+            Click-Expected $pages $app.Id
+            $pageRange = Wait-Value 'the enabled page range field' {
+                $field = Find-RhwpId $dialog '1152'
+                if ($field -and $field.Current.ControlType -eq $editType -and $field.Current.IsEnabled) { return $field }
+                $radioBounds = $pages.Current.BoundingRectangle
+                return Find-Controls $dialog $editType | Where-Object {
+                    $_.Current.IsEnabled -and $_.Current.BoundingRectangle.Left -ge $radioBounds.Left -and
+                        [Math]::Abs($_.Current.BoundingRectangle.Top - $radioBounds.Top) -le 14
+                } | Select-Object -First 1
+            }
+            Set-ExactValue $pageRange '2'
+            if (-not $selected.Current.IsSelected) { throw 'The virtual queue selection changed before submission.' }
+            $print = Find-Named $dialog $buttonType 'Print'
+            if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne [IntPtr]$dialog.Current.NativeWindowHandle) {
+                throw 'The previously checked print dialog is no longer in the foreground.'
+            }
+            Click-Expected $print $app.Id
+            $save = Wait-Value 'the output prompt for the exact virtual printer' { Get-PrintSaveDialog } 35
+            $outputDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Evidence))
+            $null = [IO.Directory]::CreateDirectory($outputDir)
+            $output = Join-Path $outputDir ('printed-page-2-' + [Guid]::NewGuid().ToString('N') + '.pdf')
+            Set-ExactValue (Find-RhwpId $save '1001') $output
+            Click-Expected (Find-Named $save $buttonType 'Save') $save.Current.ProcessId
+            $null = Wait-RhwpState $app 'the native printer submission completed' {
+                param($w)
+                $status = Find-RhwpId $w 'DocumentStatus'
+                $status -and $status.Current.Name -eq '인쇄 작업을 프린터로 보냈습니다.'
+            } 45
+            $file = Wait-Value 'the virtual printer produced a complete PDF' {
+                if (Test-Path -LiteralPath $output) {
+                    $bytes = [IO.File]::ReadAllBytes($output)
+                    $content = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+                    if ($content.StartsWith('%PDF-') -and $content.TrimEnd().EndsWith('%%EOF')) { return Get-Item -LiteralPath $output }
+                }
+            } 20
+            $content = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file.FullName))
+            $pageCount = [Regex]::Matches($content, '/Type\s*/Page(?!s)\b').Count
+            $result.virtualOutput = 'PDF produced'
+            $result.virtualPdf = @{ file = $file.Name; bytes = $file.Length; pageCount = $pageCount;
+                sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+            if ($pageCount -ne 1) { throw 'The one-page print range did not produce one PDF page dictionary.' }
+        }
+    }
+
+    $null = Wait-Value 'the dialog closed and editor returned to the foreground' {
+        [RhwpAcceptanceInput]::GetForegroundWindow() -eq $editorHandle
+    }
+    $app.Refresh()
+    $result.menuCancelLeftDocumentClean = $app.MainWindowTitle -ceq $cleanTitle -and
+        (Get-FileHash -LiteralPath $document -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $result.fixtureSha256
+    if (-not $result.menuCancelLeftDocumentClean) { throw 'Printing or canceling changed the document.' }
+    $result.status = 'passed'
+}
+catch {
+    $result.error = $_.Exception.Message
+    throw
+}
+finally {
+    try {
+        if ($app -and -not $app.HasExited -and $editorHandle) {
+            $dialog = Get-PrintDialog
+            if ($dialog) { Click-Expected (Find-Named $dialog ([System.Windows.Automation.ControlType]::Button) 'Cancel') $app.Id }
+        }
+        $result.cleanExit = Stop-RhwpProbe $app
+    }
+    finally { Write-RhwpEvidence $Evidence $result }
+}
