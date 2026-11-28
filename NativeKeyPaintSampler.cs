@@ -137,7 +137,7 @@ public sealed class NativeKeyPaintSampler : IDisposable
             {
                 int shade = Luma(frame, offset);
                 int prior = baseline == null ? 255 : Luma(baseline, offset);
-                if (shade <= 155 && prior - shade >= 36) columnInk++;
+                if (shade <= 191 && prior - shade >= 36) columnInk++;
             }
             metrics.AddedPixels += columnInk;
             adjacent = columnInk >= 2 ? adjacent + 1 : 0;

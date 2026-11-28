@@ -18,6 +18,7 @@ $result = [ordered]@{
     proof = 'guarded GDI capture of the desktop viewport; includes sampling and capture latency'
     sampleIntervalRequestedMs = 8
     captureDeadlineMs = 2400
+    darkenedPixel = [ordered]@{ maximumLuminance = 191; minimumDifference = 36 }
     trials = @()
 }
 $app = $null
