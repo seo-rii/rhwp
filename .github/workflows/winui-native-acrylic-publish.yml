@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: f5113291bac48afbb56c8cc8a132c2b9cab6de94
-  RHWP_APP_TREE: 48d8d2545ffdc11be2bd81849e9c8b281b4d1712
+  RHWP_APP_SOURCE: c66030a6dcc6cbe20a33ea899f2af6b3f1ea92c4
+  RHWP_APP_TREE: 9d14c56f7c616d23609fda0af7955bd88a11827c
   RHWP_SKIA_SOURCE: 1cba2dffa7214e91f7743c9980f1af745032d16a
   RHWP_SKIA_TREE: 1b0c2e391814413873a437758b7f3a52934a7f39
   RHWP_SKIA_SHA256: 00315025aeaa2edf4abe2978176fce3552412f98ac2c3c78c3113c2f76f7e63d
@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.RHWP_APP_SOURCE }}
-          fetch-depth: 8
+          fetch-depth: 16
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
