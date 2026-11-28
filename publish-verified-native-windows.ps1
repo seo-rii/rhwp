@@ -64,6 +64,7 @@ try {
         nativeBuildRun = $env:RHWP_SKIA_RUN
         nativeSha256 = $source.nativeSha256
         nativeCapabilities = $source.nativeCapabilities
+        nativeAcceptanceProfileOverrides = $source.acceptanceProfileOverrides
         executable = $exe.Name
         executableBytes = $exe.Length
         executableSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash.ToLowerInvariant()

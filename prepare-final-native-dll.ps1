@@ -26,6 +26,8 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     $receipt.sourceTree -ne $env:RHWP_SKIA_TREE -or
     $receipt.target -ne 'x86_64-pc-windows-msvc' -or
     $receipt.profile -ne 'release' -or
+    $receipt.acceptanceProfileOverrides.lto -cne 'thin' -or
+    $receipt.acceptanceProfileOverrides.codegenUnits -cne '16' -or
     $receipt.status -ne 'passed' -or
     $receipt.browserDependencyCheck -ne 'passed' -or
     $receipt.nativeCapabilities.abiVersion -ne 1 -or
@@ -46,6 +48,9 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     -not $receipt.nativeCapabilities.pageSetup -or
     -not $receipt.nativeCapabilities.tableObjectProperties -or
     -not $receipt.nativeCapabilities.insertEquation -or
+    -not $receipt.nativeCapabilities.textUnitSelection -or
+    -not $receipt.nativeCapabilities.characterFontColorFormatting -or
+    -not $receipt.nativeCapabilities.systemFontFamilies -or
     $receipt.nativeSha256 -notmatch '^[0-9a-f]{64}$' -or
     (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash -ne $receipt.nativeSha256) {
     throw 'The source-matched Native Skia DLL or validation receipt does not match the expected artifact.'
