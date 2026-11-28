@@ -164,7 +164,7 @@
                     <MenuFlyoutItem x:Name="FormatObjectPropertiesMenuItem" Text="개체 속성…" IsEnabled="False"
                                     Click="OnSelectedObjectPropertiesClicked" />
                 </MenuBarItem>
-                <MenuBarItem x:Name="InsertMenu" Title="입력" AccessKey="I" Visibility="Collapsed"
+                <MenuBarItem Title="입력" AccessKey="I"
                              AutomationProperties.AutomationId="InsertMenu">
                     <MenuFlyoutItem x:Name="InsertTableMenuItem" Text="표 삽입…" Click="OnInsertTableClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertTable" />

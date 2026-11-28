@@ -45,7 +45,7 @@ public sealed partial class MainWindow
                 FormattingTextColorButton.Visibility = appearanceFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 ParagraphStyleButton.Visibility = basicFormattingAvailable && capabilities.ParagraphStyles
                     ? Visibility.Visible : Visibility.Collapsed;
-                FormattingMenu.Visibility = ParagraphStyleButton.Visibility;
+                FormattingMenu.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 Visibility decorations = decorationFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 ApplyItalicButton.Visibility = decorations;
                 ApplyUnderlineButton.Visibility = decorations;
