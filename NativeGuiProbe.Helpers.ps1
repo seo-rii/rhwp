@@ -101,7 +101,7 @@ public static class RhwpAcceptanceInput
 
     private static Input Key(ushort key, uint flags)
     {
-        uint mapped = MapVirtualKey(key, 4);
+        uint mapped = key == 0xA5 ? 0xE038u : MapVirtualKey(key, 4);
         ushort scan = (ushort)(mapped & 0xFF);
         uint extended = (mapped & 0xFF00) == 0xE000 ? 1u : 0u;
         if (scan == 0) throw new InvalidOperationException("No scan code for virtual key " + key);

@@ -9,6 +9,8 @@ param(
     [ValidateRange(1, 60)]
     [int] $ProfileWaitSeconds = 15,
 
+    [string] $CellFixture,
+
     [switch] $ProvisionRunnerKorean
 )
 
@@ -21,12 +23,15 @@ $result = [ordered] @{
     lastCheck = 'interactive Windows PowerShell prerequisites'
     windowsReferencePassed = $false
     koreanIMETested = $false
+    nestedCell = [ordered] @{ status = 'not-requested' }
 }
 $originalLanguages = $null
 $originalDefault = ''
 $restoreLanguages = $false
 $restoreDefault = $false
 $app = $null
+$fixture = $null
+$fixtureCopy = $null
 
 # Dubeolsik positions G K S R M F produce 한글. The space ends composition.
 $noPump = { return }
@@ -153,6 +158,32 @@ function Test-WindowsKoreanReference {
     }
 }
 
+function Find-NestedCellTarget($window, [string] $label) {
+    $canvas = Find-RhwpId $window 'DocumentCanvas'
+    if (-not $canvas) { return }
+
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    foreach ($candidate in (Find-RhwpClass $canvas 'DocumentParagraph')) {
+        if ($candidate.Current.Name -cne $label -or $candidate.Current.IsOffscreen) { continue }
+        $rect = $candidate.Current.BoundingRectangle
+        if ($rect.IsEmpty -or $rect.Width -lt 6 -or $rect.Height -lt 6) { continue }
+
+        $depth = 0
+        $ancestor = $walker.GetParent($candidate)
+        while ($ancestor -and $ancestor.Current.AutomationId -ne 'DocumentCanvas') {
+            if ($ancestor.Current.ClassName -eq 'DocumentCell') { $depth++ }
+            $ancestor = $walker.GetParent($ancestor)
+        }
+        if ($depth -ge 2) {
+            return [PSCustomObject]@{
+                Depth = $depth
+                X = [int]($rect.Left + [Math]::Min(3, $rect.Width / 4))
+                Y = [int]($rect.Top + $rect.Height / 2)
+            }
+        }
+    }
+}
+
 try {
     . (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
     $result.lastCheck = 'Korean input profile is installed and configured'
@@ -254,12 +285,75 @@ try {
 
     $result.committedText = '한글 한글'
     $result.koreanIMETested = $true
+
+    if ($CellFixture) {
+        $result.nestedCell.status = 'in-progress'
+        $result.lastCheck = 'close blank document and open disposable nested-cell fixture'
+        $bodyApp = $app
+        $app = $null
+        $result.closedBlankDocumentCleanly = Stop-RhwpProbe $bodyApp
+        if (-not $result.closedBlankDocumentCleanly) { throw 'The blank document did not close cleanly.' }
+
+        $fixture = (Resolve-Path -LiteralPath $CellFixture).Path
+        $result.nestedCell.fixtureSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $fixture).Hash
+        $fixtureCopy = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-korean-cell-' + [guid]::NewGuid().ToString('N') + '.hwpx')
+        Copy-Item -LiteralPath $fixture -Destination $fixtureCopy
+        $label = '생년월일'
+        $expected = '한글 한글 ' + $label
+        $result.nestedCell.originalText = $label
+        $result.nestedCell.expectedText = $expected
+        $app = Start-RhwpProbe $exe $fixtureCopy
+
+        $result.lastCheck = 'find the editable paragraph in a visible nested cell'
+        $window = Wait-RhwpState $app $result.lastCheck {
+            param($window)
+            $app.MainWindowTitle.Contains([IO.Path]::GetFileName($fixtureCopy)) -and
+                (Find-NestedCellTarget $window $label)
+        } 60
+        $point = Find-NestedCellTarget $window $label
+        $result.nestedCell.depth = $point.Depth
+        Set-RhwpForeground $app
+        Assert-RhwpForeground $app
+        [RhwpAcceptanceInput]::Click($point.X, $point.Y, $app.Id)
+        $null = Wait-RhwpState $app 'nested cell native editor input focus' { Test-RhwpFocus $app 'DirectEditorInput' } 12
+
+        $result.lastCheck = 'nested-cell editor thread uses Korean input locale 0412'
+        $layout = Select-KoreanInput $app.MainWindowHandle $noPump
+        $result.nestedCell.editorLayout = $layout
+        if (-not $layout.foreground -or $layout.language -ne 0x0412) {
+            $result.nestedCell.status = 'blocked'
+            Stop-Blocked 'The nested-cell editor thread could not obtain the active Korean input profile.'
+        }
+        $null = Wait-RhwpState $app 'nested cell still focused after profile selection' { Test-RhwpFocus $app 'DirectEditorInput' }
+
+        $result.lastCheck = 'two consecutive Dubeolsik phrases commit before original text in the same nested cell'
+        Send-KoreanKeys $app.MainWindowHandle @(0x24) # Home
+        Start-Sleep -Milliseconds 140
+        Send-KoreanPhrase $app.MainWindowHandle $noPump
+        Send-KoreanPhrase $app.MainWindowHandle $noPump
+        try {
+            $window = Wait-RhwpState $app $result.lastCheck {
+                param($window)
+                $app.MainWindowTitle.Contains(' * ') -and (Find-NestedCellTarget $window $expected)
+            } 15
+        }
+        finally {
+            $app.Refresh()
+            if (-not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+                $result.nestedCell.observedParagraphs = @(Read-RhwpParagraphs $window)
+            }
+        }
+        $result.nestedCell.committedText = $expected
+        $result.nestedCell.status = 'passed'
+    }
     $result.status = 'passed'
     Write-Output 'Windows and RHWP committed Hangul through the Korean IME from scan-code input.'
 }
 catch {
     $result.error = $_.Exception.Message
     if ($result.status -ne 'blocked') { $result.status = 'failed' }
+    if ($result.nestedCell.status -eq 'in-progress') { $result.nestedCell.status = $result.status }
     Write-Warning $result.error
 }
 finally {
@@ -275,6 +369,18 @@ finally {
     catch {
         $result.status = 'failed'
         $result.closeError = $_.Exception.Message
+    }
+
+    if ($fixtureCopy) {
+        try {
+            if (Test-Path -LiteralPath $fixtureCopy) { Remove-Item -LiteralPath $fixtureCopy }
+            $result.nestedCell.originalFixtureUnchanged = (Get-FileHash -Algorithm SHA256 -LiteralPath $fixture).Hash -eq $result.nestedCell.fixtureSha256
+            if (-not $result.nestedCell.originalFixtureUnchanged) { throw 'The original HWPX fixture changed.' }
+        }
+        catch {
+            $result.status = 'failed'
+            $result.nestedCell.fixtureCleanupError = $_.Exception.Message
+        }
     }
 
     if ($restoreLanguages) {
