@@ -70,9 +70,12 @@ public static class WinUITouchGestureProbe
 
     private static void Send(int x, int y, int distance, uint flags)
     {
-        var contacts = new[] { Contact(1, x - distance, y, flags), Contact(2, x + distance, y, flags) };
+        var contacts = new[] { Contact(0, x - distance, y, flags), Contact(1, x + distance, y, flags) };
         if (!InjectTouchInput(2, contacts))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+        {
+            int error = Marshal.GetLastWin32Error();
+            throw new Win32Exception(error, string.Format("InjectTouchInput failed for flags 0x{0:X}, error {1}.", flags, error));
+        }
     }
 
     private static TouchInfo Contact(uint id, int x, int y, uint flags)

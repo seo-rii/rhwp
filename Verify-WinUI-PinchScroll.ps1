@@ -17,7 +17,7 @@ function Read-View($window) {
     if (-not $viewport) { return }
     $scroll = $null
     if (-not $viewport.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$scroll)) { return }
-    $zoom = Find-RhwpId $window 'DocumentZoom'
+    $zoom = Find-RhwpId $window 'ZoomValue'
     if (-not $zoom) {
         $zoom = Find-RhwpClass $window 'TextBlock' | Where-Object { $_.Current.Name -match '^\d+%$' } | Select-Object -First 1
     }
