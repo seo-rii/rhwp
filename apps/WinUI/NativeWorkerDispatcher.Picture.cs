@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record NativePictureLimits(int InputBytes, int MaxDimension);
+internal sealed record NativePictureLimits(int InputBytes, int MaxDimension, bool SupportsCellInsertion);
 internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint Control);
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
     bool TreatAsChar, bool SizeProtect, bool Locked);
@@ -17,7 +17,9 @@ internal sealed partial class NativeWorkerDispatcher
             ? capabilities.GetProperty("maxPictureBytes").GetInt32() : 0;
         int maxDimension = HasCapability(capabilities, "pictureObjectProperties")
             ? capabilities.GetProperty("maxPictureObjectSize").GetInt32() : 0;
-        return maxInput > 0 || maxDimension > 0 ? new NativePictureLimits(maxInput, maxDimension) : null;
+        return maxInput > 0 || maxDimension > 0
+            ? new NativePictureLimits(maxInput, maxDimension, HasCapability(capabilities, "insertPictureInCell"))
+            : null;
     }
 
     public Task<EditResult> InsertPictureAsync(DocumentTarget expected, byte[] bytes, CancellationToken cancellation) =>

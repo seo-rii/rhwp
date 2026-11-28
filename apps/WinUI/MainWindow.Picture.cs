@@ -11,8 +11,8 @@ public sealed partial class MainWindow
     private async void OnInsertPictureClicked(object sender, RoutedEventArgs args)
     {
         await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable || pictureLimits is not { InputBytes: > 0 } ||
-            !TryGetBodyInsertionCaret(out PageInfo? requested, out TextPosition? caret))
+        if (!DocumentActionsAvailable || pictureLimits is not { InputBytes: > 0 } limits ||
+            !TryGetInsertionCaret(limits.SupportsCellInsertion, out PageInfo? requested, out TextPosition? caret))
             return;
 
         string? path = null;
@@ -48,10 +48,12 @@ public sealed partial class MainWindow
             return;
 
         if ((dropLocation is Point location && !await MovePointerSelectionAsync(requested, location, extend: false)) ||
-            !TryGetBodyInsertionCaret(out PageInfo? current, out TextPosition? caret) ||
+            !TryGetInsertionCaret(limits.SupportsCellInsertion, out PageInfo? current, out TextPosition? caret) ||
             (requestedCaret is not null && !SamePosition(caret, requestedCaret)))
         {
-            StatusText.Text = "본문의 텍스트 위치에 그림을 넣을 수 있습니다.";
+            StatusText.Text = limits.SupportsCellInsertion
+                ? "본문이나 표 셀의 입력 위치에 그림을 넣으세요."
+                : "본문의 텍스트 위치에 그림을 넣을 수 있습니다.";
             return;
         }
 

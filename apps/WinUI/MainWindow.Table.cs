@@ -34,7 +34,8 @@ public sealed partial class MainWindow
         if (directQueueRunning || InsertPictureMenuItem is null)
             return;
 
-        bool canInsert = DocumentActionsAvailable && TryGetBodyInsertionCaret(out _, out _);
+        bool canInsert = DocumentActionsAvailable && TryGetInsertionCaret(true, out _, out _);
+        bool inCell = editorInfo?.Selection?.Focus.CellPath.Length > 0;
         bool hasPictureInsertion = pictureLimits is { InputBytes: > 0 };
         InsertMenu.Visibility = tableLimits is not null || equationLimits is not null || shapeLimits is not null ||
             hasPictureInsertion
@@ -43,20 +44,24 @@ public sealed partial class MainWindow
         InsertEquationMenuItem.Visibility = equationLimits is not null ? Visibility.Visible : Visibility.Collapsed;
         InsertShapeMenuItem.Visibility = shapeLimits is not null ? Visibility.Visible : Visibility.Collapsed;
         InsertPictureMenuItem.Visibility = hasPictureInsertion ? Visibility.Visible : Visibility.Collapsed;
-        InsertTableMenuItem.IsEnabled = canInsert && tableLimits is not null;
-        InsertEquationMenuItem.IsEnabled = canInsert && equationLimits is not null;
-        InsertShapeMenuItem.IsEnabled = canInsert && shapeLimits is not null;
-        InsertPictureMenuItem.IsEnabled = canInsert && hasPictureInsertion;
+        InsertTableMenuItem.IsEnabled = canInsert && tableLimits is { } table && (!inCell || table.SupportsCellInsertion);
+        InsertEquationMenuItem.IsEnabled = canInsert && !inCell && equationLimits is not null;
+        InsertShapeMenuItem.IsEnabled = canInsert && !inCell && shapeLimits is not null;
+        InsertPictureMenuItem.IsEnabled = canInsert && hasPictureInsertion && (!inCell || pictureLimits!.SupportsCellInsertion);
     }
 
-    private bool TryGetBodyInsertionCaret([NotNullWhen(true)] out PageInfo? current, [NotNullWhen(true)] out TextPosition? caret)
+    private bool TryGetBodyInsertionCaret([NotNullWhen(true)] out PageInfo? current,
+        [NotNullWhen(true)] out TextPosition? caret) => TryGetInsertionCaret(false, out current, out caret);
+
+    private bool TryGetInsertionCaret(bool allowCells, [NotNullWhen(true)] out PageInfo? current,
+        [NotNullWhen(true)] out TextPosition? caret)
     {
         current = page;
         caret = null;
         if (closing || !directEditing || HasActiveComposition || current is null ||
             editorInfo is not { Editing: true, CompositionId: null, Selection: { } selection } info ||
             info.Target != current.Target || info.FontGeneration != current.FontGeneration ||
-            selection.Anchor.CellPath.Length != 0 || !SamePosition(selection.Anchor, selection.Focus))
+            (!allowCells && selection.Anchor.CellPath.Length != 0) || !SamePosition(selection.Anchor, selection.Focus))
             return false;
 
         caret = selection.Anchor;
@@ -67,7 +72,7 @@ public sealed partial class MainWindow
     {
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || tableLimits is not { } limits ||
-            !TryGetBodyInsertionCaret(out PageInfo? requestedPage, out TextPosition? requestedCaret))
+            !TryGetInsertionCaret(limits.SupportsCellInsertion, out PageInfo? requestedPage, out TextPosition? requestedCaret))
             return;
 
         (int Rows, int Columns)? size = await ShowTableSizeDialogAsync(limits);
@@ -76,8 +81,9 @@ public sealed partial class MainWindow
 
         await EnqueueDirectEdit(async () =>
         {
-            if (!TryGetBodyInsertionCaret(out PageInfo? current, out TextPosition? caret) ||
-                current.Target != requestedPage.Target || !SamePosition(requestedCaret, caret))
+            if (!TryGetInsertionCaret(limits.SupportsCellInsertion, out PageInfo? current, out TextPosition? caret) ||
+                current.Target != requestedPage.Target || current.FontGeneration != requestedPage.FontGeneration ||
+                !SamePosition(requestedCaret, caret))
                 return;
 
             EditResult edit = await worker.CreateTableAsync(current.Target, dimensions.Rows, dimensions.Columns,

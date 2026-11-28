@@ -160,7 +160,7 @@ public sealed partial class MainWindow : Window
             AcceptPageInput(point, out PageInfo sheet, out Point location))
             return new FileDropAction(picture, sheet, location);
 
-        StatusText.Text = picture is not null ? "본문의 텍스트 위치에 그림을 놓으세요." : pictureEnabled
+        StatusText.Text = picture is not null ? "문서의 입력 위치에 그림을 놓으세요." : pictureEnabled
             ? "HWP, HWPX, PNG 또는 JPEG 파일을 놓으세요." : "HWP 또는 HWPX 파일을 놓으세요.";
         return null;
     }

@@ -48,6 +48,8 @@ public sealed partial class MainWindow
             menu.Items.Add(ContextAction("전체 선택", "ContextSelectAll", OnContextSelectAll, true, "Ctrl+A"));
             if (InsertTableMenuItem.IsEnabled)
                 menu.Items.Add(ContextAction("표 삽입…", "ContextInsertTable", OnInsertTableClicked, true));
+            if (InsertPictureMenuItem.IsEnabled)
+                menu.Items.Add(ContextAction("그림 삽입…", "ContextInsertPicture", OnInsertPictureClicked, true));
             menu.Items.Add(new MenuFlyoutSeparator());
         }
 
