@@ -126,6 +126,12 @@ public static class RhwpAcceptanceInput
         Send(new[] { MouseButton(2), MouseButton(4) });
     }
 
+    public static void RightClick(int x, int y, int process)
+    {
+        MovePointer(x, y, process);
+        Send(new[] { MouseButton(0x08), MouseButton(0x10) });
+    }
+
     public static void Drag(int x, int y, int process, int dx, int dy)
     {
         MovePointer(x, y, process);

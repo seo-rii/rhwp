@@ -15,6 +15,9 @@ param(
     [Parameter(ParameterSetName = 'Full')]
     [switch] $CellOnly,
 
+    [Parameter(ParameterSetName = 'Full')]
+    [switch] $IncludeCellSelection,
+
     [Parameter(Mandatory)]
     [string] $Evidence
 )
@@ -139,6 +142,48 @@ function Read-NestedGuiDiagnostics($app) {
         Paragraphs = $all
         DocumentStatus = (Find-RhwpId $window 'DocumentStatus').Current.Name
     }
+}
+
+function Confirm-ParagraphDragSelection($process, [string] $first, [string] $second) {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'Run the physical clipboard test only on the disposable Windows runner.'
+    }
+    Add-Type -AssemblyName System.Windows.Forms
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+    $a = Find-VisibleNestedParagraph $window $first
+    $b = Find-VisibleNestedParagraph $window $second
+    if (-not $a -or -not $b -or $a.AutomationDepth -ne 2 -or $b.AutomationDepth -ne 2 -or
+        ($a.AutomationId -replace ':p[0-9]+$', '') -cne ($b.AutomationId -replace ':p[0-9]+$', '')) {
+        throw 'The probe could not locate the two adjacent paragraphs in the same nested cell.'
+    }
+    $start = [System.Windows.Rect]::Parse($a.Rect)
+    $end = [System.Windows.Rect]::Parse($b.Rect)
+    $x = [int][Math]::Ceiling($start.Left)
+    $y = [int]($start.Top + $start.Height / 2)
+    $endX = [int][Math]::Floor($end.Right)
+    $endY = [int]($end.Top + $end.Height / 2)
+    $sentinel = 'rhwp-before-cell-selection-' + [Guid]::NewGuid().ToString('N')
+    $expected = "$first`n$second"
+    try {
+        [System.Windows.Forms.Clipboard]::SetText($sentinel)
+        Assert-RhwpForeground $process
+        [RhwpAcceptanceInput]::Drag($x, $y, $process.Id, ($endX - $x), ($endY - $y))
+        Start-Sleep -Milliseconds 250
+        Send-RhwpKeys $process @(0x11, 0x43)
+        $deadline = [DateTime]::UtcNow.AddSeconds(6)
+        do {
+            Start-Sleep -Milliseconds 100
+            $copied = [System.Windows.Forms.Clipboard]::GetText().Replace("`r`n", "`n")
+        } while ($copied -ceq $sentinel -and [DateTime]::UtcNow -lt $deadline)
+        $selection = [PSCustomObject]@{
+            firstAutomationId = $a.AutomationId
+            secondAutomationId = $b.AutomationId
+            copied = if ($copied -cne $sentinel) { $copied }
+            complete = ($copied -ceq $expected)
+        }
+        return $selection
+    }
+    finally { [System.Windows.Forms.Clipboard]::Clear() }
 }
 
 function Save-NestedGuiScreenshot($app, [string] $name) {
@@ -364,6 +409,13 @@ try {
         Send-RhwpDigits $app '6'
         Confirm-Paragraph $app ('693' + $label)
         $result.nestedCell.vertical = 'Up and Down reached the expected separate cell paragraphs'
+        if ($IncludeCellSelection) {
+            $result.lastCheck = 'physical drag selects two paragraphs in the same nested cell'
+            $result.nestedCell.multiParagraphSelection = Confirm-ParagraphDragSelection $app '547' ('693' + $label)
+            if (-not $result.nestedCell.multiParagraphSelection.complete) {
+                throw 'Native copy did not preserve the complete physically selected multi-paragraph cell range.'
+            }
+        }
         $closed = Stop-RhwpProbe $app
         $app = $null
         if (-not $closed) { throw 'Nested cell document did not close cleanly after discarding the probe edits.' }

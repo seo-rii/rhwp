@@ -1,0 +1,213 @@
+name: Verify cumulative native WinUI editing on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-winui-native-objects-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: d8984068b89b00231441b2aefff534cdb9d1defc
+  RHWP_APP_TREE: 718d783551c9a94ee31ede6e00283d1073a17493
+  RHWP_SKIA_SOURCE: fcc5e2a20dd59bc2a7be7c507a50e4a6e3d9e798
+  RHWP_SKIA_TREE: 371d99f88fde115b939822f21cc0dd3ee870e2ed
+  RHWP_SKIA_RUN: '46147771728'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native WinUI candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 48
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+            /samples/hwpx/ref/ref_text.hwpx
+            /samples/hwpx/basic-table-01.hwpx
+          path: source
+
+      - name: Make the stable .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select and record the .NET 10 SDK without editing app source
+        shell: pwsh
+        run: |
+          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
+
+      - name: Download the validated Windows Native Skia DLL and provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-editor-objects-windows-x64
+          path: native
+
+      - name: Verify the exact Skia editing DLL and contract receipts
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
+
+      - name: Publish the standalone native WinUI executable and compile its XAML
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
+
+      - name: Verify native HWP/HWPX rendering and runtime payload
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
+          Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
+
+      - name: Run the managed table object smoke against the new Windows Native DLL
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
+          dotnet $smoke --table-object-contract-only
+
+      - name: Preserve the exact compiled standalone editor and licenses
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record archived download size and checksum
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
+          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify page setup geometry, editing transactions, and saved HWPX persistence
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-PageSetup.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-page-setup.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The native page setup dialog or saved page layout failed.' }
+
+      - name: Verify physical drag selection through two editable paragraphs in the same nested cell
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-cell-selection.json' -CellOnly -IncludeCellSelection
+          if ($LASTEXITCODE -ne 0) { throw 'The native nested cell selection range or keyboard editing failed.' }
+
+      - name: Verify empty untitled close and protect meaningful unsaved documents
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-UnsavedClose.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -NamedFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-unsaved-close.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows untitled or named close/save confirmation behavior failed.' }
+
+      - name: Verify the executable and live Windows app icon
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-AppIcon.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-app-icon.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows app icon smoke failed.' }
+
+      - name: Verify wide and narrow toolbar and capture observed app theme
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Toolbar.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence' -CaptureDark -VerifyCompactHeader
+          if ($LASTEXITCODE -ne 0) { throw 'Toolbar smoke failed.' }
+
+      - name: Verify native title bar, menu, and caption drag and capture the desktop
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -File './build-tools/Verify-WinUI-TitleBar.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' -Evidence './evidence'
+          if ($LASTEXITCODE -ne 0) { throw 'The native chrome UIA smoke failed.' }
+
+      - name: Verify right click on the native document opens the actual editing actions
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ContextPdf.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -TextFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -PdfFixture './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -Evidence './evidence/gui-context-menu.json' -Scenario Context
+          if ($LASTEXITCODE -ne 0) { throw 'Physical right click or the native context Copy command failed.' }
+
+      - name: Verify two actual current-page PDF dialogs display distinct nonblank document pixels
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ContextPdf.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -TextFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -PdfFixture './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -Evidence './evidence/gui-pdf-preview-pixels.json' -Scenario Pdf
+          if ($LASTEXITCODE -ne 0) { throw 'The native PDF preview did not visibly rasterize the current pages.' }
+
+      - name: Verify live native Equation insertion with undo, typing, and saved HWPX
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-Equation.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-equation.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The native equation GUI and editing persistence failed.' }
+
+      - name: Verify whole-table context selection, resizing, properties, and saved HWPX
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-TableObject.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/basic-table-01.hwpx' `
+            -Evidence './evidence/gui-table-object.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The native table object GUI and editing persistence failed.' }
+
+      - name: Preserve the Windows verification receipt and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-objects-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
