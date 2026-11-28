@@ -1,0 +1,94 @@
+name: Recheck standalone WinUI object deletion
+
+on:
+  push:
+    branches:
+      - task/8701-winui-object-deletion-recheck
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: 2cb80744cceb4a19bb405d48bfe01600afe33d8c
+  RHWP_APP_SHA256: f01e0e431e5976f60208ced338f8a1cdae1ff2683196960356ae4f3831a2e8ae
+  RHWP_NATIVE_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
+  RHWP_NATIVE_SHA256: 182cbc54fe405824da114a62e55b0402d7cfdf18bec810bd4d3471d795f96cc4
+
+jobs:
+  object-deletion:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out the GUI and fixture probes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /NativeGuiProbe.Helpers.ps1
+            /New-ObjectDeletionFixture.py
+            /Verify-WinUI-ObjectDeletion.ps1
+          path: build-tools
+
+      - name: Check out the matching Native Python bindings
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_NATIVE_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /bindings/Native/tests/
+            /bindings/Native/examples/
+          path: native-contracts
+
+      - name: Download the existing Windows executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46163336219
+          name: rhwp-winui-native-x64
+          path: package
+
+      - name: Download the exact matching Native fixture library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46161493323
+          name: rhwp-native-cell-feature-windows-x64
+          path: native
+
+      - name: Verify object selection, properties, and deletion on the exact executable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONUTF8 = '1'
+          $exe = './package/Rhwp.WinUI.exe'
+          $dll = './native/rhwp_native_ffi.dll'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
+            throw 'The standalone executable hash differs.'
+          }
+          if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_NATIVE_SHA256) {
+            throw 'The Native fixture library hash differs.'
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-object-delete.hwpx'
+          $geometry = Join-Path $env:RUNNER_TEMP 'rhwp-object-delete.json'
+          python './build-tools/New-ObjectDeletionFixture.py' --tests './native-contracts/bindings/Native/tests' `
+            --library $dll --output $fixture --geometry $geometry
+          $null = New-Item -ItemType Directory './evidence' -Force
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ObjectDeletion.ps1' `
+            -AppPath $exe -Fixture $fixture -Geometry $geometry -Evidence './evidence/gui-object-deletion.json'
+          $receipt = Get-Content './evidence/gui-object-deletion.json' -Raw | ConvertFrom-Json
+          if ($receipt.status -cne 'passed' -or -not $receipt.propertyDialogCanceled -or -not $receipt.cleanExit) {
+            throw 'The object interaction receipt is incomplete.'
+          }
+
+      - name: Save exact Windows object interaction evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-object-deletion-recheck-evidence
+          path: evidence/
+          if-no-files-found: warn

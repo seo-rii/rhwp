@@ -9,6 +9,20 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class RhwpObjectDeletionWindow
+{
+    private const uint GwOwner = 4;
+
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
+
+    public static IntPtr Owner(IntPtr window) { return GetWindow(window, GwOwner); }
+}
+'@
 
 function Read-Contents([string] $path) {
     $zip = [IO.Compression.ZipFile]::OpenRead($path)
@@ -104,6 +118,7 @@ try {
         $result.pictureBackspace.body -cne $before.body) {
         throw 'The saved picture deletion affected a different object or the document body.'
     }
+    $pictureDeletionHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
 
     $window = Wait-RhwpState $app 'the remaining table is available' { param($w) Get-FirstCell $w } 20
     $table = $geometryData.table
@@ -117,20 +132,43 @@ try {
             -not $app.MainWindowTitle.Contains(' * ')
     } 15
     $result.borderSelection = (Find-RhwpId $window 'DocumentStatus').Current.Name
+    $editorHandle = $app.MainWindowHandle
     [RhwpAcceptanceInput]::RightClick($edge.x, $edge.y, $app.Id)
     $window = Wait-RhwpState $app 'the selected border offers enabled Object Properties' {
         param($w)
         $properties = Find-RhwpId $w 'ContextTableObjectProperties'
         $properties -and $properties.Current.IsEnabled -and -not $properties.Current.IsOffscreen
     } 15
-    $result.objectProperties = (Find-RhwpId $window 'ContextTableObjectProperties').Current.Name
-    Send-RhwpKeys $app @(0x1B)
-    $window = Wait-RhwpState $app 'the context flyout closes with the table still selected' {
-        param($w)
-        $properties = Find-RhwpId $w 'ContextTableObjectProperties'
-        (-not $properties -or $properties.Current.IsOffscreen) -and
-            (Find-RhwpId $w 'DocumentStatus').Current.Name -match '표.*선택'
+    $properties = Find-RhwpId $window 'ContextTableObjectProperties'
+    $result.objectProperties = $properties.Current.Name
+    $properties.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $null = Wait-RhwpState $app 'the context command opens the owned Table Properties window' {
+        $foreground = [RhwpAcceptanceInput]::GetForegroundWindow()
+        if ([RhwpObjectDeletionWindow]::Owner($foreground) -ne $editorHandle) { return $false }
+        $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($foreground)
+        $close = Find-RhwpId $dialog 'PropertyClose'
+        $dialog.Current.ProcessId -eq $app.Id -and $dialog.Current.Name -ceq '표 속성' -and
+            (Find-RhwpId $dialog 'TableObjectPageBreak') -and
+            (Find-RhwpId $dialog 'TableObjectRepeatHeader') -and
+            $close -and $close.Current.IsEnabled -and -not $close.Current.IsOffscreen
     } 15
+    $dialogHandle = [RhwpAcceptanceInput]::GetForegroundWindow()
+    $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
+    $result.propertyDialog = $dialog.Current.Name
+    $close = Find-RhwpId $dialog 'PropertyClose'
+    $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $window = Wait-RhwpState $app 'cancel restores the editor with the same whole table selection' {
+        param($w)
+        -not [RhwpObjectDeletionWindow]::IsWindow($dialogHandle) -and
+            [RhwpAcceptanceInput]::GetForegroundWindow() -eq $editorHandle -and
+            (Find-RhwpId $w 'NewDocument').Current.IsEnabled -and
+            (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq $result.borderSelection -and
+            (Test-RhwpFocus $app 'DocumentCanvas') -and -not $app.MainWindowTitle.Contains(' * ')
+    } 15
+    if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -cne $pictureDeletionHash) {
+        throw 'Canceling Table Properties changed the saved document.'
+    }
+    $result.propertyDialogCanceled = $true
 
     Send-RhwpKeys $app @(0x2E)
     $window = Wait-RhwpState $app 'Delete immediately deleted the selected table' {
