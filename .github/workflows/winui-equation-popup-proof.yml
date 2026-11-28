@@ -1,0 +1,64 @@
+name: Verify the WinUI equation popup on the compiled candidate
+
+on:
+  push:
+    branches:
+      - task/8701-winui-equation-popup-proof-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
+  RHWP_APP_SHA256: 846fd96a9991a73f48a5ccaeb68250ac9aab55c8a66e2546026d68d7ce8007e6
+
+jobs:
+  equation-popup:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Check out the isolated probe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned editable HWPX fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          path: source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/ref/ref_text.hwpx
+      - name: Download the unchanged WinUI executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46161174611'
+          name: rhwp-winui-native-x64
+          path: candidate
+      - name: Verify input, autocomplete, live ink, and stored equation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = './candidate/Rhwp.WinUI.exe'
+          $receipt = Get-Content -Raw './candidate/build-receipt.json' | ConvertFrom-Json
+          if ($receipt.sourceRevision -cne $env:RHWP_APP_SOURCE -or
+              (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:RHWP_APP_SHA256) {
+              throw 'Downloaded equation candidate differs from the preflight build.'
+          }
+          $tokens = $null
+          $errors = $null
+          $probe = (Resolve-Path './Verify-WinUI-EquationPopup.ps1').Path
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
+          & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Evidence './evidence/gui-equation-popup.json'
+      - name: Preserve the Windows equation proof
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: winui-equation-popup-proof
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7

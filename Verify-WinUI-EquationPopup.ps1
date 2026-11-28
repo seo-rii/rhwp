@@ -259,10 +259,14 @@ catch {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
             $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
             $script = Find-RhwpId $window 'EquationScript'
+            $scriptText = $null
+            $focusedId = $null
+            if ($script) { $scriptText = Read-EquationScript $window }
+            if ($focused) { $focusedId = $focused.Current.AutomationId }
             $result.activeDialog = [ordered] @{
-                script = if ($script) { Read-EquationScript $window }
-                scriptFocused = Test-RhwpFocus $app 'EquationScript'
-                focusedId = if ($focused) { $focused.Current.AutomationId }
+                script = $scriptText
+                scriptFocused = (Test-RhwpFocus $app 'EquationScript')
+                focusedId = $focusedId
                 suggestionsVisible = [bool](Is-Visible (Find-RhwpId $window 'EquationSuggestions'))
                 previewVisible = [bool](Is-Visible (Find-RhwpId $window 'EquationPreviewImage'))
             }
