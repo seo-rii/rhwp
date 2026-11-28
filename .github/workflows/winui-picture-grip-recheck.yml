@@ -1,0 +1,61 @@
+name: Retest picture grip against the exact WinUI preflight executable
+
+on:
+  push:
+    branches: [task/8701-winui-picture-grip-recheck]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: 1ba01ef0155a57690ebe3c416f665a6d672136cb
+
+jobs:
+  proof:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Read UI probe and text fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Verify-PictureDrop.ps1
+            /NativeGuiProbe.Helpers.ps1
+            /RhwpExplorerDrop.Helpers.ps1
+            /RhwpShellFileDrop.cs
+            /samples/hwpx/ref/ref_text.hwpx
+      - name: Download fixed WinUI preflight package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46156246306'
+          artifact-ids: '15267134396'
+          path: app
+      - name: Verify exact EXE and drag a resize handle with the mouse
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = './app/Rhwp.WinUI.exe'
+          $receipt = Get-Content './app/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne 'aea68b6a086e69e32c19b36baee2eacc02c8caa5' -or
+              (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() -cne '26d5c9ba1d7fc5573ed6f8bdf0b2789a7ca33ea33dd76416d63e125216b001fb') {
+              throw 'The previously published EXE was not reproduced.'
+          }
+          New-Item -ItemType Directory -Path evidence | Out-Null
+          powershell.exe -NoLogo -NoProfile -Sta -File './Verify-PictureDrop.ps1' `
+            -AppPath $exe -Fixture './samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/picture-grip.json' -VerifyProperties -VerifyDrag
+          if ($LASTEXITCODE -ne 0) { throw 'The picture grip proof failed.' }
+      - name: Preserve picture evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-picture-grip-preflight-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
