@@ -1,0 +1,55 @@
+name: Validate the physical key paint probe on the verified Windows editor
+
+on:
+  push:
+    branches:
+      - task/8701-winui-key-paint-smoke-windows
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: b77db9732965e00897c2be4dc690175e8d1ab8b5
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out the isolated Windows test helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Download the verified reference editor
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46134175064'
+          name: rhwp-winui-native-x64
+          path: editor
+
+      - name: Verify and exercise the independent input paint sensor
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = '116385006db426445e97ddecc520ce8c13b8415a1d507a40a1f08714c3e3d230'
+          $exe = './editor/Rhwp.WinUI.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $expected) {
+              throw 'The archive does not contain the verified reference executable.'
+          }
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeKeyPaint.ps1' `
+            -AppPath $exe -Evidence './evidence/ascii-key-paint-baseline.json' -Trials 3
+          if ($LASTEXITCODE -ne 0) { throw 'Visible key paint smoke could not verify all reference trials.' }
+
+      - name: Preserve the small paint verification receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-key-paint-smoke
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
