@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
-  RHWP_APP_TREE: fa0493b1ff91b4b19e6def531d3d6e2d05954073
+  RHWP_APP_SOURCE: f322eca4c735d59f5afc9938b1a0b94b6db6d723
+  RHWP_APP_TREE: be0aa49d716e342a0e356b629c495555936c4ba8
   RHWP_SKIA_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
   RHWP_SKIA_TREE: b27e06d3ae79caea951189bf9bb44bc7fdd79051
   RHWP_SKIA_RUN: '46157648893'
@@ -212,7 +212,7 @@ jobs:
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-SelectedTextColor.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyAutomaticFontSize
+            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyFontSizeCommandContinuity
           if ($LASTEXITCODE -ne 0) { throw 'Selected text color or automatic font size failed.' }
 
       - name: Insert a supplementary Unicode character using the native symbol picker

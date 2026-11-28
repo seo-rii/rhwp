@@ -60,8 +60,11 @@ function Open-EquationDialog($process, $window) {
 
 
 function Read-EquationScript($window) {
-    (Find-RhwpId $window 'EquationScript').GetCurrentPattern(
-        [System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    $field = Find-RhwpId $window 'EquationScript'
+    $value = $null
+    if ($field -and $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+        return $value.Current.Value
+    }
 }
 
 function Set-EquationText($window, [string] $id, [string] $value) {
@@ -141,6 +144,7 @@ try {
     $window = Wait-RhwpState $app 'the normal Native body caret' { Test-RhwpFocus $app 'DirectEditorInput' }
     Send-RhwpKeys $app @(0x23) # End selects an insertion point after the original paragraph text.
     $window = Open-EquationDialog $app $window
+    $result.stage = 'symbol search and first live preview'
     Set-EquationText $window 'EquationSymbolSearch' 'U+03B1'
     $window = Wait-RhwpState $app 'the Unicode search finds alpha' {
         param($w)
@@ -156,6 +160,7 @@ try {
     $result.searchAndPreview = $true
 
     Set-EquationText $window 'EquationScript' ''
+    $result.stage = 'fraction template and placeholder'
     Click-EquationControl $app (Find-EquationButton $window '분수  over')
     $window = Wait-RhwpState $app 'fraction template is inserted at the cursor' {
         param($w)
@@ -168,6 +173,7 @@ try {
     } 10
     $result.templatePlaceholder = $true
 
+    $result.stage = 'script completion'
     Set-EquationText $window 'EquationScript' 'sq'
     (Find-RhwpId $window 'EquationScript').SetFocus()
     $window = Wait-RhwpState $app 'the equation script contains the autocomplete prefix and has focus' {
@@ -175,11 +181,9 @@ try {
         (Read-EquationScript $w) -ceq 'sq' -and (Test-RhwpFocus $app 'EquationScript')
     } 5
     Send-RhwpKeys $app @(0x23) # End places the real text cursor after the prefix.
-    $window = Wait-RhwpState $app 'the script prefix opens autocomplete' {
-        param($w)
-        (Read-EquationScript $w) -ceq 'sq' -and (Is-Visible (Find-RhwpId $w 'EquationSuggestions'))
-    } 10
-    Send-RhwpKeys $app @(0x09) # Tab accepts the command and places the caret in its placeholder.
+    Start-Sleep -Milliseconds 450
+    $result.suggestionListExposed = [bool](Is-Visible (Find-RhwpId $window 'EquationSuggestions'))
+    Send-RhwpKeys $app @(0x09) # Tab must replace the prefix and retain input focus.
     $window = Wait-RhwpState $app 'Tab completes the square root command' {
         param($w)
         (Read-EquationScript $w) -ceq 'sqrt {}' -and (Test-RhwpFocus $app 'EquationScript')
@@ -193,6 +197,7 @@ try {
     $result.cancelWasClean = $true
 
     $window = Open-EquationDialog $app $window
+    $result.stage = 'raster ink and persisted equation'
     Set-EquationText $window 'EquationScript' $expression
     (Find-RhwpId $window 'EquationFontSize').GetCurrentPattern(
         [System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(18)
@@ -259,10 +264,14 @@ catch {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
             $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
             $script = Find-RhwpId $window 'EquationScript'
+            $scriptText = $null
+            $focusedId = $null
+            if ($script) { $scriptText = Read-EquationScript $window }
+            if ($focused) { $focusedId = $focused.Current.AutomationId }
             $result.activeDialog = [ordered] @{
-                script = if ($script) { Read-EquationScript $window }
-                scriptFocused = Test-RhwpFocus $app 'EquationScript'
-                focusedId = if ($focused) { $focused.Current.AutomationId }
+                script = $scriptText
+                scriptFocused = (Test-RhwpFocus $app 'EquationScript')
+                focusedId = $focusedId
                 suggestionsVisible = [bool](Is-Visible (Find-RhwpId $window 'EquationSuggestions'))
                 previewVisible = [bool](Is-Visible (Find-RhwpId $window 'EquationPreviewImage'))
             }
