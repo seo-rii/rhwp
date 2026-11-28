@@ -110,7 +110,7 @@ try {
                         'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor',
                         'tableGridEditing', 'characterFontLanguageSlots', 'characterMetricsFormatting',
                         'drawingObjectSelection', 'picturePlacement', 'pageLayoutCommands', 'headerFooterEdit',
-                        'documentPdfExport')) {
+                        'documentPdfExport', 'documentDocxExport')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }

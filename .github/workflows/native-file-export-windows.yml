@@ -10,12 +10,12 @@ permissions:
   actions: read
 
 env:
-  RHWP_NATIVE_SOURCE: 5df97c4f3aa38c45f155899a56d75540df2219b9
-  RHWP_NATIVE_TREE: 031dd8bf8d37b44884c99829ebeb479c17ffd910
+  RHWP_NATIVE_SOURCE: dfb96f20a2bcf283f15f6f28663f145f2d36837a
+  RHWP_NATIVE_TREE: 74c74640c29fbb807492a023a2bf65eaeabd91cb
   RHWP_NATIVE_REUSE_RUN: ''
   RHWP_NATIVE_REUSE_ARCHIVE_SHA256: ''
-  RHWP_NATIVE_TEST_SOURCE: 5df97c4f3aa38c45f155899a56d75540df2219b9
-  RHWP_NATIVE_TEST_TREE: 031dd8bf8d37b44884c99829ebeb479c17ffd910
+  RHWP_NATIVE_TEST_SOURCE: dfb96f20a2bcf283f15f6f28663f145f2d36837a
+  RHWP_NATIVE_TEST_TREE: 74c74640c29fbb807492a023a2bf65eaeabd91cb
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
 
@@ -109,6 +109,30 @@ jobs:
           RAW_CANDIDATE_DIGEST: ${{ steps.candidate.outputs.artifact-digest || env.RHWP_NATIVE_REUSE_ARCHIVE_SHA256 }}
         run: |
           & './build-tools/verify-native-replace-all-worker-wait.ps1' -Repository './source' -Candidate './candidate' -Output './native' -Evidence './evidence'
+
+      - name: Open the exported Word document and validate its OOXML schema
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $validator = Join-Path $env:RUNNER_TEMP 'validate-word-package'
+          dotnet new console --output $validator --no-restore
+          dotnet add $validator package DocumentFormat.OpenXml --version 3.3.0
+          @'
+          using DocumentFormat.OpenXml;
+          using DocumentFormat.OpenXml.Packaging;
+          using DocumentFormat.OpenXml.Validation;
+
+          using var doc = WordprocessingDocument.Open(args[0], false);
+          var errors = new OpenXmlValidator(FileFormatVersions.Office2016).Validate(doc).ToList();
+          foreach (var error in errors)
+              Console.Error.WriteLine($"{error.Part?.Uri} {error.Path?.XPath} {error.Description}");
+          Console.WriteLine($"Open XML SDK reported {errors.Count} validation errors.");
+          return errors.Count == 0 ? 0 : 1;
+          '@ | Set-Content -LiteralPath (Join-Path $validator 'Program.cs') -Encoding utf8
+          dotnet run --project $validator --no-restore -- (Resolve-Path './evidence/markup/word-export.docx').Path |
+            Tee-Object -FilePath './evidence/word-schema.log'
+          if ($LASTEXITCODE -ne 0) { throw 'The Word package failed Open XML SDK validation.' }
 
       - name: Preserve the proved Native DLL
         id: native
