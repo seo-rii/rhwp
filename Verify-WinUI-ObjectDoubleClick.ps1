@@ -137,8 +137,10 @@ function Send-DoubleClick([int] $x, [int] $y) {
 
 function Select-ObjectWithDoubleClick($point, [string] $title, [string] $status) {
     $editorHandle = $app.MainWindowHandle
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($editorHandle)
+    $before = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
     [RhwpAcceptanceInput]::Click($point.x, $point.y, $app.Id)
-    $null = Wait-RhwpState $app "a single click selects $title without opening a dialog" {
+    $window = Wait-RhwpState $app "a single click selects $title without opening a dialog" {
         param($w)
         $pane = Find-RhwpId $w 'ObjectPropertiesPane'
         [RhwpAcceptanceInput]::GetForegroundWindow() -eq $editorHandle -and
@@ -147,6 +149,16 @@ function Select-ObjectWithDoubleClick($point, [string] $title, [string] $status)
             -not $app.MainWindowTitle.Contains(' * ')
     } 15
     Start-Sleep -Milliseconds ([RhwpObjectDoubleClick]::GetDoubleClickTime() + 50)
+    $after = (Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
+    $result.objectSelectionViewports += [ordered]@{
+        title = $title
+        screenPoint = $point
+        before = $before.ToString()
+        after = $after.ToString()
+    }
+    if ($before.IsEmpty -or $after.IsEmpty -or [Math]::Abs($after.Top - $before.Top) -gt 1) {
+        throw "Selecting $title moved the document viewport from $before to $after."
+    }
     Send-DoubleClick $point.x $point.y
 }
 
@@ -239,6 +251,7 @@ $result = [ordered]@{
     applicationSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     sourceRevision = $env:RHWP_APP_SOURCE
     fixtureSha256 = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    objectSelectionViewports = @()
 }
 
 try {
