@@ -115,6 +115,14 @@ function Assert-PersistedSize($appearance, [int] $size, [string] $text) {
     }
 }
 
+function Confirm-SelectedText($process, [string] $expected) {
+    Set-Clipboard -Value ([Guid]::NewGuid().ToString())
+    Send-RhwpKeys $process @(0x11, 0x43)
+    $null = Wait-RhwpState $process "the editor copy contains the exact selection '$expected'" {
+        (Get-Clipboard -Raw) -ceq $expected
+    } 8
+}
+
 function Read-HwpxXml($zip, [string] $name) {
     $reader = [IO.StreamReader]::new($zip.GetEntry($name).Open())
     try {
@@ -310,19 +318,22 @@ try {
         } 8
         Send-RhwpKeys $app @(0x24) # Home
         1..2 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x27) } # Select 안녕.
+        Confirm-SelectedText $app '안녕'
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
         $size = Find-RhwpId $window 'FormattingFontSize'
         $result.contextFontSizeWindow = $size.Current.BoundingRectangle.ToString()
         $size.SetFocus()
-        $size.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('21')
-        $null = Wait-RhwpState $app 'font-size input remains focused before right-click' {
+        $window = Wait-RhwpState $app 'font-size input owns focus before right-click' {
             Test-RhwpFocus $app 'FormattingFontSize'
         } 5
+        (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern(
+            [System.Windows.Automation.ValuePattern]::Pattern).SetValue('21')
         Click-LiveControl $app (Find-SampleParagraph $window) -Right
         $window = Wait-RhwpState $app 'context menu opens on the updated document revision' {
             param($w)
             Is-LiveControl (Find-RhwpId $w 'ContextFind')
         } 12
+        $result.contextCommandFoundEditedDocument = $app.MainWindowTitle.Contains(' * ')
         Invoke-FormattingButton (Find-RhwpId $window 'ContextFind')
         $null = Wait-RhwpState $app 'the context Find command opens the search panel' {
             Test-RhwpFocus $app 'SearchQuery'
@@ -345,13 +356,15 @@ try {
         Send-RhwpKeys $app @(0x23) # End
         1..4 | ForEach-Object { Send-RhwpKeys $app @(0x25) }
         1..5 | ForEach-Object { Send-RhwpKeys $app @(0x10, 0x25) } # Select Hello.
+        Confirm-SelectedText $app 'Hello'
         $window = Show-AppearanceCommands $app $window 'FormattingFontSize'
         $size = Find-RhwpId $window 'FormattingFontSize'
         $size.SetFocus()
-        $size.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('23')
-        $null = Wait-RhwpState $app 'font-size input remains focused before New' {
+        $window = Wait-RhwpState $app 'font-size input owns focus before New' {
             Test-RhwpFocus $app 'FormattingFontSize'
         } 5
+        (Find-RhwpId $window 'FormattingFontSize').GetCurrentPattern(
+            [System.Windows.Automation.ValuePattern]::Pattern).SetValue('23')
         Click-LiveControl $app (Find-RhwpId $window 'NewDocument')
         $buttonClass = [System.Windows.Automation.ControlType]::Button
         $window = Wait-RhwpState $app 'New opens the unsaved-changes dialog after the font size change' {
