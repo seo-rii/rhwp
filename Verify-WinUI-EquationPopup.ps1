@@ -77,11 +77,13 @@ function Set-EquationText($window, [string] $id, [string] $value) {
 function Read-PreviewLayout($window) {
     $image = Find-RhwpId $window 'EquationPreviewImage'
     $status = Find-RhwpId $window 'EquationPreviewStatus'
+    $imageBounds = if ($image) { $image.Current.BoundingRectangle.ToString() }
+    $statusName = if ($status) { $status.Current.Name }
     [ordered]@{
         imagePresent = [bool]$image
         imageVisible = [bool](Is-Visible $image)
-        imageBounds = if ($image) { $image.Current.BoundingRectangle.ToString() }
-        status = if ($status) { $status.Current.Name }
+        imageBounds = $imageBounds
+        status = $statusName
         statusVisible = [bool](Is-Visible $status)
     }
 }

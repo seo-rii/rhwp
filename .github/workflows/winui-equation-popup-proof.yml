@@ -55,7 +55,9 @@ jobs:
           $errors = $null
           $probe = (Resolve-Path './Verify-WinUI-EquationPopup.ps1').Path
           $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
-          if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
+          if ($errors.Count) {
+            throw ($errors | ForEach-Object { "${probe}:$($_.Extent.StartLineNumber): $($_.Message)" } | Out-String)
+          }
           & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-equation-popup.json' -RequireColor -VerifyPointerInsert
       - name: Preserve the Windows equation proof
