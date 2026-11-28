@@ -28,12 +28,12 @@ if ($changed | Where-Object { $_ -notmatch '^apps/WinUI(\.Smoke)?/' }) {
 $receiptPath = Join-Path $baseline 'build-receipt.json'
 $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json -AsHashtable
 $exe = Join-Path $baseline $receipt.executable
-if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
+if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or $receipt.sourceTree -ne $env:RHWP_SKIA_TREE -or
     (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $receipt.executableSha256) {
     throw 'The prior executable did not match the trusted GitHub build receipt.'
 }
 
-$extract = Join-Path $env:RUNNER_TEMP 'rhwp-native-launch/bundle'
+$extract = Join-Path $env:RUNNER_TEMP 'rhwp-native-input/bundle'
 $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = $extract
 $native = $null
 $app = Start-Process -FilePath $exe -WorkingDirectory $baseline -PassThru
@@ -46,7 +46,9 @@ try {
         if ($native) { break }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $native -or (Get-FileHash -Algorithm SHA256 -LiteralPath $native.FileName).Hash -ne $receipt.nativeSha256) {
+    $extractRoot = $extract + [IO.Path]::DirectorySeparatorChar
+    if (-not $native -or -not $native.FileName.StartsWith($extractRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $native.FileName).Hash -ne $receipt.nativeSha256) {
         throw 'The previously published executable did not extract its source-matched Native Skia DLL.'
     }
 }
@@ -69,3 +71,4 @@ $receipt.webView2NamedPackages = @($assets.libraries.Keys | Where-Object { $_ -m
 $receipt.webView2NamedPackagedFiles = @(Get-ChildItem -LiteralPath $baseline, $extract -Recurse -File |
     Where-Object Name -match 'webview|chromium|msedge' | ForEach-Object Name | Sort-Object -Unique)
 $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'build-receipt.json') -Encoding utf8
+"RHWP_VERIFIED_NATIVE_DLL=$($native.FileName)" >> $env:GITHUB_ENV

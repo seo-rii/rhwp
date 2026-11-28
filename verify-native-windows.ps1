@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory)]
     [string] $Evidence,
 
-    [switch] $VerifyManaged
+    [switch] $VerifyManaged,
+
+    [switch] $RequireSdkPayloadExcluded
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +35,13 @@ $runtimeVersions = @(
     "HKCU:/SOFTWARE/$runtimeClient"
 ) | ForEach-Object { Get-ItemPropertyValue -LiteralPath $_ -Name pv -ErrorAction SilentlyContinue } |
     Where-Object { $_ -and $_ -ne '0.0.0.0' } | Sort-Object -Unique
+$runtimeRoots = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:LOCALAPPDATA)
+$runtimeFiles = @($runtimeRoots | Where-Object { $_ } | ForEach-Object {
+    $candidate = Join-Path $_ 'Microsoft/EdgeWebView/Application'
+    if (Test-Path -LiteralPath $candidate) {
+        Get-ChildItem -LiteralPath $candidate -Filter 'msedgewebview2.exe' -File -Recurse
+    }
+})
 
 $app = Start-Process -FilePath $exe -ArgumentList ('"{0}"' -f $hwp) -WorkingDirectory $smoke -PassThru
 try {
@@ -94,6 +103,9 @@ $packagedWebView = @($files | Where-Object Name -match 'webview|chromium|msedge'
 if ($packagedWebView -match '^(msedgewebview2|msedge|chrome|chromium)\.exe$') {
     throw 'Unexpected embedded browser runtime executable.'
 }
+if ($RequireSdkPayloadExcluded -and ($packagedWebView -or $loadedWebViewModules)) {
+    throw "Unexpected WebView2-named SDK payload or modules: $packagedWebView $loadedWebViewModules"
+}
 if ($files | Where-Object { $_.Extension -eq '.wasm' -or $_.FullName -match '[\\/]Studio[\\/]' }) {
     throw 'Unexpected WASM or Studio payload in the native executable.'
 }
@@ -102,7 +114,8 @@ $receipt.sourceTree = $env:RHWP_APP_TREE
 $receipt.renderedAndExposedThroughUIA = @([IO.Path]::GetFileName($hwp), [IO.Path]::GetFileName($hwpx))
 $receipt.nativeModuleFromStandaloneBundle = $true
 $receipt.webView2RuntimeRegistryVersions = @($runtimeVersions)
-$receipt.webView2ExecutableFolderUnavailableForSmoke = $true
+$receipt.webView2RuntimeFilesDetectedInDefaultFolders = [bool]$runtimeFiles
+$receipt.webView2ExecutableFolderUnavailableForSmoke = -not (Test-Path -LiteralPath $env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER)
 $receipt.webView2NamedPackages = @($assets.libraries.Keys | Where-Object { $_ -match 'webview|chromium' } | Sort-Object -Unique)
 $receipt.webView2NamedDeps = $depsWebView
 $receipt.webView2NamedPackagedFiles = $packagedWebView
