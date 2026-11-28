@@ -35,10 +35,11 @@ if ($receipt.acceptanceProfileOverrides.lto -cne 'thin' -or
     throw 'Candidate used a different Native Windows acceptance profile.'
 }
 
-function Invoke-NativeContract([string] $name, [string] $scriptPath, [switch] $LibraryOption) {
+function Invoke-NativeContract([string] $name, [string] $scriptPath, [switch] $LibraryOption, [switch] $NativeSkia) {
     $contractArgs = @($scriptPath)
     if ($LibraryOption) { $contractArgs += '--library' }
     $contractArgs += $nativeDll
+    if ($NativeSkia) { $contractArgs += @('--native-skia', 'enabled', '--document-proof', (Join-Path $Evidence 'full-document.pdf')) }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $item = [ordered]@{
         status = 'running'
@@ -89,7 +90,8 @@ try {
     Invoke-NativeContract 'native-ime-edit' 'bindings/Native/tests/native_ime_edit_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-keys' 'bindings/Native/tests/native_cell_paragraph_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
-    Invoke-NativeContract 'live-document-pdf' 'bindings/Native/tests/native_worker_pdf_contract.py' -LibraryOption
+    Invoke-NativeContract 'header-footer' 'bindings/Native/tests/native_header_footer_contract.py' -LibraryOption
+    Invoke-NativeContract 'live-document-pdf' 'bindings/Native/tests/native_worker_pdf_contract.py' -LibraryOption -NativeSkia
     Invoke-NativeContract 'worker-wait' 'bindings/Native/tests/native_worker_contract.py'
     Invoke-NativeContract 'equation-insertion' 'bindings/Native/tests/native_equation_contract.py' -LibraryOption
     Invoke-NativeContract 'shape-insertion' 'bindings/Native/tests/native_shapes_contract.py' -LibraryOption
@@ -106,7 +108,7 @@ try {
                         'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor',
                         'tableGridEditing', 'characterFontLanguageSlots', 'characterMetricsFormatting',
                         'drawingObjectSelection', 'picturePlacement', 'pageLayoutCommands', 'headerFooterEdit',
-                        'exportDocumentPdf')) {
+                        'documentPdfExport')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }
