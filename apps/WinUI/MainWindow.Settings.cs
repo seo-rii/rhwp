@@ -151,7 +151,7 @@ public sealed partial class MainWindow
     private static TextBlock SettingsHeading(string text)
     {
         var heading = new TextBlock { Text = text, FontWeight = FontWeights.SemiBold };
-        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.HeadingLevel2);
+        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
         return heading;
     }
 
