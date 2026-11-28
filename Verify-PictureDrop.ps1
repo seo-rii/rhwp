@@ -339,13 +339,17 @@ try {
         $app = Start-RhwpProbe $exe $copy
         $editor = Wait-Document $app $copy $exampleText
         $editorHandle = $app.MainWindowHandle
-        $canvas = Find-RhwpId $editor 'DocumentCanvas'
-        $paragraph = Find-RhwpClass $canvas 'DocumentParagraph' | Where-Object {
-            $_.Current.Name -ceq $exampleText -and -not $_.Current.IsOffscreen -and
-                -not $_.Current.BoundingRectangle.IsEmpty
-        } | Select-Object -First 1
-        if (-not $paragraph) { throw 'The fixture paragraph is not physically visible.' }
-        $bounds = $paragraph.Current.BoundingRectangle
+        $bounds = Wait-PictureValue $app 'a visible current paragraph peer' {
+            $current = [System.Windows.Automation.AutomationElement]::FromHandle($editorHandle)
+            $canvas = Find-RhwpId $current 'DocumentCanvas'
+            if ($canvas) {
+                $paragraph = Find-RhwpClass $canvas 'DocumentParagraph' | Where-Object {
+                    $_.Current.Name -ceq $exampleText -and -not $_.Current.IsOffscreen -and
+                        -not $_.Current.BoundingRectangle.IsEmpty
+                } | Select-Object -First 1
+                if ($paragraph) { $paragraph.Current.BoundingRectangle }
+            }
+        }
         Set-RhwpForeground $app
         $dropX = [int]($bounds.Left + $bounds.Width * 0.5)
         $dropY = [int]($bounds.Top + $bounds.Height * 0.5)
