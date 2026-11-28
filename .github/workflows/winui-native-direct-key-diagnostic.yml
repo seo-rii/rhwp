@@ -1,0 +1,64 @@
+name: Diagnose native WinUI keyboard input
+
+on:
+  push:
+    branches:
+      - task/8701-winui-native-direct-key-diagnostic
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: c66030a6dcc6cbe20a33ea899f2af6b3f1ea92c4
+  RHWP_APP_SHA256: f0f9f955162d4c6c6e8311828af5ac629b838ed77deae51e2b9f759e4991919a
+
+jobs:
+  diagnose:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: diagnostic
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the exact verified Windows executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46119577774
+          name: rhwp-winui-native-x64
+          path: artifact
+
+      - name: Diagnose keyboard input without rebuilding the app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = './artifact/Rhwp.WinUI.exe'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $env:RHWP_APP_SHA256) {
+            throw 'Downloaded executable SHA-256 does not match the source-pinned build.'
+          }
+          New-Item -ItemType Directory -Path './evidence' | Out-Null
+          powershell.exe -NoLogo -NoProfile -File './diagnostic/verify-native-direct-edit.ps1' `
+            -AppPath $exe -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-direct-edit-diagnostic.json'
+
+      - name: Preserve the keyboard evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-keyboard-diagnostic
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
