@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
-  RHWP_APP_SHA256: 846fd96a9991a73f48a5ccaeb68250ac9aab55c8a66e2546026d68d7ce8007e6
+  RHWP_APP_SOURCE: f322eca4c735d59f5afc9938b1a0b94b6db6d723
+  RHWP_APP_SHA256: f30d6575cd2dbc609db2d4dc50120774422751b0765b7673f1d8884bdafe3ed8
 
 jobs:
   equation-popup:
@@ -35,7 +35,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: '46161174611'
+          run-id: '46162329685'
           name: rhwp-winui-native-x64
           path: candidate
       - name: Verify input, autocomplete, live ink, and stored equation
@@ -54,7 +54,7 @@ jobs:
           $probe = (Resolve-Path './Verify-WinUI-EquationPopup.ps1').Path
           $null = [System.Management.Automation.Language.Parser]::ParseFile($probe, [ref]$tokens, [ref]$errors)
           if ($errors.Count) { throw ($errors | ForEach-Object Message | Out-String) }
-          & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Evidence './evidence/gui-equation-popup.json'
+          & $probe -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Evidence './evidence/gui-equation-popup.json' -VerifyPointerInsert
       - name: Verify selected text color and automatic font size
         if: always()
         shell: powershell
