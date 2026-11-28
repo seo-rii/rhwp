@@ -41,6 +41,15 @@ function Wait-DocumentWindows([string] $description, [scriptblock] $condition) {
         catch [System.Windows.Automation.ElementNotAvailableException] {}
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
+    $reported = @(Get-AppWindows | ForEach-Object {
+        $visible = $_
+        [ordered]@{
+            handle = $visible.Current.NativeWindowHandle
+            bounds = $visible.Current.BoundingRectangle.ToString()
+            tabs = @(Get-DocumentTabs $visible | ForEach-Object { $_.Current.Name })
+        }
+    })
+    $result.lastVisibleWindows = $reported
     throw "Timed out while checking $description."
 }
 
@@ -119,8 +128,12 @@ try {
     })
     $moved = @($windows | Where-Object { (Read-RhwpParagraphs $_) -contains '2' })[0]
     $source = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $sourceHandle })[0]
+    Position-EditorWindow $source ($area.Left + 12) ($area.Top + 25) $width $height
+    Position-EditorWindow $moved ($area.Left + $area.Width * 0.36) ($area.Top + $area.Height * 0.36) $width $height
+    $null = [RhwpAcceptanceInput]::SetForegroundWindow([IntPtr]$moved.Current.NativeWindowHandle)
+    Start-Sleep -Milliseconds 300
     $destination = @(Get-DocumentTabs $source)[0].Current.BoundingRectangle
-    Drag-DocumentTab (@(Get-DocumentTabs $moved)[0]) ([int]($destination.Right - 8)) ([int]($destination.Top + $destination.Height / 2))
+    Drag-DocumentTab (@(Get-DocumentTabs $moved)[0]) ([int]($destination.Left + $destination.Width * 0.60)) ([int]($destination.Top + $destination.Height / 2))
     $null = Wait-DocumentWindows 'both tabs are in the original window and the moved document still contains its undo result' {
         param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $sourceHandle -and
             @(Get-DocumentTabs $windows[0]).Count -eq 2 -and (Read-RhwpParagraphs $windows[0]) -contains '2'

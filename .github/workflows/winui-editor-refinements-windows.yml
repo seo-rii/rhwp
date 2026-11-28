@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 50ed19f6750b828f3c86fb804e6063571d9ca08b
-  RHWP_APP_TREE: 9fc29ae62e72e431647bd5617b259cdaa3445b67
+  RHWP_APP_SOURCE: 3e092ee4cd750cd66e6095ca9b6e0b646d8c505d
+  RHWP_APP_TREE: 23a735bce90df9059344d70dbced3c35ea7eb40f
   RHWP_SKIA_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
   RHWP_SKIA_TREE: 69c9886bd453dc06c0008cfd88d8d8d0c1db2055
   RHWP_SKIA_RUN: '46161493323'
@@ -167,10 +167,20 @@ jobs:
         if: always() && steps.package.outcome == 'success'
         shell: pwsh
         run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-SelectedTextColor.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyFontSizeCommandContinuity
-          if ($LASTEXITCODE -ne 0) { throw 'Selected text color or automatic font size failed.' }
+          $settings = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
+          $prior = if (Test-Path -LiteralPath $settings) { [IO.File]::ReadAllBytes($settings) }
+          try {
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($settings))
+            [IO.File]::WriteAllText($settings, '{"Theme":0,"DefaultAgent":0,"OpenDocumentsInTabs":false}')
+            powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-SelectedTextColor.ps1' `
+              -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+              -Evidence './evidence/gui-selected-color-and-size.json' -VerifyFontSizeCommandContinuity
+            if ($LASTEXITCODE -ne 0) { throw 'Selected text color or automatic font size failed.' }
+          }
+          finally {
+            if ($prior) { [IO.File]::WriteAllBytes($settings, [byte[]]$prior) }
+            else { [IO.File]::Delete($settings) }
+          }
 
       - name: Search Studio keyboard settings and inspect the native preferences
         if: always() && steps.package.outcome == 'success'

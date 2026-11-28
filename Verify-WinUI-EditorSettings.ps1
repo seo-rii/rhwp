@@ -137,10 +137,15 @@ try {
         Test-RhwpFocus $app 'DirectEditorInput'
     } 15
     Send-RhwpKeys $app @(0x11, 0x46)
-    $null = Wait-RhwpState $app 'the advertised Ctrl+F opens and focuses Find' {
-        param($w)
-        (Test-SettingsControl (Find-RhwpId $w 'SearchPanel')) -and (Test-RhwpFocus $app 'SearchQuery')
+    $window = Wait-RhwpState $app 'the advertised Ctrl+F opens Find' {
+        param($w) Test-SettingsControl (Find-RhwpId $w 'SearchQuery')
     } 15
+    Send-RhwpKeys $app @(0x37)
+    $null = Wait-RhwpState $app 'keyboard input reaches the newly opened Find box' {
+        param($w)
+        $query = Find-RhwpId $w 'SearchQuery'
+        $null -ne $query -and $query.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -eq '7'
+    } 10
     $result.findShortcutExecuted = $true
     Send-RhwpKeys $app @(0x1B)
 
