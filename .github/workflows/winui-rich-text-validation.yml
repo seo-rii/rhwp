@@ -129,6 +129,26 @@ jobs:
             -Evidence './evidence/gui-cell-selection.json' -CellOnly -IncludeCellSelection
           if ($LASTEXITCODE -ne 0) { throw 'The native nested cell selection range or keyboard editing failed.' }
 
+      - name: Verify page setup geometry, editing transactions, and saved HWPX persistence
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-PageSetup.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-page-setup.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The native page setup dialog or saved page layout failed.' }
+
+      - name: Verify physical drag selection through two editable paragraphs in the same nested cell
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-cell-selection.json' -CellOnly -IncludeCellSelection
+          if ($LASTEXITCODE -ne 0) { throw 'The native nested cell selection range or keyboard editing failed.' }
+
       - name: Verify real double and triple clicks in Korean body and nested cells
         shell: pwsh
         if: always() && steps.package.outcome == 'success'
