@@ -22,7 +22,7 @@ def run(library):
 
         def call(op, **arguments):
             request = {"op": op, **arguments}
-            if op not in {"new", "info", "cancelSave"}:
+            if op not in {"new", "info", "cancelSave", "acknowledgeSave"}:
                 request["target"] = target
             return worker.wait(worker.submit(request))
 
@@ -79,6 +79,10 @@ def run(library):
         capabilities = worker.host.call("capabilities")
         assert capabilities["characterTypingFormatting"]
         new_document()
+        blank = accepted("prepareSave", format="hwpx")
+        worker.copy_buffer(blank)
+        accepted("acknowledgeSave", documentId=target["documentId"], token=blank["token"])
+        assert not accepted("info")["info"]["isDirty"]
         set_format(bold=True)
         assert not accepted("info")["info"]["isDirty"]
         assert format_at(caret(0))["bold"] == uniform(True)
@@ -118,8 +122,8 @@ def run(library):
         cell = command("createTable", rows=1, columns=2)["selection"]["focus"]
         if capabilities.get("createTableInCell"):
             cell = command("createTable", rows=1, columns=1)["selection"]["focus"]
-        edit("replace", text="왼오")
-        starting_caret = selection_at(cell, 1)
+        edit("replace", text="맨왼오")
+        starting_caret = selection_at(cell, 2)
         base = format_at(starting_caret)
         set_format(textColor="#531bd9", fontSize=1400, strikethrough=True)
         applied = {**base, "textColor": uniform("#531bd9"), "fontSize": uniform(1400),
@@ -132,31 +136,31 @@ def run(library):
             expected = accepted("imeEditContext")["context"]
             return edit("applyImeEdit", expected=expected, edit={"kind": kind, **arguments})
 
-        composing = ime("commit", replacement=replacement(1, 1, ""),
-                        preedit={"replacement": replacement(1, 1, "ㅎ")})
+        composing = ime("commit", replacement=replacement(2, 2, ""),
+                        preedit={"replacement": replacement(2, 2, "ㅎ")})
         assert not composing["historyChanged"]
-        assert ime("continue", replacement=replacement(1, 2, "하"))["compositionId"] == composing["compositionId"]
-        expect_context("왼하오")
-        composed = ime("commit", replacement=replacement(1, 2, "한"),
-                       preedit={"replacement": replacement(2, 2, "ㄱ")})
+        assert ime("continue", replacement=replacement(2, 3, "하"))["compositionId"] == composing["compositionId"]
+        expect_context("맨왼하오")
+        composed = ime("commit", replacement=replacement(2, 3, "한"),
+                       preedit={"replacement": replacement(3, 3, "ㄱ")})
         assert composed["historyChanged"] and composed["compositionId"] != composing["compositionId"]
-        expect_context("왼한ㄱ오")
-        assert edit("cancelComposition", compositionId=composed["compositionId"])["selection"] == selection_at(cell, 2)
-        expect_context("왼한오")
-        assert format_at(selection_at(cell, 2)) == applied
-        assert ime("commitBatch", replacements=[replacement(0, 1, "왼쪽"),
-                                                replacement(2, 2, "글")])["historyChanged"]
-        expect_context("왼쪽한글오")
-        assert format_at(selection_at(cell, 0, 2)) == base
-        entered = selection_at(cell, 2, 4)
+        expect_context("맨왼한ㄱ오")
+        assert edit("cancelComposition", compositionId=composed["compositionId"])["selection"] == selection_at(cell, 3)
+        expect_context("맨왼한오")
+        assert format_at(selection_at(cell, 3)) == applied
+        assert ime("commitBatch", replacements=[replacement(0, 1, "가장"),
+                                                replacement(3, 3, "글")])["historyChanged"]
+        expect_context("가장왼한글오")
+        assert format_at(selection_at(cell, 0, 3)) == base
+        entered = selection_at(cell, 3, 5)
         assert format_at(entered) == applied
-        assert format_at(selection_at(cell, 4, 5)) == base
+        assert format_at(selection_at(cell, 5, 6)) == base
         for file_format in ("hwp", "hwpx"):
             save_and_verify(file_format, entered, applied)
         edit("undo")
-        expect_context("왼한오")
+        expect_context("맨왼한오")
         edit("undo")
-        expect_context("왼오")
+        expect_context("맨왼오")
         assert format_at(starting_caret) == base
 
 
