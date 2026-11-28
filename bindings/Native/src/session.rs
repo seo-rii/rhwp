@@ -968,6 +968,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
+        capabilities["deleteTableAndPictureObjects"] = true.into();
         capabilities["tableCellSelection"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();

@@ -276,6 +276,9 @@ pub enum NativeEditCommand {
         width: u32,
         height: u32,
     },
+    DeletePictureObject {
+        picture: NativePictureObjectAddress,
+    },
     ResizePictureObject {
         picture: NativePictureObjectAddress,
         width: Option<u32>,
@@ -315,6 +318,9 @@ pub enum NativeEditCommand {
     SetTableObjectProperties {
         table: NativeTableObjectAddress,
         properties: NativeTableObjectPropertyChanges,
+    },
+    DeleteTableObject {
+        position: NativeTextPosition,
     },
     ResizeTableObject {
         table: NativeTableObjectAddress,
@@ -401,6 +407,9 @@ impl NativeEditor {
                 width,
                 height,
             } => self.insert_shape(expected_revision, shape, width, height)?,
+            NativeEditCommand::DeletePictureObject { picture } => {
+                self.delete_picture_object(expected_revision, picture)?
+            }
             NativeEditCommand::ResizePictureObject {
                 picture,
                 width,
@@ -435,6 +444,9 @@ impl NativeEditor {
             }
             NativeEditCommand::SetTableObjectProperties { table, properties } => {
                 self.set_table_object_properties(expected_revision, table, properties)?
+            }
+            NativeEditCommand::DeleteTableObject { position } => {
+                self.delete_table_object(expected_revision, position)?
             }
             NativeEditCommand::ResizeTableObject {
                 table,
