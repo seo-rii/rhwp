@@ -93,6 +93,7 @@ public sealed partial class DocumentEditor : UserControl
         SetWindowActivation(false);
         renderRequest?.Cancel();
         renderTimer.Stop();
+        UpdateAutomationDocument(null);
     }
 
     internal void ReportTabTransferFailure() => StatusText.Text = "문서 탭을 다른 창으로 옮길 수 없습니다.";
@@ -411,6 +412,7 @@ public sealed partial class DocumentEditor : UserControl
             PageScroll.UpdateLayout();
             PageScroll.ChangeView(view.Left, view.Top, null, true);
             RestorePageEditFocus();
+            UpdateAutomationDocument(page);
         }
         QueueRender();
         viewLoaded.TrySetResult();
