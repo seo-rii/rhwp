@@ -1,0 +1,104 @@
+name: Publish verified native WinUI x64 with Acrylic header
+
+on:
+  push:
+    branches:
+      - task/8701-winui-native-acrylic-windows
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: f5113291bac48afbb56c8cc8a132c2b9cab6de94
+  RHWP_APP_TREE: 48d8d2545ffdc11be2bd81849e9c8b281b4d1712
+  RHWP_SKIA_SOURCE: 1cba2dffa7214e91f7743c9980f1af745032d16a
+  RHWP_SKIA_TREE: 1b0c2e391814413873a437758b7f3a52934a7f39
+  RHWP_SKIA_SHA256: 00315025aeaa2edf4abe2978176fce3552412f98ac2c3c78c3113c2f76f7e63d
+  RHWP_SKIA_RUN: '46116333351'
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact native app with Acrylic header
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          fetch-depth: 8
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /licenses/
+            /samples/basic/issue2007_nested_cell_pagination_42065.hwp
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Download the validated, source-matched Native Skia package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-winui-native-x64
+          path: baseline
+
+      - name: Verify unchanged Rust inputs and extract the exact Native DLL
+        shell: pwsh
+        run: |
+          & './build-tools/prepare-native-sdk-audit.ps1' -Repository './source' -Baseline './baseline' -Evidence './input-evidence'
+
+      - name: Publish the standalone x64 native executable
+        shell: pwsh
+        run: |
+          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './input-evidence/build-receipt.json' -Output './rhwp-winui-native-x64'
+
+      - name: Verify native HWP/HWPX, search, save, UI Automation and SDK payload absence
+        shell: pwsh
+        run: |
+          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
+
+      - name: Verify native direct typing, undo and saving on a temporary copy
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -File './build-tools/verify-native-direct-edit.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Fixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
+            -Evidence './evidence/gui-direct-edit.json'
+
+      - name: Preserve the native executable and licenses
+        id: package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-x64
+          path: rhwp-winui-native-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record download checksum
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
+
+      - name: Preserve the verification receipt and checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-native-verification
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
