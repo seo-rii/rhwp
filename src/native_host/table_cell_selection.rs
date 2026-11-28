@@ -40,6 +40,7 @@ pub struct NativeTableCellQuery {
     pub anchor: Option<NativeTextPosition>,
     pub focus: Option<NativeTextPosition>,
     pub point: Option<NativeTableCellPoint>,
+    pub outer_border_tolerance: Option<f64>,
     pub movement: Option<NativeTableCellMove>,
     pub extend: bool,
     pub all: bool,
@@ -77,6 +78,35 @@ impl NativeDocumentSession {
             || (query.all && query.movement.is_some())
         {
             return Err(invalid("invalid table cell selection operation"));
+        }
+        if let Some(tolerance) = query.outer_border_tolerance {
+            if !(0.0..=32.0).contains(&tolerance)
+                || query.anchor.is_some()
+                || query.focus.is_some()
+                || query.movement.is_some()
+                || query.extend
+                || query.all
+            {
+                return Err(invalid("invalid table border hit test"));
+            }
+            let point = query
+                .point
+                .ok_or_else(|| invalid("table border hit test requires a page point"))?;
+            let hit = core.with_page_tree_cached(query.page, |tree| {
+                Ok(
+                    table_border_at_point(core, &tree.root, tree.root.bbox, point, tolerance).map(
+                        |(position, bounds, rows, columns)| NativeTableCellSelection {
+                            anchor: position.clone(),
+                            focus: position,
+                            bounds: vec![bounds],
+                            row_count: rows,
+                            column_count: columns,
+                            selected_cell_count: 1,
+                        },
+                    ),
+                )
+            })?;
+            return Ok(hit);
         }
 
         let anchor = query.anchor;
@@ -471,6 +501,80 @@ fn cell_at_point(
         true
     });
     hit
+}
+
+fn table_border_at_point(
+    core: &DocumentCore,
+    node: &RenderNode,
+    clip: BoundingBox,
+    point: NativeTableCellPoint,
+    tolerance: f64,
+) -> Option<(NativeTextPosition, NativeInteractionBounds, u16, u16)> {
+    use RenderNodeType as Node;
+    if !node.visible || node.editor_only || node.node_type.is_page_area() {
+        return None;
+    }
+    let clip = match &node.node_type {
+        Node::FootnoteArea | Node::TextBox => return None,
+        Node::Body {
+            clip_rect: Some(body),
+        } => clip_box(*body, clip)?,
+        _ => clip,
+    };
+    if let Node::Table(table) = &node.node_type {
+        if table.cell_context.is_some() {
+            return None;
+        }
+        let bounds = clip_box(node.bbox, clip)?;
+        let x = point.x;
+        let y = point.y;
+        let left = node.bbox.x;
+        let top = node.bbox.y;
+        let right = left + node.bbox.width;
+        let bottom = top + node.bbox.height;
+        if x < bounds.x - tolerance
+            || x > bounds.x + bounds.width + tolerance
+            || y < bounds.y - tolerance
+            || y > bounds.y + bounds.height + tolerance
+            || [
+                (x - left).abs(),
+                (x - right).abs(),
+                (y - top).abs(),
+                (y - bottom).abs(),
+            ]
+            .into_iter()
+            .all(|distance| distance > tolerance)
+        {
+            return None;
+        }
+
+        let address = LayoutTableAddress::from_node(node, table)?;
+        return node.children.iter().find_map(|child| {
+            let Node::TableCell(cell) = &child.node_type else {
+                return None;
+            };
+            let index = cell.model_cell_index? as usize;
+            let position = address.cell_position(index)?;
+            let model = resolve_table(core, &position).ok()?;
+            let position = position_in_cell(core, &position, model, index)?;
+            core.check_native_interaction_support(&position).ok()?;
+            Some((
+                position,
+                NativeInteractionBounds {
+                    x: node.bbox.x,
+                    y: node.bbox.y,
+                    width: node.bbox.width,
+                    height: node.bbox.height,
+                },
+                model.row_count,
+                model.col_count,
+            ))
+        });
+    }
+    node.children
+        .iter()
+        .rev()
+        .find_map(|child| table_border_at_point(core, child, clip, point, tolerance))
 }
 
 fn walk_table_cells(

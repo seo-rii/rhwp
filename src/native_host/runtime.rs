@@ -207,6 +207,7 @@ pub enum NativeRuntimeCommand {
         anchor: Option<NativeTextPosition>,
         focus: Option<NativeTextPosition>,
         point: Option<NativeTableCellPoint>,
+        outer_border_tolerance: Option<f64>,
         movement: Option<NativeTableCellMove>,
         #[serde(default)]
         extend: bool,

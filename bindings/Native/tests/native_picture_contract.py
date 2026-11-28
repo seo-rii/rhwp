@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise native picture insertion, selection, resize, history, and file round trips."""
+"""Exercise native picture and table objects, history, and file round trips."""
 
 import argparse
 from base64 import b64decode
@@ -150,6 +150,26 @@ def run(library):
                 worker.host.request(reopened, op="cancelSave", token=prepared["token"])
             finally:
                 worker.host.call("close", reopened)
+
+            if capabilities.get("deleteTableAndPictureObjects"):
+                delete = {"command": "deletePictureObject", "picture": address}
+                old_target = dict(target)
+                deleted = advance(accepted(op="executeCommand", target=target, command=delete)["outcome"])
+                assert deleted["documentChanged"] and deleted["historyChanged"]
+                assert deleted["selection"] == caret(1)
+                assert query() is None
+                assert call(op="executeCommand", target=old_target, command=delete)["code"] == "staleRevision"
+                assert call(op="executeCommand", target=target, command=delete)["code"] == "invalidArgument"
+                with ZipFile(BytesIO(save())) as package:
+                    section = ElementTree.fromstring(package.read("Contents/section0.xml"))
+                    assert not section.findall(".//hp:pic", PARAGRAPH_NS)
+                    assert [node.text for node in section.findall(".//hp:t", PARAGRAPH_NS)
+                            if node.text] == ["앞", "뒤"]
+                assert advance(accepted(op="undo", target=target)["outcome"])["selection"] == caret(2)
+                assert query() == resized_picture
+                assert advance(accepted(op="redo", target=target)["outcome"])["selection"] == caret(1)
+                assert query() is None
+                advance(accepted(op="undo", target=target)["outcome"])
 
             advance(accepted(op="undo", target=target)["outcome"])
             inspect(save(), ["앞", "", "뒤"], image, (300, 150))
@@ -372,6 +392,32 @@ def cell_insertion(library):
             inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image)
             assert advance(accepted("redo")) == after
             assert query()["properties"]["width"] == 900
+            if capabilities.get("deleteTableAndPictureObjects"):
+                delete = {"command": "deletePictureObject", "picture": address}
+                assert call("executeCommand", command={**delete, "picture": outside})["code"] == "invalidArgument"
+                after_delete = advance(accepted("executeCommand", command=delete))
+                expected = {**inner, "cellPath": address["cellPath"]}
+                assert after_delete == {"anchor": expected, "focus": expected}
+                assert query() is None
+                assert advance(accepted("undo")) == after
+                assert query()["properties"]["width"] == 900
+
+                table_position = inner if nested else left
+                table_delete = {"command": "deleteTableObject", "position": table_position}
+                assert call("executeCommand",
+                            command={**table_delete, "position": point(0)})["code"] == "invalidArgument"
+                advance(accepted("executeCommand", command=table_delete))
+                with ZipFile(BytesIO(save(worker, target, "hwpx"))) as package:
+                    section = ElementTree.fromstring(package.read("Contents/section0.xml"))
+                    assert len(section.findall(".//hp:tbl", PARAGRAPH_NS)) == int(nested)
+                    assert not section.findall(".//hp:pic", PARAGRAPH_NS)
+                    if nested:
+                        assert "이웃" in [node.text for node in section.findall(".//hp:t", PARAGRAPH_NS)]
+                assert advance(accepted("undo")) == after
+                assert query()["properties"]["width"] == 900
+                advance(accepted("redo"))
+                advance(accepted("undo"))
+
             if nested:
                 opened = worker.wait(worker.open_bytes(protect_outer_cell(saved), replace=target))
                 assert opened["ok"], opened
@@ -380,6 +426,13 @@ def cell_insertion(library):
                 protected = query()
                 assert protected["properties"]["locked"] and not protected["canResize"], protected
                 assert resize(width=1_200)["code"] == "unsupported"
+                if capabilities.get("deleteTableAndPictureObjects"):
+                    assert call("executeCommand", command={
+                        "command": "deletePictureObject", "picture": address,
+                    })["code"] == "unsupported"
+                    assert call("executeCommand", command={
+                        "command": "deleteTableObject", "position": inner,
+                    })["code"] == "unsupported"
                 assert accepted("info")["info"]["revision"] == target["revision"]
 
 

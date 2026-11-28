@@ -23,6 +23,7 @@ use crate::renderer::{
 use crate::{DocumentCore, HwpError};
 
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::object_deletion::{object_start, selection_after_delete};
 use super::{NativeDocumentSession, NativeHostError};
 
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -335,6 +336,50 @@ impl NativeEditor {
                 )?;
             }
             Ok(())
+        })
+    }
+
+    pub(super) fn delete_picture_object(
+        &mut self,
+        revision: u64,
+        address: NativePictureObjectAddress,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let core = self.session().document();
+        let (picture, owner_editable) = address.resolve(core).ok_or_else(|| {
+            NativeHostError::InvalidArgument("picture address is outside the document".into())
+        })?;
+        if !owner_editable || picture.common.locked || picture.lock {
+            return Err(NativeHostError::Unsupported(
+                "locked pictures and pictures in protected cells cannot be deleted".into(),
+            ));
+        }
+
+        let position = NativeTextPosition {
+            section: address.section,
+            paragraph: address.paragraph,
+            scalar_offset: 0,
+            cell_path: address.cell_path,
+        };
+        let owner = core.native_editable_text_paragraph(&position)?;
+        let control = address.control as usize;
+        let direct_picture = matches!(&owner.controls[control], Control::Picture(_));
+        let caret = object_start(owner, position, control)?;
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let path = legacy_cell_path(&caret.cell_path);
+
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            if !path.is_empty() {
+                let path = DocumentCore::format_path_json(&path);
+                core.delete_cell_picture_control_by_path_native(
+                    section, paragraph, &path, control,
+                )?;
+            } else if direct_picture {
+                core.delete_picture_control_native(section, paragraph, control)?;
+            } else {
+                core.delete_control_native(section, paragraph, control)?;
+            }
+            selection_after_delete(core, caret)
         })
     }
 

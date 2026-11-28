@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::{NativeInteractionBounds, NativeTextPosition};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeInteractionBounds, NativeTextPosition,
+};
 use crate::model::{
     control::Control,
     shape::SizeCriterion,
@@ -12,6 +14,7 @@ use crate::{DocumentCore, HwpError};
 
 use super::commands::MAX_CREATE_TABLE_CELLS;
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::object_deletion::{object_start, selection_after_delete};
 use super::{NativeDocumentSession, NativeHostError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -255,6 +258,44 @@ impl NativeEditor {
         self.edit_explicit_ranges_transaction(revision, |core| {
             core.set_table_properties_native(section, paragraph, control, &json)?;
             Ok(selection)
+        })
+    }
+
+    pub(super) fn delete_table_object(
+        &mut self,
+        revision: u64,
+        mut position: NativeTextPosition,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let core = self.session().document();
+        core.validate_native_text_position(&position)?;
+        let cell = position
+            .cell_path
+            .pop()
+            .ok_or_else(|| invalid("deleting a table requires a position inside the table"))?;
+        let control = cell.control as usize;
+        position.scalar_offset = 0;
+        let owner = core.native_editable_text_paragraph(&position)?;
+        let Some(Control::Table(table)) = owner.controls.get(control) else {
+            return Err(invalid("table address is outside the document"));
+        };
+        if !can_edit_table(table) {
+            return Err(unsupported(
+                "locked tables and tables containing protected cells cannot be deleted",
+            ));
+        }
+        let caret = object_start(owner, position, control)?;
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let path = legacy_cell_path(&caret.cell_path);
+
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            if path.is_empty() {
+                core.delete_table_control_native(section, paragraph, control)?;
+            } else {
+                let path = DocumentCore::format_path_json(&path);
+                core.delete_cell_table_control_by_path_native(section, paragraph, &path, control)?;
+            }
+            selection_after_delete(core, caret)
         })
     }
 
