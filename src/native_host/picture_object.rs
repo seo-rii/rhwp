@@ -1,4 +1,4 @@
-//! Editable top-level pictures backed by the document's picture commands.
+//! Editable pictures in body paragraphs and table cells.
 
 use std::io::Cursor;
 
@@ -6,7 +6,10 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::document_core::native_interaction::{legacy_cell_path, NativeInteractionBounds};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeCellPathEntry, NativeInteractionBounds, NativeTextPosition,
+    NATIVE_CELL_PATH_MAX_DEPTH,
+};
 use crate::model::{
     control::Control,
     image::Picture,
@@ -28,41 +31,38 @@ const MAX_IMAGE_AXIS: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 const HWPUNIT_PER_PIXEL: u32 = 75;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativePictureObjectAddress {
     pub section: u32,
+    /// Body paragraph containing the picture or its outermost table.
     pub paragraph: u32,
+    /// Picture index in the addressed paragraph.
     pub control: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cell_path: Vec<NativeCellPathEntry>,
 }
 
 impl NativePictureObjectAddress {
-    fn indices(self) -> (usize, usize, usize) {
-        (
-            self.section as usize,
-            self.paragraph as usize,
-            self.control as usize,
-        )
-    }
-
-    fn resolve(self, core: &DocumentCore) -> Option<&Picture> {
-        let (section, paragraph, control) = self.indices();
-        match core
-            .document()
-            .sections
-            .get(section)?
-            .paragraphs
-            .get(paragraph)?
-            .controls
-            .get(control)?
-        {
-            Control::Picture(picture) => Some(picture),
-            Control::Shape(shape) => match shape.as_ref() {
-                ShapeObject::Picture(picture) => Some(picture),
-                _ => None,
+    fn resolve<'a>(&self, core: &'a DocumentCore) -> Option<(&'a Picture, bool)> {
+        let position = NativeTextPosition {
+            section: self.section,
+            paragraph: self.paragraph,
+            scalar_offset: 0,
+            cell_path: self.cell_path.clone(),
+        };
+        let paragraph = core.native_text_paragraph(&position).ok()?;
+        let picture = match paragraph.controls.get(self.control as usize)? {
+            Control::Picture(picture) => picture,
+            Control::Shape(shape) if self.cell_path.is_empty() => match shape.as_ref() {
+                ShapeObject::Picture(picture) => picture,
+                _ => return None,
             },
-            _ => None,
-        }
+            _ => return None,
+        };
+        let owner_editable =
+            self.cell_path.is_empty() || core.native_editable_text_paragraph(&position).is_ok();
+        Some((picture, owner_editable))
     }
 }
 
@@ -110,14 +110,14 @@ impl NativeDocumentSession {
         page: u32,
         requested: NativePictureObjectAddress,
     ) -> Result<Option<NativePictureObject>, NativeHostError> {
-        self.find_picture_object(revision, page, |address, _| address == requested)
+        self.find_picture_object(revision, page, |address, _| address == &requested)
     }
 
     fn find_picture_object(
         &self,
         revision: u64,
         page: u32,
-        matches: impl Fn(NativePictureObjectAddress, BoundingBox) -> bool,
+        matches: impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
     ) -> Result<Option<NativePictureObject>, NativeHostError> {
         self.check_revision(revision)?;
         let core = self.document();
@@ -131,20 +131,20 @@ impl NativeDocumentSession {
 }
 
 fn picture_address(node: &RenderNode) -> Option<NativePictureObjectAddress> {
-    let (section, paragraph, control) = match &node.node_type {
+    let (section, paragraph, control, cell) = match &node.node_type {
         RenderNodeType::Image(image)
             if image.fill_mode.is_none()
                 && image.header_footer_ref.is_none()
-                && image.cell_context.is_none()
-                && image.cell_index.is_none() =>
+                && (image.cell_index.is_none() || image.cell_context.is_some()) =>
         {
             (
                 image.section_index?,
                 image.para_index?,
                 image.control_index?,
+                image.cell_context.as_ref(),
             )
         }
-        RenderNodeType::Placeholder(placeholder) if placeholder.cell_context.is_none() => {
+        RenderNodeType::Placeholder(placeholder) => {
             let reference = placeholder
                 .control_ref
                 .as_ref()
@@ -153,28 +153,48 @@ fn picture_address(node: &RenderNode) -> Option<NativePictureObjectAddress> {
                 reference.section_index,
                 reference.para_index,
                 reference.control_index,
+                placeholder.cell_context.as_ref(),
             )
         }
         _ => return None,
+    };
+    let (paragraph, cell_path) = match cell {
+        Some(cell) => {
+            if cell.in_textbox
+                || cell.path.is_empty()
+                || cell.path.len() > NATIVE_CELL_PATH_MAX_DEPTH
+            {
+                return None;
+            }
+            let path = cell
+                .path
+                .iter()
+                .map(|entry| {
+                    Some(NativeCellPathEntry {
+                        control: u32::try_from(entry.control_index).ok()?,
+                        cell: u32::try_from(entry.cell_index).ok()?,
+                        paragraph: u32::try_from(entry.cell_para_index).ok()?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (cell.parent_para_index, path)
+        }
+        None => (paragraph, Vec::new()),
     };
     Some(NativePictureObjectAddress {
         section: u32::try_from(section).ok()?,
         paragraph: u32::try_from(paragraph).ok()?,
         control: u32::try_from(control).ok()?,
+        cell_path,
     })
 }
 
 fn find_picture(
     core: &DocumentCore,
     node: &RenderNode,
-    matches: &impl Fn(NativePictureObjectAddress, BoundingBox) -> bool,
+    matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
 ) -> Option<NativePictureObject> {
-    if node.node_type.is_page_area()
-        || matches!(
-            node.node_type,
-            RenderNodeType::FootnoteArea | RenderNodeType::Table(_)
-        )
-    {
+    if node.node_type.is_page_area() || matches!(node.node_type, RenderNodeType::FootnoteArea) {
         return None;
     }
     if let Some(hit) = node
@@ -187,10 +207,16 @@ fn find_picture(
     }
     let address = picture_address(node)?;
     let bounds = node.bbox;
-    if bounds.width <= 0.0 || bounds.height <= 0.0 || !matches(address, bounds) {
+    if ![bounds.x, bounds.y, bounds.width, bounds.height]
+        .into_iter()
+        .all(f64::is_finite)
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+        || !matches(&address, bounds)
+    {
         return None;
     }
-    let picture = address.resolve(core)?;
+    let (picture, owner_editable) = address.resolve(core)?;
     Some(NativePictureObject {
         address,
         bounds: NativeInteractionBounds {
@@ -206,9 +232,9 @@ fn find_picture(
             original_height: picture.shape_attr.original_height,
             treat_as_char: picture.common.treat_as_char,
             size_protect: picture.common.size_protect,
-            locked: picture.common.locked || picture.lock,
+            locked: picture.common.locked || picture.lock || !owner_editable,
         },
-        can_resize: can_resize(picture),
+        can_resize: owner_editable && can_resize(picture),
     })
 }
 
@@ -319,10 +345,11 @@ impl NativeEditor {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        let picture = address.resolve(self.session().document()).ok_or_else(|| {
-            NativeHostError::InvalidArgument("picture address is outside the document".into())
-        })?;
-        if !can_resize(picture) {
+        let (picture, owner_editable) =
+            address.resolve(self.session().document()).ok_or_else(|| {
+                NativeHostError::InvalidArgument("picture address is outside the document".into())
+            })?;
+        if !owner_editable || !can_resize(picture) {
             return Err(NativeHostError::Unsupported(
                 "picture resizing requires an unprotected picture with absolute dimensions".into(),
             ));
@@ -341,11 +368,24 @@ impl NativeEditor {
         if width.is_none() && height.is_none() {
             return Ok(self.outcome(false, false));
         }
-        let (section, paragraph, control) = address.indices();
+        let section = address.section as usize;
+        let paragraph = address.paragraph as usize;
+        let control = address.control as usize;
         let selection = self.selection().clone();
         let properties = json!({"width": width, "height": height}).to_string();
         self.edit_explicit_ranges_transaction(revision, |core| {
-            core.set_picture_properties_native(section, paragraph, control, &properties)?;
+            if address.cell_path.is_empty() {
+                core.set_picture_properties_native(section, paragraph, control, &properties)?;
+            } else {
+                let path = DocumentCore::format_path_json(&legacy_cell_path(&address.cell_path));
+                core.set_cell_picture_properties_by_path_native(
+                    section,
+                    paragraph,
+                    &path,
+                    control,
+                    &properties,
+                )?;
+            }
             Ok(selection)
         })
     }

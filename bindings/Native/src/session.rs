@@ -988,6 +988,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();
         capabilities["pictureObjectProperties"] = true.into();
+        capabilities["cellPictureObjectProperties"] = true.into();
         capabilities["maxPictureObjectSize"] = MAX_PICTURE_SIZE.into();
         Ok(capabilities)
     })

@@ -4,6 +4,7 @@
 import argparse
 from base64 import b64decode
 from io import BytesIO
+from xml.dom import minidom
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -178,7 +179,7 @@ def cell_insertion(library):
             for paragraph in paragraphs
         ]
 
-    def inspect_cell_contents(hwpx, nested, prefix, tail, image=None):
+    def inspect_cell_contents(hwpx, nested, prefix, tail, image=None, dimensions=(300, 150)):
         with ZipFile(BytesIO(hwpx)) as package:
             section = ElementTree.fromstring(package.read("Contents/section0.xml"))
             outer, = section.findall("hp:p/hp:run/hp:tbl", PARAGRAPH_NS)
@@ -203,12 +204,27 @@ def cell_insertion(library):
             assert picture in paragraphs[-2].findall("hp:run/hp:pic", PARAGRAPH_NS)
             assert picture.find("hp:pos", PARAGRAPH_NS).get("treatAsChar") == "1"
             size = picture.find("hp:sz", PARAGRAPH_NS)
-            assert (size.get("width"), size.get("height")) == ("300", "150")
+            assert tuple(int(size.get(axis)) for axis in ("width", "height")) == dimensions
             assert package.read(asset) == image
+
+    def protect_outer_cell(hwpx):
+        result = BytesIO()
+        with ZipFile(BytesIO(hwpx)) as source, ZipFile(result, "w") as document:
+            for entry in source.infolist():
+                contents = source.read(entry)
+                if entry.filename == "Contents/section0.xml":
+                    section = minidom.parseString(contents)
+                    section.getElementsByTagNameNS("*", "tc")[0].setAttribute("protect", "1")
+                    contents = section.toxml(encoding="utf-8")
+                document.writestr(entry, contents)
+        return result.getvalue()
 
     with NativeWorker(library) as worker:
         def call(op, **arguments):
-            return worker.wait(worker.submit({"op": op, "target": target, **arguments}))
+            request = {"op": op, **arguments}
+            if op != "info":
+                request.setdefault("target", target)
+            return worker.wait(worker.submit(request))
 
         def accepted(op, **arguments):
             reply = call(op, **arguments)
@@ -238,6 +254,7 @@ def cell_insertion(library):
 
         capabilities = worker.host.call("capabilities")
         assert capabilities["createTableInCell"] and capabilities["insertPictureInCell"]
+        assert capabilities["cellPictureObjectProperties"]
         target = None
         for nested, prefix, tail, image in (
             (False, "", "첫 문단", PNG),
@@ -298,20 +315,72 @@ def cell_insertion(library):
                     for r, g, b, a in zip(pixels[0::4], pixels[1::4], pixels[2::4], pixels[3::4])
                 ), "the inserted picture should be visible inside its table cell"
 
-            inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image)
+            address = {"section": inner["section"], "paragraph": inner["paragraph"],
+                       "control": 0, "cellPath": inner["cellPath"][:-1] + [
+                           {**inner["cellPath"][-1], "paragraph": int(bool(prefix))},
+                       ]}
+            page = cell_caret["page"]
+
+            def query(stamp=None, requested=address):
+                return accepted("pictureObject", target=stamp or target, page=page,
+                                address=requested)["picture"]
+
+            def resize(stamp=None, requested=address, **size):
+                return call("executeCommand", target=stamp or target,
+                            command={"command": "resizePictureObject", "picture": requested, **size})
+
+            original = query()
+            assert original["address"] == address and original["canResize"], original
+            assert (original["properties"]["width"], original["properties"]["height"]) == (300, 150)
+            bounds = original["bounds"]
+            hit = accepted("pictureObjectAt", page=page, x=bounds["x"] + bounds["width"] / 2,
+                           y=bounds["y"] + bounds["height"] / 2)["picture"]
+            assert hit == original, hit
+            assert query(requested={**address, "cellPath": []}) is None
+            outside = {**address, "cellPath": address["cellPath"][:-1] + [
+                {**address["cellPath"][-1], "paragraph": 999},
+            ]}
+            assert query(requested=outside) is None
+            assert resize(requested=outside, width=600)["code"] == "invalidArgument"
+            assert resize(width=0)["code"] == "invalidArgument"
+            assert not resize(width=300)["outcome"]["documentChanged"]
+            previous = dict(target)
+            resized = advance(resize(width=900, height=450))
+            assert resized == after
+            assert resize(stamp=previous, width=1_000)["code"] == "staleRevision"
+            result = query()
+            assert result["bounds"]["width"] > bounds["width"], result
+            assert (result["properties"]["width"], result["properties"]["height"]) == (900, 450)
+
+            saved = save(worker, target, "hwpx")
+            inspect_cell_contents(saved, nested, prefix, tail, image, (900, 450))
             for file_format in ("hwp", "hwpx"):
                 reopened = worker.host.open_bytes(save(worker, target, file_format))
                 try:
                     prepared = worker.host.request(reopened, op="prepareSave", format="hwpx")
-                    inspect_cell_contents(worker.host.copy_buffer(prepared), nested, prefix, tail, image)
+                    inspect_cell_contents(worker.host.copy_buffer(prepared), nested, prefix, tail,
+                                          image, (900, 450))
                     worker.host.request(reopened, op="cancelSave", token=prepared["token"])
                 finally:
                     worker.host.call("close", reopened)
 
+            assert advance(accepted("undo")) == after
+            assert query()["properties"]["width"] == 300
             assert advance(accepted("undo")) == before
             inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail)
             assert advance(accepted("redo")) == after
             inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image)
+            assert advance(accepted("redo")) == after
+            assert query()["properties"]["width"] == 900
+            if nested:
+                opened = worker.wait(worker.open_bytes(protect_outer_cell(saved), replace=target))
+                assert opened["ok"], opened
+                target = {key: opened["info"][key] for key in ("documentId", "revision")}
+                accepted("beginEdit", selection=after)
+                protected = query()
+                assert protected["properties"]["locked"] and not protected["canResize"], protected
+                assert resize(width=1_200)["code"] == "unsupported"
+                assert accepted("info")["info"]["revision"] == target["revision"]
 
 
 if __name__ == "__main__":
