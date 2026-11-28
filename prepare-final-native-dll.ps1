@@ -13,9 +13,18 @@ if ($head -ne $env:RHWP_APP_SOURCE -or $tree -ne $env:RHWP_APP_TREE) {
     throw "Unexpected app revision $head with tree $tree."
 }
 git -C $Repository merge-base --is-ancestor $env:RHWP_SKIA_SOURCE $head
-$changes = @(git -C $Repository diff --name-only $env:RHWP_SKIA_SOURCE $head)
-if ($changes | Where-Object { $_ -notmatch '^apps/WinUI(\.Smoke)?/' }) {
-    throw 'The integrated app differs from the separately validated Native DLL source outside WinUI.'
+$outsideWinUI = @(git -C $Repository diff --name-only $env:RHWP_SKIA_SOURCE $head |
+    Where-Object { $_ -notmatch '^apps/WinUI(\.Smoke)?/' })
+if ($outsideWinUI.Count -ne 1 -or $outsideWinUI[0] -ne 'src/native_host/editor.rs') {
+    throw 'Unexpected source changes outside the WinUI application.'
+}
+# These exact Git blobs differ only by the removal of one trailing #[cfg(test)] module.
+$editor = 'src/native_host/editor.rs'
+$nativeEditor = git -C $Repository ls-tree $env:RHWP_SKIA_SOURCE $editor
+$appEditor = git -C $Repository ls-tree $head $editor
+if ($nativeEditor -notmatch '100644 blob 16bbb474ff52f93ade631992e67d64db5b599889\s' -or
+    $appEditor -notmatch '100644 blob f2c65cb172fb2d7e6f6aed68e1b6f65e6efbe36d\s') {
+    throw 'Native editor production source equivalence was not established.'
 }
 
 $artifact = (Resolve-Path -LiteralPath $NativeArtifact).Path

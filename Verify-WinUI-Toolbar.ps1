@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [switch] $CaptureDark
+    [switch] $CaptureDark,
+    [switch] $VerifyCompactHeader
 )
 
 $ErrorActionPreference = 'Stop'
@@ -117,9 +118,45 @@ function Capture-ToolbarWindow($process, [string] $fileName) {
             }
         })
         $luma = @($luma | Sort-Object)
+        $logo = $null
+        if ($VerifyCompactHeader) {
+            $dpi = [RhwpToolbarWindow]::GetDpiForWindow($process.MainWindowHandle)
+            $scale = $dpi / 96.0
+            $fileMenu = Find-RhwpId $window 'FileMenu'
+            $menu = $fileMenu.Current.BoundingRectangle
+            $raw = Find-RhwpId $window 'RhwpTitleLogo'
+            $pixels = 0
+            $points = @()
+            $left = [Math]::Max(0, [int]($menu.Left - $area.Left - 42 * $scale))
+            $right = [int]($menu.Left - $area.Left - 1)
+            $center = $menu.Top - $area.Top + $menu.Height / 2
+            for ($y = [int]($center - 12 * $scale); $y -lt [int]($center + 12 * $scale); $y++) {
+                for ($x = $left; $x -lt $right; $x++) {
+                    $color = $bitmap.GetPixel($x, $y)
+                    if ([int]$color.B - [int]$color.R -gt 45 -and [int]$color.G - [int]$color.R -gt 0) {
+                        $pixels++
+                        $points += [PSCustomObject]@{ x = $x; y = $y }
+                    }
+                }
+            }
+            $logo = [PSCustomObject]@{
+                matchedBluePixels = $pixels
+                visibleWidthDip = if ($pixels) {
+                    $xs = $points.x | Measure-Object -Minimum -Maximum
+                    [Math]::Round(($xs.Maximum - $xs.Minimum + 1) / $scale, 1)
+                }
+                rawElementFound = [bool]$raw
+                rawControlType = if ($raw) { $raw.Current.ControlType.ProgrammaticName }
+                rawSizeDip = if ($raw) {
+                    $box = $raw.Current.BoundingRectangle
+                    @([Math]::Round($box.Width / $scale, 1), [Math]::Round($box.Height / $scale, 1))
+                }
+            }
+        }
         [PSCustomObject]@{
             file = $fileName
             pixelWidth = $bitmap.Width
+            titleLogo = $logo
             pixelHeight = $bitmap.Height
             toolbarMedianLuminance = if ($luma.Count) { $luma[[int][Math]::Floor($luma.Count / 2)] } else { $null }
         }
@@ -141,6 +178,8 @@ function Read-ToolbarActions($window) {
                     enabled = $element.Current.IsEnabled
                     widthDip = [Math]::Round($element.Current.BoundingRectangle.Width * 96.0 / $dpi)
                     heightDip = [Math]::Round($element.Current.BoundingRectangle.Height * 96.0 / $dpi)
+                    centerYDip = [Math]::Round(($element.Current.BoundingRectangle.Top +
+                        $element.Current.BoundingRectangle.Height / 2) * 96.0 / $dpi, 1)
                 }
             }
         }
@@ -379,6 +418,11 @@ try {
     $result.wide = [ordered] @{ window = Resize-ToolbarWindow $app 1080 }
     $window = Enable-ToolbarFormatting $app
     $result.wide.actions = Read-ToolbarActions $window
+    if ($VerifyCompactHeader) {
+        $nativeBar = Find-RhwpId $window 'DocumentCommands'
+        $result.wide.commandBarHeightDip = [Math]::Round(
+            $nativeBar.Current.BoundingRectangle.Height * 96.0 / $result.wide.window.dpi, 1)
+    }
     $result.wide.capture = Capture-ToolbarWindow $app 'toolbar-wide-light.png'
     $result.formattingCaretMoves = Measure-FormattingDuringCaretMoves $app
 
@@ -494,8 +538,36 @@ try {
         }
     }
     $fontField = $result.wide.actions | Where-Object id -eq 'FormattingFontSize'
-    if (-not $fontField.visible -or [Math]::Abs($fontField.heightDip - 34) -gt 2) {
-        throw 'Expected the visible 34 DIP font size field.'
+    $expectedFontHeight = if ($VerifyCompactHeader) { 32 } else { 34 }
+    if (-not $fontField.visible -or [Math]::Abs($fontField.heightDip - $expectedFontHeight) -gt 2) {
+        throw "Expected a visible $expectedFontHeight DIP font size field."
+    }
+    if ($VerifyCompactHeader) {
+        if ($result.wide.commandBarHeightDip -gt 40) { throw 'The compact command bar exceeded 40 DIP.' }
+        $center = ($result.wide.actions | Where-Object id -eq 'NewDocument').centerYDip
+        foreach ($id in @('NewDocument', 'OpenDocument', 'SaveDocument', 'UndoButton', 'RedoButton', 'FindToolbar',
+                'FormattingToolbar', 'ApplyBold', 'FormattingFontSize', 'ApplyFontSize', 'AlignLeft', 'AlignCenter',
+                'AlignRight', 'AlignJustify', 'MoreAlignment')) {
+            $action = $result.wide.actions | Where-Object id -eq $id
+            $expectedHeight = if ($id -eq 'FormattingToolbar') { 36 }
+                elseif ($id -in @('NewDocument', 'OpenDocument', 'SaveDocument', 'UndoButton', 'RedoButton', 'FindToolbar')) { 38 }
+                else { 32 }
+            if (-not $action.visible -or [Math]::Abs($action.heightDip - $expectedHeight) -gt 2 -or
+                [Math]::Abs($action.centerYDip - $center) -gt 2) {
+                throw "Unexpected compact toolbar bounds for $id (height $($action.heightDip), center $($action.centerYDip))."
+            }
+        }
+        if ($result.dark.status -ne 'passed') { throw 'The dark WinUI toolbar could not be observed.' }
+        foreach ($capture in @($result.wide.capture, $result.narrow.capture, $result.dark.capture)) {
+            $logo = $capture.titleLogo
+            if (-not $logo -or $logo.matchedBluePixels -lt 20 -or $logo.visibleWidthDip -gt 20) {
+                throw "The rhwp logo was not visibly rendered in $($capture.file)."
+            }
+            if ($logo.rawElementFound -and ($logo.rawControlType -ne 'ControlType.Image' -or
+                [Math]::Abs($logo.rawSizeDip[0] - 20) -gt 1 -or [Math]::Abs($logo.rawSizeDip[1] - 20) -gt 1)) {
+                throw "Unexpected raw rhwp logo bounds in $($capture.file)."
+            }
+        }
     }
     if ($result.narrow.overflowSaveAsWidthDip -lt 100) {
         throw 'The save-as command lacked enough visible width for the overflow label.'
