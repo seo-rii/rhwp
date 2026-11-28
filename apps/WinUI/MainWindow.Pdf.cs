@@ -15,6 +15,7 @@ namespace Rhwp.WinUI;
 public sealed partial class MainWindow
 {
     private const uint MaxPdfPreviewPixels = 1536;
+    private const uint MaxPdfRasterPixels = 8192;
     private const ulong MaxPdfPreviewImageBytes = 12 * 1024 * 1024;
     private LivePdfLimits? pdfLimits;
     private CancellationTokenSource? pdfCancellation;
@@ -58,7 +59,8 @@ public sealed partial class MainWindow
             StatusText.Text = "PDF 미리보기를 만드는 중…";
             byte[] pdf = await worker.ExportPagePdfAsync(current, limits.MaxOutputBytes, token);
             ReadOnlyMemory<byte> prepared = pdf;
-            ImageSource image = await RenderPdfPreviewAsync(CryptographicBuffer.CreateFromByteArray(pdf), token);
+            ImageSource image = await RenderPdfPreviewAsync(CryptographicBuffer.CreateFromByteArray(pdf),
+                Root.XamlRoot.RasterizationScale, token);
             token.ThrowIfCancellationRequested();
             if (page != current)
                 throw new InvalidOperationException("미리 볼 문서 또는 쪽이 바뀌었습니다.");
@@ -129,7 +131,8 @@ public sealed partial class MainWindow
         }
     }
 
-    private static async Task<ImageSource> RenderPdfPreviewAsync(IBuffer bytes, CancellationToken token)
+    private static async Task<ImageSource> RenderPdfPreviewAsync(IBuffer bytes, double rasterizationScale,
+        CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         using var input = new InMemoryRandomAccessStream();
@@ -148,12 +151,16 @@ public sealed partial class MainWindow
         if (!double.IsFinite(size.Width) || !double.IsFinite(size.Height) || size.Width <= 0 || size.Height <= 0)
             throw new InvalidDataException("PDF 쪽 크기가 올바르지 않습니다.");
 
-        double scale = Math.Min(2.0, MaxPdfPreviewPixels / Math.Max((double)size.Width, size.Height));
-        var options = new PdfPageRenderOptions
-        {
-            DestinationWidth = (uint)Math.Clamp(Math.Ceiling(size.Width * scale), 1, MaxPdfPreviewPixels),
-            DestinationHeight = (uint)Math.Clamp(Math.Ceiling(size.Height * scale), 1, MaxPdfPreviewPixels),
-        };
+        // PDF render options use DIPs. Limit the longest requested edge and
+        // let the renderer preserve the page aspect ratio.
+        double longestEdge = Math.Max(size.Width, size.Height);
+        double edgeDips = Math.Min(longestEdge * 2, MaxPdfPreviewPixels / Math.Max(1, rasterizationScale));
+        uint destination = (uint)Math.Max(1, Math.Floor(edgeDips));
+        var options = new PdfPageRenderOptions { BitmapEncoderId = BitmapEncoder.PngEncoderId };
+        if (size.Width >= size.Height)
+            options.DestinationWidth = destination;
+        else
+            options.DestinationHeight = destination;
 
         using var raster = new InMemoryRandomAccessStream();
         await page.RenderToStreamAsync(raster, options);
@@ -164,12 +171,28 @@ public sealed partial class MainWindow
         raster.Seek(0);
         BitmapDecoder decoder = await BitmapDecoder.CreateAsync(raster);
         token.ThrowIfCancellationRequested();
-        if (decoder.PixelWidth is 0 or > MaxPdfPreviewPixels || decoder.PixelHeight is 0 or > MaxPdfPreviewPixels)
+        uint sourceWidth = decoder.PixelWidth;
+        uint sourceHeight = decoder.PixelHeight;
+        if (sourceWidth is 0 or > MaxPdfRasterPixels || sourceHeight is 0 or > MaxPdfRasterPixels)
             throw new InvalidDataException("PDF 미리보기의 픽셀 크기가 올바르지 않습니다.");
 
+        // The decoder reports physical pixels, which may exceed the DIP
+        // request after Windows applies its scaling and rounding.
+        double pixelScale = Math.Min(1, (double)MaxPdfPreviewPixels / Math.Max(sourceWidth, sourceHeight));
+        var transform = new BitmapTransform
+        {
+            ScaledWidth = (uint)Math.Max(1, Math.Round(sourceWidth * pixelScale)),
+            ScaledHeight = (uint)Math.Max(1, Math.Round(sourceHeight * pixelScale)),
+            InterpolationMode = BitmapInterpolationMode.Fant,
+        };
         using SoftwareBitmap pixels = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8,
-            BitmapAlphaMode.Premultiplied);
+            BitmapAlphaMode.Premultiplied, transform, ExifOrientationMode.IgnoreExifOrientation,
+            ColorManagementMode.ColorManageToSRgb);
         token.ThrowIfCancellationRequested();
+        if (pixels.PixelWidth is <= 0 or > MaxPdfPreviewPixels ||
+            pixels.PixelHeight is <= 0 or > MaxPdfPreviewPixels)
+            throw new InvalidDataException("PDF 미리보기의 픽셀 크기가 올바르지 않습니다.");
+
         var image = new SoftwareBitmapSource();
         await image.SetBitmapAsync(pixels);
         return image;
