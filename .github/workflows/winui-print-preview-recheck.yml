@@ -1,0 +1,75 @@
+name: Recheck the standalone WinUI print preview
+
+on:
+  push:
+    branches:
+      - task/8701-winui-print-preview-recheck
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: b8f8d7b655a0e90232ede93f4240da5771ddaa53
+  EXPECTED_APP_SHA256: 846fd96a9991a73f48a5ccaeb68250ac9aab55c8a66e2546026d68d7ce8007e6
+
+jobs:
+  print-preview:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out the print proof
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /NativeGuiProbe.Helpers.ps1
+            /New-TwoPagePaintFixture.ps1
+            /Verify-WinUI-PrintPreview.ps1
+          path: build-tools
+
+      - name: Check out the exact fixture source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/ref/ref_text.hwpx
+          path: source
+
+      - name: Download the existing Windows candidate archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46161174611
+          name: rhwp-winui-native-x64
+          path: package
+
+      - name: Verify exact archive and exercise the virtual printer
+        shell: pwsh
+        run: |
+          $exe = './package/Rhwp.WinUI.exe'
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne $env:EXPECTED_APP_SHA256) { throw 'The exact source archive executable hash differs.' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-print-two-pages.hwpx'
+          $null = New-Item -ItemType Directory './evidence' -Force
+          & './build-tools/New-TwoPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-PrintPreview.ps1' `
+            -AppPath $exe -Fixture $fixture -Evidence './evidence/gui-print-preview.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows print preview or output failed.' }
+          $receipt = Get-Content './evidence/gui-print-preview.json' -Raw | ConvertFrom-Json
+          if ($receipt.virtualOutput -cne 'PDF produced' -or $receipt.virtualPdf.pageCount -ne 1 -or
+              $receipt.submittedPrinter -cne 'Microsoft Print to PDF' -or -not $receipt.canceledViaEscape -or
+              -not $receipt.cleanExit -or -not $receipt.documentUnchanged) {
+            throw 'The verified PDF printer, page count, and cancellation checks are required.'
+          }
+
+      - name: Save exact print preview evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-print-preview-recheck-evidence
+          path: evidence/
+          if-no-files-found: warn

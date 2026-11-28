@@ -158,6 +158,22 @@ function Get-ReadyPreview($window, [int] $number, [int] $count) {
     }
 }
 
+function Reveal-Preview($window) {
+    $dialog = Find-RhwpId $window 'PrintPreviewDialog'
+    if (-not $dialog) { return $false }
+    $namedScroller = Find-RhwpId $dialog 'PrintPreviewScroll'
+    $scrollers = if ($namedScroller) { @($namedScroller) } else { @(Find-RhwpClass $dialog 'ScrollViewer') }
+    foreach ($scroller in $scrollers) {
+        $pattern = $null
+        if ($scroller.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and
+            $pattern.Current.VerticallyScrollable -and $pattern.Current.VerticalScrollPercent -lt 100) {
+            $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100)
+            return $true
+        }
+    }
+    return $false
+}
+
 $app = $null
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $document = (Resolve-Path -LiteralPath $Fixture).Path
@@ -169,6 +185,7 @@ $result = [ordered]@{
     ctrlP = $false
     fileMenu = $false
     pageNavigation = $false
+    canceledViaEscape = $false
     customRange = $false
     virtualOutput = 'unavailable'
 }
@@ -193,6 +210,15 @@ try {
     $cleanTitle = $app.MainWindowTitle
     $buttonType = [System.Windows.Automation.ControlType]::Button
     Set-RhwpForeground $app
+    $visual = $null
+    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$visual) -and
+        $visual.Current.CanMaximize) {
+        $visual.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+        $null = Wait-Value 'the preview test window is maximized' {
+            $visual.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Maximized
+        }
+    }
+    $result.editorBounds = $window.Current.BoundingRectangle.ToString()
     Send-RhwpKeys $app @(0x11, 0x50)
     $result.initialPaper = Wait-Value 'Ctrl+P first-page print raster and paper size' { Get-ReadyPreview $window 1 2 } 28
     $result.ctrlP = $true
@@ -202,9 +228,12 @@ try {
     $null = Wait-Value 'first-page print raster after going back' { Get-ReadyPreview $window 1 2 } 18
     $result.pageNavigation = $true
     Send-RhwpKeys $app @(0x1B)
-    $null = Wait-Value 'the keyboard-opened preview dismissed' {
-        -not (Test-Visible (Find-RhwpId $window 'PrintPreviewImage'))
+    $null = Wait-Value 'Escape dismissed the keyboard-opened print dialog without editing' {
+        $app.Refresh()
+        -not (Test-Visible (Find-RhwpId $window 'PrintPreviewDialog')) -and
+            $app.MainWindowTitle -ceq $cleanTitle
     }
+    $result.canceledViaEscape = $true
 
     Click-Expected (Find-RhwpId $window 'FileMenu') $app.Id
     $command = Wait-Value 'the File menu print preview command' {
@@ -224,7 +253,23 @@ try {
         if (Test-Visible $item) { return $item }
     }
     Set-ExactValue $field '2'
-    $result.selectedRangePaper = Wait-Value 'the printed page 2 preview' { Get-ReadyPreview $window 2 2 } 18
+    $result.rangeRendersAndEnablesPrint = $false
+    if ($queue) {
+        $null = Wait-Value 'the custom range raster is ready for printing' {
+            $counter = Find-RhwpId $window 'PrintPreviewPageNumber'
+            $print = Find-Named $window $buttonType '인쇄'
+            $counter -and $counter.Current.Name -eq '2 / 2쪽' -and $print -and $print.Current.IsEnabled
+        } 18
+        $result.rangeRendersAndEnablesPrint = $true
+    }
+    $result.revealedPreviewByScrolling = $false
+    $result.selectedRangePaper = Wait-Value 'the printed page 2 preview' {
+        $ready = Get-ReadyPreview $window 2 2
+        if ($ready) { return $ready }
+        if (-not $result.revealedPreviewByScrolling) {
+            $result.revealedPreviewByScrolling = Reveal-Preview $window
+        }
+    } 18
     if ((Find-RhwpId $window 'PrintPreviewNextPage').Current.IsEnabled -or
         (Find-RhwpId $window 'PrintPreviewPreviousPage').Current.IsEnabled) {
         throw 'Page navigation must stay within the selected one-page range.'
@@ -232,8 +277,9 @@ try {
     $result.customRange = $true
 
     if ($queue) {
-        $null = Wait-Value 'the virtual queue remains selected on submission' {
-            (Get-ComboSelection (Find-RhwpId $window 'PrintPreviewPrinter')) -ceq $queue.Name
+        $result.submittedPrinter = Wait-Value 'the virtual queue remains selected on submission' {
+            $selected = Get-ComboSelection (Find-RhwpId $window 'PrintPreviewPrinter')
+            if ($selected -ceq $queue.Name) { return $selected }
         }
         $print = Find-Named $window $buttonType '인쇄'
         Click-Expected $print $app.Id
@@ -284,8 +330,16 @@ catch {
                 [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
                     $_.Current.AutomationId -like 'PrintPreview*' -or $_.Current.AutomationId -eq 'DocumentStatus'
                 } | ForEach-Object {
-                    @{ name = $_.Current.Name; id = $_.Current.AutomationId; visible = (Test-Visible $_) }
+                    @{ name = $_.Current.Name; id = $_.Current.AutomationId; visible = (Test-Visible $_)
+                       enabled = $_.Current.IsEnabled; bounds = $_.Current.BoundingRectangle.ToString() }
                 })
+            $print = Find-Named $window $buttonType '인쇄'
+            if ($print) { $result.printButtonEnabled = $print.Current.IsEnabled }
+            $foreground = Get-ForegroundElement
+            if ($foreground) {
+                $result.foreground = @{ name = $foreground.Current.Name; class = $foreground.Current.ClassName
+                    process = $foreground.Current.ProcessId }
+            }
         }
         catch { $result.diagnosticError = $_.Exception.Message }
     }
