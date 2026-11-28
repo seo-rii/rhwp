@@ -1,0 +1,162 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+public static class RhwpShellFileDrop
+{
+    private static readonly IntPtr PerMonitorV2 = new IntPtr(-4);
+    private const uint GaRoot = 2;
+    private const uint LeftDown = 2;
+    private const uint LeftUp = 4;
+
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(WinPoint point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, MouseEvent[] inputs, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinPoint { public int X, Y; }
+
+    // This probe sends mouse packets only. The nested structure preserves Win32 INPUT alignment.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseEvent { public uint Type; public MousePacket Packet; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MousePacket
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public UIntPtr ExtraInfo;
+    }
+
+    public static string Drop(IntPtr target, int targetProcess, int x, int y, string[] files)
+    {
+        if (Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+            throw new InvalidOperationException("Run the file-drop source on an STA desktop thread.");
+        if (files == null || files.Length != 1 || !System.IO.File.Exists(files[0]))
+            throw new ArgumentException("Pass exactly one existing fixture file.");
+
+        IntPtr priorDpi = SetThreadDpiAwarenessContext(PerMonitorV2);
+        try
+        {
+            var destination = new Point(x, y);
+            AssertHit(destination, target, targetProcess);
+            Rectangle desktop = Screen.FromPoint(destination).WorkingArea;
+            int sourceX = x - 160 >= desktop.Left ? x - 160 : x + 52;
+            if (sourceX + 104 > desktop.Right) throw new InvalidOperationException("No screen space for the drag source.");
+            var sourceLocation = new Point(sourceX, Math.Max(desktop.Top, Math.Min(y - 38, desktop.Bottom - 88)));
+
+            using (var source = new Form())
+            using (var dragging = new ManualResetEventSlim())
+            using (var cancel = new ManualResetEventSlim())
+            {
+                source.Text = "RHWP fixture drag source";
+                source.FormBorderStyle = FormBorderStyle.FixedToolWindow;
+                source.ClientSize = new Size(90, 48);
+                source.ShowInTaskbar = false;
+                source.StartPosition = FormStartPosition.Manual;
+                source.Location = sourceLocation;
+                source.TopMost = true;
+                Exception failure = null;
+                Thread driver = null;
+                DragDropEffects effect = DragDropEffects.None;
+                source.QueryContinueDrag += delegate(object sender, QueryContinueDragEventArgs args)
+                {
+                    if (cancel.IsSet) args.Action = DragAction.Cancel;
+                };
+                source.MouseDown += delegate(object sender, MouseEventArgs args)
+                {
+                    if (args.Button != MouseButtons.Left) return;
+                    try
+                    {
+                        var data = new DataObject();
+                        data.SetData(DataFormats.FileDrop, false, files);
+                        dragging.Set();
+                        effect = source.DoDragDrop(data, DragDropEffects.Copy);
+                    }
+                    catch (Exception error) { failure = error; }
+                    finally { source.Close(); }
+                };
+                source.Shown += delegate
+                {
+                    IntPtr sourceHandle = source.Handle;
+                    Point origin = source.PointToScreen(new Point(source.ClientSize.Width / 2, source.ClientSize.Height / 2));
+                    int sourceProcess = Process.GetCurrentProcess().Id;
+                    driver = new Thread(delegate()
+                    {
+                        IntPtr driverDpi = SetThreadDpiAwarenessContext(PerMonitorV2);
+                        try { Drag(origin, sourceHandle, sourceProcess, destination, target, targetProcess, dragging, cancel); }
+                        catch (Exception error)
+                        {
+                            failure = error;
+                            try { source.BeginInvoke(new Action(source.Close)); }
+                            catch (InvalidOperationException) { }
+                        }
+                        finally { if (driverDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(driverDpi); }
+                    });
+                    driver.IsBackground = true;
+                    driver.Start();
+                };
+                Application.Run(source);
+                if (driver == null || !driver.Join(5000)) throw new TimeoutException("The pointer driver did not terminate.");
+                if (failure != null) throw new InvalidOperationException("The controlled file drag failed.", failure);
+                return effect.ToString();
+            }
+        }
+        finally { if (priorDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(priorDpi); }
+    }
+
+    private static void Drag(Point origin, IntPtr source, int sourceProcess, Point destination, IntPtr target,
+        int targetProcess, ManualResetEventSlim dragging, ManualResetEventSlim cancel)
+    {
+        AssertHit(origin, source, sourceProcess);
+        AssertHit(destination, target, targetProcess);
+        if ((GetAsyncKeyState(1) < 0) || !SetCursorPos(origin.X, origin.Y))
+            throw new InvalidOperationException("The pointer was unavailable before starting the drag.");
+        Mouse(LeftDown);
+        try
+        {
+            if (!dragging.Wait(4000)) throw new TimeoutException("The file source did not receive mouse down.");
+            for (int step = 1; step <= 12; step++)
+            {
+                int x = origin.X + (destination.X - origin.X) * step / 12;
+                int y = origin.Y + (destination.Y - origin.Y) * step / 12;
+                if (!SetCursorPos(x, y)) throw new InvalidOperationException("Unable to move the dragged file.");
+                Thread.Sleep(55);
+            }
+            Thread.Sleep(300);
+            AssertHit(destination, target, targetProcess);
+        }
+        catch
+        {
+            // Make OLE cancel before releasing if the destination failed verification.
+            cancel.Set();
+            SetCursorPos(origin.X, origin.Y);
+            throw;
+        }
+        finally { Mouse(LeftUp); }
+    }
+
+    private static void AssertHit(Point point, IntPtr expected, int process)
+    {
+        IntPtr hit = WindowFromPoint(new WinPoint { X = point.X, Y = point.Y });
+        uint actualProcess;
+        GetWindowThreadProcessId(hit, out actualProcess);
+        if (actualProcess != (uint)process || GetAncestor(hit, GaRoot) != expected)
+            throw new InvalidOperationException("The source or destination is no longer the verified HWND under the pointer.");
+    }
+
+    private static void Mouse(uint flags)
+    {
+        var packets = new[] { new MouseEvent { Packet = new MousePacket { Flags = flags } } };
+        if (SendInput(1, packets, Marshal.SizeOf(typeof(MouseEvent))) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput did not deliver the mouse packet.");
+    }
+}

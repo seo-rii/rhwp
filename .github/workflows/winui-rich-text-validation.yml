@@ -1,4 +1,4 @@
-name: Verify cumulative WinUI rich text interactions on Windows x64
+name: Build cumulative WinUI and verify native editor interactions on Windows x64
 
 on:
   push:
@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 1e9572ef002dff6bed80bf2d6f0b9d8e9ee9d254
-  RHWP_APP_TREE: 7536f71eaf4900d46ea5790b5e9ff3d5d9d437f3
+  RHWP_APP_SOURCE: f1e876e38460d510bbbaec1d1bc2888c5eb6f881
+  RHWP_APP_TREE: db861e666a686f3b47e3cfa0ee3f949826df10ac
   RHWP_SKIA_SOURCE: a0e58278cc2cdc64c71758f18b0b50b6a7f7d591
   RHWP_SKIA_TREE: b853f10509125e56af1f81653c81a2be0884138c
   RHWP_SKIA_RUN: '46149055463'
@@ -109,34 +109,27 @@ jobs:
           "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
           "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Verify page setup geometry, editing transactions, and saved HWPX persistence
+      - name: Verify that page and table properties open distinct owned top-level HWNDs
         shell: pwsh
         if: always() && steps.package.outcome == 'success'
         run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-PageSetup.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-page-setup.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The native page setup dialog or saved page layout failed.' }
-
-      - name: Verify physical drag selection through two editable paragraphs in the same nested cell
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-NativeViewportAndCellKeys.ps1' `
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PropertyWindows.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -MultipageHwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
-            -CellFixture './source/samples/issue5599_oracle/3191107_leave_request_form.hwpx' `
-            -Evidence './evidence/gui-cell-selection.json' -CellOnly -IncludeCellSelection
-          if ($LASTEXITCODE -ne 0) { throw 'The native nested cell selection range or keyboard editing failed.' }
+            -PageFixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
+            -Evidence './evidence/gui-property-windows.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The separate native property windows failed.' }
 
-      - name: Verify page setup geometry, editing transactions, and saved HWPX persistence
+      - name: Open HWP and HWPX in the running native editor through an actual OLE file drag
         shell: pwsh
         if: always() && steps.package.outcome == 'success'
         run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-PageSetup.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-page-setup.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The native page setup dialog or saved page layout failed.' }
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-ShellFileDrop.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
+            -Hwp './source/samples/basic/issue2007_nested_cell_pagination_42065.hwp' `
+            -Hwpx './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-shell-file-drop.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The physical HWP/HWPX drop failed.' }
 
       - name: Verify physical drag selection through two editable paragraphs in the same nested cell
         shell: pwsh
