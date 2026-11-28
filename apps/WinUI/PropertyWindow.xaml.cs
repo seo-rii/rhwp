@@ -20,6 +20,7 @@ public sealed partial class PropertyWindow : Window
         this.apply = apply;
         InitializeComponent();
         Title = title;
+        InitializeWindowChrome();
         Fields.Content = content;
         ApplyButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
         CloseButton.Content = apply is null ? "닫기" : "취소";
@@ -41,6 +42,23 @@ public sealed partial class PropertyWindow : Window
             window.Close();
             throw;
         }
+    }
+
+    private void InitializeWindowChrome()
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported())
+            return;
+
+        PropertyTitleBar.Title = Title;
+        PropertyTitleBar.Visibility = Visibility.Visible;
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(PropertyTitleBar);
+        if (HeaderAcrylicBackdrop.TryApplyTo(this))
+            HeaderFallback.Visibility = Visibility.Collapsed;
+
+        AppWindowTitleBar caption = AppWindow.TitleBar;
+        caption.ButtonBackgroundColor = Colors.Transparent;
+        caption.ButtonInactiveBackgroundColor = Colors.Transparent;
     }
 
     private void PlaceOver(Window owner, int height)
@@ -67,9 +85,13 @@ public sealed partial class PropertyWindow : Window
             scale = ownerRoot.XamlRoot?.RasterizationScale ?? 1;
         }
 
+        double clientHeight = height;
+        if (PropertyTitleBar.Visibility == Visibility.Visible)
+            clientHeight += PropertyTitleBar.Height;
+
         RectInt32 work = DisplayArea.GetFromWindowId(owner.AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
         AppWindow.ResizeClient(new SizeInt32(Math.Min((int)Math.Round(470 * scale), work.Width),
-            Math.Min((int)Math.Round(height * scale), Math.Max(1, work.Height - (int)Math.Round(48 * scale)))));
+            Math.Min((int)Math.Round(clientHeight * scale), Math.Max(1, work.Height - (int)Math.Round(48 * scale)))));
         SizeInt32 size = AppWindow.Size;
         PointInt32 position = owner.AppWindow.Position;
         SizeInt32 ownerSize = owner.AppWindow.Size;
