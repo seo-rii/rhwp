@@ -91,7 +91,7 @@ internal sealed class EquationDialog
         };
         var palette = new ScrollViewer
         {
-            Content = templates, MaxHeight = 109,
+            Content = templates, MaxHeight = 73,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         };
@@ -99,7 +99,7 @@ internal sealed class EquationDialog
 
         suggestions = new ListView
         {
-            Visibility = Visibility.Collapsed, MaxHeight = 116,
+            Visibility = Visibility.Collapsed, MaxHeight = 92,
             IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single,
         };
         AutomationProperties.SetAutomationId(suggestions, "EquationSuggestions");
@@ -136,12 +136,18 @@ internal sealed class EquationDialog
         }
         var fields = new StackPanel
         {
-            Spacing = 8, Children = { tools, palette, previewPanel, script, suggestions, formatting, validation },
+            Spacing = 8, Children = { tools, palette, script, suggestions, previewPanel, formatting, validation },
+        };
+        var content = new ScrollViewer
+        {
+            Content = fields, MaxHeight = Math.Max(160, root.Size.Height - 144),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
         dialog = new ContentDialog
         {
             XamlRoot = root, Title = "수식 삽입", PrimaryButtonText = "삽입", CloseButtonText = "취소",
-            IsPrimaryButtonEnabled = false, Content = fields,
+            IsPrimaryButtonEnabled = false, Content = content,
         };
         AutomationProperties.SetAutomationId(dialog, "EquationDialog");
         previewTimer = dispatcher.CreateTimer();
