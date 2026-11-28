@@ -12,8 +12,8 @@ public sealed partial class MainWindow
     private async void OnPageRightTapped(object sender, RightTappedRoutedEventArgs args)
     {
         lastTextClick = null;
-        if (dragPointer is not null ||
-            !AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo requested, out _))
+        if (dragPointer is not null || page is not PageInfo requested || PinchOwnsViewport ||
+            HasActiveComposition || !CanQueueDirectEdit)
             return;
 
         args.Handled = true;
@@ -25,7 +25,7 @@ public sealed partial class MainWindow
 
         // Applying a focused font size can move the content below the pointer.
         Point position = PageScroll.TransformToVisual(PageCanvas).TransformPoint(viewportPosition);
-        if (!AcceptPageInput(position, out PageInfo current, out Point location))
+        if (!AcceptPageInput(position, out PageInfo current, out Point location, allowUnmeasured: true))
             return;
 
         bool textContext = false;

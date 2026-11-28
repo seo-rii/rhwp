@@ -184,7 +184,8 @@ public sealed partial class MainWindow
         });
     }
 
-    private bool AcceptPageInput(Point point, out PageInfo current, out Point location, bool extend = false)
+    private bool AcceptPageInput(Point point, out PageInfo current, out Point location, bool extend = false,
+        bool allowUnmeasured = false)
     {
         current = null!;
         location = default;
@@ -202,7 +203,7 @@ public sealed partial class MainWindow
         }
 
         PageInfo? measured = layout.Measured(active, placement.Index);
-        if (measured is null && !extend)
+        if (measured is null && !extend && !allowUnmeasured)
             return false;
 
         current = measured ?? layout.Describe(active, placement);
