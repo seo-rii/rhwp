@@ -11,7 +11,7 @@ internal static class LivePdfSmoke
         var worker = new NativeWorkerDispatcher();
         try
         {
-            LivePdfLimits? limits = await worker.GetLivePdfLimitsAsync(CancellationToken.None);
+            var (limits, _) = await worker.GetDocumentExportCapabilitiesAsync(CancellationToken.None);
             if (!expectExport)
             {
                 Assert(limits is null, "native library must advertise PDF as unavailable");
