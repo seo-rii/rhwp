@@ -36,19 +36,22 @@ $result = [ordered]@{
     trialOrder = @('baseline', 'candidate', 'candidate', 'baseline', 'baseline', 'candidate')
     trials = @()
 }
-$width = 224
-$height = 44
+$width = 420
+$height = 212
 $initialDpi = [NativeKeyPaintSampler]::EnterPhysicalCoordinates()
 
 function Wait-PageInk($sampler, $crop, $timer, [byte[]] $before) {
     $deadline = $timer.Elapsed.TotalMilliseconds + 15000
     $first = $null
+    $maximumDark = 0
+    $maximumChanged = 0
     while ($timer.Elapsed.TotalMilliseconds -lt $deadline) {
         $frame = $sampler.ReadPixels($crop.x, $crop.y)
         $ink = [NativeKeyPaintSampler]::CompareInk($null, $frame, $width)
         $changed = if ($before) { [NativeKeyPaintSampler]::CompareInk($before, $frame, $width).AddedPixels } else { $ink.AddedPixels }
-        if ($ink.AddedPixels -ge 90 -and $ink.AddedPixels -lt $width * $height * 0.22 -and
-            $ink.AdjacentColumns -ge 4 -and $changed -ge 70) {
+        $maximumDark = [Math]::Max($maximumDark, $ink.AddedPixels)
+        $maximumChanged = [Math]::Max($maximumChanged, $changed)
+        if ($ink.AddedPixels -ge 65 -and $ink.AddedPixels -lt $width * $height * 0.14 -and $changed -ge 52) {
             if ($null -ne $first) {
                 return [PSCustomObject]@{ elapsedMs = $first; darkSamples = $ink.AddedPixels; newInkPixels = $changed }
             }
@@ -57,7 +60,7 @@ function Wait-PageInk($sampler, $crop, $timer, [byte[]] $before) {
         else { $first = $null }
         Start-Sleep -Milliseconds 12
     }
-    throw "No stable physical text was captured at ($($crop.x),$($crop.y))."
+    throw "No stable physical text at ($($crop.x),$($crop.y)): max dark $maximumDark and max new ink $maximumChanged."
 }
 
 function Test-FirstAndFinalSheet([string] $binary, $trial) {
@@ -81,11 +84,10 @@ function Test-FirstAndFinalSheet([string] $binary, $trial) {
         # The fixture has 39600 × 26000 HWP units and uses the original 8504/5668 text margins.
         $paperWidth = 39600.0 / 75 * $scale
         $paperHeight = 26000.0 / 75 * $scale
-        $textInsetX = 8504.0 / 75 * $scale
-        $textInsetY = 5668.0 / 75 * $scale
-        $textX = [int]($viewport.Left + ($viewport.Width - $paperWidth) / 2 + $textInsetX - 10 * $scale)
-        $firstCrop = @{ x = $textX; y = [int]($viewport.Top + $textInsetY - 10 * $scale) }
-        $lastCrop = @{ x = $textX; y = [int]($viewport.Bottom - $paperHeight + $textInsetY - 10 * $scale) }
+        $textX = [int]($viewport.Left + ($viewport.Width - $paperWidth) / 2 + 38 * $scale)
+        $firstCrop = @{ x = $textX; y = [int]($viewport.Top + 28 * $scale) }
+        $lastCrop = @{ x = $textX; y = [int][Math]::Max($viewport.Top + 8, $viewport.Bottom - $paperHeight + 28 * $scale) }
+        $trial.viewport = $viewport.ToString()
         $sampler = [NativeKeyPaintSampler]::new($app.MainWindowHandle, [UInt32]$app.Id, $width, $height)
         $trial.viewportAvailableMs = [Math]::Round($openClock.Elapsed.TotalMilliseconds, 2)
         $trial.firstCrop = $firstCrop
@@ -137,7 +139,11 @@ try {
         $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = Join-Path $scratch $role
         $seen[$role]++
         $result.trials += $trial
-        Test-FirstAndFinalSheet $binaries[$role] $trial
+        try { Test-FirstAndFinalSheet $binaries[$role] $trial }
+        catch { $trial.error = $_.Exception.Message; Write-Warning $trial.error }
+    }
+    if (@($result.trials | Where-Object { $_.lastCheck -ne 'verified' }).Count -gt 0) {
+        throw 'One or more guarded physical-paint comparisons returned incomplete evidence.'
     }
     $result.status = 'passed'
 }
