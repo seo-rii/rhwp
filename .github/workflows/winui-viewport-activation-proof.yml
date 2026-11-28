@@ -1,0 +1,66 @@
+name: Exercise WinUI viewport activation and resize
+
+on:
+  push:
+    branches: [task/8701-winui-viewport-activation-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RHWP_APP_SOURCE: a1e4b11aaa431db45a7eda12616ee3ab90e4a766
+
+jobs:
+  proof:
+    runs-on: windows-2025
+    timeout-minutes: 9
+    steps:
+      - name: Read the viewport probe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Verify-WinUI-ViewportActivation.ps1
+            /NativeGuiProbe.Helpers.ps1
+      - name: Read the blank HWPX template
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/blank_hwpx.hwpx
+          path: source
+      - name: Download the exact Windows editor archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: '46158349941'
+          artifact-ids: '15268174403'
+          path: app
+      - name: Exercise focus loss and window resizing with a stale edit caret
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = './app/Rhwp.WinUI.exe'
+          $receipt = Get-Content './app/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.nativeSourceRevision -ne '49b504d9b6154d467cc5ffdf0800c383bf9c3735' -or
+              (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() -cne '924ebde646556d1e70ac1cd5dbd0d06ce0e56282e2adea1fe875ce975d83040e') {
+              throw 'The baseline EXE identity failed.'
+          }
+          powershell.exe -NoLogo -NoProfile -Sta -File './Verify-WinUI-ViewportActivation.ps1' `
+            -AppPath $exe -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' -Evidence './evidence/viewport-activation.json'
+          $probeExit = $LASTEXITCODE
+          if (Test-Path './evidence/viewport-activation.json') { Get-Content './evidence/viewport-activation.json' }
+          if ($probeExit -ne 0) { throw 'The viewport activation probe failed.' }
+      - name: Preserve viewport and caret proof
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-viewport-activation-proof
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
