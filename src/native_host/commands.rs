@@ -263,10 +263,12 @@ pub enum NativeEditCommand {
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
     /// Insert a displayed HWP equation at a collapsed body caret. Font size
-    /// uses HWPUNIT (100 per point), with a default of 10 points.
+    /// uses HWPUNIT (100 per point), with a default of 10 points. Color
+    /// is a 24-bit COLORREF (0x00BBGGRR), with black as the default.
     InsertEquation {
         script: String,
         font_size: Option<u32>,
+        color: Option<u32>,
     },
     /// Insert a native drawing object in the body. Sizes are HWPUNIT.
     InsertShape {
@@ -389,9 +391,11 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
-            NativeEditCommand::InsertEquation { script, font_size } => {
-                self.insert_equation(expected_revision, script, font_size)?
-            }
+            NativeEditCommand::InsertEquation {
+                script,
+                font_size,
+                color,
+            } => self.insert_equation(expected_revision, script, font_size, color)?,
             NativeEditCommand::InsertShape {
                 shape,
                 width,
@@ -919,6 +923,7 @@ impl NativeEditor {
         revision: u64,
         script: String,
         font_size: Option<u32>,
+        color: Option<u32>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         if script.len() > MAX_EQUATION_SCRIPT_BYTES {
             return Err(NativeHostError::LimitExceeded(format!(
@@ -942,6 +947,13 @@ impl NativeEditor {
             )));
         }
 
+        let color = color.unwrap_or_default();
+        if color > 0x00ff_ffff {
+            return Err(NativeHostError::InvalidArgument(
+                "equation color must be a 24-bit COLORREF".into(),
+            ));
+        }
+
         let script = if script.contains('\r') {
             script.replace("\r\n", "\n").replace('\r', "\n")
         } else {
@@ -955,7 +967,7 @@ impl NativeEditor {
                 0,
                 &script,
                 font_size,
-                0,
+                color,
             )?;
             Ok(())
         })
