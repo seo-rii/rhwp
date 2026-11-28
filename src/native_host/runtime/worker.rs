@@ -469,6 +469,36 @@ fn execute(
                 snapshot: Arc::new(snapshot),
             })
         }
+        C::ExportDocumentMarkup {
+            target,
+            format,
+            max_output_bytes,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
+            {
+                return Err(NativeHostError::Unsupported(
+                    "complete the active composition before exporting document markup".into(),
+                ));
+            }
+            let bytes = doc.session().document().export_document_markup(
+                format == NativeMarkupFormat::WordHtml,
+                max_output_bytes,
+                || {
+                    phase.load(Ordering::Acquire) != CANCELLED
+                        && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+                },
+            )?;
+            Ok(match bytes {
+                Some(bytes) => O::ExportedDocumentMarkup {
+                    target,
+                    format,
+                    bytes,
+                },
+                None => O::Cancelled,
+            })
+        }
         C::ExportPdf {
             target,
             font_generation,
@@ -866,7 +896,10 @@ pub(super) fn worker_loop(
                 .capacity()
                 .saturating_add(context.context.selected_text.capacity()),
             Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
-            Ok(NativeRuntimeOutput::ExportedPdf { bytes, .. }) => bytes.len(),
+            Ok(
+                NativeRuntimeOutput::ExportedPdf { bytes, .. }
+                | NativeRuntimeOutput::ExportedDocumentMarkup { bytes, .. },
+            ) => bytes.len(),
             Ok(NativeRuntimeOutput::PreparedSave { prepared, .. }) => prepared.bytes.len(),
             Ok(NativeRuntimeOutput::SelectionRects { rects, .. }) => rects
                 .capacity()

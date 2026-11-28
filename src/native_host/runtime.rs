@@ -10,7 +10,7 @@
 //! not the expanded document, editor snapshots, serializer reports or Skia working
 //! memory. Hosts must also bound runtime count and their own received buffers.
 //! Cancellation covers queued commands, executing tiled renders at tile boundaries,
-//! and whole-document PDF exports at page boundaries. `close`/Drop discard queued
+//! whole-document PDF exports at page boundaries, and markup export between blocks. `close`/Drop discard queued
 //! work and unread completions without joining. An active synchronous
 //! parse/serialization/Skia call finishes on its owner thread before its document
 //! and memory are released. No running native call is forcibly interrupted.
@@ -63,6 +63,7 @@ const MAX_OUTSTANDING: usize = 16;
 pub const MAX_LIVE_PDF_PAGES: u32 = 32;
 pub const MAX_LIVE_PDF_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DOCUMENT_PDF_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_DOCUMENT_MARKUP_BYTES: usize = 32 * 1024 * 1024;
 // Reserve text, structural addresses/keys and optional geometry, including Vec
 // and String allocator slack. Actual retained allocations are checked below.
 const ACCESSIBILITY_RESERVATION_BYTES: usize = 8 * 1024 * 1024;
@@ -139,6 +140,13 @@ impl From<NativeRuntimeRegion> for RasterRegion {
             height: region.height,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeMarkupFormat {
+    Html,
+    WordHtml,
 }
 
 /// Typed transport commands; no engine or renderer crosses the thread boundary.
@@ -315,6 +323,12 @@ pub enum NativeRuntimeCommand {
         font_generation: u64,
         max_output_bytes: usize,
     },
+    /// Export the live revision as HTML or Word-compatible HTML.
+    ExportDocumentMarkup {
+        target: NativeRuntimeTarget,
+        format: NativeMarkupFormat,
+        max_output_bytes: usize,
+    },
     RenderRegion {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -413,6 +427,15 @@ impl NativeRuntimeCommand {
                 .validate()
                 .map_err(|_| NativeRuntimeError::InvalidArgument)?;
             return Ok(0);
+        }
+        if let Self::ExportDocumentMarkup {
+            max_output_bytes, ..
+        } = self
+        {
+            if !(1..=MAX_DOCUMENT_MARKUP_BYTES).contains(max_output_bytes) {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
+            return Ok(*max_output_bytes);
         }
         let pdf_budget = match self {
             Self::ExportPdf {
@@ -756,6 +779,11 @@ pub enum NativeRuntimeOutput {
         rects: Vec<NativeSelectionRect>,
     },
     Edited(NativeEditOutcome),
+    ExportedDocumentMarkup {
+        target: NativeRuntimeTarget,
+        format: NativeMarkupFormat,
+        bytes: Box<[u8]>,
+    },
     ExportedPdf {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -809,6 +837,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::SelectionRects { .. } => "SelectionRects",
             Self::Edited(_) => "Edited",
             Self::ExportedPdf { .. } => "ExportedPdf",
+            Self::ExportedDocumentMarkup { .. } => "ExportedDocumentMarkup",
             Self::Frame { .. } => "Frame",
             Self::PreparedSave { .. } => "PreparedSave",
             Self::SaveStatus { .. } => "SaveStatus",
@@ -1134,6 +1163,7 @@ impl NativeRuntime {
             command,
             NativeRuntimeCommand::RenderTiledRegion { .. }
                 | NativeRuntimeCommand::ExportDocumentPdf { .. }
+                | NativeRuntimeCommand::ExportDocumentMarkup { .. }
         );
         let request = Request {
             id,

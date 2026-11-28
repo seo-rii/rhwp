@@ -791,6 +791,16 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::Edited(outcome) => {
                 json!({"ok":true,"kind":"edited","outcome":outcome})
             }
+            NativeRuntimeOutput::ExportedDocumentMarkup {
+                target,
+                format,
+                bytes,
+            } => {
+                let byte_length = bytes.len();
+                let buffer = retain_buffer(host, bytes.into_vec())?;
+                json!({"ok":true,"kind":"documentMarkup","buffer":buffer,"byteLength":byte_length,
+                "target":target,"format":format})
+            }
             NativeRuntimeOutput::ExportedPdf {
                 target,
                 font_generation,
@@ -976,6 +986,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
         capabilities["deleteTableAndPictureObjects"] = true.into();
+        capabilities["maxDocumentMarkupBytes"] =
+            rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
         capabilities["documentPdfExport"] = cfg!(feature = "native-skia").into();
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();

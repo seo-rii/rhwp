@@ -8,7 +8,9 @@ use crate::document_core::{ClipboardData, DocumentCore};
 use crate::error::HwpError;
 use crate::model::control::Control;
 use crate::model::event::DocumentEvent;
-use crate::model::paragraph::{tab_ext_is_placeholder, FieldRange, LineSeg, Paragraph};
+use crate::model::paragraph::{
+    tab_ext_is_placeholder, ColumnBreakType, FieldRange, LineSeg, Paragraph,
+};
 
 /// [Task #1161] 떠 있는 개체 반복 붙여넣기 cascade 1 회당 위치 오프셋(HWPUNIT).
 /// 약 2mm (1mm = 7200/25.4 ≈ 283.46 HWPUNIT). 한컴 정합은 작업지시자 시각 대조로 미세조정.
@@ -1685,6 +1687,80 @@ impl DocumentCore {
 
     // === 클립보드 HTML 생성 ===
 
+    /// Serialize the live body, including tables and embedded images, without changing selection.
+    pub(crate) fn export_document_markup(
+        &self,
+        word_compatible: bool,
+        max_output_bytes: usize,
+        is_active: impl Fn() -> bool,
+    ) -> Result<Option<Box<[u8]>>, HwpError> {
+        const HTML: &str = "<!doctype html><html lang=\"ko\">";
+        const WORD: &str = "\u{feff}<html xmlns:o=\"urn:schemas-microsoft-com:office:office\" \
+            xmlns:w=\"urn:schemas-microsoft-com:office:word\" xmlns=\"http://www.w3.org/TR/REC-html40\">";
+        const HEAD: &str =
+            "<head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\
+            <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+            img-src data:; style-src 'unsafe-inline'\"><title>RHWP</title>\
+            <style>p {white-space: pre-wrap}</style></head><body>\n";
+        let limit =
+            || HwpError::ResourceLimit("document markup exceeds its reserved byte limit".into());
+        let mut html = Vec::new();
+        let mut append = |text: &str| {
+            if text.len() > max_output_bytes - html.len() {
+                return Err(limit());
+            }
+            let needed = html.len() + text.len();
+            if needed > html.capacity() {
+                let capacity = needed
+                    .max(html.capacity().saturating_mul(2))
+                    .min(max_output_bytes);
+                html.try_reserve_exact(capacity - html.len())
+                    .map_err(|_| limit())?;
+            }
+            html.extend_from_slice(text.as_bytes());
+            Ok(())
+        };
+        append(if word_compatible { WORD } else { HTML })?;
+        append(HEAD)?;
+        for section in &self.document.sections {
+            if !is_active() {
+                return Ok(None);
+            }
+            for para in &section.paragraphs {
+                if !is_active() {
+                    return Ok(None);
+                }
+                if para.column_type == ColumnBreakType::Page && !para.page_break_synthesized {
+                    append("<br style=\"page-break-before:always\">\n")?;
+                }
+                if para.text.len() > max_output_bytes {
+                    return Err(limit());
+                }
+                let text = self.paragraph_to_html(para, None, None);
+                if text.is_empty()
+                    && !para
+                        .controls
+                        .iter()
+                        .any(|control| matches!(control, Control::Table(_) | Control::Picture(_)))
+                {
+                    append("<p style=\"margin:0\">&nbsp;</p>\n")?;
+                } else {
+                    append(&text)?;
+                }
+                for control in &para.controls {
+                    if !is_active() {
+                        return Ok(None);
+                    }
+                    if !matches!(control, Control::SectionDef(_) | Control::ColumnDef(_)) {
+                        append(&self.control_to_html(control, 0))?;
+                    }
+                }
+            }
+        }
+        append("</body></html>\n")?;
+        Ok(is_active().then(|| html.into_boxed_slice()))
+    }
+
     /// 선택 영역을 HTML 문자열로 변환한다 (본문).
     pub fn export_selection_html_native(
         &self,
@@ -1957,7 +2033,18 @@ impl DocumentCore {
         if !fonts.is_empty() {
             let font_list: Vec<String> = fonts
                 .iter()
-                .map(|f| format!("'{}'", clipboard_escape_html(f)))
+                .map(|font| {
+                    use std::fmt::Write as _;
+                    let mut css = String::new();
+                    for ch in font.chars() {
+                        if ch == '\'' || ch == '\\' || ch.is_control() {
+                            let _ = write!(&mut css, "\\{:x} ", ch as u32);
+                        } else {
+                            css.push(ch);
+                        }
+                    }
+                    format!("'{}'", clipboard_escape_html(&css))
+                })
                 .collect();
             css.push_str(&format!("font-family:{};", font_list.join(",")));
         }
