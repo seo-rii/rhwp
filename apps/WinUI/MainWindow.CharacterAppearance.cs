@@ -38,7 +38,7 @@ public sealed partial class MainWindow
             _ => false,
         };
         if (!supported || !DocumentActionsAvailable || dragPointer is not null ||
-            !TryGetFormattingSelection(true, out PageInfo? requested, out TextSelection? original))
+            !TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? requested, out TextSelection? original))
             return;
 
         string? value;
@@ -70,7 +70,7 @@ public sealed partial class MainWindow
         if (value is null)
             return;
 
-        await QueueFormattingAsync(true, (current, _) => appearance switch
+        await QueueFormattingAsync(!typingFormattingAvailable, (current, _) => appearance switch
             {
                 CharacterAppearance.Font => worker.FormatCharacterAppearanceAsync(current.Target, value,
                     textColor: null, CancellationToken.None),

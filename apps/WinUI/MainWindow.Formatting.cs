@@ -16,6 +16,7 @@ public sealed partial class MainWindow
     private bool systemFontChooserAvailable;
     private bool decorationFormattingAvailable;
     private bool highlightFormattingAvailable;
+    private bool typingFormattingAvailable;
 
     private async void OnFormattingToolbarLoaded(object sender, RoutedEventArgs args)
     {
@@ -32,6 +33,7 @@ public sealed partial class MainWindow
             systemFontChooserAvailable = capabilities.SystemFonts;
             decorationFormattingAvailable = formattingInspectionAvailable && capabilities.Decorations;
             highlightFormattingAvailable = formattingInspectionAvailable && capabilities.Highlight;
+            typingFormattingAvailable = capabilities.Typing;
             if (!closing)
             {
                 FormattingToolbar.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
@@ -60,12 +62,14 @@ public sealed partial class MainWindow
         // XAML can raise text notifications while InitializeComponent builds the row.
         // A queued cursor move or edit can briefly leave the page and selection
         // on different revisions. Keep the last settled appearance until it completes.
-        if (AlignJustifyButton is null || ApplyFontSizeButton is null || directQueueRunning || dragPointer is not null)
+        if (AlignJustifyButton is null || ApplyFontSizeButton is null || directQueueRunning || dragPointer is not null ||
+            HasActiveComposition)
             return;
 
         bool canAlign = TryGetFormattingSelection(requireSelectedText: false, out _, out TextSelection? selection) &&
             DocumentActionsAvailable;
-        bool canFormatText = canAlign && selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset;
+        bool canFormatText = canAlign && (typingFormattingAvailable ||
+            selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
         ParagraphStyleButton.IsEnabled = canAlign && selection!.Focus.CellPath.Length <= 1;
         FormattingFontButton.IsEnabled = canFormatText;
         FormattingTextColorButton.IsEnabled = canFormatText;
@@ -120,7 +124,7 @@ public sealed partial class MainWindow
     }
 
     private Task ToggleCharacterDecorationAsync(NativeCharacterDecoration decoration) =>
-        QueueFormattingAsync(requireSelectedText: true, async (current, selection) =>
+        QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable, async (current, selection) =>
         {
             NativeSelectionFormatting formatting = await worker.GetSelectionFormattingAsync(current.Target,
                 current.FontGeneration, selection, CancellationToken.None) ??
@@ -136,7 +140,7 @@ public sealed partial class MainWindow
             return await worker.FormatCharacterDecorationAsync(current.Target, decoration, enabled, CancellationToken.None);
         });
 
-    private Task ToggleBoldAsync() => QueueFormattingAsync(requireSelectedText: true,
+    private Task ToggleBoldAsync() => QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
             async (current, selection) =>
             {
                 NativeSelectionFormatting? formatting = await worker.GetSelectionFormattingAsync(current.Target,
@@ -152,7 +156,7 @@ public sealed partial class MainWindow
         await ChangeBoldAsync(false);
 
     private async Task ChangeBoldAsync(bool bold) =>
-        await QueueFormattingAsync(requireSelectedText: true,
+        await QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
             (current, _) => worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None));
 
     private void OnFormattingSizeTextChanged(object sender, TextChangedEventArgs args) =>
@@ -174,7 +178,7 @@ public sealed partial class MainWindow
     {
         if (TryReadFontSize(out int size))
         {
-            await QueueFormattingAsync(requireSelectedText: true,
+            await QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
                 (current, _) => worker.FormatCharactersAsync(current.Target, bold: null, fontSize: size, CancellationToken.None));
         }
     }
@@ -225,6 +229,13 @@ public sealed partial class MainWindow
             {
                 await RefreshEditedPageAsync(currentPage, edit);
                 await UpdateDirectGeometryAsync(followCaret: true, focus: true);
+            }
+            else
+            {
+                // A caret-only style changes the next input without advancing the document revision.
+                formattingRead?.Cancel();
+                lastFormattingContext = null;
+                RestorePageEditFocus();
             }
             RefreshFormattingActions();
         });
