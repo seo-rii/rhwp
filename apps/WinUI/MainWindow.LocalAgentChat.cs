@@ -7,8 +7,6 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
-    private LocalAgentProvider preferredLocalAgent = LocalAgentProvider.Codex;
-
     private async void OnLocalAgentChatClicked(object sender, RoutedEventArgs args) => await ShowLocalAgentChatAsync();
 
     private async Task ShowLocalAgentChatAsync()
@@ -30,7 +28,7 @@ public sealed partial class MainWindow
         {
             Header = "에이전트", HorizontalAlignment = HorizontalAlignment.Stretch,
             ItemsSource = Enum.GetValues<LocalAgentProvider>().Select(LocalAgentCli.DisplayName).ToArray(),
-            SelectedIndex = (int)preferredLocalAgent,
+            SelectedIndex = (int)PreferredLocalAgent,
         };
         AutomationProperties.SetAutomationId(provider, "LocalAgentChatProvider");
         var scope = new ComboBox { Header = "공유할 문서 내용", HorizontalAlignment = HorizontalAlignment.Stretch };
