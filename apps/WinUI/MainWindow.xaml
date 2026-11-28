@@ -5,7 +5,7 @@
     xmlns:local="using:Rhwp.WinUI"
     Title="RHWP">
     <Grid x:Name="Root" RowDefinitions="Auto,Auto,*,Auto" Loaded="OnLoaded" Unloaded="OnUnloaded"
-          Background="Transparent" AllowDrop="True">
+          Background="Transparent" AllowDrop="True" KeyboardAcceleratorPlacementMode="Hidden">
 
         <Grid.Resources>
             <Style x:Key="ToolbarIconButtonStyle" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
