@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Probe')][string] $AppPath,
     [Parameter(Mandatory, ParameterSetName = 'Probe')][string] $BlankHwpx,
     [Parameter(Mandatory, ParameterSetName = 'Probe')][string] $Evidence,
+    [Parameter(ParameterSetName = 'Probe')][switch] $VerifyFullScreen,
     [Parameter(Mandatory, ParameterSetName = 'Auxiliary')][switch] $Auxiliary
 )
 
@@ -277,6 +278,20 @@ try {
             param($v) $v.viewportHeightPx -lt $before.viewportHeightPx - 30
         }
         Compare-Viewport "cycle $cycle restored" $before $after
+    }
+
+    if ($VerifyFullScreen) {
+        $before = Scroll-ToBlankPage
+        Send-RhwpKeys $app @(0x7A)
+        $after = Wait-Viewport 'F11 enters full screen' {
+            param($v) $v.viewportHeightPx -gt $before.viewportHeightPx + 30
+        }
+        Compare-Viewport 'F11 entered full screen' $before $after
+        Send-RhwpKeys $app @(0x7A)
+        $restored = Wait-Viewport 'F11 returns to the editor window' {
+            param($v) [Math]::Abs($v.viewportHeightPx - $before.viewportHeightPx) -le 4
+        }
+        Compare-Viewport 'F11 returned to the editor window' $before $restored
     }
 
     $before = Scroll-ToBlankPage

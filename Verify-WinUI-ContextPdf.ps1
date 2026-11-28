@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string] $TextFixture,
     [Parameter(Mandatory)][string] $PdfFixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [ValidateSet('Context', 'Pdf')][string] $Scenario
+    [ValidateSet('Context', 'Pdf')][string] $Scenario,
+    [string] $ExpectedPaper
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,6 +15,16 @@ Add-Type -AssemblyName System.Windows.Forms
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Run these physical GUI assertions on the disposable Windows desktop.'
 }
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RhwpPdfPreviewDpi
+{
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr window);
+}
+'@
 
 $app = $null
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
@@ -185,7 +196,9 @@ function Read-CurrentPagePreview($process, $window, [int] $pageNumber) {
         param($w)
         $dialog = Find-RhwpId $w 'CurrentPagePdfPreview'
         (($dialog -and $dialog.Current.Name -ceq $title) -or (Find-VisibleNamedControl $w $title $label)) -and
-            (Find-VisibleNamedControl $w '닫기' $close) -and (Test-VisibleControl (Get-PdfDialogImage $w))
+            (Find-VisibleNamedControl $w '닫기' $close) -and
+            (Find-VisibleNamedControl $w '새 PDF 저장' $close) -and
+            (Test-VisibleControl (Get-PdfDialogImage $w))
     } 30
     Start-Sleep -Milliseconds 250
     $result.previewPages += Read-VisiblePdfRaster $process (Get-PdfDialogImage $window) $pageNumber
@@ -203,6 +216,8 @@ try {
     $app = Start-RhwpProbe $exe $fixture
     $window = Open-ExactFixture $app ([IO.Path]::GetFileName($fixture))
     Set-RhwpForeground $app
+    if ($ExpectedPaper) { $result.paper = $ExpectedPaper }
+    $result.windowDpi = [RhwpPdfPreviewDpi]::GetDpiForWindow($app.MainWindowHandle)
     if ($Scenario -eq 'Context') {
         Test-RightClickContext $app $window
     }

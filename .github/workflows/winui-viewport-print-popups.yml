@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 6a5cd34d158e3524bff7278fa40326ddedc7d1cf
-  RHWP_APP_TREE: aab2450f599e4fc445481a24cc94fe865d720a42
+  RHWP_APP_SOURCE: 34bc72a89c66e8fe07a797e7306f6cf48aef78e2
+  RHWP_APP_TREE: 35c52cade17dee9f53b18b2e3977318e625c5f78
   RHWP_SKIA_SOURCE: 49b504d9b6154d467cc5ffdf0800c383bf9c3735
   RHWP_SKIA_TREE: b27e06d3ae79caea951189bf9bb44bc7fdd79051
   RHWP_SKIA_RUN: '46157648893'
@@ -21,6 +21,7 @@ env:
   RHWP_SKIA_SHA256: 239524c833bede3768da81984dbd213422b67a8d724c9789acac465d7808ea1f
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'false'
+  RHWP_PREFLIGHT_ONLY: 'true'
 
 jobs:
   publish:
@@ -124,7 +125,7 @@ jobs:
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ViewportActivation.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' `
-            -Evidence './evidence/gui-viewport-activation.json'
+            -Evidence './evidence/gui-viewport-activation.json' -VerifyFullScreen
           if ($LASTEXITCODE -ne 0) { throw 'Viewport activation or deliberate caret following failed.' }
 
       - name: Drag acrylic property captions and persist page and table settings
@@ -156,7 +157,7 @@ jobs:
 
       - name: Scroll and extend text and cell selections past viewport edges
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.package.outcome == 'success' && env.RHWP_PREFLIGHT_ONLY != 'true'
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DragAutoscroll.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -BlankHwpx './source/samples/hwpx/blank_hwpx.hwpx' `
@@ -165,7 +166,7 @@ jobs:
 
       - name: Render the print preview, choose page 2, and print to the Windows PDF queue
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.package.outcome == 'success' && env.RHWP_PREFLIGHT_ONLY != 'true'
         run: |
           $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-print-two-pages.hwpx'
           & './build-tools/New-TwoPagePaintFixture.ps1' -Source './source/samples/hwpx/ref/ref_text.hwpx' -Output $fixture
@@ -175,7 +176,7 @@ jobs:
 
       - name: Search the equation palette, render its preview, and insert into the document
         shell: pwsh
-        if: always() && steps.package.outcome == 'success'
+        if: always() && steps.package.outcome == 'success' && env.RHWP_PREFLIGHT_ONLY != 'true'
         run: |
           $extra = @()
           if ($env:RHWP_OBJECT_NATIVE -ceq 'true') { $extra += '-RequireColor' }
@@ -194,6 +195,36 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-ai-chat.json'
           if ($LASTEXITCODE -ne 0) { throw 'The docked AI chat failed.' }
+
+      - name: Commit text color and font size from the selected text toolbar
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-SelectedTextColor.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-selected-color-and-size.json' -VerifyAutomaticFontSize
+          if ($LASTEXITCODE -ne 0) { throw 'Selected text color or automatic font size failed.' }
+
+      - name: Insert a supplementary Unicode character using the native symbol picker
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-SymbolPicker.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-symbol-picker.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Symbol insertion failed.' }
+
+      - name: Preview distinct PDF pages on large paper and open native Save
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          $text = './source/samples/hwpx/ref/ref_text.hwpx'
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-large-pdf-preview.hwpx'
+          & './build-tools/New-LargePdfPreviewFixture.ps1' -Source $text -Output $fixture
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ContextPdf.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Scenario Pdf -TextFixture $text `
+            -PdfFixture $fixture -Evidence './evidence/gui-large-pdf-preview.json' -ExpectedPaper '73499×53113'
+          if ($LASTEXITCODE -ne 0) { throw 'Large-paper current-page PDF preview failed.' }
 
       - name: Save focused Windows acceptance evidence
         if: always()

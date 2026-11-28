@@ -118,13 +118,20 @@ function Get-PrintSaveDialog {
 }
 
 function Get-ComboSelection($combo) {
-    $pattern = $combo.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+    if (-not $combo) { return }
+    $pattern = $null
+    if (-not $combo.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$pattern)) {
+        return
+    }
     $selected = @($pattern.Current.GetSelection())
     if ($selected.Count -eq 1) { return $selected[0].Current.Name }
 }
 
 function Select-Choice($window, [string] $id, [string] $choice) {
-    $combo = Find-RhwpId $window $id
+    $combo = Wait-Value "the active $id control" {
+        $element = Find-RhwpId $window $id
+        if ((Test-Visible $element) -and $element.Current.IsEnabled) { return $element }
+    }
     if ((Get-ComboSelection $combo) -ne $choice) {
         $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
         $item = Wait-Value "the exact $id option" {
@@ -225,8 +232,8 @@ try {
     $result.customRange = $true
 
     if ($queue) {
-        if ((Get-ComboSelection (Find-RhwpId $window 'PrintPreviewPrinter')) -cne $queue.Name) {
-            throw 'The selected printer is not the verified virtual queue.'
+        $null = Wait-Value 'the virtual queue remains selected on submission' {
+            (Get-ComboSelection (Find-RhwpId $window 'PrintPreviewPrinter')) -ceq $queue.Name
         }
         $print = Find-Named $window $buttonType '인쇄'
         Click-Expected $print $app.Id
@@ -285,6 +292,20 @@ catch {
     throw
 }
 finally {
-    try { $result.cleanExit = Stop-RhwpProbe $app }
-    finally { Write-RhwpEvidence $Evidence $result }
+    try {
+        if ($app -and -not $app.HasExited -and $window -and $result.status -ne 'passed') {
+            try {
+                $preview = Find-RhwpId $window 'PrintPreviewDialog'
+                if ((Test-Visible $preview) -and [RhwpAcceptanceInput]::GetForegroundWindow() -eq $app.MainWindowHandle) {
+                    Send-RhwpKeys $app @(0x1B)
+                    Start-Sleep -Milliseconds 220
+                }
+            }
+            catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+    }
+    finally {
+        try { $result.cleanExit = Stop-RhwpProbe $app }
+        finally { Write-RhwpEvidence $Evidence $result }
+    }
 }
