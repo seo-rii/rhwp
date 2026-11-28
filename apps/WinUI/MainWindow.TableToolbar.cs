@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
@@ -171,6 +172,8 @@ public sealed partial class MainWindow
         tableToolbarRead = request;
         try
         {
+            // Keep metadata lookups off the critical path for consecutive edits in the same cell.
+            await Task.Delay(FormattingReadDelay, request.Token);
             var cells = await worker.SelectTableCellsAsync(context.Page, request.Token, anchor: context.Selection.Focus);
             if (!request.IsCancellationRequested && ReferenceEquals(tableToolbarContext, context))
             {
