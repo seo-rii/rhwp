@@ -132,7 +132,7 @@ public sealed partial class MainWindow
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (TryHandleTableCellKey(args))
+        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
             return;
@@ -675,7 +675,7 @@ public sealed partial class MainWindow
         if (platformComposing)
             return;
 
-        if (TryHandleTableCellKey(args))
+        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
             return;
