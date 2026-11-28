@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record NativeDrawingShapeAddress(uint Section, uint Paragraph, uint Control, CellPathEntry[] CellPath);
+internal sealed record NativeDrawingShapeAddress(uint Section, uint Paragraph, uint Control, CellPathEntry[]? CellPath = null);
 internal sealed record NativeDrawingShapeObject(NativeDrawingShapeAddress Address, CaretBounds Bounds, string ShapeType);
 internal sealed record NativeDrawingObjectHit(NativePictureObject? Picture, NativeDrawingShapeObject? Shape);
 
@@ -27,7 +27,7 @@ internal sealed partial class NativeWorkerDispatcher
             value.ValueKind != JsonValueKind.Null)
         {
             NativeDrawingShapeObject shape = Read<NativeDrawingShapeObject>(value);
-            if (shape.Address is null || shape.Address.CellPath is null || string.IsNullOrWhiteSpace(shape.ShapeType) ||
+            if (shape.Address is null || string.IsNullOrWhiteSpace(shape.ShapeType) ||
                 shape.Bounds is not { Width: > 0, Height: > 0 } bounds ||
                 !double.IsFinite(bounds.X) || !double.IsFinite(bounds.Y) ||
                 !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height))
