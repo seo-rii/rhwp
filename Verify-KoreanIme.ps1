@@ -11,7 +11,9 @@ param(
 
     [string] $CellFixture,
 
-    [switch] $ProvisionRunnerKorean
+    [switch] $ProvisionRunnerKorean,
+
+    [switch] $MeasureCommitLatency
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,19 +83,24 @@ function Select-KoreanInput([IntPtr] $target, [scriptblock] $pump) {
     }
 }
 
-function Send-KoreanKeys([IntPtr] $target, [UInt16[]] $keys) {
+function Send-KoreanKeys([IntPtr] $target, [UInt16[]] $keys, [Diagnostics.Stopwatch] $clock) {
     if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $target) {
         throw 'The expected test window lost the foreground. Input was withheld.'
     }
     if ([RhwpAcceptanceInput]::ActiveKeyboardLanguage($target) -ne 0x0412) {
         Stop-Blocked 'The target lost its active Korean input profile. Input was withheld.'
     }
+    if ($clock) { $clock.Start() }
     [RhwpAcceptanceInput]::Press($keys)
 }
 
-function Send-KoreanPhrase([IntPtr] $target, [scriptblock] $pump) {
-    foreach ($key in $phrase) {
-        Send-KoreanKeys $target @($key)
+function Send-KoreanPhrase([IntPtr] $target, [scriptblock] $pump, [Diagnostics.Stopwatch] $finalSpaceClock) {
+    for ($index = 0; $index -lt $phrase.Length; $index++) {
+        if ($finalSpaceClock -and $index -eq $phrase.Length - 1) {
+            Send-KoreanKeys $target @($phrase[$index]) $finalSpaceClock
+            return
+        }
+        Send-KoreanKeys $target @($phrase[$index])
         Start-Sleep -Milliseconds 65
         & $pump
     }
@@ -191,6 +198,42 @@ function Get-RhwpTypingText($app, [string] $paragraphId) {
     }
 }
 
+function Measure-KoreanCommit($app, $measurement, [Diagnostics.Stopwatch] $clock,
+        [string] $expected, [string] $latin, [string] $paragraphId) {
+    $measurement.intervalRequestedMs = 8
+    $measurement.observation = 'first exact committed UI Automation text after physical final Space'
+    $measurement.sampleCount = 0
+    $measurement.maxPollStartGapMs = 0
+    $previous = $null
+    while ($clock.ElapsedMilliseconds -lt 15000) {
+        $started = $clock.Elapsed.TotalMilliseconds
+        if ($null -ne $previous) {
+            $measurement.maxPollStartGapMs = [Math]::Round([Math]::Max($measurement.maxPollStartGapMs, $started - $previous), 2)
+        }
+        $previous = $started
+        $measurement.sampleCount++
+        try {
+            $actual = @(Get-RhwpTypingText $app $paragraphId | ForEach-Object { $_.TrimEnd() })
+            if ($app.HasExited) { throw 'RHWP exited before the IME measurement completed.' }
+            if ($app.MainWindowTitle.Contains(' * ')) {
+                if ($actual -ccontains $expected) {
+                    $measurement.firstExactKoreanMs = [Math]::Round($clock.Elapsed.TotalMilliseconds, 2)
+                    return
+                }
+                if ($actual -ccontains $latin) {
+                    $measurement.firstExactLatinMs = [Math]::Round($clock.Elapsed.TotalMilliseconds, 2)
+                    return
+                }
+            }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] {
+            # The previous revision's paragraph peers may retire during lookup.
+        }
+        Start-Sleep -Milliseconds $measurement.intervalRequestedMs
+    }
+    throw 'Timed out waiting for exact text after the physically dispatched Space.'
+}
+
 function Confirm-RhwpKoreanTyping($app, $record, [string] $expected, [string] $originalText, [string] $paragraphId) {
     $latin = ('gksrmf gksrmf ' + $originalText).TrimEnd()
     $record.expectedText = $expected
@@ -206,15 +249,23 @@ function Confirm-RhwpKoreanTyping($app, $record, [string] $expected, [string] $o
             throw 'The document input does not own keyboard focus before IME typing.'
         }
         Send-KoreanPhrase $app.MainWindowHandle $noPump
-        Send-KoreanPhrase $app.MainWindowHandle $noPump
+        $clock = if ($MeasureCommitLatency) { [Diagnostics.Stopwatch]::new() }
+        Send-KoreanPhrase $app.MainWindowHandle $noPump $clock
 
         try {
-            $null = Wait-RhwpState $app 'exact Hangul or known Latin scan-code text in the native paragraph' {
-                param($window)
-                if (-not $app.MainWindowTitle.Contains(' * ')) { return $false }
-                $observed = @(Read-RhwpTypingText $window $paragraphId | ForEach-Object { $_.TrimEnd() })
-                return $observed -ccontains $expected -or $observed -ccontains $latin
-            } 15
+            if ($clock) {
+                $measurement = [ordered] @{ attempt = $attempt }
+                $record.commitTiming = @($record.commitTiming | Where-Object { $null -ne $_ }) + @($measurement)
+                Measure-KoreanCommit $app $measurement $clock $expected $latin $paragraphId
+            }
+            else {
+                $null = Wait-RhwpState $app 'exact Hangul or known Latin scan-code text in the native paragraph' {
+                    param($window)
+                    if (-not $app.MainWindowTitle.Contains(' * ')) { return $false }
+                    $observed = @(Read-RhwpTypingText $window $paragraphId | ForEach-Object { $_.TrimEnd() })
+                    return $observed -ccontains $expected -or $observed -ccontains $latin
+                } 15
+            }
         }
         finally {
             $record.observedParagraphs = @(Get-RhwpTypingText $app $paragraphId)

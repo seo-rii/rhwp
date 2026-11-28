@@ -208,6 +208,50 @@ function Enable-ToolbarFormatting($process) {
     }
 }
 
+function Measure-FormattingDuringCaretMoves($process) {
+    $window = Get-ToolbarWindow $process
+    $toolbar = Find-RhwpId $window 'FormattingToolbar'
+    $outline = $toolbar.Current.BoundingRectangle
+    $baselineBox = [int[]]@($outline.Left, $outline.Top, $outline.Width, $outline.Height)
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    $observations = @(for ($step = 0; $step -lt 12; $step++) {
+        # Start with one grapheme selected. Shift+Right/Left alternates
+        # between two and one, so neither move should disable formatting.
+        $arrow = if ($step % 2 -eq 0) { 0x27 } else { 0x25 }
+        Send-RhwpKeys $process @(0x10, $arrow)
+        for ($sample = 0; $sample -lt 3; $sample++) {
+            $window = Get-ToolbarWindow $process
+            $toolbar = Find-RhwpId $window 'FormattingToolbar'
+            $bold = Find-RhwpId $window 'ApplyBold'
+            $fontSize = Find-RhwpId $window 'FormattingFontSize'
+            $align = Find-RhwpId $window 'AlignRight'
+            $rect = $toolbar.Current.BoundingRectangle
+            $box = [int[]]@($rect.Left, $rect.Top, $rect.Width, $rect.Height)
+            [PSCustomObject]@{
+                key = if ($arrow -eq 0x27) { 'Shift+Right' } else { 'Shift+Left' }
+                elapsedMilliseconds = [Math]::Round($stopwatch.Elapsed.TotalMilliseconds, 2)
+                toolbarVisible = (Test-VisibleElement $toolbar)
+                boundsStable = (($box -join ',') -eq ($baselineBox -join ','))
+                boldEnabled = [bool]($bold -and $bold.Current.IsEnabled)
+                fontSizeEnabled = [bool]($fontSize -and $fontSize.Current.IsEnabled)
+                alignEnabled = [bool]($align -and $align.Current.IsEnabled)
+            }
+            Start-Sleep -Milliseconds 12
+        }
+    })
+    $disruptions = @($observations | Where-Object {
+        -not ($_.toolbarVisible -and $_.boundsStable -and $_.boldEnabled -and
+            $_.fontSizeEnabled -and $_.alignEnabled)
+    })
+    [PSCustomObject]@{
+        moves = 12
+        intendedSamples = 36
+        minimumWaitBetweenSamplesMs = 12
+        discontinuityCount = $disruptions.Count
+        samples = $observations
+    }
+}
+
 function Save-DarkToolbarProof {
     $record = [ordered] @{ status = 'unavailable' }
     $result.dark = $record
@@ -281,6 +325,7 @@ try {
     $window = Enable-ToolbarFormatting $app
     $result.wide.actions = Read-ToolbarActions $window
     $result.wide.capture = Capture-ToolbarWindow $app 'toolbar-wide-light.png'
+    $result.formattingCaretMoves = Measure-FormattingDuringCaretMoves $app
 
     $result.narrow = [ordered] @{ window = Resize-ToolbarWindow $app 560 }
     $window = Get-ToolbarWindow $app
@@ -329,7 +374,7 @@ try {
     $window = Wait-RhwpState $app 'toolbar New asks about unsaved changes' {
         param($w)
         return (Test-VisibleElement (Find-UnsavedDialogButton $w '취소')) -and
-            (Test-VisibleElement (Find-UnsavedDialogButton $w '폐기'))
+            (Test-VisibleElement (Find-UnsavedDialogButton $w '저장 안함'))
     } 12
     Click-ToolbarAction $app (Find-UnsavedDialogButton $window '취소')
     $window = Wait-RhwpState $app 'cancelling New preserves the previous unsaved document' {
@@ -340,11 +385,13 @@ try {
     } 12
     $result.cancelNewPreservedDirtyDocument = $true
     Click-ToolbarAction $app (Find-RhwpId $window 'NewDocument')
-    $window = Wait-RhwpState $app 'the second New request shows Discard' {
+    $window = Wait-RhwpState $app 'the second New request shows the exact 저장 안함 button' {
         param($w)
-        return (Test-VisibleElement (Find-UnsavedDialogButton $w '폐기'))
+        return (Test-VisibleElement (Find-UnsavedDialogButton $w '저장 안함'))
     } 12
-    Click-ToolbarAction $app (Find-UnsavedDialogButton $window '폐기')
+    $discard = Find-UnsavedDialogButton $window '저장 안함'
+    $result.discardLabel = $discard.Current.Name
+    Click-ToolbarAction $app $discard
     $null = Wait-RhwpState $app 'discarding through toolbar New opens an editable blank document' {
         param($w)
         $page = Find-RhwpId $w 'PagePosition'
@@ -366,6 +413,9 @@ try {
     }
     if ($result.narrow.window.widthDip -lt 520 -or $result.narrow.window.widthDip -gt 600) {
         throw 'The narrow toolbar capture did not reach the requested 520–600 logical pixels.'
+    }
+    if ($result.formattingCaretMoves.discontinuityCount -ne 0) {
+        throw 'The toolbar lost its bounds or enabled formatting during a valid selection move.'
     }
     $result.status = 'passed'
 }

@@ -296,7 +296,8 @@ function Stop-RhwpProbe($app) {
 
         [void]$app.CloseMainWindow()
         $deadline = [DateTime]::UtcNow.AddSeconds(7)
-        $discardName = [string][char]0xD3D0 + [char]0xAE30 # App's unsaved-document Discard button.
+        # Match the current Korean button and the prior EXE used for timing.
+        $discardNames = @('저장 안함', '폐기')
         while ([DateTime]::UtcNow -lt $deadline) {
             $app.Refresh()
             if ($app.HasExited) { return $true }
@@ -304,13 +305,16 @@ function Stop-RhwpProbe($app) {
                 try {
                     $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
                     $name = [System.Windows.Automation.AutomationElement]::NameProperty
-                    $test = [System.Windows.Automation.PropertyCondition]::new($name, $discardName)
-                    $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $test)
-                    $invoke = $null
-                    if ($button -and $button.Current.ProcessId -eq $app.Id -and
-                        $button.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
-                        $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-                        $invoke.Invoke()
+                    foreach ($discardName in $discardNames) {
+                        $test = [System.Windows.Automation.PropertyCondition]::new($name, $discardName)
+                        $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $test)
+                        $invoke = $null
+                        if ($button -and $button.Current.ProcessId -eq $app.Id -and
+                            $button.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                            $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+                            $invoke.Invoke()
+                            break
+                        }
                     }
                 }
                 catch [System.Windows.Automation.ElementNotAvailableException] {}
