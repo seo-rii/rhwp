@@ -89,6 +89,7 @@ try {
     Invoke-NativeContract 'native-ime-edit' 'bindings/Native/tests/native_ime_edit_contract.py' -LibraryOption
     Invoke-NativeContract 'table-cell-keys' 'bindings/Native/tests/native_cell_paragraph_commands_contract.py' -LibraryOption
     Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
+    Invoke-NativeContract 'live-document-pdf' 'bindings/Native/tests/native_worker_pdf_contract.py' -LibraryOption
     Invoke-NativeContract 'worker-wait' 'bindings/Native/tests/native_worker_contract.py'
     Invoke-NativeContract 'equation-insertion' 'bindings/Native/tests/native_equation_contract.py' -LibraryOption
     Invoke-NativeContract 'shape-insertion' 'bindings/Native/tests/native_shapes_contract.py' -LibraryOption
@@ -103,7 +104,9 @@ try {
                         'paragraphStyles', 'insertPicture', 'pictureObjectProperties', 'tableCellSelection',
                         'insertPictureInCell', 'createTableInCell', 'characterTypingFormatting', 'cellPictureObjectProperties',
                         'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor',
-                        'tableGridEditing', 'characterFontLanguageSlots')) {
+                        'tableGridEditing', 'characterFontLanguageSlots', 'characterMetricsFormatting',
+                        'drawingObjectSelection', 'picturePlacement', 'pageLayoutCommands', 'headerFooterEdit',
+                        'exportDocumentPdf')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }
