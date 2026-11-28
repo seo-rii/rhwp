@@ -84,7 +84,12 @@ function Invoke-FormattingSave($process) {
 
 function Read-HwpxXml($zip, [string] $name) {
     $reader = [IO.StreamReader]::new($zip.GetEntry($name).Open())
-    try { return [xml]$reader.ReadToEnd() }
+    try {
+        $document = [System.Xml.XmlDocument]::new()
+        $document.PreserveWhitespace = $true
+        $document.LoadXml($reader.ReadToEnd())
+        return $document
+    }
     finally { $reader.Dispose() }
 }
 
