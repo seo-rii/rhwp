@@ -1,0 +1,107 @@
+name: Build WinUI x64 preview
+
+on:
+  push:
+    branches:
+      - task/8701-winui-windows-build
+
+permissions:
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: a7f959f446f49224766fb7aea617858c8eb7644f
+
+jobs:
+  winui:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out build script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /build-windows.ps1
+          path: build-tools
+
+      - name: Check out exact app source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          path: source
+
+      - name: Prepare MSVC Rust target
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.93.1
+          targets: x86_64-pc-windows-msvc
+
+      - name: Prepare Python for the Native ABI probe
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+
+      - name: Build Native Skia and publish self-contained WinUI executable
+        shell: pwsh
+        run: |
+          & './build-tools/build-windows.ps1' -Repository './source' -ExpectedHead $env:RHWP_APP_SOURCE -Output './rhwp-winui-x64'
+
+      - name: Verify the standalone EXE launches and loads its bundled Native DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receiptPath = './rhwp-winui-x64/build-receipt.json'
+          $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+          $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-winui-launch'
+          New-Item -ItemType Directory -Path $smoke | Out-Null
+          $exe = Join-Path $smoke $receipt.executable
+          Copy-Item -LiteralPath (Join-Path './rhwp-winui-x64' $receipt.executable) -Destination $exe
+          $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = Join-Path $smoke 'bundle'
+          $app = Start-Process -FilePath $exe -WorkingDirectory $smoke -PassThru
+          try {
+              $deadline = [DateTime]::UtcNow.AddSeconds(45)
+              $window = [IntPtr]::Zero
+              $module = $null
+              while ([DateTime]::UtcNow -lt $deadline) {
+                  Start-Sleep -Milliseconds 500
+                  $app.Refresh()
+                  if ($app.HasExited) { throw ('WinUI process exited on launch: {0:X8}' -f $app.ExitCode) }
+                  $window = $app.MainWindowHandle
+                  $module = $app.Modules | Where-Object ModuleName -eq 'rhwp_native_ffi.dll' | Select-Object -First 1
+                  if ($window -ne [IntPtr]::Zero -and $module) { break }
+              }
+              if ($window -eq [IntPtr]::Zero -or -not $module) {
+                  throw 'The standalone EXE did not create its window and load the Native DLL.'
+              }
+              $bundleRoot = [IO.Path]::GetFullPath($env:DOTNET_BUNDLE_EXTRACT_BASE_DIR) + [IO.Path]::DirectorySeparatorChar
+              $moduleHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $module.FileName).Hash.ToLowerInvariant()
+              if (-not $module.FileName.StartsWith($bundleRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                  $moduleHash -ne $receipt.nativeSha256) {
+                  throw 'The process did not load the exact Native DLL from the single-file bundle.'
+              }
+              $receipt | Add-Member -NotePropertyName launchSmoke -NotePropertyValue 'window-and-bundled-native-dll'
+              $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $receiptPath -Encoding utf8
+              @(
+                '### WinUI x64 preview',
+                "Source SHA: $($receipt.sourceRevision)",
+                "EXE SHA-256: $($receipt.executableSha256)",
+                "EXE bytes: $($receipt.executableBytes)",
+                'Launch proof: Windows application window and matching bundled Native DLL'
+              ) >> $env:GITHUB_STEP_SUMMARY
+          }
+          finally {
+              if (-not $app.HasExited) {
+                  $null = $app.CloseMainWindow()
+                  if (-not $app.WaitForExit(5000)) { $app.Kill() }
+              }
+              $app.Dispose()
+          }
+
+      - name: Preserve build files and receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-x64-${{ env.RHWP_APP_SOURCE }}
+          path: rhwp-winui-x64/
+          if-no-files-found: error
+          retention-days: 7
