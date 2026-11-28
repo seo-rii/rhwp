@@ -26,6 +26,9 @@
             <KeyboardAccelerator Key="Subtract" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="Number0" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="B" Modifiers="Control" Invoked="OnBoldAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
+            <KeyboardAccelerator Key="H" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F2" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
             <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="OnPrintAcceleratorInvoked" />
             <KeyboardAccelerator Key="I" Modifiers="Control" Invoked="OnCharacterDecorationAcceleratorInvoked" />
             <KeyboardAccelerator Key="U" Modifiers="Control" Invoked="OnCharacterDecorationAcceleratorInvoked" />
@@ -105,19 +108,12 @@
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="찾기" Icon="Find" Click="OnFindClicked"
                                     IsEnabled="{x:Bind FindToolbarButton.IsEnabled, Mode=OneWay}"
-                                    AutomationProperties.AutomationId="FindInDocument">
-                        <MenuFlyoutItem.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="F" Modifiers="Control" />
-                        </MenuFlyoutItem.KeyboardAccelerators>
-                    </MenuFlyoutItem>
+                                    AutomationProperties.AutomationId="FindInDocument"
+                                    KeyboardAcceleratorTextOverride="Ctrl+F" />
                     <MenuFlyoutItem Text="바꾸기" Click="OnFindReplaceClicked"
                                     IsEnabled="{x:Bind FindToolbarButton.IsEnabled, Mode=OneWay}"
-                                    AutomationProperties.AutomationId="ReplaceInDocument">
-                        <MenuFlyoutItem.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="H" Modifiers="Control" />
-                            <KeyboardAccelerator Key="F2" Modifiers="Control" />
-                        </MenuFlyoutItem.KeyboardAccelerators>
-                    </MenuFlyoutItem>
+                                    AutomationProperties.AutomationId="ReplaceInDocument"
+                                    KeyboardAcceleratorTextOverride="Ctrl+H / Ctrl+F2" />
                 </MenuBarItem>
                 <MenuBarItem x:Name="FormattingMenu" Title="서식" Visibility="Collapsed"
                             AutomationProperties.AutomationId="FormattingMenu">

@@ -18,6 +18,13 @@ public sealed partial class MainWindow
 
     private async void OnFindClicked(object sender, RoutedEventArgs args) => await ShowSearchPanelAsync(replace: false);
     private async void OnFindReplaceClicked(object sender, RoutedEventArgs args) => await ShowSearchPanelAsync(replace: true);
+    private async void OnSearchAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (!DocumentActionsAvailable || page is null)
+            return;
+        args.Handled = true;
+        await ShowSearchPanelAsync(replace: sender.Key != VirtualKey.F);
+    }
     private void OnToggleReplaceClicked(object sender, RoutedEventArgs args) =>
         UpdateSearchMode(ReplaceOptionsButton.IsChecked == true);
     private void OnCloseSearchClicked(object sender, RoutedEventArgs args) => CloseSearchPanel();

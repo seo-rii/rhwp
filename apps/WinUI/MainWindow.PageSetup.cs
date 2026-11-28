@@ -48,7 +48,7 @@ public sealed partial class MainWindow
     {
         await SettleDirectInputAsync();
         if (DocumentActionsAvailable && CanInsertLayoutBreak)
-            await QueueLayoutBreakAsync(sender == ColumnBreakMenuItem);
+            await QueueLayoutBreakAsync(ReferenceEquals(sender, ColumnBreakMenuItem));
     }
 
     private Task QueueLayoutBreakAsync(bool column) => EnqueueDirectEdit(async () =>

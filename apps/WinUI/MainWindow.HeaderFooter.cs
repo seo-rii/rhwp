@@ -41,7 +41,7 @@ public sealed partial class MainWindow
             Root.XamlRoot is not { } root)
             return;
 
-        bool isHeader = sender == HeaderEditMenuItem;
+        bool isHeader = ReferenceEquals(sender, HeaderEditMenuItem);
         string label = isHeader ? "머리말" : "꼬리말";
         editorBusy = true;
         RefreshButtons();
