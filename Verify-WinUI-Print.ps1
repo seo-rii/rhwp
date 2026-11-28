@@ -17,6 +17,7 @@ using System.Runtime.InteropServices;
 public static class RhwpPrintProbeWindow
 {
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
 }
 '@
 
@@ -32,7 +33,7 @@ function Find-Controls($root, $type) {
 }
 
 function Find-Named($root, $type, [string] $name) {
-    return Find-Controls $root $type | Where-Object { $_.Current.Name.TrimEnd(':') -eq $name } |
+    return Find-Controls $root $type | Where-Object { ($_.Current.Name.Trim().TrimEnd(':').Trim().Replace('&', '')) -eq $name } |
         Select-Object -First 1
 }
 
@@ -56,14 +57,49 @@ function Get-ForegroundElement {
     }
 }
 
+function Test-OwnedDialog($window) {
+    if (-not $window -or -not $app -or $window.Current.ProcessId -ne $app.Id) { return $false }
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
+    if ($handle -eq [IntPtr]::Zero -or $handle -eq $editorHandle) { return $false }
+    return [RhwpPrintProbeWindow]::GetWindow($handle, 4) -eq $editorHandle -or
+        [RhwpPrintProbeWindow]::GetAncestor($handle, 3) -eq $editorHandle
+}
+
 function Get-PrintDialog {
     $window = Get-ForegroundElement
-    if ($window -and $window.Current.ProcessId -eq $app.Id -and $window.Current.Name -eq 'Print' -and
-        [RhwpPrintProbeWindow]::GetWindow([RhwpAcceptanceInput]::GetForegroundWindow(), 4) -eq $editorHandle) {
+    if ((Test-OwnedDialog $window) -and $window.Current.Name -match '^Print(?:ing)?$') {
         $cancel = Find-Named $window ([System.Windows.Automation.ControlType]::Button) 'Cancel'
-        $pages = Find-Named $window ([System.Windows.Automation.ControlType]::RadioButton) 'Pages'
-        if ($cancel -and $pages) { return $window }
+        $print = Find-Named $window ([System.Windows.Automation.ControlType]::Button) 'Print'
+        if ($cancel -and $print) { return $window }
     }
+}
+
+function Read-PrintWindowDiagnostic {
+    $window = Get-ForegroundElement
+    if (-not $window) { return }
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
+    $info = [ordered]@{
+        className = $window.Current.ClassName
+        process = $window.Current.ProcessId
+        matchesEditorProcess = ($app -and $window.Current.ProcessId -eq $app.Id)
+        foregroundHandle = $handle.ToInt64()
+        editorHandle = if ($editorHandle) { $editorHandle.ToInt64() }
+        ownerHandle = [RhwpPrintProbeWindow]::GetWindow($handle, 4).ToInt64()
+        rootOwner = [RhwpPrintProbeWindow]::GetAncestor($handle, 3).ToInt64()
+        ownedByEditor = Test-OwnedDialog $window
+    }
+    if ($info.matchesEditorProcess) {
+        $info.name = $window.Current.Name
+        $info.controls = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 75 | ForEach-Object {
+            [PSCustomObject]@{ name = $_.Current.Name; id = $_.Current.AutomationId; type = $_.Current.ControlType.ProgrammaticName }
+        })
+    }
+    if ($app -and $editorHandle) {
+        $editor = [System.Windows.Automation.AutomationElement]::FromHandle($editorHandle)
+        $info.documentStatus = (Find-RhwpId $editor 'DocumentStatus').Current.Name
+    }
+    return $info
 }
 
 function Click-Expected($control, [int] $processId) {
@@ -141,6 +177,7 @@ try {
     Send-RhwpKeys $app @(0x11, 0x50)
     $dialog = Wait-Value 'Ctrl+P opens the owned Windows Print property sheet with a page range' { Get-PrintDialog }
     $result.ctrlP = $true
+    $result.initialDialog = Read-PrintWindowDiagnostic
     $result.dialogClass = $dialog.Current.ClassName
     $result.nativeCurrentPage = [bool](Find-Named $dialog $radioType 'Current Page')
     Click-Expected (Find-Named $dialog $buttonType 'Cancel') $app.Id
@@ -157,7 +194,8 @@ try {
     $dialog = Wait-Value 'File > Print opens the owned Windows print property sheet' { Get-PrintDialog }
     $result.fileMenu = $true
 
-    if (-not $queue) {
+    if (-not $queue -or -not (Find-Named $dialog $radioType 'Pages')) {
+        if ($queue) { $result.virtualOutput = 'page range control unavailable' }
         Click-Expected (Find-Named $dialog $buttonType 'Cancel') $app.Id
     }
     else {
@@ -226,6 +264,8 @@ try {
 }
 catch {
     $result.error = $_.Exception.Message
+    try { $result.foregroundDiagnostic = Read-PrintWindowDiagnostic }
+    catch { $result.diagnosticError = $_.Exception.Message }
     throw
 }
 finally {

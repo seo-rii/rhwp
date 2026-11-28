@@ -49,58 +49,26 @@ jobs:
             /samples/hwpx/ref/ref_text.hwpx
           path: source
 
-      - name: Make the stable .NET 10 SDK available
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Select and record the .NET 10 SDK without editing app source
-        shell: pwsh
-        run: |
-          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
-
-      - name: Download the validated Windows Native Skia DLL and provenance
+      - name: Download the exact Windows print candidate without rebuilding
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: ${{ env.RHWP_SKIA_RUN }}
-          name: rhwp-native-create-table-windows-x64
-          path: native
-
-      - name: Verify the exact Skia editing DLL and contract receipts
-        shell: pwsh
-        run: |
-          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
-
-      - name: Publish the standalone native WinUI executable and compile its XAML
-        shell: pwsh
-        run: |
-          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
-
-      - name: Verify native HWP/HWPX rendering and runtime payload
-        shell: pwsh
-        run: |
-          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
-          Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
-
-      - name: Preserve the exact compiled standalone editor and licenses
-        id: package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
+          run-id: '46149835697'
           name: rhwp-winui-native-x64
-          path: rhwp-winui-native-x64/
-          if-no-files-found: error
-          retention-days: 7
+          path: rhwp-winui-native-x64
 
-      - name: Record archived download size and checksum
+      - name: Verify the exact print package provenance and binary digest
+        id: package
         shell: pwsh
-        env:
-          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
-          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
         run: |
-          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
-          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+          $proof = Get-Content './rhwp-winui-native-x64/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($proof.sourceRevision -ne $env:RHWP_APP_SOURCE -or $proof.sourceTree -ne $env:RHWP_APP_TREE -or
+              (Get-FileHash -LiteralPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Algorithm SHA256).Hash -ne '5411f099b953eb175439b58e8561a539965fa187367a5556901dc66975a9b35a') {
+              throw 'Unexpected cached print EXE.'
+          }
+          New-Item -Path './evidence' -ItemType Directory | Out-Null
+          Copy-Item './rhwp-winui-native-x64/build-receipt.json' './evidence/build-receipt.json'
 
       - name: Record whether a Windows virtual-only print queue is available
         shell: pwsh
