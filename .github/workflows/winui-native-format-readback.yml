@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 21fa2e6ae053c962cc8b691d5728b528e05c776a
-  RHWP_APP_TREE: 00bc18127ebe1d8402932c2b47ba8c0321b6f8c1
+  RHWP_APP_SOURCE: 95d5db6cc8e6586775d1337a37f72202b25c79e0
+  RHWP_APP_TREE: 5e715b1beb9e8229fbb06674e405750c36db0e5e
   RHWP_BASELINE_SOURCE: ba6b3562b1545d1bc343aaef2089b3cd7f9df646
   RHWP_BASELINE_TREE: 10e3e6ec3f8638c4f419e9933c01f5092fd2e095
   RHWP_BASELINE_SHA256: e0280e03aa436b3fbdf7a34df219981c0279a9d3643f0305a409326c09ae935b
@@ -121,6 +121,14 @@ jobs:
         run: |
           "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
           "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify a moved window exposes accurate physical document automation bounds
+        shell: pwsh
+        if: always() && steps.package.outcome == 'success'
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-AutomationBounds.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-automation-bounds.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The Native UI Automation bounds do not align to the moved caret.' }
 
       - name: Verify Native selection formatting readback, toggle, mixed range and alignment
         shell: pwsh
