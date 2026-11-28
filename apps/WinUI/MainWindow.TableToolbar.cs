@@ -87,6 +87,7 @@ public sealed partial class MainWindow
     {
         var button = new AppBarButton { Label = label, Icon = icon, IsEnabled = false };
         AutomationProperties.SetAutomationId(button, id);
+        ToolTipService.SetToolTip(button, label);
         if (action is not null)
             button.Click += async (_, _) => await action();
         TableContextToolbar.PrimaryCommands.Add(button);
