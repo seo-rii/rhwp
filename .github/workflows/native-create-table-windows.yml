@@ -1,0 +1,98 @@
+name: Validate Native table creation on Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-native-create-table-windows
+
+permissions:
+  contents: read
+
+env:
+  RHWP_NATIVE_SOURCE: 20e19dbb75e8fa2c4beda1fcb75fffae80570c1e
+  RHWP_NATIVE_TREE: 8dd0a7edc9f86522a831c7117addcd56b647cb88
+
+jobs:
+  native:
+    if: github.repository == 'seo-rii/rhwp'
+    runs-on: windows-2025
+    timeout-minutes: 80
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact Native source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_NATIVE_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /src/
+            /crates/
+            /vendor/
+            /bindings/Native/
+            /tools/rhwp-subsecond/
+            /tools/batch-convert/
+            /tools/llm_verifier/
+            /assets/
+            /data/font-metrics/
+            /saved/blank2010.hwp
+            /mydocs/manual/
+            /mydocs/tech/agent_roadmap/
+            /packaging/crates-io/
+            /licenses/
+            /scripts/package-native-host.py
+            /samples/hwpx/basic-table-01.hwpx
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Prepare the MSVC Rust target
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.93.1
+          targets: x86_64-pc-windows-msvc
+
+      - name: Prepare Python for the Windows Native ABI checks
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          architecture: x64
+          python-version: '3.12'
+
+      - name: Compile Native Skia and exercise the exact DLL
+        shell: pwsh
+        run: |
+          & './build-tools/build-native-create-table.ps1' -Repository './source' -Output './native' -Evidence './evidence'
+
+      - name: Preserve the proved Native DLL
+        id: native
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-create-table-windows-x64
+          path: native/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record the archive digest
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.native.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.native.outputs.artifact-id }}
+        run: |
+          if ($env:PACKAGE_DIGEST -notmatch '^[0-9a-fA-F]{64}$') { throw 'The Native artifact digest is unavailable.' }
+          "$env:PACKAGE_DIGEST  rhwp-native-create-table-windows-x64.zip" | Set-Content './evidence/ARCHIVE.sha256' -Encoding ascii
+          "Native artifact ID $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Preserve build and contract evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-create-table-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
