@@ -368,7 +368,6 @@ public sealed partial class MainWindow
     private async Task DrainDirectEditsAsync()
     {
         editorBusy = true;
-        RefreshButtons();
         try
         {
             while (!closing)

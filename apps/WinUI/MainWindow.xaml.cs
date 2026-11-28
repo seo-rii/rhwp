@@ -363,9 +363,14 @@ public sealed partial class MainWindow : Window
 
     private void RefreshButtons()
     {
-        bool available = DocumentActionsAvailable;
         DirectInput.IsReadOnly = closing || picking || documentRequest is not null ||
             (editorBusy && !directQueueRunning);
+        // Keep the command surface steady as a sequence of edits or preedits
+        // moves through the worker. Event handlers still use the live guards.
+        if (directQueueRunning || HasActiveComposition)
+            return;
+
+        bool available = DocumentActionsAvailable;
         NewButton.IsEnabled = available;
         OpenButton.IsEnabled = available;
         SaveButton.IsEnabled = available && SaveTarget is not null;

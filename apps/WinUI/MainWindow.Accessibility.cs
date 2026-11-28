@@ -25,10 +25,11 @@ public sealed partial class MainWindow
         automationRequest = null;
         // Invalidate old bounds immediately, but submit only the latest
         // changed snapshot after the edit queue yields the native worker.
-        automationDocument = directQueueRunning ? null : identity;
+        bool defer = directQueueRunning || HasActiveComposition;
+        automationDocument = defer ? null : identity;
         PageCanvas.SetAutomationDocument(null);
 
-        if (current is not null && !directQueueRunning)
+        if (current is not null && !defer)
         {
             var request = new CancellationTokenSource();
             automationRequest = request;
