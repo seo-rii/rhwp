@@ -729,6 +729,13 @@ public sealed partial class MainWindow
         if (platformComposing)
             return;
 
+        if (control && !shift && args.Key is VirtualKey.F or VirtualKey.H or VirtualKey.F2)
+        {
+            args.Handled = true;
+            await ShowSearchPanelAsync(replace: args.Key != VirtualKey.F);
+            return;
+        }
+
         if (control && args.Key == VirtualKey.Enter && CanInsertLayoutBreak)
         {
             args.Handled = true;

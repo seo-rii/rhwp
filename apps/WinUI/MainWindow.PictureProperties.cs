@@ -173,115 +173,121 @@ public sealed partial class MainWindow
         NativePictureObject picture = context.Picture;
         NativePictureProperties properties = picture.Properties;
         double maximum = limit / PictureUnitsPerMillimeter;
-        var formatter = new DecimalFormatter { FractionDigits = 2 };
-        NumberBox width = Field("너비 (mm)", "PictureWidth", properties.Width);
-        NumberBox height = Field("높이 (mm)", "PictureHeight", properties.Height);
-        var dimensions = new Grid { ColumnSpacing = 12 };
-        dimensions.ColumnDefinitions.Add(new ColumnDefinition());
-        dimensions.ColumnDefinitions.Add(new ColumnDefinition());
-        dimensions.Children.Add(width);
-        dimensions.Children.Add(height);
-        Grid.SetColumn(height, 1);
-
-        var keepAspect = new CheckBox
-        {
-            Content = "가로세로 비율 유지", IsChecked = true, IsEnabled = picture.CanResize,
-        };
-        AutomationProperties.SetAutomationId(keepAspect, "PictureKeepAspect");
-        bool adjusting = false;
-        if (properties.Width > 0 && properties.Height > 0)
-        {
-            double aspect = (double)properties.Width / properties.Height;
-            width.ValueChanged += (_, _) => MatchDimension(height, width.Value / aspect);
-            height.ValueChanged += (_, _) => MatchDimension(width, height.Value * aspect);
-        }
-
-        var validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-        AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
-        var fields = new StackPanel { Spacing = 12, Children = { dimensions, keepAspect, validation } };
-        PicturePlacementEditor? placement = properties.Placement is { } initial
-            ? new PicturePlacementEditor(initial, !properties.Locked) : null;
-        if (placement is not null)
-            fields.Children.Add(placement.Content);
-        TextBox? captionBox = null;
-        if (properties.Caption is { } caption)
-        {
-            captionBox = new TextBox
-            {
-                Header = "캡션 텍스트",
-                PlaceholderText = caption.Exists ? "" : "텍스트를 입력하면 캡션을 추가합니다.",
-                Text = caption.Text,
-                IsReadOnly = properties.Locked,
-                MaxLength = 4096,
-            };
-            AutomationProperties.SetAutomationId(captionBox, "PictureCaptionText");
-            fields.Children.Add(captionBox);
-        }
-        AutomationProperties.SetAutomationId(fields, "PictureProperties");
-        if (!picture.CanResize)
-        {
-            validation.Text = "이 그림의 크기는 읽을 수 있습니다.";
-            validation.Visibility = Visibility.Visible;
-        }
-
         PictureChange? result = null;
-        bool canApply = picture.CanResize || ((placement is not null || captionBox is not null) && !properties.Locked);
-        if (!await ShowObjectPropertiesAsync("그림 속성", fields, canApply ? Apply : null, height: placement is null ? 210 : 580,
+        int height = properties.Placement is not null ? 580 : properties.Caption is not null ? 280 : 210;
+        if (!await ShowObjectPropertiesAsync("그림 속성", CreateForm, height,
                 isCurrentSelection: () => ReferenceEquals(selectedPicture, context) && IsCurrentPicture(context)))
             return null;
         return result;
 
-        bool Apply()
+        ObjectPropertiesForm CreateForm()
         {
-            double w = ReadUnits(width, properties.Width);
-            double h = ReadUnits(height, properties.Height);
-            NativePicturePlacement? position = properties.Locked ? null : placement?.Read();
-            if (placement is not null && !properties.Locked && position is null)
+            var formatter = new DecimalFormatter { FractionDigits = 2 };
+            NumberBox width = Field("너비 (mm)", "PictureWidth", properties.Width);
+            NumberBox height = Field("높이 (mm)", "PictureHeight", properties.Height);
+            var dimensions = new Grid { ColumnSpacing = 12 };
+            dimensions.ColumnDefinitions.Add(new ColumnDefinition());
+            dimensions.ColumnDefinitions.Add(new ColumnDefinition());
+            dimensions.Children.Add(width);
+            dimensions.Children.Add(height);
+            Grid.SetColumn(height, 1);
+
+            var keepAspect = new CheckBox
             {
-                validation.Text = "가로와 세로 위치를 올바르게 입력하세요.";
-                validation.Visibility = Visibility.Visible;
-                return false;
+                Content = "가로세로 비율 유지", IsChecked = true, IsEnabled = picture.CanResize,
+            };
+            AutomationProperties.SetAutomationId(keepAspect, "PictureKeepAspect");
+            bool adjusting = false;
+            if (properties.Width > 0 && properties.Height > 0)
+            {
+                double aspect = (double)properties.Width / properties.Height;
+                width.ValueChanged += (_, _) => MatchDimension(height, width.Value / aspect);
+                height.ValueChanged += (_, _) => MatchDimension(width, height.Value * aspect);
             }
-            if (!picture.CanResize || (w >= 1 && w <= limit && h >= 1 && h <= limit))
+
+            var validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+            AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
+            var fields = new StackPanel { Spacing = 12, Children = { dimensions, keepAspect, validation } };
+            PicturePlacementEditor? placement = properties.Placement is { } initial
+                ? new PicturePlacementEditor(initial, !properties.Locked) : null;
+            if (placement is not null)
+                fields.Children.Add(placement.Content);
+            TextBox? captionBox = null;
+            if (properties.Caption is { } caption)
             {
-                NativePicturePlacement? changed = position == properties.Placement ? null : position;
-                string? captionText = !properties.Locked && captionBox is { Text: var text } &&
-                    text != properties.Caption?.Text ? text : null;
-                if (captionText is not null && (captionText.Any(char.IsControl) ||
-                    System.Text.Encoding.UTF8.GetByteCount(captionText) > 4096))
+                captionBox = new TextBox
                 {
-                    validation.Text = "캡션에는 한 줄의 텍스트를 입력하세요.";
+                    Header = "캡션 텍스트",
+                    PlaceholderText = caption.Exists ? "" : "텍스트를 입력하면 캡션을 추가합니다.",
+                    Text = caption.Text,
+                    IsReadOnly = properties.Locked,
+                    MaxLength = 4096,
+                };
+                AutomationProperties.SetAutomationId(captionBox, "PictureCaptionText");
+                fields.Children.Add(captionBox);
+            }
+            AutomationProperties.SetAutomationId(fields, "PictureProperties");
+            if (!picture.CanResize)
+            {
+                validation.Text = "이 그림의 크기는 읽을 수 있습니다.";
+                validation.Visibility = Visibility.Visible;
+            }
+
+            bool canApply = picture.CanResize || ((placement is not null || captionBox is not null) && !properties.Locked);
+            return new ObjectPropertiesForm(fields, canApply ? Apply : null);
+
+            bool Apply()
+            {
+                double w = ReadUnits(width, properties.Width);
+                double h = ReadUnits(height, properties.Height);
+                NativePicturePlacement? position = properties.Locked ? null : placement?.Read();
+                if (placement is not null && !properties.Locked && position is null)
+                {
+                    validation.Text = "가로와 세로 위치를 올바르게 입력하세요.";
                     validation.Visibility = Visibility.Visible;
                     return false;
                 }
-                if (picture.CanResize || changed is not null || captionText is not null)
-                    result = new ((uint)w, (uint)h, changed, captionText);
-                return true;
+                if (!picture.CanResize || (w >= 1 && w <= limit && h >= 1 && h <= limit))
+                {
+                    NativePicturePlacement? changed = position == properties.Placement ? null : position;
+                    string? captionText = !properties.Locked && captionBox is { Text: var text } &&
+                        text != properties.Caption?.Text ? text : null;
+                    if (captionText is not null && (captionText.Any(char.IsControl) ||
+                        System.Text.Encoding.UTF8.GetByteCount(captionText) > 4096))
+                    {
+                        validation.Text = "캡션에는 한 줄의 텍스트를 입력하세요.";
+                        validation.Visibility = Visibility.Visible;
+                        return false;
+                    }
+                    if (picture.CanResize || changed is not null || captionText is not null)
+                        result = new ((uint)w, (uint)h, changed, captionText);
+                    return true;
+                }
+                validation.Text = "너비와 높이를 0보다 큰 값으로 입력하세요.";
+                validation.Visibility = Visibility.Visible;
+                return false;
             }
-            validation.Text = "너비와 높이를 0보다 큰 값으로 입력하세요.";
-            validation.Visibility = Visibility.Visible;
-            return false;
-        }
 
-        NumberBox Field(string label, string id, uint value)
-        {
-            var box = new NumberBox
+            NumberBox Field(string label, string id, uint value)
             {
-                Header = label, Value = ToMillimeters(value), MinWidth = 0, NumberFormatter = formatter,
-                Minimum = 0, Maximum = Math.Max(maximum, ToMillimeters(value)), SmallChange = 1,
-                IsEnabled = picture.CanResize, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
-            };
-            AutomationProperties.SetAutomationId(box, id);
-            return box;
-        }
+                var box = new NumberBox
+                {
+                    Header = label, Value = ToMillimeters(value), MinWidth = 0, NumberFormatter = formatter,
+                    Minimum = 0, Maximum = Math.Max(maximum, ToMillimeters(value)), SmallChange = 1,
+                    IsEnabled = picture.CanResize, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+                };
+                AutomationProperties.SetAutomationId(box, id);
+                return box;
+            }
 
-        void MatchDimension(NumberBox other, double value)
-        {
-            if (adjusting || keepAspect.IsChecked != true || !double.IsFinite(value))
-                return;
-            adjusting = true;
-            other.Value = Math.Min(maximum, Math.Round(value, 2));
-            adjusting = false;
+            void MatchDimension(NumberBox other, double value)
+            {
+                if (adjusting || keepAspect.IsChecked != true || !double.IsFinite(value))
+                    return;
+                adjusting = true;
+                other.Value = Math.Min(maximum, Math.Round(value, 2));
+                adjusting = false;
+            }
         }
     }
 
