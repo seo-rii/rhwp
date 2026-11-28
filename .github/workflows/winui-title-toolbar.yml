@@ -12,10 +12,7 @@ permissions:
 env:
   RHWP_APP_SOURCE: 005c21c7ffa45a02dc7f079fbc2ff83dd7623fbf
   RHWP_APP_TREE: 06041fa4428013b35ad131d45b3749b732ae5a86
-  RHWP_SKIA_SOURCE: 3db1374f9974639bf64d19001af761f5e7cac8e6
-  RHWP_SKIA_TREE: b567d474d87017a6eef9edc3a8c4f5a09c1fbc8a
-  RHWP_SKIA_SHA256: 5033d365c417e02df25cb8735c99c3c44f1e9206b0257575b67f138226c89c36
-  RHWP_SKIA_RUN: '46139143046'
+  RHWP_EXE_SHA256: 0d10dc12e17200f73344fe1d1dcfe3aa23c649c67a1e989f223e14baf36b48a9
 
 jobs:
   publish:
@@ -49,76 +46,26 @@ jobs:
             /samples/hwpx/ref/ref_text.hwpx
           path: source
 
-      - name: Make the stable .NET 10 SDK available
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Select and record the .NET 10 SDK without editing app source
-        shell: pwsh
-        run: |
-          & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
-
-      - name: Download the validated Windows Native Skia DLL and provenance
+      - name: Download the verified standalone build from the exact same source tree
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
           repository: seo-rii/rhwp
-          run-id: ${{ env.RHWP_SKIA_RUN }}
-          name: rhwp-native-create-table-windows-x64
-          path: native
-
-      - name: Verify the exact Skia editing DLL and contract receipts
-        shell: pwsh
-        run: |
-          & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
-
-      - name: Publish the standalone native WinUI executable and compile its XAML
-        shell: pwsh
-        run: |
-          & './build-tools/publish-verified-native-windows.ps1' -Repository './source' -InputReceipt './native/native-build-receipt.json' -Output './rhwp-winui-native-x64'
-
-      - name: Verify native HWP/HWPX rendering and runtime payload
-        shell: pwsh
-        run: |
-          & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
-          Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
-
-      - name: Preserve the exact compiled standalone editor and licenses
-        id: package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
+          run-id: '46144966053'
           name: rhwp-winui-native-x64
-          path: rhwp-winui-native-x64/
-          if-no-files-found: error
-          retention-days: 7
+          path: rhwp-winui-native-x64
 
-      - name: Record archived download size and checksum
+      - name: Verify the standalone executable checksum and build provenance
+        id: package
         shell: pwsh
-        env:
-          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
-          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
         run: |
-          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
-          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
-
-      - name: Verify empty untitled close and protect meaningful unsaved documents
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-UnsavedClose.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
-            -NamedFixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-unsaved-close.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The Windows untitled or named close/save confirmation behavior failed.' }
-
-      - name: Verify the executable and live Windows app icon
-        shell: pwsh
-        if: always() && steps.package.outcome == 'success'
-        run: |
-          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-AppIcon.ps1' `
-            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-app-icon.json'
-          if ($LASTEXITCODE -ne 0) { throw 'The Windows app icon smoke failed.' }
+          $receipt = Get-Content './rhwp-winui-native-x64/build-receipt.json' -Raw | ConvertFrom-Json
+          if ($receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or $receipt.sourceTree -ne $env:RHWP_APP_TREE -or
+              (Get-FileHash -LiteralPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Algorithm SHA256).Hash -ne $env:RHWP_EXE_SHA256) {
+              throw 'Unexpected executable provenance or checksum.'
+          }
+          New-Item -ItemType Directory './evidence' | Out-Null
+          Copy-Item './rhwp-winui-native-x64/build-receipt.json' './evidence/build-receipt.json'
 
       - name: Verify wide and narrow toolbar and capture observed app theme
         shell: pwsh

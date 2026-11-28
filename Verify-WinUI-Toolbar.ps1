@@ -139,18 +139,24 @@ function Capture-ToolbarWindow($process, [string] $fileName) {
                     }
                 }
             }
+            $width = $null
+            if ($pixels) {
+                $xs = $points.x | Measure-Object -Minimum -Maximum
+                $width = [Math]::Round(($xs.Maximum - $xs.Minimum + 1) / $scale, 1)
+            }
+            $rawSize = $null
+            $rawType = $null
+            if ($raw) {
+                $box = $raw.Current.BoundingRectangle
+                $rawSize = @([Math]::Round($box.Width / $scale, 1), [Math]::Round($box.Height / $scale, 1))
+                $rawType = $raw.Current.ControlType.ProgrammaticName
+            }
             $logo = [PSCustomObject]@{
                 matchedBluePixels = $pixels
-                visibleWidthDip = if ($pixels) {
-                    $xs = $points.x | Measure-Object -Minimum -Maximum
-                    [Math]::Round(($xs.Maximum - $xs.Minimum + 1) / $scale, 1)
-                }
+                visibleWidthDip = $width
                 rawElementFound = [bool]$raw
-                rawControlType = if ($raw) { $raw.Current.ControlType.ProgrammaticName }
-                rawSizeDip = if ($raw) {
-                    $box = $raw.Current.BoundingRectangle
-                    @([Math]::Round($box.Width / $scale, 1), [Math]::Round($box.Height / $scale, 1))
-                }
+                rawControlType = $rawType
+                rawSizeDip = $rawSize
             }
         }
         [PSCustomObject]@{
