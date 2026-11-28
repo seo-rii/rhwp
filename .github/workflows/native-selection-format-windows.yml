@@ -1,0 +1,93 @@
+name: Build Native selection formatting DLL for Windows x64
+
+on:
+  push:
+    branches:
+      - task/8701-native-selection-format-windows
+
+permissions:
+  contents: read
+
+env:
+  RHWP_NATIVE_SOURCE: 807edb7fbca9c2d3a6260ae7917f884e2901ecd0
+  RHWP_NATIVE_TREE: c3908027fffca298a3e1fea2544f0e64551f4044
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 80
+    steps:
+      - name: Check out the isolated build tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out the exact Native source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_NATIVE_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /src/
+            /crates/
+            /vendor/
+            /bindings/Native/
+            /tools/rhwp-subsecond/
+            /tools/batch-convert/
+            /tools/llm_verifier/
+            /assets/
+            /data/font-metrics/
+            /saved/blank2010.hwp
+            /mydocs/manual/
+            /mydocs/tech/agent_roadmap/
+            /packaging/crates-io/
+            /licenses/
+            /scripts/package-native-host.py
+            /samples/issue5599_oracle/3191107_leave_request_form.hwpx
+          path: source
+
+      - name: Prepare the MSVC Rust target
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.93.1
+          targets: x86_64-pc-windows-msvc
+
+      - name: Prepare Python for Native ABI and editing checks
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+
+      - name: Build Native Skia and validate selection formatting and nested cell editing
+        shell: pwsh
+        run: |
+          & './build-tools/build-native-selection-format-windows.ps1' -Repository './source' -Output './rhwp-native-selection-format-windows-x64'
+
+      - name: Preserve the validated DLL
+        id: native
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-selection-format-windows-x64
+          path: rhwp-native-selection-format-windows-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record the verified download digest
+        shell: pwsh
+        env:
+          PACKAGE_DIGEST: ${{ steps.native.outputs.artifact-digest }}
+        run: |
+          "$env:PACKAGE_DIGEST  rhwp-native-selection-format-windows-x64.zip" | Set-Content './rhwp-native-selection-format-windows-x64/ARCHIVE.sha256' -Encoding ascii
+
+      - name: Preserve Native build provenance
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-selection-format-windows-evidence
+          path: |
+            rhwp-native-selection-format-windows-x64/*.json
+            rhwp-native-selection-format-windows-x64/*.sha256
+          if-no-files-found: error
+          retention-days: 7
