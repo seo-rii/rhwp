@@ -1,0 +1,70 @@
+name: Measure WinUI scroll painting on the physical Windows desktop
+
+on:
+  push:
+    branches:
+      - task/8701-winui-scroll-paint-windows
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RHWP_APP_SOURCE: 2cb80744cceb4a19bb405d48bfe01600afe33d8c
+  RHWP_APP_SHA256: f01e0e431e5976f60208ced338f8a1cdae1ff2683196960356ae4f3831a2e8ae
+
+jobs:
+  scroll-paint:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out the scroll-proof tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /NativeGuiProbe.Helpers.ps1
+            /NativeKeyPaintSampler.cs
+            /New-ScrollPaintFixture.py
+            /Verify-WinUI-ScrollPaint.ps1
+          path: build-tools
+
+      - name: Check out the exact fixture seed
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /samples/hwpx/ref/ref_text.hwpx
+          path: reference
+
+      - name: Download the baseline package with the verified Native DLL
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: 46163336219
+          name: rhwp-winui-native-x64
+          path: baseline
+
+      - name: Verify package and record wheel and boundary-revisit pixels
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = './baseline/Rhwp.WinUI.exe'
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne $env:RHWP_APP_SHA256) { throw 'The accepted baseline executable hash differs.' }
+          $null = New-Item -ItemType Directory './evidence' -Force
+          $fixture = './evidence/scroll-paint.hwpx'
+          python './build-tools/New-ScrollPaintFixture.py' --source './reference/samples/hwpx/ref/ref_text.hwpx' --output $fixture
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-ScrollPaint.ps1' `
+            -AppPath $exe -Fixture $fixture -Evidence './evidence/baseline-scroll-paint.json'
+
+      - name: Save scroll-paint evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-winui-scroll-paint-evidence
+          path: evidence/
+          if-no-files-found: warn
