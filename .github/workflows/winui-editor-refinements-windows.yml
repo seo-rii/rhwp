@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 2a979cabe3a629143b158def60d23c03e2a49ddf
-  RHWP_APP_TREE: 3e1fccebeb1baa79cb510d7f21c68e7f74ad7011
+  RHWP_APP_SOURCE: 2b8cc5156e622e790a5a9fd6bcd9553e4c37be2a
+  RHWP_APP_TREE: 86525f753565db8f216327406bb45d581ee0eadf
   RHWP_SKIA_SOURCE: a87388b002554058d8b5bbb568b63b51a080ed7e
   RHWP_SKIA_TREE: 69c9886bd453dc06c0008cfd88d8d8d0c1db2055
   RHWP_SKIA_RUN: '46161493323'
@@ -171,6 +171,23 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -Evidence './evidence/gui-selected-color-and-size.json' -VerifyFontSizeCommandContinuity
           if ($LASTEXITCODE -ne 0) { throw 'Selected text color or automatic font size failed.' }
+
+      - name: Search Studio keyboard settings and inspect the native preferences
+        if: always() && steps.package.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-EditorSettings.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-editor-settings.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Editor settings failed.' }
+
+      - name: Chat through the actual MCP protocol using Codex and Claude CLI test hosts
+        if: always() && steps.package.outcome == 'success'
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-LocalAgentChat.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-ai-chat.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The docked chat or its MCP channel failed.' }
 
       - name: Save focused Windows acceptance evidence
         if: always()

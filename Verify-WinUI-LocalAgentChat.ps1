@@ -35,10 +35,10 @@ function Open-ChatPane($window) {
         $entry -and $entry.Current.IsEnabled
     }
     (Find-RhwpId $window 'OpenLocalAgentChat').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    return Wait-RhwpState $app 'the docked chat, input, and sharing controls' {
+    return Wait-RhwpState $app 'the docked chat, input, and document MCP indicator' {
         param($w)
         (Find-Visible $w 'LocalAgentChat') -and (Find-Visible $w 'CloseLocalAgentChat') -and
-            (Find-Visible $w 'LocalAgentChatScope') -and (Find-Visible $w 'LocalAgentChatInstruction')
+            (Find-Visible $w 'LocalAgentChatContext') -and (Find-Visible $w 'LocalAgentChatInstruction')
     }
 }
 
@@ -56,6 +56,38 @@ function Read-ChatLayout($window) {
 function Read-Transcript($window) {
     return (Find-Visible $window 'LocalAgentChatTranscript').GetCurrentPattern(
         [System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+}
+
+function Select-ChatProvider($window, [string] $provider) {
+    $field = Find-Visible $window 'LocalAgentChatProvider'
+    $selectionPattern = $field.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+    if ($selectionPattern.Current.GetSelection()[0].Current.Name -ceq $provider) { return }
+    $expand = $field.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expand.Expand()
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $provider)
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $option = $field.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        if ($option) {
+            $option.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+                $expand.Collapse()
+            }
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Could not select the agent $provider."
+}
+
+function Send-ChatTurn($window, [string] $instruction) {
+    (Find-RhwpId $window 'LocalAgentChatInstruction').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($instruction)
+    $window = Wait-RhwpState $app 'the chat Send action becomes available' {
+        param($w)
+        (Find-RhwpId $w 'LocalAgentChatSend').Current.IsEnabled
+    }
+    (Find-RhwpId $window 'LocalAgentChatSend').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
 function Click-DocumentWithChatOpen($window) {
@@ -90,38 +122,129 @@ try {
 </Project>
 '@ | Set-Content -LiteralPath (Join-Path $stubRoot 'FakeAgent.csproj') -Encoding utf8
     @'
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
 string input = Console.In.ReadToEnd();
 int split = input.IndexOf("\n\n", StringComparison.Ordinal);
-if (split == -1 || !args.Any(arg => arg.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal)))
-    return 21;
 using JsonDocument prompt = JsonDocument.Parse(input[(split + 2)..]);
-using JsonDocument context = JsonDocument.Parse(File.ReadAllText("context.json"));
-JsonElement page = context.RootElement;
-if (page.GetProperty("Scope").GetString() != "page" || page.GetProperty("CanPropose").GetBoolean() ||
-    !page.GetProperty("Text").GetString()!.Contains("Hello", StringComparison.Ordinal))
-    return 22;
 JsonElement data = prompt.RootElement;
+string instruction = data.GetProperty("instruction").GetString()!;
 JsonElement history = data.GetProperty("history");
-switch (data.GetProperty("instruction").GetString())
+if (instruction == "DISCONNECTED")
 {
-    case "FIRST" when history.GetArrayLength() == 0:
-        Console.WriteLine("Stub first response from current page");
-        return 0;
-    case "SECOND" when history.GetArrayLength() == 1 && history[0].GetProperty("Instruction").GetString() == "FIRST"
-        && history[0].GetProperty("Reply").GetString() == "Stub first response from current page":
-        Console.WriteLine("Stub second response with first turn history");
-        return 0;
-    default:
+    Console.WriteLine("Disconnected reply should never be accepted");
+    return 0;
+}
+
+int claudeConfigIndex = Array.IndexOf(args, "--mcp-config");
+bool claude = claudeConfigIndex >= 0;
+string command;
+string[] mcpArguments;
+if (claude)
+{
+    using JsonDocument config = JsonDocument.Parse(args[claudeConfigIndex + 1]);
+    JsonElement server = config.RootElement.GetProperty("mcpServers").GetProperty("rhwp");
+    if (server.GetProperty("type").GetString() != "stdio" || !args.Contains("--strict-mcp-config"))
+        return 20;
+    command = server.GetProperty("command").GetString()!;
+    mcpArguments = server.GetProperty("args").Deserialize<string[]>()!;
+}
+else
+{
+    string config = args.Single(arg => arg.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal));
+    Match entry = Regex.Match(config, """command=(?<command>"(?:[^"\\]|\\.)*"),args=(?<args>\[[^\]]+\])""");
+    if (!entry.Success)
+        return 21;
+    command = JsonSerializer.Deserialize<string>(entry.Groups["command"].Value)!;
+    mcpArguments = JsonSerializer.Deserialize<string[]>(entry.Groups["args"].Value)!;
+}
+if (!Path.IsPathFullyQualified(command) || mcpArguments is not ["--rhwp-local-agent-mcp", _])
+    return 22;
+
+var start = new ProcessStartInfo(command)
+{
+    UseShellExecute = false,
+    CreateNoWindow = true,
+    RedirectStandardInput = true,
+    RedirectStandardOutput = true,
+    RedirectStandardError = true,
+    StandardInputEncoding = Console.InputEncoding,
+    StandardOutputEncoding = Console.OutputEncoding,
+};
+foreach (string argument in mcpArguments)
+    start.ArgumentList.Add(argument);
+using Process mcp = Process.Start(start)!;
+Task<string> stderr = mcp.StandardError.ReadToEndAsync();
+using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+try
+{
+    JsonElement initialized = await CallAsync(1, "initialize", new
+    {
+        protocolVersion = "2025-11-25", capabilities = new { }, clientInfo = new { name = "RhwpGuiProbe", version = "1" },
+    });
+    if (initialized.GetProperty("protocolVersion").GetString() != "2025-11-25")
         return 23;
+    await mcp.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+    JsonElement listed = (await CallAsync(2, "tools/list")).GetProperty("tools");
+    string[] tools = listed.EnumerateArray().Select(tool => tool.GetProperty("name").GetString()!).ToArray();
+    JsonElement result = await CallAsync(3, "tools/call", new { name = "read_context", arguments = new { } });
+    if (result.GetProperty("isError").GetBoolean())
+        return 24;
+    using JsonDocument context = JsonDocument.Parse(result.GetProperty("content")[0].GetProperty("text").GetString()!);
+    JsonElement view = context.RootElement;
+    string? scope = view.GetProperty("scope").GetString();
+    string document = view.GetProperty("text").GetString()!;
+    if (!document.Contains("Hello", StringComparison.Ordinal) || input.Contains(document, StringComparison.Ordinal))
+        return 25;
+    mcp.StandardInput.Close();
+    await mcp.WaitForExitAsync(timeout.Token);
+    if (mcp.ExitCode != 0 || !string.IsNullOrWhiteSpace(await stderr))
+        return 26;
+
+    string? reply = instruction switch
+    {
+        "FIRST" when !claude && scope == "page" && view.GetProperty("page").GetInt32() == 1 &&
+            tools is ["read_context"] && history.GetArrayLength() == 0 => "Codex MCP read the current page",
+        "SECOND" when !claude && scope == "selection" && tools is ["read_context", "propose_replacement"] &&
+            history.GetArrayLength() == 1 && history[0].GetProperty("Instruction").GetString() == "FIRST" &&
+            history[0].GetProperty("Reply").GetString() == "Codex MCP read the current page" => "Codex MCP read the new selection",
+        "CLAUDE" when claude && scope == "selection" && tools is ["read_context", "propose_replacement"] &&
+            args.Contains("mcp__rhwp__read_context,mcp__rhwp__propose_replacement") && history.GetArrayLength() == 0 =>
+            "Claude MCP read the new selection",
+        _ => null,
+    };
+    if (reply is null)
+        return 27;
+    Console.WriteLine(reply);
+    return 0;
+}
+finally
+{
+    if (!mcp.HasExited)
+    {
+        mcp.Kill(entireProcessTree: true);
+        await mcp.WaitForExitAsync();
+    }
+}
+
+async Task<JsonElement> CallAsync(int id, string method, object? parameters = null)
+{
+    await mcp.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id, method, @params = parameters }));
+    string line = await mcp.StandardOutput.ReadLineAsync(timeout.Token) ?? throw new EndOfStreamException(method);
+    using JsonDocument response = JsonDocument.Parse(line);
+    if (response.RootElement.GetProperty("id").GetInt32() != id)
+        throw new InvalidDataException(method);
+    return response.RootElement.GetProperty("result").Clone();
 }
 '@ | Set-Content -LiteralPath (Join-Path $stubRoot 'Program.cs') -Encoding utf8
     $stubOut = Join-Path $stubRoot 'provider'
     dotnet build (Join-Path $stubRoot 'FakeAgent.csproj') -c Release -o $stubOut | Out-Host
     if (-not (Test-Path -LiteralPath (Join-Path $stubOut 'codex.exe'))) { throw 'The isolated Codex stub was not built.' }
+    Copy-Item -LiteralPath (Join-Path $stubOut 'codex.exe') -Destination (Join-Path $stubOut 'claude.exe')
     $env:PATH = "$stubOut;$originalPath"
     $app = Start-RhwpProbe $exe $document
     $window = Wait-RhwpState $app 'a ready document and visible AI menu' {
@@ -135,57 +258,39 @@ switch (data.GetProperty("instruction").GetString())
     if ($proof.checks.dockedPane.viewportWidth -ge $unopenedWidth - 40) {
         throw 'Opening chat did not reserve space alongside the document.'
     }
-    $window = Wait-RhwpState $app 'the chat initially keeps document sharing off' {
-        param($w)
-        $field = Find-RhwpId $w 'LocalAgentChatScope'
-        $pattern = $null
-        if ($field -and $field.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$pattern)) {
-            return @($pattern.Current.GetSelection() | ForEach-Object { $_.Current.Name }) -ccontains '공유 안 함'
-        }
-        return $false
-    } 10
-    $proof.checks.optInSharing = $true
-    $scope = Find-RhwpId $window 'LocalAgentChatScope'
-    $expand = $scope.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-    $expand.Expand()
-    $condition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::NameProperty, '1쪽의 텍스트')
-    $deadline = [DateTime]::UtcNow.AddSeconds(8)
-    $option = $null
-    do {
-        $option = $scope.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
-        if ($option) { break }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $deadline)
-    if (-not $option) { throw 'The current page scope was not exposed by the expanded selector.' }
-    $option.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
-    $expand.Collapse()
-    $window = Wait-RhwpState $app 'explicit current page sharing' {
-        param($w)
-        $current = (Find-RhwpId $w 'LocalAgentChatScope').GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
-        $current.Current.GetSelection()[0].Current.Name -ceq '1쪽의 텍스트'
-    }
+    if (Find-RhwpId $window 'LocalAgentChatScope') { throw 'The retired sharing selector remains exposed.' }
+    $proof.checks.automaticDocumentMcp = $true
+    Select-ChatProvider $window 'Codex'
     foreach ($turn in @(
-        @{ instruction = 'FIRST'; expected = 'Stub first response from current page' }
-        @{ instruction = 'SECOND'; expected = 'Stub second response with first turn history' }
+        @{ instruction = 'FIRST'; expected = 'Codex MCP read the current page' }
+        @{ instruction = 'SECOND'; expected = 'Codex MCP read the new selection' }
+        @{ instruction = 'CLAUDE'; expected = 'Claude MCP read the new selection' }
     )) {
-        (Find-RhwpId $window 'LocalAgentChatInstruction').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($turn.instruction)
-        $window = Wait-RhwpState $app 'the chat Send action becomes available' {
-            param($w)
-            (Find-RhwpId $w 'LocalAgentChatSend').Current.IsEnabled
+        if ($turn.instruction -ceq 'CLAUDE') {
+            (Find-Visible $window 'LocalAgentChatReset').GetCurrentPattern(
+                [System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $window = Wait-RhwpState $app 'the agent is available for the new conversation' {
+                param($w)
+                (Find-Visible $w 'LocalAgentChatProvider').Current.IsEnabled
+            }
+            Select-ChatProvider $window 'Claude Code'
         }
-        (Find-RhwpId $window 'LocalAgentChatSend').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $window = Wait-RhwpState $app "the offline stub returns [$($turn.expected)]" {
+        Send-ChatTurn $window $turn.instruction
+        $window = Wait-RhwpState $app "stdio MCP returns [$($turn.expected)]" {
             param($w)
             $status = (Find-RhwpId $w 'LocalAgentChatStatus').Current.Name
             if ($status) { $proof.checks.lastStatus = $status }
-            $transcript = (Find-RhwpId $w 'LocalAgentChatTranscript').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-            $transcript.Current.Value.Contains($turn.expected)
-        }
+            (Read-Transcript $w).Contains($turn.expected)
+        } 55
         $proof.checks[$turn.instruction] = $true
         if ($turn.instruction -ceq 'FIRST') {
             $window = Click-DocumentWithChatOpen $window
             $proof.checks.documentFocusWithPane = $true
+            Send-RhwpKeys $app @(0x11, 0x41) # Ctrl+A selects text in the document.
+            $window = Wait-RhwpState $app 'the current text selection becomes the next MCP scope' {
+                param($w)
+                (Find-Visible $w 'LocalAgentChatContext').Current.Name -like '*선택한 텍스트*'
+            }
             $beforeClose = Read-Transcript $window
             if (-not $beforeClose.Contains($turn.expected)) { throw 'Focusing the document cleared the transcript.' }
             (Find-Visible $window 'CloseLocalAgentChat').GetCurrentPattern(
@@ -203,6 +308,14 @@ switch (data.GetProperty("instruction").GetString())
             $proof.checks.reopenedWithTranscript = $true
         }
     }
+    $lastTranscript = Read-Transcript $window
+    Send-ChatTurn $window 'DISCONNECTED'
+    $window = Wait-RhwpState $app 'a reply without MCP discovery is rejected' {
+        param($w)
+        (Find-Visible $w 'LocalAgentChatStatus').Current.Name -like '*RHWP MCP 연결*'
+    }
+    if ((Read-Transcript $window) -cne $lastTranscript) { throw 'A disconnected reply was appended to chat.' }
+    $proof.checks.disconnectedReplyRejected = $true
     $proof.status = 'passed'
 }
 catch {

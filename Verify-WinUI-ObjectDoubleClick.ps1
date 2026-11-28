@@ -4,10 +4,11 @@ param(
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Geometry,
     [Parameter(Mandatory)][string] $Evidence,
-    [string] $Helpers = (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+    [string] $Helpers
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Helpers) { $Helpers = Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1' }
 . $Helpers
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @'
@@ -54,49 +55,96 @@ function Send-DoubleClick([int] $x, [int] $y) {
     [RhwpAcceptanceInput]::Click($x, $y, $app.Id)
 }
 
-function Check-ObjectProperties($point, [string] $title, [string] $status, [string[]] $controls) {
+function Select-ObjectWithDoubleClick($point, [string] $title, [string] $status) {
     $editorHandle = $app.MainWindowHandle
     [RhwpAcceptanceInput]::Click($point.x, $point.y, $app.Id)
     $null = Wait-RhwpState $app "a single click selects $title without opening a dialog" {
         param($w)
+        $pane = Find-RhwpId $w 'ObjectPropertiesPane'
         [RhwpAcceptanceInput]::GetForegroundWindow() -eq $editorHandle -and
+            (-not $pane -or $pane.Current.IsOffscreen) -and
             (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq $status -and
             -not $app.MainWindowTitle.Contains(' * ')
     } 15
     Start-Sleep -Milliseconds ([RhwpObjectDoubleClick]::GetDoubleClickTime() + 50)
-
     Send-DoubleClick $point.x $point.y
-    $null = Wait-RhwpState $app "a double click opens the owned $title property window" {
+}
+
+function Test-PropertyFields($container, [string[]] $controls) {
+    foreach ($control in $controls + @('PropertyClose', 'PropertyApply')) {
+        $field = Find-RhwpId $container $control
+        if (-not $field -or -not $field.Current.IsEnabled) { return $false }
+    }
+    return $true
+}
+
+function Wait-ObjectPane([string] $title, [string[]] $controls) {
+    $window = Wait-RhwpState $app "the $title sidebar is visible with the editor still available" {
+        param($w)
+        $pane = Find-RhwpId $w 'ObjectPropertiesPane'
+        $pane -and -not $pane.Current.IsOffscreen -and $pane.Current.Name -ceq $title -and
+            (Test-PropertyFields $pane ($controls + @('ObjectPropertiesPopOut'))) -and
+            (Find-RhwpId $w 'NewDocument').Current.IsEnabled -and
+            [RhwpAcceptanceInput]::GetForegroundWindow() -eq $app.MainWindowHandle
+    } 15
+    return Find-RhwpId $window 'ObjectPropertiesPane'
+}
+
+function Wait-ObjectWindow([string] $title, [string[]] $controls) {
+    $editorHandle = $app.MainWindowHandle
+    $null = Wait-RhwpState $app "the owned $title property window is visible" {
         $foreground = [RhwpAcceptanceInput]::GetForegroundWindow()
         if ([RhwpObjectDoubleClick]::Owner($foreground) -ne $editorHandle) { return $false }
         $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($foreground)
-        if ($dialog.Current.ProcessId -ne $app.Id -or $dialog.Current.Name -cne $title) { return $false }
-        foreach ($control in $controls + @('PropertyClose', 'PropertyApply')) {
-            $field = Find-RhwpId $dialog $control
-            if (-not $field -or -not $field.Current.IsEnabled) { return $false }
-        }
-        return $true
+        $dialog.Current.ProcessId -eq $app.Id -and $dialog.Current.Name -ceq $title -and
+            (Test-PropertyFields $dialog ($controls + @('ObjectPropertiesDock')))
     } 15
+    return [System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+}
 
-    $dialogHandle = [RhwpAcceptanceInput]::GetForegroundWindow()
-    $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
-    $close = Find-RhwpId $dialog 'PropertyClose'
-    $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    $null = Wait-RhwpState $app "cancel restores the selected object for $title" {
+function Invoke-ObjectPropertyControl($container, [string] $id) {
+    $control = Find-RhwpId $container $id
+    if (-not $control -or -not $control.Current.IsEnabled) { throw "$id is unavailable." }
+    $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Wait-PropertiesClosed([string] $status) {
+    return Wait-RhwpState $app 'cancel returns focus to the selected object with no document change' {
         param($w)
-        -not [RhwpObjectDoubleClick]::IsWindow($dialogHandle) -and
-            [RhwpAcceptanceInput]::GetForegroundWindow() -eq $editorHandle -and
+        $pane = Find-RhwpId $w 'ObjectPropertiesPane'
+        (-not $pane -or $pane.Current.IsOffscreen) -and
+            [RhwpAcceptanceInput]::GetForegroundWindow() -eq $app.MainWindowHandle -and
             (Find-RhwpId $w 'NewDocument').Current.IsEnabled -and
             (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq $status -and
             (Test-RhwpFocus $app 'DocumentCanvas') -and -not $app.MainWindowTitle.Contains(' * ')
     } 15
-    [PSCustomObject]@{ title = $title; selectedStatus = $status; controls = $controls; canceled = $true; point = $point }
+}
+
+function Assert-PresentationPreference([int] $expected) {
+    $saved = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+    if ($null -eq $saved.ObjectProperties -or $saved.ObjectProperties -ne $expected) {
+        throw "The object property presentation was not persisted as $expected."
+    }
+}
+
+function Start-Fixture {
+    $script:app = Start-RhwpProbe $exe $copy
+    $window = Wait-RhwpState $app 'the fixture opens with visible table cell text' {
+        param($w)
+        $app.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and
+            (Find-TableCell $w 0 '1') -and (Find-RhwpId $w 'DocumentStatus').Current.Name -eq ''
+    } 35
+    Set-RhwpForeground $app
+    return $window
 }
 
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $source = (Resolve-Path -LiteralPath $Fixture).Path
 $geometryData = Get-Content -LiteralPath $Geometry -Raw | ConvertFrom-Json
 $copy = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-object-double-click-' + [Guid]::NewGuid().ToString('N') + '.hwpx')
+$settingsPath = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
+$oldSettings = if (Test-Path -LiteralPath $settingsPath) { [IO.File]::ReadAllBytes($settingsPath) }
+$settingsPrepared = $false
 $app = $null
 $result = [ordered]@{
     status = 'failed'
@@ -107,25 +155,62 @@ $result = [ordered]@{
 
 try {
     Copy-Item -LiteralPath $source -Destination $copy
-    $app = Start-RhwpProbe $exe $copy
-    $window = Wait-RhwpState $app 'the fixture opens with visible table cell text' {
-        param($w)
-        $app.MainWindowTitle.Contains([IO.Path]::GetFileName($copy)) -and
-            (Find-TableCell $w 0 '1') -and (Find-RhwpId $w 'DocumentStatus').Current.Name -eq ''
-    } 35
-    Set-RhwpForeground $app
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($settingsPath))
+    $settingsPrepared = $true
+    [IO.File]::WriteAllText($settingsPath, '{"Theme":0,"DefaultAgent":0}')
+    $window = Start-Fixture
 
+    $result.stage = 'open the default table side pane and move its draft between both hosts'
     $table = $geometryData.table
     $cell = $geometryData.cell
     $border = Locate-ScreenPoint $window ($table.x + 1) ($cell.y + $cell.height / 2)
-    $result.table = Check-ObjectProperties $border '표 속성' '표 전체 선택됨 (1행 × 2열)' @(
-        'TableObjectPageBreak', 'TableObjectRepeatHeader'
-    )
+    $tableControls = @('TableObjectPageBreak', 'TableObjectRepeatHeader')
+    $tableStatus = '표 전체 선택됨 (1행 × 2열)'
+    Select-ObjectWithDoubleClick $border '표 속성' $tableStatus
+    $pane = Wait-ObjectPane '표 속성' $tableControls
+    $result.defaultPresentation = 'side'
+    $repeat = (Find-RhwpId $pane 'TableObjectRepeatHeader').GetCurrentPattern(
+        [System.Windows.Automation.TogglePattern]::Pattern)
+    $initialToggle = $repeat.Current.ToggleState
+    $repeat.Toggle()
+    $draftToggle = $repeat.Current.ToggleState
+    if ($draftToggle -eq $initialToggle) { throw 'The table draft checkbox did not change.' }
+    Invoke-ObjectPropertyControl $pane 'ObjectPropertiesPopOut'
+    $popup = Wait-ObjectWindow '표 속성' $tableControls
+    Assert-PresentationPreference 1
+    $toggled = (Find-RhwpId $popup 'TableObjectRepeatHeader').GetCurrentPattern(
+        [System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
+    if ($toggled -ne $draftToggle) { throw 'The table draft was lost when opening the separate window.' }
+    Invoke-ObjectPropertyControl $popup 'ObjectPropertiesDock'
+    $pane = Wait-ObjectPane '표 속성' $tableControls
+    Assert-PresentationPreference 0
+    $toggled = (Find-RhwpId $pane 'TableObjectRepeatHeader').GetCurrentPattern(
+        [System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
+    if ($toggled -ne $draftToggle) { throw 'The table draft was lost when returning to the sidebar.' }
+    $result.tableDraftSurvivedBothMoves = $true
 
+    $result.stage = 'persist the separate window across cancellation and restart'
+    Invoke-ObjectPropertyControl $pane 'ObjectPropertiesPopOut'
+    $popup = Wait-ObjectWindow '표 속성' $tableControls
+    Assert-PresentationPreference 1
+    Invoke-ObjectPropertyControl $popup 'PropertyClose'
+    $null = Wait-PropertiesClosed $tableStatus
+    if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close before checking the preference.' }
+    $window = Start-Fixture
     $picture = $geometryData.picture
     $center = Locate-ScreenPoint $window ($picture.x + $picture.width / 2) ($picture.y + $picture.height / 2)
-    $result.picture = Check-ObjectProperties $center '그림 속성' '그림 선택됨' @('PictureWidth', 'PictureHeight', 'PictureKeepAspect')
+    $pictureControls = @('PictureWidth', 'PictureHeight', 'PictureKeepAspect')
+    Select-ObjectWithDoubleClick $center '그림 속성' '그림 선택됨'
+    $popup = Wait-ObjectWindow '그림 속성' $pictureControls
+    $result.pictureAfterRestart = 'window'
+    Invoke-ObjectPropertyControl $popup 'ObjectPropertiesDock'
+    $pane = Wait-ObjectPane '그림 속성' $pictureControls
+    Assert-PresentationPreference 0
+    Invoke-ObjectPropertyControl $pane 'PropertyClose'
+    $window = Wait-PropertiesClosed '그림 선택됨'
+    $result.pictureReturnedToSide = $true
 
+    $result.stage = 'verify that an interior table double click still selects a word'
     $neighbor = Find-TableCell $window 1 '이웃'
     if (-not $neighbor) { throw 'The interior text of the second cell is unavailable.' }
     $rect = $neighbor.Current.BoundingRectangle
@@ -159,7 +244,15 @@ catch {
 finally {
     try { $result.cleanExit = Stop-RhwpProbe $app }
     finally {
-        Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
-        Write-RhwpEvidence $Evidence $result
+        try {
+            if ($settingsPrepared) {
+                if ($null -eq $oldSettings) {
+                    Remove-Item -LiteralPath $settingsPath -ErrorAction SilentlyContinue
+                }
+                else { [IO.File]::WriteAllBytes($settingsPath, [byte[]]$oldSettings) }
+            }
+            Remove-Item -LiteralPath $copy -ErrorAction SilentlyContinue
+        }
+        finally { Write-RhwpEvidence $Evidence $result }
     }
 }

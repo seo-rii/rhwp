@@ -2,10 +2,11 @@
 param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Evidence,
-    [string] $Helpers = (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
+    [string] $Helpers
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Helpers) { $Helpers = Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1' }
 . $Helpers
 
 function Test-VisibleControl($element) {
