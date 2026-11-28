@@ -26,7 +26,7 @@ use crate::model::{
 };
 
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::page_setup::NativePageSetupSettings;
+use super::page_setup::{NativePageColumnSettings, NativePageSetupSettings};
 use super::picture_object::NativePictureObjectAddress;
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
@@ -346,6 +346,13 @@ pub enum NativeEditCommand {
         section: u32,
         settings: NativePageSetupSettings,
     },
+    InsertLayoutBreak {
+        column: bool,
+    },
+    SetPageColumns {
+        section: u32,
+        columns: NativePageColumnSettings,
+    },
     SetTableObjectProperties {
         table: NativeTableObjectAddress,
         properties: NativeTableObjectPropertyChanges,
@@ -477,6 +484,12 @@ impl NativeEditor {
             } => self.edit_table_grid(expected_revision, selection, all, action)?,
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
+            }
+            NativeEditCommand::InsertLayoutBreak { column } => {
+                self.insert_layout_break(expected_revision, column)?
+            }
+            NativeEditCommand::SetPageColumns { section, columns } => {
+                self.set_page_columns(expected_revision, section, columns)?
             }
             NativeEditCommand::SetTableObjectProperties { table, properties } => {
                 self.set_table_object_properties(expected_revision, table, properties)?

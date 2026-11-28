@@ -2,9 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::NativeTextPosition;
+use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
+use crate::document_core::DocumentCore;
 use crate::model::document::Section;
-use crate::model::page::{BindingMethod, PageDef};
+use crate::model::page::{BindingMethod, ColumnType, PageDef};
 
 use super::editor::{NativeEditOutcome, NativeEditor};
 use super::{NativeDocumentSession, NativeHostError};
@@ -95,8 +96,34 @@ impl NativePageSetupSettings {
 pub struct NativePageSetup {
     pub section: u32,
     pub settings: NativePageSetupSettings,
+    pub columns: NativePageColumnSettings,
     /// A supported position for `beginEdit` when this section has editable body text.
     pub start_position: Option<NativeTextPosition>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativePageColumnSettings {
+    pub count: u16,
+    pub kind: u8,
+    pub same_width: bool,
+    pub gap: i16,
+}
+
+impl NativePageColumnSettings {
+    fn from_section(section: &Section) -> Self {
+        let columns = DocumentCore::find_initial_column_def(&section.paragraphs);
+        Self {
+            count: columns.column_count.max(1),
+            kind: match columns.column_type {
+                ColumnType::Normal => 0,
+                ColumnType::Distribute => 1,
+                ColumnType::Parallel => 2,
+            },
+            same_width: columns.column_count <= 1 || columns.same_width,
+            gap: columns.spacing.max(0),
+        }
+    }
 }
 
 impl NativeDocumentSession {
@@ -136,6 +163,7 @@ impl NativeDocumentSession {
         Ok(NativePageSetup {
             section,
             settings: (&model.section_def.page_def).into(),
+            columns: NativePageColumnSettings::from_section(model),
             start_position,
         })
     }
@@ -150,6 +178,77 @@ impl NativeDocumentSession {
 }
 
 impl NativeEditor {
+    pub(super) fn insert_layout_break(
+        &mut self,
+        revision: u64,
+        column: bool,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.require_body_selection("page and column breaks")?;
+        let current = self.selection().focus.clone();
+        let mut next = current.clone();
+        next.paragraph = next.paragraph.checked_add(1).ok_or_else(|| {
+            NativeHostError::LimitExceeded("paragraph index exceeds the address range".into())
+        })?;
+        next.scalar_offset = 0;
+        self.edit_transaction(revision, |core| {
+            let section = current.section as usize;
+            let paragraph = current.paragraph as usize;
+            let offset = current.scalar_offset as usize;
+            if column {
+                core.insert_column_break_native(section, paragraph, offset)?;
+            } else {
+                core.insert_page_break_native(section, paragraph, offset)?;
+            }
+            Ok(NativeTextSelection {
+                anchor: next.clone(),
+                focus: next,
+            })
+        })
+    }
+
+    pub(super) fn set_page_columns(
+        &mut self,
+        revision: u64,
+        section: u32,
+        columns: NativePageColumnSettings,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let model = self.session().page_setup_section(section)?;
+        let paper = &model.section_def.page_def;
+        let width = if paper.landscape {
+            paper.height
+        } else {
+            paper.width
+        };
+        let margins = u64::from(paper.margin_left)
+            + u64::from(paper.margin_right)
+            + u64::from(paper.margin_gutter);
+        if !(1..=8).contains(&columns.count)
+            || columns.kind > 2
+            || columns.gap < 0
+            || (columns.count > 1
+                && margins + u64::from(columns.gap as u16) * u64::from(columns.count - 1)
+                    >= u64::from(width))
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "column count, kind or gap does not fit the page".into(),
+            ));
+        }
+        if columns == NativePageColumnSettings::from_section(model) {
+            return Ok(self.outcome(false, false));
+        }
+        let selection = self.selection().clone();
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            core.set_column_def_native(
+                section as usize,
+                columns.count,
+                columns.kind,
+                columns.same_width,
+                columns.gap,
+            )?;
+            Ok(selection)
+        })
+    }
+
     pub(super) fn set_page_setup(
         &mut self,
         revision: u64,
