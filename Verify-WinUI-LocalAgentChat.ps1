@@ -89,13 +89,23 @@ function Select-ChatProvider($window, [string] $provider) {
     throw "Could not select the agent $provider."
 }
 
-function Send-ChatTurn($window, [string] $instruction) {
-    (Find-RhwpId $window 'LocalAgentChatInstruction').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($instruction)
+function Send-ChatTurn([string] $instruction) {
+    # Reset and provider changes can briefly invalidate the pane's Automation peers.
+    $null = Wait-RhwpState $app "the chat input accepts [$instruction]" {
+        param($w)
+        $field = Find-Visible $w 'LocalAgentChatInstruction'
+        $value = $null
+        if (-not $field -or -not $field.Current.IsEnabled -or
+            -not $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value) -or
+            $value.Current.IsReadOnly) { return $false }
+        $value.SetValue($instruction)
+        $value.Current.Value -ceq $instruction
+    } 12
     $window = Wait-RhwpState $app 'the chat Send action becomes available' {
         param($w)
-        (Find-RhwpId $w 'LocalAgentChatSend').Current.IsEnabled
+        (Find-Visible $w 'LocalAgentChatSend').Current.IsEnabled
     }
-    (Find-RhwpId $window 'LocalAgentChatSend').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    (Find-Visible $window 'LocalAgentChatSend').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
 function Click-DocumentWithChatOpen($window) {
@@ -283,7 +293,7 @@ async Task<JsonElement> CallAsync(int id, string method, object? parameters = nu
             }
             Select-ChatProvider $window 'Claude Code'
         }
-        Send-ChatTurn $window $turn.instruction
+        Send-ChatTurn $turn.instruction
         $window = Wait-RhwpState $app "stdio MCP returns [$($turn.expected)]" {
             param($w)
             $status = (Find-RhwpId $w 'LocalAgentChatStatus').Current.Name
@@ -317,7 +327,7 @@ async Task<JsonElement> CallAsync(int id, string method, object? parameters = nu
         }
     }
     $lastTranscript = Read-Transcript $window
-    Send-ChatTurn $window 'DISCONNECTED'
+    Send-ChatTurn 'DISCONNECTED'
     $window = Wait-RhwpState $app 'a reply without MCP discovery is rejected' {
         param($w)
         (Find-Visible $w 'LocalAgentChatStatus').Current.Name -like '*RHWP MCP 연결*'
