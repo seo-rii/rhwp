@@ -24,6 +24,8 @@ $receipt = Get-Content -Raw -LiteralPath (Join-Path $artifact 'native-build-rece
 $dll = Join-Path $artifact 'rhwp_native_ffi.dll'
 if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     $receipt.sourceTree -ne $env:RHWP_SKIA_TREE -or
+    $receipt.contractSourceRevision -ne $env:RHWP_SKIA_TEST_SOURCE -or
+    $receipt.contractSourceTree -ne $env:RHWP_SKIA_TEST_TREE -or
     $receipt.target -ne 'x86_64-pc-windows-msvc' -or
     $receipt.profile -ne 'release' -or
     $receipt.acceptanceProfileOverrides.lto -cne $env:RHWP_SKIA_LTO -or
@@ -52,6 +54,7 @@ if ($receipt.sourceRevision -ne $env:RHWP_SKIA_SOURCE -or
     -not $receipt.nativeCapabilities.characterFontColorFormatting -or
     -not $receipt.nativeCapabilities.systemFontFamilies -or
     $receipt.nativeSha256 -notmatch '^[0-9a-f]{64}$' -or
+    $receipt.nativeSha256 -cne $env:RHWP_SKIA_SHA256 -or
     (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash -ne $receipt.nativeSha256) {
     throw 'The source-matched Native Skia DLL or validation receipt does not match the expected artifact.'
 }
