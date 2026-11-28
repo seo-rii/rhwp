@@ -203,7 +203,27 @@ try {
             $saved.Theme -eq 2 -and $saved.DefaultAgent -eq 1
         }
     }
-    $proof.settings = [ordered] @{ theme = 'dark'; provider = 'Claude Code'; persisted = $true }
+    if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after saving settings.' }
+    $app = Start-RhwpProbe $exe $scratch
+    $window = Wait-RhwpState $app 'reopen the saved document with the updated settings' {
+        param($w) NativeParagraph $w '71'
+    }
+    Set-RhwpForeground $app
+    $owner = $app.MainWindowHandle
+    Click-Element $app (Find-RhwpId $window 'FileMenu')
+    $window = Wait-RhwpState $app 'settings entry after restart' { param($w) Find-RhwpId $w 'EditorSettings' }
+    Invoke-NativeControl (Find-RhwpId $window 'EditorSettings')
+    $settings = Wait-OwnedSettings $app $owner
+    $settingChoices = foreach ($id in @('EditorTheme', 'DefaultLocalAgent')) {
+        $combo = Find-RhwpId $settings $id
+        $pattern = $combo.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+        foreach ($item in $pattern.Current.GetSelection()) { $item.Current.Name }
+    }
+    if ($settingChoices -cnotcontains '어둡게' -or $settingChoices -cnotcontains 'Claude Code') {
+        throw 'The restarted editor did not load the saved preferences.'
+    }
+    Invoke-NativeControl (Find-RhwpId $settings 'PropertyClose')
+    $proof.settings = [ordered] @{ theme = 'dark'; provider = 'Claude Code'; persisted = $true; restarted = $true }
     $proof.status = 'passed'
 }
 finally {
