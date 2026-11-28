@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string] $PageFixture,
     [Parameter(Mandatory)][string] $TableFixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [switch] $VerifyPersistence
+    [switch] $VerifyPersistence,
+    [switch] $VerifyTitleBar
 )
 
 $ErrorActionPreference = 'Stop'
@@ -110,6 +111,23 @@ function Find-PropertyWindow($process, [IntPtr] $editorHandle, [string] $title, 
     }
 }
 
+function Verify-PropertyTitleDrag($process, $dialog, [string] $title) {
+    $before = $dialog.element.Current.BoundingRectangle
+    $dx = 65
+    $dy = 30
+    [RhwpAcceptanceInput]::Drag([int]($before.Left + $before.Width * 0.55), [int]($before.Top + 18), $process.Id, $dx, $dy)
+    $after = Wait-ProbeValue $process "the $title window follows its title bar drag" {
+        $bounds = $dialog.element.Current.BoundingRectangle
+        if ([Math]::Abs($bounds.Left - $before.Left - $dx) -le 5 -and
+            [Math]::Abs($bounds.Top - $before.Top - $dy) -le 5) { $bounds }
+    }
+    return [ordered]@{
+        deltaX = $after.Left - $before.Left
+        deltaY = $after.Top - $before.Top
+        sameOwner = [RhwpPropertyProbeWindow]::Owner($dialog.handle).ToInt64()
+    }
+}
+
 function Verify-CancelAndReopen($process, [IntPtr] $editorHandle, [string] $title,
         [string[]] $fields, [scriptblock] $open) {
     $expectedControls = @($fields) + @('PropertyApply', 'PropertyClose')
@@ -127,6 +145,11 @@ function Verify-CancelAndReopen($process, [IntPtr] $editorHandle, [string] $titl
             controls = $expectedControls
         }
 
+        if ($VerifyTitleBar -and $attempt -eq 1) {
+            $drag = Verify-PropertyTitleDrag $process $dialog $title
+            if ($drag.sameOwner -ne $editorHandle.ToInt64()) { throw 'The property window lost its owner.' }
+            $proof[-1] | Add-Member -NotePropertyName titleBarDrag -NotePropertyValue $drag
+        }
         $close = Find-RhwpId $dialog.element 'PropertyClose'
         if (-not (Test-Command $close $process.Id)) { throw "The cancel button in $title is unavailable." }
         $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

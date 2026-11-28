@@ -1,23 +1,23 @@
-name: Build cumulative WinUI and verify native editor interactions on Windows x64
+name: Verify acrylic property title bars in the native Windows editor
 
 on:
   push:
     branches:
-      - task/8701-winui-rich-text-validation-windows
+      - task/8701-winui-property-acrylic-windows
 
 permissions:
   contents: read
   actions: read
 
 env:
-  RHWP_APP_SOURCE: c34f486e994d5807ba75fa219588f421f14bdc02
-  RHWP_APP_TREE: ff28914f3baca23ab82d899ecd178b101726b6cc
+  RHWP_APP_SOURCE: 622a748b170cc1e2ee02d84cbffcf8c03e736735
+  RHWP_APP_TREE: d91359eb2eba05051934a321c63c3420972834aa
   RHWP_SKIA_SOURCE: c21b4d672441ab13516ff0f92783017ae3b1c6c2
   RHWP_SKIA_TREE: ccedd9c924cbbd18f9e574821011eec765f56d22
   RHWP_SKIA_RUN: '46151159805'
-  RHWP_APP_REUSE_RUN: '46152534167'
-  RHWP_APP_REUSE_ID: '15265883498'
-  RHWP_APP_REUSE_SHA256: 3e373b9e6bbff8c56b584b00a3842ea802a0dc1a3f3c9a23060a77cb9a5dcc54
+  RHWP_APP_REUSE_RUN: ''
+  RHWP_APP_REUSE_ID: ''
+  RHWP_APP_REUSE_SHA256: ''
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_PROPERTIES_ONLY: 'true'
 
@@ -102,51 +102,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
           dotnet $smoke --table-object-contract-only
-
-      - name: Preserve the exact compiled standalone editor and licenses
-        if: env.RHWP_APP_REUSE_RUN == ''
-        id: package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: rhwp-winui-native-x64
-          path: rhwp-winui-native-x64/
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Record archived download size and checksum
-        if: env.RHWP_APP_REUSE_RUN == ''
-        shell: pwsh
-        env:
-          PACKAGE_DIGEST: ${{ steps.package.outputs.artifact-digest }}
-          PACKAGE_ID: ${{ steps.package.outputs.artifact-id }}
-        run: |
-          "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
-          "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
-
-      - name: Check the cached Windows artifact source and digest
-        if: env.RHWP_APP_REUSE_RUN != ''
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $artifact = gh api "repos/seo-rii/rhwp/actions/artifacts/$env:RHWP_APP_REUSE_ID" | ConvertFrom-Json
-          if ($artifact.expired -or $artifact.name -cne 'rhwp-winui-native-x64' -or
-              $artifact.workflow_run.id -ne [long]$env:RHWP_APP_REUSE_RUN -or
-              $artifact.digest -cne "sha256:$env:RHWP_APP_REUSE_SHA256") {
-              throw 'The cached Windows artifact digest or workflow provenance changed.'
-          }
-
-      - name: Download the exact self-contained package for a GUI-only retry
-        if: env.RHWP_APP_REUSE_RUN != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          repository: seo-rii/rhwp
-          run-id: ${{ env.RHWP_APP_REUSE_RUN }}
-          artifact-ids: ${{ env.RHWP_APP_REUSE_ID }}
-          merge-multiple: true
-          path: rhwp-winui-native-x64
 
       - name: Check the EXE SHA-256 and exact application and Native build pins
         id: ready
@@ -239,12 +194,12 @@ jobs:
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' `
             -PageFixture './source/samples/hwpx/ref/ref_text.hwpx' `
             -TableFixture './source/samples/hwpx/basic-table-01.hwpx' `
-            -Evidence './evidence/gui-property-window-persistence.json' -VerifyPersistence
+            -Evidence './evidence/gui-property-window-persistence.json' -VerifyPersistence -VerifyTitleBar
           if ($LASTEXITCODE -ne 0) { throw 'A separately owned property window or its saved page or table edit failed.' }
 
       - name: Drop actual PNG and JPEG and save the embedded pictures and resized geometry
         shell: pwsh
-        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true' && env.RHWP_PROPERTIES_ONLY != 'true'
+        if: always() && steps.ready.outcome == 'success' && env.RHWP_EXTENDED_NATIVE == 'true'
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-PictureDrop.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
