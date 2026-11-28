@@ -365,6 +365,16 @@ pub(crate) fn parse_char_shape_mods(json: &str) -> crate::model::style::CharShap
     if let Some(v) = json_str(json, "fontName") {
         mods.font_name = Some(v);
     }
+    if json.contains("\"fontSlotNames\"") {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FontSlots {
+            font_slot_names: Option<[Option<String>; 7]>,
+        }
+        mods.font_slot_names = serde_json::from_str::<FontSlots>(json)
+            .ok()
+            .and_then(|slots| slots.font_slot_names);
+    }
     if let Some(v) = json_color(json, "textColor") {
         mods.text_color = Some(v);
     }

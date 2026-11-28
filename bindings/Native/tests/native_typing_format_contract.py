@@ -119,6 +119,30 @@ def run(library):
         assert format_at(caret(0, 4)) == base
 
         new_document()
+        assert capabilities["characterFontLanguageSlots"]
+        edit("replace", text="A한")
+        assert format_at(caret(0, 1))["paragraphStyleName"]
+        set_format(fontName="Arial")
+        slots = [None] * 7
+        slots[1] = "Times New Roman"
+        set_format(fontSlotNames=slots)
+        expected_fonts = [uniform("Arial")] * 7
+        expected_fonts[1] = uniform("Times New Roman")
+        assert format_at(caret(0, 1))["fontNames"] == expected_fonts
+        edit("replace", text="x")
+        typed = selection_at(caret(0)["focus"], 1, 2)
+        assert format_at(typed)["fontNames"] == expected_fonts
+        slots = [None] * 7
+        slots[0] = "Tahoma"
+        assert command("formatCharacters", fontSlotNames=slots)["historyChanged"]
+        expected_fonts[0] = uniform("Tahoma")
+        updated = format_at(typed)
+        assert updated["fontNames"] == expected_fonts
+        save_and_verify("hwpx", typed, updated)
+        edit("undo")
+        assert format_at(typed)["fontNames"][0] == uniform("Arial")
+
+        new_document()
         cell = command("createTable", rows=1, columns=2)["selection"]["focus"]
         if capabilities.get("createTableInCell"):
             cell = command("createTable", rows=1, columns=1)["selection"]["focus"]

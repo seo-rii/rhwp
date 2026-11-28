@@ -978,6 +978,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["maxEquationFontSize"] = MAX_EQUATION_FONT_SIZE.into();
         capabilities["equationColor"] = true.into();
         capabilities["characterFontColorFormatting"] = true.into();
+        capabilities["characterFontLanguageSlots"] = true.into();
         capabilities["characterTypingFormatting"] = true.into();
         capabilities["characterDecorationFormatting"] = true.into();
         capabilities["characterHighlightFormatting"] = true.into();

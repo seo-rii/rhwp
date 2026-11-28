@@ -118,6 +118,8 @@ impl NativeHostError {
 pub struct NativePageSize {
     pub width: f64,
     pub height: f64,
+    pub section: u32,
+    pub section_count: u32,
 }
 
 /// RGBA8 premultiplied, sRGB, 위에서 아래로 저장한 프레임.
@@ -267,6 +269,8 @@ impl NativeDocumentSession {
         Ok(NativePageSize {
             width: tree.page_width,
             height: tree.page_height,
+            section: self.core.find_page(page)?.0.section_index as u32,
+            section_count: self.core.document().sections.len() as u32,
         })
     }
 

@@ -18,6 +18,7 @@ use crate::renderer::style_resolver::ResolvedStyleSet;
 pub(super) fn char_shape_mods_affect_text_flow(mods: &crate::model::style::CharShapeMods) -> bool {
     mods.base_size.is_some()
         || mods.font_ids.is_some()
+        || mods.font_slot_ids.is_some()
         || mods.ratios.is_some()
         || mods.spacings.is_some()
         || mods.relative_sizes.is_some()
@@ -1188,9 +1189,11 @@ impl DocumentCore {
         &mut self,
         mods: &mut crate::model::style::CharShapeMods,
     ) -> Result<(), HwpError> {
-        let Some(name) = mods.font_name.take() else {
+        let name = mods.font_name.take();
+        let slots = mods.font_slot_names.take();
+        if name.is_none() && slots.is_none() {
             return Ok(());
-        };
+        }
         if mods.font_id.is_some() || mods.font_ids.is_some() {
             return Err(HwpError::RenderError(
                 "fontName 은 fontId·fontIds 와 함께 쓸 수 없음".to_string(),
@@ -1203,9 +1206,23 @@ impl DocumentCore {
             .iter()
             .map(|slot| slot.len())
             .collect();
-        let ids = self.find_or_register_font_ids(&name).ok_or_else(|| {
-            HwpError::RenderError(format!("글꼴 이름을 등록할 수 없음: {}", name.trim()))
-        })?;
+        let mut register = |name: &str| {
+            self.find_or_register_font_ids(name).ok_or_else(|| {
+                HwpError::RenderError(format!("글꼴 이름을 등록할 수 없음: {}", name.trim()))
+            })
+        };
+        if let Some(name) = name {
+            mods.font_ids = Some(register(&name)?);
+        }
+        if let Some(slots) = slots {
+            let mut ids = [None; 7];
+            for (language, name) in slots.into_iter().enumerate() {
+                if let Some(name) = name {
+                    ids[language] = Some(register(&name)?[language]);
+                }
+            }
+            mods.font_slot_ids = Some(ids);
+        }
         let after = self
             .document
             .doc_info
@@ -1215,7 +1232,6 @@ impl DocumentCore {
         if !after.eq(before.iter().copied()) {
             self.document.doc_info.raw_stream_dirty = true;
         }
-        mods.font_ids = Some(ids);
         Ok(())
     }
 

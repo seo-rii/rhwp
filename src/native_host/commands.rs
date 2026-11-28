@@ -152,6 +152,7 @@ pub struct NativeSelectionFormatting {
     pub font_size: NativeFormattingValue<i32>,
     /// Names of the seven HWP language slots, in document order.
     pub font_names: [NativeFormattingValue<Option<String>>; 7],
+    pub paragraph_style_name: Option<String>,
     /// An explicit RGB color as #RRGGBB. None is an automatic color.
     pub text_color: NativeFormattingValue<Option<String>>,
     /// The Studio highlight (character shade) color. White clears the shade.
@@ -169,6 +170,8 @@ pub struct NativeCharacterFormatting {
     pub strikethrough: Option<bool>,
     pub font_size: Option<i32>,
     pub font_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_slot_names: Option<[Option<String>; 7]>,
     pub text_color: Option<String>,
     pub shade_color: Option<String>,
 }
@@ -180,7 +183,18 @@ impl NativeCharacterFormatting {
         self.underline = newer.underline.or(self.underline);
         self.strikethrough = newer.strikethrough.or(self.strikethrough);
         self.font_size = newer.font_size.or(self.font_size);
-        self.font_name = newer.font_name.or(self.font_name.take());
+        if let Some(name) = newer.font_name {
+            self.font_name = Some(name);
+            self.font_slot_names = None;
+        }
+        if let Some(new_slots) = newer.font_slot_names {
+            let slots = self.font_slot_names.get_or_insert_with(Default::default);
+            for (current, replacement) in slots.iter_mut().zip(new_slots) {
+                if replacement.is_some() {
+                    *current = replacement;
+                }
+            }
+        }
         self.text_color = newer.text_color.or(self.text_color.take());
         self.shade_color = newer.shade_color.or(self.shade_color.take());
     }
@@ -196,9 +210,10 @@ impl NativeCharacterFormatting {
         apply(self.underline, &mut value.underline);
         apply(self.strikethrough, &mut value.strikethrough);
         apply(self.font_size, &mut value.font_size);
-        if let Some(name) = &self.font_name {
-            value.font_names =
-                std::array::from_fn(|_| NativeFormattingValue::Uniform(Some(name.clone())));
+        for (index, slot) in value.font_names.iter_mut().enumerate() {
+            if let Some(name) = self.font_at(index) {
+                *slot = NativeFormattingValue::Uniform(Some(name.to_owned()));
+            }
         }
         apply(self.text_color.clone().map(Some), &mut value.text_color);
         apply(
@@ -209,6 +224,13 @@ impl NativeCharacterFormatting {
             }),
             &mut value.shade_color,
         );
+    }
+
+    fn font_at(&self, language: usize) -> Option<&str> {
+        self.font_slot_names
+            .as_ref()
+            .and_then(|slots| slots[language].as_deref())
+            .or(self.font_name.as_deref())
     }
 
     fn is_empty(&self) -> bool {
@@ -648,6 +670,16 @@ impl NativeEditor {
                 }
                 NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
             }),
+            paragraph_style_name: doc_info
+                .styles
+                .get(paragraph.style_id as usize)
+                .map(|style| {
+                    if style.local_name.trim().is_empty() {
+                        style.english_name.clone()
+                    } else {
+                        style.local_name.clone()
+                    }
+                }),
             text_color: match text_color {
                 NativeFormattingValue::Uniform(color) => {
                     NativeFormattingValue::Uniform(color.map(color_ref_to_css))
@@ -689,17 +721,16 @@ impl NativeEditor {
             ));
         }
         if let Some(name) = &mut formatting.font_name {
-            let trimmed = name.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().count() > 64
-                || name.chars().any(char::is_control)
-            {
+            normalize_font_name(name)?;
+        }
+        if let Some(slots) = &mut formatting.font_slot_names {
+            if slots.iter().all(Option::is_none) {
                 return Err(NativeHostError::InvalidArgument(
-                    "fontName must contain 1 to 64 non-control characters".into(),
+                    "fontSlotNames must name at least one font".into(),
                 ));
             }
-            if trimmed.len() != name.len() {
-                *name = trimmed.to_owned();
+            for name in slots.iter_mut().flatten() {
+                normalize_font_name(name)?;
             }
         }
         for (value, property) in [
@@ -1173,7 +1204,8 @@ fn changes_character_runs(
             "invalid character format range".into(),
         ));
     }
-    let requested_family = formatting.font_name.as_deref().map(str::to_lowercase);
+    let requested_families: [Option<String>; 7] =
+        std::array::from_fn(|language| formatting.font_at(language).map(str::to_lowercase));
     let shade_color = formatting.shade_color.as_deref().and_then(css_color_to_bgr);
     let mods = CharShapeMods {
         bold: formatting.bold,
@@ -1192,17 +1224,33 @@ fn changes_character_runs(
         changes_style |= mods.apply_to(shape) != *shape
             || shade_color
                 .is_some_and(|color| highlight_color(shape.shade_color) != highlight_color(color))
-            || requested_family.as_deref().is_some_and(|requested| {
-                (0..7).any(|language| {
-                    doc_info
-                        .font_faces
-                        .get(language)
-                        .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
-                        .is_none_or(|font| font.name.to_lowercase() != requested)
-                })
-            });
+            || requested_families
+                .iter()
+                .enumerate()
+                .any(|(language, requested)| {
+                    requested.as_ref().is_some_and(|requested| {
+                        doc_info
+                            .font_faces
+                            .get(language)
+                            .and_then(|fonts| fonts.get(shape.font_ids[language] as usize))
+                            .is_none_or(|font| font.name.to_lowercase() != *requested)
+                    })
+                });
     }
     Ok(changes_style)
+}
+
+fn normalize_font_name(name: &mut String) -> Result<(), NativeHostError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(NativeHostError::InvalidArgument(
+            "font names must contain 1 to 64 non-control characters".into(),
+        ));
+    }
+    if trimmed.len() != name.len() {
+        *name = trimmed.to_owned();
+    }
+    Ok(())
 }
 
 fn apply_character_runs(

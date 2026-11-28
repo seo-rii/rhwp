@@ -1051,6 +1051,8 @@ pub struct CharShapeMods {
     /// 글꼴 이름 (`fontName`). 모양에 직접 적용하지 않고, `DocumentCore::resolve_font_name_mods` 가
     /// 적용 전에 문서 글꼴 목록에서 찾거나 등록해 `font_ids` 로 바꾼다.
     pub font_name: Option<String>,
+    pub font_slot_names: Option<[Option<String>; 7]>,
+    pub font_slot_ids: Option<[Option<u16>; 7]>,
     /// 글자 테두리/배경 ID (1-based, 0=없음)
     pub border_fill_id: Option<u16>,
     /// 강조점 종류 (0~6)
@@ -1165,6 +1167,13 @@ impl CharShapeMods {
         }
         if let Some(ids) = self.font_ids {
             cs.font_ids = ids;
+        }
+        if let Some(ids) = self.font_slot_ids {
+            for (current, replacement) in cs.font_ids.iter_mut().zip(ids) {
+                if let Some(replacement) = replacement {
+                    *current = replacement;
+                }
+            }
         }
         if let Some(v) = self.border_fill_id {
             cs.border_fill_id = v;
