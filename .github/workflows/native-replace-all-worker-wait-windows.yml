@@ -7,10 +7,14 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
-  RHWP_NATIVE_SOURCE: c49aa6c98356434b1cebbfde9f8cb3dcac406f35
-  RHWP_NATIVE_TREE: ba3d644564b474dd5da2019cc7515c9bdc29b05c
+  RHWP_NATIVE_SOURCE: 3db1374f9974639bf64d19001af761f5e7cac8e6
+  RHWP_NATIVE_TREE: b567d474d87017a6eef9edc3a8c4f5a09c1fbc8a
+  RHWP_NATIVE_REUSE_RUN: ''
+  RHWP_NATIVE_TEST_SOURCE: ''
+  RHWP_NATIVE_TEST_TREE: ''
 
 jobs:
   native:
@@ -27,7 +31,7 @@ jobs:
       - name: Check out the exact Native source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ env.RHWP_NATIVE_SOURCE }}
+          ref: ${{ env.RHWP_NATIVE_TEST_SOURCE || env.RHWP_NATIVE_SOURCE }}
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -53,6 +57,7 @@ jobs:
           path: source
 
       - name: Prepare the MSVC Rust target
+        if: env.RHWP_NATIVE_REUSE_RUN == ''
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: 1.93.1
@@ -64,16 +69,43 @@ jobs:
           architecture: x64
           python-version: '3.12'
 
-      - name: Compile Native Skia and exercise the exact DLL
+      - name: Compile an exact Native Skia candidate
+        if: env.RHWP_NATIVE_REUSE_RUN == ''
         shell: pwsh
         run: |
-          & './build-tools/build-native-replace-all-worker-wait.ps1' -Repository './source' -Output './native' -Evidence './evidence'
+          & './build-tools/build-native-replace-all-worker-wait.ps1' -Repository './source' -Output './candidate' -Evidence './evidence'
+
+      - name: Preserve the exact unverified DLL before running contracts
+        if: env.RHWP_NATIVE_REUSE_RUN == ''
+        id: candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rhwp-native-replace-all-worker-wait-candidate-x64
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Download the exact candidate for a test-only retry
+        if: env.RHWP_NATIVE_REUSE_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rhwp-native-replace-all-worker-wait-candidate-x64
+          run-id: ${{ env.RHWP_NATIVE_REUSE_RUN }}
+          github-token: ${{ github.token }}
+          path: candidate/
+
+      - name: Validate all independent Native ABI contracts
+        shell: pwsh
+        env:
+          RAW_CANDIDATE_DIGEST: ${{ steps.candidate.outputs.artifact-digest }}
+        run: |
+          & './build-tools/verify-native-replace-all-worker-wait.ps1' -Repository './source' -Candidate './candidate' -Output './native' -Evidence './evidence'
 
       - name: Preserve the proved Native DLL
         id: native
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rhwp-native-replace-all-worker-wait-windows-x64
+          name: rhwp-native-create-table-windows-x64
           path: native/
           if-no-files-found: error
           retention-days: 7
@@ -85,14 +117,14 @@ jobs:
           PACKAGE_ID: ${{ steps.native.outputs.artifact-id }}
         run: |
           if ($env:PACKAGE_DIGEST -notmatch '^[0-9a-fA-F]{64}$') { throw 'The Native artifact digest is unavailable.' }
-          "$env:PACKAGE_DIGEST  rhwp-native-replace-all-worker-wait-windows-x64.zip" | Set-Content './evidence/ARCHIVE.sha256' -Encoding ascii
+          "$env:PACKAGE_DIGEST  rhwp-native-create-table-windows-x64.zip" | Set-Content './evidence/ARCHIVE.sha256' -Encoding ascii
           "Native artifact ID $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Preserve build and contract evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rhwp-native-replace-all-worker-wait-evidence
+          name: rhwp-native-create-table-windows-evidence
           path: evidence/
           if-no-files-found: warn
           retention-days: 7

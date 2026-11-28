@@ -12,6 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+. (Join-Path $PSScriptRoot 'native-compiled-inputs.ps1')
 
 $target = 'x86_64-pc-windows-msvc'
 $toolchain = '1.93.1'
@@ -30,39 +31,10 @@ $receipt = [ordered]@{
     rustToolchain = $toolchain
     profile = 'release'
     features = @('native-skia')
-    contracts = [ordered]@{}
 }
 $previousCargoTarget = $env:CARGO_TARGET_DIR
 $nativeTarget = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-replace-worker-windows-' + [Guid]::NewGuid().ToString('N'))
 $sourceEntered = $false
-
-function Invoke-NativeContract([string] $name, [string] $scriptPath, [switch] $LibraryOption) {
-    $contractArgs = @($scriptPath)
-    if ($LibraryOption) { $contractArgs += '--library' }
-    $contractArgs += $nativeDll
-
-    $item = [ordered]@{
-        status = 'running'
-        path = $scriptPath
-        sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $scriptPath).Hash.ToLowerInvariant()
-    }
-    $receipt.lastCheck = $name
-    $receipt.contracts[$name] = $item
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    try {
-        & python @contractArgs 2>&1 | Tee-Object -FilePath (Join-Path $Evidence ($name + '.log'))
-        if ($LASTEXITCODE -ne 0) { throw "$name contract exited with $LASTEXITCODE." }
-        $item.status = 'passed'
-    }
-    catch {
-        $item.status = 'failed'
-        throw
-    }
-    finally {
-        $item.exitCode = $LASTEXITCODE
-        $item.durationSeconds = [Math]::Round($timer.Elapsed.TotalSeconds, 3)
-    }
-}
 
 try {
     if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
@@ -85,6 +57,7 @@ try {
     if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^\[profile\.release\]') {
         throw 'The source does not declare the expected release profile.'
     }
+    $receipt.compiledInputsSha256 = Get-NativeCompiledInputsSha256
     $receipt.cargoLockSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath 'Cargo.lock').Hash.ToLowerInvariant()
 
     $receipt.lastCheck = 'prepare the x64 MSVC toolchain'
@@ -120,19 +93,20 @@ try {
     $capabilities = $probe | ConvertFrom-Json
     $receipt.nativeCapabilities = $capabilities
     foreach ($name in @('nativeSkia', 'accessibilityPageSnapshots', 'renderTiledRegion',
-                       'selectionFormatting', 'replaceAllMatches', 'workerWait')) {
+                       'selectionFormatting', 'replaceAllMatches', 'workerWait', 'createTable')) {
         if ($capabilities.$name -ne $true) { throw "The Native DLL lacks the required $name capability." }
     }
 
-    Invoke-NativeContract 'selection-formatting' 'bindings/Native/tests/native_commands_contract.py' -LibraryOption
-    Invoke-NativeContract 'replace-all' 'bindings/Native/tests/native_search_contract.py'
-    Invoke-NativeContract 'worker-wait' 'bindings/Native/tests/native_worker_contract.py'
+    if ($capabilities.maxCreateTableRows -ne 256 -or $capabilities.maxCreateTableColumns -ne 256 -or
+        $capabilities.maxCreateTableCells -ne 4096) {
+        throw 'Create Table bounds do not match the approved Native contract.'
+    }
 
-    $receipt.lastCheck = 'stage the validated Native DLL'
+    $receipt.lastCheck = 'stage an unverified exact-build candidate'
     $null = New-Item -Path $Output -ItemType Directory
     Copy-Item -LiteralPath $nativeDll, 'LICENSE', 'THIRD_PARTY.md', 'THIRD_PARTY_LICENSES.md', 'licenses' -Destination $Output -Recurse
     Copy-Item -LiteralPath (Join-Path $Evidence 'DLL.sha256') -Destination $Output
-    $receipt.status = 'passed'
+    $receipt.status = 'candidate'
 }
 catch {
     $receipt.status = 'failed'
@@ -150,7 +124,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
         "Native source $($receipt.sourceRevision)"
         "Native source tree $($receipt.sourceTree)"
         "Native DLL SHA-256 $($receipt.nativeSha256)"
-        'Selection formatting, Replace All and worker wait passed through the Windows x64 Native DLL.'
+        'This candidate awaits independent native contract checks.'
         'Native Skia Cargo graph excludes wasm-bindgen, js-sys and web-sys.'
     ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 }
