@@ -357,15 +357,10 @@
                             <TextBox x:Name="FormattingFontSize" Width="62" Height="32" MinWidth="0" MaxLength="7"
                                      VerticalAlignment="Center" Padding="8,6,8,4"
                                      PlaceholderText="pt" InputScope="Number" IsEnabled="False"
-                                     PreviewKeyDown="OnFormattingSizeKeyDown" TextChanged="OnFormattingSizeTextChanged"
+                                     PreviewKeyDown="OnFormattingSizeKeyDown" GotFocus="OnFormattingSizeGotFocus"
+                                     LostFocus="OnFormattingSizeLostFocus"
                                      AutomationProperties.Name="글자 크기(포인트)"
                                      AutomationProperties.AutomationId="FormattingFontSize" />
-                            <Button x:Name="ApplyFontSizeButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Click="OnApplyFontSizeClicked" IsEnabled="False"
-                                    ToolTipService.ToolTip="글자 크기 적용 (Enter)"
-                                    AutomationProperties.Name="글자 크기 적용" AutomationProperties.AutomationId="ApplyFontSize">
-                                <SymbolIcon Symbol="Accept" />
-                            </Button>
                             <Button x:Name="FormattingTextColorButton" Style="{StaticResource ToolbarIconButtonStyle}"
                                     Click="OnFormattingTextColorClicked" Visibility="Collapsed" IsEnabled="False"
                                     ToolTipService.ToolTip="글자색" AutomationProperties.Name="글자색"

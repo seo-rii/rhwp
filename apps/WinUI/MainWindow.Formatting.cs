@@ -17,6 +17,9 @@ public sealed partial class MainWindow
     private bool decorationFormattingAvailable;
     private bool highlightFormattingAvailable;
     private bool typingFormattingAvailable;
+    private FontSizeDraft? fontSizeDraft;
+
+    private sealed record FontSizeDraft(FormattingContext Context, string OriginalText);
 
     private async void OnFormattingToolbarLoaded(object sender, RoutedEventArgs args)
     {
@@ -62,7 +65,7 @@ public sealed partial class MainWindow
         // XAML can raise text notifications while InitializeComponent builds the row.
         // A queued cursor move or edit can briefly leave the page and selection
         // on different revisions. Keep the last settled appearance until it completes.
-        if (AlignJustifyButton is null || ApplyFontSizeButton is null || directQueueRunning || dragPointer is not null ||
+        if (AlignJustifyButton is null || FormattingFontSize is null || directQueueRunning || dragPointer is not null ||
             HasActiveComposition)
             return;
 
@@ -80,7 +83,6 @@ public sealed partial class MainWindow
         ApplyStrikethroughButton.IsEnabled = canFormatText && decorationFormattingAvailable;
         FormattingFontSize.IsEnabled = canAlign;
         FormattingFontSize.IsReadOnly = !canFormatText;
-        ApplyFontSizeButton.IsEnabled = canFormatText && TryReadFontSize(out _);
         AlignLeftButton.IsEnabled = canAlign;
         AlignCenterButton.IsEnabled = canAlign;
         AlignRightButton.IsEnabled = canAlign;
@@ -159,28 +161,58 @@ public sealed partial class MainWindow
         await QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
             (current, _) => worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None));
 
-    private void OnFormattingSizeTextChanged(object sender, TextChangedEventArgs args) =>
-        RefreshFormattingActions();
+    private void OnFormattingSizeGotFocus(object sender, RoutedEventArgs args)
+    {
+        if (!FormattingFontSize.IsReadOnly &&
+            TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? current, out TextSelection? selection))
+        {
+            fontSizeDraft = new FontSizeDraft(new FormattingContext(current.Target, current.FontGeneration, selection),
+                FormattingFontSize.Text);
+        }
+    }
+
+    private async void OnFormattingSizeLostFocus(object sender, RoutedEventArgs args) =>
+        await CommitFormattingFontSizeAsync(restoreEditorFocus: false);
 
     private async void OnFormattingSizeKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (args.Key != VirtualKey.Enter || !ApplyFontSizeButton.IsEnabled)
+        if (args.Key != VirtualKey.Enter || fontSizeDraft is null)
             return;
 
         args.Handled = true;
-        await ApplyFormattingFontSizeAsync();
+        await CommitFormattingFontSizeAsync(restoreEditorFocus: true);
     }
 
-    private async void OnApplyFontSizeClicked(object sender, RoutedEventArgs args) =>
-        await ApplyFormattingFontSizeAsync();
-
-    private async Task ApplyFormattingFontSizeAsync()
+    private Task CommitFormattingFontSizeAsync(bool restoreEditorFocus)
     {
-        if (TryReadFontSize(out int size))
+        if (fontSizeDraft is not { } draft)
+            return Task.CompletedTask;
+        if (FormattingFontSize.Text == draft.OriginalText)
         {
-            await QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
-                (current, _) => worker.FormatCharactersAsync(current.Target, bold: null, fontSize: size, CancellationToken.None));
+            fontSizeDraft = null;
+            if (restoreEditorFocus)
+                RestorePageEditFocus();
+            return Task.CompletedTask;
         }
+        if (!TryReadFontSize(out int size))
+        {
+            if (restoreEditorFocus)
+            {
+                StatusText.Text = "글자 크기는 0.01–4096pt 범위에서 소수 둘째 자리까지 입력하세요.";
+            }
+            else
+            {
+                fontSizeDraft = null;
+                FormattingFontSize.Text = draft.OriginalText;
+            }
+            return Task.CompletedTask;
+        }
+
+        // Clear before queuing so the focus change after Enter cannot apply the value twice.
+        fontSizeDraft = null;
+        return QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
+            (current, _) => worker.FormatCharactersAsync(current.Target, bold: null, fontSize: size, CancellationToken.None),
+            draft.Context, restoreEditorFocus);
     }
 
     private bool TryReadFontSize(out int result)
@@ -209,7 +241,7 @@ public sealed partial class MainWindow
     }
 
     private async Task QueueFormattingAsync(bool requireSelectedText, Func<PageInfo, TextSelection, Task<EditResult>> execute,
-        FormattingContext? expected = null)
+        FormattingContext? expected = null, bool restoreEditorFocus = true)
     {
         if (!DocumentActionsAvailable || dragPointer is not null ||
             !TryGetFormattingSelection(requireSelectedText, out PageInfo? initialPage, out TextSelection? requested) ||
@@ -225,19 +257,20 @@ public sealed partial class MainWindow
                 return;
 
             EditResult edit = await execute(currentPage, current);
-            if (DocumentCommandBar.IsOpen)
+            if (restoreEditorFocus && DocumentCommandBar.IsOpen)
                 DocumentCommandBar.IsOpen = false;
             if (edit.Outcome.DocumentChanged)
             {
                 await RefreshEditedPageAsync(currentPage, edit);
-                await UpdateDirectGeometryAsync(followCaret: true, focus: true);
+                await UpdateDirectGeometryAsync(followCaret: restoreEditorFocus, focus: restoreEditorFocus);
             }
             else
             {
                 // A caret-only style changes the next input without advancing the document revision.
                 formattingRead?.Cancel();
                 lastFormattingContext = null;
-                RestorePageEditFocus();
+                if (restoreEditorFocus)
+                    RestorePageEditFocus();
             }
             RefreshFormattingActions();
         });

@@ -68,7 +68,11 @@ public sealed partial class MainWindow
             return;
         PointerPoint point = args.GetCurrentPoint(PageCanvas);
         if (!point.Properties.IsLeftButtonPressed)
+        {
+            if (point.Properties.IsRightButtonPressed)
+                _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
             return;
+        }
 
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
@@ -80,6 +84,8 @@ public sealed partial class MainWindow
         }
 
         args.Handled = true;
+        // The new document selection is queued before the textbox loses focus.
+        _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
         NativeTextUnit? unit = BeginTextClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp);
         dragPointer = PageCanvas.CapturePointer(args.Pointer) ? args.Pointer.PointerId : null;
         QueuePointerSelection(current, location, extend: false, unit: unit);
@@ -143,6 +149,7 @@ public sealed partial class MainWindow
 
         args.Handled = true;
         lastTextClick = null;
+        _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
         QueuePointerSelection(current, location, extend: false);
     }
 
