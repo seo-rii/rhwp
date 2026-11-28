@@ -367,55 +367,8 @@
             </CommandBar>
         </Border>
 
-        <Grid Grid.Row="2" RowDefinitions="Auto,*" Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
-            <Border x:Name="SearchPanel" Visibility="Collapsed" Padding="16,8"
-                    Background="{ThemeResource LayerFillColorDefaultBrush}"
-                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1"
-                    KeyDown="OnSearchKeyDown" AutomationProperties.AutomationId="SearchPanel">
-                <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="6" MaxWidth="680" HorizontalAlignment="Left">
-                    <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
-                        <TextBox x:Name="SearchQuery" MinWidth="160" MaxLength="256" PlaceholderText="찾을 내용"
-                                 TextChanged="OnSearchQueryChanged"
-                                 TextCompositionStarted="OnSearchCompositionStarted"
-                                 TextCompositionEnded="OnSearchCompositionEnded"
-                                 AutomationProperties.Name="찾을 내용" AutomationProperties.AutomationId="SearchQuery" />
-                        <Button x:Name="PreviousMatchButton" Grid.Column="1" Click="OnPreviousMatchClicked"
-                                AutomationProperties.Name="이전 찾기" AutomationProperties.AutomationId="PreviousMatch"
-                                ToolTipService.ToolTip="이전 찾기">
-                            <FontIcon Glyph="&#xE70E;" />
-                        </Button>
-                        <Button x:Name="NextMatchButton" Grid.Column="2" Click="OnNextMatchClicked"
-                                AutomationProperties.Name="다음 찾기" AutomationProperties.AutomationId="NextMatch"
-                                ToolTipService.ToolTip="다음 찾기">
-                            <FontIcon Glyph="&#xE70D;" />
-                        </Button>
-                        <Button x:Name="CloseSearchButton" Grid.Column="3" Click="OnCloseSearchClicked"
-                                AutomationProperties.Name="검색 닫기" AutomationProperties.AutomationId="CloseSearch"
-                                ToolTipService.ToolTip="검색 닫기 (Esc)">
-                            <SymbolIcon Symbol="Cancel" />
-                        </Button>
-                    </Grid>
-                    <Grid x:Name="ReplaceRow" Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8"
-                          Visibility="Collapsed">
-                        <TextBox x:Name="ReplacementText" PlaceholderText="바꿀 내용"
-                                 TextCompositionStarted="OnSearchCompositionStarted"
-                                 TextCompositionEnded="OnSearchCompositionEnded"
-                                 AutomationProperties.Name="바꿀 내용" AutomationProperties.AutomationId="ReplacementText" />
-                        <Button x:Name="ReplaceMatchButton" Grid.Column="1" Content="현재 항목 바꾸기"
-                                Click="OnReplaceMatchClicked" AutomationProperties.AutomationId="ReplaceMatch" />
-                        <Button x:Name="ReplaceAllButton" Grid.Column="2" Content="모두 바꾸기"
-                                Click="OnReplaceAllClicked" IsEnabled="False" Visibility="Collapsed"
-                                AutomationProperties.AutomationId="ReplaceAll" />
-                    </Grid>
-                    <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="12">
-                        <CheckBox x:Name="SearchCaseSensitive" Content="대/소문자 구분" Click="OnSearchCaseChanged" />
-                        <TextBlock x:Name="SearchStatus" Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap"
-                                   AutomationProperties.AutomationId="SearchStatus"
-                                   AutomationProperties.LiveSetting="Polite" />
-                    </Grid>
-                </Grid>
-            </Border>
-            <ScrollViewer x:Name="PageScroll" Grid.Row="1" Margin="16,12,16,0" AllowDrop="True"
+        <Grid Grid.Row="2" Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
+            <ScrollViewer x:Name="PageScroll" Margin="16,12,16,0" AllowDrop="True"
                           ZoomMode="Enabled" MinZoomFactor="0.125" MaxZoomFactor="8" IsZoomChainingEnabled="False"
                           HorizontalContentAlignment="Center" VerticalContentAlignment="Top"
                           HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled"
@@ -466,6 +419,62 @@
                              AutomationProperties.AutomationId="DirectEditorInput" />
                 </local:DocumentCanvas>
             </ScrollViewer>
+
+            <Border x:Name="SearchPanel" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top"
+                    Margin="16,8,28,0" Padding="8" MaxWidth="440" CornerRadius="8"
+                    Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                    PreviewKeyDown="OnSearchPreviewKeyDown" KeyDown="OnSearchKeyDown"
+                    AutomationProperties.AutomationId="SearchPanel">
+                <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="4">
+                        <ToggleButton x:Name="ReplaceOptionsButton" Click="OnToggleReplaceClicked"
+                                      Width="32" Height="32" Padding="0"
+                                      AutomationProperties.Name="바꾸기" AutomationProperties.AutomationId="ShowReplace"
+                                      ToolTipService.ToolTip="바꾸기 표시 또는 숨기기">
+                            <FontIcon x:Name="ReplaceOptionsIcon" Glyph="&#xE76C;" FontSize="12" />
+                        </ToggleButton>
+                        <TextBox x:Name="SearchQuery" Grid.Column="1" MinWidth="128" MaxLength="256" PlaceholderText="찾을 내용"
+                                 TextChanged="OnSearchQueryChanged"
+                                 TextCompositionStarted="OnSearchCompositionStarted"
+                                 TextCompositionEnded="OnSearchCompositionEnded"
+                                 AutomationProperties.Name="찾을 내용" AutomationProperties.AutomationId="SearchQuery" />
+                        <Button x:Name="PreviousMatchButton" Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnPreviousMatchClicked"
+                                AutomationProperties.Name="이전 찾기" AutomationProperties.AutomationId="PreviousMatch"
+                                ToolTipService.ToolTip="이전 찾기">
+                            <FontIcon Glyph="&#xE70E;" />
+                        </Button>
+                        <Button x:Name="NextMatchButton" Grid.Column="3" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnNextMatchClicked"
+                                AutomationProperties.Name="다음 찾기" AutomationProperties.AutomationId="NextMatch"
+                                ToolTipService.ToolTip="다음 찾기">
+                            <FontIcon Glyph="&#xE70D;" />
+                        </Button>
+                        <Button x:Name="CloseSearchButton" Grid.Column="4" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseSearchClicked"
+                                AutomationProperties.Name="검색 닫기" AutomationProperties.AutomationId="CloseSearch"
+                                ToolTipService.ToolTip="검색 닫기 (Esc)">
+                            <SymbolIcon Symbol="Cancel" />
+                        </Button>
+                    </Grid>
+                    <Grid x:Name="ReplaceRow" Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4"
+                          Visibility="Collapsed">
+                        <TextBox x:Name="ReplacementText" PlaceholderText="바꿀 내용"
+                                 TextCompositionStarted="OnSearchCompositionStarted"
+                                 TextCompositionEnded="OnSearchCompositionEnded"
+                                 AutomationProperties.Name="바꿀 내용" AutomationProperties.AutomationId="ReplacementText" />
+                        <Button x:Name="ReplaceMatchButton" Grid.Column="1" Content="바꾸기" AutomationProperties.Name="현재 항목 바꾸기"
+                                Click="OnReplaceMatchClicked" AutomationProperties.AutomationId="ReplaceMatch" />
+                        <Button x:Name="ReplaceAllButton" Grid.Column="2" Content="모두 바꾸기"
+                                Click="OnReplaceAllClicked" IsEnabled="False" Visibility="Collapsed"
+                                AutomationProperties.AutomationId="ReplaceAll" />
+                    </Grid>
+                    <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="12">
+                        <CheckBox x:Name="SearchCaseSensitive" Content="대/소문자 구분" Click="OnSearchCaseChanged" />
+                        <TextBlock x:Name="SearchStatus" Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap"
+                                   AutomationProperties.AutomationId="SearchStatus"
+                                   AutomationProperties.LiveSetting="Polite" />
+                    </Grid>
+                </Grid>
+            </Border>
         </Grid>
 
         <Border Grid.Row="3" Padding="16,0,12,0" MinHeight="36"

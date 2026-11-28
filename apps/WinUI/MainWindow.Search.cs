@@ -18,6 +18,8 @@ public sealed partial class MainWindow
 
     private void OnFindClicked(object sender, RoutedEventArgs args) => ShowSearchPanel(replace: false);
     private void OnFindReplaceClicked(object sender, RoutedEventArgs args) => ShowSearchPanel(replace: true);
+    private void OnToggleReplaceClicked(object sender, RoutedEventArgs args) =>
+        UpdateSearchMode(ReplaceOptionsButton.IsChecked == true);
     private void OnCloseSearchClicked(object sender, RoutedEventArgs args) => CloseSearchPanel();
 
     private void ShowSearchPanel(bool replace)
@@ -26,10 +28,7 @@ public sealed partial class MainWindow
             return;
 
         SearchPanel.Visibility = Visibility.Visible;
-        ReplaceRow.Visibility = replace ? Visibility.Visible : Visibility.Collapsed;
-        if (replace && replaceAllAvailable is null)
-            _ = LoadReplaceAllCapabilityAsync();
-        RefreshSearchActions();
+        UpdateSearchMode(replace);
         DispatcherQueue.TryEnqueue(() =>
         {
             if (SearchPanel.Visibility == Visibility.Visible && !closing)
@@ -38,6 +37,16 @@ public sealed partial class MainWindow
                 SearchQuery.SelectAll();
             }
         });
+    }
+
+    private void UpdateSearchMode(bool replace)
+    {
+        ReplaceOptionsButton.IsChecked = replace;
+        ReplaceOptionsIcon.Glyph = replace ? "\uE70D" : "\uE76C";
+        ReplaceRow.Visibility = replace ? Visibility.Visible : Visibility.Collapsed;
+        if (replace && replaceAllAvailable is null)
+            _ = LoadReplaceAllCapabilityAsync();
+        RefreshSearchActions();
     }
 
     private void CloseSearchPanel()
@@ -68,21 +77,22 @@ public sealed partial class MainWindow
     private void OnSearchCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args) =>
         searchComposing = false;
 
-    private async void OnSearchKeyDown(object sender, KeyRoutedEventArgs args)
+    private void OnSearchPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (searchComposing || editorBusy)
+        if (args.Key != VirtualKey.Escape || searchComposing || editorBusy)
             return;
 
-        if (args.Key == VirtualKey.Escape)
-        {
-            args.Handled = true;
-            CloseSearchPanel();
-        }
-        else if (args.Key == VirtualKey.Enter && SearchQuery.FocusState != FocusState.Unfocused)
-        {
-            args.Handled = true;
-            await FindNextAsync(1);
-        }
+        args.Handled = true;
+        CloseSearchPanel();
+    }
+
+    private async void OnSearchKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key != VirtualKey.Enter || searchComposing || editorBusy || SearchQuery.FocusState == FocusState.Unfocused)
+            return;
+
+        args.Handled = true;
+        await FindNextAsync(1);
     }
 
     private async void OnPreviousMatchClicked(object sender, RoutedEventArgs args) => await FindNextAsync(-1);
@@ -310,6 +320,7 @@ public sealed partial class MainWindow
 
         bool enabled = available && page is not null;
         FindToolbarButton.IsEnabled = enabled;
+        ReplaceOptionsButton.IsEnabled = enabled;
         SearchQuery.IsReadOnly = !enabled;
         ReplacementText.IsReadOnly = !enabled;
         SearchCaseSensitive.IsEnabled = enabled;
