@@ -172,7 +172,8 @@ function Export-ThroughFileMenu($window, [string] $command, [string] $path) {
     $window = Open-FileMenu $window $command
     $item = Find-RhwpId $window $command
     $itemName = $item.Current.Name
-    Click-Control $item $app.Id
+    Assert-RhwpForeground $app
+    $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     $picker = $null
@@ -181,7 +182,18 @@ function Export-ThroughFileMenu($window, [string] $command, [string] $path) {
         catch [System.Windows.Automation.ElementNotAvailableException] {}
         if (-not $picker) { Start-Sleep -Milliseconds 150 }
     } while (-not $picker -and [DateTime]::UtcNow -lt $deadline)
-    if (-not $picker) { throw "The editor did not open the native save picker for $command." }
+    if (-not $picker) {
+        $status = Find-RhwpId $window 'DocumentStatus'
+        $foreground = [RhwpAcceptanceInput]::GetForegroundWindow()
+        $foregroundElement = [System.Windows.Automation.AutomationElement]::FromHandle($foreground)
+        $result.pickerDiagnostic = [ordered]@{
+            status = $status.Current.Name
+            foreground = $foreground.ToInt64()
+            foregroundClass = $foregroundElement.Current.ClassName
+            foregroundName = $foregroundElement.Current.Name
+        }
+        throw "The editor did not open the native save picker for $command. Status [$($status.Current.Name)]."
+    }
 
     $dialogName = $picker.Dialog.Current.Name
     $enteredPath = Submit-PickerFileName $picker $path
