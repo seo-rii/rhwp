@@ -63,6 +63,7 @@ public sealed partial class MainWindow
                     AdoptSaveLocation(restoredPage, null);
                     recoveryLease = selected.Lease;
                     checkpointTarget = recovered.Page.Target;
+                    recoverySavedAt = Environment.TickCount64;
                 }
                 return Task.CompletedTask;
             });
@@ -123,6 +124,7 @@ public sealed partial class MainWindow
             recoveryLease ??= await GetRecoveryStore().CreateAsync();
             await recoveryLease.SaveAsync(target.Revision, format, fileName, prepared.Bytes);
             checkpointTarget = target;
+            recoverySavedAt = Environment.TickCount64;
             return true;
         }
         catch (Exception error)
@@ -146,6 +148,8 @@ public sealed partial class MainWindow
 
     private async Task ClearRecoveryAsync()
     {
+        ResetRecoverySchedule();
+        recoverySavedAt = null;
         DocumentRecoveryStore.RecoveryLease? previous = recoveryLease;
         recoveryLease = null;
         checkpointTarget = null;

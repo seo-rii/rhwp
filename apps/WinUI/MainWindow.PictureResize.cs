@@ -13,35 +13,53 @@ namespace Rhwp.WinUI;
 public sealed partial class MainWindow
 {
     private const double PictureResizeGripSize = 12;
-    private sealed record PictureResizeDrag(PictureContext Picture, Rectangle Outline, Rectangle Grip,
+    private enum PictureResizeAxis { Width, Height, Corner }
+    private sealed record PictureResizeGrip(Rectangle Element, PictureResizeAxis Axis);
+    private sealed record PictureResizeDrag(PictureContext Picture, Rectangle Outline, PictureResizeGrip Grip,
+        PictureResizeGrip[] Grips,
         uint PointerId, Point Start, double Zoom, uint Limit);
     private PictureResizeDrag? pictureResizeDrag;
 
-    private void AddPictureResizeGrip(PictureContext picture, Rectangle outline)
+    private void AddPictureResizeGrips(PictureContext picture, Rectangle outline)
     {
-        var grip = new Rectangle
+        var grips = new[]
         {
-            Width = PictureResizeGripSize,
-            Height = PictureResizeGripSize,
-            Fill = new SolidColorBrush(Colors.White),
-            Stroke = outline.Stroke,
-            StrokeThickness = 2,
+            CreateGrip(PictureResizeAxis.Width, "PictureResizeWidthGrip", "그림 너비 조절"),
+            CreateGrip(PictureResizeAxis.Height, "PictureResizeHeightGrip", "그림 높이 조절"),
+            CreateGrip(PictureResizeAxis.Corner, "PictureResizeGrip", "그림 크기 조절"),
         };
-        AutomationProperties.SetAutomationId(grip, "PictureResizeGrip");
-        AutomationProperties.SetName(grip, "그림 크기 조절");
-        ToolTipService.SetToolTip(grip, "그림 크기 조절");
-        grip.PointerPressed += (_, args) => BeginPictureResize(picture, outline, grip, args);
-        grip.PointerMoved += OnPictureResizeMoved;
-        grip.PointerReleased += OnPictureResizeReleased;
-        grip.PointerCaptureLost += OnPictureResizeCaptureLost;
-        grip.PointerCanceled += OnPictureResizeCaptureLost;
-        PlacePictureGrip(outline, grip);
-        PictureObjectOverlay.Children.Add(grip);
+        PlacePictureGrips(outline, grips);
+        foreach (PictureResizeGrip grip in grips)
+        {
+            Rectangle element = grip.Element;
+            element.PointerPressed += (_, args) => BeginPictureResize(picture, outline, grip, grips, args);
+            element.PointerMoved += OnPictureResizeMoved;
+            element.PointerReleased += OnPictureResizeReleased;
+            element.PointerCaptureLost += OnPictureResizeCaptureLost;
+            element.PointerCanceled += OnPictureResizeCaptureLost;
+            PictureObjectOverlay.Children.Add(element);
+        }
         PictureObjectOverlay.IsHitTestVisible = true;
+
+        PictureResizeGrip CreateGrip(PictureResizeAxis axis, string id, string name)
+        {
+            var element = new Rectangle
+            {
+                Width = PictureResizeGripSize,
+                Height = PictureResizeGripSize,
+                Fill = new SolidColorBrush(Colors.White),
+                Stroke = outline.Stroke,
+                StrokeThickness = 2,
+            };
+            AutomationProperties.SetAutomationId(element, id);
+            AutomationProperties.SetName(element, name);
+            ToolTipService.SetToolTip(element, name);
+            return new PictureResizeGrip(element, axis);
+        }
     }
 
-    private void BeginPictureResize(PictureContext picture, Rectangle outline, Rectangle grip,
-        PointerRoutedEventArgs args)
+    private void BeginPictureResize(PictureContext picture, Rectangle outline, PictureResizeGrip grip,
+        PictureResizeGrip[] grips, PointerRoutedEventArgs args)
     {
         if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
             !args.GetCurrentPoint(PageCanvas).Properties.IsLeftButtonPressed)
@@ -49,10 +67,10 @@ public sealed partial class MainWindow
         args.Handled = true;
         if (pictureResizeDrag is not null || HasActiveComposition || !DocumentActionsAvailable ||
             !ReferenceEquals(selectedPicture, picture) || !IsCurrentPicture(picture) ||
-            pictureLimits is not { MaxDimension: > 0 } limits || !grip.CapturePointer(args.Pointer))
+            pictureLimits is not { MaxDimension: > 0 } limits || !grip.Element.CapturePointer(args.Pointer))
             return;
 
-        pictureResizeDrag = new PictureResizeDrag(picture, outline, grip, args.Pointer.PointerId,
+        pictureResizeDrag = new PictureResizeDrag(picture, outline, grip, grips, args.Pointer.PointerId,
             args.GetCurrentPoint(PageCanvas).Position, zoom, (uint)limits.MaxDimension);
     }
 
@@ -76,7 +94,7 @@ public sealed partial class MainWindow
             return;
         args.Handled = true;
         pictureResizeDrag = null;
-        drag.Grip.ReleasePointerCapture(args.Pointer);
+        drag.Grip.Element.ReleasePointerCapture(args.Pointer);
 
         PictureContext picture = drag.Picture;
         NativePictureProperties original = picture.Picture.Properties;
@@ -98,7 +116,7 @@ public sealed partial class MainWindow
         RefreshButtons();
         try
         {
-            await ApplyPictureSizeAsync(picture, current, size);
+            await ApplyPictureSizeAsync(picture, current, new PictureChange(size.Width, size.Height, null, null));
         }
         catch (Exception error)
         {
@@ -125,7 +143,7 @@ public sealed partial class MainWindow
         if (pictureResizeDrag is not { } drag)
             return;
         pictureResizeDrag = null;
-        drag.Grip.ReleasePointerCaptures();
+        drag.Grip.Element.ReleasePointerCaptures();
         RestorePictureResizeOutline(drag);
     }
 
@@ -135,11 +153,16 @@ public sealed partial class MainWindow
         NativePictureProperties original = drag.Picture.Picture.Properties;
         double width = bounds.Width * drag.Zoom;
         double height = bounds.Height * drag.Zoom;
-        var size = PictureResizeGeometry.Resize(original.Width, original.Height, drag.Limit, width, height,
-            location.X - drag.Start.X, location.Y - drag.Start.Y, keepAspect: !KeyDown(VirtualKey.Shift));
+        bool resizeWidth = drag.Grip.Axis != PictureResizeAxis.Height;
+        bool resizeHeight = drag.Grip.Axis != PictureResizeAxis.Width;
+        var resized = PictureResizeGeometry.Resize(original.Width, original.Height, drag.Limit, width, height,
+            resizeWidth ? location.X - drag.Start.X : 0, resizeHeight ? location.Y - drag.Start.Y : 0,
+            keepAspect: drag.Grip.Axis == PictureResizeAxis.Corner && !KeyDown(VirtualKey.Shift));
+        var size = (Width: resizeWidth ? resized.Width : original.Width,
+            Height: resizeHeight ? resized.Height : original.Height);
         drag.Outline.Width = width * size.Width / original.Width;
         drag.Outline.Height = height * size.Height / original.Height;
-        PlacePictureGrip(drag.Outline, drag.Grip);
+        PlacePictureGrips(drag.Outline, drag.Grips);
         return size;
     }
 
@@ -148,12 +171,20 @@ public sealed partial class MainWindow
         CaretBounds bounds = drag.Picture.Picture.Bounds;
         drag.Outline.Width = bounds.Width * drag.Zoom;
         drag.Outline.Height = bounds.Height * drag.Zoom;
-        PlacePictureGrip(drag.Outline, drag.Grip);
+        PlacePictureGrips(drag.Outline, drag.Grips);
     }
 
-    private static void PlacePictureGrip(Rectangle outline, Rectangle grip)
+    private static void PlacePictureGrips(Rectangle outline, PictureResizeGrip[] grips)
     {
-        Canvas.SetLeft(grip, Canvas.GetLeft(outline) + outline.Width - PictureResizeGripSize / 2);
-        Canvas.SetTop(grip, Canvas.GetTop(outline) + outline.Height - PictureResizeGripSize / 2);
+        double left = Canvas.GetLeft(outline) - PictureResizeGripSize / 2;
+        double top = Canvas.GetTop(outline) - PictureResizeGripSize / 2;
+        // Keep the edge grips out of the corner grip's hit area for small pictures.
+        double edgeX = Math.Min(outline.Width / 2, outline.Width - PictureResizeGripSize);
+        double edgeY = Math.Min(outline.Height / 2, outline.Height - PictureResizeGripSize);
+        foreach (PictureResizeGrip grip in grips)
+        {
+            Canvas.SetLeft(grip.Element, left + (grip.Axis == PictureResizeAxis.Height ? edgeX : outline.Width));
+            Canvas.SetTop(grip.Element, top + (grip.Axis == PictureResizeAxis.Width ? edgeY : outline.Height));
+        }
     }
 }

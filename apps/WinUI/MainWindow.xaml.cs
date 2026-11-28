@@ -17,6 +17,7 @@ public sealed partial class MainWindow : Window
     private const string RenderingStatus = "쪽 표시 중…";
     private const double MinZoom = 0.5;
     private const double MaxZoom = 4;
+    private static readonly TimeSpan WindowCloseTimeout = TimeSpan.FromSeconds(12);
     private readonly NativeWorkerDispatcher worker = new();
     private readonly TaskCompletionSource windowLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly DispatcherQueueTimer renderTimer;
@@ -28,6 +29,7 @@ public sealed partial class MainWindow : Window
     private ulong viewVersion;
     private double zoom = 1;
     private bool picking;
+    private bool confirmingWindowClose;
     private bool closing;
     private WindowsFileDrop? shellFileDrop;
     private bool DocumentActionsAvailable => !closing && !editorBusy && !directQueueRunning && !picking &&
@@ -48,7 +50,6 @@ public sealed partial class MainWindow : Window
         renderTimer.IsRepeating = false;
         renderTimer.Tick += OnRenderTick;
         recoveryTimer = DispatcherQueue.CreateTimer();
-        recoveryTimer.Interval = TimeSpan.FromMilliseconds(650);
         recoveryTimer.IsRepeating = false;
         recoveryTimer.Tick += OnRecoveryTick;
         AppWindow.Closing += OnClosing;
@@ -353,7 +354,9 @@ public sealed partial class MainWindow : Window
         _ = LoadTitleBarLogoAsync();
         _ = LoadPdfCapabilityAsync();
         _ = LoadInsertCapabilitiesAsync();
+        _ = LoadTableToolbarAsync();
         _ = LoadPageSetupCapabilityAsync();
+        _ = LoadHeaderFooterCapabilityAsync();
         QueueRender();
         windowLoaded.TrySetResult();
     }
@@ -382,10 +385,7 @@ public sealed partial class MainWindow : Window
         OpenButton.IsEnabled = available;
         SaveButton.IsEnabled = available && SaveTarget is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
-        ExportPdfButton.Label = pdfCancellation is null ? "현재 쪽 PDF 미리보기" : "PDF 작업 취소";
-        ExportPdfButton.IsEnabled = pdfCancellation is CancellationTokenSource export
-            ? !export.IsCancellationRequested
-            : available && page is not null && pdfLimits is not null;
+        RefreshPdfActions(available);
         RefreshPrintAction(available);
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
@@ -395,7 +395,7 @@ public sealed partial class MainWindow : Window
         RefreshFitZoomActions(available && page is not null);
         UndoButton.IsEnabled = available && page is not null && editorInfo?.CanUndo == true;
         RedoButton.IsEnabled = available && page is not null && editorInfo?.CanRedo == true;
-        PagePositionText.Text = page is PageInfo shown ? $"{shown.Page + 1} / {shown.PageCount}쪽" : "";
+        RefreshDocumentStatusBar(page);
         ZoomValueText.Text = page is null ? "" : $"{(int)Math.Round(zoom * 100)}%";
         RefreshSearchActions();
         RefreshClipboardActions(available);
@@ -403,13 +403,42 @@ public sealed partial class MainWindow : Window
         RefreshFormattingActions();
         RefreshInsertActions();
         RefreshPageSetupAction();
+        RefreshHeaderFooterActions();
         RefreshEditorMenuActions(available);
+    }
+
+    private void RefreshDocumentStatusBar(PageInfo? shown)
+    {
+        if (shown is { } current)
+            shown = continuousPages?.Measured(current, current.Page) ?? current;
+
+        string pages = shown is { } count ? $"{count.Page + 1} / {count.PageCount}쪽" : "";
+        string section = shown is { Section: uint index, SectionCount: uint total }
+            ? $"구역 {index + 1} / {total}" : "";
+        string mode = shown is null ? "" :
+            selectedPicture is not null ? "그림 선택" :
+            selectedShape is not null ? "도형 선택" :
+            selectedTable is not null ? "표 선택" :
+            selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :
+            directEditing ? "편집" : "보기";
+        SetStatusBarText(PagePositionText, pages);
+        SetStatusBarText(DocumentSectionText, section);
+        SetStatusBarText(DocumentModeText, mode);
+    }
+
+    private static void SetStatusBarText(TextBlock control, string text)
+    {
+        if (control.Text != text)
+            control.Text = text;
+        Visibility visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (control.Visibility != visibility)
+            control.Visibility = visibility;
     }
 
     private async void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         args.Cancel = true;
-        if (closing || picking || documentRequest is not null)
+        if (confirmingWindowClose || closing || picking || documentRequest is not null)
             return;
         if (printPreview is { } preview)
         {
@@ -422,22 +451,37 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        UnsavedDecision decision = await ResolveUnsavedChangesAsync();
-        if (decision == UnsavedDecision.Cancel)
-            return;
-
-        closing = true;
-        chatRequest?.Cancel();
-        recoveryTimer.Stop();
-        documentRequest?.Cancel();
-        printCancellation?.Cancel();
-        ClearPage();
-        RefreshButtons();
-        StatusText.Text = "닫는 중…";
+        confirmingWindowClose = true;
         try
         {
-            await worker.CloseAsync();
-            await ClearRecoveryAsync();
+            // Return the canceled native closing event before opening a modal
+            // prompt or destroying the window in a new dispatcher turn.
+            await Task.Yield();
+            UnsavedDecision decision = await ResolveUnsavedChangesAsync(closingWindow: true);
+            if (decision == UnsavedDecision.Cancel)
+                return;
+        }
+        finally
+        {
+            confirmingWindowClose = false;
+        }
+
+        closing = true;
+        try
+        {
+            Task agentCleanup = StopLocalAgentAsync();
+            recoveryTimer.Stop();
+            documentRequest?.Cancel();
+            printCancellation?.Cancel();
+            pdfCancellation?.Cancel();
+            ClearPage();
+            RefreshButtons();
+            StatusText.Text = "닫는 중…";
+
+            // The worker owns its native handles. Give it time to close and
+            // release them on its own thread while the remaining cleanup runs.
+            await Task.WhenAll(worker.CloseAsync(), ClearRecoveryAsync(), agentCleanup)
+                .WaitAsync(WindowCloseTimeout);
         }
         catch (Exception error)
         {
@@ -446,7 +490,15 @@ public sealed partial class MainWindow : Window
         finally
         {
             sender.Closing -= OnClosing;
-            Close();
+            try
+            {
+                SystemBackdrop = null;
+                Close();
+            }
+            finally
+            {
+                Application.Current.Exit();
+            }
         }
     }
 }

@@ -15,7 +15,6 @@ public sealed partial class MainWindow
     private readonly Queue<Func<Task>> directActions = new();
     private Task pendingDirectEdits = Task.CompletedTask;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer recoveryTimer;
-    private ulong? pendingRecoveryDocument;
     private bool directEditing;
     private bool directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;
@@ -51,7 +50,10 @@ public sealed partial class MainWindow
         editorWindowActive = active;
         viewportCaretVersion++;
         if (!active)
+        {
+            lastPageClick = null;
             CancelPageDrag();
+        }
     }
 
     private void OnPageBringIntoViewRequested(UIElement sender, BringIntoViewRequestedEventArgs args)
@@ -72,21 +74,22 @@ public sealed partial class MainWindow
 
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
+        ClearShapeObjectSelection();
         ClearTableCellBlock();
         if (!AcceptPageInput(point.Position, out PageInfo current, out Point location))
         {
-            lastTextClick = null;
+            lastPageClick = null;
             return;
         }
 
         args.Handled = true;
         // The new document selection is queued before the textbox loses focus.
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-        NativeTextUnit? unit = BeginTextClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp);
+        PageClick? click = BeginPageClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp);
         PageCanvas.CapturePointer(args.Pointer);
         dragPointer = args.Pointer.PointerId;
         StartPageDragScroll();
-        QueuePointerSelection(current, location, extend: false, unit: unit);
+        QueuePointerSelection(current, location, extend: false, click: click);
     }
 
     private void OnPagePointerMoved(object sender, PointerRoutedEventArgs args)
@@ -116,12 +119,14 @@ public sealed partial class MainWindow
         StopPageDragScroll();
         Point pointer = args.GetCurrentPoint(PageScroll).Position;
         Point point = OutsidePageViewport(pointer) ? PageDragEdgePoint(pointer) : args.GetCurrentPoint(PageCanvas).Position;
-        if (ContinueTextDrag(args.GetCurrentPoint(Root).Position) &&
-            AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
+        bool dragged = ContinueTextDrag(args.GetCurrentPoint(Root).Position);
+        if (dragged && AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
             QueuePointerSelection(current, location, extend: true, final: true);
         dragPointer = null;
         PageCanvas.ReleasePointerCapture(args.Pointer);
         RefreshFormattingActions();
+        if (!dragged && lastPageClick is { Previous: not null } click)
+            _ = ShowDoubleClickedObjectPropertiesAsync(click);
     }
 
     private void OnPagePointerCaptureLost(object sender, PointerRoutedEventArgs args)
@@ -132,14 +137,16 @@ public sealed partial class MainWindow
 
     private void OnPageTapped(object sender, TappedRoutedEventArgs args)
     {
-        if (args.PointerDeviceType == PointerDeviceType.Mouse ||
-            !AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location))
+        if (args.PointerDeviceType == PointerDeviceType.Mouse)
+            return;
+        ClearShapeObjectSelection();
+        if (!AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location))
             return;
 
         args.Handled = true;
-        lastTextClick = null;
+        lastPageClick = null;
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-        QueuePointerSelection(current, location, extend: false);
+        QueuePointerSelection(current, location, extend: false, pickDrawingObject: true);
     }
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
@@ -157,7 +164,8 @@ public sealed partial class MainWindow
             return;
         }
 
-        bool exitObject = args.Key == VirtualKey.Escape && (selectedTable is not null || selectedPicture is not null);
+        bool exitObject = args.Key == VirtualKey.Escape &&
+            (selectedTable is not null || selectedPicture is not null || selectedShape is not null);
         if ((!exitObject && (args.Key != VirtualKey.F2 || KeyDown(VirtualKey.Control))) ||
             !DocumentActionsAvailable || page is not PageInfo current)
             return;
@@ -165,6 +173,7 @@ public sealed partial class MainWindow
         args.Handled = true;
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
+        ClearShapeObjectSelection();
         EnqueueDirectEdit(async () =>
         {
             if (editorInfo is { Editing: true, Selection: not null } info && info.Target == current.Target)
@@ -212,18 +221,19 @@ public sealed partial class MainWindow
     }
 
     private void QueuePointerSelection(PageInfo current, Point location, bool extend, bool final = false,
-        NativeTextUnit? unit = null)
+        PageClick? click = null, bool pickDrawingObject = false)
     {
         long gesture = extend ? pointerGesture : ++pointerGesture;
         long version = ++dragVersion;
         EnqueueDirectEdit(() =>
             !extend || final || (gesture == pointerGesture && version == dragVersion)
-                ? MovePointerSelectionAsync(current, location, extend, unit, selectTableBorder: !extend)
+                ? MovePointerSelectionAsync(current, location, extend, click, selectTableBorder: !extend,
+                    pickDrawingObject: click is not null || pickDrawingObject)
                 : Task.CompletedTask);
     }
 
     private async Task<bool> MovePointerSelectionAsync(PageInfo original, Point location, bool extend,
-        NativeTextUnit? unit = null, bool selectTableBorder = false)
+        PageClick? click = null, bool selectTableBorder = false, bool pickDrawingObject = false)
     {
         if (!extend)
         {
@@ -254,8 +264,29 @@ public sealed partial class MainWindow
         if (selectTableBorder &&
             await FindTableContextAsync(current, location, borderOnly: true) is { } table)
         {
-            lastTextClick = null;
-            await SelectTableObjectAsync(table);
+            if (click is not null)
+                click.Table = table;
+            await SelectTableObjectAsync(table, preservePointer: click is not null);
+            return false;
+        }
+
+        // A text hit can return a nearby caret inside a floating drawing object.
+        if (pickDrawingObject && await worker.GetDrawingObjectAtAsync(current, location.X, location.Y,
+            pictureLimits is { MaxDimension: > 0 }, token) is { } drawing)
+        {
+            if (drawing.Shape is { } shape)
+            {
+                if (click is not null)
+                    click.Shape = true;
+                SelectShapeObject(new ShapeContext(current, shape), preservePointer: click is not null);
+            }
+            else if (drawing.Picture is { } picture)
+            {
+                var context = new PictureContext(current, picture);
+                if (click is not null)
+                    click.Picture = context;
+                SelectPictureObject(context, preservePointer: click is not null);
+            }
             return false;
         }
 
@@ -264,7 +295,7 @@ public sealed partial class MainWindow
         {
             if (extend)
                 return await ExtendTableCellBlockAsync(current, location);
-            if (await FindPictureContextAsync(current, location) is { } picture)
+            if (!pickDrawingObject && click is null && await FindPictureContextAsync(current, location) is { } picture)
             {
                 SelectPictureObject(picture);
                 return false;
@@ -314,7 +345,7 @@ public sealed partial class MainWindow
             editorInfo = await worker.BeginEditAsync(current.Target, selection, token);
         }
 
-        if (!extend && unit is { } textUnit &&
+        if (!extend && click?.TextUnit is { } textUnit &&
             await worker.SelectTextUnitAsync(current.Target, textUnit, hit.Position, token) is { } unitEdit)
         {
             dragTextUnit = unitEdit.Outcome.Selection;
@@ -325,6 +356,7 @@ public sealed partial class MainWindow
         {
             ClearTableObjectSelection();
             ClearPictureObjectSelection();
+            ClearShapeObjectSelection();
             ClearTableCellBlock();
             EmptyInputControl();
         }
@@ -697,6 +729,21 @@ public sealed partial class MainWindow
         if (platformComposing)
             return;
 
+        if (control && !shift && args.Key is VirtualKey.F or VirtualKey.H or VirtualKey.F2)
+        {
+            args.Handled = true;
+            await ShowSearchPanelAsync(replace: args.Key != VirtualKey.F);
+            return;
+        }
+
+        if (control && args.Key == VirtualKey.Enter && CanInsertLayoutBreak)
+        {
+            args.Handled = true;
+            EmptyInputControl();
+            _ = QueueLayoutBreakAsync(column: shift);
+            return;
+        }
+
         if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
@@ -879,9 +926,10 @@ public sealed partial class MainWindow
         directGeometry = null;
         DirectEditOverlay.Children.Clear();
         ClearTableObjectSelection();
+        ClearShapeObjectSelection();
     }
 
-    private void DismissDirectEditor()
+    private void DismissDirectEditor(bool preservePointer = false)
     {
         directEditing = false;
         directCaretUpdatesPending = 0;
@@ -893,12 +941,15 @@ public sealed partial class MainWindow
         compositionInputPrefix = "";
         nativePreviewDisabled = false;
         previewText = "";
-        StopPageDragScroll();
-        dragPointer = null;
+        if (!preservePointer)
+        {
+            StopPageDragScroll();
+            dragPointer = null;
+            lastPageClick = null;
+            pointerGesture++;
+        }
         dragAnchor = null;
         dragTextUnit = null;
-        lastTextClick = null;
-        pointerGesture++;
         preferredX = null;
         previewVersion++;
         ClearDirectGeometry();

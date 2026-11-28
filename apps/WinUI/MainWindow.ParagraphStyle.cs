@@ -6,6 +6,56 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
+    private async void OnParagraphStyleFlyoutOpened(object sender, object args)
+    {
+        if (sender is not MenuFlyout flyout)
+            return;
+
+        flyout.Items.Clear();
+        var placeholder = new MenuFlyoutItem { Text = "문단 양식 불러오는 중…", IsEnabled = false };
+        flyout.Items.Add(placeholder);
+        try
+        {
+            await SettleDirectInputAsync();
+            if (!DocumentActionsAvailable || dragPointer is not null ||
+                !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
+                selection.Focus.CellPath.Length > 1)
+                return;
+
+            var context = new FormattingContext(requested.Target, requested.FontGeneration, selection);
+            NativeParagraphStyleCatalog catalog = await worker.GetParagraphStylesAsync(requested.Target, selection,
+                CancellationToken.None);
+            if (!flyout.IsOpen || !flyout.Items.Contains(placeholder) ||
+                !TryGetFormattingSelection(false, out PageInfo? current, out TextSelection? active) ||
+                !context.Matches(current, active))
+                return;
+
+            if (catalog.Styles.Length == 0)
+            {
+                placeholder.Text = "사용할 수 있는 문단 양식이 없습니다.";
+                return;
+            }
+            foreach (NativeParagraphStyle style in catalog.Styles)
+            {
+                var item = new ToggleMenuFlyoutItem
+                {
+                    Text = style.DisplayName,
+                    IsChecked = style.Id == catalog.CurrentStyleId,
+                };
+                AutomationProperties.SetAutomationId(item, $"ParagraphStyleOption-{style.Id}");
+                item.Click += async (_, _) => await QueueFormattingAsync(false, (page, _) =>
+                    worker.ApplyParagraphStyleAsync(page.Target, style.Id, CancellationToken.None), context);
+                flyout.Items.Add(item);
+            }
+            flyout.Items.Remove(placeholder);
+        }
+        catch (Exception error)
+        {
+            placeholder.Text = "문단 양식을 불러올 수 없습니다.";
+            StatusText.Text = placeholder.Text + " " + error.Message;
+        }
+    }
+
     private async void OnParagraphStyleClicked(object sender, RoutedEventArgs args)
     {
         await SettleDirectInputAsync();

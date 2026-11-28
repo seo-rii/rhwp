@@ -7,6 +7,21 @@ namespace Rhwp.WinUI;
 public sealed partial class MainWindow
 {
     private ContentDialog? localAgentDialog;
+    private CancellationTokenSource? selectionAgentRequest;
+    private Task<string>? selectionAgentRun;
+
+    private async Task StopLocalAgentAsync()
+    {
+        selectionAgentRequest?.Cancel();
+        chatRequest?.Cancel();
+        try
+        {
+            await Task.WhenAll(selectionAgentRun ?? Task.CompletedTask, chatAgentRun ?? Task.CompletedTask);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
 
     private sealed record LocalAgentSelection(DocumentTarget Target, TextSelection Range)
     {
@@ -126,8 +141,10 @@ public sealed partial class MainWindow
         string? response = null;
         try
         {
-            response = await Task.Run(() => LocalAgentCli.RunAsync(provider, instruction, original, rewrite, request.Token),
+            selectionAgentRequest = request;
+            selectionAgentRun = Task.Run(() => LocalAgentCli.RunAsync(provider, instruction, original, rewrite, request.Token),
                 request.Token);
+            response = await selectionAgentRun;
             if (!request.IsCancellationRequested)
             {
                 var content = new StackPanel { Spacing = 12 };
@@ -153,6 +170,11 @@ public sealed partial class MainWindow
                 dialog.Content = new TextBlock { Text = error.Message, TextWrapping = TextWrapping.Wrap };
                 dialog.CloseButtonText = "닫기";
             }
+        }
+        finally
+        {
+            selectionAgentRun = null;
+            selectionAgentRequest = null;
         }
         return await review == ContentDialogResult.Primary ? response : null;
     }

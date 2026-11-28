@@ -11,7 +11,7 @@ public sealed partial class MainWindow
 {
     private async void OnPageRightTapped(object sender, RightTappedRoutedEventArgs args)
     {
-        lastTextClick = null;
+        lastPageClick = null;
         if (dragPointer is not null || page is not PageInfo requested || PinchOwnsViewport ||
             HasActiveComposition || !CanQueueDirectEdit)
             return;

@@ -37,15 +37,19 @@ public sealed partial class MainWindow
             decorationFormattingAvailable = formattingInspectionAvailable && capabilities.Decorations;
             highlightFormattingAvailable = formattingInspectionAvailable && capabilities.Highlight;
             typingFormattingAvailable = capabilities.Typing;
+            characterMetricsAvailable = capabilities.CharacterMetrics;
             if (!closing)
             {
                 FormattingToolbar.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 FormattingFontButton.Visibility = appearanceFormattingAvailable && systemFontChooserAvailable
                     ? Visibility.Visible : Visibility.Collapsed;
+                FontLanguageScope.Visibility = capabilities.FontLanguageSlots
+                    ? FormattingFontButton.Visibility : Visibility.Collapsed;
                 FormattingTextColorButton.Visibility = appearanceFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 ParagraphStyleButton.Visibility = basicFormattingAvailable && capabilities.ParagraphStyles
                     ? Visibility.Visible : Visibility.Collapsed;
                 FormattingMenu.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
+                CharacterMetricsMenuItem.Visibility = characterMetricsAvailable ? Visibility.Visible : Visibility.Collapsed;
                 Visibility decorations = decorationFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 ApplyItalicButton.Visibility = decorations;
                 ApplyUnderlineButton.Visibility = decorations;
@@ -69,11 +73,14 @@ public sealed partial class MainWindow
             HasActiveComposition)
             return;
 
+        RefreshTableToolbar();
         bool canAlign = TryGetFormattingSelection(requireSelectedText: false, out _, out TextSelection? selection) &&
             DocumentActionsAvailable;
         bool canFormatText = canAlign && (typingFormattingAvailable ||
             selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
         ParagraphStyleButton.IsEnabled = canAlign && selection!.Focus.CellPath.Length <= 1;
+        CharacterMetricsMenuItem.IsEnabled = characterMetricsAvailable && canFormatText;
+        FontLanguageScope.IsEnabled = canFormatText;
         FormattingFontButton.IsEnabled = canFormatText;
         FormattingTextColorButton.IsEnabled = canFormatText;
         FormattingHighlightButton.IsEnabled = canFormatText && highlightFormattingAvailable;

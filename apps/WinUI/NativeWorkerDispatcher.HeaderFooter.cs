@@ -1,0 +1,43 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Rhwp.WinUI;
+
+internal sealed record NativeHeaderFooterParagraph([property: JsonRequired] bool Editable,
+    [property: JsonRequired] string Text);
+internal sealed record NativeHeaderFooter([property: JsonRequired] uint Section,
+    [property: JsonRequired] byte ApplyTo, TextPosition? StartPosition,
+    [property: JsonRequired] NativeHeaderFooterParagraph[] Paragraphs);
+internal sealed record NativeHeaderFooterTextEdit(uint Paragraph, string Text);
+
+internal sealed partial class NativeWorkerDispatcher
+{
+    public Task<bool> SupportsHeaderFooterEditAsync(CancellationToken cancellation) => Dispatch(_ =>
+    {
+        using JsonDocument report = ReadSuccess(RhwpNative.SessionCapabilities());
+        return HasCapability(report.RootElement, "headerFooterEdit");
+    }, cancellation);
+
+    public Task<NativeHeaderFooter> GetHeaderFooterAsync(PageInfo current, bool isHeader,
+        CancellationToken cancellation) => Dispatch(token =>
+    {
+        JsonElement reply = Submit(EnsureWorker(),
+            new { op = "headerFooter", target = current.Target, page = current.Page, isHeader }, token);
+        if (reply.GetProperty("kind").GetString() != "headerFooter" ||
+            Read<DocumentTarget>(reply.GetProperty("target")) != current.Target)
+            throw new InvalidDataException("머리말 또는 꼬리말을 조회한 문서가 바뀌었습니다.");
+
+        NativeHeaderFooter value = Read<NativeHeaderFooter>(reply.GetProperty("headerFooter"));
+        if (value.ApplyTo > 2 || value.Paragraphs is not { Length: > 0 } ||
+            value.Paragraphs.Any(paragraph => paragraph?.Text is null) ||
+            (value.StartPosition is { } start && start.CellPath is not { Length: 0 }))
+            throw new InvalidDataException("머리말 또는 꼬리말을 읽을 수 없습니다.");
+
+        return value;
+    }, cancellation);
+
+    public Task<EditResult> SetHeaderFooterTextAsync(DocumentTarget expected, uint section, bool isHeader,
+        byte applyTo, NativeHeaderFooterTextEdit[] paragraphs, CancellationToken cancellation) =>
+        Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected,
+            new { command = "setHeaderFooterText", section, isHeader, applyTo, paragraphs }, token)), cancellation);
+}

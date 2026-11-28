@@ -32,6 +32,7 @@ public sealed partial class MainWindow
         scrollTop = 0;
         scrollDirection = 0;
         ClearPictureObjectSelection();
+        ClearShapeObjectSelection();
         ClearTableCellBlock();
         pageSurfaces.Clear();
         PageLayers.Children.Clear();
@@ -62,6 +63,7 @@ public sealed partial class MainWindow
         DrawSearchHighlight(current);
         DrawDirectGeometry();
         DrawPictureObjectSelection();
+        DrawShapeObjectSelection();
         DrawTableObjectSelection();
         DrawTableCellBlock();
     }
@@ -71,6 +73,7 @@ public sealed partial class MainWindow
         if (!PinchOwnsViewport && continuousPages is { } layout &&
             layout.TryGet(index, out PagePlacement destination))
         {
+            ClearShapeObjectSelection();
             page = layout.Describe(current, destination);
             PageScroll.UpdateLayout();
             PageScroll.ChangeView(null, destination.Top * zoom, null, true);
@@ -147,10 +150,11 @@ public sealed partial class MainWindow
         PagePlacement visible = top > 0 && PageScroll.VerticalOffset >= PageScroll.ScrollableHeight - 0.5
             ? layout.AtOffset(layout.Height)
             : layout.AtOffset(top);
-        if (current.Page == visible.Index && current.Width == visible.Width && current.Height == visible.Height)
+        PageInfo shown = layout.Describe(current, visible);
+        if (current == shown)
             return;
 
-        page = layout.Describe(current, visible);
+        page = shown;
         RefreshViewportOverlays(page);
         RefreshButtons();
     }
@@ -358,7 +362,11 @@ public sealed partial class MainWindow
         foreach (PageInfo measured in measuredPages)
             changed |= layout.Measure(measured);
         if (!changed)
+        {
+            if (page is { } current)
+                RefreshDocumentStatusBar(current);
             return false;
+        }
 
         // Preserve the top visible sheet and the offset inside it when different paper sizes reflow the document.
         double before = PageScroll.VerticalOffset;

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
@@ -35,6 +36,16 @@ public sealed partial class MainWindow
         }
         if (selectedTableCells is null)
             return false;
+
+        if (args.Key is VirtualKey.M or VirtualKey.S && tableToolbar is { } toolbar)
+        {
+            AppBarButton command = args.Key == VirtualKey.M ? toolbar.Merge : toolbar.Split;
+            if (!command.IsEnabled)
+                return false;
+
+            _ = RunTableToolbarEditAsync(args.Key == VirtualKey.M ? "merge" : "split");
+            return true;
+        }
 
         if (args.Key is VirtualKey.Escape or VirtualKey.Enter)
         {
@@ -128,6 +139,7 @@ public sealed partial class MainWindow
         selectedTableCells = new TableCellBlock(current, cells, phase);
         DrawTableCellBlock();
         StatusText.Text = CellBlockStatus(cells);
+        RefreshDocumentStatusBar(page);
         PageCanvas.Focus(FocusState.Programmatic);
     }
 
@@ -178,6 +190,7 @@ public sealed partial class MainWindow
         TableCellOverlay.Children.Clear();
         if (StatusText.Text == CellBlockStatus(active.Selection))
             StatusText.Text = "";
+        RefreshDocumentStatusBar(page);
     }
 
     private void DrawTableCellBlock()

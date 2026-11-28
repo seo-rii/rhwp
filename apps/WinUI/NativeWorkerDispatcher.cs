@@ -155,6 +155,7 @@ internal sealed partial class NativeWorkerDispatcher
 
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
+        drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 
@@ -221,7 +222,12 @@ internal sealed partial class NativeWorkerDispatcher
         if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
             throw new InvalidDataException("쪽 크기가 올바르지 않습니다.");
 
-        return new PageInfo(current, fontGeneration, page, pageCount, width, height);
+        var info = new PageInfo(current, fontGeneration, page, pageCount, width, height);
+        if (size.TryGetProperty("section", out JsonElement sectionValue) && sectionValue.TryGetUInt32(out uint section) &&
+            size.TryGetProperty("sectionCount", out JsonElement countValue) && countValue.TryGetUInt32(out uint count) &&
+            section < count)
+            info = info with { Section = section, SectionCount = count };
+        return info;
     }
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation)

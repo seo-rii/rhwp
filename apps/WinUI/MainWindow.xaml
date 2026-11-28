@@ -26,6 +26,9 @@
             <KeyboardAccelerator Key="Subtract" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="Number0" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="B" Modifiers="Control" Invoked="OnBoldAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
+            <KeyboardAccelerator Key="H" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F2" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
             <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="OnPrintAcceleratorInvoked" />
             <KeyboardAccelerator Key="I" Modifiers="Control" Invoked="OnCharacterDecorationAcceleratorInvoked" />
             <KeyboardAccelerator Key="U" Modifiers="Control" Invoked="OnCharacterDecorationAcceleratorInvoked" />
@@ -73,6 +76,8 @@
                     <MenuFlyoutItem Text="{x:Bind ExportPdfButton.Label, Mode=OneWay}" Icon="View"
                                     IsEnabled="{x:Bind ExportPdfButton.IsEnabled, Mode=OneWay}"
                                     Click="OnExportPdfClicked" />
+                    <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="PDF로 저장…" Icon="Save" IsEnabled="False"
+                                    Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
                     <MenuFlyoutItem x:Name="PrintPreviewMenuItem" Text="인쇄 미리보기" Icon="Preview" IsEnabled="False"
                                     Click="OnPrintClicked" AutomationProperties.AutomationId="PrintPreviewMenu" />
                     <MenuFlyoutItem x:Name="PrintMenuItem" Text="인쇄…" Icon="Print" IsEnabled="False"
@@ -103,22 +108,21 @@
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="찾기" Icon="Find" Click="OnFindClicked"
                                     IsEnabled="{x:Bind FindToolbarButton.IsEnabled, Mode=OneWay}"
-                                    AutomationProperties.AutomationId="FindInDocument">
-                        <MenuFlyoutItem.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="F" Modifiers="Control" />
-                        </MenuFlyoutItem.KeyboardAccelerators>
-                    </MenuFlyoutItem>
+                                    AutomationProperties.AutomationId="FindInDocument"
+                                    KeyboardAcceleratorTextOverride="Ctrl+F" />
                     <MenuFlyoutItem Text="바꾸기" Click="OnFindReplaceClicked"
                                     IsEnabled="{x:Bind FindToolbarButton.IsEnabled, Mode=OneWay}"
-                                    AutomationProperties.AutomationId="ReplaceInDocument">
-                        <MenuFlyoutItem.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="H" Modifiers="Control" />
-                            <KeyboardAccelerator Key="F2" Modifiers="Control" />
-                        </MenuFlyoutItem.KeyboardAccelerators>
-                    </MenuFlyoutItem>
+                                    AutomationProperties.AutomationId="ReplaceInDocument"
+                                    KeyboardAcceleratorTextOverride="Ctrl+H / Ctrl+F2" />
                 </MenuBarItem>
                 <MenuBarItem x:Name="FormattingMenu" Title="서식" Visibility="Collapsed"
-                             AutomationProperties.AutomationId="FormattingMenu">
+                            AutomationProperties.AutomationId="FormattingMenu">
+                    <MenuFlyoutItem x:Name="CharacterMetricsMenuItem" Text="글자 모양…" Click="OnCharacterMetricsClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="CharacterMetrics">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="L" Modifiers="Menu" />
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
                     <MenuFlyoutItem Text="진하게" Icon="Bold" Click="OnMenuToggleBoldClicked"
                                     IsEnabled="{x:Bind ApplyBoldButton.IsEnabled, Mode=OneWay}"
                                     AutomationProperties.AutomationId="FormatMenuBold" KeyboardAcceleratorTextOverride="Ctrl+B" />
@@ -195,6 +199,26 @@
                             <KeyboardAccelerator Key="F7" />
                         </MenuFlyoutItem.KeyboardAccelerators>
                     </MenuFlyoutItem>
+                    <MenuFlyoutItem x:Name="PageBreakMenuItem" Text="쪽 나누기" Click="OnLayoutBreakClicked"
+                                    Visibility="Collapsed" IsEnabled="False" KeyboardAcceleratorTextOverride="Ctrl+Enter"
+                                    AutomationProperties.AutomationId="InsertPageBreak" />
+                    <MenuFlyoutItem x:Name="ColumnBreakMenuItem" Text="단 나누기" Click="OnLayoutBreakClicked"
+                                    Visibility="Collapsed" IsEnabled="False" KeyboardAcceleratorTextOverride="Ctrl+Shift+Enter"
+                                    AutomationProperties.AutomationId="InsertColumnBreak" />
+                    <MenuFlyoutSubItem x:Name="PageColumnsMenu" Text="다단" Visibility="Collapsed" IsEnabled="False"
+                                       AutomationProperties.AutomationId="PageColumns">
+                        <MenuFlyoutItem Text="한 단" Tag="1" Click="OnPageColumnsClicked" />
+                        <MenuFlyoutItem Text="두 단" Tag="2" Click="OnPageColumnsClicked" />
+                        <MenuFlyoutItem Text="세 단" Tag="3" Click="OnPageColumnsClicked" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="다단 설정…" Click="OnPageColumnsClicked"
+                                        AutomationProperties.AutomationId="PageColumnsSettings" />
+                    </MenuFlyoutSubItem>
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem x:Name="HeaderEditMenuItem" Text="머리말 편집…" Click="OnHeaderFooterClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditHeader" />
+                    <MenuFlyoutItem x:Name="FooterEditMenuItem" Text="꼬리말 편집…" Click="OnHeaderFooterClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditFooter" />
                 </MenuBarItem>
                 <MenuBarItem Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
                     <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
@@ -248,196 +272,225 @@
             </Grid>
         </Border>
 
-        <Border Grid.Row="1" Margin="12,2,12,4" Padding="4,0" CornerRadius="6"
-                Background="{ThemeResource LayerFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-            <CommandBar x:Name="DocumentCommandBar" Background="Transparent" HorizontalAlignment="Left" DefaultLabelPosition="Collapsed"
-                        ClosedDisplayMode="Compact" IsDynamicOverflowEnabled="True"
-                        AutomationProperties.Name="문서 도구 모음"
-                        AutomationProperties.AutomationId="DocumentCommands">
-                <CommandBar.Resources>
-                    <!-- Align the native icon and overflow templates with the formatting row. -->
-                    <x:Double x:Key="AppBarThemeCompactHeight">38</x:Double>
-                    <Thickness x:Key="AppBarButtonContentViewboxCollapsedMargin">0,11</Thickness>
-                    <Thickness x:Key="AppBarButtonInnerBorderMargin">2,3</Thickness>
-                    <Thickness x:Key="CommandBarMoreButtonMargin">12,0</Thickness>
-                    <Style TargetType="AppBarButton" BasedOn="{StaticResource DefaultAppBarButtonStyle}">
-                        <Setter Property="Width" Value="40" />
-                        <Setter Property="VerticalAlignment" Value="Center" />
-                    </Style>
-                </CommandBar.Resources>
-                <AppBarButton x:Name="NewButton" Label="새 문서" Icon="Add" Click="OnNewDocumentClicked"
-                              IsEnabled="False" AutomationProperties.AutomationId="NewDocument">
-                    <AppBarButton.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="N" Modifiers="Control" />
-                    </AppBarButton.KeyboardAccelerators>
-                </AppBarButton>
-                <AppBarButton x:Name="OpenButton" Label="열기" Icon="OpenFile" Click="OnOpenClicked"
-                              AutomationProperties.AutomationId="OpenDocument">
-                    <AppBarButton.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="O" Modifiers="Control" />
-                    </AppBarButton.KeyboardAccelerators>
-                </AppBarButton>
-                <AppBarButton x:Name="SaveButton" Label="저장" Icon="Save" Click="OnSaveClicked" IsEnabled="False"
-                              AutomationProperties.AutomationId="SaveDocument">
-                    <AppBarButton.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="S" Modifiers="Control" />
-                    </AppBarButton.KeyboardAccelerators>
-                </AppBarButton>
-                <AppBarSeparator DynamicOverflowOrder="3" />
-                <AppBarButton x:Name="UndoButton" Label="실행 취소" Icon="Undo" DynamicOverflowOrder="3"
-                              Click="OnUndoClicked" IsEnabled="False">
-                    <AppBarButton.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="Z" Modifiers="Control" />
-                    </AppBarButton.KeyboardAccelerators>
-                </AppBarButton>
-                <AppBarButton x:Name="RedoButton" Label="다시 실행" Icon="Redo" DynamicOverflowOrder="3"
-                              Click="OnRedoClicked" IsEnabled="False">
-                    <AppBarButton.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" />
-                        <KeyboardAccelerator Key="Y" Modifiers="Control" />
-                    </AppBarButton.KeyboardAccelerators>
-                </AppBarButton>
-                <AppBarSeparator DynamicOverflowOrder="2" />
-                <AppBarButton Label="잘라내기" Icon="Cut" Click="OnCutClicked" DynamicOverflowOrder="2"
-                              IsEnabled="{x:Bind CutMenuItem.IsEnabled, Mode=OneWay}" />
-                <AppBarButton Label="복사" Icon="Copy" Click="OnCopyClicked" DynamicOverflowOrder="2"
-                              IsEnabled="{x:Bind CopyMenuItem.IsEnabled, Mode=OneWay}" />
-                <AppBarButton Label="붙여넣기" Icon="Paste" Click="OnPasteClicked" DynamicOverflowOrder="2"
-                              IsEnabled="{x:Bind PasteMenuItem.IsEnabled, Mode=OneWay}" />
-                <AppBarElementContainer x:Name="FormattingToolbar" Visibility="Collapsed"
-                                        Loaded="OnFormattingToolbarLoaded" DynamicOverflowOrder="1"
-                                        VerticalAlignment="Center"
-                                        AutomationProperties.Name="글자와 문단 서식"
-                                        AutomationProperties.AutomationId="FormattingToolbar">
-                    <Border Margin="4,0" Padding="2" CornerRadius="5" VerticalAlignment="Center"
-                            Background="{ThemeResource ControlFillColorSecondaryBrush}">
-                        <StackPanel Orientation="Horizontal" Spacing="2">
-                            <Button x:Name="FormattingFontButton" Height="32" Width="108" Padding="8,0"
-                                    MinHeight="0" HorizontalContentAlignment="Left" VerticalAlignment="Center"
-                                    Click="OnFormattingFontClicked" Visibility="Collapsed" IsEnabled="False"
-                                    ToolTipService.ToolTip="글꼴 선택" AutomationProperties.Name="글꼴 선택"
-                                    AutomationProperties.AutomationId="FormattingFont">
-                                <TextBlock x:Name="FormattingFontLabel" Text="글꼴" TextTrimming="CharacterEllipsis" />
-                            </Button>
-                            <SplitButton x:Name="ApplyBoldButton" Height="32" MinHeight="0" Padding="7,0"
-                                         VerticalAlignment="Center" VerticalContentAlignment="Center"
-                                         IsEnabled="False" BorderThickness="1"
-                                         Background="Transparent" BorderBrush="Transparent" ToolTipService.ToolTip="굵게 전환"
-                                         AutomationProperties.Name="굵게 전환"
-                                         AutomationProperties.AutomationId="ApplyBold" Click="OnApplyBoldClicked">
-                                <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8DD;" FontSize="16" />
-                                <SplitButton.Flyout>
-                                    <MenuFlyout>
-                                        <MenuFlyoutItem Text="굵게 적용" Click="OnSetBoldClicked"
-                                                        AutomationProperties.AutomationId="SetBold" />
-                                        <MenuFlyoutItem Text="굵게 해제" Click="OnRemoveBoldClicked"
-                                                        AutomationProperties.AutomationId="RemoveBold" />
-                                    </MenuFlyout>
-                                </SplitButton.Flyout>
-                            </SplitButton>
-                            <Button x:Name="ApplyItalicButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Italic" Click="OnCharacterDecorationClicked" Visibility="Collapsed" IsEnabled="False"
-                                    ToolTipService.ToolTip="기울임꼴 (Ctrl+I)" AutomationProperties.Name="기울임꼴 전환"
-                                    AutomationProperties.AutomationId="ApplyItalic">
-                                <SymbolIcon Symbol="Italic" />
-                            </Button>
-                            <Button x:Name="ApplyUnderlineButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Underline" Click="OnCharacterDecorationClicked" Visibility="Collapsed" IsEnabled="False"
-                                    ToolTipService.ToolTip="밑줄 (Ctrl+U)" AutomationProperties.Name="밑줄 전환"
-                                    AutomationProperties.AutomationId="ApplyUnderline">
-                                <SymbolIcon Symbol="Underline" />
-                            </Button>
-                            <Button x:Name="ApplyStrikethroughButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Strikethrough" Click="OnCharacterDecorationClicked" Visibility="Collapsed" IsEnabled="False"
-                                    ToolTipService.ToolTip="취소선" AutomationProperties.Name="취소선 전환"
-                                    AutomationProperties.AutomationId="ApplyStrikethrough">
-                                <TextBlock Text="S" TextDecorations="Strikethrough" FontSize="16" />
-                            </Button>
-                            <TextBox x:Name="FormattingFontSize" Width="62" Height="32" MinWidth="0" MaxLength="7"
-                                     VerticalAlignment="Center" Padding="8,6,8,4"
-                                     PlaceholderText="pt" InputScope="Number" IsEnabled="False"
-                                     PreviewKeyDown="OnFormattingSizeKeyDown" GotFocus="OnFormattingSizeGotFocus"
-                                     LostFocus="OnFormattingSizeLostFocus"
-                                     AutomationProperties.Name="글자 크기(포인트)"
-                                     AutomationProperties.AutomationId="FormattingFontSize" />
-                            <Button x:Name="FormattingTextColorButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Click="OnFormattingTextColorClicked" Visibility="Collapsed" IsEnabled="False"
-                                    ToolTipService.ToolTip="글자색" AutomationProperties.Name="글자색"
-                                    AutomationProperties.AutomationId="FormattingTextColor">
-                                <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8D3;" FontSize="16" />
-                            </Button>
-                            <Button x:Name="FormattingHighlightButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Click="OnFormattingHighlightClicked" Visibility="Collapsed" IsEnabled="False"
-                                    ToolTipService.ToolTip="형광펜" AutomationProperties.Name="형광펜"
-                                    AutomationProperties.AutomationId="FormattingHighlight">
-                                <PathIcon Data="M 1,16 H 8 V 14 H 1 Z M 2,13 L 3,10 L 6,7 L 10,11 L 7,14 H 2 Z M 7,6 L 12,1 L 16,5 L 11,10 Z" />
-                            </Button>
-                            <Rectangle Width="1" Height="18" Margin="3,0" VerticalAlignment="Center" IsHitTestVisible="False"
-                                       Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
-                            <Button x:Name="ParagraphStyleButton" Height="32" Padding="8,0" MinHeight="0"
-                                    VerticalAlignment="Center" Click="OnParagraphStyleClicked"
-                                    Content="문단 양식" Visibility="Collapsed" IsEnabled="False"
-                                    AutomationProperties.AutomationId="ParagraphStyleButton" />
-                            <Button x:Name="AlignLeftButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Left" Click="OnAlignmentClicked" IsEnabled="False"
-                                    ToolTipService.ToolTip="왼쪽 정렬" AutomationProperties.Name="왼쪽 정렬"
-                                    AutomationProperties.AutomationId="AlignLeft">
-                                <SymbolIcon Symbol="AlignLeft" />
-                            </Button>
-                            <Button x:Name="AlignCenterButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Center" Click="OnAlignmentClicked" IsEnabled="False"
-                                    ToolTipService.ToolTip="가운데 정렬" AutomationProperties.Name="가운데 정렬"
-                                    AutomationProperties.AutomationId="AlignCenter">
-                                <SymbolIcon Symbol="AlignCenter" />
-                            </Button>
-                            <Button x:Name="AlignRightButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Right" Click="OnAlignmentClicked" IsEnabled="False"
-                                    ToolTipService.ToolTip="오른쪽 정렬" AutomationProperties.Name="오른쪽 정렬"
-                                    AutomationProperties.AutomationId="AlignRight">
-                                <SymbolIcon Symbol="AlignRight" />
-                            </Button>
-                            <Button x:Name="AlignJustifyButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    Tag="Justify" Click="OnAlignmentClicked" IsEnabled="False"
-                                    ToolTipService.ToolTip="양쪽 정렬" AutomationProperties.Name="양쪽 정렬"
-                                    AutomationProperties.AutomationId="AlignJustify">
-                                <PathIcon Data="M 0,0 H 16 V 1.5 H 0 Z M 0,4 H 16 V 5.5 H 0 Z M 0,8 H 16 V 9.5 H 0 Z M 0,12 H 16 V 13.5 H 0 Z" />
-                            </Button>
-                            <Button x:Name="MoreAlignmentButton" Style="{StaticResource ToolbarIconButtonStyle}"
-                                    IsEnabled="False" ToolTipService.ToolTip="정렬 더 보기"
-                                    AutomationProperties.Name="정렬 더 보기" AutomationProperties.AutomationId="MoreAlignment">
-                                <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE70D;" FontSize="12" />
-                                <Button.Flyout>
-                                    <MenuFlyout>
-                                        <MenuFlyoutItem Text="배분 정렬" Tag="Distribute" Click="OnAlignmentClicked"
-                                                        AutomationProperties.AutomationId="AlignDistribute" />
-                                        <MenuFlyoutItem Text="나눔 정렬" Tag="Split" Click="OnAlignmentClicked"
-                                                        AutomationProperties.AutomationId="AlignSplit" />
-                                    </MenuFlyout>
-                                </Button.Flyout>
-                            </Button>
-                        </StackPanel>
-                    </Border>
-                </AppBarElementContainer>
-                <AppBarButton x:Name="FindToolbarButton" Label="찾기" Icon="Find" Click="OnFindClicked"
-                              DynamicOverflowOrder="4" AutomationProperties.AutomationId="FindToolbar" IsEnabled="False" />
-                <CommandBar.SecondaryCommands>
-                    <AppBarButton x:Name="SaveCopyButton" Label="다른 이름으로 저장" Icon="Copy"
-                                  Click="OnSaveCopyClicked" IsEnabled="False">
-                        <AppBarButton.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="S" Modifiers="Control,Shift" />
-                        </AppBarButton.KeyboardAccelerators>
-                    </AppBarButton>
-                    <AppBarButton x:Name="ExportPdfButton" Label="현재 쪽 PDF 미리보기" Icon="View"
-                                  Click="OnExportPdfClicked" IsEnabled="False" />
-                    <AppBarSeparator />
-                    <AppBarButton x:Name="CloseButton" Label="문서 닫기" Icon="Cancel"
-                                  Click="OnCloseClicked" IsEnabled="False" />
-                </CommandBar.SecondaryCommands>
-            </CommandBar>
-        </Border>
+        <StackPanel Grid.Row="1">
+            <Border Margin="12,2,12,4" Padding="4,0" CornerRadius="6"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <Grid ColumnDefinitions="Auto,*" Height="38">
+                    <Grid.Resources>
+                        <!-- Align the native icon and overflow templates with the formatting row. -->
+                        <x:Double x:Key="AppBarThemeCompactHeight">38</x:Double>
+                        <Thickness x:Key="AppBarButtonContentViewboxCollapsedMargin">0,11</Thickness>
+                        <Thickness x:Key="AppBarButtonInnerBorderMargin">2,3</Thickness>
+                        <Thickness x:Key="CommandBarMoreButtonMargin">12,0</Thickness>
+                        <Style TargetType="AppBarButton" BasedOn="{StaticResource DefaultAppBarButtonStyle}">
+                            <Setter Property="Width" Value="40" />
+                            <Setter Property="VerticalAlignment" Value="Center" />
+                        </Style>
+                    </Grid.Resources>
+                    <CommandBar x:Name="DocumentCommandBar" Background="Transparent" HorizontalAlignment="Left" DefaultLabelPosition="Collapsed"
+                                ClosedDisplayMode="Compact" IsDynamicOverflowEnabled="True"
+                                AutomationProperties.Name="문서 도구 모음"
+                                AutomationProperties.AutomationId="DocumentCommands">
+                        <AppBarButton x:Name="NewButton" Label="새 문서" Icon="Add" Click="OnNewDocumentClicked"
+                                      IsEnabled="False" AutomationProperties.AutomationId="NewDocument">
+                            <AppBarButton.KeyboardAccelerators>
+                                <KeyboardAccelerator Key="N" Modifiers="Control" />
+                            </AppBarButton.KeyboardAccelerators>
+                        </AppBarButton>
+                        <AppBarButton x:Name="OpenButton" Label="열기" Icon="OpenFile" Click="OnOpenClicked"
+                                      AutomationProperties.AutomationId="OpenDocument">
+                            <AppBarButton.KeyboardAccelerators>
+                                <KeyboardAccelerator Key="O" Modifiers="Control" />
+                            </AppBarButton.KeyboardAccelerators>
+                        </AppBarButton>
+                        <AppBarButton x:Name="SaveButton" Label="저장" Icon="Save" Click="OnSaveClicked" IsEnabled="False"
+                                      AutomationProperties.AutomationId="SaveDocument">
+                            <AppBarButton.KeyboardAccelerators>
+                                <KeyboardAccelerator Key="S" Modifiers="Control" />
+                            </AppBarButton.KeyboardAccelerators>
+                        </AppBarButton>
+                        <AppBarSeparator DynamicOverflowOrder="3" />
+                        <AppBarButton x:Name="UndoButton" Label="실행 취소" Icon="Undo" DynamicOverflowOrder="3"
+                                      Click="OnUndoClicked" IsEnabled="False">
+                            <AppBarButton.KeyboardAccelerators>
+                                <KeyboardAccelerator Key="Z" Modifiers="Control" />
+                            </AppBarButton.KeyboardAccelerators>
+                        </AppBarButton>
+                        <AppBarButton x:Name="RedoButton" Label="다시 실행" Icon="Redo" DynamicOverflowOrder="3"
+                                      Click="OnRedoClicked" IsEnabled="False">
+                            <AppBarButton.KeyboardAccelerators>
+                                <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" />
+                                <KeyboardAccelerator Key="Y" Modifiers="Control" />
+                            </AppBarButton.KeyboardAccelerators>
+                        </AppBarButton>
+                        <AppBarSeparator DynamicOverflowOrder="2" />
+                        <AppBarButton Label="잘라내기" Icon="Cut" Click="OnCutClicked" DynamicOverflowOrder="2"
+                                      IsEnabled="{x:Bind CutMenuItem.IsEnabled, Mode=OneWay}" />
+                        <AppBarButton Label="복사" Icon="Copy" Click="OnCopyClicked" DynamicOverflowOrder="2"
+                                      IsEnabled="{x:Bind CopyMenuItem.IsEnabled, Mode=OneWay}" />
+                        <AppBarButton Label="붙여넣기" Icon="Paste" Click="OnPasteClicked" DynamicOverflowOrder="2"
+                                      IsEnabled="{x:Bind PasteMenuItem.IsEnabled, Mode=OneWay}" />
 
-        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
+                        <AppBarButton x:Name="FindToolbarButton" Label="찾기" Icon="Find" Click="OnFindClicked"
+                                      DynamicOverflowOrder="4" AutomationProperties.AutomationId="FindToolbar" IsEnabled="False" />
+                        <CommandBar.SecondaryCommands>
+                            <AppBarButton x:Name="SaveCopyButton" Label="다른 이름으로 저장" Icon="Copy"
+                                          Click="OnSaveCopyClicked" IsEnabled="False">
+                                <AppBarButton.KeyboardAccelerators>
+                                    <KeyboardAccelerator Key="S" Modifiers="Control,Shift" />
+                                </AppBarButton.KeyboardAccelerators>
+                            </AppBarButton>
+                            <AppBarButton x:Name="ExportPdfButton" Label="현재 쪽 PDF 미리보기" Icon="View"
+                                          Click="OnExportPdfClicked" IsEnabled="False" />
+                            <AppBarSeparator />
+                            <AppBarButton x:Name="CloseButton" Label="문서 닫기" Icon="Cancel"
+                                          Click="OnCloseClicked" IsEnabled="False" />
+                        </CommandBar.SecondaryCommands>
+                    </CommandBar>
+                    <CommandBar x:Name="TableContextToolbar" Grid.Column="1" Visibility="Collapsed"
+                                HorizontalAlignment="Left" Margin="4,0,0,0" Background="Transparent"
+                                DefaultLabelPosition="Collapsed" ClosedDisplayMode="Compact" IsDynamicOverflowEnabled="True"
+                                AutomationProperties.Name="표 도구 모음" AutomationProperties.AutomationId="TableContextToolbar" />
+                </Grid>
+            </Border>
+            <Border x:Name="FormattingToolbar" Visibility="Collapsed" Loaded="OnFormattingToolbarLoaded"
+                    Margin="12,0,12,4" CornerRadius="6"
+                    AutomationProperties.Name="글자와 문단 서식" AutomationProperties.AutomationId="FormattingToolbar">
+                <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
+                        <Border Margin="4,0" Padding="2" CornerRadius="5" VerticalAlignment="Center"
+                                Background="{ThemeResource ControlFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="2">
+                                <DropDownButton x:Name="ParagraphStyleButton" Height="32" Width="104" Padding="8,0"
+                                                MinHeight="0" Visibility="Collapsed" IsEnabled="False"
+                                                AutomationProperties.Name="문단 양식" AutomationProperties.AutomationId="ParagraphStyleButton">
+                                    <TextBlock x:Name="ParagraphStyleLabel" Text="문단 양식" TextTrimming="CharacterEllipsis" />
+                                    <DropDownButton.Flyout>
+                                        <MenuFlyout Opened="OnParagraphStyleFlyoutOpened">
+                                            <MenuFlyoutItem Text="문단 양식 불러오는 중…" IsEnabled="False" />
+                                        </MenuFlyout>
+                                    </DropDownButton.Flyout>
+                                </DropDownButton>
+                                <ComboBox x:Name="FontLanguageScope" Height="32" Width="79" MinHeight="0"
+                                          VerticalAlignment="Center" SelectedIndex="0" Visibility="Collapsed" IsEnabled="False"
+                                          SelectionChanged="OnFontLanguageChanged"
+                                          AutomationProperties.Name="글꼴 적용 언어" AutomationProperties.AutomationId="FontLanguageScope">
+                                    <ComboBoxItem Content="대표" />
+                                    <ComboBoxItem Content="한글" />
+                                    <ComboBoxItem Content="영문" />
+                                    <ComboBoxItem Content="한자" />
+                                    <ComboBoxItem Content="일어" />
+                                    <ComboBoxItem Content="외국어" />
+                                    <ComboBoxItem Content="기호" />
+                                    <ComboBoxItem Content="사용자" />
+                                </ComboBox>
+                                <Button x:Name="FormattingFontButton" Height="32" Width="108" Padding="8,0"
+                                        MinHeight="0" HorizontalContentAlignment="Left" VerticalAlignment="Center"
+                                        Click="OnFormattingFontClicked" Visibility="Collapsed" IsEnabled="False"
+                                        ToolTipService.ToolTip="글꼴 선택" AutomationProperties.Name="글꼴 선택"
+                                        AutomationProperties.AutomationId="FormattingFont">
+                                    <TextBlock x:Name="FormattingFontLabel" Text="글꼴" TextTrimming="CharacterEllipsis" />
+                                </Button>
+                                <SplitButton x:Name="ApplyBoldButton" Height="32" MinHeight="0" Padding="7,0"
+                                             VerticalAlignment="Center" VerticalContentAlignment="Center"
+                                             IsEnabled="False" BorderThickness="1"
+                                             Background="Transparent" BorderBrush="Transparent" ToolTipService.ToolTip="굵게 전환"
+                                             AutomationProperties.Name="굵게 전환"
+                                             AutomationProperties.AutomationId="ApplyBold" Click="OnApplyBoldClicked">
+                                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8DD;" FontSize="16" />
+                                    <SplitButton.Flyout>
+                                        <MenuFlyout>
+                                            <MenuFlyoutItem Text="굵게 적용" Click="OnSetBoldClicked"
+                                                            AutomationProperties.AutomationId="SetBold" />
+                                            <MenuFlyoutItem Text="굵게 해제" Click="OnRemoveBoldClicked"
+                                                            AutomationProperties.AutomationId="RemoveBold" />
+                                        </MenuFlyout>
+                                    </SplitButton.Flyout>
+                                </SplitButton>
+                                <Button x:Name="ApplyItalicButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Italic" Click="OnCharacterDecorationClicked" Visibility="Collapsed" IsEnabled="False"
+                                        ToolTipService.ToolTip="기울임꼴 (Ctrl+I)" AutomationProperties.Name="기울임꼴 전환"
+                                        AutomationProperties.AutomationId="ApplyItalic">
+                                    <SymbolIcon Symbol="Italic" />
+                                </Button>
+                                <Button x:Name="ApplyUnderlineButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Underline" Click="OnCharacterDecorationClicked" Visibility="Collapsed" IsEnabled="False"
+                                        ToolTipService.ToolTip="밑줄 (Ctrl+U)" AutomationProperties.Name="밑줄 전환"
+                                        AutomationProperties.AutomationId="ApplyUnderline">
+                                    <SymbolIcon Symbol="Underline" />
+                                </Button>
+                                <Button x:Name="ApplyStrikethroughButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Strikethrough" Click="OnCharacterDecorationClicked" Visibility="Collapsed" IsEnabled="False"
+                                        ToolTipService.ToolTip="취소선" AutomationProperties.Name="취소선 전환"
+                                        AutomationProperties.AutomationId="ApplyStrikethrough">
+                                    <TextBlock Text="S" TextDecorations="Strikethrough" FontSize="16" />
+                                </Button>
+                                <TextBox x:Name="FormattingFontSize" Width="62" Height="32" MinWidth="0" MaxLength="7"
+                                         VerticalAlignment="Center" Padding="8,6,8,4"
+                                         PlaceholderText="pt" InputScope="Number" IsEnabled="False"
+                                         PreviewKeyDown="OnFormattingSizeKeyDown" GotFocus="OnFormattingSizeGotFocus"
+                                         LostFocus="OnFormattingSizeLostFocus"
+                                         AutomationProperties.Name="글자 크기(포인트)"
+                                         AutomationProperties.AutomationId="FormattingFontSize" />
+                                <Button x:Name="FormattingTextColorButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Click="OnFormattingTextColorClicked" Visibility="Collapsed" IsEnabled="False"
+                                        ToolTipService.ToolTip="글자색" AutomationProperties.Name="글자색"
+                                        AutomationProperties.AutomationId="FormattingTextColor">
+                                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8D3;" FontSize="16" />
+                                </Button>
+                                <Button x:Name="FormattingHighlightButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Click="OnFormattingHighlightClicked" Visibility="Collapsed" IsEnabled="False"
+                                        ToolTipService.ToolTip="형광펜" AutomationProperties.Name="형광펜"
+                                        AutomationProperties.AutomationId="FormattingHighlight">
+                                    <PathIcon Data="M 1,16 H 8 V 14 H 1 Z M 2,13 L 3,10 L 6,7 L 10,11 L 7,14 H 2 Z M 7,6 L 12,1 L 16,5 L 11,10 Z" />
+                                </Button>
+                                <Rectangle Width="1" Height="18" Margin="3,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                                           Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                                <Button x:Name="AlignLeftButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Left" Click="OnAlignmentClicked" IsEnabled="False"
+                                        ToolTipService.ToolTip="왼쪽 정렬" AutomationProperties.Name="왼쪽 정렬"
+                                        AutomationProperties.AutomationId="AlignLeft">
+                                    <SymbolIcon Symbol="AlignLeft" />
+                                </Button>
+                                <Button x:Name="AlignCenterButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Center" Click="OnAlignmentClicked" IsEnabled="False"
+                                        ToolTipService.ToolTip="가운데 정렬" AutomationProperties.Name="가운데 정렬"
+                                        AutomationProperties.AutomationId="AlignCenter">
+                                    <SymbolIcon Symbol="AlignCenter" />
+                                </Button>
+                                <Button x:Name="AlignRightButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Right" Click="OnAlignmentClicked" IsEnabled="False"
+                                        ToolTipService.ToolTip="오른쪽 정렬" AutomationProperties.Name="오른쪽 정렬"
+                                        AutomationProperties.AutomationId="AlignRight">
+                                    <SymbolIcon Symbol="AlignRight" />
+                                </Button>
+                                <Button x:Name="AlignJustifyButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        Tag="Justify" Click="OnAlignmentClicked" IsEnabled="False"
+                                        ToolTipService.ToolTip="양쪽 정렬" AutomationProperties.Name="양쪽 정렬"
+                                        AutomationProperties.AutomationId="AlignJustify">
+                                    <PathIcon Data="M 0,0 H 16 V 1.5 H 0 Z M 0,4 H 16 V 5.5 H 0 Z M 0,8 H 16 V 9.5 H 0 Z M 0,12 H 16 V 13.5 H 0 Z" />
+                                </Button>
+                                <Button x:Name="MoreAlignmentButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                                        IsEnabled="False" ToolTipService.ToolTip="정렬 더 보기"
+                                        AutomationProperties.Name="정렬 더 보기" AutomationProperties.AutomationId="MoreAlignment">
+                                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE70D;" FontSize="12" />
+                                    <Button.Flyout>
+                                        <MenuFlyout>
+                                            <MenuFlyoutItem Text="배분 정렬" Tag="Distribute" Click="OnAlignmentClicked"
+                                                            AutomationProperties.AutomationId="AlignDistribute" />
+                                            <MenuFlyoutItem Text="나눔 정렬" Tag="Split" Click="OnAlignmentClicked"
+                                                            AutomationProperties.AutomationId="AlignSplit" />
+                                        </MenuFlyout>
+                                    </Button.Flyout>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+                </ScrollViewer>
+            </Border>
+        </StackPanel>
+
+        <Grid x:Name="EditorWorkspace" Grid.Row="2" ColumnDefinitions="*,Auto,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
               Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
             <ScrollViewer x:Name="PageScroll" Margin="16,12,16,0" AllowDrop="True"
                           ZoomMode="Enabled" MinZoomFactor="0.5" MaxZoomFactor="4" IsZoomChainingEnabled="False"
@@ -480,6 +533,8 @@
                     <Canvas x:Name="TableObjectOverlay" IsHitTestVisible="False"
                             AutomationProperties.AccessibilityView="Raw" />
                     <Canvas x:Name="PictureObjectOverlay" IsHitTestVisible="False"
+                            AutomationProperties.AccessibilityView="Raw" />
+                    <Canvas x:Name="ShapeObjectOverlay" IsHitTestVisible="False"
                             AutomationProperties.AccessibilityView="Raw" />
                     <TextBox x:Name="DirectInput" Visibility="Collapsed" Opacity="0" Width="28"
                              MinWidth="0" MinHeight="0" Padding="0" BorderThickness="0"
@@ -548,7 +603,33 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="LocalAgentChatPane" Grid.Column="1" Width="392" Visibility="Collapsed" Padding="16,12"
+            <Border x:Name="ObjectPropertiesPane" Grid.Column="1" Visibility="Collapsed" Padding="16,12"
+                    Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
+                    PreviewKeyDown="OnObjectPropertiesPanePreviewKeyDown"
+                    AutomationProperties.AutomationId="ObjectPropertiesPane">
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock x:Name="ObjectPropertiesTitle" Style="{StaticResource SubtitleTextBlockStyle}"
+                                   VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Style="{StaticResource ToolbarIconButtonStyle}"
+                                Click="OnPopOutObjectPropertiesClicked" ToolTipService.ToolTip="별도 창으로 열기"
+                                AutomationProperties.Name="별도 창으로 열기" AutomationProperties.AutomationId="ObjectPropertiesPopOut">
+                            <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8A7;" FontSize="14" />
+                        </Button>
+                    </Grid>
+                    <ContentControl x:Name="ObjectPropertiesFields" Grid.Row="1" HorizontalContentAlignment="Stretch"
+                                    VerticalContentAlignment="Stretch" />
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button x:Name="ApplyObjectPropertiesButton" Content="적용" Style="{StaticResource AccentButtonStyle}"
+                                MinWidth="76" Click="OnApplyObjectPropertiesClicked" AutomationProperties.AutomationId="PropertyApply" />
+                        <Button x:Name="CloseObjectPropertiesButton" Content="취소" MinWidth="76"
+                                Click="OnCloseObjectPropertiesClicked" AutomationProperties.AutomationId="PropertyClose" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <Border x:Name="LocalAgentChatPane" Grid.Column="2" Width="392" Visibility="Collapsed" Padding="16,12"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
                     BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
                     AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
@@ -561,12 +642,12 @@
                             <SymbolIcon Symbol="Cancel" />
                         </Button>
                     </Grid>
-                    <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="8">
+                    <StackPanel Grid.Row="1" Spacing="6">
                         <ComboBox x:Name="ChatProvider" Header="에이전트" HorizontalAlignment="Stretch"
                                   AutomationProperties.AutomationId="LocalAgentChatProvider" />
-                        <ComboBox x:Name="ChatScope" Grid.Column="1" Header="문서 공유" HorizontalAlignment="Stretch"
-                                  AutomationProperties.AutomationId="LocalAgentChatScope" />
-                    </Grid>
+                        <TextBlock x:Name="ChatContextSummary" Style="{StaticResource CaptionTextBlockStyle}"
+                                   TextWrapping="Wrap" AutomationProperties.AutomationId="LocalAgentChatContext" />
+                    </StackPanel>
                     <TextBox x:Name="ChatTranscript" Grid.Row="2" Header="대화" IsReadOnly="True" AcceptsReturn="True"
                              TextWrapping="Wrap" MinHeight="44" ScrollViewer.VerticalScrollBarVisibility="Auto"
                              AutomationProperties.AutomationId="LocalAgentChatTranscript" />
@@ -589,7 +670,7 @@
                             <Button x:Name="ChatReset" Content="새 대화" Click="OnResetChatClicked"
                                     AutomationProperties.AutomationId="LocalAgentChatReset" />
                         </StackPanel>
-                        <TextBlock Text="메시지와 공유를 선택한 문서 내용은 설치된 CLI를 통해 전송됩니다."
+                        <TextBlock Text="에이전트는 설치된 CLI를 통해 선택한 텍스트나 현재 쪽을 MCP로 읽을 수 있습니다."
                                    Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
@@ -599,17 +680,33 @@
         <Border Grid.Row="3" Padding="16,0,12,0" MinHeight="36"
                 Background="{ThemeResource LayerFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
-            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
-                <TextBlock x:Name="StatusText" FontSize="12" TextTrimming="CharacterEllipsis"
+            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="12">
+                <TextBlock x:Name="StatusText" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
                            AutomationProperties.AutomationId="DocumentStatus"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            Text="HWP 또는 HWPX 파일을 여세요." />
-                <TextBlock x:Name="PagePositionText" Grid.Column="1" FontSize="12" VerticalAlignment="Center"
+                <TextBlock x:Name="PagePositionText" FontSize="12" VerticalAlignment="Center"
                            AutomationProperties.AutomationId="PagePosition"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4"
+                <TextBlock x:Name="DocumentSectionText" Grid.Column="1" FontSize="12" VerticalAlignment="Center"
+                           AutomationProperties.AutomationId="DocumentSection" Visibility="Collapsed"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="DocumentModeText" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
+                           AutomationProperties.AutomationId="DocumentMode" Visibility="Collapsed"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="2"
                             AutomationProperties.Name="화면 배율">
+                    <Button x:Name="StatusFitWidthButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                            IsEnabled="False" Click="OnFitWidthClicked" ToolTipService.ToolTip="너비 맞춤"
+                            AutomationProperties.Name="너비 맞춤" AutomationProperties.AutomationId="StatusFitWidth">
+                        <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE9A6;" FontSize="13" />
+                    </Button>
+                    <Button x:Name="StatusFitPageButton" Style="{StaticResource ToolbarIconButtonStyle}"
+                            IsEnabled="False" Click="OnFitPageClicked" ToolTipService.ToolTip="쪽 맞춤"
+                            AutomationProperties.Name="쪽 맞춤" AutomationProperties.AutomationId="StatusFitPage">
+                        <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE92D;" FontSize="13" />
+                    </Button>
                     <Button x:Name="ZoomOutButton" Style="{StaticResource ToolbarIconButtonStyle}"
                             IsEnabled="False" Click="OnZoomOutClicked"
                             ToolTipService.ToolTip="축소" AutomationProperties.Name="축소">

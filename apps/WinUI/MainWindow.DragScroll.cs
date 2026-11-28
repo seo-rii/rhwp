@@ -40,7 +40,7 @@ public sealed partial class MainWindow
             return;
 
         dragPointer = null;
-        lastTextClick = null;
+        lastPageClick = null;
         dragVersion++;
         PageCanvas.ReleasePointerCaptures();
         RefreshFormattingActions();

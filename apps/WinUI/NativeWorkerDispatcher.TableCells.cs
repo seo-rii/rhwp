@@ -3,13 +3,26 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record NativeTableCellSelection(TextPosition Anchor, TextPosition Focus, CaretBounds[] Bounds,
-    ushort RowCount, ushort ColumnCount, int SelectedCellCount);
+    ushort RowCount, ushort ColumnCount, int SelectedCellCount, bool GridEditable, bool FocusMerged);
 internal sealed record NativeTableCellPoint(double X, double Y);
 
 internal sealed partial class NativeWorkerDispatcher
 {
     private bool? tableCellSelectionAvailable;
     private bool? tableBorderHitTestAvailable;
+
+    public Task<bool> SupportsTableGridEditsAsync(CancellationToken cancellation) => Dispatch(_ =>
+    {
+        using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
+        return HasCapability(capabilities.RootElement, "tableGridEditing");
+    }, cancellation);
+
+    public Task<EditResult> EditTableGridAsync(DocumentTarget expected, TextSelection selection, bool all,
+        object action, CancellationToken cancellation) => Dispatch(token =>
+        AdoptEditOutcome(expected, SubmitEditCommand(expected, new
+        {
+            command = "editTableGrid", selection, all, action,
+        }, token)), cancellation);
 
     public Task<NativeTableCellSelection?> HitTestTableBorderAsync(PageInfo page, NativeTableCellPoint point,
         double tolerance, CancellationToken cancellation) => Dispatch(token =>
