@@ -561,6 +561,7 @@ public sealed partial class DocumentEditor : UserControl
         try
         {
             Task agentCleanup = StopLocalAgentAsync();
+            StopOriginalAutoSave();
             recoveryTimer.Stop();
             documentRequest?.Cancel();
             printCancellation?.Cancel();

@@ -33,9 +33,11 @@ public sealed partial class DocumentEditor
             await SaveDocumentAsync(saveAs: true, explicitFormat: format);
     }
 
-    private async Task<bool> SaveDocumentAsync(bool saveAs, DocumentFormat? explicitFormat = null)
+    private async Task<bool> SaveDocumentAsync(bool saveAs, DocumentFormat? explicitFormat = null,
+        ulong? autoSaveDocument = null)
     {
-        await SettleDirectInputAsync();
+        if (autoSaveDocument is null)
+            await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || SaveTarget is not DocumentTarget target)
             return false;
 
@@ -43,6 +45,8 @@ public sealed partial class DocumentEditor
             ? session.Location
             : null;
         bool replaceOriginal = !saveAs && current?.Format is not null;
+        if (autoSaveDocument is { } expected && (!replaceOriginal || expected != target.DocumentId))
+            return false;
         if (replaceOriginal && editorInfo?.IsDirty != true)
             return true;
 
@@ -62,7 +66,8 @@ public sealed partial class DocumentEditor
             PreparedDocumentSave prepared = await worker.PrepareSaveAsync(target, format, CancellationToken.None);
             PublishedDocumentCopy? saved = await DocumentSaveCopy.PublishAsync(worker, prepared,
                 path, replaceOriginal ? _ => Task.FromResult(false) : ApproveSaveLossAsync,
-                CancellationToken.None, replaceOriginal ? current!.Fingerprint : null);
+                CancellationToken.None, replaceOriginal ? current!.Fingerprint : null,
+                keepPreviousVersion: replaceOriginal && (autoSaveDocument.HasValue || preferences.BackupOnManualSave));
             if (saved is null)
             {
                 documentError = replaceOriginal
@@ -82,7 +87,9 @@ public sealed partial class DocumentEditor
             }
             documentError = null;
             UpdateTitle();
-            StatusText.Text = "저장했습니다. " + fileName;
+            StatusText.Text = saved.File.RetainedBackupPath is { } retained
+                ? "저장했습니다. 이전 버전을 다음 위치에 보관했습니다. " + retained
+                : (autoSaveDocument.HasValue ? "자동 저장했습니다. " : "저장했습니다. ") + fileName;
             if (!replaceOriginal)
                 await RecordRecentDocumentAsync(saved.File.Path);
             if (!saved.Status.Dirty)

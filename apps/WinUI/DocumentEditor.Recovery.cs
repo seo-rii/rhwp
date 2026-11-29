@@ -148,6 +148,7 @@ public sealed partial class DocumentEditor
 
     private async Task ClearRecoveryAsync()
     {
+        StopOriginalAutoSave();
         ResetRecoverySchedule();
         recoverySavedAt = null;
         DocumentRecoveryStore.RecoveryLease? previous = recoveryLease;
