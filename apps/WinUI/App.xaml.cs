@@ -1,8 +1,10 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml.Controls;
 using System.Diagnostics;
 using Microsoft.Windows.AppLifecycle;
 using Windows.ApplicationModel.Activation;
+using Windows.Graphics;
 using Windows.Storage;
 
 namespace Rhwp.WinUI;
@@ -12,6 +14,9 @@ public partial class App : Application
     private readonly List<MainWindow> windows = [];
     private readonly SemaphoreSlim preferencesWrite = new(1);
     private MainWindow? moveSource;
+    private sealed record TornOutTab(MainWindow Preview, TabViewItem Item);
+    private TornOutTab? unmergedTab;
+    private uint moveGeneration;
     private MainWindow? recentWindow;
     private EditorLaunchRouter? launchRouter;
     private readonly SemaphoreSlim launchOrder = new(0, 1);
@@ -147,8 +152,18 @@ public partial class App : Application
 
     internal void StartWindowMove(MainWindow source)
     {
+        moveGeneration++;
+        unmergedTab = null;
         moveSource = source;
         TabMoveWindow = source;
+    }
+
+    internal void TrackTornOutTab(MainWindow preview, TabViewItem item) => unmergedTab = new(preview, item);
+
+    internal void NativeTabDropReceived(TabViewItem item)
+    {
+        if (unmergedTab?.Item == item)
+            unmergedTab = null;
     }
 
     internal MainWindow CreateTabMoveWindow()
@@ -158,11 +173,37 @@ public partial class App : Application
         return preview;
     }
 
-    internal void FinishWindowMove(MainWindow source)
+    internal void ScheduleFinishWindowMove(MainWindow source)
     {
-        if (moveSource != source && TabMoveWindow != source)
+        uint generation = moveGeneration;
+        TornOutTab? candidate = unmergedTab;
+        PointInt32? release = candidate is null ? null : NativeTabDrop.ReleasedPointer();
+        source.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            FinishWindowMove(source, generation, candidate, release));
+    }
+
+    private void FinishWindowMove(MainWindow source, uint generation, TornOutTab? candidate, PointInt32? release)
+    {
+        if (generation != moveGeneration || (moveSource != source && TabMoveWindow != source))
             return;
 
+        if (candidate is not null && ReferenceEquals(candidate, unmergedTab) && release is { } point &&
+            candidate.Preview.OwnsSoleTornOutTab(candidate.Item))
+        {
+            try
+            {
+                nint receiver = NativeTabDrop.WindowBehindPreview(point, candidate.Preview.TabWindowHandle);
+                if (receiver != 0)
+                    windows.FirstOrDefault(w => w != candidate.Preview && w.TabWindowHandle == receiver)?
+                        .AcceptReleasedTab(candidate.Preview, candidate.Item, point);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
+            {
+                // An island can disappear while a native move-size loop is ending.
+                Debug.WriteLine(ex);
+            }
+        }
+        unmergedTab = null;
         moveSource = null;
         TabMoveWindow = null;
         foreach (MainWindow window in windows.ToArray())
