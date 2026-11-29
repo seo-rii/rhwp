@@ -116,9 +116,41 @@ internal static class LocalAgentObjectSmoke
             tools.ContainsKey("insert_text") && tools.ContainsKey("split_paragraph"), "Studio and native writing tools are discoverable through MCP");
         Require(tools.ContainsKey("get_paragraph_styles") == context.CanReadParagraphStyles,
             "the paragraph style read tool requires native read-only addressed inspection");
-        foreach (string name in expected)
-            Require(tools[name].GetProperty("inputSchema").GetProperty("type").GetString() == "object", $"invalid schema for {name}");
-        Console.WriteLine($"MCP discovery on the editable form: all {expected.Length} Studio tools and both native writing tools");
+        foreach (var (name, tool) in tools)
+        {
+            var schema = tool.GetProperty("inputSchema");
+            Require(schema.GetProperty("type").GetString() == "object", $"invalid schema for {name}");
+            CheckEnums(schema, name);
+        }
+        CheckChoices("edit_table", "action", ["insert_row_above", "insert_row_below", "insert_column_left",
+            "insert_column_right", "delete_row", "delete_column", "merge_right", "merge_down"]);
+        string[] scopes = ["cell", "row", "column", "table"];
+        CheckChoices("format_cell", "scope", scopes);
+        CheckChoices("set_table_border", "scope", scopes);
+        Console.WriteLine($"MCP discovery on the editable form: all {tools.Count} schemas valid, including {expected.Length} Studio tools.");
+
+        void CheckChoices(string name, string field, string[] values)
+        {
+            var choices = tools[name].GetProperty("inputSchema").GetProperty("properties").GetProperty(field)
+                .GetProperty("enum").EnumerateArray().Select(value => value.GetString()).ToArray();
+            Require(choices.Length == values.Length && choices.ToHashSet(StringComparer.Ordinal).SetEquals(values),
+                $"{name}.{field} must advertise exactly the supported choices");
+        }
+
+        static void CheckEnums(JsonElement node, string path)
+        {
+            if (node.ValueKind == JsonValueKind.Object)
+                foreach (var property in node.EnumerateObject())
+                {
+                    string field = $"{path}.{property.Name}";
+                    if (property.NameEquals("enum"))
+                        Require(property.Value.ValueKind == JsonValueKind.Array && property.Value.GetArrayLength() > 0,
+                            $"{field} must be a nonempty JSON array");
+                    CheckEnums(property.Value, field);
+                }
+            else if (node.ValueKind == JsonValueKind.Array)
+                foreach (var item in node.EnumerateArray()) CheckEnums(item, $"{path}[]");
+        }
     }
 
     private static async Task CheckChartAsync(NativeWorkerDispatcher worker, string fixture, CancellationToken token)
