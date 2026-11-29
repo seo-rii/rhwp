@@ -223,7 +223,7 @@ internal sealed class TextShapeDialog
             swatch.Background = new SolidColorBrush(color);
             Put(key, JsonValue.Create(hex.Text));
             changed?.Invoke();
-        });
+        }, () => hex.Text == "혼합");
         panel.Children.Add(button);
     }
 

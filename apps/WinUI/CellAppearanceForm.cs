@@ -265,7 +265,7 @@ internal sealed class CellAppearanceForm
             {
                 initial = field.Text = DocumentEditor.FormatCharacterColor(next);
                 change(initial);
-            });
+            }, () => field.Text.Length == 0);
             flyout.ShowAt(button);
         };
         return field;

@@ -104,7 +104,7 @@ public sealed partial class DocumentEditor
     {
         var styles = new ListView
         {
-            ItemsSource = catalog.Styles.Select(style => style.DisplayName).ToArray(),
+            ItemsSource = catalog.Styles.Select(style => new ListViewItem { Content = style.DisplayName, Tag = style.Id }).ToArray(),
             SelectionMode = ListViewSelectionMode.Single,
             Height = 240,
         };
@@ -122,8 +122,7 @@ public sealed partial class DocumentEditor
         styles.IsItemClickEnabled = true;
         styles.ItemClick += (_, e) =>
         {
-            int i = Array.IndexOf((string[])styles.ItemsSource, (string)e.ClickedItem);
-            if (i >= 0) { picked = catalog.Styles[i].Id; dialog.Hide(); }
+            if (e.ClickedItem is ListViewItem { Tag: byte id }) { picked = id; dialog.Hide(); }
         };
         styles.KeyDown += (_, e) =>
         {
@@ -132,7 +131,7 @@ public sealed partial class DocumentEditor
         };
         styles.Loaded += (_, _) =>
         {
-            if (styles.SelectedItem is string selected)
+            if (styles.SelectedItem is ListViewItem selected)
                 styles.ScrollIntoView(selected);
             styles.Focus(FocusState.Programmatic);
         };
