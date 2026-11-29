@@ -118,6 +118,7 @@ public sealed partial class DocumentEditor
     private async Task<ObjectPropertiesAction> ShowObjectPropertiesPaneAsync(string title,
         FrameworkElement fields, Func<bool>? apply)
     {
+        var focusBeforeOpening = FocusManager.GetFocusedElement(Root.XamlRoot);
         var result = new TaskCompletionSource<ObjectPropertiesAction>(TaskCreationOptions.RunContinuationsAsynchronously);
         objectPropertiesPane = (result, apply);
         ObjectPropertiesTitle.Text = title;
@@ -129,7 +130,8 @@ public sealed partial class DocumentEditor
         ShowEditorSidePanel(EditorSidePanel.Properties);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (objectPropertiesPane?.Result == result && !closing)
+            if (!closing && objectPropertiesPane?.Result == result && ObjectPropertiesPane.Visibility == Visibility.Visible &&
+                ReferenceEquals(focusBeforeOpening, FocusManager.GetFocusedElement(Root.XamlRoot)))
                 CloseObjectPropertiesButton.Focus(FocusState.Programmatic);
         });
         try

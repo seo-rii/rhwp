@@ -290,18 +290,42 @@ try {
     if ($second.repeat -ne $before.repeat) { throw 'Reverting a live control was lost.' }
     $result.repeatHeader = @($before.repeat, $first.repeat, $second.repeat)
     $w = Open-TableProperties $w 'ContextResizeTableObject' 'TableObjectWidth'
-    $width = Find-RhwpId $w 'TableObjectWidth'
+    $width = Visible $w 'TableObjectWidth'
     $edits = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,
         [System.Windows.Automation.ControlType]::Edit)
-    $edit = $width.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $edits)
-    $edit.SetFocus()
+    $edit = Find-VisibleControl $width $edits
+    if (!$edit) { throw 'The visible table width NumberBox has no editable text field.' }
+    $draft = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $range = $width.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
     $mm = [Math]::Max(1, [int][Math]::Floor($before.width * 25.4 / 7200) - 3)
-    Send-RhwpKeys $app @(0x11,0x41)
-    Send-RhwpDigits $app ([string]$mm)
-    if ($app.MainWindowTitle.Contains(' * ')) { throw 'An unfinished number was applied before its commit.' }
+    $expected = [int][Math]::Round($mm * (7200.0 / 25.4), [MidpointRounding]::AwayFromZero)
+    $widthEdit = [ordered]@{ initialUnits = $before.width; initialMm = $range.Current.Value;
+        expectedMm = $mm; expectedUnits = $expected; initialText = $draft.Current.Value }
+    $result.widthEdit = $widthEdit
+    $edit.SetFocus()
+    $null = Wait-RhwpState $app 'keyboard focus on the table width text field' {
+        $widthEdit.focus = Control-Path ([System.Windows.Automation.AutomationElement]::FocusedElement)
+        $edit.Current.HasKeyboardFocus
+    } 8
+    # Set the inner TextBox draft. Setting RangeValue on the NumberBox itself would skip the Enter commit.
+    $text = $mm.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $draft.SetValue($text)
+    $null = Wait-RhwpState $app 'the complete, uncommitted width in the focused text field' {
+        $widthEdit.draftText = $draft.Current.Value
+        $widthEdit.beforeEnterMm = $range.Current.Value
+        $widthEdit.draftText -ceq $text -and $edit.Current.HasKeyboardFocus
+    } 8
+    if ($widthEdit.beforeEnterMm -ne $widthEdit.initialMm -or $app.MainWindowTitle.Contains(' * ')) {
+        throw "The table width changed before Enter (draft [$text], committed [$($widthEdit.beforeEnterMm)] mm)."
+    }
     Send-RhwpKeys $app @(0x0D)
+    $null = Wait-RhwpState $app "Enter commits $mm mm in the table width NumberBox" {
+        $widthEdit.committedMm = $range.Current.Value
+        $widthEdit.committedMm -eq $mm
+    } 12
     $size = Save-Live 'numeric table width by Enter'
-    if ($size.width -ne [int][Math]::Round($mm * 7200 / 25.4)) { throw 'The committed size did not match the typed width.' }
+    $widthEdit.savedUnits = $size.width
+    if ($size.width -ne $expected) { throw "Saving $mm mm should write $expected HWP units, found $($size.width)." }
     $result.width = @($before.width, $size.width)
     $w = Close-LiveProperties
     $w = Open-SelectedCellBorders
