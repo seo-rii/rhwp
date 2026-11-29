@@ -167,7 +167,7 @@ public sealed partial class DocumentEditor
             tableToolbarRead?.Cancel();
             tableToolbarContext = null;
             tableToolbarCells = null;
-            TableContextToolbar.Visibility = Visibility.Collapsed;
+            Show(TableContextToolbar, false);
             return;
         }
 
@@ -183,22 +183,38 @@ public sealed partial class DocumentEditor
                 _ = ReadTableToolbarCellsAsync(context);
         }
 
-        TableContextToolbar.Visibility = Visibility.Visible;
+        Show(TableContextToolbar, true);
         bool enabled = DocumentActionsAvailable;
         bool editable = enabled && tableToolbarCells is { GridEditable: true };
         bool cellContext = context.Object is null;
-        foreach (AppBarButton button in new[] { buttons.Merge, buttons.Split, buttons.Insert, buttons.Delete })
-            button.Visibility = cellContext ? Visibility.Visible : Visibility.Collapsed;
-        buttons.Merge.IsEnabled = editable && tableToolbarCells is { SelectedCellCount: > 1 };
-        buttons.Split.IsEnabled = editable;
-        buttons.Insert.IsEnabled = editable;
-        buttons.DeleteRow.IsEnabled = editable && tableToolbarCells is { RowCount: > 1 };
-        buttons.DeleteColumn.IsEnabled = editable && tableToolbarCells is { ColumnCount: > 1 };
-        buttons.Delete.IsEnabled = buttons.DeleteRow.IsEnabled || buttons.DeleteColumn.IsEnabled;
-        buttons.CellFormat.Visibility = cellAppearanceAvailable ? Visibility.Visible : Visibility.Collapsed;
-        buttons.CellFormat.IsEnabled = enabled && cellAppearanceAvailable;
-        buttons.Properties.IsEnabled = enabled && context.Selection.Focus.CellPath.Length == 1;
-        buttons.Size.IsEnabled = buttons.Properties.IsEnabled && (context.Object is null || context.Object.Context.Table.CanResize);
+        Show(buttons.Merge, cellContext);
+        Show(buttons.Split, cellContext);
+        Show(buttons.Insert, cellContext);
+        Show(buttons.Delete, cellContext);
+        Enable(buttons.Merge, editable && tableToolbarCells is { SelectedCellCount: > 1 });
+        Enable(buttons.Split, editable);
+        Enable(buttons.Insert, editable);
+        bool deleteRow = editable && tableToolbarCells is { RowCount: > 1 };
+        bool deleteColumn = editable && tableToolbarCells is { ColumnCount: > 1 };
+        Enable(buttons.DeleteRow, deleteRow);
+        Enable(buttons.DeleteColumn, deleteColumn);
+        Enable(buttons.Delete, deleteRow || deleteColumn);
+        Show(buttons.CellFormat, cellAppearanceAvailable);
+        Enable(buttons.CellFormat, enabled && cellAppearanceAvailable);
+        bool properties = enabled && context.Selection.Focus.CellPath.Length == 1;
+        Enable(buttons.Properties, properties);
+        Enable(buttons.Size, properties && (context.Object is null || context.Object.Context.Table.CanResize));
+
+        static void Show(UIElement control, bool visible)
+        {
+            var value = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (control.Visibility != value) control.Visibility = value;
+        }
+
+        static void Enable(Control control, bool enabled)
+        {
+            if (control.IsEnabled != enabled) control.IsEnabled = enabled;
+        }
     }
 
     private async Task ReadTableToolbarCellsAsync(TableToolbarContext context)
