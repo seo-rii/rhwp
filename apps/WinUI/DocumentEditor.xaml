@@ -76,18 +76,25 @@
                                         AutomationProperties.AutomationId="SaveAsHwpx" />
                     </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
-                    <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="PDF로 저장…" Icon="Save" IsEnabled="False"
-                                    Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
-                    <MenuFlyoutItem x:Name="ExportDocxDocumentMenuItem" Text="Word 문서(.docx)로 내보내기…"
-                                    Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
-                                    AutomationProperties.AutomationId="ExportDocxDocument" />
-                    <MenuFlyoutItem x:Name="ExportWordDocumentMenuItem" Text="Word 호환 문서(.doc)로 내보내기…"
-                                    Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
-                                    AutomationProperties.AutomationId="ExportWordDocument"
-                                    AutomationProperties.HelpText="HTML 기반 Word 호환 형식입니다." />
-                    <MenuFlyoutItem x:Name="ExportHtmlDocumentMenuItem" Text="HTML로 내보내기…"
-                                    Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
-                                    AutomationProperties.AutomationId="ExportHtmlDocument" />
+                    <MenuFlyoutSubItem x:Name="FileExportMenu" Text="내보내기" IsEnabled="False"
+                                       AutomationProperties.AutomationId="FileExportMenu">
+                        <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="문서 전체 PDF…" Icon="Save" IsEnabled="False"
+                                        Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
+                        <MenuFlyoutItem Text="현재 쪽 PDF 미리보기 및 저장…" Click="OnExportPdfClicked"
+                                        AutomationProperties.AutomationId="FileExportPagePdf"
+                                        IsEnabled="{x:Bind ExportPdfButton.IsEnabled, Mode=OneWay}" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem x:Name="ExportDocxDocumentMenuItem" Text="Word 문서(.docx)…"
+                                        Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
+                                        AutomationProperties.AutomationId="ExportDocxDocument" />
+                        <MenuFlyoutItem x:Name="ExportWordDocumentMenuItem" Text="Word 호환 문서(.doc)…"
+                                        Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
+                                        AutomationProperties.AutomationId="ExportWordDocument"
+                                        AutomationProperties.HelpText="HTML 기반 Word 호환 형식입니다." />
+                        <MenuFlyoutItem x:Name="ExportHtmlDocumentMenuItem" Text="HTML 문서…"
+                                        Visibility="Collapsed" IsEnabled="False" Click="OnExportMarkupClicked"
+                                        AutomationProperties.AutomationId="ExportHtmlDocument" />
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="편집 용지…" Click="OnPageSetupClicked" KeyboardAcceleratorTextOverride="F7"
                                     IsEnabled="{x:Bind PageSetupMenuItem.IsEnabled, Mode=OneWay}"

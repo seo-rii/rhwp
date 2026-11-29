@@ -9,7 +9,7 @@ public sealed partial class DocumentEditor
         bool canPreview = available && page is { PageCount: > 0 } && pdfLimits is not null;
         ExportPdfButton.Label = pdfCancellation is not null && !exportingDocumentPdf
             ? "PDF 작업 취소" : "현재 쪽 PDF 미리보기";
-        ExportDocumentPdfMenuItem.Text = exportingDocumentPdf ? "PDF 작업 취소" : "PDF로 저장…";
+        ExportDocumentPdfMenuItem.Text = exportingDocumentPdf ? "PDF 작업 취소" : "문서 전체 PDF…";
         ExportPdfButton.IsEnabled = pdfCancellation is { } preview
             ? !exportingDocumentPdf && !preview.IsCancellationRequested
             : canPreview;
