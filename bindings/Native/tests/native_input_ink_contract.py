@@ -121,6 +121,25 @@ def run(worker, document, rounds):
         assert edit("cancelComposition", compositionId=composition)["selection"] == selection
         assert paragraph() == original and ink() == initial and adjacent_ink() == adjacent
 
+    # The table of contents in the same HWPX contains a real tab field. An IME
+    # selection-only delta must retain that existing tab and the document revision.
+    toc = {**point, "paragraph": 31, "scalarOffset": 0}
+    edit("setSelection", selection={"anchor": toc, "focus": toc})
+    toc_text = paragraph()
+    tab = toc_text.index("\t")
+    tab_selection = {"anchor": {**toc, "scalarOffset": tab}, "focus": {**toc, "scalarOffset": tab + 1}}
+    edit("setSelection", selection=tab_selection)
+    composition = edit("beginComposition")["compositionId"]
+    expected = call("imeEditContext")["context"]
+    start = expected["preedit"]["start"]
+    unchanged = edit("applyImeEdit", expected=expected, edit={
+        "kind": "continue", "replacement": {"range": {"start": start, "end": start}, "text": ""},
+        "selection": {"anchor": start, "focus": start},
+    })
+    assert not unchanged["documentChanged"] and unchanged["selection"]["focus"] == tab_selection["anchor"]
+    assert edit("cancelComposition", compositionId=composition)["selection"] == tab_selection
+    assert paragraph() == toc_text
+
     summary = {}
     for key_name in dict.fromkeys(row["key"] for row in samples):
         rows = [row for row in samples if row["key"] == key_name]
