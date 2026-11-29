@@ -128,6 +128,7 @@ try {
     Invoke-Check 'gui-pdf-progress' { Run-Gui 'gui-pdf-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Scenario','Pdf','-Helpers',$helper,'-Fixture',$pdfFixture,'-RequirePdfProgress') } @('publish','inputs','make-pdf-fixture')
     Invoke-Check 'gui-status-progress' { Run-Gui 'gui-status-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Fixture',$largeFixture) } @('publish','inputs')
     Invoke-Check 'gui-tab-paint' { Run-Gui 'gui-tab-paint' (Join-Path $smokeRoot 'Verify-TabPaint.ps1') $candidate @('-ProbeTools',$helpersDir) } @('publish','inputs')
+    Invoke-Check 'gui-tab-transfer' { Run-Gui 'gui-tab-transfer' (Join-Path $smokeRoot 'Verify-TabPaint.ps1') $candidate @('-Scenario','Transfer','-ProbeTools',$helpersDir) } @('publish','inputs')
     Invoke-Check 'gui-key-paint' { Run-Gui 'gui-key-paint' (Join-Path $smokeRoot 'Verify-KeyPaint.ps1') $candidate @('-ProbeTools',$helpersDir,'-Trials','3') } @('publish','inputs')
     Invoke-Check 'baseline-lookup' { Find-Baseline }
     if ($baseline) {
