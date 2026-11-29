@@ -57,7 +57,10 @@ function Click-Ui($e) {
     if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0 -or $e.Current.ProcessId -ne $app.Id) {
         throw "The control has no clickable bounds [$($e.Current.Name)]."
     }
-    [RhwpAcceptanceInput]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2), $app.Id)
+    $point = [System.Windows.Point]::new()
+    if (-not $e.TryGetClickablePoint([ref]$point)) { $point = [System.Windows.Point]::new($r.X + $r.Width / 2, $r.Y + $r.Height / 2) }
+    $result.lastClick = [ordered]@{ name=$e.Current.Name; id=$e.Current.AutomationId; bounds=$r.ToString(); x=$point.X; y=$point.Y }
+    [RhwpAcceptanceInput]::Click([int]$point.X, [int]$point.Y, $app.Id)
 }
 function Invoke-Ui($e) {
     $p = $null
@@ -101,7 +104,15 @@ function Open-History([bool] $shortcut) {
         Set-RhwpForeground $app
         Send-RhwpKeys $app @(0x11,0x10,0x48)
     } else {
-        Click-Ui (Ready 'EditMenu')
+        Set-RhwpForeground $app
+        $targetHandle = $app.MainWindowHandle
+        $null = Wait-For 'the editor regains the foreground after its settings window closes' {
+            [RhwpAcceptanceInput]::GetForegroundWindow() -eq $targetHandle
+        }
+        $menu = Ready 'EditMenu'
+        $expand = $null
+        if ($menu.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expand)) { $expand.Expand() }
+        else { Click-Ui $menu }
         Invoke-Ui (Ready 'DocumentHistoryMenu')
     }
     return (Ready 'HistoryLabel')
@@ -179,7 +190,9 @@ try {
     }
     $result.oneMinutePreference = $true
 
+    $result.stage = 'record a named version from the Edit menu'
     Set-Text (Open-History $false) $label
+    $result.stage = 'save the named history entry'
     Invoke-Ui (Ready 'HistorySave')
     $null = Wait-For 'named version persisted and listed' {
         $list = Get-Control 'HistoryEntries'
@@ -190,6 +203,7 @@ try {
         param($w) -not (Get-Control 'HistoryLabel') -and (BodyParagraph $w 'Rhwp history proof first page')
     }
     Set-RhwpForeground $app
+    $result.stage = 'focus the first page paragraph'
     Click-Ui (BodyParagraph $main 'Rhwp history proof first page')
     $null = Wait-RhwpState $app 'the clicked paragraph accepts text' { Test-RhwpFocus $app 'DirectEditorInput' }
     Send-RhwpKeys $app @(0x23)
@@ -205,6 +219,7 @@ try {
         param($w) $sp = Page-Scroll $w; $sp -and $sp.Current.VerticalScrollPercent -gt 90
     }
     $result.scrollBefore = (Page-Scroll $main).Current.VerticalScrollPercent
+    $result.stage = 'reopen history via the shortcut for comparison'
     $null = Open-History $true
     $row = Wait-For 'specific saved version available' { $list = Get-Control 'HistoryEntries'; if ($list) { Item $list $label } }
     Select-Ui $row
@@ -212,6 +227,7 @@ try {
     $diff = Wait-For 'a real comparison result contains the edited text' {
         $list = Get-Control 'HistoryDifferences'; if ($list) { Item $list $digits }
     }
+    $result.stage = 'activate the matching change'
     Click-Ui $diff
     $main = Wait-RhwpState $app 'comparison scrolls back to the changed first page' {
         param($w) $sp = Page-Scroll $w; $sp -and $sp.Current.VerticalScrollPercent -lt 60

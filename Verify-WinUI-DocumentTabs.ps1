@@ -29,6 +29,9 @@ public static class RhwpTabProbeWindow
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr window, uint command);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
     [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")]
@@ -184,6 +187,59 @@ function Invoke-EditorKeys($window, [UInt16[]] $keys) {
     Send-RhwpKeys $app $keys
 }
 
+function Request-TabWindowClose($window) {
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
+    if ($window.Current.ProcessId -ne $app.Id -or $handle -eq [IntPtr]::Zero -or
+        -not [RhwpTabProbeWindow]::PostMessageW($handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw "Could not request a close for the specific editor HWND $handle."
+    }
+}
+
+function Close-DirtyTabSession($window, [int] $expectedPrompts) {
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
+    $e = [System.Windows.Automation.AutomationElement]
+    $matches = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($e::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button),
+        [System.Windows.Automation.PropertyCondition]::new($e::NameProperty, '저장 안함'))
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    $result.finalClose = [ordered]@{ hwnd=$handle.ToInt64(); expectedPrompts=$expectedPrompts; discarded=@() }
+    Request-TabWindowClose $window
+    $deadline = [DateTime]::UtcNow.AddSeconds(18 + 8 * $expectedPrompts)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ($app.HasExited) {
+            if ($seen.Count -ne $expectedPrompts) { throw "Expected $expectedPrompts dirty confirmations, observed $($seen.Count)." }
+            $result.finalClose.exited=$true
+            return
+        }
+        foreach ($hwnd in [RhwpTabProbeWindow]::VisibleWindows($app.Id)) {
+            if ($hwnd -ne $handle -and [RhwpTabProbeWindow]::Owners($hwnd) -notcontains $handle) { continue }
+            try {
+                $root = $e::FromHandle($hwnd)
+                foreach ($button in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $matches)) {
+                    if (-not $button.Current.IsEnabled -or $button.Current.IsOffscreen) { continue }
+                    $bounds=$button.Current.BoundingRectangle
+                    if ($bounds.IsEmpty) { continue }
+                    $runtime=$button.GetRuntimeId() -join '.'
+                    if ($seen.Contains($runtime)) { continue }
+                    $x=[int]($bounds.Left + $bounds.Width/2)
+                    $y=[int]($bounds.Top + $bounds.Height/2)
+                    if ([RhwpTabProbeWindow]::RootAt($x,$y) -eq $handle -or
+                        [RhwpTabProbeWindow]::Owners([RhwpTabProbeWindow]::RootAt($x,$y)) -contains $handle) {
+                        [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
+                    } else {
+                        $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                    }
+                    $null=$seen.Add($runtime)
+                    $result.finalClose.discarded+=@($runtime)
+                    break
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+        Start-Sleep -Milliseconds 180
+    }
+    throw "Editor HWND $handle remained open after $($seen.Count) of $expectedPrompts dirty confirmations."
+}
+
 function Get-TabWindowState {
     $foreground = [RhwpAcceptanceInput]::GetForegroundWindow()
     $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
@@ -330,10 +386,41 @@ try {
     $result.lastTabTransfer = [ordered]@{ primaryPid=$app.Id; launcherPid=$lastLaunch.Id; source=$senderHandle;
         destination=$destinationHandle; tabsBefore=@(1,1); tabsAfter=2; originalWindowClosed=$true;
         movedText='67'; afterOneUndo='6'; originalDocumentText='5' }
-    $previous = $app
-    $app = $null
-    if (-not (Stop-RhwpProbe $previous)) { throw 'The independent last-tab session did not close cleanly.' }
+    # Both edits belong to generated untitled documents. Undo one in each original editor,
+    # then close the exact remaining HWND without any confirmation before starting the next scenario.
+    $result.stage = 'return both independent test documents to a clean blank and close their exact window'
+    Focus-TabCanvas $destination
+    Invoke-EditorKeys $destination @(0x11,0x5a)
+    $destination = @(Wait-DocumentWindows 'undo clears only the original 5 document' {
+        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 1 -and
+            (Read-RhwpParagraphs $windows[0]) -notcontains '5'
+    })[0]
+    $remainingDirty = @(Get-DocumentTabs $destination | Where-Object {$_.Current.Name.Contains('*')})[0]
+    $selection=$null
+    if ($remainingDirty.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+        $selection.Select()
+    } else {
+        $bounds=$remainingDirty.Current.BoundingRectangle
+        $x=[int]($bounds.Left+[Math]::Min(30,$bounds.Width/3))
+        $y=[int]($bounds.Top+$bounds.Height/2)
+        if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne [IntPtr]$destinationHandle) { throw 'The remaining dirty tab is covered.' }
+        [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
+    }
+    $destination = @(Wait-DocumentWindows 'the remaining dirty tab is the transferred six' {
+        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '6'
+    })[0]
+    Focus-TabCanvas $destination
+    Invoke-EditorKeys $destination @(0x11,0x5a)
+    $destination = @(Wait-DocumentWindows 'both independently launched editors undo to their own clean blank' {
+        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
+            @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 0 -and
+            (Read-RhwpParagraphs $windows[0]) -notcontains '6'
+    })[0]
+    Request-TabWindowClose $destination
+    if (-not $app.WaitForExit(15000)) { throw 'The exact HWND with two clean untitled documents did not exit.' }
     $result.lastTabTransfer.cleanExit = $true
+    $app.Dispose()
+    $app = $null
     $app = Start-RhwpProbe $exe
     $source = @(Wait-DocumentWindows 'one default document tab' {
         param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 1
@@ -559,6 +646,20 @@ try {
         $result.redirectedRelativeFile = $true
     }
     finally { Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue }
+    $result.stage = 'close the actual window after separate dirty decisions for two documents'
+    $source = @(Get-AppWindows)[0]
+    Set-EditorForeground $source
+    Invoke-EditorKeys $source @(0x11,0x4e)
+    $source = @(Wait-DocumentWindows 'one additional blank tab for the second dirty close decision' {
+        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 5 -and
+            (Test-RhwpFocus $app 'DirectEditorInput')
+    })[0]
+    Invoke-EditorKeys $source @(0x38)
+    $source = @(Wait-DocumentWindows 'the original and temporary eight are the only two dirty documents' {
+        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '8' -and
+            @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 2
+    })[0]
+    Close-DirtyTabSession $source 2
     $result.status = 'passed'
 }
 catch {

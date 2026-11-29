@@ -219,18 +219,68 @@ function Wait-ObjectWindow([string] $title, [string[]] $controls) {
     return $script:foundObjectWindow
 }
 
-function Measure-ObjectPaneBody($pane) {
-    $scroll = Find-RhwpId $pane 'ObjectPropertiesScroll'
-    $top = (Find-RhwpId $pane 'ObjectPropertiesPopOut').Current.BoundingRectangle
-    $bottom = (Find-RhwpId $pane 'PropertyClose').Current.BoundingRectangle
-    if (-not $scroll -or $top.IsEmpty -or $bottom.IsEmpty) { throw 'The object pane did not expose its header, body and footer.' }
-    $bounds = $scroll.Current.BoundingRectangle
-    $available = $bottom.Top - $top.Bottom
-    if ($bounds.IsEmpty -or $available -le 0 -or $bounds.Height -lt $available * 0.78 -or
-        $bounds.Top -lt $top.Top -or $bounds.Bottom -gt $bottom.Bottom) {
-        throw "The property body did not occupy the space between the header and footer: $bounds / $available."
+function Get-FormHit([double] $x, [double] $y) {
+    $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
+    for ($i = 0; $hit -and $i -lt 35; $i++) {
+        if ($hit.Current.AutomationId -ceq 'ObjectPropertiesScroll') { return $true }
+        $hit = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
     }
-    return [ordered]@{ body = $bounds.Height; available = $available }
+    return $false
+}
+
+function Find-PaneBandHit($rect, [double[]] $heights) {
+    foreach ($fy in $heights) {
+        foreach ($fx in @(0.2, 0.5, 0.8)) {
+            $x = [Math]::Floor($rect.Left + $rect.Width * $fx)
+            $y = [Math]::Floor($rect.Top + $rect.Height * $fy)
+            if (Get-FormHit $x $y) { return [ordered]@{ x=$x; y=$y } }
+        }
+    }
+}
+
+function Measure-ObjectPaneBody($pane, [string[]] $lowerIds) {
+    $scroll = Find-RhwpId $pane 'ObjectPropertiesScroll'
+    $header = Find-RhwpId $pane 'ObjectPropertiesPopOut'
+    $close = Find-RhwpId $pane 'PropertyClose'
+    $top, $bottom = $header.Current.BoundingRectangle, $close.Current.BoundingRectangle
+    if (-not $scroll -or $top.IsEmpty -or $bottom.IsEmpty) { throw 'The property header, scrolling form, or footer is missing.' }
+    $available = $bottom.Top - $top.Bottom
+    $bounds = $scroll.Current.BoundingRectangle
+    $paneBounds = $pane.Current.BoundingRectangle
+    if ($bounds.IsEmpty -or $available -le 0) { throw 'The object pane has no usable form bounds.' }
+    $band = [System.Windows.Rect]::new($paneBounds.Left, $top.Bottom, $paneBounds.Width, $available)
+    $visible = [System.Windows.Rect]::Intersect($bounds, $band)
+    if ($visible.IsEmpty -or $visible.Height -lt $available * 0.78) { throw "The visible form is shorter than the header/footer space: $visible / $available." }
+    $upperHit = Find-PaneBandHit $visible @(0.08, 0.16, 0.24)
+    $lowerHit = Find-PaneBandHit $visible @(0.92, 0.84, 0.76)
+    if (-not $upperHit -or -not $lowerHit) { throw "Form hit test failed: visible=$visible, form=$bounds, available=$available, upper=$upperHit, lower=$lowerHit." }
+    $measurement = [ordered]@{ body=$visible.Height; available=$available; upperHit=$upperHit; lowerHit=$lowerHit }
+    $pattern = $null
+    if ($scroll.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable) {
+        $initial = $pattern.Current.VerticalScrollPercent
+        $pattern.SetScrollPercent(-1.0, 100.0)
+        $found = $null
+        $deadline = [DateTime]::UtcNow.AddSeconds(7)
+        do {
+            foreach ($id in $lowerIds) {
+                $field = Find-RhwpId $pane $id
+                if (-not $field -or $field.Current.IsOffscreen) { continue }
+                $region = [System.Windows.Rect]::Intersect($field.Current.BoundingRectangle, $visible)
+                if (-not $region.IsEmpty -and $region.Height -ge 3 -and (Find-PaneBandHit $region @(0.5))) { $found = $id; break }
+            }
+            if ($found -and $pattern.Current.VerticalScrollPercent -ge 97) { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $found -or $pattern.Current.VerticalScrollPercent -lt 97 -or
+            [Math]::Abs($header.Current.BoundingRectangle.Top - $top.Top) -gt 1 -or
+            [Math]::Abs($close.Current.BoundingRectangle.Top - $bottom.Top) -gt 1) {
+            throw 'The lower form field could not be reached while the header and Cancel button stayed fixed.'
+        }
+        $measurement.scrolledTo = $found
+        $measurement.footerRemainedFixed = $true
+        $pattern.SetScrollPercent(-1.0, $initial)
+    } elseif ($bounds.Bottom -gt $bottom.Bottom + 2) { throw 'The long form has no operable vertical scroll provider.' }
+    return $measurement
 }
 
 function Invoke-ObjectPropertyControl($container, [string] $id) {
@@ -337,50 +387,60 @@ try {
     $settingsPrepared = $true
     [IO.File]::WriteAllText($settingsPath, '{"Theme":0,"DefaultAgent":0}')
     $window = Start-Fixture
+    $shapeFailure = $null
     if ($geometryData.drawing) {
-        $result.stage = 'select the drawn rectangle through a physical click'
-        Select-DrawnRectangle $window $geometryData.drawing
-        $result.drawingSelected = $true
-        $w = Open-ObjectContext $result.drawingProbe.screenPoint @('ContextShapeProperties', 'ContextShapeText')
-        Invoke-ObjectPropertyControl $w 'ContextShapeProperties'
-        $pane = Wait-ObjectPane '도형 속성' @('Shape-width', 'Shape-height', 'ShapeSizeProtect')
-        Invoke-ObjectPropertyControl $pane 'PropertyClose'
-        $w = Wait-PropertiesClosed '도형 선택됨'
-        $result.shapeProperties = 'size and placement in the native pane'
-        $outline = $result.drawingProbe.screenPoint
-        Send-DoubleClick $outline.x $outline.y
-        $pane = Wait-ObjectPane '도형 속성' @('Shape-width', 'Shape-height', 'ShapeSizeProtect')
-        Invoke-ObjectPropertyControl $pane 'PropertyClose'
-        $null = Wait-PropertiesClosed '도형 선택됨'
-        $result.shapeOutlineDoubleClick = $true
-        Send-RhwpKeys $app @(0x71)
-        $null = Wait-RhwpState $app 'F2 routes the selected shape to the normal native text editor' {
-            param($w) (Test-RhwpFocus $app 'DirectEditorInput')
-        } 12
-        $result.shapeTextFocus = 'DirectEditorInput'
-        Send-RhwpDigits $app '73'
-        Send-RhwpKeys $app @(0x24)
-        Send-RhwpKeys $app @(0x10, 0x23)
-        [System.Windows.Forms.Clipboard]::SetText('rhwp-shape-' + [Guid]::NewGuid().ToString('N'))
         try {
-            Send-RhwpKeys $app @(0x11, 0x43)
-            $null = Wait-RhwpState $app 'the normal text editor can type, select and copy the shape text' {
-                [System.Windows.Forms.Clipboard]::GetText() -ceq '73'
+            $result.stage = 'select the drawn rectangle through a physical click'
+            Select-DrawnRectangle $window $geometryData.drawing
+            $result.drawingSelected = $true
+            $w = Open-ObjectContext $result.drawingProbe.screenPoint @('ContextShapeProperties', 'ContextShapeText')
+            Invoke-ObjectPropertyControl $w 'ContextShapeProperties'
+            $pane = Wait-ObjectPane '도형 속성' @('Shape-width', 'Shape-height', 'ShapeSizeProtect')
+            Invoke-ObjectPropertyControl $pane 'PropertyClose'
+            $w = Wait-PropertiesClosed '도형 선택됨'
+            $result.shapeProperties = 'size and placement in the native pane'
+            $outline = $result.drawingProbe.screenPoint
+            Send-DoubleClick $outline.x $outline.y
+            $pane = Wait-ObjectPane '도형 속성' @('Shape-width', 'Shape-height', 'ShapeSizeProtect')
+            Invoke-ObjectPropertyControl $pane 'PropertyClose'
+            $null = Wait-PropertiesClosed '도형 선택됨'
+            $result.shapeOutlineDoubleClick = $true
+            $result.stage = 'activate the selected shape with F2 and enter its text'
+            Send-RhwpKeys $app @(0x71)
+            $null = Wait-RhwpState $app 'F2 routes the selected shape to the normal native text editor' {
+                param($w) (Test-RhwpFocus $app 'DirectEditorInput')
             } 12
-            $result.shapeEditedText = '73'
+            $result.shapeTextFocus = 'DirectEditorInput'
+            Send-RhwpDigits $app '73'
+            Send-RhwpKeys $app @(0x24)
+            Send-RhwpKeys $app @(0x10, 0x23)
+            [System.Windows.Forms.Clipboard]::SetText('rhwp-shape-' + [Guid]::NewGuid().ToString('N'))
+            try {
+                Send-RhwpKeys $app @(0x11, 0x43)
+                $null = Wait-RhwpState $app 'the normal text editor can type, select and copy the shape text' {
+                    [System.Windows.Forms.Clipboard]::GetText() -ceq '73'
+                } 12
+                $result.shapeEditedText = '73'
+            }
+            finally { [System.Windows.Forms.Clipboard]::Clear() }
+            if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after editing shape text with F2.' }
+            $window = Start-Fixture
+            $result.stage = 'double-click the interior of an empty shape to start a separate text editing session'
+            Select-DrawnRectangle $window $geometryData.drawing
+            $center = $result.drawingProbe.centerPoint
+            Send-DoubleClick $center.x $center.y
+            $null = Wait-RhwpState $app 'the empty shape interior explicitly creates its editable text box' {
+                (Test-RhwpFocus $app 'DirectEditorInput') -and $app.MainWindowTitle.Contains(' * ')
+            } 12
+            $result.shapeInteriorDoubleClick = 'native text focus and a new text box'
         }
-        finally { [System.Windows.Forms.Clipboard]::Clear() }
-        if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after editing shape text with F2.' }
-        $window = Start-Fixture
-        $result.stage = 'double-click the interior of an empty shape to start a separate text editing session'
-        Select-DrawnRectangle $window $geometryData.drawing
-        $center = $result.drawingProbe.centerPoint
-        Send-DoubleClick $center.x $center.y
-        $null = Wait-RhwpState $app 'the empty shape interior explicitly creates its editable text box' {
-            (Test-RhwpFocus $app 'DirectEditorInput') -and $app.MainWindowTitle.Contains(' * ')
-        } 12
-        $result.shapeInteriorDoubleClick = 'native text focus and a new text box'
-        if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after entering shape text with the mouse.' }
+        catch {
+            $shapeFailure = $_
+            $result.shapeError = $_.Exception.Message
+            $result.shapeFailureStage = $result.stage
+        }
+        # Each scenario uses the on-disk fixture. A shape failure must not hide picture or cell regressions.
+        if (-not (Stop-RhwpProbe $app)) { throw 'The shape probe did not close its disposable document.' }
         $window = Start-Fixture
     }
 
@@ -393,7 +453,7 @@ try {
     Select-ObjectWithDoubleClick $border '표 속성' $tableStatus
     $pane = Wait-ObjectPane '표 속성' $tableControls
     $result.defaultPresentation = 'side'
-    $result.tableBody = Measure-ObjectPaneBody $pane
+    $result.tableBody = Measure-ObjectPaneBody $pane @('TableObjectOuterBottom', 'TableObjectOuterTop')
     $inline = Find-RhwpId $pane 'TableObjectTreatAsCharacter'
     if (-not $inline -or -not $inline.Current.IsEnabled) { throw 'The editable table placement control is missing.' }
     $inlinePattern = $inline.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
@@ -441,7 +501,7 @@ try {
     $result.pictureAfterRestart = 'window'
     Invoke-ObjectPropertyControl $popup 'ObjectPropertiesDock'
     $pane = Wait-ObjectPane '그림 속성' $pictureControls
-    $result.pictureBody = Measure-ObjectPaneBody $pane
+    $result.pictureBody = Measure-ObjectPaneBody $pane @('PictureCaptionText', 'PicturePlacement', 'PictureKeepAspect')
     Assert-PresentationPreference 0
     Invoke-ObjectPropertyControl $pane 'PropertyClose'
     $window = Wait-PropertiesClosed '그림 선택됨'
@@ -494,6 +554,8 @@ try {
     if (-not $result.savedFixtureUnchanged -or $app.MainWindowTitle.Contains(' * ')) {
         throw 'Selection gestures or cancel changed the document.'
     }
+    $result.pictureAndTableInteractionsPassed = $true
+    if ($shapeFailure) { $result.stage = $result.shapeFailureStage; throw $shapeFailure }
     $result.status = 'passed'
 }
 catch {
