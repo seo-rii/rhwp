@@ -30,6 +30,7 @@ public sealed partial class DocumentEditor
         ("서식", "글자 크기 작게", "Ctrl+["),
         ("서식", "문단 양식", "F6"),
         ("서식", "글자 모양", "Alt+L"),
+        ("서식", "문단 모양", "Alt+T"),
         ("입력 및 쪽", "문자표", "Alt+F10"),
         ("입력 및 쪽", "쪽 설정", "F7"),
         ("입력 및 쪽", "쪽 나누기", "Ctrl+Enter"),
