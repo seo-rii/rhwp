@@ -100,6 +100,15 @@ def explicit_range(call, info):
     rejected("staleRevision", lambda: call("pasteTextRange", revision, selection=target, text="x\ny"))
     rejected("invalidArgument", lambda: call("pasteTextRange", latest, selection=selection((999, 1), (999, 1)), text="x\ny"))
     assert info()["revision"] == latest and call("copySelection", latest)["payload"]["plainText"] == "가🌱\n둘\n"
+    remove = {"command": "deleteBodyParagraph", "selection": selection((2, 0), (2, 1))}
+    active = selection((0, 3), (0, 1))
+    call("setSelection", latest, selection=active)
+    removed = call("executeCommand", latest, command=remove)["outcome"]
+    assert removed["documentChanged"] and removed["historyChanged"]
+    call("setSelection", removed["revision"], selection=selection((1, 0), (2, 0)))
+    assert call("copySelection", removed["revision"])["payload"]["plainText"] == "가🌱\n"
+    restored = call("undo", removed["revision"])["outcome"]
+    assert restored["selection"] == active and call("copySelection", restored["revision"])["payload"]["plainText"] == "새😀"
 
 
 def sync_contract(library):

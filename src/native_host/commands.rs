@@ -361,6 +361,10 @@ pub enum NativeEditCommand {
     DeleteForward {},
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
+    /// Remove one complete plain body paragraph. Preserve controls in their owning paragraph.
+    DeleteBodyParagraph {
+        selection: NativeTextSelection,
+    },
     /// Insert a displayed HWP equation at a collapsed body caret. Font size
     /// uses HWPUNIT (100 per point), with a default of 10 points. Color
     /// is a 24-bit COLORREF (0x00BBGGRR), with black as the default.
@@ -591,6 +595,9 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
+            NativeEditCommand::DeleteBodyParagraph { selection } => {
+                self.delete_body_paragraph(expected_revision, &selection)?
+            }
             NativeEditCommand::InsertEquation {
                 script,
                 font_size,
@@ -1344,6 +1351,50 @@ impl NativeEditor {
             Ok(NativeTextSelection {
                 anchor: after.clone(),
                 focus: after,
+            })
+        })
+    }
+
+    fn delete_body_paragraph(
+        &mut self,
+        revision: u64,
+        selection: &NativeTextSelection,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        Self::validate_selection(self.session().document(), selection)?;
+        let (start, end) = selection.ordered();
+        if start.section != end.section
+            || start.paragraph != end.paragraph
+            || !start.cell_path.is_empty()
+            || !end.cell_path.is_empty()
+            || start.scalar_offset != 0
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete body paragraph".into(),
+            ));
+        }
+        let s = start.section as usize;
+        let p = start.paragraph as usize;
+        let paragraphs = &self.session().document().document().sections[s].paragraphs;
+        let item = &paragraphs[p];
+        if end.scalar_offset as usize != item.text.chars().count() || paragraphs.len() <= 1 {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete paragraph in a section with at least two paragraphs".into(),
+            ));
+        }
+        // A section definition, table, footnote or header/footer belongs to its paragraph.
+        // The scalar replacement adapter checks inline controls and preserves their structures.
+        if !item.controls.is_empty() {
+            return self.replace_range(revision, selection, "");
+        }
+        let survivor = p.min(paragraphs.len() - 2);
+        let mut caret = start.clone();
+        caret.paragraph = survivor as u32;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            core.delete_paragraph_native(s, p)?;
+            Ok(NativeTextSelection {
+                anchor: caret.clone(),
+                focus: caret,
             })
         })
     }
