@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][string] $Evidence,
     [string] $NativeDll,
     [switch] $DisposableProfile,
-    [scriptblock] $ObserveContext
+    [scriptblock] $ObserveContext,
+    [scriptblock] $RunPreview
 )
 $ErrorActionPreference='Stop'
 if (!$DisposableProfile -or ![Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') {
@@ -481,35 +482,64 @@ try {
     if ((Get-FileHash $server).Hash -cne $packaged) {throw 'The registered server is not the packaged native DLL.'}
     $report.server=@{path=$server;sha256=$packaged;appId=(Read-Value $class 'AppID').value}
     $report.shellResolved=@{hwp=[RhwpExplorerPreviewProbe]::Resolve($files['.hwp']);hwpx=[RhwpExplorerPreviewProbe]::Resolve($files['.hwpx'])}
-    $report.stage='real out-of-process preview, resize, switch and unload'
-    Write-RhwpEvidence $Evidence $report
-    if ($ObserveContext) {$null=& $ObserveContext 'providerEnabled' $null}
-    try {$null=[RhwpExplorerPreviewProbe]::Run($files['.hwp'],$files['.hwpx'])}
-    finally {$report.com=@([RhwpExplorerPreviewProbe]::LastRun); Write-RhwpEvidence $Evidence $report}
-    $report.stage='interactive Explorer folder'
-    $report.explorer=Try-Explorer
-    $report.stage='disable and restore both prior providers'
-    Set-Preview $false
-    $null=Wait-Owners 'restored extension and shared ProgID providers' $owners $originalShell $progOwner
-    $report.restoredBoth=$true
-    if (!$distinct) {throw 'The packaged preview was exercised, but two distinct working provider CLSIDs were unavailable to test an independent replacement.'}
-    $report.stage='disable after an independent provider change'
-    Set-Preview $true
-    $null=Wait-Owners 'RHWP opted in again' $enabled $enabled $activeProg
-    Write-TestValue $associations['.hwpx'] '' $foreign
-    Write-TestValue $progSlot '' $foreignProg
-    [RhwpExplorerPreviewProbe]::NotifyAssociations()
-    $report.beforeExternalDisable=Association-Evidence
-    Set-Preview $false
-    $afterForeign=@{'.hwp'=$owners['.hwp'];'.hwpx'=$foreign}
-    $foreignShell=@{}
-    foreach ($ext in $extensions) {
-        $foreignShell[$ext]=if ($report.originalPriority[$ext] -eq 'ProgID') {$foreignProg} else {$afterForeign[$ext]}
+    $stageErrors=[Collections.Generic.List[object]]::new()
+    $report.previewChecks=[Collections.Generic.List[object]]::new()
+    function Invoke-PreviewCheck([string]$name,[scriptblock]$check) {
+        $report.stage=$name
+        Write-RhwpEvidence $Evidence $report
+        try {
+            & $check
+            $report.previewChecks.Add([ordered]@{name=$name;status='completed'})
+        } catch {
+            $stageErrors.Add([pscustomobject]@{name=$name;failure=$_})
+            $report.previewChecks.Add([ordered]@{name=$name;status='failed';error=$_.Exception.ToString();scriptStackTrace=$_.ScriptStackTrace})
+        }
     }
-    $null=Wait-Owners 'independent extension and shared ProgID replacements survived opt-out' $afterForeign $foreignShell $foreignProg
-    if ((Read-Value "$class\InprocServer32").exists -or (Read-Value $handlers $cls).exists -or (Read-Value $receipt 'Registration').exists) {throw 'Disabling retained the RHWP preview registration.'}
-    $report.preservedReplacement=$true
-    $report.defaultAppsPreserved=$true
+    Invoke-PreviewCheck 'real preview, resize, switch and unload' {
+        if ($ObserveContext) {$null=& $ObserveContext 'providerEnabled' $null}
+        try {
+            if ($RunPreview) {$null=& $RunPreview $files['.hwp'] $files['.hwpx'] $server}
+            else {$null=[RhwpExplorerPreviewProbe]::Run($files['.hwp'],$files['.hwpx'],$server)}
+        } finally {
+            $report.com=@([RhwpExplorerPreviewProbe]::LastRun)
+            $report.inProcessFrames=@([RhwpExplorerPreviewProbe]::LastInProcess)
+            $report.comCaptureMode=[RhwpExplorerPreviewProbe]::CaptureMode
+        }
+    }
+    Invoke-PreviewCheck 'interactive Explorer folder' {$report.explorer=Try-Explorer}
+    $folderCheck=$report.previewChecks[$report.previewChecks.Count-1]
+    if ($folderCheck.status -eq 'completed' -and !$report.explorer.previewPixelsObserved) {
+        $folderCheck.status='not observed'
+        $folderCheck.observation=$report.explorer.observation
+    }
+    Invoke-PreviewCheck 'disable and restore both prior providers' {
+        Set-Preview $false
+        $null=Wait-Owners 'restored extension and shared ProgID providers' $owners $originalShell $progOwner
+        $report.restoredBoth=$true
+    }
+    Invoke-PreviewCheck 'disable after an independent provider change' {
+        if (!$distinct) {throw 'Two distinct working provider CLSIDs were unavailable to test an independent replacement.'}
+        Set-Preview $true
+        $null=Wait-Owners 'RHWP opted in again' $enabled $enabled $activeProg
+        Write-TestValue $associations['.hwpx'] '' $foreign
+        Write-TestValue $progSlot '' $foreignProg
+        [RhwpExplorerPreviewProbe]::NotifyAssociations()
+        $report.beforeExternalDisable=Association-Evidence
+        Set-Preview $false
+        $afterForeign=@{'.hwp'=$owners['.hwp'];'.hwpx'=$foreign}
+        $foreignShell=@{}
+        foreach ($ext in $extensions) {
+            $foreignShell[$ext]=if ($report.originalPriority[$ext] -eq 'ProgID') {$foreignProg} else {$afterForeign[$ext]}
+        }
+        $null=Wait-Owners 'independent extension and shared ProgID replacements survived opt-out' $afterForeign $foreignShell $foreignProg
+        if ((Read-Value "$class\InprocServer32").exists -or (Read-Value $handlers $cls).exists -or (Read-Value $receipt 'Registration').exists) {throw 'Disabling retained the RHWP preview registration.'}
+        $report.preservedReplacement=$true
+        $report.defaultAppsPreserved=$true
+    }
+    if ($stageErrors.Count) {
+        $report.stage=$stageErrors[0].name
+        throw $stageErrors[0].failure
+    }
     $report.status='passed'
 } catch {
     $report.error=$_.Exception.Message

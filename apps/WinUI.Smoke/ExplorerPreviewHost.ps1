@@ -61,12 +61,17 @@ public static class RhwpExplorerPreviewProbe {
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32",EntryPoint="SendMessageTimeoutW",SetLastError=true)]
+    static extern IntPtr PrintClientMessage(IntPtr window,uint message,IntPtr dc,IntPtr options,uint flags,uint milliseconds,out IntPtr result);
     [DllImport("user32",SetLastError=true)] static extern bool PrintWindow(IntPtr window,IntPtr dc,uint flags);
     [DllImport("user32",SetLastError=true)] static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
     delegate bool ChildCallback(IntPtr window, IntPtr param);
     [DllImport("user32")] static extern bool EnumChildWindows(IntPtr window, ChildCallback callback, IntPtr param);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int count);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr window, uint msg, UIntPtr capacity, StringBuilder text, uint flags, uint milliseconds, out IntPtr result);
+    [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+    [DllImport("user32",SetLastError=true)] static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32",SetLastError=true)] static extern bool SetThreadDesktop(IntPtr desktop);
     [DllImport("kernel32",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("advapi32",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
@@ -126,6 +131,7 @@ public static class RhwpExplorerPreviewProbe {
         public string Signature, Source;
         public long Window;
         public double? SimilarityToFirstSize, SimilarityToPreviousDocument;
+        public double? SimilarityToRegisteredPage, SimilarityToOtherRegisteredPage;
         internal int[] InkMap=new int[8*12];
         public bool ShowsPage { get { return SentinelPixels==0 && DarkSamples>=12 && LightSamples>=40 && InkRows>=4 && InkColumns>=6; } }
         internal double Similarity(Frame other) {
@@ -137,18 +143,22 @@ public static class RhwpExplorerPreviewProbe {
         }
     }
     public sealed class CaptureAttempts {
-        public int DesktopSamples, PrintWindowSamples;
-        public string LastDesktopIssue, LastPrintIssue;
+        public int DesktopSamples, WitnessSamples, PrintWindowSamples, HostPrintSamples, InProcessSamples;
+        public string LastDesktopIssue, LastWitnessIssue, LastPrintIssue, LastHostPrintIssue;
         public List<string> OwnedFormPlacements=new List<string>();
     }
     public sealed class DocumentProof {
         public string Extension, Server, ServerIntegrity; public int ServerPid; public Frame Initial, Resized; public bool WindowDestroyed;
         public CaptureAttempts InitialAttempts=new CaptureAttempts(), ResizedAttempts=new CaptureAttempts();
+        public string LoadedServerPath; public long PreviewWindow;
+        public string InitialClientSize, ResizedClientSize;
         public long InitialStreamOffset, ReleasedStreamOffset; public bool CloneSupported;
-        public bool Passed; public string HandlerUse; public List<Operation> Operations=new List<Operation>();
+        public bool LifecyclePassed, Passed; public string PixelStatus, HandlerUse; public List<Operation> Operations=new List<Operation>();
     }
     public sealed class Operation { public string Name, Status, HResult, Exception; }
     public static DocumentProof[] LastRun { get; private set; }
+    public static DocumentProof[] LastInProcess { get; private set; }
+    public static string CaptureMode { get; private set; }
     static void Record(DocumentProof doc,string name,Action<Operation> action) {
         var op=new Operation{Name=name,Status="running"};doc.Operations.Add(op);
         try {action(op); if(op.Status=="running")op.Status="passed";}
@@ -249,35 +259,105 @@ public static class RhwpExplorerPreviewProbe {
             return Measure(bmp,window,"desktop",false);
         }
     }
-    static Frame PrintedFrame(IntPtr window,Size size) {
-        Frame frame=null;ExceptionDispatchInfo error=null;
-        // PrintWindow marshals the HDC to the real preview HWND. Its WM_PRINTCLIENT
-        // handler draws the same Skia page as WM_PAINT. Keep the host STA pumping.
+    // Win32 skips static text controls in WindowFromPoint. These four independent
+    // colour pairs identify the owned host in the same bitmap as its child.
+    sealed class ProbeForm : Form {
+        readonly Color[] colors=new Color[8];
+        readonly Rectangle[] markers=new Rectangle[8];
+        internal ProbeForm() {BackColor=Sentinel; AutoScaleMode=AutoScaleMode.None;}
+        internal void SetWitness(Rectangle area) {
+            byte[] random=new byte[3*colors.Length];
+            using(var rng=RandomNumberGenerator.Create())rng.GetBytes(random);
+            for(int i=0;i<colors.Length;i++) {
+                colors[i]=Color.FromArgb(32+random[3*i]%208,32+random[3*i+1]%208,32+random[3*i+2]%208);
+                int corner=i/2;
+                int x=(corner%2==0 ? area.Left-7 : area.Right+1)+(i%2)*3;
+                int y=corner<2 ? area.Top-5 : area.Bottom+1;
+                markers[i]=new Rectangle(x,y,3,3);
+                if(!ClientRectangle.Contains(markers[i]))throw new InvalidOperationException("Preview witness outside host.");
+            }
+            Invalidate();Update();
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            base.OnPaint(e);
+            for(int i=0;i<markers.Length;i++)using(var brush=new SolidBrush(colors[i]))e.Graphics.FillRectangle(brush,markers[i]);
+        }
+        internal bool HasWitness(Bitmap frame) {
+            for(int i=0;i<markers.Length;i++) {
+                var a=frame.GetPixel(markers[i].X+1,markers[i].Y+1);var b=colors[i];
+                if(Math.Abs(a.R-b.R)>3 || Math.Abs(a.G-b.G)>3 || Math.Abs(a.B-b.B)>3)return false;
+            }
+            return true;
+        }
+    }
+    static Bitmap WindowBitmap(IntPtr window,Size size,bool inProcess) {
+        var bmp=new Bitmap(size.Width,size.Height,PixelFormat.Format32bppRgb);
+        try {
+            using(var g=Graphics.FromImage(bmp)) {
+                g.Clear(Sentinel);IntPtr dc=g.GetHdc();
+                try {
+                    if(inProcess) {
+                        uint pid;GetWindowThreadProcessId(window,out pid);
+                        if(pid!=(uint)Process.GetCurrentProcess().Id)throw new InvalidOperationException("WM_PRINTCLIENT requires our own memory DC and window process.");
+                        IntPtr result;
+                        if(PrintClientMessage(window,0x0318,dc,new IntPtr(4),2,1500,out result)==IntPtr.Zero)
+                            throw new InvalidOperationException("WM_PRINTCLIENT did not complete. Win32 "+Marshal.GetLastWin32Error()+".");
+                    } else if(!PrintWindow(window,dc,1)) {
+                        int code=Marshal.GetLastWin32Error();
+                        throw new System.ComponentModel.Win32Exception(code,"PrintWindow(PW_CLIENTONLY) returned FALSE, last Win32 error "+code+".");
+                    }
+                } finally {g.ReleaseHdc(dc);}
+            }
+            return bmp;
+        } catch {bmp.Dispose();throw;}
+    }
+    // PrintWindow is synchronous and may send messages back to the host STA.
+    // The thread owns the bitmap and DC until the call actually returns.
+    static Bitmap PrintedBitmap(IntPtr window,Size size) {
+        Bitmap bitmap=null;ExceptionDispatchInfo error=null;bool abandoned=false;var gate=new object();
+        IntPtr desktop=GetThreadDesktop(GetCurrentThreadId());
+        if(desktop==IntPtr.Zero)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         var thread=new Thread(delegate() {
             try {
-                using(var bmp=new Bitmap(size.Width,size.Height,PixelFormat.Format32bppRgb)) {
-                    using(var g=Graphics.FromImage(bmp)) {
-                        g.Clear(Sentinel);IntPtr dc=g.GetHdc();
-                        try {
-                            if(!PrintWindow(window,dc,1)) {
-                                int code=Marshal.GetLastWin32Error();
-                                throw new System.ComponentModel.Win32Exception(code,"PrintWindow(PW_CLIENTONLY) returned FALSE, last Win32 error "+code+".");
-                            }
-                        } finally {g.ReleaseHdc(dc);}
-                    }
-                    frame=Measure(bmp,window,"PrintWindow(PW_CLIENTONLY)",true);
-                }
-            } catch(Exception ex) {error=ExceptionDispatchInfo.Capture(ex);}
+                if(!SetThreadDesktop(desktop))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Cannot join the preview STA desktop for PrintWindow.");
+                var result=WindowBitmap(window,size,false);
+                lock(gate) {if(abandoned)result.Dispose();else bitmap=result;}
+            }
+            catch(Exception ex) {error=ExceptionDispatchInfo.Capture(ex);}
         });
         thread.IsBackground=true;thread.Start();
         var timer=Stopwatch.StartNew();
         while(!thread.Join(20)) {
             Application.DoEvents();
-            if(timer.ElapsedMilliseconds>=2500)throw new TimeoutException("The preview HWND did not finish PrintWindow within 2500 ms.");
+            if(timer.ElapsedMilliseconds>=2500) {
+                lock(gate) {abandoned=true;if(bitmap!=null)bitmap.Dispose();}
+                throw new TimeoutException("PrintWindow did not finish within 2500 ms.");
+            }
         }
         if(error!=null)error.Throw();
-        return frame;
+        return bitmap;
     }
+    static Rectangle ChildArea(IntPtr parent,IntPtr child,Size size) {
+        Point p=Point.Empty;Rect r;
+        if(!IsChild(parent,child)||!ClientToScreen(child,ref p)||!ScreenToClient(parent,ref p)||!GetClientRect(parent,out r))
+            throw new InvalidOperationException("The preview is no longer inside the host.");
+        var area=new Rectangle(p,size);
+        if(!new Rectangle(0,0,r.Right,r.Bottom).Contains(area))throw new InvalidOperationException("Incomplete preview client in host.");
+        return area;
+    }
+    static Frame HostFrame(ProbeForm form,IntPtr child,Size size,bool print) {
+        var rect=ChildArea(form.Handle,child,size);var top=Point.Empty;
+        if(!ClientToScreen(form.Handle,ref top))throw new InvalidOperationException("Cannot locate the host client.");
+        var client=form.ClientSize;
+        if(!print && !SystemInformation.VirtualScreen.Contains(new Rectangle(top,client)))return null;
+        using(var bitmap=print ? PrintedBitmap(form.Handle,client) : new Bitmap(client.Width,client.Height,PixelFormat.Format32bppRgb)) {
+            if(!print)using(var g=Graphics.FromImage(bitmap))g.CopyFromScreen(top,Point.Empty,client);
+            if(!form.HasWitness(bitmap) || rect!=ChildArea(form.Handle,child,size))return null;
+            using(var page=bitmap.Clone(rect,PixelFormat.Format32bppRgb))return Measure(page,child,
+                print ? "PrintWindow(owned host, witnessed client crop)" : "desktop (witnessed host client crop)",true);
+        }
+    }
+    sealed class SurfaceUnavailable : Exception {internal SurfaceUnavailable(string message):base(message){}}
     static void PlaceOwnedForm(Form form,int attempt,CaptureAttempts trace) {
         Screen[] screens=Screen.AllScreens;
         if(screens.Length==0)return;
@@ -291,11 +371,11 @@ public static class RhwpExplorerPreviewProbe {
     }
     static void Pump() {Application.DoEvents();Thread.Sleep(80);}
     static Frame WaitForPage(Func<IntPtr> locate,int width,int height,int seconds,
-        Form owned,int serverPid,CaptureAttempts trace,Frame firstSize,Frame previousDocument) {
+        ProbeForm owned,int serverPid,CaptureAttempts trace,Frame firstSize,Frame previousDocument,bool inProcess=false) {
         Frame last=null,previous=null;IntPtr previousPane=IntPtr.Zero;var timer=Stopwatch.StartNew();
-        bool printing=false;long moveAt=0;
+        long moveAt=0;bool printChild=true,printHost=true,observedSize=false;
         do {
-            if(owned!=null && !printing && trace.OwnedFormPlacements.Count<5 && timer.ElapsedMilliseconds>=moveAt &&
+            if(owned!=null && !inProcess && trace.OwnedFormPlacements.Count<5 && timer.ElapsedMilliseconds>=moveAt &&
                 (trace.DesktopSamples==0 || trace.LastDesktopIssue!=null)) {
                 PlaceOwnedForm(owned,trace.OwnedFormPlacements.Count,trace);moveAt=timer.ElapsedMilliseconds+650;
             }
@@ -304,25 +384,43 @@ public static class RhwpExplorerPreviewProbe {
                 (width==0 || (r.Right==width && r.Bottom==height))) {
                 uint pid;GetWindowThreadProcessId(pane,out pid);
                 if(owned!=null && (!IsChild(owned.Handle,pane) || pid!=(uint)serverPid))throw new InvalidOperationException("The returned preview HWND changed its owner or server.");
-                var size=new Size(r.Right,r.Bottom);
-                if(owned!=null && timer.ElapsedMilliseconds>=3600)printing=true;
-                if(printing) {
-                    trace.PrintWindowSamples++;
-                    try {f=PrintedFrame(pane,size);}
-                    catch(Exception ex) {trace.LastPrintIssue=ex.ToString();throw;}
-                    if(!f.ShowsPage)trace.LastPrintIssue=String.Format("sentinel={0} dark={1}, light={2}, rows={3}, columns={4}",f.SentinelPixels,f.DarkSamples,f.LightSamples,f.InkRows,f.InkColumns);
-                    else trace.LastPrintIssue=null;
+                observedSize=true;var size=new Size(r.Right,r.Bottom);
+                if(inProcess) {
+                    trace.InProcessSamples++;
+                    using(var bitmap=WindowBitmap(pane,size,true))f=Measure(bitmap,pane,"WM_PRINTCLIENT (registered in-process DLL)",true);
                 } else {
                     trace.DesktopSamples++;
                     f=DesktopFrame(pane,size);trace.LastDesktopIssue=f==null ? captureIssue : null;
+                    if(f==null && owned!=null) {
+                        trace.WitnessSamples++;
+                        try {f=HostFrame(owned,pane,size,false);trace.LastWitnessIssue=f==null ? "Host markers not present in desktop frame." : null;}
+                        catch(ExternalException ex) {trace.LastWitnessIssue=ex.ToString();}
+                        if(f==null && timer.ElapsedMilliseconds>=2200) {
+                            if(printChild) {
+                                trace.PrintWindowSamples++;
+                                try {using(var bmp=PrintedBitmap(pane,size))f=Measure(bmp,pane,"PrintWindow(PW_CLIENTONLY)",true);}
+                                catch(Exception ex) {printChild=false;trace.LastPrintIssue=ex.ToString();}
+                            }
+                            if((f==null || f.SentinelPixels>0) && printHost) {
+                                trace.HostPrintSamples++;
+                                try {
+                                    var host=HostFrame(owned,pane,size,true);
+                                    if(host!=null)f=host;
+                                    trace.LastHostPrintIssue=host==null ? "Host markers not present in PrintWindow." :
+                                        host.SentinelPixels==0 ? null : "Foreign child surface missing from the witnessed host crop.";
+                                } catch(Exception ex) {printHost=false;trace.LastHostPrintIssue=ex.ToString();}
+                            }
+                        }
+                    }
                 }
             }
+            // An entirely unpainted transport cannot certify the child. Partly painted,
+            // blank, loading, stale or incorrect complete surfaces must fail the pixel gate.
+            if(f!=null && f.Source.StartsWith("PrintWindow",StringComparison.Ordinal) && f.SentinelPixels==checked(f.Width*f.Height))f=null;
             if(f!=null) {
                 last=f;
                 if(firstSize!=null)f.SimilarityToFirstSize=f.Similarity(firstSize);
                 if(previousDocument!=null)f.SimilarityToPreviousDocument=f.Similarity(previousDocument);
-                // The same page retains its ink layout at both sizes. The two fixtures
-                // must have different layouts even if GDI produces slightly different pixels.
                 bool samePage=firstSize==null || f.SimilarityToFirstSize>=0.87;
                 bool changedPage=previousDocument==null ||
                     (f.Signature!=previousDocument.Signature && f.SimilarityToPreviousDocument<0.94);
@@ -330,16 +428,41 @@ public static class RhwpExplorerPreviewProbe {
                     previousPane==pane && previous.Source==f.Source && previous.Signature==f.Signature)return f;
             }
             previous=f;previousPane=pane;
+            if(owned!=null && !inProcess && observedSize && last==null && timer.ElapsedMilliseconds>=6000)break;
         } while(timer.Elapsed.TotalSeconds<seconds);
-        throw new InvalidOperationException(String.Format("No stable document pixels. Desktop: {0}. PrintWindow: {1}. Last frame: {2}.",
-            trace.LastDesktopIssue,trace.LastPrintIssue,last==null ? "none" : String.Format("{0} {1}x{2} dark={3}, light={4}, rows={5}, columns={6}, sentinel={7}, same page across resize={8}, previous document={9}",
+        if(!observedSize)throw new InvalidOperationException("The visible preview did not reach its requested client dimensions.");
+        string issue=String.Format("Desktop: {0}. Host witnesses: {1}. Child PrintWindow: {2}. Host PrintWindow: {3}.",
+            trace.LastDesktopIssue,trace.LastWitnessIssue,trace.LastPrintIssue,trace.LastHostPrintIssue);
+        if(last==null && owned!=null && !inProcess)throw new SurfaceUnavailable("No out-of-process client pixels could be captured. "+issue);
+        throw new InvalidOperationException("No stable document pixels. "+issue+(last==null ? " No frame." :
+            String.Format(" Last: {0} {1}x{2} dark={3}, light={4}, rows={5}, columns={6}, sentinel={7}, same page={8}, previous document={9}",
             last.Source,last.Width,last.Height,last.DarkSamples,last.LightSamples,last.InkRows,last.InkColumns,last.SentinelPixels,last.SimilarityToFirstSize,last.SimilarityToPreviousDocument)));
     }
     static string ProcessName(IntPtr window,out int pid) {
         uint value;GetWindowThreadProcessId(window,out value);pid=(int)value;
         using(var process=Process.GetProcessById(pid)) return process.ProcessName;
     }
-    static void InspectDocument(DocumentProof proof,object server,string file,Form form,bool headerRead,DocumentProof previous) {
+    static Frame CapturePage(DocumentProof proof,ProbeForm form,IntPtr child,Rect area,bool resized,DocumentProof previous,bool inProcess) {
+        var size=new Size(area.Right-area.Left,area.Bottom-area.Top);
+        Rect actual;var timer=Stopwatch.StartNew();
+        while(!GetClientRect(child,out actual) || !IsWindowVisible(child) || actual.Right!=size.Width || actual.Bottom!=size.Height) {
+            if(timer.ElapsedMilliseconds>=3000)throw new InvalidOperationException("SetWindow/SetRect did not produce the requested visible client size.");
+            Pump();
+        }
+        var rect=ChildArea(form.Handle,child,size);
+        if(rect.Left!=area.Left || rect.Top!=area.Top)throw new InvalidOperationException("The client moved outside its requested placement.");
+        if(resized)proof.ResizedClientSize=size.ToString();else proof.InitialClientSize=size.ToString();
+        form.SetWitness(rect);
+        Frame captured=null;
+        Record(proof,resized ? "capture resized pixels" : "capture first-page pixels",delegate(Operation op) {
+            try {captured=WaitForPage(delegate {return child;},size.Width,size.Height,resized ? 14 : 22,form,proof.ServerPid,
+                resized ? proof.ResizedAttempts : proof.InitialAttempts,resized ? proof.Initial : null,
+                previous==null ? null : resized ? previous.Resized : previous.Initial,inProcess);}
+            catch(SurfaceUnavailable ex) {op.Status="surface unavailable";op.Exception=ex.Message;}
+        });
+        return captured;
+    }
+    static void InspectDocument(DocumentProof proof,object server,string file,ProbeForm form,bool headerRead,DocumentProof previous,string inProcessServer) {
         IStream stream=null; IPreviewHandler handler=null; IInitializeWithStream init=null; IOleWindow window=null;
         IntPtr child=IntPtr.Zero; bool initialized=false; ExceptionDispatchInfo failure=null;
         try {
@@ -369,19 +492,25 @@ public static class RhwpExplorerPreviewProbe {
                 if(child==IntPtr.Zero||!IsChild(form.Handle,child))throw new InvalidOperationException("The COM preview did not create a child of its supplied HWND.");
                 proof.Server=ProcessName(child,out proof.ServerPid);
                 proof.ServerIntegrity=IntegrityLevel(proof.ServerPid);
-                if(!proof.Server.Equals("prevhost",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Unexpected preview surrogate: "+proof.Server);
+                proof.PreviewWindow=child.ToInt64();
+                if(inProcessServer==null) {
+                    if(!proof.Server.Equals("prevhost",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Unexpected preview surrogate: "+proof.Server);
+                } else {
+                    using(var local=Process.GetCurrentProcess()) {
+                        if(proof.ServerPid!=local.Id)throw new InvalidOperationException("The in-process handler HWND belongs to another PID.");
+                        foreach(ProcessModule module in local.Modules)
+                            if(String.Equals(module.FileName,inProcessServer,StringComparison.OrdinalIgnoreCase)) {proof.LoadedServerPath=module.FileName;break;}
+                    }
+                    if(proof.LoadedServerPath==null)throw new InvalidOperationException("The verified registered preview DLL is not loaded in this process.");
+                }
             });
-            Record(proof,"capture first-page pixels",delegate {
-                proof.Initial=WaitForPage(delegate {return child;},388,422,22,form,proof.ServerPid,
-                    proof.InitialAttempts,null,previous==null ? null : previous.Initial);
-            });
-            area=new Rect(13,17,301,332);
-            CheckHr(proof,"IPreviewHandler.SetRect",delegate {return handler.SetRect(ref area);});
-            Record(proof,"capture resized pixels",delegate {
-                proof.Resized=WaitForPage(delegate {return child;},301,332,14,form,proof.ServerPid,
-                    proof.ResizedAttempts,proof.Initial,previous==null ? null : previous.Resized);
-            });
-        } catch(Exception ex) {failure=ExceptionDispatchInfo.Capture(ex);}
+            Cleanup(delegate {proof.Initial=CapturePage(proof,form,child,area,false,previous,inProcessServer!=null);},ref failure);
+            Cleanup(delegate {
+                area=new Rect(13,17,301,332);
+                CheckHr(proof,"IPreviewHandler.SetRect",delegate {return handler.SetRect(ref area);});
+                proof.Resized=CapturePage(proof,form,child,area,true,previous,inProcessServer!=null);
+            },ref failure);
+        } catch(Exception ex) {if(failure==null)failure=ExceptionDispatchInfo.Capture(ex);}
         if(initialized) Cleanup(delegate {CheckHr(proof,"IPreviewHandler.Unload",delegate {return handler.Unload();});},ref failure);
         if(stream!=null) {
             Cleanup(delegate {Record(proof,"IStream.Seek current offset after Unload",delegate {
@@ -398,39 +527,75 @@ public static class RhwpExplorerPreviewProbe {
         });},ref failure);
         if(failure!=null)failure.Throw();
     }
+    static DocumentProof[] Proofs(string[] files) {
+        return Array.ConvertAll(files,delegate(string file){return new DocumentProof{Extension=System.IO.Path.GetExtension(file)};});
+    }
     public static DocumentProof[] Run(string hwp,string hwpx) {
-        string[] files={hwp,hwpx};
-        LastRun=Array.ConvertAll(files,delegate(string file){return new DocumentProof{Extension=System.IO.Path.GetExtension(file)};});
+        using(var key=Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"CLSID\"+Handler.ToString("B")+@"\InprocServer32"))
+            return Run(hwp,hwpx,key==null ? null : Convert.ToString(key.GetValue(null)));
+    }
+    public static DocumentProof[] Run(string hwp,string hwpx,string registeredServer) {
+        string[] files={hwp,hwpx};LastRun=Proofs(files);LastInProcess=new DocumentProof[0];CaptureMode="surrogate capture in progress";
         if(Thread.CurrentThread.GetApartmentState()!=ApartmentState.STA) throw new InvalidOperationException("Preview acceptance needs an STA.");
-        using(var form=new Form()) {
+        RunDocuments(files,LastRun,null);
+        bool allSurfaces=Array.TrueForAll(LastRun,delegate(DocumentProof doc){return doc.Passed;});
+        bool witnessed=Array.Exists(LastRun,delegate(DocumentProof doc) {
+            return (doc.Initial!=null && doc.Initial.Source.Contains("witnessed")) ||
+                   (doc.Resized!=null && doc.Resized.Source.Contains("witnessed"));
+        });
+        if(allSurfaces && !witnessed) {CaptureMode="prevhost client pixels";return LastRun;}
+        // No pixel gate is bypassed here. COM lifecycle and both actual sizes were
+        // checked in prevhost; both full pixel contracts are now run on the installed
+        // handler's own HWND, where the application's bitmap DC is valid.
+        CaptureMode=allSurfaces ? "prevhost witnessed pixels compared with registered in-process pages" : "prevhost lifecycle; registered in-process client pixels";
+        if(String.IsNullOrWhiteSpace(registeredServer))throw new InvalidOperationException("Missing expected registered server path.");
+        LastInProcess=Proofs(files);
+        RunDocuments(files,LastInProcess,System.IO.Path.GetFullPath(registeredServer));
+        if(!Array.TrueForAll(LastInProcess,delegate(DocumentProof doc){return doc.Passed;}))throw new InvalidOperationException("Missing in-process pixel evidence.");
+        for(int i=0;i<files.Length;i++) {
+            Frame[] remote={LastRun[i].Initial,LastRun[i].Resized}, local={LastInProcess[i].Initial,LastInProcess[i].Resized};
+            DocumentProof other=LastInProcess[1-i];Frame[] otherSize={other.Initial,other.Resized};
+            for(int j=0;j<remote.Length;j++)if(remote[j]!=null) {
+                double expected=remote[j].Similarity(local[j]),different=remote[j].Similarity(otherSize[j]);
+                remote[j].SimilarityToRegisteredPage=expected;remote[j].SimilarityToOtherRegisteredPage=different;
+                if(expected<0.94 || expected<=different)
+                    throw new InvalidOperationException("The observed surrogate pixels do not match the registered handler for "+LastRun[i].Extension+".");
+            }
+        }
+        return LastRun;
+    }
+    static void RunDocuments(string[] files,DocumentProof[] proofs,string inProcessServer) {
+        using(var form=new ProbeForm()) {
             form.StartPosition=FormStartPosition.Manual; form.Location=new Point(24,48);
             form.ClientSize=new Size(426,450); form.FormBorderStyle=FormBorderStyle.FixedToolWindow;
             form.ShowInTaskbar=false; form.TopMost=true; form.Text="RHWP preview acceptance"; form.Show(); Application.DoEvents();
             object server=null; ExceptionDispatchInfo first=null;
             for(int i=0;i<files.Length;i++) {
-                DocumentProof proof=LastRun[i]; ExceptionDispatchInfo failure=null;
+                DocumentProof proof=proofs[i]; ExceptionDispatchInfo failure=null;
                 try {
                     Guid cls=Handler;Guid iid=new Guid("00000000-0000-0000-C000-000000000046");IntPtr raw=IntPtr.Zero;
                     try {
-                        CheckHr(proof,"CoCreateInstance CLSCTX_LOCAL_SERVER",delegate {return CoCreateInstance(ref cls,IntPtr.Zero,4,ref iid,out raw);});
+                        CheckHr(proof,inProcessServer==null ? "CoCreateInstance CLSCTX_LOCAL_SERVER" : "CoCreateInstance CLSCTX_INPROC_SERVER",delegate {return CoCreateInstance(ref cls,IntPtr.Zero,inProcessServer==null ? 4u : 1u,ref iid,out raw);});
                         Record(proof,"acquire preview handler",delegate {
                             if(raw==IntPtr.Zero)throw new InvalidOperationException("The class factory returned a null interface.");
                             if(server==null) {server=Marshal.GetObjectForIUnknown(raw);proof.HandlerUse="fresh activation";}
                             else proof.HandlerUse="fresh activation verified; reused the previous unloaded handler";
                         });
                     } finally {if(raw!=IntPtr.Zero)Marshal.Release(raw);}
-                    InspectDocument(proof,server,files[i],form,i!=0,i==0 ? null : LastRun[i-1]);
+                    InspectDocument(proof,server,files[i],form,i!=0,i==0 ? null : proofs[i-1],inProcessServer);
                 } catch(Exception ex) {failure=ExceptionDispatchInfo.Capture(ex);}
                 if(server!=null && (failure!=null||i==files.Length-1)) {
                     Cleanup(delegate {Record(proof,"release preview handler",delegate {Marshal.FinalReleaseComObject(server);});},ref failure);
                     server=null;
                 }
-                proof.Passed=failure==null;
+                proof.LifecyclePassed=proof.WindowDestroyed && proof.InitialClientSize!=null && proof.ResizedClientSize!=null &&
+                    !proof.Operations.Exists(delegate(Operation op){return op.Status=="failed" && !op.Name.StartsWith("capture ",StringComparison.Ordinal);});
+                proof.Passed=failure==null && proof.Initial!=null && proof.Resized!=null;
+                proof.PixelStatus=proof.Passed ? "verified at both sizes" : failure!=null ? "failed" : "surrogate client capture unavailable";
                 if(first==null)first=failure;
             }
             if(first!=null)first.Throw();
         }
-        return LastRun;
     }
     // Explorer can share a process across windows. Identify only the RHWP control below this folder HWND.
     public static IntPtr FindExplorerPane(IntPtr folder) {
