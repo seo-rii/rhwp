@@ -38,18 +38,25 @@ internal sealed partial class NativeWorkerDispatcher
     private (DocumentTarget Target, byte[]? Bytes)? newDocumentBaseline;
 
     public Task<bool> IsBlankNewDocumentAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        Dispatch(token =>
-        {
-            if (target != expected || newDocumentBaseline is not { } baseline ||
-                baseline.Target.DocumentId != expected.DocumentId)
-                return false;
+        Dispatch(token => IsBlankNewDocument(expected, token), cancellation);
 
-            if (baseline.Target == expected)
-                return true;
+    private bool IsBlankNewDocument(DocumentTarget expected, CancellationToken token)
+    {
+        if (target != expected || newDocumentBaseline is not { } baseline ||
+            baseline.Target.DocumentId != expected.DocumentId)
+            return false;
 
-            return baseline.Bytes is { } original && TryReadLosslessHwpx(expected, token) is { } current &&
-                original.AsSpan().SequenceEqual(current);
-        }, cancellation);
+        if (!dirty || baseline.Target == expected)
+            return true;
+
+        if (baseline.Bytes is not { } original || TryReadLosslessHwpx(expected, token) is not { } current ||
+            !original.AsSpan().SequenceEqual(current))
+            return false;
+
+        dirty = false;
+        newDocumentBaseline = (expected, original);
+        return true;
+    }
 
     private byte[]? TryReadLosslessHwpx(DocumentTarget expected, CancellationToken cancellation)
     {
@@ -163,9 +170,12 @@ internal sealed partial class NativeWorkerDispatcher
 
         DocumentSaveStatus status = Read<DocumentSaveStatus>(result.GetProperty("status"));
         target = new DocumentTarget(documentId, status.Revision);
-        if (command == "acknowledgeSave" && status.SavedRevision is ulong saved &&
-            saved >= committedRevision)
-            dirty = false;
+        if (command == "acknowledgeSave")
+        {
+            newDocumentBaseline = null;
+            if (status.SavedRevision is ulong saved && saved >= committedRevision)
+                dirty = false;
+        }
 
         return status with { Dirty = dirty };
     }

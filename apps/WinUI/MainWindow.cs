@@ -19,9 +19,7 @@ public sealed partial class MainWindow : Window
     private readonly WindowsFileDrop? shellFileDrop;
     private readonly App app;
     private readonly InputNonClientPointerSource windowInput;
-    private readonly TitleBar titleBar = new();
-    private readonly ContentControl fallbackMenu = new();
-    private readonly ContentControl editorPresenter = new();
+    private readonly Grid editorHost = new();
     private readonly TabView tabs = new()
     {
         CanReorderTabs = true,
@@ -44,6 +42,7 @@ public sealed partial class MainWindow : Window
         this.app = app;
         showingTearOutStrip = tearOut;
         Title = "RHWP";
+        extendsTitleBar = AppWindowTitleBar.IsCustomizationSupported();
         Content = CreateWindowContent();
         InitializeAppIcon();
         windowInput = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
@@ -51,16 +50,13 @@ public sealed partial class MainWindow : Window
         windowInput.ExitedMoveSize += OnExitedMoveSize;
 
         hasBackdrop = HeaderAcrylicBackdrop.TryApplyTo(this);
-        extendsTitleBar = AppWindowTitleBar.IsCustomizationSupported();
-        titleBar.Visibility = extendsTitleBar ? Visibility.Visible : Visibility.Collapsed;
-        fallbackMenu.Visibility = extendsTitleBar ? Visibility.Collapsed : Visibility.Visible;
         if (extendsTitleBar)
         {
             ExtendsContentIntoTitleBar = true;
-            SetTitleBar(titleBar);
-            AppWindowTitleBar caption = AppWindow.TitleBar;
-            caption.ButtonBackgroundColor = Colors.Transparent;
-            caption.ButtonInactiveBackgroundColor = Colors.Transparent;
+            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            AppWindow.Changed += OnAppWindowChanged;
+            header.ActualThemeChanged += OnHeaderThemeChanged;
+            RefreshCaptionTheme();
         }
 
         try
@@ -94,23 +90,12 @@ public sealed partial class MainWindow : Window
             RowDefinitions =
             {
                 new RowDefinition { Height = GridLength.Auto },
-                new RowDefinition { Height = GridLength.Auto },
                 new RowDefinition { Height = new GridLength(1, GridUnitType.Star) },
             },
         };
-        titleBar.Resources["TitleBarContentHorizontalAlignment"] = HorizontalAlignment.Left;
-        titleBar.Background = new SolidColorBrush(Colors.Transparent);
-        AutomationProperties.SetAutomationId(titleBar, "EditorTitleBar");
-        AutomationProperties.SetName(tabs, "문서 탭");
-        AutomationProperties.SetAutomationId(tabs, "DocumentTabs");
-        Grid.SetRow(tabs, 1);
-        Grid.SetRow(editorPresenter, 2);
-        editorPresenter.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        editorPresenter.VerticalContentAlignment = VerticalAlignment.Stretch;
-        root.Children.Add(titleBar);
-        root.Children.Add(fallbackMenu);
-        root.Children.Add(tabs);
-        root.Children.Add(editorPresenter);
+        root.Children.Add(CreateHeader());
+        Grid.SetRow(editorHost, 1);
+        root.Children.Add(editorHost);
         return root;
     }
 
@@ -141,7 +126,7 @@ public sealed partial class MainWindow : Window
     internal void UpdateTitle(DocumentEditor editor)
     {
         TabViewItem? tab = FindTab(editor);
-        if (tab is not null)
+        if (tab is not null && !Equals(tab.Header, editor.DocumentTitle))
         {
             tab.Header = editor.DocumentTitle;
             AutomationProperties.SetName(tab, editor.DocumentTitle);
@@ -158,6 +143,13 @@ public sealed partial class MainWindow : Window
         windowClosed = true;
         windowInput.EnteringMoveSize -= OnEnteringMoveSize;
         windowInput.ExitedMoveSize -= OnExitedMoveSize;
+        if (extendsTitleBar)
+        {
+            AppWindow.Changed -= OnAppWindowChanged;
+            header.ActualThemeChanged -= OnHeaderThemeChanged;
+            if (header.XamlRoot is { } root)
+                root.Changed -= OnHeaderRootChanged;
+        }
         AppWindow.Closing -= OnClosing;
         shellFileDrop?.Dispose();
         SystemBackdrop = null;

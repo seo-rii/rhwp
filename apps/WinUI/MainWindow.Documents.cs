@@ -14,9 +14,11 @@ public sealed partial class MainWindow
         {
             Header = editor.DocumentTitle,
             IsClosable = true,
+            MaxWidth = 240,
             Tag = editor,
         };
         AutomationProperties.SetAutomationId(tab, "DocumentTab");
+        AutomationProperties.SetName(tab, editor.DocumentTitle);
         editor.ApplyPreferences(app.Preferences);
         InsertTab(tab, tabs.TabItems.Count);
         return editor;
@@ -34,7 +36,8 @@ public sealed partial class MainWindow
             if (!editor.CanTransferView)
                 return;
 
-            bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument;
+            bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
+                (path is null || !await editor.IsDisposableBlankAsync());
             DocumentEditor target = inNewTab ? AddEditor() : editor;
             await target.WaitForLoadedAsync();
             if (path is not null)
@@ -227,35 +230,36 @@ public sealed partial class MainWindow
         if (activeTab == tab)
             return;
 
-        ActiveEditor?.SuspendView();
-        editorPresenter.Content = null;
-        titleBar.Content = null;
-        fallbackMenu.Content = null;
+        if (ActiveEditor is { } previous)
+        {
+            previous.SuspendView();
+            previous.Visibility = Visibility.Collapsed;
+        }
         activeTab = tab;
 
         if (ActiveEditor is not { } editor)
         {
+            menuHost.Child = null;
             Title = "RHWP";
             return;
         }
 
-        FrameworkElement menu = editor.GetTitleBarContent(hasBackdrop);
-        if (extendsTitleBar)
-            titleBar.Content = menu;
-        else
-            fallbackMenu.Content = menu;
-        editorPresenter.Content = editor;
+        menuHost.Child = editor.GetTitleBarContent(hasBackdrop);
+        editor.Visibility = Visibility.Visible;
         editor.SetWindowActivation(windowActive);
+        editor.ResumeView(restoreFocus: tab!.FocusState != FocusState.Keyboard);
         UpdateTitle(editor);
     }
 
     private void InsertTab(TabViewItem tab, int index)
     {
-        ((DocumentEditor)tab.Tag).AttachToWindow(this);
+        var editor = (DocumentEditor)tab.Tag;
+        editor.AttachToWindow(this);
         changingSelection = true;
         try
         {
             tabs.TabItems.Insert(index, tab);
+            editorHost.Children.Add(editor);
         }
         finally
         {
@@ -280,7 +284,9 @@ public sealed partial class MainWindow
         {
             changingSelection = false;
         }
-        ((DocumentEditor)tab.Tag).DetachFromWindow();
+        var editor = (DocumentEditor)tab.Tag;
+        editorHost.Children.Remove(editor);
+        editor.DetachFromWindow();
         UpdateTabStrip();
         if (activeTab is null && tabs.TabItems.Count != 0)
             ShowTab((TabViewItem)tabs.TabItems[Math.Min(index, tabs.TabItems.Count - 1)]);
@@ -291,6 +297,7 @@ public sealed partial class MainWindow
         tabs.Visibility = app.Preferences.OpenDocumentsInTabs || tabs.TabItems.Count > 1 || showingTearOutStrip
             ? Visibility.Visible
             : Visibility.Collapsed;
+        UpdateHeaderLayout();
         UpdateTabDragAvailability();
     }
 

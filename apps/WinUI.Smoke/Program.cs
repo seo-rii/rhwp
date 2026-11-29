@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--blank-tab-contract-only"])
+{
+    await EditorSmoke.CheckBlankTabContractAsync();
+    return;
+}
+
 if (args is ["--pinch-zoom-contract-only"])
 {
     PinchZoomSmoke.Run();

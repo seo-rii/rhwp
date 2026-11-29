@@ -6,8 +6,19 @@ public sealed partial class DocumentEditor
 {
     private const string UntitledDocumentName = "새 문서";
 
-    internal Task OpenNewDocumentAtStartupAsync() =>
-        page is null ? CreateNewDocumentAsync(discardChanges: false) : Task.CompletedTask;
+    internal async Task OpenNewDocumentAtStartupAsync()
+    {
+        if (page is not null)
+            return;
+
+        string? openError = documentError;
+        await CreateNewDocumentAsync(discardChanges: false);
+        if (openError is not null && page is not null)
+        {
+            documentError = openError;
+            StatusText.Text = openError;
+        }
+    }
 
     private async void OnNewDocumentClicked(object sender, RoutedEventArgs args) =>
         await OwnerWindow.OpenDocumentAsync(path: null);

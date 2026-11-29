@@ -62,6 +62,8 @@ internal sealed partial class NativeWorkerDispatcher
             ulong handle = EnsureWorker();
             PageInfo firstPage = InitialPage(handle, Submit(handle, new { op = "new", replace = target }, token), token);
             newDocumentBaseline = (firstPage.Target, TryReadLosslessHwpx(firstPage.Target, token));
+            // Native considers a document without a saved revision dirty from its creation.
+            dirty = false;
             return firstPage;
         }, cancellation);
 
@@ -103,7 +105,7 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<NativeDocumentInfo> BeginEditAsync(DocumentTarget expected, TextSelection selection,
         CancellationToken cancellation) =>
         Dispatch(token => AdoptInfo(Submit(EnsureWorker(),
-            new { op = "beginEdit", target = expected, selection }, token, interactive: true)), cancellation);
+            new { op = "beginEdit", target = expected, selection }, token, interactive: true), expected), cancellation);
 
     public Task<EditResult> SetSelectionAsync(DocumentTarget expected, TextSelection selection,
         CancellationToken cancellation) =>
@@ -113,7 +115,7 @@ internal sealed partial class NativeWorkerDispatcher
         ApplyEdit(expected, new { op = "replace", target = expected, text }, cancellation);
 
     public Task<EditResult> UndoAsync(DocumentTarget expected, CancellationToken cancellation) =>
-        ApplyEdit(expected, new { op = "undo", target = expected }, cancellation);
+        ApplyEdit(expected, new { op = "undo", target = expected }, cancellation, checkBlankAfterUndo: true);
 
     public Task<EditResult> RedoAsync(DocumentTarget expected, CancellationToken cancellation) =>
         ApplyEdit(expected, new { op = "redo", target = expected }, cancellation);
@@ -151,14 +153,19 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => Submit(EnsureWorker(), command, token, interactive: true).GetProperty(field).Deserialize<T>(WireJson),
             cancellation);
 
-    private Task<EditResult> ApplyEdit(DocumentTarget expected, object command, CancellationToken cancellation) =>
+    private Task<EditResult> ApplyEdit(DocumentTarget expected, object command, CancellationToken cancellation,
+        bool checkBlankAfterUndo = false) =>
         Dispatch(token =>
         {
             JsonElement reply = Submit(EnsureWorker(), command, token, interactive: true);
             if (reply.GetProperty("kind").GetString() != "edited")
                 throw new InvalidDataException("Native 편집 응답이 올바르지 않습니다.");
 
-            return AdoptEditOutcome(expected, reply);
+            EditResult edited = AdoptEditOutcome(expected, reply);
+            if (checkBlankAfterUndo && edited.Outcome.Selection.Focus is
+                { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 })
+                IsBlankNewDocument(edited.Target, token);
+            return edited;
         }, cancellation);
 
     private EditResult AdoptEditOutcome(DocumentTarget expected, JsonElement reply)

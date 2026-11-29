@@ -65,6 +65,7 @@ internal sealed partial class NativeWorkerDispatcher
                 Submit(handle, new { op = "closeDocument", target = current }, token);
                 target = null;
                 dirty = false;
+                newDocumentBaseline = null;
             }
             return true;
         }, cancellation);
@@ -198,6 +199,7 @@ internal sealed partial class NativeWorkerDispatcher
 
         if (expected is null)
         {
+            newDocumentBaseline = null;
             committedRevision = info.Revision;
             dirty = info.IsDirty;
         }
