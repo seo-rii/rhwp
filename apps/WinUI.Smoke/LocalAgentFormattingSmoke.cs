@@ -5,7 +5,7 @@ using Rhwp.WinUI;
 
 internal static class LocalAgentFormattingSmoke
 {
-    internal static async Task RunAsync()
+    internal static async Task RunAsync(string? sectionsFile = null)
     {
         var worker = new NativeWorkerDispatcher();
         CancellationToken token = CancellationToken.None;
@@ -106,6 +106,7 @@ internal static class LocalAgentFormattingSmoke
             var bullet = (await Read(found))["paragraph"]!;
             Require(bullet["headType"]!.GetValue<string>() == "Bullet" && bullet["numberingId"]?.GetValue<int>() > 0, "list resource");
             await Undo();
+            if (sectionsFile is not null) await CheckSectionsAsync(worker, sectionsFile, token);
             Console.WriteLine("Native MCP formatting, section settings, list definitions, editor commands and atomic undo passed.");
 
             LocalAgentContext Context(PageInfo current) => LocalAgentContext.FromSelection(text) with
@@ -142,6 +143,43 @@ internal static class LocalAgentFormattingSmoke
             async Task Undo() => page = page with { Target = (await worker.UndoAsync(page.Target, token)).Target };
         }
         finally { await worker.CloseAsync(); }
+    }
+
+    private static async Task CheckSectionsAsync(NativeWorkerDispatcher worker, string fixture, CancellationToken token)
+    {
+        var page = await worker.OpenAsync(fixture, token, discardChanges: true);
+        async Task<uint[]> Margins()
+        {
+            var info = await worker.GetDocumentInfoAsync(page.Target, token);
+            page = page with { PageCount = info.PageCount };
+            var margins = new SortedDictionary<uint, uint>();
+            for (uint index = 0; index < page.PageCount; index++)
+            {
+                var view = await worker.GetPageAsync(page, index, token);
+                var setup = await worker.GetPageSetupAsync(view, token);
+                margins.TryAdd(setup.Section, setup.Settings.MarginLeft);
+            }
+            Require(margins.Count == 2, "expected fixture with two actual document sections");
+            return margins.Values.ToArray();
+        }
+        async Task Change(object arguments, string label)
+        {
+            var context = LocalAgentContext.FromPage(page, await worker.GetAgentPageAsync(page, token));
+            var args = JsonSerializer.SerializeToNode(arguments)!.AsObject();
+            args.Add("expectedSha256", context.ComputeHash());
+            var tool = LocalAgentDocumentTools.For(context).Single(t => t.Name == "page_setup");
+            var proposal = tool.Propose!(context, JsonSerializer.SerializeToElement(args));
+            Require(proposal.Replacement.Contains(label, StringComparison.Ordinal), "section scope visible to reviewer");
+            var result = await proposal.Operation!.ApplyAsync(worker, page, context, context.RangeFor(proposal)!, token);
+            page = page with { Target = result.Target };
+        }
+        var originals = await Margins();
+        await Change(new { marginLeft = 12.7 }, "문서 전체");
+        Require((await Margins()).SequenceEqual(new uint[] { 3600, 3600 }), "Studio page_setup changed all sections");
+        page = page with { Target = (await worker.UndoAsync(page.Target, token)).Target };
+        Require((await Margins()).SequenceEqual(originals), "one undo restored both original sections");
+        await Change(new { scope = "section", marginLeft = 12.7 }, "1구역");
+        Require((await Margins()).SequenceEqual(new uint[] { 3600, originals[1] }), "scope section touched only the first section");
     }
 
     private static void Require(bool passed, string message)

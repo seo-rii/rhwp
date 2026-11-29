@@ -70,13 +70,13 @@ internal static partial class LocalAgentDocumentTools
             [new("list", "목록", "string", Choices: ["bullet", "number", "none"])], required: ["list"]));
         tools.Add(FormatTool("apply_style", "문단 스타일", "Apply an existing paragraph style by its document name.",
             [new("style", "스타일", "string", Max: 100)], required: ["style"]));
-        tools.Add(FormatTool("page_setup", "쪽 설정", "Change paper, orientation or margins of the current page's section.",
+        tools.Add(FormatTool("page_setup", "쪽 설정", "Change paper, orientation or margins for all document sections (default), or just the current section.",
             PaperFields, page: true));
-        tools.Add(FormatTool("set_page_border", "쪽 테두리", "Change all four page border edges of the current section. Existing background and spacing are preserved.",
+        tools.Add(FormatTool("set_page_border", "쪽 테두리", "Change all four page border edges for all document sections (default), or the current section. Preserve each section's background and spacing.",
             [new("style", "선 종류", "string", Choices: ["solid", "dashed", "dotted", "double", "none"]),
              new("thicknessMm", "선 굵기", "number", 0.1, 5, Unit: "mm"), new("color", "선 색", "color")],
             page: true, required: ["style"]));
-        tools.Add(FormatTool("set_columns", "단 설정", "Set equal-width text columns in the current page's section.",
+        tools.Add(FormatTool("set_columns", "단 설정", "Set equal-width text columns for all document sections (default), or the current section.",
             [new("count", "단 수", "integer", 1, 4), new("gapMm", "단 간격", "number", 0, 50, Unit: "mm")],
             page: true, required: ["count"]));
     }
@@ -86,7 +86,9 @@ internal static partial class LocalAgentDocumentTools
     {
         var properties = fields.ToDictionary(f => f.Key, f => f.Schema, StringComparer.Ordinal);
         properties["targetId"] = new { type = "string", description = "Editable target from the captured page, optional for the current selection." };
-        if (!page)
+        if (page)
+            properties["scope"] = new { type = "string", @enum = new[] { "document", "section" }, description = "Defaults to the whole document." };
+        else
         {
             properties["find"] = new { type = "string", minLength = 1, maxLength = 500, description = "Exact text inside the captured editable target." };
             properties["occurrence"] = new { type = "integer", minimum = 1, description = "One-based match when the text repeats." };
@@ -98,7 +100,7 @@ internal static partial class LocalAgentDocumentTools
             foreach (var item in args.EnumerateObject())
             {
                 if (item.Name == "expectedSha256" || properties.ContainsKey(item.Name) &&
-                    item.Name is "targetId" or "find" or "occurrence") continue;
+                    item.Name is "targetId" or "find" or "occurrence" or "scope") continue;
                 var field = fields.FirstOrDefault(f => f.Key == item.Name) ?? throw new InvalidDataException($"Unknown {name} property {item.Name}.");
                 if (options.ContainsKey(field.Key)) throw new InvalidDataException($"Duplicate {field.Key}.");
                 JsonNode value = field.Value(item.Value);
@@ -108,20 +110,23 @@ internal static partial class LocalAgentDocumentTools
             }
             if (options.Count == 0 || (required ?? []).Any(k => !options.ContainsKey(k)))
                 throw new InvalidDataException("Supply the required formatting properties.");
-            var target = FormatTarget(context, args, page);
-            var operation = new FormatOperation(label, name, target.Range, target.Match, options);
-            string location = page ? $"{target.Match.Anchor.Section + 1}구역" : label;
+            string? scope = page && args.TryGetProperty("scope", out var specified) ? specified.GetString() : "document";
+            if (scope is not ("section" or "document")) throw new InvalidDataException("scope must be section or document.");
+            bool wholeDocument = page && scope == "document";
+            var target = FormatTarget(context, args, page, wholeDocument);
+            var operation = new FormatOperation(label, name, target.Range, target.Match, options, wholeDocument);
+            string location = wholeDocument ? "문서 전체" : page ? $"{target.Match.Anchor.Section + 1}구역" : label;
             return new(context.ComputeHash(), $"{location} · {string.Join(", ", summary)}", target.Id) { Operation = operation };
         });
     }
 
-    private static LocalAgentTextTarget FormatTarget(LocalAgentContext context, JsonElement args, bool page)
+    private static LocalAgentTextTarget FormatTarget(LocalAgentContext context, JsonElement args, bool page, bool wholeDocument = false)
     {
         if (page && context.Scope == "page" && !args.TryGetProperty("targetId", out _))
         {
             var first = context.Targets?.FirstOrDefault(t => t.Range is not null)
                 ?? throw new InvalidDataException("The captured page has no editable target.");
-            if (context.Targets!.Any(t => t.Range is { } r && r.Anchor.Section != first.Range!.Anchor.Section))
+            if (!wholeDocument && context.Targets!.Any(t => t.Range is { } r && r.Anchor.Section != first.Range!.Anchor.Section))
                 throw new InvalidDataException("This page contains multiple sections; supply a targetId.");
             args = JsonSerializer.SerializeToElement(new { targetId = first.Id });
         }
@@ -158,7 +163,7 @@ internal static partial class LocalAgentDocumentTools
         else if (select) await worker.SetSelectionAsync(page.Target, match, token);
     }
 
-    private sealed record FormatOperation(string Caption, string Tool, TextSelection Original, TextSelection Match, JsonObject Options) : LocalAgentOperation(Caption)
+    private sealed record FormatOperation(string Caption, string Tool, TextSelection Original, TextSelection Match, JsonObject Options, bool WholeDocument) : LocalAgentOperation(Caption)
     {
         internal override TextSelection PreviewRange(TextSelection target) => Match;
 
@@ -167,6 +172,17 @@ internal static partial class LocalAgentDocumentTools
         {
             bool section = Tool is "page_setup" or "set_page_border" or "set_columns";
             VerifyFormatTarget(Original, range);
+            if (WholeDocument)
+            {
+                object change = Tool switch
+                {
+                    "page_setup" => new { kind = "paper", settings = PaperChanges(Options), minimumBody = Mm(30) },
+                    "set_columns" => new { kind = "columns", columns = Columns(Options) },
+                    _ => new { kind = "borderFill", properties = PageBorder(Options) }
+                };
+                await ActivateFormatRange(worker, page, context, Match, false, token);
+                return await worker.SetDocumentPageLayoutAsync(page.Target, change, token);
+            }
             if (section)
             {
                 var setup = await worker.GetPageSetupAsync(page, token);
@@ -176,8 +192,7 @@ internal static partial class LocalAgentDocumentTools
                 return Tool switch
                 {
                     "page_setup" => await worker.SetPageSetupAsync(page.Target, setup.Section, PaperSettings(setup.Settings, Options), token),
-                    "set_columns" => await worker.SetPageColumnsAsync(page.Target, setup.Section, new NativePageColumns(
-                        Options["count"]!.GetValue<int>(), 0, true, checked((int)Mm(Options["gapMm"]?.GetValue<double>() ?? 8))), token),
+                    "set_columns" => await worker.SetPageColumnsAsync(page.Target, setup.Section, Columns(Options), token),
                     _ => await worker.SetPageBorderFillAsync(page.Target, setup.Section, PageBorder(Options), token)
                 };
             }
@@ -244,19 +259,32 @@ internal static partial class LocalAgentDocumentTools
 
     private static uint Mm(double value) => checked((uint)Math.Round(value * 7200 / 25.4, MidpointRounding.AwayFromZero));
 
-    private static NativePageSettings PaperSettings(NativePageSettings old, JsonObject values)
+    private static NativePageColumns Columns(JsonObject values) => new(values["count"]!.GetValue<int>(), 0, true,
+        checked((int)Mm(values["gapMm"]?.GetValue<double>() ?? 8)));
+
+    private sealed record PaperPatch(uint? Width, uint? Height, bool? Landscape, uint? MarginLeft, uint? MarginRight,
+        uint? MarginTop, uint? MarginBottom);
+
+    private static PaperPatch PaperChanges(JsonObject values)
     {
-        var size = values["paper"]?.GetValue<string>() switch
+        (uint? w, uint? h) = values["paper"]?.GetValue<string>() switch
         {
             "A4" => (Mm(210), Mm(297)), "A3" => (Mm(297), Mm(420)), "B4" => (Mm(257), Mm(364)),
             "B5" => (Mm(182), Mm(257)), "Letter" => (Mm(215.9), Mm(279.4)), "Legal" => (Mm(215.9), Mm(355.6)),
-            _ => (old.Width, old.Height)
+            _ => ((uint?)null, (uint?)null)
         };
-        uint Margin(string key, uint original) => values[key] is { } v ? Mm(v.GetValue<double>()) : original;
-        var next = old with { Width = size.Item1, Height = size.Item2,
-            Landscape = values["orientation"] is { } o ? o.GetValue<string>() == "landscape" : old.Landscape,
-            MarginLeft = Margin("marginLeft", old.MarginLeft), MarginRight = Margin("marginRight", old.MarginRight),
-            MarginTop = Margin("marginTop", old.MarginTop), MarginBottom = Margin("marginBottom", old.MarginBottom) };
+        uint? Margin(string key) => values[key] is { } v ? Mm(v.GetValue<double>()) : null;
+        return new(w, h, values["orientation"] is { } o ? o.GetValue<string>() == "landscape" : null,
+            Margin("marginLeft"), Margin("marginRight"), Margin("marginTop"), Margin("marginBottom"));
+    }
+
+    private static NativePageSettings PaperSettings(NativePageSettings old, JsonObject values)
+    {
+        var patch = PaperChanges(values);
+        var next = old with { Width = patch.Width ?? old.Width, Height = patch.Height ?? old.Height,
+            Landscape = patch.Landscape ?? old.Landscape, MarginLeft = patch.MarginLeft ?? old.MarginLeft,
+            MarginRight = patch.MarginRight ?? old.MarginRight, MarginTop = patch.MarginTop ?? old.MarginTop,
+            MarginBottom = patch.MarginBottom ?? old.MarginBottom };
         long w = next.Landscape ? next.Height : next.Width, h = next.Landscape ? next.Width : next.Height;
         if (w - next.MarginLeft - next.MarginRight - next.MarginGutter < Mm(30) ||
             h - next.MarginTop - next.MarginBottom - next.MarginHeader - next.MarginFooter < Mm(30))
