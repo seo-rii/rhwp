@@ -173,6 +173,43 @@ function Wait-WhiteBaseline($recorder,[switch]$pump) {
     } while ($watch.ElapsedMilliseconds -lt 6000)
     throw 'Could not observe a stable white baseline for 350 ms with the correct five screen owners.'
 }
+function Set-InitialPaintForeground([IntPtr]$target) {
+    if ([RhwpPhysicalProbeWindow]::Owner($target) -ne $app.Id) { throw 'Initial editor HWND does not match the launched process.' }
+    if ([RhwpAcceptanceInput]::GetForegroundWindow() -eq $target) { return }
+    # The worker may start the PowerShell probe behind another window. Receive a real click on
+    # the probe's own HWND so Windows lets the foreground process hand activation to the editor.
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $probe=[System.Windows.Forms.Form]::new()
+    $clicked=$false; $requested=$false
+    try {
+        $probe.FormBorderStyle=[System.Windows.Forms.FormBorderStyle]::None
+        $probe.StartPosition=[System.Windows.Forms.FormStartPosition]::Manual
+        $probe.ShowInTaskbar=$false; $probe.TopMost=$true
+        $screen=[System.Windows.Forms.Screen]::FromHandle($target).WorkingArea
+        $x=[int]($screen.Left+$screen.Width/2); $y=[int]($screen.Top+$screen.Height/2)
+        $probe.Bounds=[Drawing.Rectangle]::new($x-20,$y-20,40,40)
+        $probe.Show()
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            [System.Windows.Forms.Application]::DoEvents()
+            $actual=[RhwpAcceptanceInput]::GetForegroundWindow()
+            if ($actual -eq $target) { break }
+            if (!$clicked -and [RhwpPhysicalProbeWindow]::CanHit($probe.Handle,$x,$y)) {
+                [RhwpAcceptanceInput]::Click($x,$y,$PID)
+                $clicked=$true
+            } elseif ($clicked -and !$requested -and $actual -eq $probe.Handle) {
+                $requested=$true
+                [void][RhwpAcceptanceInput]::SetForegroundWindow($target)
+            }
+            Start-Sleep -Milliseconds 25
+        } while ($watch.ElapsedMilliseconds -lt 2000)
+    } finally { $probe.Close(); $probe.Dispose() }
+    $actual=[RhwpAcceptanceInput]::GetForegroundWindow()
+    $result.initialActivation=@{target=$target.ToInt64();foreground=$actual.ToInt64();clicked=$clicked;requested=$requested}
+    if ($actual -ne $target) {
+        throw "Could not activate editor HWND $target (PID $($app.Id)) before sampling; foreground HWND $actual (PID $([RhwpPhysicalProbeWindow]::Owner($actual)))."
+    }
+}
 function Test-PhysicalColourControl {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $form=[System.Windows.Forms.Form]::new()
@@ -220,6 +257,7 @@ function Click-And-Sample($target,[bool]$close,[string]$description,[int]$attemp
     $recorder=[RhwpTabCapture.Recorder]::new([uint32]$app.Id,$paperX,$paperY,$paperWidth,$paperHeight)
     try {
         Wait-WhiteBaseline $recorder
+        if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $ownerWindow) { throw 'The editor lost foreground before the measured tab click.' }
         $recorder.MarkInput()
         [RhwpAcceptanceInput]::Click($clickX,$clickY,$app.Id)
         $recorder.InputReturned()
@@ -242,6 +280,7 @@ try {
         $page -and $page.Current.Name -match '^1\s*/\s*1' -and $new -and $new.Current.IsEnabled
     }
     $ownerWindow=[IntPtr]$win.Current.NativeWindowHandle
+    if ($Scenario -eq 'Paint') { Set-InitialPaintForeground $ownerWindow }
     Set-RhwpForeground $app $ownerWindow
     Send-RhwpKeys $app @(0x11,0x4e)
     $win=Wait-Tabs 2 1

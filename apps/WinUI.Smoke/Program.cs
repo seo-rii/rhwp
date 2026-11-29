@@ -13,6 +13,12 @@ if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-c
     return;
 }
 
+if (args is ["--explorer-preview-registration-contract-only"])
+{
+    ExplorerPreviewRegistrationSmoke.Run();
+    return;
+}
+
 if (args is ["--status-progress-contract-only"])
 {
     StatusProgressSmoke.Run();

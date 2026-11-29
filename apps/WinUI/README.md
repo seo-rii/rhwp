@@ -47,6 +47,10 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 & (Join-Path $out "Rhwp.WinUI.exe") (Resolve-Path ".\문서.hwpx").Path
 ```
 
+## 파일 탐색기 미리 보기
+
+**설정 → 파일**에서 탐색기 미리 보기를 켠 뒤, Windows 파일 탐색기에서 **Alt+P**로 미리 보기 창을 엽니다. HWP 또는 HWPX 파일을 선택하면 Skia로 그린 첫 쪽이 창 크기에 맞춰 표시됩니다. 이 옵션은 처음에는 꺼져 있으며 현재 Windows 사용자에게만 적용됩니다. 같은 설정에서 끄면 RHWP의 미리 보기 연결을 해제합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
+
 ## 문서 위에서 편집하기
 
 본문이나 편집할 수 있는 표 셀을 클릭하면 문서에 커서가 놓입니다. 키보드로는 문서에 초점을

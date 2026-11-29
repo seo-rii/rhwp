@@ -125,6 +125,7 @@ public sealed partial class DocumentEditor
             };
 
             var files = new StackPanel { Spacing = 12 };
+            files.Children.Add(CreateExplorerPreviewSettings());
             files.Children.Add(SettingsHeading("문서 저장"));
             var autoSave = new CheckBox { Content = "편집한 원본 문서 자동 저장", IsChecked = preferences.AutoSaveOriginal };
             NumberBox autoInterval = AddRecoverySetting(files, autoSave, "AutoSaveOriginal",
