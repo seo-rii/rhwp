@@ -267,13 +267,11 @@ impl NativeDocumentSession {
 
     pub fn page_size(&self, page: u32) -> Result<NativePageSize, NativeHostError> {
         self.check_page(page)?;
-        let tree = self
-            .core
-            .build_page_layer_tree_with_profile(page, crate::paint::RenderProfile::Screen)?;
+        let (width, height, section) = self.core.screen_page_metrics(page)?;
         Ok(NativePageSize {
-            width: tree.page_width,
-            height: tree.page_height,
-            section: self.core.find_page(page)?.0.section_index as u32,
+            width,
+            height,
+            section: section as u32,
             section_count: self.core.document().sections.len() as u32,
         })
     }
