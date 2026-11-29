@@ -19,7 +19,7 @@ use rhwp_core::native_host::commands::{
 use rhwp_core::native_host::editor::ime_edit::{NativeImeEdit, NativeImeEditContext};
 use rhwp_core::native_host::editor::{NativeCompositionFocusLoss, NativeEditOutcome, NativeEditor};
 use rhwp_core::native_host::picture_object::{
-    NativePictureObjectAddress, NativePictureOriginal, MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
+    NativePictureInsertOptions, NativePictureObjectAddress, NativePictureOriginal, MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
 };
 use rhwp_core::native_host::presentation::{NativePresentationId, NativePresentationStamp};
 use rhwp_core::native_host::runtime::{
@@ -456,6 +456,11 @@ enum HostRequest {
         worker: u64,
         target: NativeRuntimeTarget,
     },
+    WorkerInsertPictureAt {
+        worker: u64,
+        target: NativeRuntimeTarget,
+        options: NativePictureInsertOptions,
+    },
     WorkerPoll {
         worker: u64,
         wait_ms: Option<u64>,
@@ -543,7 +548,7 @@ pub unsafe extern "C" fn rhwp_native_host_request(
             HostRequest::WorkerOpen { .. } | HostRequest::WorkerOpenRecovery { .. } => {
                 MAX_DOCUMENT_BYTES
             }
-            HostRequest::WorkerInsertPicture { .. } => MAX_PICTURE_BYTES,
+            HostRequest::WorkerInsertPicture { .. } | HostRequest::WorkerInsertPictureAt { .. } => MAX_PICTURE_BYTES,
             _ if data_len != 0 => {
                 return Err(NativeHostError::InvalidArgument(
                     "this request does not accept binary data".into(),
@@ -582,6 +587,13 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::InsertPicture {
                     target,
                     bytes: data.to_vec(),
+                })))
+            }),
+            HostRequest::WorkerInsertPictureAt {worker,target,options} => HOST.with(|host| {
+                let mut host=host.borrow_mut();
+                let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::InsertPictureAt {
+                    target,bytes:data.to_vec(),options,
                 })))
             }),
             HostRequest::WorkerPoll { worker, wait_ms, progress_request_id } => HOST.with(|host| {
@@ -1150,6 +1162,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["agentTextLeaf"] = true.into();
         capabilities["paragraphStyles"] = true.into();
         capabilities["insertPicture"] = true.into();
+        capabilities["insertPictureAt"] = true.into();
         capabilities["insertPictureInCell"] = true.into();
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();

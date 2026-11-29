@@ -193,6 +193,12 @@ pub enum NativeRuntimeCommand {
         address: NativePictureObjectAddress,
         max_output_bytes: Option<usize>,
     },
+    #[serde(skip)]
+    InsertPictureAt {
+        target: NativeRuntimeTarget,
+        bytes: Vec<u8>,
+        options: super::picture_object::NativePictureInsertOptions,
+    },
     PictureObjectAt {
         target: NativeRuntimeTarget,
         page: u32,
@@ -585,7 +591,7 @@ impl NativeRuntimeCommand {
                 >())
         };
         let bytes = match self {
-            Self::InsertPicture { bytes, .. } => {
+            Self::InsertPicture { bytes, .. } | Self::InsertPictureAt { bytes, .. } => {
                 if bytes.len() > MAX_PICTURE_BYTES {
                     return Err(NativeRuntimeError::InvalidArgument);
                 }

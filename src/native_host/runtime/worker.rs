@@ -161,6 +161,17 @@ fn execute(
                 .insert_picture(target.revision, &bytes)
                 .map(O::Edited)
         }
+        C::InsertPictureAt {
+            target,
+            bytes,
+            options,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .insert_picture_at(target.revision, &bytes, options)
+                .map(O::Edited)
+        }
         C::ShapeObject { target, address } => {
             let doc = document(owner)?;
             doc.check(target)?;

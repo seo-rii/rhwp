@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::document_core::native_interaction::{
     legacy_cell_path, NativeCellPathEntry, NativeInteractionBounds, NativeTextPosition,
-    NATIVE_CELL_PATH_MAX_DEPTH,
+    NativeTextSelection, NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::model::{
     control::Control,
@@ -599,95 +599,236 @@ fn can_resize(picture: &Picture) -> bool {
         && picture.common.height_criterion == SizeCriterion::Absolute
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativePictureInsertOptions {
+    pub placement: NativePictureInsertPlacement,
+    pub width_mm: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum NativePictureInsertPlacement {
+    After {
+        section: u32,
+        paragraph: u32,
+        scalar_offset: u32,
+    },
+    End,
+}
+
+#[derive(Clone, Copy)]
+enum PictureSizing {
+    FitPage,
+    BodyWidth(Option<f64>),
+}
+
+struct EncodedPicture<'a> {
+    bytes: &'a [u8],
+    extension: &'static str,
+    width: u32,
+    height: u32,
+}
+impl<'a> EncodedPicture<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, NativeHostError> {
+        let (extension, width, height) = validate_image(bytes)?;
+        Ok(Self {
+            bytes,
+            extension,
+            width,
+            height,
+        })
+    }
+
+    fn insert(
+        &self,
+        core: &mut DocumentCore,
+        position: &NativeTextPosition,
+        sizing: PictureSizing,
+    ) -> Result<(), HwpError> {
+        let (bytes, extension, natural_width, natural_height) =
+            (self.bytes, self.extension, self.width, self.height);
+        let section = position.section as usize;
+        let paragraph = position.paragraph as usize;
+        let path = legacy_cell_path(&position.cell_path);
+        let model = &core.document().sections[section];
+        let columns = DocumentCore::find_column_def_for_paragraph(&model.paragraphs, paragraph);
+        let layout = PageLayoutInfo::from_page_def(&model.section_def.page_def, &columns, core.dpi);
+        let content_width = if path.is_empty() {
+            let width = core
+                .get_column_area_for_paragraph(section, paragraph)
+                .map_or(layout.body_area.width, |(_, _, width)| width);
+            px_to_hwpunit(width, core.dpi)
+        } else {
+            let metrics = core
+                .resolve_innermost_cell_metrics(section, paragraph, &path)
+                .ok_or_else(|| HwpError::RenderError("picture cell width is unavailable".into()))?;
+            metrics.width.saturating_sub(metrics.horizontal_padding)
+        };
+        let natural_width_hu = f64::from(natural_width * HWPUNIT_PER_PIXEL);
+        let natural_height_hu = f64::from(natural_height * HWPUNIT_PER_PIXEL);
+        let max_width = content_width.clamp(1, MAX_PICTURE_SIZE as i32);
+        let max_height =
+            px_to_hwpunit(layout.body_area.height, core.dpi).clamp(1, MAX_PICTURE_SIZE as i32);
+        let scale = match sizing {
+            PictureSizing::FitPage => (f64::from(max_width) / natural_width_hu)
+                .min(f64::from(max_height) / natural_height_hu)
+                .min(1.0),
+            PictureSizing::BodyWidth(width_mm) => {
+                let requested =
+                    width_mm.map_or(natural_width_hu, |mm| (mm * 7200.0 / 25.4).round());
+                (requested.min(f64::from(max_width)) / natural_width_hu)
+                    .min(f64::from(MAX_PICTURE_SIZE) / natural_height_hu)
+            }
+        };
+        let width = (natural_width_hu * scale).round().max(1.0) as u32;
+        let height = (natural_height_hu * scale).round().max(1.0) as u32;
+        let insert = if path.is_empty() {
+            DocumentCore::insert_picture_native
+        } else {
+            DocumentCore::insert_picture_in_cell_native
+        };
+        let inserted = insert(
+            core,
+            section,
+            paragraph,
+            position.scalar_offset as usize,
+            &path,
+            bytes,
+            width,
+            height,
+            natural_width,
+            natural_height,
+            extension,
+            "",
+            None,
+            None,
+        )?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct InsertedPicture {
+            control_idx: usize,
+        }
+        let result: InsertedPicture = serde_json::from_str(&inserted)
+            .map_err(|error| HwpError::RenderError(error.to_string()))?;
+        // Both core constructors create floating pictures. Inline placement
+        // follows the inserted paragraph in the text flow.
+        if path.is_empty() {
+            core.set_picture_properties_native(
+                section,
+                paragraph,
+                result.control_idx,
+                r#"{"treatAsChar":true}"#,
+            )?;
+        } else {
+            core.set_cell_picture_properties_by_path_native(
+                section,
+                paragraph,
+                &DocumentCore::format_path_json(&path),
+                result.control_idx,
+                // Inline layout sizes the cell through its paragraphs. The floating
+                // placement flag would resize it to this picture alone.
+                r#"{"treatAsChar":true,"restrictInPage":false}"#,
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
 impl NativeEditor {
-    /// Insert encoded picture bytes at a collapsed body or table-cell caret.
+    /// Insert encoded picture bytes at the ordinary collapsed body or table-cell caret.
     pub fn insert_picture(
         &mut self,
         revision: u64,
         bytes: &[u8],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
-        let (extension, natural_width, natural_height) = validate_image(bytes)?;
-        self.insert_display_object(revision, "insertPicture", |core, position| {
-            let section = position.section as usize;
-            let paragraph = position.paragraph as usize;
-            let path = legacy_cell_path(&position.cell_path);
-            let model = &core.document().sections[section];
-            let columns = DocumentCore::find_column_def_for_paragraph(&model.paragraphs, paragraph);
-            let layout =
-                PageLayoutInfo::from_page_def(&model.section_def.page_def, &columns, core.dpi);
-            let content_width = if path.is_empty() {
-                let width = core
-                    .get_column_area_for_paragraph(section, paragraph)
-                    .map_or(layout.body_area.width, |(_, _, width)| width);
-                px_to_hwpunit(width, core.dpi)
-            } else {
-                let metrics = core
-                    .resolve_innermost_cell_metrics(section, paragraph, &path)
-                    .ok_or_else(|| {
-                        HwpError::RenderError("picture cell width is unavailable".into())
+        let picture = EncodedPicture::read(bytes)?;
+        self.insert_display_object(revision, "insertPicture", |core, p| {
+            picture.insert(core, p, PictureSizing::FitPage)
+        })
+    }
+
+    /// Insert after an explicit body-text match or after the final document content. The editor's
+    /// original selection is part of the same undo snapshot as the image, sizing and placement.
+    pub fn insert_picture_at(
+        &mut self,
+        revision: u64,
+        bytes: &[u8],
+        options: NativePictureInsertOptions,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        if options
+            .width_mm
+            .is_some_and(|width| !width.is_finite() || !(5.0..=400.0).contains(&width))
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "picture width must be 5..400 mm".into(),
+            ));
+        }
+        let picture = EncodedPicture::read(bytes)?;
+        let before = self.selection().clone();
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            let position = match options.placement {
+                NativePictureInsertPlacement::After {
+                    section,
+                    paragraph,
+                    scalar_offset,
+                } => {
+                    let at = NativeTextPosition {
+                        section,
+                        paragraph,
+                        scalar_offset,
+                        cell_path: vec![],
+                    };
+                    Self::validate_selection(
+                        core,
+                        &NativeTextSelection {
+                            anchor: at.clone(),
+                            focus: at.clone(),
+                        },
+                    )?;
+                    at
+                }
+                NativePictureInsertPlacement::End => {
+                    let sections = &core.document().sections;
+                    let section = sections.len().checked_sub(1).ok_or_else(|| {
+                        NativeHostError::InvalidArgument("document has no section".into())
                     })?;
-                metrics.width.saturating_sub(metrics.horizontal_padding)
+                    let paragraphs = &sections[section].paragraphs;
+                    let mut paragraph = paragraphs.len().checked_sub(1).ok_or_else(|| {
+                        NativeHostError::InvalidArgument("section has no paragraph".into())
+                    })?;
+                    let last = &paragraphs[paragraph];
+                    if !last.text.is_empty()
+                        || last
+                            .controls
+                            .iter()
+                            .any(|c| !matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
+                    {
+                        paragraph += 1;
+                        core.insert_paragraph_native(section, paragraph)?;
+                    }
+                    NativeTextPosition {
+                        section: section as u32,
+                        paragraph: paragraph as u32,
+                        scalar_offset: 0,
+                        cell_path: vec![],
+                    }
+                }
             };
-            let natural_width_hu = f64::from(natural_width * HWPUNIT_PER_PIXEL);
-            let natural_height_hu = f64::from(natural_height * HWPUNIT_PER_PIXEL);
-            let max_width = content_width.clamp(1, MAX_PICTURE_SIZE as i32);
-            let max_height =
-                px_to_hwpunit(layout.body_area.height, core.dpi).clamp(1, MAX_PICTURE_SIZE as i32);
-            let scale = (f64::from(max_width) / natural_width_hu)
-                .min(f64::from(max_height) / natural_height_hu)
-                .min(1.0);
-            let width = (natural_width_hu * scale).round().max(1.0) as u32;
-            let height = (natural_height_hu * scale).round().max(1.0) as u32;
-            let insert = if path.is_empty() {
-                DocumentCore::insert_picture_native
+            picture.insert(core, &position, PictureSizing::BodyWidth(options.width_mm))?;
+            if Self::validate_selection(core, &before).is_ok() {
+                Ok(before)
             } else {
-                DocumentCore::insert_picture_in_cell_native
-            };
-            let inserted = insert(
-                core,
-                section,
-                paragraph,
-                0,
-                &path,
-                bytes,
-                width,
-                height,
-                natural_width,
-                natural_height,
-                extension,
-                "",
-                None,
-                None,
-            )?;
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct InsertedPicture {
-                control_idx: usize,
+                editable_selection_near_object(core, position)
             }
-            let result: InsertedPicture = serde_json::from_str(&inserted)
-                .map_err(|error| HwpError::RenderError(error.to_string()))?;
-            // Both core constructors create floating pictures. Inline placement
-            // follows the inserted paragraph in the text flow.
-            if path.is_empty() {
-                core.set_picture_properties_native(
-                    section,
-                    paragraph,
-                    result.control_idx,
-                    r#"{"treatAsChar":true}"#,
-                )?;
-            } else {
-                core.set_cell_picture_properties_by_path_native(
-                    section,
-                    paragraph,
-                    &DocumentCore::format_path_json(&path),
-                    result.control_idx,
-                    // Inline layout sizes the cell through its paragraphs. The floating
-                    // placement flag would resize it to this picture alone.
-                    r#"{"treatAsChar":true,"restrictInPage":false}"#,
-                )?;
-            }
-            Ok(())
         })
     }
 
