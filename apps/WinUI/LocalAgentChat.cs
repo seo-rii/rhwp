@@ -10,6 +10,8 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     public DocumentTarget? Source { get; init; }
     public ulong? FontGeneration { get; init; }
     public TextSelection? SelectedRange { get; init; }
+    public TextPosition? Caret { get; init; }
+    public uint? DocumentPageCount { get; init; }
     public LocalAgentPageTarget[]? Targets { get; init; }
     internal static readonly LocalAgentContext NoDocument = new("none", "", Truncated: false, CanPropose: false);
 
@@ -26,7 +28,7 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
         return new("selection", text, truncated, CanPropose: !truncated && !string.IsNullOrWhiteSpace(text));
     }
 
-    internal static LocalAgentContext FromPage(PageInfo page, DocumentAutomationSnapshot? snapshot)
+    internal static LocalAgentContext FromPage(PageInfo page, DocumentAutomationSnapshot? snapshot, TextPosition? caret = null)
     {
         var content = new StringBuilder();
         var targets = new List<LocalAgentPageTarget>();
@@ -68,7 +70,8 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
             targets.Add(new(paragraph.Key, location, start, length, complete ? paragraph.Range : null));
         }
         return new("page", content.ToString(), truncated, targets.Any(t => t.Range is not null), page.Page + 1)
-            { Source = page.Target, FontGeneration = page.FontGeneration, Targets = targets.ToArray() };
+            { Source = page.Target, FontGeneration = page.FontGeneration, Targets = targets.ToArray(),
+                Caret = caret, DocumentPageCount = page.PageCount };
     }
 
     internal bool IsValid => Text is { Length: <= LocalAgentCli.MaxSelectionLength } && Scope switch
@@ -106,7 +109,7 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     {
         byte[] bytes = Scope switch
         {
-            "page" => JsonSerializer.SerializeToUtf8Bytes(new { Source, FontGeneration, PageNumber, Text, Targets }, LocalAgentCli.PromptJson),
+            "page" => JsonSerializer.SerializeToUtf8Bytes(new { Source, FontGeneration, PageNumber, DocumentPageCount, Caret, Text, Targets }, LocalAgentCli.PromptJson),
             "selection" when Source is not null => JsonSerializer.SerializeToUtf8Bytes(new { Source, SelectedRange, Text }, LocalAgentCli.PromptJson),
             _ => Encoding.UTF8.GetBytes(Text),
         };

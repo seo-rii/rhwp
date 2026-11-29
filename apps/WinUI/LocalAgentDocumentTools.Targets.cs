@@ -1,0 +1,73 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Rhwp.WinUI;
+
+internal sealed record LocalAgentTextTarget(string? Id, string Text, TextSelection Range, TextSelection Match);
+
+internal static partial class LocalAgentDocumentTools
+{
+    internal static object WriteSchema(object properties, params string[] required)
+    {
+        var fields = JsonSerializer.SerializeToElement(properties).EnumerateObject()
+            .ToDictionary(p => p.Name, p => p.Value.Clone(), StringComparer.Ordinal);
+        fields.Add("expectedSha256", JsonSerializer.SerializeToElement(new { type = "string", pattern = "^[a-f0-9]{64}$" }));
+        return new { type = "object", properties = fields, required = required.Append("expectedSha256").Distinct().ToArray(),
+            additionalProperties = false };
+    }
+
+    internal static bool SameTextLeaf(TextPosition a, TextPosition b) => a.Section == b.Section &&
+        a.Paragraph == b.Paragraph && a.CellPath.SequenceEqual(b.CellPath);
+
+    internal static bool ContainsCaret(TextSelection range, TextPosition p) => SameTextLeaf(range.Anchor, range.Focus) &&
+        SameTextLeaf(range.Anchor, p) && p.ScalarOffset >= Math.Min(range.Anchor.ScalarOffset, range.Focus.ScalarOffset) &&
+        p.ScalarOffset <= Math.Max(range.Anchor.ScalarOffset, range.Focus.ScalarOffset);
+
+    internal static LocalAgentTextTarget ResolveTextTarget(LocalAgentContext context, JsonElement args,
+        string? find = null, int? occurrence = null)
+    {
+        string? id = args.TryGetProperty("targetId", out var supplied) ? supplied.GetString() : null;
+        if (occurrence <= 0 || find is { Length: 0 })
+            throw new InvalidDataException("Use nonempty find text and a one-based occurrence.");
+        var candidates = new List<LocalAgentTextTarget>();
+        if (context.Scope == "selection" && context.SelectedRange is { } selection && id is null)
+            candidates.Add(new(null, context.Text, selection, selection));
+        else if (context.Scope == "page")
+            foreach (var item in context.Targets ?? [])
+                if ((id is null || item.Id == id) && item.Range is { } range)
+                    candidates.Add(new(item.Id, context.TextAt(item), range, range));
+        if (find is null)
+        {
+            if (candidates.Count == 1) return candidates[0];
+            if (context.Caret is { } cursor && candidates.FirstOrDefault(t => ContainsCaret(t.Range, cursor)) is { } active)
+                return active;
+            throw new InvalidDataException("Supply an editable targetId from read_context or select a paragraph.");
+        }
+
+        // Native positions are Unicode scalars. String.IndexOf returns UTF-16 units.
+        LocalAgentTextTarget? match = null;
+        int count = 0;
+        foreach (var candidate in candidates)
+        {
+            var range = candidate.Range;
+            if (!SameTextLeaf(range.Anchor, range.Focus)) continue;
+            uint origin = Math.Min(range.Anchor.ScalarOffset, range.Focus.ScalarOffset);
+            int index = 0;
+            while ((index = candidate.Text.IndexOf(find, index, StringComparison.Ordinal)) >= 0)
+            {
+                count++;
+                if (count == occurrence || occurrence is null)
+                {
+                    if (match is not null)
+                        throw new InvalidDataException("The text appears more than once. Supply occurrence or targetId.");
+                    uint from = checked(origin + (uint)candidate.Text.AsSpan(0, index).EnumerateRunes().Count());
+                    uint to = checked(from + (uint)find.EnumerateRunes().Count());
+                    match = candidate with { Match = new(range.Anchor with { ScalarOffset = from }, range.Anchor with { ScalarOffset = to }) };
+                    if (occurrence is not null) return match;
+                }
+                index += find.Length;
+            }
+        }
+        return match ?? throw new InvalidDataException("The requested text or occurrence is outside the observed editable paragraphs.");
+    }
+}

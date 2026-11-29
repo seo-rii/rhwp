@@ -159,7 +159,10 @@ internal static class LocalAgentMcpServer
                     scope = context.Scope,
                     text = context.Text,
                     truncated = context.Truncated,
-                    page = context.PageNumber,
+                    page = context.PageNumber, pageCount = context.DocumentPageCount,
+                    caret = context.Caret is { } cursor && context.Targets?.FirstOrDefault(t => t.Range is { } r &&
+                        LocalAgentDocumentTools.ContainsCaret(r, cursor)) is { Range: { } range } active
+                        ? new { targetId = active.Id, offset = cursor.ScalarOffset - Math.Min(range.Anchor.ScalarOffset, range.Focus.ScalarOffset) } : null,
                     sha256 = digest,
                     targets = context.Targets?.Select(item => new
                     {
@@ -185,6 +188,13 @@ internal static class LocalAgentMcpServer
                 {
                     var args = parameters.TryGetProperty("arguments", out var supplied) ? supplied : JsonSerializer.SerializeToElement(new { });
                     if (args.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected an arguments object.");
+                    var schema = JsonSerializer.SerializeToElement(extra.InputSchema);
+                    if (schema.TryGetProperty("required", out var required) &&
+                        required.EnumerateArray().Any(field => !args.TryGetProperty(field.GetString()!, out _)))
+                        throw new InvalidDataException("Required tool arguments are missing.");
+                    if (schema.TryGetProperty("additionalProperties", out var additional) && additional.ValueKind == JsonValueKind.False &&
+                        schema.TryGetProperty("properties", out var allowed) && args.EnumerateObject().Any(v => !allowed.TryGetProperty(v.Name, out _)))
+                        throw new InvalidDataException("Unexpected tool argument.");
                     review.NotifyTool(extra.Name);
                     if (extra.Read is not null && review.ReadDocument is not null)
                     {
@@ -203,7 +213,7 @@ internal static class LocalAgentMcpServer
                     var entry = review.Propose(proposal);
                     return TextResult(JsonSerializer.Serialize(new { id = entry.Id, status = entry.Status.ToString().ToLowerInvariant() }));
                 }
-                catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or ArgumentException or JsonException or OverflowException or FormatException)
+                catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or ArgumentException or JsonException or OverflowException or FormatException or NotSupportedException)
                 {
                     return TextResult(ex.Message, isError: true);
                 }

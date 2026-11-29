@@ -178,7 +178,7 @@ public sealed partial class DocumentEditor
                     await UpdateDirectGeometryAsync(followCaret: false);
                     if (page is not { } updated || updated.Target != edit.Target || updated.Page != current.Page ||
                         updated.FontGeneration != current.FontGeneration) throw new InvalidOperationException(StaleChatProposal);
-                    next = LocalAgentContext.FromPage(updated, await worker.GetAgentPageAsync(updated, CancellationToken.None));
+                    next = await CaptureLocalAgentContextAsync(updated, null, CancellationToken.None);
                 }
                 review.Finish(entry, LocalAgentEditStatus.Applied, next);
             }
@@ -440,6 +440,8 @@ public sealed partial class DocumentEditor
         if (current is null)
             return LocalAgentContext.NoDocument;
 
-        return LocalAgentContext.FromPage(current, await worker.GetAgentPageAsync(current, cancellation));
+        TextPosition? caret = editorInfo is { Editing: true, Selection: { } range } info && info.Target == current.Target &&
+            SamePosition(range.Anchor, range.Focus) ? range.Focus : null;
+        return LocalAgentContext.FromPage(current, await worker.GetAgentPageAsync(current, cancellation), caret);
     }
 }
