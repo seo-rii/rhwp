@@ -31,6 +31,33 @@ function Find-Visible($window,[string]$id) {
     }
 }
 
+# UI Automation can collapse a control between a visibility query and the next
+# bounds read. Clip doubles to the monitor before creating integer screen coordinates.
+function Get-ScreenArea($bounds, [Drawing.Rectangle]$screen) {
+    if ($null -eq $bounds -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { return }
+    foreach ($value in @($bounds.Left,$bounds.Top,$bounds.Right,$bounds.Bottom,$bounds.Width,$bounds.Height)) {
+        if ([double]::IsNaN($value) -or [double]::IsInfinity($value) -or
+            $value -lt [int]::MinValue -or $value -gt [int]::MaxValue) { return }
+    }
+    $left=[Math]::Max([double]$screen.Left,$bounds.Left)
+    $top=[Math]::Max([double]$screen.Top,$bounds.Top)
+    $right=[Math]::Min([double]$screen.Right,$bounds.Right)
+    $bottom=[Math]::Min([double]$screen.Bottom,$bounds.Bottom)
+    if ($left -ge $right -or $top -ge $bottom) { return }
+    $left=[int][Math]::Ceiling($left)
+    $right=[int][Math]::Floor($right)
+    if ($left -lt $right) {
+        return [Drawing.Rectangle]::FromLTRB($left,[int][Math]::Floor($top),$right,[int][Math]::Ceiling($bottom))
+    }
+}
+
+function Get-ScreenCenter($bounds, [IntPtr]$owner) {
+    $area=Get-ScreenArea $bounds ([System.Windows.Forms.Screen]::FromHandle($owner).Bounds)
+    if ($null -ne $area) {
+        return [Drawing.Point]::new($area.Left+[int][Math]::Floor($area.Width/2),$area.Top+[int][Math]::Floor($area.Height/2))
+    }
+}
+
 function Read-TrackPixels($area) {
     $bitmap=[Drawing.Bitmap]::new($area.Width,$area.Height)
     $graphics=[Drawing.Graphics]::FromImage($bitmap)
@@ -54,9 +81,8 @@ $physicalCoordinates=[IntPtr]::Zero
 function Measure-BusyTrack($bar) {
     $bounds=$bar.Current.BoundingRectangle
     $screen=[System.Windows.Forms.Screen]::FromHandle($app.MainWindowHandle).WorkingArea
-    $area=[Drawing.Rectangle]::FromLTRB([int][Math]::Ceiling($bounds.Left),[int][Math]::Floor($bounds.Top),
-        [int][Math]::Floor($bounds.Right),[int][Math]::Ceiling($bounds.Bottom))
-    $area=[Drawing.Rectangle]::Intersect($area,$screen)
+    $area=Get-ScreenArea $bounds $screen
+    if ($null -eq $area) { return }
     # UIA reports physical screen coordinates. Compare the full thickness, using
     # a centered segment clear of rounded corners and the edges of the monitor.
     $width=[Math]::Min(480,$area.Width-8)
@@ -153,12 +179,17 @@ function Test-PdfExport([int]$expectedPages) {
         # that UI Automation maps back to this command or one of its visual children.
         $deadline=[DateTime]::UtcNow.AddSeconds(2)
         do {
-            $bounds=$item.Current.BoundingRectangle
-            $point=[System.Windows.Point]::new($bounds.Left+$bounds.Width/2,$bounds.Top+$bounds.Height/2)
-            $hit=$ae::FromPoint($point)
-            for ($depth=0; $hit -and $depth -lt 8; $depth++) {
-                if ($item.Equals($hit)) { Click-Control $item $app.Id; return }
-                $hit=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($hit)
+            $point=Get-ScreenCenter $item.Current.BoundingRectangle $hwnd
+            if ($null -ne $point) {
+                $hit=$ae::FromPoint([System.Windows.Point]::new($point.X,$point.Y))
+                for ($depth=0; $hit -and $depth -lt 8; $depth++) {
+                    if ($item.Equals($hit) -and -not $item.Current.IsOffscreen -and $item.Current.IsEnabled -and
+                        $item.Current.ProcessId -eq $app.Id -and [RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
+                        [RhwpAcceptanceInput]::Click($point.X,$point.Y,$app.Id)
+                        return
+                    }
+                    $hit=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($hit)
+                }
             }
             Start-Sleep -Milliseconds 40
         } while ([DateTime]::UtcNow -lt $deadline)
@@ -217,10 +248,9 @@ function Test-PdfExport([int]$expectedPages) {
                 }
                 $deadline=[DateTime]::UtcNow.AddSeconds(4)
                 while ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $picker.Handle -and [DateTime]::UtcNow -lt $deadline) {
-                    $box=$picker.FileName.Current.BoundingRectangle
-                    $x=[int]($box.Left+$box.Width/2); $y=[int]($box.Top+$box.Height/2)
-                    if ([RhwpPhysicalProbeWindow]::CanHit($picker.Handle,$x,$y)) {
-                        [RhwpAcceptanceInput]::Click($x,$y,$picker.Dialog.Current.ProcessId)
+                    $point=Get-ScreenCenter $picker.FileName.Current.BoundingRectangle $picker.Handle
+                    if ($null -ne $point -and [RhwpPhysicalProbeWindow]::CanHit($picker.Handle,$point.X,$point.Y)) {
+                        [RhwpAcceptanceInput]::Click($point.X,$point.Y,$picker.Dialog.Current.ProcessId)
                     }
                     Start-Sleep -Milliseconds 100
                 }

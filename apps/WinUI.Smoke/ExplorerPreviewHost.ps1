@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Security.Cryptography;
@@ -28,13 +29,13 @@ public static class RhwpExplorerPreviewProbe {
             [Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, ref uint length);
     }
     [ComImport, Guid("B824B49D-22AC-4161-AC8A-9916E8FA3F7F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IInitializeWithStream { void Initialize([MarshalAs(UnmanagedType.Interface)] IStream input, uint mode); }
+    interface IInitializeWithStream { [PreserveSig] int Initialize([MarshalAs(UnmanagedType.Interface)] IStream input, uint mode); }
     [ComImport, Guid(PreviewInterface), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IPreviewHandler {
-        void SetWindow(IntPtr parent, ref Rect rectangle);
-        void SetRect(ref Rect rectangle);
-        void DoPreview();
-        void Unload();
+        [PreserveSig] int SetWindow(IntPtr parent, ref Rect rectangle);
+        [PreserveSig] int SetRect(ref Rect rectangle);
+        [PreserveSig] int DoPreview();
+        [PreserveSig] int Unload();
         void SetFocus();
         void QueryFocus(out IntPtr focused);
         [PreserveSig] int TranslateAccelerator(IntPtr message);
@@ -53,6 +54,9 @@ public static class RhwpExplorerPreviewProbe {
     [DllImport("user32")] static extern bool GetClientRect(IntPtr window, out Rect rectangle);
     [DllImport("user32")] static extern bool ClientToScreen(IntPtr window, ref Point p);
     [DllImport("user32")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr window,uint flags);
+    [DllImport("user32")] static extern bool ScreenToClient(IntPtr window,ref Point point);
+    [DllImport("user32")] static extern IntPtr ChildWindowFromPointEx(IntPtr parent,Point clientPoint,uint flags);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr window);
@@ -122,18 +126,68 @@ public static class RhwpExplorerPreviewProbe {
     public sealed class DocumentProof {
         public string Extension, Server, ServerIntegrity; public int ServerPid; public Frame Initial, Resized; public bool WindowDestroyed;
         public long InitialStreamOffset, ReleasedStreamOffset; public bool CloneSupported;
+        public bool Passed; public string HandlerUse; public List<Operation> Operations=new List<Operation>();
+    }
+    public sealed class Operation { public string Name, Status, HResult, Exception; }
+    public static DocumentProof[] LastRun { get; private set; }
+    static void Record(DocumentProof doc,string name,Action<Operation> action) {
+        var op=new Operation{Name=name,Status="running"};doc.Operations.Add(op);
+        try {action(op); if(op.Status=="running")op.Status="passed";}
+        catch(Exception ex) {op.Status="failed";op.HResult=String.Format("0x{0:X8}",ex.HResult);op.Exception=ex.ToString();throw;}
+    }
+    static void CheckHr(DocumentProof doc,string name,Func<int> call) {
+        Record(doc,name,delegate(Operation op) {
+            int hr=call();op.HResult=String.Format("0x{0:X8}",hr);Marshal.ThrowExceptionForHR(hr);
+        });
+    }
+    static void Cleanup(Action action,ref ExceptionDispatchInfo first) {
+        try {action();} catch(Exception ex) {if(first==null)first=ExceptionDispatchInfo.Capture(ex);}
+    }
+    static bool OptionalClone(IStream stream,Operation op) {
+        IStream clone;
+        try {stream.Clone(out clone);}
+        catch(Exception ex) {
+            // The CLR maps E_NOTIMPL to NotImplementedException, not COMException.
+            if(ex.HResult!=unchecked((int)0x80004001))throw;
+            op.Status="unsupported";op.HResult="0x80004001";op.Exception=ex.ToString();return false;
+        }
+        if(clone==null)throw new InvalidOperationException("IStream.Clone succeeded without an interface.");
+        Marshal.ReleaseComObject(clone);return true;
     }
     static long StreamOffset(IStream stream) {
         IntPtr p=Marshal.AllocHGlobal(sizeof(long));
         try {stream.Seek(0,1,p);return Marshal.ReadInt64(p);} finally {Marshal.FreeHGlobal(p);}
     }
+    static string captureIssue;
+    static bool FrontAt(IntPtr expected,Point screen) {
+        IntPtr root=GetAncestor(expected,2),hit=WindowFromPoint(screen);
+        if(root==IntPtr.Zero||hit==IntPtr.Zero||GetAncestor(hit,2)!=root) {
+            captureIssue=String.Format("Point {0} hit HWND {1}, outside expected root {2}.",screen,hit,root);return false;
+        }
+        // WindowFromPoint skips a static text HWND. Walk actual child z-order,
+        // including transparent controls, after verifying the top-level owner.
+        IntPtr parent=root;
+        for(int depth=0;depth<128;depth++) {
+            Point client=screen; Rect r;
+            if(!ScreenToClient(parent,ref client)||!GetClientRect(parent,out r)||
+                client.X<r.Left||client.X>=r.Right||client.Y<r.Top||client.Y>=r.Bottom) break;
+            IntPtr child=ChildWindowFromPointEx(parent,client,1); // CWP_SKIPINVISIBLE
+            if(child==parent && parent==expected)return true;
+            if(child==IntPtr.Zero||child==parent||(child!=expected&&!IsChild(child,expected))) {
+                captureIssue=String.Format("Point {0} is fronted by child {1} of {2}; expected {3}.",screen,child,parent,expected);return false;
+            }
+            parent=child;
+        }
+        captureIssue=String.Format("No visible z-order path from {0} to {1} at {2}.",root,expected,screen);return false;
+    }
     static Frame Capture(IntPtr window) {
         Rect r; var top=new Point(0,0);
+        captureIssue="The child was hidden, too small, or missing its client rectangle.";
         if (!IsWindowVisible(window)||!GetClientRect(window,out r)||r.Right<64||r.Bottom<64||!ClientToScreen(window,ref top)) return null;
         Rectangle bounds=new Rectangle(top.X,top.Y,r.Right,r.Bottom);
-        if (!SystemInformation.VirtualScreen.Contains(bounds)) return null;
+        if (!SystemInformation.VirtualScreen.Contains(bounds)) {captureIssue="Client bounds outside the screen: "+bounds;return null;}
         foreach (Point p in new Point[]{new Point(top.X+6,top.Y+6),new Point(top.X+r.Right/2,top.Y+r.Bottom/2),new Point(top.X+r.Right-7,top.Y+r.Bottom-7)}) {
-            IntPtr hit=WindowFromPoint(p); if (hit!=window && !IsChild(window,hit)) return null;
+            if(!FrontAt(window,p))return null;
         }
         var f=new Frame{Width=r.Right,Height=r.Bottom};
         var cols=new HashSet<int>(); var rows=new HashSet<int>(); byte[] values=new byte[128*128];
@@ -165,67 +219,100 @@ public static class RhwpExplorerPreviewProbe {
                 frame.Signature!=oldSignature && previous!=null && previousPane==pane && previous.Signature==frame.Signature) return frame;
             previous=frame;previousPane=pane;
         } while(timer.Elapsed.TotalSeconds<seconds);
-        throw new InvalidOperationException(last==null ? "The preview HWND was not visible and unobstructed." :
+        throw new InvalidOperationException(last==null ? "The preview HWND was not visible and unobstructed. "+captureIssue :
             String.Format("No stable document pixels in {0}x{1}: dark={2}, light={3}, rows={4}, columns={5}.",last.Width,last.Height,last.DarkSamples,last.LightSamples,last.InkRows,last.InkColumns));
     }
     static string ProcessName(IntPtr window,out int pid) {
         uint value;GetWindowThreadProcessId(window,out value);pid=(int)value;
         using(var process=Process.GetProcessById(pid)) return process.ProcessName;
     }
+    static void InspectDocument(DocumentProof proof,object server,string file,Form form,bool headerRead,string oldSignature) {
+        IStream stream=null; IPreviewHandler handler=null; IInitializeWithStream init=null; IOleWindow window=null;
+        IntPtr child=IntPtr.Zero; bool initialized=false; ExceptionDispatchInfo failure=null;
+        try {
+            Record(proof,"QueryInterface IInitializeWithStream",delegate {init=(IInitializeWithStream)server;});
+            Record(proof,"QueryInterface IPreviewHandler",delegate {handler=(IPreviewHandler)server;});
+            Record(proof,"QueryInterface IOleWindow",delegate {window=(IOleWindow)server;});
+            CheckHr(proof,"SHCreateStreamOnFileEx",delegate {return SHCreateStreamOnFileEx(file,0x20,0,false,IntPtr.Zero,out stream);});
+            if(headerRead) {
+                // Explorer can inspect a file header before it offers its IStream to the handler.
+                Record(proof,"IStream.Read HWPX header",delegate {
+                    byte[] header=new byte[16];stream.Read(header,header.Length,IntPtr.Zero);
+                    if(header[0]!=0x50||header[1]!=0x4B)throw new InvalidOperationException("The HWPX fixture is not ZIP content.");
+                });
+            }
+            Record(proof,"IStream.Seek current offset before Initialize",delegate {
+                proof.InitialStreamOffset=StreamOffset(stream);
+                if(proof.InitialStreamOffset!=(headerRead ? 16 : 0))throw new InvalidOperationException("Unexpected input IStream offset: "+proof.InitialStreamOffset);
+            });
+            Record(proof,"IStream.Clone",delegate(Operation op){proof.CloneSupported=OptionalClone(stream,op);});
+            CheckHr(proof,"IInitializeWithStream.Initialize",delegate {return init.Initialize(stream,0);});
+            initialized=true;
+            var area=new Rect(9,11,388,422);
+            CheckHr(proof,"IPreviewHandler.SetWindow",delegate {return handler.SetWindow(form.Handle,ref area);});
+            CheckHr(proof,"IPreviewHandler.DoPreview",delegate {return handler.DoPreview();});
+            CheckHr(proof,"IOleWindow.GetWindow",delegate {return window.GetWindow(out child);});
+            Record(proof,"inspect preview HWND and surrogate",delegate {
+                if(child==IntPtr.Zero||!IsChild(form.Handle,child))throw new InvalidOperationException("The COM preview did not create a child of its supplied HWND.");
+                proof.Server=ProcessName(child,out proof.ServerPid);
+                proof.ServerIntegrity=IntegrityLevel(proof.ServerPid);
+                if(!proof.Server.Equals("prevhost",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Unexpected preview surrogate: "+proof.Server);
+            });
+            Record(proof,"capture first-page pixels",delegate {proof.Initial=WaitForPage(delegate {return child;},388,422,oldSignature,22);});
+            area=new Rect(13,17,301,332);
+            CheckHr(proof,"IPreviewHandler.SetRect",delegate {return handler.SetRect(ref area);});
+            Record(proof,"capture resized pixels",delegate {proof.Resized=WaitForPage(delegate {return child;},301,332,null,14);});
+        } catch(Exception ex) {failure=ExceptionDispatchInfo.Capture(ex);}
+        if(initialized) Cleanup(delegate {CheckHr(proof,"IPreviewHandler.Unload",delegate {return handler.Unload();});},ref failure);
+        if(stream!=null) {
+            Cleanup(delegate {Record(proof,"IStream.Seek current offset after Unload",delegate {
+                proof.ReleasedStreamOffset=StreamOffset(stream);
+                if(proof.CloneSupported && proof.InitialStreamOffset!=proof.ReleasedStreamOffset)
+                    throw new InvalidOperationException("The provider changed the source position of a clonable IStream.");
+            });},ref failure);
+            Cleanup(delegate {Record(proof,"release source IStream",delegate {Marshal.FinalReleaseComObject(stream);});},ref failure);
+        }
+        if(child!=IntPtr.Zero) Cleanup(delegate {Record(proof,"verify preview HWND destroyed",delegate {
+            var deadline=Stopwatch.StartNew();while(IsWindow(child)&&deadline.ElapsedMilliseconds<2500)Pump();
+            proof.WindowDestroyed=!IsWindow(child);
+            if(!proof.WindowDestroyed)throw new InvalidOperationException("Unload retained the preview HWND.");
+        });},ref failure);
+        if(failure!=null)failure.Throw();
+    }
     public static DocumentProof[] Run(string hwp,string hwpx) {
+        string[] files={hwp,hwpx};
+        LastRun=Array.ConvertAll(files,delegate(string file){return new DocumentProof{Extension=System.IO.Path.GetExtension(file)};});
         if(Thread.CurrentThread.GetApartmentState()!=ApartmentState.STA) throw new InvalidOperationException("Preview acceptance needs an STA.");
-        var proofs=new List<DocumentProof>();
         using(var form=new Form()) {
             form.StartPosition=FormStartPosition.Manual; form.Location=new Point(24,48);
             form.ClientSize=new Size(426,450); form.FormBorderStyle=FormBorderStyle.FixedToolWindow;
             form.ShowInTaskbar=false; form.TopMost=true; form.Text="RHWP preview acceptance"; form.Show(); Application.DoEvents();
-            Guid cls=Handler; Guid iid=new Guid("00000000-0000-0000-C000-000000000046"); IntPtr result;
-            Marshal.ThrowExceptionForHR(CoCreateInstance(ref cls,IntPtr.Zero,4,ref iid,out result)); // CLSCTX_LOCAL_SERVER
-            object obj;try { obj=Marshal.GetObjectForIUnknown(result); } finally { Marshal.Release(result); }
-            try {
-                var handler=(IPreviewHandler)obj; var window=(IOleWindow)obj;
-                foreach(string file in new string[]{hwp,hwpx}) {
-                    IStream stream; Marshal.ThrowExceptionForHR(SHCreateStreamOnFileEx(file,0x20,0,false,IntPtr.Zero,out stream));
-                    IntPtr child=IntPtr.Zero; var proof=new DocumentProof{Extension=System.IO.Path.GetExtension(file)};
-                    bool initialized=false;
+            object server=null; ExceptionDispatchInfo first=null;
+            for(int i=0;i<files.Length;i++) {
+                DocumentProof proof=LastRun[i]; ExceptionDispatchInfo failure=null;
+                try {
+                    Guid cls=Handler;Guid iid=new Guid("00000000-0000-0000-C000-000000000046");IntPtr raw=IntPtr.Zero;
                     try {
-                        if(proofs.Count!=0) {
-                            // Explorer can inspect a file header before it offers its IStream to the handler.
-                            byte[] header=new byte[16];stream.Read(header,header.Length,IntPtr.Zero);
-                            if(header[0]!=0x50||header[1]!=0x4B)throw new InvalidOperationException("The HWPX fixture is not ZIP content.");
-                        }
-                        proof.InitialStreamOffset=StreamOffset(stream);
-                        if(proof.InitialStreamOffset!=(proofs.Count==0 ? 0 : 16))throw new InvalidOperationException("Unexpected input IStream offset.");
-                        try {
-                            IStream clone;stream.Clone(out clone);
-                            if(clone!=null) {proof.CloneSupported=true;Marshal.ReleaseComObject(clone);}
-                        } catch(COMException) { /* A seekable input need not implement Clone. */ }
-                        ((IInitializeWithStream)obj).Initialize(stream,0);initialized=true;
-                        var area=new Rect(9,11,388,422); handler.SetWindow(form.Handle,ref area); handler.DoPreview();
-                        Marshal.ThrowExceptionForHR(window.GetWindow(out child));
-                        if(child==IntPtr.Zero||!IsChild(form.Handle,child))throw new InvalidOperationException("The COM preview did not create a child of its supplied HWND.");
-                        proof.Server=ProcessName(child,out proof.ServerPid);
-                        proof.ServerIntegrity=IntegrityLevel(proof.ServerPid);
-                        if(!proof.Server.Equals("prevhost",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Unexpected preview surrogate: "+proof.Server);
-                        proof.Initial=WaitForPage(delegate {return child;},388,422,proofs.Count==0 ? null : proofs[0].Initial.Signature,22);
-                        area=new Rect(13,17,301,332);handler.SetRect(ref area);
-                        proof.Resized=WaitForPage(delegate {return child;},301,332,null,14);
-                    } finally {
-                        try {
-                            if(initialized) handler.Unload();
-                            proof.ReleasedStreamOffset=StreamOffset(stream);
-                        } finally { Marshal.FinalReleaseComObject(stream); }
-                    }
-                    if(proof.CloneSupported && proof.InitialStreamOffset!=proof.ReleasedStreamOffset)
-                        throw new InvalidOperationException("The provider changed the source position of a clonable IStream.");
-                    var deadline=Stopwatch.StartNew();while(IsWindow(child)&&deadline.ElapsedMilliseconds<2500)Pump();
-                    proof.WindowDestroyed=!IsWindow(child);
-                    if(!proof.WindowDestroyed)throw new InvalidOperationException("Unload retained the preview HWND.");
-                    proofs.Add(proof);
+                        CheckHr(proof,"CoCreateInstance CLSCTX_LOCAL_SERVER",delegate {return CoCreateInstance(ref cls,IntPtr.Zero,4,ref iid,out raw);});
+                        Record(proof,"acquire preview handler",delegate {
+                            if(raw==IntPtr.Zero)throw new InvalidOperationException("The class factory returned a null interface.");
+                            if(server==null) {server=Marshal.GetObjectForIUnknown(raw);proof.HandlerUse="fresh activation";}
+                            else proof.HandlerUse="fresh activation verified; reused the previous unloaded handler";
+                        });
+                    } finally {if(raw!=IntPtr.Zero)Marshal.Release(raw);}
+                    string previous=i==0 || LastRun[i-1].Initial==null ? null : LastRun[i-1].Initial.Signature;
+                    InspectDocument(proof,server,files[i],form,i!=0,previous);
+                } catch(Exception ex) {failure=ExceptionDispatchInfo.Capture(ex);}
+                if(server!=null && (failure!=null||i==files.Length-1)) {
+                    Cleanup(delegate {Record(proof,"release preview handler",delegate {Marshal.FinalReleaseComObject(server);});},ref failure);
+                    server=null;
                 }
-            } finally { Marshal.FinalReleaseComObject(obj); }
+                proof.Passed=failure==null;
+                if(first==null)first=failure;
+            }
+            if(first!=null)first.Throw();
         }
-        return proofs.ToArray();
+        return LastRun;
     }
     // Explorer can share a process across windows. Identify only the RHWP control below this folder HWND.
     public static IntPtr FindExplorerPane(IntPtr folder) {
