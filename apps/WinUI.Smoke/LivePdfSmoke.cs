@@ -48,8 +48,30 @@ internal static class LivePdfSmoke
             LivePdfContract.Limits(disabled.RootElement) is null &&
             LivePdfContract.Limits(invalid.RootElement) is null &&
             LivePdfContract.Limits(valid.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: null } &&
-            LivePdfContract.Limits(document.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: 50000 },
+            LivePdfContract.Limits(document.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: 50000, DocumentProgress: false },
             "PDF availability and negotiated budget");
+
+        var reports = new List<(uint Done, uint Total)>();
+        var progress = new PdfPageProgress(4, (done, total) => reports.Add((done, total)));
+        var envelopes = new[]
+        {
+            "{}", """{"progress":null}""", """{"progress":{"requestId":15,"completedPages":1,"totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":1,"totalPages":5}}""",
+            """{"progress":{"requestId":14,"completedPages":"1","totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":5,"totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":0,"totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":2,"totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":2,"totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":1,"totalPages":4}}""",
+            """{"progress":{"requestId":14,"completedPages":4,"totalPages":4}}""",
+        };
+        foreach (string envelope in envelopes)
+        {
+            using var response = JsonDocument.Parse(envelope);
+            progress.Read(response.RootElement, 14);
+        }
+        Assert(reports.SequenceEqual([(0u, 4u), (2u, 4u), (4u, 4u)]),
+            "only matching, valid, monotonically increasing page completions are displayed");
 
         JsonElement receipt = Receipt(7, 3, 8, 1, 1, 31);
         Assert(LivePdfContract.ValidateReceipt(receipt, page, 1, 1, 1000) == 31, "valid response metadata");
@@ -133,7 +155,18 @@ internal static class LivePdfSmoke
         Assert(next.Length > 0, "export the current second page");
         if (limits.MaxDocumentOutputBytes is int documentBudget)
         {
-            byte[] document = await worker.ExportDocumentPdfAsync(second, documentBudget, token);
+            var pages = new List<(uint Done, uint Total)>();
+            byte[] document = await worker.ExportDocumentPdfAsync(second, documentBudget, token,
+                (done, total) => pages.Add((done, total)));
+            if (limits.DocumentProgress)
+            {
+                Assert(pages.Count > 0 && pages[^1] == (second.PageCount, second.PageCount) &&
+                    pages.All(p => p.Total == second.PageCount && p.Done <= p.Total) &&
+                    pages.Zip(pages.Skip(1)).All(pair => pair.First.Done < pair.Second.Done),
+                    "the native full-document PDF reports actual monotonic progress through its last page");
+            }
+            else
+                Assert(pages.Count == 0, "earlier native libraries keep whole-document export indeterminate");
             Assert(!document.AsSpan().SequenceEqual(next), "export all pages from the second-page viewport");
             await CheckPublishedAsync(document, token);
         }

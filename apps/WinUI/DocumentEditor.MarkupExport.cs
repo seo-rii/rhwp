@@ -66,11 +66,13 @@ public sealed partial class DocumentEditor
                 return;
             }
 
-            StatusText.Text = $"{label}로 변환 중…";
+            using var progress = BeginStatusProgress($"{label} 변환");
             byte[] bytes = await worker.ExportDocumentMarkupAsync(current.Target, format, limit, token);
+            token.ThrowIfCancellationRequested();
             if (page?.Target != current.Target)
                 throw new InvalidOperationException("내보낼 문서가 바뀌었습니다.");
 
+            progress.SetStage($"{label} 저장");
             DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination, bytes,
                 expectedDestination: null, cancellationToken: token);
             StatusText.Text = "문서를 내보냈습니다. " + Path.GetFileName(saved.Path);
