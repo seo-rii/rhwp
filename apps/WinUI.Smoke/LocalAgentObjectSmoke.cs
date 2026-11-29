@@ -114,6 +114,8 @@ internal static class LocalAgentObjectSmoke
         string[] expected = names.Split([' ', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries);
         Require(expected.Length == 41 && expected.All(tools.ContainsKey) &&
             tools.ContainsKey("insert_text") && tools.ContainsKey("split_paragraph"), "Studio and native writing tools are discoverable through MCP");
+        Require(tools.ContainsKey("get_paragraph_styles") == context.CanReadParagraphStyles,
+            "the paragraph style read tool requires native read-only addressed inspection");
         foreach (string name in expected)
             Require(tools[name].GetProperty("inputSchema").GetProperty("type").GetString() == "object", $"invalid schema for {name}");
         Console.WriteLine($"MCP discovery on the editable form: all {expected.Length} Studio tools and both native writing tools");

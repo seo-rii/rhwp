@@ -6,6 +6,9 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
+    private bool CanUseParagraphStyle(TextSelection selection) =>
+        CurrentCellFormatTarget is not null || selection.Focus.CellPath.Length <= 1 || nestedCellParagraphStyles;
+
     private async void OnParagraphStyleFlyoutOpened(object sender, object args)
     {
         if (sender is not MenuFlyout flyout)
@@ -19,7 +22,7 @@ public sealed partial class DocumentEditor
             await SettleDirectInputAsync();
             if (!DocumentActionsAvailable || dragPointer is not null ||
                 !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
-                (CurrentCellFormatTarget is null && selection.Focus.CellPath.Length > 1))
+                !CanUseParagraphStyle(selection))
                 return;
 
             var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
@@ -63,7 +66,7 @@ public sealed partial class DocumentEditor
         if (ParagraphStyleButton.Visibility != Visibility.Visible || !DocumentActionsAvailable ||
             dragPointer is not null ||
             !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
-            (CurrentCellFormatTarget is null && selection.Focus.CellPath.Length > 1))
+            !CanUseParagraphStyle(selection))
             return;
 
         var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);

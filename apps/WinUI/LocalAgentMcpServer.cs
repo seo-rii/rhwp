@@ -160,6 +160,7 @@ internal static class LocalAgentMcpServer
                     text = context.Text,
                     truncated = context.Truncated,
                     page = context.PageNumber, pageCount = context.DocumentPageCount,
+                    supportsNestedCellParagraphStyles = context.NestedCellParagraphStyles,
                     caret = context.Caret is { } cursor && context.Targets?.FirstOrDefault(t => t.Range is { } r &&
                         LocalAgentDocumentTools.ContainsCaret(r, cursor)) is { Range: { } range } active
                         ? new { targetId = active.Id, offset = cursor.ScalarOffset - Math.Min(range.Anchor.ScalarOffset, range.Focus.ScalarOffset) } : null,

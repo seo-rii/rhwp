@@ -13,12 +13,14 @@ internal sealed partial class NativeWorkerDispatcher
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             bool Has(string name) => HasCapability(report.RootElement, name);
             return (Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
-                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
+                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"),
+                NestedStyles: Has("nestedCellParagraphStyles"), Styles: Has("agentParagraphStyles"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
                 Pictures: Has("insertPictureAt"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
         context = context with { AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
             CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
+            CanReadParagraphStyles = features.Styles, NestedCellParagraphStyles = features.NestedStyles,
             CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
         if (features.Inspect)
         {
@@ -39,6 +41,8 @@ internal sealed partial class NativeWorkerDispatcher
     {
         using var report = ReadSuccess(RhwpNative.SessionCapabilities());
         return context with { CanWriteCellParagraphs = HasCapability(report.RootElement, "pasteCellParagraphRange"),
+            CanReadParagraphStyles = HasCapability(report.RootElement, "agentParagraphStyles"),
+            NestedCellParagraphStyles = HasCapability(report.RootElement, "nestedCellParagraphStyles"),
             CharacterReliefFormatting = HasCapability(report.RootElement, "characterReliefFormatting") };
     }, cancellation);
     internal Task<bool> SupportsAgentExplicitPasteAsync(CancellationToken token) => AgentCapabilityAsync("pasteTextRange", token);

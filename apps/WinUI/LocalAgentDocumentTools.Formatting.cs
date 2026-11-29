@@ -68,7 +68,7 @@ internal static partial class LocalAgentDocumentTools
         tools.Add(FormatTool("format_paragraph", "문단 모양", "Change the paragraph containing the matched text.", ParagraphFields));
         tools.Add(FormatTool("set_list", "문단 목록", "Give the target paragraph a bullet or number, or clear its list.",
             [new("list", "목록", "string", Choices: ["bullet", "number", "none"])], required: ["list"]));
-        tools.Add(FormatTool("apply_style", "문단 스타일", "Apply an existing paragraph style by its document name.",
+        tools.Add(FormatTool("apply_style", "문단 스타일", "Apply an existing paragraph style by its document name. Nested cells require read_context.supportsNestedCellParagraphStyles.",
             [new("style", "스타일", "string", Max: 100)], required: ["style"]));
         tools.Add(FormatTool("page_setup", "쪽 설정", "Change paper, orientation or margins for all document sections (default), or just the current section.",
             PaperFields, page: true));
@@ -114,6 +114,8 @@ internal static partial class LocalAgentDocumentTools
             if (scope is not ("section" or "document")) throw new InvalidDataException("scope must be section or document.");
             bool wholeDocument = page && scope == "document";
             var target = FormatTarget(context, args, page, wholeDocument);
+            if (name == "apply_style" && target.Match.Anchor.CellPath.Length > 1 && !context.NestedCellParagraphStyles)
+                throw new NotSupportedException("Update the native library to apply a paragraph style in a nested table cell.");
             var operation = new FormatOperation(label, name, target.Range, target.Match, options, wholeDocument);
             string location = wholeDocument ? "문서 전체" : page ? $"{target.Match.Anchor.Section + 1}구역" : label;
             return new(context.ComputeHash(), $"{location} · {string.Join(", ", summary)}", target.Id) { Operation = operation };
