@@ -75,6 +75,33 @@ def exercise(call, info):
     assert call("copySelection", cancelled["revision"])["payload"] == formatted
 
 
+def explicit_range(call, info):
+    revision = info()["revision"]
+    # The active selection is intentionally outside the addressed range.
+    original = selection((0, 3), (0, 1))
+    call("setSelection", revision, selection=selection((0, 3), (0, 3)))
+    revision = call("pasteText", revision, text="\nB")["outcome"]["revision"]
+    call("setSelection", revision, selection=original)
+    assert call("copySelection", revision)["payload"]["plainText"] == "새😀"
+    target = selection((1, 0), (1, 1))
+    outcome = call("pasteTextRange", revision, selection=target, text="가🌱\r\n둘\n")["outcome"]
+    changed = outcome["revision"]
+    assert outcome["documentChanged"] and outcome["historyChanged"] and changed > revision, outcome
+    assert outcome["selection"] == selection((3, 0), (3, 0)), outcome
+    call("setSelection", changed, selection=selection((1, 0), (3, 0)))
+    assert call("copySelection", changed)["payload"]["plainText"] == "가🌱\n둘\n"
+    restored = call("undo", changed)["outcome"]
+    assert restored["selection"] == original, restored
+    assert call("copySelection", restored["revision"])["payload"]["plainText"] == "새😀"
+    redone = call("redo", restored["revision"])["outcome"]
+    latest = redone["revision"]
+    call("setSelection", latest, selection=selection((1, 0), (3, 0)))
+    assert call("copySelection", latest)["payload"]["plainText"] == "가🌱\n둘\n"
+    rejected("staleRevision", lambda: call("pasteTextRange", revision, selection=target, text="x\ny"))
+    rejected("invalidArgument", lambda: call("pasteTextRange", latest, selection=selection((999, 1), (999, 1)), text="x\ny"))
+    assert info()["revision"] == latest and call("copySelection", latest)["payload"]["plainText"] == "가🌱\n둘\n"
+
+
 def sync_contract(library):
     host = NativeHost(library)
     handle = host.open_bytes()
@@ -85,6 +112,7 @@ def sync_contract(library):
             return host.request(handle, op=op, expectedRevision=revision, **fields)
 
         exercise(call, lambda: host.request(handle, op="info"))
+        explicit_range(call, lambda: host.request(handle, op="info"))
         for op in ("copySelection", "cutSelection", "pasteText", "pasteHtml"):
             fields = {"text": "x"} if op == "pasteText" else {"html": "<p>x</p>"} if op == "pasteHtml" else {}
             rejected("invalidArgument", lambda op=op, fields=fields: host.request(handle, op=op, **fields))
@@ -125,6 +153,9 @@ def worker_contract(library):
         copied = worker.wait(request)
         assert copied["ok"] and copied["kind"] == "clipboard", copied
         assert copied["payload"]["plainText"] == "새😀", copied
+        explicit_range(call, info)
+        revision = info()["revision"]
+        call("setSelection", revision, selection=selection((0, 1), (0, 3)))
         cut = call("cutSelection", revision)
         assert cut["payload"] == copied["payload"] and cut["outcome"]["documentChanged"], cut
         for op in ("copySelection", "cutSelection", "pasteText", "pasteHtml"):

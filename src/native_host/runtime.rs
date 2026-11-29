@@ -407,6 +407,12 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         text: String,
     },
+    /// One atomic, possibly multi-paragraph paste at a captured scalar range.
+    PasteTextRange {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
+        text: String,
+    },
     /// Replace a caller-named range, preserving the live selection for undo.
     ReplaceRange {
         target: NativeRuntimeTarget,
@@ -665,6 +671,9 @@ impl NativeRuntimeCommand {
                 }))
             }),
             Self::ReplaceRange {
+                selection, text, ..
+            }
+            | Self::PasteTextRange {
                 selection, text, ..
             } => selection_bytes(selection).and_then(|bytes| bytes.checked_add(text.capacity())),
             Self::ExecuteCommand {

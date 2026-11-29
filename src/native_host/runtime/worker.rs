@@ -475,6 +475,17 @@ fn execute(
                 .paste_text(target.revision, &text)
                 .map(O::Edited)
         }
+        C::PasteTextRange {
+            target,
+            selection,
+            text,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_text_range(target.revision, &selection, &text)
+                .map(O::Edited)
+        }
         C::PasteHtml { target, html } => {
             let doc = document(owner)?;
             doc.check(target)?;

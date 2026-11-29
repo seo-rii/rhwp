@@ -305,6 +305,11 @@ enum Request {
         text: String,
         expected_revision: u64,
     },
+    PasteTextRange {
+        text: String,
+        selection: NativeTextSelection,
+        expected_revision: u64,
+    },
     PasteHtml {
         html: String,
         expected_revision: u64,
@@ -1093,6 +1098,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfPages":rhwp_core::native_host::runtime::MAX_LIVE_PDF_PAGES,
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
+        capabilities["pasteTextRange"] = true.into();
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
         capabilities["tableEdgeResize"] = true.into();
@@ -1307,6 +1313,7 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"kind":"clipboard","payload":payload,"outcome":outcome}))
                 },
                 Request::PasteText {text,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_text(expected_revision,&text)?)),
+                Request::PasteTextRange {text,selection,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_text_range(expected_revision,&selection,&text)?)),
                 Request::PasteHtml {html,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_html(expected_revision,&html)?)),
                 Request::PrepareSave { format } => {
                     let prepared = record.prepare_save(format)?;

@@ -102,14 +102,39 @@ impl NativeEditor {
         expected_revision: u64,
         text: &str,
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.paste_plain_text(expected_revision, None, text)
+    }
+
+    /// Paste into an explicit scalar range. Undo restores the editor selection
+    /// from before the operation, including when it was in a different paragraph.
+    pub fn paste_text_range(
+        &mut self,
+        expected_revision: u64,
+        selection: &NativeTextSelection,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.paste_plain_text(expected_revision, Some(selection), text)
+    }
+
+    fn paste_plain_text(
+        &mut self,
+        expected_revision: u64,
+        explicit: Option<&NativeTextSelection>,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(expected_revision)?;
         check_input_size(text)?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         check_text_controls(&text)?;
-        if text.is_empty() {
+        if text.is_empty() && explicit.is_none() {
             return self.set_selection(expected_revision, self.selection().clone());
         }
-        let selection = self.selection().clone();
+        let selection = explicit
+            .cloned()
+            .unwrap_or_else(|| self.selection().clone());
+        if explicit.is_some() {
+            Self::validate_selection(self.session().document(), &selection)?;
+        }
         if !text.contains('\n') {
             return self.replace_range(expected_revision, &selection, &text);
         }
@@ -143,7 +168,7 @@ impl NativeEditor {
                 },
             );
         }
-        self.edit_transaction(expected_revision, |core| {
+        let paste = |core: &mut DocumentCore| {
             Self::apply_replacement(core, &selection, lines[0])?;
             let mut focus = start.clone();
             focus.scalar_offset = focus
@@ -173,7 +198,12 @@ impl NativeEditor {
                 anchor: focus.clone(),
                 focus,
             })
-        })
+        };
+        if explicit.is_some() {
+            self.edit_explicit_ranges_transaction(expected_revision, paste)
+        } else {
+            self.edit_transaction(expected_revision, paste)
+        }
     }
 
     pub fn paste_html(
