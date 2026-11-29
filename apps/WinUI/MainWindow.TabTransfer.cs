@@ -69,11 +69,15 @@ public sealed partial class MainWindow
 
     internal void UpdateTabDragAvailability()
     {
-        if (app.TabMoveWindow is null && !windowClosed)
-        {
-            tabs.CanTearOutTabs = tabs.Visibility == Visibility.Visible && tabs.TabItems.Count != 0 &&
-                !managingDocuments && !closingWindow &&
-                tabs.TabItems.OfType<TabViewItem>().All(CanTransfer);
-        }
+        if (windowClosed)
+            return;
+
+        bool ready = tabs.Visibility == Visibility.Visible && tabs.TabItems.Count != 0 &&
+            !managingDocuments && !closingWindow && tabs.TabItems.OfType<TabViewItem>().All(CanTransfer);
+        // WinUI discovers drop targets through CanTearOutTabs. A reserved tear-out window
+        // can outlive the pointer gesture, including while a new editor window opens.
+        // Keep the source registered during the native move, and register ready targets immediately.
+        if (ready || app.TabMoveWindow is null)
+            tabs.CanTearOutTabs = ready;
     }
 }
