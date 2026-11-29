@@ -6,7 +6,8 @@ namespace Rhwp.WinUI;
 internal sealed record LocalAgentEditorCommand(string Id, string Label, string? Character = null, string? Alignment = null,
     bool Break = false, Func<TextSelection, bool>? CanRun = null,
     Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, TextSelection, CancellationToken, Task<EditResult>>? Apply = null,
-    string? Requires = null, Func<LocalAgentContext, bool>? Available = null);
+    string? Requires = null, Func<LocalAgentContext, bool>? Available = null,
+    Func<JsonElement, LocalAgentOperation>? PrepareArguments = null);
 
 internal static partial class LocalAgentDocumentTools
 {
@@ -47,18 +48,32 @@ internal static partial class LocalAgentDocumentTools
                     enabled = ctx.CanPropose && (cmd.Break ? target is not null && CommandBodyCaret(target) :
                         cmd.CanRun is null || target is not null && cmd.CanRun(target)) }) });
             }));
-        tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text.",
+        tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text. Header/footer field commands require headerFooter, paragraph and offset in that header/footer.",
             WriteSchema(new {
                 command = new { type = "string", minLength = 1, maxLength = 100, description = "Use an id returned by list_commands for this document." }, targetId = new { type = "string" },
                 find = new { type = "string", minLength = 1, maxLength = 500 }, occurrence = new { type = "integer", minimum = 1 },
-                place = new { type = "string", @enum = new[] { "select", "before", "after" } }
+                place = new { type = "string", @enum = new[] { "select", "before", "after" } },
+                headerFooter = new { type = "string", @enum = new[] { "header", "footer" } },
+                paragraph = new { type = "integer", minimum = 0, description = "Zero-based header/footer paragraph." },
+                offset = new { type = "integer", minimum = 0, description = "Unicode scalar offset within that header/footer paragraph." }
             }, "command"), ctx => ctx.CanPropose,
             (context, args) =>
             {
-                if (args.EnumerateObject().Any(p => p.Name is not ("command" or "targetId" or "find" or "occurrence" or "place" or "expectedSha256")))
+                if (args.EnumerateObject().Any(p => p.Name is not ("command" or "targetId" or "find" or "occurrence" or "place" or "expectedSha256"
+                    or "headerFooter" or "paragraph" or "offset")))
                     throw new InvalidDataException("Unrecognized run_command argument.");
                 var id = args.GetProperty("command").GetString();
                 var command = commands.SingleOrDefault(c => c.Id == id && c.Available?.Invoke(context) != false) ?? throw new InvalidDataException("Choose a command from list_commands.");
+                bool headerArguments = args.TryGetProperty("headerFooter", out _) || args.TryGetProperty("paragraph", out _) || args.TryGetProperty("offset", out _);
+                if (command.PrepareArguments is { } prepare)
+                {
+                    if (args.TryGetProperty("find", out _) || args.TryGetProperty("place", out _) || args.TryGetProperty("occurrence", out _))
+                        throw new InvalidDataException("Address this command by its header/footer paragraph and offset.");
+                    var reviewed = FormatTarget(context, args, page: true, wholeDocument: true);
+                    var operation = prepare(args);
+                    return new(context.ComputeHash(), operation.Label, reviewed.Id) { Operation = operation };
+                }
+                if (headerArguments) throw new InvalidDataException("Only header/footer field commands accept a header/footer position.");
                 var target = FormatTarget(context, args, false);
                 var match = target.Match;
                 string? place = args.TryGetProperty("place", out var p) ? p.GetString() : "select";
