@@ -243,6 +243,20 @@ fn execute(
                 formatting,
             })
         }
+        C::DocumentHistory {
+            target,
+            section,
+            start,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::DocumentHistory {
+                target,
+                history: doc
+                    .session()
+                    .document_history(target.revision, section, start)?,
+            })
+        }
         C::ParagraphStyles { target, selection } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -270,6 +284,15 @@ fn execute(
                 header_footer,
             })
         }
+        C::PageBorderFill { target, page } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let border_fill = doc.session().page_border_fill(target.revision, page)?;
+            Ok(O::PageBorderFill {
+                target,
+                border_fill,
+            })
+        }
         C::PageSetup {
             target,
             page,
@@ -293,6 +316,22 @@ fn execute(
                 font_generation: session.font_generation(),
                 page,
                 table: session.table_object(target.revision, &position, page)?,
+            })
+        }
+        C::TextShape {
+            target,
+            selection,
+            cell_block,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let (values, editable) =
+                doc.editor()?
+                    .text_shape(target.revision, &selection, cell_block)?;
+            Ok(O::TextShape {
+                target,
+                values,
+                editable,
             })
         }
         C::TableCellAppearance {
@@ -914,7 +953,10 @@ pub(super) fn worker_loop(
         let grows_output_reservation = matches!(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
+                | NativeRuntimeCommand::DocumentHistory { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::TextShape { .. }
+                | NativeRuntimeCommand::PageBorderFill { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
                 | NativeRuntimeCommand::ShapeObject { .. }
         );
@@ -961,7 +1003,12 @@ pub(super) fn worker_loop(
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
             }
+            Ok(NativeRuntimeOutput::DocumentHistory { history, .. }) => history.retained_bytes(),
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::TextShape { values, .. }) => values.retained_bytes(),
+            Ok(NativeRuntimeOutput::PageBorderFill { border_fill, .. }) => {
+                border_fill.retained_bytes()
+            }
             Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
                 appearance.retained_bytes()
             }

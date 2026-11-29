@@ -207,9 +207,18 @@ enum Request {
         font_generation: u64,
         selection: NativeTextSelection,
     },
+    DocumentHistory {
+        expected_revision: u64,
+        section: u32,
+        start: u32,
+    },
     ParagraphStyles {
         expected_revision: u64,
         selection: NativeTextSelection,
+    },
+    PageBorderFill {
+        expected_revision: u64,
+        page: u32,
     },
     PageSetup {
         expected_revision: u64,
@@ -229,6 +238,12 @@ enum Request {
         expected_revision: u64,
         position: NativeTextPosition,
         page: u32,
+    },
+    TextShape {
+        expected_revision: u64,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
     },
     TableCellAppearance {
         expected_revision: u64,
@@ -674,7 +689,7 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
     let result: Result<Value, NativeHostError> = (|| {
         Ok(match output {
             NativeRuntimeOutput::CommandExecuted(result) => {
-                json!({"ok":true,"kind":"command","outcome":result.outcome,"preferredX":result.preferred_x})
+                json!({"ok":true,"kind":"command","outcome":result.outcome,"preferredX":result.preferred_x,"movedPicture":result.moved_picture})
             }
             NativeRuntimeOutput::SelectionFormatting {
                 target,
@@ -685,6 +700,10 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"selectionFormatting","target":target,
                     "fontGeneration":font_generation,"selection":selection,"formatting":formatting})
             }
+            NativeRuntimeOutput::DocumentHistory { target, history } => {
+                json!({"ok":true,"kind":"documentHistory","target":target,
+                "sectionCount":history.section_count,"paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs})
+            }
             NativeRuntimeOutput::ParagraphStyles {
                 target,
                 selection,
@@ -692,6 +711,12 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             } => {
                 json!({"ok":true,"kind":"paragraphStyles","target":target,"selection":selection,
                     "currentStyleId":paragraph_styles.current_style_id,"styles":paragraph_styles.styles})
+            }
+            NativeRuntimeOutput::PageBorderFill {
+                target,
+                border_fill,
+            } => {
+                json!({"ok":true,"kind":"pageBorderFill","target":target,"borderFill":border_fill})
             }
             NativeRuntimeOutput::PageSetup { target, page_setup } => {
                 json!({"ok":true,"kind":"pageSetup","target":target,"pageSetup":page_setup})
@@ -710,6 +735,13 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             } => {
                 json!({"ok":true,"kind":"tableObject","target":target,
                     "fontGeneration":font_generation,"page":page,"table":table})
+            }
+            NativeRuntimeOutput::TextShape {
+                target,
+                values,
+                editable,
+            } => {
+                json!({"ok":true,"kind":"textShape","target":target,"values":values,"editable":editable})
             }
             NativeRuntimeOutput::TableCellAppearance { target, appearance } => {
                 json!({"ok":true,"kind":"tableCellAppearance","target":target,"appearance":appearance})
@@ -1035,10 +1067,13 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["textShapeFormatting"] = true.into();
+        capabilities["documentHistory"] = true.into();
         capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
+        capabilities["pageBorderFill"] = true.into();
         capabilities["pageLayoutCommands"] = true.into();
         capabilities["headerFooterEdit"] = true.into();
         capabilities["insertEquation"] = true.into();
@@ -1065,6 +1100,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["pictureObjectProperties"] = true.into();
         capabilities["drawingObjectSelection"] = true.into();
         capabilities["picturePlacement"] = true.into();
+        capabilities["movePictureObject"] = true.into();
         capabilities["cellPictureObjectProperties"] = true.into();
         capabilities["maxPictureObjectSize"] = MAX_PICTURE_SIZE.into();
         Ok(capabilities)
@@ -1140,16 +1176,25 @@ pub unsafe extern "C" fn rhwp_session_request(
                     });
                     Ok(json!({"ok":true,"snapshot":session.accessibility_snapshot(&request, selection)?}))
                 }
-                Request::ExecuteCommand {command,expected_revision}=>{let result=record.editor_mut()?.execute_command(expected_revision,command)?;Ok(json!({"ok":true,"outcome":result.outcome,"preferredX":result.preferred_x}))},
+                Request::ExecuteCommand {command,expected_revision}=>{let result=record.editor_mut()?.execute_command(expected_revision,command)?;Ok(json!({"ok":true,"outcome":result.outcome,"preferredX":result.preferred_x,"movedPicture":result.moved_picture}))},
                 Request::SelectionFormatting {expected_revision, font_generation, selection}=>{
                     let formatting=record.editor_mut()?.selection_formatting(expected_revision,font_generation,&selection)?;
                     Ok(json!({"ok":true,"kind":"selectionFormatting","revision":expected_revision,
                         "fontGeneration":font_generation,"selection":selection,"formatting":formatting}))
                 },
+                Request::DocumentHistory { expected_revision,section,start } => {
+                    let history=session.document_history(expected_revision,section,start)?;
+                    Ok(json!({"ok":true,"kind":"documentHistory","revision":expected_revision,"sectionCount":history.section_count,
+                        "paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs}))
+                },
                 Request::ParagraphStyles { expected_revision, selection } => {
                     let styles = record.editor_mut()?.paragraph_styles(expected_revision, &selection)?;
                     Ok(json!({"ok":true,"kind":"paragraphStyles","revision":expected_revision,
                         "selection":selection,"currentStyleId":styles.current_style_id,"styles":styles.styles}))
+                },
+                Request::PageBorderFill { expected_revision, page } => {
+                    let border_fill = session.page_border_fill(expected_revision, page)?;
+                    Ok(json!({"ok":true,"kind":"pageBorderFill","revision":expected_revision,"borderFill":border_fill}))
                 },
                 Request::PageSetup { expected_revision, page, section } => {
                     let page_setup = session.page_setup(expected_revision, page, section)?;
@@ -1171,6 +1216,10 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let table=session.table_object(expected_revision,&position,page)?;
                     Ok(json!({"ok":true,"kind":"tableObject","revision":expected_revision,
                         "fontGeneration":session.font_generation(),"page":page,"table":table}))
+                },
+                Request::TextShape { expected_revision, selection, cell_block } => {
+                    let (values, editable) = record.editor_mut()?.text_shape(expected_revision, &selection, cell_block)?;
+                    Ok(json!({"ok":true,"kind":"textShape","revision":expected_revision,"values":values,"editable":editable}))
                 },
                 Request::TableCellAppearance { expected_revision, selection, all } => {
                     let appearance = session.table_cell_appearance(expected_revision, &selection, all)?;

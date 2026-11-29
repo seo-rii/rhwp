@@ -1011,6 +1011,11 @@ impl WebCanvasRenderer {
             self.ctx.set_fill_style_str(&color_to_css(color));
             self.ctx.fill_rect(bbox.x, bbox.y, bbox.width, bbox.height);
         }
+        if let Some(pattern) = &bg.pattern {
+            if self.apply_pattern_fill(pattern) {
+                self.ctx.fill_rect(bbox.x, bbox.y, bbox.width, bbox.height);
+            }
+        }
         if let Some(grad) = &bg.gradient {
             if self.apply_gradient_fill(grad, bbox.x, bbox.y, bbox.width, bbox.height) {
                 self.ctx.fill_rect(bbox.x, bbox.y, bbox.width, bbox.height);

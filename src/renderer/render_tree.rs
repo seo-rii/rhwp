@@ -949,6 +949,9 @@ pub struct PageNode {
 /// 페이지 배경 노드
 #[derive(Debug, Clone, Serialize)]
 pub struct PageBackgroundNode {
+    /// Section page background hatching uses the same page-origin pattern as shapes and cells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<super::PatternFillInfo>,
     /// 배경색
     pub background_color: Option<ColorRef>,
     /// 테두리 색상

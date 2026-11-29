@@ -1917,6 +1917,7 @@ impl SkiaLayerRenderer {
                                 bbox,
                                 &ShapeStyle {
                                     fill_color: background.background_color,
+                                    pattern: background.pattern,
                                     ..Default::default()
                                 },
                                 background.gradient.as_deref(),
@@ -3574,6 +3575,7 @@ mod tests {
                     BoundingBox::new(0.0, 0.0, 8.0, 8.0),
                     PageBackgroundNode {
                         background_color: Some(0x0000ff00),
+                        pattern: None,
                         border_color: Some(0x00ff0000),
                         border_width: 2.0,
                         gradient: None,
@@ -3608,6 +3610,7 @@ mod tests {
                     BoundingBox::new(0.0, 0.0, 8.0, 8.0),
                     PageBackgroundNode {
                         background_color: None,
+                        pattern: None,
                         border_color: None,
                         border_width: 0.0,
                         gradient: None,

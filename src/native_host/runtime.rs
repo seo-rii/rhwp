@@ -33,6 +33,7 @@ use super::commands::{
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
 use super::header_footer_edit::NativeHeaderFooter;
+use super::page_border_fill::NativePageBorderFill;
 use super::page_setup::NativePageSetup;
 use super::paragraph_style::NativeParagraphStyles;
 use super::picture_object::{
@@ -205,10 +206,21 @@ pub enum NativeRuntimeCommand {
         page: u32,
         address: NativePictureObjectAddress,
     },
+    TextShape {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+    },
     SelectionFormatting {
         target: NativeRuntimeTarget,
         font_generation: u64,
         selection: NativeTextSelection,
+    },
+    DocumentHistory {
+        target: NativeRuntimeTarget,
+        section: u32,
+        start: u32,
     },
     ParagraphStyles {
         target: NativeRuntimeTarget,
@@ -218,6 +230,10 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: u32,
         is_header: bool,
+    },
+    PageBorderFill {
+        target: NativeRuntimeTarget,
+        page: u32,
     },
     PageSetup {
         target: NativeRuntimeTarget,
@@ -455,7 +471,11 @@ impl NativeRuntimeCommand {
         }
         if let Self::ShapeObject { address, .. }
         | Self::ExecuteCommand {
-            command: NativeEditCommand::EditShapeText { shape: address },
+            command:
+                NativeEditCommand::EditShapeText { shape: address }
+                | NativeEditCommand::MovePictureObject {
+                    picture: address, ..
+                },
             ..
         } = self
         {
@@ -577,7 +597,29 @@ impl NativeRuntimeCommand {
                 ..
             }
             | Self::ParagraphStyles { selection, .. } => selection_bytes(selection),
-            Self::TableCellAppearance { selection, .. } => selection_bytes(selection),
+            Self::TextShape { selection, .. } | Self::TableCellAppearance { selection, .. } => {
+                selection_bytes(selection)
+            }
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTextShape {
+                        selection,
+                        paragraph,
+                        character,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection)
+                .and_then(|n| {
+                    n.checked_add(super::commands::cell_appearance::property_bytes(paragraph))
+                })
+                .and_then(|n| {
+                    n.checked_add(super::commands::cell_appearance::property_bytes(character))
+                }),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetPageBorderFill { properties, .. },
+                ..
+            } => Some(super::commands::cell_appearance::property_bytes(properties)),
             Self::ExecuteCommand {
                 command:
                     NativeEditCommand::FormatTableCells {
@@ -779,6 +821,10 @@ impl NativeRuntimePreparedSave {
 }
 
 pub enum NativeRuntimeOutput {
+    DocumentHistory {
+        target: NativeRuntimeTarget,
+        history: super::history::NativeHistoryChunk,
+    },
     Info(NativeRuntimeInfo),
     CommandExecuted(NativeCommandOutcome),
     SelectionFormatting {
@@ -796,6 +842,10 @@ pub enum NativeRuntimeOutput {
         target: NativeRuntimeTarget,
         header_footer: NativeHeaderFooter,
     },
+    PageBorderFill {
+        target: NativeRuntimeTarget,
+        border_fill: NativePageBorderFill,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
@@ -805,6 +855,11 @@ pub enum NativeRuntimeOutput {
         font_generation: u64,
         page: u32,
         table: NativeTableObject,
+    },
+    TextShape {
+        target: NativeRuntimeTarget,
+        values: super::commands::text_shape::NativeTextShape,
+        editable: bool,
     },
     TableCellAppearance {
         target: NativeRuntimeTarget,
@@ -919,10 +974,13 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::Info(_) => "Info",
             Self::CommandExecuted(_) => "CommandExecuted",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
+            Self::DocumentHistory { .. } => "DocumentHistory",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
+            Self::PageBorderFill { .. } => "PageBorderFill",
             Self::HeaderFooter { .. } => "HeaderFooter",
             Self::TableObject { .. } => "TableObject",
+            Self::TextShape { .. } => "TextShape",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",
             Self::PictureObject { .. } => "PictureObject",

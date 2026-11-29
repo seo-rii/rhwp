@@ -1844,7 +1844,7 @@ fn parse_visibility(e: &quick_xml::events::BytesStart, sec_def: &mut SectionDef)
             }
             b"border" => {
                 let v = attr_str(&attr);
-                sec_def.hide_border = v == "HIDE_ALL";
+                sec_def.hide_border = matches!(v.as_str(), "HIDE_FIRST" | "HIDE_ALL");
                 if sec_def.hide_border {
                     sec_def.flags |= 0x0008;
                 } else {
@@ -1860,7 +1860,7 @@ fn parse_visibility(e: &quick_xml::events::BytesStart, sec_def: &mut SectionDef)
             }
             b"fill" => {
                 let v = attr_str(&attr);
-                sec_def.hide_fill = v == "HIDE_ALL";
+                sec_def.hide_fill = matches!(v.as_str(), "HIDE_FIRST" | "HIDE_ALL");
                 if sec_def.hide_fill {
                     sec_def.flags |= 0x0010;
                 } else {

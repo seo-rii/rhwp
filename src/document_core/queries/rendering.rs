@@ -3212,8 +3212,9 @@ impl DocumentCore {
                                 let css = background
                                     .background_color
                                     .map(crate::document_core::helpers::color_ref_to_css);
-                                let complex =
-                                    background.gradient.is_some() || background.image.is_some();
+                                let complex = background.gradient.is_some()
+                                    || background.image.is_some()
+                                    || background.pattern.is_some();
                                 *page_background = Some((css, complex));
                             }
                         }
@@ -3827,7 +3828,16 @@ impl DocumentCore {
             sd.hide_fill = hide_first;
         }
 
+        if let Some(value) = json_bool(json, "firstPageBorder") {
+            sd.first_page_border = value;
+        }
+        if let Some(value) = json_bool(json, "firstPageFill") {
+            sd.first_page_fill = value;
+        }
         let flags = &mut sd.flags;
+        *flags = (*flags & !0x0300)
+            | (u32::from(sd.first_page_border) << 8)
+            | (u32::from(sd.first_page_fill) << 9);
         if pbf.ui_basis == PageBorderUiBasis::Page {
             pbf.attr |= 0x01;
         } else {
@@ -3854,6 +3864,8 @@ impl DocumentCore {
                     ctrl_sd.page_border_fill = updated_sd.page_border_fill.clone();
                     ctrl_sd.hide_border = updated_sd.hide_border;
                     ctrl_sd.hide_fill = updated_sd.hide_fill;
+                    ctrl_sd.first_page_border = updated_sd.first_page_border;
+                    ctrl_sd.first_page_fill = updated_sd.first_page_fill;
                     ctrl_sd.flags = updated_sd.flags;
                     break;
                 }
@@ -8794,7 +8806,7 @@ impl DocumentCore {
 
         // [#5717] 구역정의 "첫 쪽에만 테두리/배경 표시" (flags bit 8/9,
         // HWPX visibility SHOW_FIRST) — 켜진 구역은 첫 쪽 밖에서 억제한다.
-        let (first_page_border, first_page_fill) = self
+        let (first_page_border, first_page_fill, hide_border, hide_fill) = self
             .document
             .sections
             .get(page_content.section_index)
@@ -8802,9 +8814,13 @@ impl DocumentCore {
                 (
                     s.section_def.first_page_border,
                     s.section_def.first_page_fill,
+                    s.section_def.hide_border,
+                    s.section_def.hide_fill,
                 )
             })
-            .unwrap_or((false, false));
+            .unwrap_or_default();
+        self.layout_engine
+            .set_page_border_fill_hide_first(hide_border, hide_fill);
         self.layout_engine
             .set_page_border_fill_first_page_only(first_page_border, first_page_fill);
 

@@ -494,7 +494,7 @@ fn has_inline_table_text(node: &RenderNode, host: &CellContext, control: usize) 
     }
 }
 
-fn cell_at_point(
+pub(super) fn cell_at_point(
     core: &DocumentCore,
     root: &RenderNode,
     point: NativeTableCellPoint,
