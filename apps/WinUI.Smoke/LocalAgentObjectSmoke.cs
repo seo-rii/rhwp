@@ -26,6 +26,11 @@ internal static class LocalAgentObjectSmoke
                 ("insert_textbox", new { after = "대상", text = "상자 안 텍스트" }, "drawText", "상자 안 텍스트"),
                 ("new_page_number", new { find = "대상", start = 4 }, "newNum", null),
                 ("set_header_footer", new { kind = "footer", text = "아래쪽" }, "footer", "아래쪽"),
+                ("run_command", new { command = "insert:endnote", find = "대상", place = "after" }, "endNote", null),
+                ("run_command", new { command = "page:insert-field-pagenum", headerFooter = "header" }, "autoNum", "PAGE"),
+                ("run_command", new { command = "page:insert-field-totalpage", headerFooter = "footer", paragraph = 0, offset = 0 }, "autoNum", "TOTAL_PAGE"),
+                ("run_command", new { command = "page:insert-field-filename", headerFooter = "header" }, "fieldBegin", "$F"),
+                ("run_command", new { command = "edit:delete", find = "대상" }, "t", "한😀  끝"),
             })
             {
                 var page = await worker.NewAsync(token, discardChanges: true);
@@ -65,7 +70,7 @@ internal static class LocalAgentObjectSmoke
                 var paragraphs = await worker.AgentInspectAsync(undo.Target, new { kind = "paragraphs", section = 0, from = 0, count = 5 }, token);
                 Require(document.GetProperty("lastBody").GetProperty("scalarOffset").GetUInt32() == 7 &&
                     paragraphs.GetProperty("paragraphs")[0].GetProperty("text").GetString() == text &&
-                    !XDocument.Parse(await SectionXml()).Descendants().Any(e => e.Name.LocalName == xmlName), $"{toolName} single undo");
+                    (xmlName == "t" || !XDocument.Parse(await SectionXml()).Descendants().Any(e => e.Name.LocalName == xmlName)), $"{toolName} single undo");
                 Console.WriteLine($"{toolName}: native approval, saved element and undo passed");
 
                 async Task<string> SectionXml()
