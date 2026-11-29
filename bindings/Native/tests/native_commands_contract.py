@@ -1074,6 +1074,91 @@ def table_edge_drag(library):
         undo(); assert sizes(save())==merged
 
 
+
+def addressed_table_edits(library):
+    import xml.etree.ElementTree as ET
+
+    with NativeWorker(library) as worker:
+        def call(**command):
+            reply = worker.wait(worker.submit(command))
+            assert reply['ok'], reply
+            return reply
+
+        assert worker.host.call('capabilities')['addressedTableEdits']
+        info = call(op='new', replace=None)['info']
+        target = {key: info[key] for key in ('documentId', 'revision')}
+        body = dict(section=0, paragraph=0, scalarOffset=0, cellPath=[])
+        call(op='beginEdit', target=target, selection=dict(anchor=body, focus=body))
+
+        def edit(**command):
+            result = call(op='executeCommand', target=target, command=command)['outcome']
+            assert result['documentChanged'], result
+            target['revision'] = result['revision']
+            return result['selection']['focus']
+
+        def undo():
+            target['revision'] = call(op='undo', target=target)['outcome']['revision']
+
+        def section():
+            out = call(op='prepareSave', target=target, format='hwpx')
+            data = worker.copy_buffer(out)
+            call(op='cancelSave', documentId=target['documentId'], token=out['token'])
+            with ZipFile(BytesIO(data)) as archive:
+                return ET.fromstring(archive.read('Contents/section0.xml'))
+
+        def cells():
+            return section().findall('.//{*}tbl/{*}tr/{*}tc')
+
+        def text_grid():
+            return [''.join(n.text or '' for n in c.iterfind('.//{*}t')) for c in cells()]
+
+        def table_xml_sizes():
+            return [(int(e.get('width')), int(e.get('height'))) for c in cells()
+                    for e in [c.find('{*}cellSz')]]
+
+        original = ['항목', '분류', '우유🥛', '2개', '귤', '3개']
+        ref = edit(command='createPopulatedTable', placement='end', columns=2, cells=original)
+        assert text_grid() == original
+        undo()
+        assert not cells(), 'one undo must remove all six populated cells'
+        ref = edit(command='createPopulatedTable', placement='start', columns=2, cells=original)
+
+        def at(**action):
+            return edit(command='editAddressedTable', position=ref, action=action)
+
+        at(kind='setText', row=2, column=1, text='네 개🍊')
+        assert text_grid() == original[:-1] + ['네 개🍊']
+        undo()
+        assert text_grid() == original
+        old = table_xml_sizes()
+        at(kind='setSize', columnWidth=7287, rowHeight=3210)
+        expected = [(7287 if i % 2 == 0 else w, 3210 if i // 2 == 0 else h) for i, (w,h) in enumerate(old)]
+        assert table_xml_sizes() == expected, (table_xml_sizes(), expected)
+        undo()
+        assert table_xml_sizes() == old
+
+        at(kind='format', scope='column', properties={'fillType':'solid','fillColor':'#ae2233','verticalAlign':2})
+        ids = [c.get('borderFillIDRef') for c in cells()]
+        assert len(set(ids[::2])) == len(set(ids[1::2])) == 1 and ids[0] != ids[1], ids
+        assert all(c.find('{*}subList').get('vertAlign') == 'BOTTOM' for c in cells()[::2])
+        undo()
+        assert len(set(c.get('borderFillIDRef') for c in cells())) == 1
+
+        line = dict(type=3, width=7, color='#3366ff')
+        at(kind='format', scope='row', properties={side:line for side in ['borderTop','borderLeft','borderRight','borderBottom']})
+        ids = [c.get('borderFillIDRef') for c in cells()]
+        assert ids[0] == ids[1] and ids[0] != ids[2] and len(set(ids[2:])) == 1, ids
+        undo()
+        at(kind='merge', direction='right', span=2)
+        assert len(cells()) == 5 and cells()[0].find('{*}cellSpan').get('colSpan') == '2'
+        denied = worker.wait(worker.submit(dict(op='executeCommand',target=target,command=dict(
+            command='editAddressedTable', position=ref, action=dict(kind='setText', row=0, column=1, text='wrong')))))
+        assert not denied['ok'], denied
+        assert len(cells()) == 5
+        undo()
+        assert text_grid() == original
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True)
@@ -1088,3 +1173,4 @@ if __name__ == "__main__":
     page_setup(library)
     table_object_properties(library)
     table_edge_drag(library)
+    addressed_table_edits(library)

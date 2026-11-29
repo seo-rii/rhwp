@@ -684,6 +684,34 @@ impl NativeRuntimeCommand {
             } => selection_bytes(selection)
                 .and_then(|n| n.checked_add(serde_json::to_vec(action).ok()?.len())),
             Self::ExecuteCommand {
+                command: NativeEditCommand::CreatePopulatedTable { anchor, cells, .. },
+                ..
+            } => cells
+                .capacity()
+                .checked_mul(std::mem::size_of::<String>())
+                .and_then(|bytes| {
+                    cells
+                        .iter()
+                        .try_fold(bytes, |n, value| n.checked_add(value.capacity()))
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(anchor.as_ref().map_or(0, |p| {
+                        p.cell_path.capacity().saturating_mul(std::mem::size_of::<
+                            crate::document_core::native_interaction::NativeCellPathEntry,
+                        >())
+                    }))
+                }),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::EditAddressedTable { position, action },
+                ..
+            } => position
+                .cell_path
+                .capacity()
+                .checked_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >())
+                .and_then(|bytes| bytes.checked_add(action.retained_bytes())),
+            Self::ExecuteCommand {
                 command: NativeEditCommand::ResizeTableEdge { position, .. },
                 ..
             }

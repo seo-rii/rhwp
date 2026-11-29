@@ -44,6 +44,9 @@ mod table_grid;
 #[path = "table_navigation.rs"]
 mod table_navigation;
 pub use table_grid::NativeTableGridAction;
+#[path = "addressed_table.rs"]
+pub mod addressed_table;
+use addressed_table::{NativeAddressedTableAction, NativeTablePlacement};
 
 pub const MAX_CREATE_TABLE_ROWS: u16 = 256;
 pub const MAX_CREATE_TABLE_COLUMNS: u16 = 256;
@@ -422,6 +425,16 @@ pub enum NativeEditCommand {
         rows: u16,
         columns: u16,
     },
+    CreatePopulatedTable {
+        placement: NativeTablePlacement,
+        anchor: Option<NativeTextPosition>,
+        columns: u16,
+        cells: Vec<String>,
+    },
+    EditAddressedTable {
+        position: NativeTextPosition,
+        action: NativeAddressedTableAction,
+    },
     FormatTableCells {
         selection: NativeTextSelection,
         #[serde(default)]
@@ -652,6 +665,17 @@ impl NativeEditor {
             NativeEditCommand::CreateTable { rows, columns } => {
                 self.create_table(expected_revision, rows, columns)?
             }
+            NativeEditCommand::CreatePopulatedTable {
+                placement,
+                anchor,
+                columns,
+                cells,
+            } => {
+                self.create_populated_table(expected_revision, placement, anchor, columns, cells)?
+            }
+            NativeEditCommand::EditAddressedTable { position, action } => {
+                self.edit_addressed_table(expected_revision, position, action)?
+            }
             NativeEditCommand::FormatTableCells {
                 selection,
                 all,
@@ -817,50 +841,60 @@ impl NativeEditor {
         }
 
         self.edit_explicit_ranges_transaction(revision, |core| {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct TableLocation {
-                #[serde(rename = "paraIdx", alias = "cellParaIdx")]
-                paragraph: u32,
-                control_idx: u32,
-            }
-
-            // With semantic controls excluded, the scalar caret is also the
-            // logical caret used by both core table constructors.
-            let section = caret.section as usize;
-            let paragraph = caret.paragraph as usize;
-            let offset = caret.scalar_offset as usize;
-            let created = if caret.cell_path.is_empty() {
-                core.create_table_native(section, paragraph, offset, rows, columns)?
-            } else {
-                core.create_table_in_cell_by_path_native(
-                    section,
-                    paragraph,
-                    &legacy_cell_path(&caret.cell_path),
-                    offset,
-                    rows,
-                    columns,
-                    None,
-                    None,
-                    true,
-                )?
-            };
-            let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
-                HwpError::RenderError(format!("invalid table creation location: {error}"))
-            })?;
-            let mut first_cell = caret;
-            first_cell.set_leaf_paragraph(location.paragraph);
-            first_cell.scalar_offset = 0;
-            first_cell.cell_path.push(NativeCellPathEntry {
-                control: location.control_idx,
-                cell: 0,
-                paragraph: 0,
-            });
+            let first_cell = Self::create_table_at(core, caret, rows, columns)?;
             Ok(NativeTextSelection {
                 anchor: first_cell.clone(),
                 focus: first_cell,
             })
         })
+    }
+
+    fn create_table_at(
+        core: &mut DocumentCore,
+        caret: NativeTextPosition,
+        rows: u16,
+        columns: u16,
+    ) -> Result<NativeTextPosition, NativeHostError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TableLocation {
+            #[serde(rename = "paraIdx", alias = "cellParaIdx")]
+            paragraph: u32,
+            control_idx: u32,
+        }
+
+        // With semantic controls excluded, the scalar caret is also the
+        // logical caret used by both core table constructors.
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let offset = caret.scalar_offset as usize;
+        let created = if caret.cell_path.is_empty() {
+            core.create_table_native(section, paragraph, offset, rows, columns)?
+        } else {
+            core.create_table_in_cell_by_path_native(
+                section,
+                paragraph,
+                &legacy_cell_path(&caret.cell_path),
+                offset,
+                rows,
+                columns,
+                None,
+                None,
+                true,
+            )?
+        };
+        let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
+            HwpError::RenderError(format!("invalid table creation location: {error}"))
+        })?;
+        let mut first_cell = caret;
+        first_cell.set_leaf_paragraph(location.paragraph);
+        first_cell.scalar_offset = 0;
+        first_cell.cell_path.push(NativeCellPathEntry {
+            control: location.control_idx,
+            cell: 0,
+            paragraph: 0,
+        });
+        Ok(first_cell)
     }
 
     pub(super) fn formatting_paragraph(&self) -> Result<&Paragraph, NativeHostError> {
