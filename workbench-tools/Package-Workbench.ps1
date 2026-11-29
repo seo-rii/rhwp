@@ -107,6 +107,7 @@ try {
         @{name='status-progress';args=@('--status-progress-contract-only')},
         @{name='editor-and-pdf';args=@((Join-Path $repo 'samples/hwp-multi-001.hwp'),$form,'--live-pdf')},
         @{name='live-property';args=@('--live-property-contract-only')},
+        @{name='explorer-preview-registration';args=@('--explorer-preview-registration-contract-only')},
         @{name='typing-paint';args=@('--typing-paint-contract-only')},
         @{name='local-agent';args=@('--local-agent-contract-only')},
         @{name='local-agent-page';args=@('--local-agent-page-worker',$form)},
@@ -172,7 +173,7 @@ try {
     }
     Invoke-Check 'gui-explorer-preview' {
         $hwp=Join-Path $repo 'samples/hwp-multi-001.hwp'
-        Run-Gui 'gui-explorer-preview' (Join-Path $smokeRoot 'Verify-ExplorerPreview.ps1') $candidate @('-Helpers',$helper,'-HwpFixture',$hwp,'-HwpxFixture',$form,'-DisposableProfile')
+        Run-Gui 'gui-explorer-preview' (Join-Path $smokeRoot 'Verify-ExplorerPreview.ps1') $candidate @('-Helpers',$helper,'-HwpFixture',$hwp,'-HwpxFixture',$form,'-NativeDll',$dll,'-DisposableProfile')
     } @('publish','inputs')
     $failed=@($manifest.checks.Values | Where-Object {$_.status -ne 'passed'})
     $manifest.status=if ($failed.Count) {'failed'} else {'passed'}
