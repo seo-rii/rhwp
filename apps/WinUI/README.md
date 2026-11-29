@@ -49,7 +49,7 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 
 ## 파일 탐색기 미리 보기
 
-**설정 → 파일**에서 탐색기 미리 보기를 켠 뒤, Windows 파일 탐색기에서 **Alt+P**로 미리 보기 창을 엽니다. HWP 또는 HWPX 파일을 선택하면 Skia로 그린 첫 쪽이 창 크기에 맞춰 표시됩니다. 이 옵션은 처음에는 꺼져 있으며 현재 Windows 사용자에게만 적용됩니다. 같은 설정에서 끄면 RHWP의 미리 보기 연결을 해제합니다. 파일을 두 번 클릭할 때 열리는 기본 앱은 그대로 사용할 수 있습니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
+**설정 → 파일**에서 탐색기 미리 보기를 켠 뒤, Windows 파일 탐색기에서 **Alt+P**로 미리 보기 창을 엽니다. HWP 또는 HWPX 파일을 선택하면 Skia로 그린 첫 쪽이 창 크기에 맞춰 표시됩니다. 이 옵션은 처음에는 꺼져 있으며 현재 Windows 사용자에게만 적용됩니다. 같은 설정에서 끄면 RHWP의 미리 보기 연결을 해제합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
 
 ## 문서 위에서 편집하기
 
