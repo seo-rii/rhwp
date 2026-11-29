@@ -13,13 +13,17 @@ $asset=@{exe=(Resolve-Path -LiteralPath $AppPath).Path;hwp=(Resolve-Path -Litera
     hwpx=(Resolve-Path -LiteralPath $HwpxFixture).Path;helpers=(Resolve-Path -LiteralPath $Helpers).Path;native=''}
 if ($NativeDll) {$asset.native=(Resolve-Path -LiteralPath $NativeDll).Path}
 Add-Type -Path (Join-Path $PSScriptRoot 'StandardPreviewToken.cs')
-if ($AllowDisposableAccount) {Add-Type -Path (Join-Path $PSScriptRoot 'DisposablePreviewDesktop.cs')}
+if ($AllowDisposableAccount) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'DisposablePreviewDesktop.cs')
+    Add-Type -Path (Join-Path $PSScriptRoot 'PreviewCaptureDesktop.cs')
+}
 $parent=[StandardPreviewToken]::ProcessFacts($PID)
 $id=[Guid]::NewGuid().ToString('N')
 $base=if ($AllowDisposableAccount) {[Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)} else {[IO.Path]::GetTempPath()}
 $work=Join-Path $base ('rhwp-preview-standard-'+$id)
 $psExe=Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $attempts=[Collections.Generic.List[object]]::new()
+$captureGuards=[Collections.Generic.List[object]]::new()
 $final=$null;$cleanupErrors=@()
 function Grant-TrialAccess([string]$path,$sid,[string]$rights) {
     # Only new per-trial directories created below are ever ACL targets.
@@ -29,6 +33,23 @@ function Grant-TrialAccess([string]$path,$sid,[string]$rights) {
     $acl.AddAccessRule($rule);Set-Acl -LiteralPath $path -AclObject $acl
 }
 function Run-Trial([string]$mode,$sid,$credential) {
+    $capture=$null
+    if ($AllowDisposableAccount) {
+        try {
+            $capture=[PreviewCaptureDesktop]::new(('RhwpPreview_'+[Guid]::NewGuid().ToString('N')))
+            $captureGuards.Add([pscustomobject]@{mode=$mode;desktop=$capture})
+        } catch {
+            $captureGuards.Add([pscustomobject]@{mode=$mode;setupFailure=$_.Exception.GetBaseException().Message})
+        }
+    }
+    try {Run-TrialProcess $mode $sid $credential $capture}
+    finally {
+        if ($capture) {
+            try {$capture.Dispose()} catch {$script:cleanupErrors+=$_.Exception.GetBaseException().Message}
+        }
+    }
+}
+function Run-TrialProcess([string]$mode,$sid,$credential,$capture) {
     $trial=Join-Path $work $mode
     $output=Join-Path $trial 'output'
     $null=[IO.Directory]::CreateDirectory($output)
@@ -49,6 +70,7 @@ function Run-Trial([string]$mode,$sid,$credential) {
         }
     }
     $sources.mode=$mode;$sources.sid=$sid.Value;$sources.id=$id;$sources.output=$output
+    if ($capture) {$sources.captureDesktop=$capture.Requested}
     $sources.probe=Join-Path $work 'Verify-ExplorerPreview.ps1';$sources.session=$parent.Session
     [IO.File]::WriteAllText($jobFile,($sources | ConvertTo-Json),$utf8)
     $childScript=Join-Path $work 'Invoke-StandardExplorerChild.ps1'
@@ -75,16 +97,16 @@ function Run-Trial([string]$mode,$sid,$credential) {
         $attempt.exitCode=$process.ExitCode
     } finally {$process.Dispose()}
     $token=Join-Path $output 'token.json';$source=Join-Path $output 'original.json'
-    if (Test-Path -LiteralPath $token) {$attempt.token=Get-Content -Raw -LiteralPath $token | ConvertFrom-Json}
+    if (Test-Path -LiteralPath $token) {$attempt.token=Get-Content -Raw -Encoding UTF8 -LiteralPath $token | ConvertFrom-Json}
     $receipt=$null
-    if (Test-Path -LiteralPath $source) {$receipt=Get-Content -Raw -LiteralPath $source | ConvertFrom-Json}
+    if (Test-Path -LiteralPath $source) {$receipt=Get-Content -Raw -Encoding UTF8 -LiteralPath $source | ConvertFrom-Json}
     if ($receipt) {$attempt.productStage=$receipt.stage;$attempt.productError=$receipt.error;$attempt.productHresult=$receipt.hresult}
     $existingProfile=($receipt.stage -eq 'disposable profile baseline' -and
         ($receipt.error -like 'The disposable profile already contains *. No test associations were written.' -or
          $receipt.error -in @('The disposable profile must start without an RHWP preview CLSID.','The disposable profile contains a prior RHWP preview registration.')))
     $alternate=($mode -eq 'sameSidSafer' -and
         ($attempt.exitCode -eq 78 -or $attempt.token.environmentBlock -eq 'editor-token' -or $existingProfile -or ($attempt.token.clrActivation -eq '0x80040154') -or
-            ($receipt.stage -eq 'real out-of-process preview, resize, switch and unload' -and $receipt.hresult -eq '0x80040154')))
+            ($receipt.stage -in @('real out-of-process preview, resize, switch and unload','real preview, resize, switch and unload') -and $receipt.hresult -eq '0x80040154')))
     return [pscustomobject]@{allowAlternate=$alternate;original=$receipt;passed=($attempt.exitCode -eq 0 -and $attempt.token.phase -eq 'passed' -and $receipt.status -eq 'passed')}
 }
 try {
@@ -93,6 +115,7 @@ try {
     $sid=[Security.Principal.SecurityIdentifier]::new($parent.Sid)
     Grant-TrialAccess $work $sid 'ReadAndExecute'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'StandardPreviewToken.cs'),(Join-Path $PSScriptRoot 'Invoke-StandardExplorerChild.ps1') -Destination $work
+    if ($AllowDisposableAccount) {Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PreviewCaptureDesktop.cs') -Destination $work}
     Copy-Item -LiteralPath (Join-Path (Split-Path -LiteralPath $probe) 'ExplorerPreviewHost.ps1') -Destination $work
     Copy-Item -LiteralPath $asset.helpers -Destination (Join-Path $work 'NativeGuiProbe.Helpers.ps1')
     Copy-Item -LiteralPath $probe -Destination (Join-Path $work 'Verify-ExplorerPreview.ps1')
@@ -145,7 +168,7 @@ finally {
         catch {$cleanupErrors+=$_.Exception.GetBaseException().Message}
     }
     $result=if ($final -and $final.original) {$final.original} else {[pscustomobject]@{status='failed';executableSha256=(Get-FileHash -LiteralPath $asset.exe -Algorithm SHA256).Hash}}
-    $details=[ordered]@{parent=$parent;originalProbeSha256=(Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash;attempts=$attempts;cleanupErrors=$cleanupErrors}
+    $details=[ordered]@{parent=$parent;originalProbeSha256=(Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash;attempts=$attempts;captureGuards=$captureGuards;cleanupErrors=$cleanupErrors}
     $result | Add-Member -NotePropertyName standardUser -NotePropertyValue $details -Force
     if ($failure -or $cleanupErrors.Count) {$result.status='failed';$result | Add-Member -NotePropertyName standardUserError -NotePropertyValue ($failure+' '+($cleanupErrors -join ' ')) -Force}
     [IO.File]::WriteAllText([IO.Path]::GetFullPath($Evidence),($result | ConvertTo-Json -Depth 24),$utf8)

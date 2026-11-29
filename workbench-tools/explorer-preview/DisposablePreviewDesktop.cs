@@ -19,7 +19,8 @@ public sealed class DisposablePreviewDesktop : IDisposable
     readonly SecurityIdentifier sid;
     IntPtr station,desktop;
     bool stationAdded,desktopAdded;
-    const int StationAccess=0x20337, DesktopAccess=0x201ff;
+    // WINSTA_CREATEDESKTOP is needed only by this new SID to make its own capture desktop.
+    const int StationAccess=0x2033f, DesktopAccess=0x201ff;
     static void Check(bool ok) {if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
     public DisposablePreviewDesktop(string newUserSid) {
         if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||

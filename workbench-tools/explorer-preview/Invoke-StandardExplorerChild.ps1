@@ -4,11 +4,11 @@ $ErrorActionPreference='Stop'
 # Windows PowerShell needs its own inbox modules when the enclosing runner used pwsh.
 $inbox=Join-Path $PSHOME 'Modules'
 if (($env:PSModulePath -split ';') -notcontains $inbox) {$env:PSModulePath=$inbox+';'+$env:PSModulePath}
-$job=Get-Content -Raw -LiteralPath $JobFile | ConvertFrom-Json
+$job=Get-Content -Raw -Encoding UTF8 -LiteralPath $JobFile | ConvertFrom-Json
 $receipt=Join-Path $job.output 'original.json'
 $tokenFile=Join-Path $job.output 'token.json'
 function Save-Token($record) {
-    [IO.File]::WriteAllText($tokenFile,($record | ConvertTo-Json -Depth 9),[Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($tokenFile,($record | ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))
 }
 $global:RhwpStandardPreviewContext=[ordered]@{mode=$job.mode;phase='token';valid=$false;expectedSid=$job.sid}
 function Confirm-Standard($facts) {
@@ -51,6 +51,53 @@ function Confirm-ManagedPreviewActivation {
         Save-Token $global:RhwpStandardPreviewContext
     }
 }
+function Test-DesktopWindowFailure($documents) {
+    $failed=@(foreach ($document in $documents) {$document.Operations | Where-Object {$_.Status -eq 'failed'}})
+    if (!$failed.Count) {return $false}
+    foreach ($op in $failed) {
+        # A COM surrogate bound to Default cannot use a window on another desktop.
+        if ($op.Name -notin @('IPreviewHandler.SetWindow','IPreviewHandler.DoPreview') -or
+            $op.HResult -notin @('0x80070005','0x80070006','0x80070578','0x800705B3')) {return $false}
+    }
+    return $true
+}
+function Invoke-DesktopPreview([string]$hwp,[string]$hwpx,[string]$server) {
+    $capture=$null
+    $record=[ordered]@{requested=$job.captureDesktop;outcome='preparing'}
+    $global:RhwpStandardPreviewContext.previewDesktop=$record
+    try {
+        $capture=[PreviewCaptureDesktop]::new($job.captureDesktop)
+        $record.desktop=$capture
+        $capture.Run([RhwpExplorerPreviewProbe],$hwp,$hwpx,$server)
+        $record.outcome='completed on isolated input desktop'
+    } catch {
+        $cause=$_.Exception.GetBaseException()
+        $record.error=$cause.Message
+        $record.outcome='isolated attempt failed'
+        if ($cause -is [TimeoutException]) {throw}
+        if ($capture -and $capture.Calls) {
+            $record.surrogate=@([RhwpExplorerPreviewProbe]::LastRun)
+            $record.inProcessFrames=@([RhwpExplorerPreviewProbe]::LastInProcess)
+            $record.captureMode=[RhwpExplorerPreviewProbe]::CaptureMode
+            if (!(Test-DesktopWindowFailure $record.surrogate)) {throw}
+        }
+    } finally {
+        try {if ($capture) {$capture.Dispose()}} finally {Save-Token $global:RhwpStandardPreviewContext}
+    }
+    if ($record.error) {
+        if (($capture -and $capture.RestoreError) -or ![PreviewCaptureDesktop]::OnOriginalDesktop()) {
+            throw 'Cannot retry the packaged probe without confirming restoration of the original input desktop.'
+        }
+        $record.outcome='running original probe on Default'
+        try {
+            $null=[RhwpExplorerPreviewProbe]::Run($hwp,$hwpx,$server)
+            $record.outcome='completed original probe on Default after isolated desktop was unavailable'
+        } catch {
+            $record.outcome='original probe on Default failed';$record.defaultError=$_.Exception.GetBaseException().Message
+            throw
+        } finally {Save-Token $global:RhwpStandardPreviewContext}
+    }
+}
 try {
     if ($job.mode -eq 'disposableStandard') {
         # CodeDom and .NET bundle extraction must use the new user's own loaded profile.
@@ -89,6 +136,10 @@ try {
     $env:LOCALAPPDATA=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     $options=@{AppPath=$job.exe;HwpFixture=$job.hwp;HwpxFixture=$job.hwpx;Helpers=$job.helpers;Evidence=$receipt;DisposableProfile=$true}
     if ($job.native) {$options.NativeDll=$job.native}
+    if ($job.captureDesktop) {
+        Add-Type -ErrorAction Stop -Path (Join-Path $PSScriptRoot 'PreviewCaptureDesktop.cs')
+        $options.RunPreview={param($hwp,$hwpx,$server) Invoke-DesktopPreview $hwp $hwpx $server}
+    }
     $options.ObserveContext={
         param($event,$value)
         switch ($event) {
@@ -99,20 +150,32 @@ try {
         }
     }
     & $job.probe @options
-    $result=Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+    $result=Get-Content -Raw -Encoding UTF8 -LiteralPath $receipt | ConvertFrom-Json
     if ($result.status -ne 'passed' -or !$result.defaultOff -or !$result.restoredBoth -or !$result.preservedReplacement -or
         !$result.defaultAppsPreserved -or !$result.closed -or @($result.com).Count -ne 2 -or
         $global:RhwpStandardPreviewContext.clrActivation -ne '0x00000000') {throw 'The original registration, COM, or restoration evidence is incomplete.'}
     $global:RhwpStandardPreviewContext.phase='surrogate'
     $global:RhwpStandardPreviewContext.surrogates=@()
+    $fallback=$result.comCaptureMode -eq 'prevhost lifecycle; registered in-process client pixels'
+    if ($fallback -and @($result.inProcessFrames).Count -ne 2) {throw 'Both registered in-process pixel receipts are required.'}
     foreach ($item in $result.com) {
-        if ($item.Server -ine 'prevhost' -or !$item.Initial -or !$item.Resized -or
-            $item.ServerIntegrity -notmatch '^S-1-16-([0-9]+)$' -or [int]$Matches[1] -gt 8192) {throw 'Missing physical low/medium-integrity Prevhost evidence.'}
+        if ($item.Server -ine 'prevhost' -or !$item.LifecyclePassed -or !$item.WindowDestroyed -or !$item.PreviewWindow -or
+            !$item.InitialClientSize -or !$item.ResizedClientSize -or
+            $item.ServerIntegrity -notmatch '^S-1-16-([0-9]+)$' -or [int]$Matches[1] -gt 8192) {throw 'Missing low/medium-integrity Prevhost window, resize or unload evidence.'}
+        if ($fallback) {
+            $pixels=@($result.inProcessFrames | Where-Object {$_.Extension -eq $item.Extension})
+            if ($pixels.Count -ne 1 -or !$pixels[0].Passed -or !$pixels[0].Initial -or !$pixels[0].Resized -or
+                !$pixels[0].WindowDestroyed -or $pixels[0].ServerPid -ne $PID -or
+                $pixels[0].LoadedServerPath -ine $global:RhwpStandardPreviewContext.registeredServer) {throw 'Missing real pixel evidence from the registered handler in the client process.'}
+        } elseif ($result.comCaptureMode -ne 'prevhost client pixels' -or !$item.Passed -or !$item.Initial -or !$item.Resized) {
+            throw 'Missing real Prevhost pixels at both requested sizes.'
+        }
         $surrogate=$global:RhwpPreviewSurrogates.FactsFor([int]$item.ServerPid)
         if ($surrogate.Name -ine 'prevhost' -or $surrogate.Sid -ne $job.sid -or $surrogate.Session -ne $job.session -or
             $surrogate.Integrity -gt 8192 -or $surrogate.AdminEnabled) {throw 'Preview HWND belongs to a different or privileged surrogate.'}
         $global:RhwpStandardPreviewContext.surrogates+=@{extension=$item.Extension;token=$surrogate}
     }
+    $global:RhwpStandardPreviewContext.pixelSource=$result.comCaptureMode
     if ($result.explorer.owner.standard -eq $true) {
         if (!$result.explorer.previewPixelsObserved -or !$result.explorer.hwp -or !$result.explorer.hwpx) {
             throw ('The standard-user Explorer folder was available but both physical previews were not observed. '+$result.explorer.observation)
