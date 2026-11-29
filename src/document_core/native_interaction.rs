@@ -502,9 +502,35 @@ impl DocumentCore {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn native_picture_drop_position(
+        &self,
+        page: u32,
+        x: f64,
+        y: f64,
+    ) -> Result<(NativeTextPosition, usize), NativeInteractionError> {
+        let hit: LegacyHit = decode(&self.hit_test_native(page, x, y)?)?;
+        if !hit.caret.is_some_and(|caret| caret.page_index == page) {
+            return Err(NativeInteractionError::Unsupported(
+                "no text caret on the drop page",
+            ));
+        }
+        let logical = hit.position.char_offset as usize;
+        let position = self.decode_position_with_affinity(hit.position, true)?;
+        Ok((position, logical))
+    }
+
     fn native_decode_position(
         &self,
         legacy: LegacyPosition,
+    ) -> Result<NativeTextPosition, NativeInteractionError> {
+        self.decode_position_with_affinity(legacy, false)
+    }
+
+    fn decode_position_with_affinity(
+        &self,
+        legacy: LegacyPosition,
+        allow_inline: bool,
     ) -> Result<NativeTextPosition, NativeInteractionError> {
         if legacy.inner_control_idx.is_some() {
             return Err(NativeInteractionError::Unsupported(
@@ -554,7 +580,7 @@ impl DocumentCore {
             scalar_offset: 0,
             cell_path,
         };
-        position.scalar_offset = if self.native_is_shape_text(&position) {
+        position.scalar_offset = if allow_inline || self.native_is_shape_text(&position) {
             let para = self.native_text_paragraph(&position)?;
             super::helpers::logical_to_text_offset(para, legacy.char_offset as usize)
                 .0
@@ -563,7 +589,9 @@ impl DocumentCore {
         } else {
             legacy.char_offset
         };
-        self.check_native_interaction_support(&position)?;
+        if !allow_inline {
+            self.check_native_interaction_support(&position)?;
+        }
         Ok(position)
     }
 

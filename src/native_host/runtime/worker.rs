@@ -145,9 +145,13 @@ fn execute(
         C::ExecuteCommand { target, command } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            doc.editor()?
-                .execute_command(target.revision, command)
-                .map(O::CommandExecuted)
+            let (result, moved) = doc
+                .editor()?
+                .execute_command_with_picture(target.revision, command)?;
+            Ok(match moved {
+                Some(address) => O::PictureMoved { result, address },
+                None => O::CommandExecuted(result),
+            })
         }
         C::InsertPicture { target, bytes } => {
             let doc = document(owner)?;

@@ -455,7 +455,11 @@ impl NativeRuntimeCommand {
         }
         if let Self::ShapeObject { address, .. }
         | Self::ExecuteCommand {
-            command: NativeEditCommand::EditShapeText { shape: address },
+            command:
+                NativeEditCommand::EditShapeText { shape: address }
+                | NativeEditCommand::MovePictureObject {
+                    picture: address, ..
+                },
             ..
         } = self
         {
@@ -781,6 +785,10 @@ impl NativeRuntimePreparedSave {
 pub enum NativeRuntimeOutput {
     Info(NativeRuntimeInfo),
     CommandExecuted(NativeCommandOutcome),
+    PictureMoved {
+        result: NativeCommandOutcome,
+        address: NativePictureObjectAddress,
+    },
     SelectionFormatting {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -918,6 +926,7 @@ impl fmt::Debug for NativeRuntimeOutput {
         f.write_str(match self {
             Self::Info(_) => "Info",
             Self::CommandExecuted(_) => "CommandExecuted",
+            Self::PictureMoved { .. } => "PictureMoved",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",

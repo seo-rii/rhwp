@@ -1,5 +1,7 @@
 //! Editable pictures in body paragraphs and table cells.
 
+mod picture_move;
+
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
