@@ -22,9 +22,9 @@ internal static partial class LocalAgentDocumentTools
         bool Available(LocalAgentContext c) => c.Scope == "page" && c.AddressedTableEdits;
         bool OtherTargets(LocalAgentContext c) => c.CanSearchDocumentLeaf && (c.DocumentPageCount > 1 || c.Truncated);
         bool InTable(LocalAgentContext c) => Available(c) && (OtherTargets(c) || c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length > 0) == true);
-        tools.Add(new("insert_table", "Create a populated table at the document start, end, or after an observed body paragraph. Supply the cell text row by row. One approval creates the whole table.",
+        tools.Add(new("insert_table", "Create a populated table at the document start, end, or after an observed paragraph. When read_context.supportsInsertTableAtCell is true, position after can insert inside a table cell at any supported depth. Pass its targetId alone for an empty cell. Supply cell text row by row. One approval creates the entire table.",
             WriteSchema(new { position = new { type = "string", @enum = new[] { "start", "end", "after" } },
-                after = new { type = "string", minLength = 1, maxLength = 500 }, targetId,
+                after = new { type = "string", minLength = 1, maxLength = 500, description = "Exact text from the anchor paragraph. Optional with its targetId." }, targetId, occurrence,
                 columns = new { type = "integer", minimum = 1, maximum = 20 },
                 cells = new { type = "array", minItems = 1, maxItems = 400, items = text } }, "position", "columns", "cells"), Available, ProposeTableInsertion));
         tools.Add(new("edit_table", "Insert or delete a row or column, or merge cells rightward or downward in the observed top-level table. Span includes the reference cell.",
@@ -112,14 +112,25 @@ internal static partial class LocalAgentDocumentTools
         string? after = OptionalTableString(args, "after");
         if (placement == "after")
         {
-            if (string.IsNullOrEmpty(after) || after.Length > 500) throw new InvalidDataException("Supply 1..500 characters from the body paragraph.");
-            var target = ResolveTextTarget(c, args, after);
-            if (target.Match.Anchor.CellPath.Length != 0) throw new InvalidDataException("Use a body paragraph for after.");
-            (id, point, where) = (target.Id, target.Match.Focus, $"「{after}」 문단 다음");
+            int? match = args.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null;
+            if (after is { Length: 0 or > 500 } || after is null &&
+                (string.IsNullOrWhiteSpace(OptionalTableString(args, "targetId")) || match is not null))
+                throw new InvalidDataException("Supply the observed targetId or 1..500 characters from its paragraph. An occurrence needs after text.");
+            var target = ResolveTextTarget(c, args, after, match);
+            (id, point) = (target.Id, target.Range.Focus);
+            if (!SameTextLeaf(target.Range.Anchor, point)) throw new InvalidDataException("Choose one observed paragraph.");
+            if (point.CellPath.Length > 0)
+            {
+                if (!c.CanInsertTableAtCell) throw new NotSupportedException("This native library cannot insert a table after a cell paragraph. Update the library.");
+                placement = "afterCell";
+                where = DescribeCellParagraph(point) + " 다음";
+            }
+            else where = after is null ? $"{point.Section + 1}구역 · {point.Paragraph + 1}번째 본문 문단 다음" : $"「{after}」 문단 다음";
         }
         else
         {
-            if (after is not null || args.TryGetProperty("targetId", out _)) throw new InvalidDataException("after and targetId only apply to placement after.");
+            if (after is not null || args.TryGetProperty("targetId", out _) || args.TryGetProperty("occurrence", out _))
+                throw new InvalidDataException("after, targetId and occurrence only apply to placement after.");
             (id, point, where) = placement switch {
                 "start" when c.FirstBody is { } first => (LocalAgentContext.StartTarget, first, "문서 처음"),
                 "end" when c.LastBody is { } last => (LocalAgentContext.EndTarget, last, "문서 끝"),
@@ -127,7 +138,7 @@ internal static partial class LocalAgentDocumentTools
             };
         }
         string preview = string.Join("\n", cells.Chunk(columns).Select(row => string.Join(" | ", row)));
-        var command = new { command = "createPopulatedTable", placement, anchor = placement == "after" ? point : null, columns, cells };
+        var command = new { command = "createPopulatedTable", placement, anchor = placement is "after" or "afterCell" ? point : null, columns, cells };
         return TableProposal(c, id, $"표 만들기 · {cells.Length / columns}행 {columns}열", command, new(point, point), where, preview);
     }
 
