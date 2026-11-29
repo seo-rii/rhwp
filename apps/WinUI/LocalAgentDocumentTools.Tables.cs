@@ -43,12 +43,13 @@ internal static partial class LocalAgentDocumentTools
                 rowHeightMm = new { type = "number", minimum = 3, maximum = 400 } }, "find"), InTable, ProposeCellSize));
     }
 
-    private sealed record TableOperation(string Title, object Command, TextSelection At, string Before) : LocalAgentOperation(Title)
+    private sealed record TableOperation(string Title, object Command, TextSelection At, string Before, TextPosition? EditorStart) : LocalAgentOperation(Title)
     {
         internal override TextSelection PreviewRange(TextSelection target) => At;
         internal override string DisplayBefore(string original) => Before;
         internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
-            TextSelection range, CancellationToken token) => worker.ApplyAddressedTableCommandAsync(page, range, Command, token);
+            TextSelection range, CancellationToken token) => worker.ApplyAddressedTableCommandAsync(page,
+                EditorStart is { } start ? new(start, start) : range, Command, token);
     }
 
     private static LocalAgentProposal TableProposal(LocalAgentContext ctx, string? id, string label, object command,
@@ -56,7 +57,11 @@ internal static partial class LocalAgentDocumentTools
     {
         if (after.Length > LocalAgentCli.MaxSelectionLength)
             throw new InvalidDataException("The complete table preview exceeds the review limit. Use fewer cells per proposal.");
-        return new(ctx.ComputeHash(), after, id) { Operation = new TableOperation(label, command, at, before) };
+        // A document boundary may sit on an inline table. The structural command places the
+        // table there directly. Start a new editing session at an actual editable text caret.
+        TextPosition? editorStart = id is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget
+            ? ctx.Targets?.FirstOrDefault(t => t.Range is not null)?.Range?.Anchor : null;
+        return new(ctx.ComputeHash(), after, id) { Operation = new TableOperation(label, command, at, before, editorStart) };
     }
 
     private static string TableString(JsonElement args, string key) => args.GetProperty(key).GetString()

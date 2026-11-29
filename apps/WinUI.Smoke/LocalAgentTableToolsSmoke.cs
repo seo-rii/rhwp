@@ -5,7 +5,7 @@ using Rhwp.WinUI;
 
 internal static partial class LocalAgentSmoke
 {
-    public static async Task CheckTableToolsAsync()
+    public static async Task CheckTableToolsAsync(string? fixture = null)
     {
         var worker = new NativeWorkerDispatcher();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -152,6 +152,19 @@ internal static partial class LocalAgentSmoke
                 Assert((await Cells()).Length == count, $"approved {command} changes the actual HWPX grid");
                 await Undo();
                 Assert(Texts(await Cells()).SequenceEqual(original), $"one undo restores {command}");
+            }
+
+            if (fixture is not null)
+            {
+                page = await worker.OpenAsync(fixture, token, discardChanges: true);
+                string[] originalTemplate = Texts(await Cells());
+                Assert(originalTemplate.Length > 0 && !(await worker.GetDocumentInfoAsync(page.Target, token)).Editing,
+                    "the template opens with actual tables and without an active editing session");
+                await Apply("insert_table", new { position = "end", columns = 1, cells = new[] { "신청서 다음 표" } });
+                Assert(Texts(await Cells()).SequenceEqual(originalTemplate.Append("신청서 다음 표")),
+                    "an approved table appends after the original template, including a terminal inline table");
+                await Undo();
+                Assert(Texts(await Cells()).SequenceEqual(originalTemplate), "undo preserves every original template cell");
             }
         }
         finally { await worker.CloseAsync(); }

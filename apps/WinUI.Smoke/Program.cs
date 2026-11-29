@@ -77,9 +77,9 @@ if (args is [LocalAgentMcpServer.Command, var sessionId])
     return;
 }
 
-if (args is ["--local-agent-table-worker"])
+if (args is ["--local-agent-table-worker"] or ["--local-agent-table-worker", _])
 {
-    await LocalAgentSmoke.CheckTableToolsAsync();
+    await LocalAgentSmoke.CheckTableToolsAsync(args.Length == 2 ? args[1] : null);
     return;
 }
 
