@@ -20,7 +20,8 @@ internal static partial class LocalAgentDocumentTools
         var text = new { type = "string", maxLength = 2000, description = "One line of cell text. An empty string clears the paragraph." };
         var coordinate = new { type = "integer", minimum = 1, maximum = ushort.MaxValue, description = "One-based grid coordinate." };
         bool Available(LocalAgentContext c) => c.Scope == "page" && c.AddressedTableEdits;
-        bool InTable(LocalAgentContext c) => Available(c) && c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length > 0) == true;
+        bool OtherTargets(LocalAgentContext c) => c.CanSearchDocumentLeaf && (c.DocumentPageCount > 1 || c.Truncated);
+        bool InTable(LocalAgentContext c) => Available(c) && (OtherTargets(c) || c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length > 0) == true);
         tools.Add(new("insert_table", "Create a populated table at the document start, end, or after an observed body paragraph. Supply the cell text row by row. One approval creates the whole table.",
             WriteSchema(new { position = new { type = "string", @enum = new[] { "start", "end", "after" } },
                 after = new { type = "string", minLength = 1, maxLength = 500 }, targetId,
@@ -29,7 +30,7 @@ internal static partial class LocalAgentDocumentTools
         tools.Add(new("edit_table", "Insert or delete a row or column, or merge cells rightward or downward in the observed top-level table. Span includes the reference cell.",
             WriteSchema(new { find, targetId, occurrence, action = new { type = "string", @enum = TableGridActions },
                 span = new { type = "integer", minimum = 2, maximum = 20 } }, "find", "action"),
-            c => Available(c) && c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length == 1) == true, ProposeGridEdit));
+            c => Available(c) && (OtherTargets(c) || c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length == 1) == true), ProposeGridEdit));
         tools.Add(new("set_cell_text", "Replace the whole first paragraph at a one-based row and column in the table containing find. For a merged cell, use its top-left grid coordinate.",
             WriteSchema(new { find, targetId, occurrence, row = coordinate, column = coordinate, text }, "find", "row", "column", "text"), InTable, ProposeCellText));
         tools.Add(new("format_cell", "Set the fill and vertical text alignment of the reference cell, its row or column, or the table. Use 'none' to clear the fill.",

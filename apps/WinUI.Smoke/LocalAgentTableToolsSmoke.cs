@@ -49,7 +49,8 @@ internal static partial class LocalAgentSmoke
                 var context = review.Context;
                 Assert(review.Begin(entry) && LocalAgentReview.TryResolve(entry, context, out _), "approval starts this exact table edit");
                 LocalAgentReview.TryResolve(entry, context, out var proposal);
-                var change = await proposal.Operation!.ApplyAsync(worker, page, context, context.RangeFor(proposal)!, token);
+                var change = await proposal.Operation!.ApplyAsync(worker, proposal.Remote?.Page ?? page,
+                    proposal.Remote?.Context ?? context, context.RangeFor(proposal)!, token);
                 Assert(change.Outcome.HistoryChanged, "approved table operation produced an undo entry");
                 page = page with { Target = change.Target };
                 review.Finish(entry, LocalAgentEditStatus.Applied, await worker.ReadAgentWritingContextAsync(page, null, token));
@@ -80,6 +81,11 @@ internal static partial class LocalAgentSmoke
             string[] original = ["기준", "날짜", "연구", "수요일"];
             var table = new { position = "end", columns = 2, cells = original };
             var firstReview = await Observe();
+            var emptyPage = firstReview.Context;
+            Assert(!LocalAgentDocumentTools.For(emptyPage).Any(t => t.Name == "set_cell_text"), "a complete blank document has no table targets");
+            var otherPagePossible = emptyPage with { DocumentPageCount = 2, CanSearchDocumentLeaf = true };
+            Assert(LocalAgentDocumentTools.For(otherPagePossible).Any(t => t.Name == "set_cell_text"),
+                "a body-only page still exposes document-wide table search when further pages exist");
             var declined = await Submit(firstReview, "insert_table", table);
             firstReview.Finish(declined, LocalAgentEditStatus.Rejected);
             Assert((await Cells()).Length == 0, "rejecting the proposal leaves the document empty");
