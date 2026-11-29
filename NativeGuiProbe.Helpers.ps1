@@ -206,6 +206,7 @@ public static class RhwpAcceptanceInput
 }
 
 function Find-RhwpId($element, [string] $id) {
+    if ($null -eq $element) { return $null }
     $property = [System.Windows.Automation.AutomationElement]::AutomationIdProperty
     $test = [System.Windows.Automation.PropertyCondition]::new($property, $id)
     return $element.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $test)

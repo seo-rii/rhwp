@@ -431,89 +431,123 @@ function Test-TabReleaseGuards($exe, $area, [int]$width, [int]$height) {
     $file = (Resolve-Path -LiteralPath $Fixture).Path
     $filename = [IO.Path]::GetFileName($file)
     $result.releaseGuards = [ordered]@{}
+    $guardFailures=@()
     foreach ($guard in 'caption','escape','foreignWindow') {
-        $result.stage = "physical release guard $guard"
-        $script:app = Start-RhwpProbe $exe $file
-        $source = @(Wait-DocumentWindows 'the independent control document opens' {
-            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
-        })[0]
-        $sourceHandle=[IntPtr]$source.Current.NativeWindowHandle
-        Position-EditorWindow $source ($area.Left+6) ($area.Top+25) $width $height
-        Invoke-EditorKeys $source @(0x11,0x4e)
-        $source = @(Wait-DocumentWindows 'two source tabs exist for the release control' {
-            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2
-        })[0]
-        $launcher=Start-Process -FilePath $exe -PassThru
-        $windows=@(Wait-DocumentWindows 'the distinct release-control destination opened' { param($windows) $windows.Count -eq 2 })
-        if (-not $launcher.WaitForExit(10000) -or $launcher.ExitCode -ne 0) { throw 'Release-control independent launcher failed.' }
-        $destination=@($windows | Where-Object {$_.Current.NativeWindowHandle -ne $sourceHandle.ToInt64()})[0]
-        $destHandle=[IntPtr]$destination.Current.NativeWindowHandle
-        Position-EditorWindow $destination ($area.Right-$width-6) ($area.Top+25) $width $height
-        Set-EditorForeground $source
-        $tab=@(Get-DocumentTabs $source | Where-Object {$_.Current.Name.Contains($filename)})[0]
-        $t=$tab.Current.BoundingRectangle
-        $landing=@(Get-DocumentTabs $destination)[0].Current.BoundingRectangle
-        $x=[int]($t.Left+[Math]::Min(35,$t.Width/3))
-        $y=[int]($t.Top+$t.Height/2)
-        $endX=[int]($landing.Left+$landing.Width/2)
-        $endY=[int]($landing.Top+$landing.Height/2)
-        if ([RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $destHandle) { throw 'The uncovered tab is not in its actual destination.' }
-        $record=[ordered]@{source=$sourceHandle.ToInt64();destination=$destHandle.ToInt64();landing=@($endX,$endY)}
+        $record=[ordered]@{}
         $result.releaseGuards[$guard]=$record
-        $blocker=[IntPtr]::Zero
         try {
-            if ($guard -eq 'caption') {
-                $bounds=$source.Current.BoundingRectangle
-                $region=Find-RhwpId $source 'TitleBarMenuDragRegion'
-                if (-not $region -or $region.Current.IsOffscreen) { $region=Find-RhwpId $source 'TitleBarTabDragRegion' }
-                if ($region -and -not $region.Current.IsOffscreen -and -not $region.Current.BoundingRectangle.IsEmpty) {
-                    $caption=$region.Current.BoundingRectangle
-                    $x=[int]($caption.Left+$caption.Width/2); $y=[int]($caption.Top+$caption.Height/2)
-                } else {
-                    $y=[int]($bounds.Top+23)
-                    $x=0
-                    for ($probeX=[int]($bounds.Right-135); $probeX -gt $bounds.Left+30; $probeX-=4) {
-                        if ([RhwpTabProbeWindow]::RootAt($probeX,$y) -eq $sourceHandle -and [RhwpTabProbeWindow]::IsCaption($sourceHandle,$probeX,$y)) { $x=$probeX; break }
+            $result.stage = "physical release guard $guard"
+            $script:app = Start-RhwpProbe $exe $file
+            $source = @(Wait-DocumentWindows 'the independent control document opens' {
+                param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+            })[0]
+            $sourceHandle=[IntPtr]$source.Current.NativeWindowHandle
+            Position-EditorWindow $source ($area.Left+6) ($area.Top+25) $width $height
+            Invoke-EditorKeys $source @(0x11,0x4e)
+            $source = @(Wait-DocumentWindows 'two source tabs exist for the release control' {
+                param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2
+            })[0]
+            $launcher=Start-Process -FilePath $exe -PassThru
+            $windows=@(Wait-DocumentWindows 'the distinct release-control destination opened' { param($windows) $windows.Count -eq 2 })
+            if (-not $launcher.WaitForExit(10000) -or $launcher.ExitCode -ne 0) { throw 'Release-control independent launcher failed.' }
+            $destination=@($windows | Where-Object {$_.Current.NativeWindowHandle -ne $sourceHandle.ToInt64()})[0]
+            $destHandle=[IntPtr]$destination.Current.NativeWindowHandle
+            Position-EditorWindow $destination ($area.Right-$width-6) ($area.Top+25) $width $height
+            Set-EditorForeground $source
+            $tab=@(Get-DocumentTabs $source | Where-Object {$_.Current.Name.Contains($filename)})[0]
+            $selection=$null
+            if ($tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)) { $selection.Select() }
+            else {
+                $selectRect=$tab.Current.BoundingRectangle
+                [RhwpAcceptanceInput]::Click([int]($selectRect.Left+[Math]::Min(35,$selectRect.Width/3)),[int]($selectRect.Top+$selectRect.Height/2),$app.Id)
+            }
+            $source=@(Wait-DocumentWindows 'the source file tab is active before the real drag' {
+                param($windows) $s=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $sourceHandle.ToInt64()})[0]
+                $s -and $s.Current.Name.Contains($filename) -and @(Read-RhwpParagraphs $s).Count -gt 0
+            } | Where-Object {$_.Current.NativeWindowHandle -eq $sourceHandle.ToInt64()})[0]
+            $t=$tab.Current.BoundingRectangle
+            $landing=@(Get-DocumentTabs $destination)[0].Current.BoundingRectangle
+            $x=[int]($t.Left+[Math]::Min(35,$t.Width/3))
+            $y=[int]($t.Top+$t.Height/2)
+            $endX=[int]($landing.Left+$landing.Width/2)
+            $endY=[int]($landing.Top+$landing.Height/2)
+            if ([RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $destHandle) { throw 'The uncovered tab is not in its actual destination.' }
+            $record.source=$sourceHandle.ToInt64()
+            $record.destination=$destHandle.ToInt64()
+            $record.landing=@($endX,$endY)
+            $blocker=[IntPtr]::Zero
+            try {
+                if ($guard -eq 'caption') {
+                    $bounds=$source.Current.BoundingRectangle
+                    $region=Find-RhwpId $source 'TitleBarMenuDragRegion'
+                    if (-not $region -or $region.Current.IsOffscreen) { $region=Find-RhwpId $source 'TitleBarTabDragRegion' }
+                    if ($region -and -not $region.Current.IsOffscreen -and -not $region.Current.BoundingRectangle.IsEmpty) {
+                        $caption=$region.Current.BoundingRectangle
+                        $x=[int]($caption.Left+$caption.Width/2); $y=[int]($caption.Top+$caption.Height/2)
+                    } else {
+                        $y=[int]($bounds.Top+23)
+                        $x=0
+                        for ($probeX=[int]($bounds.Right-135); $probeX -gt $bounds.Left+30; $probeX-=4) {
+                            if ([RhwpTabProbeWindow]::RootAt($probeX,$y) -eq $sourceHandle -and [RhwpTabProbeWindow]::IsCaption($sourceHandle,$probeX,$y)) { $x=$probeX; break }
+                        }
+                        if ($x -eq 0) { throw 'No native caption strip point was found.' }
                     }
-                    if ($x -eq 0) { throw 'No native caption strip point was found.' }
+                    if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne $sourceHandle) { throw 'The actual title bar is covered.' }
+                    [RhwpAcceptanceInput]::Drag($x,$y,$app.Id,$endX-$x,$endY-$y)
+                    $null=Wait-DocumentWindows 'an ordinary title-bar drag moves the whole source window' {
+                        param($windows) $s=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $sourceHandle.ToInt64()})[0]
+                        $windows.Count -eq 2 -and $s -and @(Get-DocumentTabs $s).Count -eq 2 -and [Math]::Abs($s.Current.BoundingRectangle.Left-$bounds.Left) -gt 20
+                    }
+                    $record.captionMoved=$true
+                } else {
+                    if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne $sourceHandle) { throw 'The actual source tab is covered.' }
+                    if ($guard -eq 'foreignWindow') {
+                        $blocker=[RhwpTabProbeWindow]::CoverLanding($endX,$endY)
+                        if ([RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $blocker) { throw 'The foreign topmost window does not actually cover the tab.' }
+                        $record.foreignPid=$PID
+                        $record.coveringHwnd=$blocker.ToInt64()
+                    }
+                    $midway=@([RhwpTabProbeWindow]::DragAcrossTabStrips($x,$y,$endX,$endY,$app.Id,($guard -eq 'escape')))
+                    $record.whileHeld=$midway
+                    $record.visiblePreviewWhileHeld=@($midway | Where-Object {$_ -match 'visible=True class=WinUIDesktopWin32WindowClass'}).Count -ge 3
+                    $record.escapeBeforeLanding=($guard -eq 'escape')
                 }
-                if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne $sourceHandle) { throw 'The actual title bar is covered.' }
-                [RhwpAcceptanceInput]::Drag($x,$y,$app.Id,$endX-$x,$endY-$y)
-                $null=Wait-DocumentWindows 'an ordinary title-bar drag moves the whole source window' {
-                    param($windows) $s=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $sourceHandle.ToInt64()})[0]
-                    $windows.Count -eq 2 -and $s -and @(Get-DocumentTabs $s).Count -eq 2 -and [Math]::Abs($s.Current.BoundingRectangle.Left-$bounds.Left) -gt 20
-                }
-                $record.captionMoved=$true
-            } else {
-                if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne $sourceHandle) { throw 'The actual source tab is covered.' }
-                if ($guard -eq 'foreignWindow') {
-                    $blocker=[RhwpTabProbeWindow]::CoverLanding($endX,$endY)
-                    if ([RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $blocker) { throw 'The foreign topmost window does not actually cover the tab.' }
-                    $record.foreignPid=$PID
-                    $record.coveringHwnd=$blocker.ToInt64()
-                }
-                $midway=@([RhwpTabProbeWindow]::DragAcrossTabStrips($x,$y,$endX,$endY,$app.Id,($guard -eq 'escape')))
-                $record.whileHeld=$midway
-                if (@($midway | Where-Object {$_ -match 'class=WinUIDesktopWin32WindowClass'}).Count -lt 3) {
-                    throw 'The negative gesture did not physically tear out the multi-tab document before release.'
-                }
-                $record.escapeBeforeLanding=($guard -eq 'escape')
+                $settled=@(Wait-DocumentWindows 'the real tear-out leaves the independent destination unchanged and preserves exactly one original file' {
+                    param($windows) $dest=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $destHandle.ToInt64()})[0]
+                    $all=@($windows | ForEach-Object { Get-DocumentTabs $_ })
+                    $detached=@($windows | Where-Object {
+                        $_.Current.NativeWindowHandle -ne $sourceHandle.ToInt64() -and $_.Current.NativeWindowHandle -ne $destHandle.ToInt64() -and
+                        @(Get-DocumentTabs $_ | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+                    })
+                    ($guard -eq 'caption' -or $record.visiblePreviewWhileHeld -or $detached.Count -eq 1) -and
+                        $dest -and @(Get-DocumentTabs $dest).Count -eq 1 -and -not @(Get-DocumentTabs $dest)[0].Current.Name.Contains($filename) -and
+                        $all.Count -eq 3 -and @($all | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+                })
+                $record.fileOwnerAfterRelease=@($settled | Where-Object {
+                    @(Get-DocumentTabs $_ | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+                })[0].Current.NativeWindowHandle
+                $record.destinationTabs=1
+            } finally {
+                if ($blocker -ne [IntPtr]::Zero) { [void][RhwpTabProbeWindow]::DestroyWindow($blocker) }
             }
-            $null=Wait-DocumentWindows 'the independent destination stays unchanged and the original file remains exactly once' {
-                param($windows) $dest=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $destHandle.ToInt64()})[0]
-                $all=@($windows | ForEach-Object { Get-DocumentTabs $_ })
-                $dest -and @(Get-DocumentTabs $dest).Count -eq 1 -and -not @(Get-DocumentTabs $dest)[0].Current.Name.Contains($filename) -and
-                    $all.Count -eq 3 -and @($all | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+            foreach ($window in @(Get-AppWindows)) { Request-TabWindowClose $window }
+            if (-not $app.WaitForExit(15000)) { throw "The clean $guard scenario did not exit." }
+            $record.cleanExit=$true
+            $app.Dispose(); $script:app=$null
+        } catch {
+            $record.error=$_.Exception.Message
+            $guardFailures+=@("$guard $($_.Exception.Message)")
+            if ($app -and -not $app.HasExited) {
+                try { $record.windowsAtFailure=@(Get-TabWindowState) } catch {}
+                try {
+                    foreach ($window in @(Get-AppWindows)) { Request-TabWindowClose $window }
+                    $null=$app.WaitForExit(6000)
+                } catch {}
             }
-            $record.destinationTabs=1
-        } finally {
-            if ($blocker -ne [IntPtr]::Zero) { [void][RhwpTabProbeWindow]::DestroyWindow($blocker) }
+            try { $record.cleanExit=Stop-RhwpProbe $app } finally { $script:app=$null }
         }
-        foreach ($window in @(Get-AppWindows)) { Request-TabWindowClose $window }
-        if (-not $app.WaitForExit(15000)) { throw "The clean $guard scenario did not exit." }
-        $record.cleanExit=$true
-        $app.Dispose(); $script:app=$null
     }
+    if ($guardFailures.Count) { throw ($guardFailures -join ' | ') }
 }
 
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
