@@ -711,7 +711,11 @@ impl NativeRuntimeCommand {
                     crate::document_core::native_interaction::NativeCellPathEntry,
                 >())
                 .and_then(|bytes| bytes.checked_add(action.retained_bytes())),
-            Self::ExecuteCommand {
+            Self::AgentInspect {
+                query: super::agent_document::NativeAgentQuery::TableCell { position, .. },
+                ..
+            }
+            | Self::ExecuteCommand {
                 command: NativeEditCommand::ResizeTableEdge { position, .. },
                 ..
             }

@@ -19,6 +19,11 @@ const MAX_REPORT: usize = 128 * 1024;
 )]
 pub enum NativeAgentQuery {
     Info,
+    TableCell {
+        position: crate::document_core::native_interaction::NativeTextPosition,
+        row: u16,
+        column: u16,
+    },
     Page {
         page: u32,
         #[serde(default)]
@@ -100,6 +105,20 @@ impl NativeDocumentSession {
                     json!({"section":s,"paragraph":section.paragraphs.len()-1,"scalarOffset":p.text.chars().count(),"cellPath":[]})));
                 json!({"pageCount":core.page_count(), "sectionCount":sections.len(),"firstBody":first,"lastBody":last,
                     "paragraphCounts":sections.iter().map(|s|s.paragraphs.len()).collect::<Vec<_>>() })
+            }
+            NativeAgentQuery::TableCell {
+                position,
+                row,
+                column,
+            } => {
+                let (selection, text) =
+                    super::commands::addressed_table::addressed_text(core, &position, row, column)?;
+                if text.len() > MAX_REPORT - 2048 {
+                    return Err(NativeHostError::LimitExceeded(
+                        "cell text exceeds the review limit".into(),
+                    ));
+                }
+                json!({"selection":selection,"text":text})
             }
             NativeAgentQuery::Page { page, offset } => {
                 if page == 0 || page > core.page_count() {

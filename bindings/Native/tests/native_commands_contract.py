@@ -1126,6 +1126,8 @@ def addressed_table_edits(library):
         def at(**action):
             return edit(command='editAddressedTable', position=ref, action=action)
 
+        check = call(op='agentInspect', target=target, query=dict(kind='tableCell', position=ref, row=2, column=1))
+        assert check['data']['text'] == '3개' and check['data']['selection']['anchor']['cellPath'][-1]['cell'] == 5, check
         at(kind='setText', row=2, column=1, text='네 개🍊')
         assert text_grid() == original[:-1] + ['네 개🍊']
         undo()

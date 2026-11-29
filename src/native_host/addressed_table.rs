@@ -98,6 +98,58 @@ fn caret(position: &NativeTextPosition) -> NativeTextSelection {
     }
 }
 
+pub(in crate::native_host) fn addressed_text<'a>(
+    core: &'a crate::DocumentCore,
+    position: &NativeTextPosition,
+    row: u16,
+    column: u16,
+) -> Result<(NativeTextSelection, &'a str), NativeHostError> {
+    let block = CellBlock::resolve(core, &caret(position), false)?;
+    if !block.editable {
+        return Err(NativeHostError::Unsupported(
+            "the reference table is locked".into(),
+        ));
+    }
+    let table = resolve_table(core, position)?;
+    let index = table
+        .cell_index_at(row, column)
+        .ok_or_else(|| invalid("cell coordinates are outside the reference table"))?;
+    let cell = &table.cells[index];
+    if (cell.row, cell.col) != (row, column) {
+        return Err(invalid("use the top-left coordinate of a merged cell"));
+    }
+    if cell.cell_protect() {
+        return Err(NativeHostError::Unsupported(
+            "the target cell is protected".into(),
+        ));
+    }
+    let paragraph = cell
+        .paragraphs
+        .first()
+        .ok_or_else(|| invalid("cell has no paragraph"))?;
+    let mut start = position.clone();
+    start.scalar_offset = 0;
+    let leaf = start
+        .cell_path
+        .last_mut()
+        .ok_or_else(|| invalid("the reference is not in a table"))?;
+    leaf.cell = index as u32;
+    leaf.paragraph = 0;
+    let mut end = start.clone();
+    end.scalar_offset = paragraph
+        .text
+        .chars()
+        .count()
+        .try_into()
+        .map_err(|_| invalid("cell paragraph is too long"))?;
+    let range = NativeTextSelection {
+        anchor: start,
+        focus: end,
+    };
+    NativeEditor::check_editable_text_span(core, &range)?;
+    Ok((range, &paragraph.text))
+}
+
 impl NativeEditor {
     pub(super) fn create_populated_table(
         &mut self,
@@ -215,45 +267,11 @@ impl NativeEditor {
         match action {
             A::SetText { row, column, text } => {
                 cell_text(&text)?;
-                let target = table
-                    .cell_index_at(row, column)
-                    .ok_or_else(|| invalid("cell coordinates are outside the reference table"))?;
-                let cell = &table.cells[target];
-                if (cell.row, cell.col) != (row, column) {
-                    return Err(invalid("use the top-left coordinate of a merged cell"));
-                }
-                let paragraph = cell
-                    .paragraphs
-                    .first()
-                    .ok_or_else(|| invalid("cell has no paragraph"))?;
-                if cell.cell_protect() {
-                    return Err(NativeHostError::Unsupported(
-                        "the target cell is protected".into(),
-                    ));
-                }
-                if paragraph.text == text {
+                let (range, original) = addressed_text(core, &position, row, column)?;
+                if original == text {
                     return Ok(self.outcome(false, false));
                 }
-                let mut first = position;
-                let leaf = first.cell_path.last_mut().unwrap();
-                leaf.cell = target as u32;
-                leaf.paragraph = 0;
-                first.scalar_offset = 0;
-                let mut end = first.clone();
-                end.scalar_offset = paragraph
-                    .text
-                    .chars()
-                    .count()
-                    .try_into()
-                    .map_err(|_| invalid("cell paragraph is too long"))?;
-                self.replace_range(
-                    revision,
-                    &NativeTextSelection {
-                        anchor: first,
-                        focus: end,
-                    },
-                    &text,
-                )
+                self.replace_range(revision, &range, &text)
             }
             A::Format { scope, properties } => self.format_matching_table_cells(
                 revision,
