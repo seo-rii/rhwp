@@ -301,6 +301,7 @@ internal static partial class LocalAgentSmoke
         try
         {
             PageInfo page = await worker.OpenAsync(fixture, token);
+            await LocalAgentObjectSmoke.CheckStudioCatalogAsync(worker, page, token);
             CheckPageEditGeometry();
             var tree = await worker.GetAgentPageAsync(page, token) ?? throw new Exception("Missing accessibility snapshot.");
             LocalAgentContext context = LocalAgentContext.FromPage(page, tree);

@@ -89,6 +89,36 @@ internal static class LocalAgentObjectSmoke
         }
         finally { await worker.CloseAsync(); }
     }
+    internal static async Task CheckStudioCatalogAsync(NativeWorkerDispatcher worker, PageInfo page, CancellationToken token)
+    {
+        var context = await worker.ReadAgentWritingContextAsync(page, null, token);
+        using var input = new StringReader("""
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+            {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+            """);
+        using var output = new StringWriter();
+        await LocalAgentMcpServer.RunAsync(input, output, new LocalAgentReview(context), token);
+        using var reply = JsonDocument.Parse(output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)[1]);
+        var tools = reply.RootElement.GetProperty("result").GetProperty("tools").EnumerateArray()
+            .ToDictionary(t => t.GetProperty("name").GetString()!, t => t);
+        const string names = """
+            get_document_info get_outline read_page_text read_paragraphs search_text get_selection
+            list_fields list_charts
+            replace_text fill_field insert_paragraphs format_text format_paragraph insert_table
+            delete_paragraph set_list apply_style edit_table set_cell_text set_header_footer
+            insert_footnote replace_all format_cell page_setup set_table_border set_cell_size
+            insert_hyperlink add_bookmark insert_equation set_columns insert_picture insert_textbox
+            insert_shape new_page_number set_page_border insert_field set_chart_data create_document
+            list_commands select_text run_command
+            """;
+        string[] expected = names.Split([' ', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries);
+        Require(expected.Length == 41 && expected.All(tools.ContainsKey) &&
+            tools.ContainsKey("insert_text") && tools.ContainsKey("split_paragraph"), "Studio and native writing tools are discoverable through MCP");
+        foreach (string name in expected)
+            Require(tools[name].GetProperty("inputSchema").GetProperty("type").GetString() == "object", $"invalid schema for {name}");
+        Console.WriteLine($"MCP discovery on the editable form: all {expected.Length} Studio tools and both native writing tools");
+    }
+
     private static async Task CheckChartAsync(NativeWorkerDispatcher worker, string fixture, CancellationToken token)
     {
         var page = await worker.OpenAsync(fixture, token, discardChanges: true);
