@@ -1,8 +1,6 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Windows.AppLifecycle;
 
 namespace Rhwp.WinUI;
@@ -13,23 +11,25 @@ namespace Rhwp.WinUI;
 internal sealed class EditorLaunchRouter : IDisposable
 {
     private const string InstanceKey = "rhwp.winui.editor.v1";
-    private const int MaxPathBytes = 128 * 1024;
     private readonly CancellationTokenSource lifetime = new();
     private readonly AppInstance instance;
-    private readonly Func<string?, bool> receive;
+    private readonly Func<string?, Semaphore, bool> receive;
 
-    private EditorLaunchRouter(AppInstance instance, Func<string?, bool> receive)
+    private EditorLaunchRouter(AppInstance instance, Func<string?, Semaphore, bool> receive)
     {
         this.instance = instance;
         this.receive = receive;
         _ = ListenAsync();
     }
 
-    internal static async Task<EditorLaunchRouter?> StartAsync(string? path, Func<string?, bool> receive)
+    internal static async Task<EditorLaunchRouter?> StartAsync(string? path, Func<string?, Semaphore, bool> receive)
     {
         var instance = AppInstance.FindOrRegisterForKey(InstanceKey);
         if (instance.IsCurrent)
             return new EditorLaunchRouter(instance, receive);
+        var request = new EditorLaunchRequest(Guid.NewGuid(), path);
+        using var permit = new Semaphore(1, 1, request.PermitName);
+        int attempts = 0;
         for (;;)
         {
             try
@@ -39,13 +39,10 @@ internal sealed class EditorLaunchRouter : IDisposable
                     PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
                 _ = AllowSetForegroundWindow(instance.ProcessId);
-                byte[] pathBytes = path is null ? [] : Encoding.UTF8.GetBytes(path);
-                byte[] length = new byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(length, pathBytes.Length);
-                await client.WriteAsync(length, timeout.Token).ConfigureAwait(false);
-                await client.WriteAsync(pathBytes, timeout.Token).ConfigureAwait(false);
-                await client.ReadExactlyAsync(length.AsMemory(0, 1), timeout.Token).ConfigureAwait(false);
-                if (length[0] != 1) throw new IOException("문서 창 요청을 전달하지 못했습니다.");
+                await request.WriteAsync(client, timeout.Token).ConfigureAwait(false);
+                byte[] acknowledgement = new byte[1];
+                await client.ReadExactlyAsync(acknowledgement, timeout.Token).ConfigureAwait(false);
+                if (acknowledgement[0] != 1) throw new IOException("문서 창 요청을 전달하지 못했습니다.");
                 return null;
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or UnauthorizedAccessException)
@@ -55,8 +52,18 @@ internal sealed class EditorLaunchRouter : IDisposable
                 // should leave the file available in a separate local window.
                 Debug.WriteLine(ex);
                 var next = AppInstance.FindOrRegisterForKey(InstanceKey);
-                if (next.IsCurrent) return new EditorLaunchRouter(next, receive);
-                if (next.ProcessId == instance.ProcessId) throw;
+                if (next.IsCurrent)
+                {
+                    // An old owner may still have this request queued as it unregisters.
+                    if (!EditorLaunchRequest.Claim(permit)) return null;
+                    return new EditorLaunchRouter(next, receive);
+                }
+                if (next.ProcessId != instance.ProcessId) attempts = 0;
+                else if (++attempts >= 2)
+                {
+                    if (!EditorLaunchRequest.Claim(permit)) return null;
+                    throw;
+                }
                 instance = next;
             }
         }
@@ -80,19 +87,18 @@ internal sealed class EditorLaunchRouter : IDisposable
                 await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
                 using var incoming = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 incoming.CancelAfter(TimeSpan.FromSeconds(5));
-                byte[] header = new byte[4];
-                await pipe.ReadExactlyAsync(header, incoming.Token).ConfigureAwait(false);
-                int length = BinaryPrimitives.ReadInt32LittleEndian(header);
-                if (length < 0 || length > MaxPathBytes) continue;
-                byte[] utf8 = new byte[length];
-                await pipe.ReadExactlyAsync(utf8, incoming.Token).ConfigureAwait(false);
-                string? path = length == 0 ? null : Encoding.UTF8.GetString(utf8);
-                if (path is not null && (!Path.IsPathFullyQualified(path) || !FileActivation.IsDocumentPath(path))) continue;
-                byte acknowledged = receive(path) ? (byte)1 : (byte)0;
+                var request = await EditorLaunchRequest.ReadAsync(pipe, incoming.Token).ConfigureAwait(false);
+                // The queued UI callback holds the kernel object after the sender exits.
+                Semaphore permit = Semaphore.OpenExisting(request.PermitName);
+                bool enqueued = false;
+                try { enqueued = receive(request.Document, permit); }
+                finally { if (!enqueued) permit.Dispose(); }
+                byte acknowledged = enqueued ? (byte)1 : (byte)0;
                 await pipe.WriteAsync(new byte[] { acknowledged }, incoming.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or
+                WaitHandleCannotBeOpenedException or OperationCanceledException or UnauthorizedAccessException)
             {
                 Debug.WriteLine(ex);
                 if (!stop.IsCancellationRequested) await Task.Delay(50).ConfigureAwait(false);

@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../WinUI/LocalAgentChat.cs" Link="LocalAgentChat.cs" />
+    <Compile Include="../WinUI/FileActivation.cs" Link="FileActivation.cs" />
+    <Compile Include="../WinUI/EditorLaunchRequest.cs" Link="EditorLaunchRequest.cs" />
     <Compile Include="../WinUI/EditorPreferences.cs" Link="EditorPreferences.cs" />
     <Compile Include="../WinUI/LocalAgentCli.cs" Link="LocalAgentCli.cs" />
     <Compile Include="../WinUI/LocalAgentMcpServer.cs" Link="LocalAgentMcpServer.cs" />
