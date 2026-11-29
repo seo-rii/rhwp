@@ -18,6 +18,8 @@ public sealed partial class DocumentEditor
     private readonly Dictionary<uint, PageSurface> pageSurfaces = [];
     private ulong? firstPaintDocument;
     private uint? pendingPriorityRenderPage;
+    private (DocumentTarget Target, PageCaret Caret)? pendingEditPaint;
+    private Task activePagePaint = Task.CompletedTask;
     private bool renderPosted;
     private double? tileScale;
     private double scrollTop;
@@ -28,6 +30,7 @@ public sealed partial class DocumentEditor
         continuousPages = null;
         firstPaintDocument = null;
         pendingPriorityRenderPage = null;
+        pendingEditPaint = null;
         tileScale = null;
         scrollTop = 0;
         scrollDirection = 0;
@@ -166,7 +169,8 @@ public sealed partial class DocumentEditor
     private void ScheduleRender(bool immediate)
     {
         if (closing || suspendedView is not null || renderRequest is not null || renderPosted || page is not { } current ||
-            continuousPages?.Matches(current) != true || PinchOwnsViewport)
+            continuousPages?.Matches(current) != true || PinchOwnsViewport ||
+            (directQueueRunning && (directActions.Count != 0 || pendingEditPaint is not null)))
             return;
 
         bool priority = pendingPriorityRenderPage is not null || firstPaintDocument == current.Target.DocumentId;
@@ -177,7 +181,7 @@ public sealed partial class DocumentEditor
                 async () =>
                 {
                     renderPosted = false;
-                    await RenderPagesAsync();
+                    await StartPagePaintAsync();
                 });
             if (renderPosted)
                 return;
@@ -187,7 +191,33 @@ public sealed partial class DocumentEditor
             renderTimer.Start();
     }
 
-    private async void OnRenderTick(DispatcherQueueTimer sender, object args) => await RenderPagesAsync();
+    private async void OnRenderTick(DispatcherQueueTimer sender, object args) => await StartPagePaintAsync();
+
+    private Task StartPagePaintAsync() =>
+        activePagePaint.IsCompleted ? activePagePaint = RenderPagesAsync() : activePagePaint;
+
+    private async Task PaintDirectInputAsync()
+    {
+        if (pendingEditPaint is null)
+            return;
+        await activePagePaint;
+        if (pendingEditPaint is not { } edit || page is not { } current || edit.Target != current.Target ||
+            continuousPages is not { } layout || !layout.TryGet(edit.Caret.Page, out var placement))
+            return;
+
+        double scale = CurrentTileScale(layout, Root.XamlRoot?.RasterizationScale ?? 1);
+        if (PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport ||
+            GetPageRegion(placement, 0) is not { } visible)
+            return;
+        PageTile tile = PageTile.AtCaret(edit.Caret, scale, placement.Width, placement.Height);
+        if (!PageTile.Overlaps(visible, tile.Viewport(placement.Width, placement.Height, scale, ViewZoom).Region) ||
+            (pageSurfaces.TryGetValue(placement.Index, out var surface) && surface.Covers(current, tile, scale)))
+        {
+            pendingEditPaint = null;
+            return;
+        }
+        await StartPagePaintAsync();
+    }
 
     private sealed record TileWork(PagePlacement Placement, PageTile Tile, PageViewport Viewport, bool Visible, double Distance);
 
@@ -215,6 +245,9 @@ public sealed partial class DocumentEditor
             RetainTileSurfaces(current, plan, scale);
             TileWork? missing = plan.FirstOrDefault(item => !pageSurfaces.TryGetValue(item.Placement.Index, out PageSurface? surface) ||
                 !surface.Covers(current, item.Tile, scale));
+            if (pendingEditPaint is { } focus && (focus.Target != current.Target || missing is not { Visible: true } ||
+                !IsCaretTile(missing, focus.Caret, scale)))
+                pendingEditPaint = null;
             if (missing is not { Placement: var placement, Tile: var tile, Viewport: var viewport, Visible: var visible })
                 return;
 
@@ -240,6 +273,9 @@ public sealed partial class DocumentEditor
             PageSurface painted = GetPageSurface(placement);
             painted.Commit(measured, tile, viewport, renderZoom, frame);
             ArrangePage(painted, placement);
+            if (pendingEditPaint is { } paintedEdit && paintedEdit.Target == measured.Target &&
+                IsCaretTile(missing, paintedEdit.Caret, scale))
+                pendingEditPaint = null;
             if (GetPageRegion(placement, 0) is { } currentVisible && PageTile.Overlaps(currentVisible, viewport.Region))
             {
                 CompleteFirstPaint(current.Target.DocumentId);
@@ -302,9 +338,14 @@ public sealed partial class DocumentEditor
                 (onScreen ? visible : ahead).Add(new TileWork(placement, tile, viewport, onScreen, distance));
             }
         }
-        return visible.OrderByDescending(item => item.Placement.Index == priorityPage)
+        return visible.OrderByDescending(item => pendingEditPaint is { } edit && IsCaretTile(item, edit.Caret, scale))
+            .ThenByDescending(item => item.Placement.Index == priorityPage)
             .ThenBy(item => item.Distance).Concat(ahead.OrderBy(item => item.Distance).Take(PrefetchTiles)).ToList();
     }
+
+    private static bool IsCaretTile(TileWork item, PageCaret caret, double scale) =>
+        item.Placement.Index == caret.Page &&
+        item.Tile == PageTile.AtCaret(caret, scale, item.Placement.Width, item.Placement.Height);
 
     private void RetainTileSurfaces(PageInfo current, List<TileWork> plan, double scale)
     {

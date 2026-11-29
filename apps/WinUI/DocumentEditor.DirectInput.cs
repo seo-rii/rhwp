@@ -19,6 +19,7 @@ public sealed partial class DocumentEditor
     private bool directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;
     private int directCaretUpdatesPending;
+    private long lastDirectPaint;
     private bool editorWindowActive;
     private ulong viewportCaretVersion;
     private ulong? pendingCaretViewport;
@@ -494,12 +495,21 @@ public sealed partial class DocumentEditor
             {
                 try
                 {
-                    if (directCaretUpdatesPending >= MaxDeferredCaretUpdates ||
-                        (directCaretUpdatesPending != 0 && directActions.Count == 0))
+                    if (directCaretUpdatesPending != 0 && (directActions.Count == 0 ||
+                        directCaretUpdatesPending >= MaxDeferredCaretUpdates || Environment.TickCount64 - lastDirectPaint >= 16))
                     {
-                        // Present the newest caret when idle and periodically
-                        // while rapid input keeps the queue populated.
+                        // The edited line gets a real Skia tile between batches, even
+                        // when the next key arrives before the rest of the sheet.
+                        bool changed = pendingEditPaint is not null;
+                        await PaintDirectInputAsync();
                         await UpdateDirectGeometryAsync(followCaret: pendingCaretViewport == viewportCaretVersion);
+                        if (changed && directGeometry is { Caret: { } caret } geometry)
+                        {
+                            // Wrapping and paragraph joins can move the caret onto another tile.
+                            pendingEditPaint = (geometry.Target, caret);
+                            await PaintDirectInputAsync();
+                        }
+                        lastDirectPaint = Environment.TickCount64;
                     }
                     else if (directActions.TryDequeue(out Func<Task>? action))
                     {
@@ -530,9 +540,26 @@ public sealed partial class DocumentEditor
             directQueueRunning = false;
             editorBusy = false;
             if (!closing)
+            {
+                ScheduleRender(immediate: true);
                 UpdateAutomationDocument(page);
+            }
             RefreshButtons();
         }
+    }
+
+    private Task EnqueueTextInput(Func<Task> action)
+    {
+        if (!directQueueRunning)
+        {
+            renderRequest?.Cancel();
+            if (automationRequest is not null)
+            {
+                automationRequest.Cancel();
+                automationDocument = null;
+            }
+        }
+        return EnqueueDirectEdit(action);
     }
 
     private void OnDirectTextChanging(TextBox sender, TextBoxTextChangingEventArgs args)
@@ -546,7 +573,7 @@ public sealed partial class DocumentEditor
         if (change.RemovedSuffix.Length != 0 || change.InsertedSuffix.Length != 0)
         {
             ulong? caretViewport = CaptureCaretViewport();
-            EnqueueDirectEdit(() => ApplyDirectInputChangeAsync(change, caretViewport));
+            EnqueueTextInput(() => ApplyDirectInputChangeAsync(change, caretViewport));
         }
     }
 
@@ -651,7 +678,7 @@ public sealed partial class DocumentEditor
 
         string text = current[compositionInputPrefix.Length..];
         ulong? caretViewport = compositionCaretViewport;
-        EnqueueDirectEdit(() => version == previewVersion ? SetNativePreviewAsync(text, live: true, caretViewport) :
+        EnqueueTextInput(() => version == previewVersion ? SetNativePreviewAsync(text, live: true, caretViewport) :
             Task.CompletedTask);
     }
 
@@ -669,7 +696,7 @@ public sealed partial class DocumentEditor
         platformComposing = false;
         previewVersion++;
         capturedInputText = current;
-        EnqueueDirectEdit(() => FinishNativePreviewAsync(change, caretViewport));
+        EnqueueTextInput(() => FinishNativePreviewAsync(change, caretViewport));
         finished?.TrySetResult();
     }
 
@@ -856,7 +883,10 @@ public sealed partial class DocumentEditor
             args.Handled = true;
             EmptyInputControl();
             ulong? viewport = CaptureCaretViewport();
-            _ = EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift, viewport));
+            if (command is NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward)
+                _ = EnqueueTextInput(() => ApplyDirectKeyAsync(command, shift, viewport));
+            else
+                _ = EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift, viewport));
         }
     }
 
@@ -888,7 +918,7 @@ public sealed partial class DocumentEditor
             {
                 EditResult removed = await worker.ReplaceAsync(current.Target, "", token);
                 await RefreshEditedPageAsync(current, removed);
-                await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion);
+                DeferDirectGeometry(viewport);
                 return;
             }
             StatusText.Text = "이 Native 라이브러리는 표 셀 방향키와 삭제 명령을 지원하지 않습니다.";
@@ -899,6 +929,11 @@ public sealed partial class DocumentEditor
             preferredX);
         preferredX = result.PreferredX;
         await RefreshEditedPageAsync(current, result.Edit);
+        if (key is NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward)
+        {
+            DeferDirectGeometry(viewport);
+            return;
+        }
         bool movement = key is NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.MoveUp or
             NativeEditKey.MoveDown or NativeEditKey.Home or NativeEditKey.End;
         await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion, keyboard: movement);
@@ -920,6 +955,8 @@ public sealed partial class DocumentEditor
             return;
 
         directGeometry = (current.Target, current.FontGeneration, caret, rectangles);
+        if (caret is not null && pendingEditPaint?.Target == current.Target)
+            pendingEditPaint = (current.Target, caret);
         if (followCaret && caret is not null && caretViewport == viewportCaretVersion &&
             await EnsurePagePlacementAsync(current, caret.Page, token) is { } placement &&
             caretViewport == viewportCaretVersion)

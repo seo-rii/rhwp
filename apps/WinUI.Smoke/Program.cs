@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--typing-paint-contract-only"])
+{
+    await ResponsivePaintSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--document-backup-contract-only"])
 {
     await DocumentBackupSmoke.RunAsync();

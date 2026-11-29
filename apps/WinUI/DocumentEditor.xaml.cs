@@ -46,6 +46,11 @@ public sealed partial class DocumentEditor : UserControl
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
         InitializeViewportNavigation();
+        PageCanvas.AutomationStarted += () =>
+        {
+            if (!closing && suspendedView is null)
+                UpdateAutomationDocument(page);
+        };
         searchUiReady = true;
         renderTimer = DispatcherQueue.CreateTimer();
         renderTimer.Interval = TimeSpan.FromMilliseconds(32);
