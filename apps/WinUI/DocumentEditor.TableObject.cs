@@ -37,7 +37,7 @@ public sealed partial class DocumentEditor
         if (!await worker.SupportsTableObjectsAsync(token))
             return null;
 
-        double tolerance = 4 / zoom;
+        double tolerance = 4 / ViewZoom;
         var point = new NativeTableCellPoint(location.X, location.Y);
         NativeTableCellSelection? border = await worker.HitTestTableBorderAsync(current, point, tolerance, token);
         TextPosition? position = border?.Focus;

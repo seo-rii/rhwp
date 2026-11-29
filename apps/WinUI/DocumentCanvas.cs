@@ -27,8 +27,10 @@ public sealed partial class DocumentCanvas : Canvas
             XamlRoot is not { IsHostVisible: true } root)
             return default;
 
-        var viewport = new CaretBounds((scroll.HorizontalOffset - pageLeft) / zoom, (scroll.VerticalOffset - pageTop) / zoom,
-            scroll.ViewportWidth / zoom, scroll.ViewportHeight / zoom);
+        double native = scroll.ZoomFactor;
+        var viewport = new CaretBounds((scroll.HorizontalOffset / native - pageLeft) / zoom,
+            (scroll.VerticalOffset / native - pageTop) / zoom,
+            scroll.ViewportWidth / (native * zoom), scroll.ViewportHeight / (native * zoom));
         if (node.VisibleBounds(viewport) is not { } bounds)
             return default;
 

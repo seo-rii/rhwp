@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Rhwp.WinUI;
 
 internal static class PinchZoomSmoke
@@ -5,46 +6,42 @@ internal static class PinchZoomSmoke
     internal static void Run()
     {
         var pinch = new PinchZoomState();
-        Check(!pinch.ObserveScale(1) && pinch.ViewChanged(1, intermediate: true) == PinchZoomAction.Scroll &&
-            !pinch.OwnsViewport, "two-finger scroll stays in the regular viewport path");
+        Check(!pinch.ObserveScale(1) && !pinch.OwnsViewport, "two-finger pan keeps the normal scroll path");
+        Check(pinch.ObserveScale(1.25f) && !pinch.ObserveScale(1.4f) && pinch.OwnsViewport,
+            "one gesture claims the viewport only once");
+        Check(!pinch.ObserveScale(1) && pinch.OwnsViewport && !pinch.Settle(1) && !pinch.OwnsViewport,
+            "a gesture may cross or end at its starting scale");
+        Check(pinch.ObserveScale(1.5f) && pinch.Settle(1.5f) && pinch.Scale == 1.5f && !pinch.OwnsViewport,
+            "the final composited scale stays on screen");
+        Check(!pinch.ObserveScale(1.5f) && !pinch.Settle(1.5f),
+            "panning after zoom does not start another gesture");
+        Check(pinch.ObserveScale(1.2f) && pinch.Settle(1.2f) && pinch.Scale == 1.2f,
+            "the next gesture continues from the last native transform");
+        Check(pinch.ObserveScale(1) && pinch.Settle(1) && pinch.Scale == 1,
+            "a subsequent gesture can return exactly to the canvas scale");
 
-        Check(pinch.ObserveScale(1.25f) && !pinch.ObserveScale(1.25f) && pinch.OwnsViewport,
-            "only the first native scale update claims the viewport");
-        Check(pinch.ViewChanged(1, intermediate: true) == PinchZoomAction.Wait && pinch.OwnsViewport,
-            "crossing the starting scale does not hand the viewport back mid-gesture");
-        Check(pinch.ViewChanged(1, intermediate: false) == PinchZoomAction.Scroll && !pinch.OwnsViewport,
-            "a pinch returning to the starting scale still processes its final scroll");
+        var at = new ViewportOffset(110, 240);
+        Check(at.Reveal(125, 300, 20, 320, 200) == at, "a visible caret never moves the viewport");
+        Check(at.Reveal(430, 429, 20, 320, 200) == new ViewportOffset(128, 273),
+            "crossing the right or bottom edge reveals the caret by the minimum padded amount");
+        Check(at.Reveal(100, 239, 18, 320, 200) == new ViewportOffset(84, 215),
+            "backward movement reveals the preceding line");
+        Check(at.Reveal(0, 0, 18, 320, 200) == new ViewportOffset(0, 0),
+            "scrolling toward the start never produces negative offsets");
+        ViewportOffset tall = at.Reveal(125, 500, 450, 320, 200);
+        Check(tall.Top == 476 && tall.Reveal(125, 500, 450, 320, 200) == tall,
+            "a glyph taller than the viewport anchors once");
+        Check(at == at.Reveal(900, 900, 40, 0, 0), "an unmeasured viewport does not move");
+        Check(at.Clamp(80, 160) == new ViewportOffset(80, 160), "the last partial page clamps both axes");
+        Check(at.IsNear(new(110.2, 239.7)) && !at.IsNear(new(111, 240)), "fractional settle tolerance");
 
-        Check(pinch.ObserveScale(1.25f) && pinch.ViewChanged(1.25f, intermediate: false) == PinchZoomAction.Reset,
-            "a completed pinch queues the native reset");
-        ulong superseded = pinch.Settlement;
-        Check(pinch.ViewChanged(1.25f, intermediate: true) == PinchZoomAction.Wait &&
-            !pinch.BeginReset(superseded), "new pan input supersedes a queued reset");
-        Check(pinch.ViewChanged(1.5f, intermediate: false) == PinchZoomAction.Reset &&
-            !pinch.BeginReset(superseded) && pinch.BeginReset(pinch.Settlement), "only the latest final view is reset");
-        Check(pinch.ViewChanged(1.5f, intermediate: false) == PinchZoomAction.Wait &&
-            pinch.ViewChanged(1, intermediate: true) == PinchZoomAction.Wait && pinch.OwnsViewport,
-            "deferred reset feedback still owns the viewport");
-        Check(pinch.ViewChanged(1, intermediate: false) == PinchZoomAction.Apply &&
-            pinch.ViewChanged(1, intermediate: false) == PinchZoomAction.Wait, "only one callback applies the pinch");
-        pinch.Release();
-
-        Check(pinch.ObserveScale(0.75f) && pinch.ViewChanged(0.75f, intermediate: false) == PinchZoomAction.Reset &&
-            pinch.BeginReset(pinch.Settlement), "a second pinch can settle after the first");
-        Check(pinch.ResetObserved(0.75f) == PinchZoomAction.Wait, "reset cannot commit optimistically");
-        pinch.RetryLater();
-        Check(pinch.ViewChanged(0.75f, intermediate: false) == PinchZoomAction.Reset &&
-            pinch.BeginReset(pinch.Settlement) && pinch.ResetObserved(1) == PinchZoomAction.Apply,
-            "a rejected request can retry and commit on native acknowledgement");
-        pinch.Release();
-
-        Check(PinchZoomState.Fold(2, 1.25f, 0.5, 4, 123.75, 601.25) == (2.5, 123.75, 601.25),
-            "transferring an in-range zoom preserves exact panned offsets");
-        Check(PinchZoomState.Fold(4, 2, 0.5, 4, 220, 880) == (4, 110, 440),
-            "clamping preserves document coordinates");
-        Check(PinchZoomState.Fold(0.25, 0.5f, 0.5, 4, 0, 100) == (0.25, 0, 200),
-            "fit zoom below 50 percent remains a valid starting scale");
-        Console.WriteLine("Pinch zoom and scroll handoff passed.");
+        Check(EditorPreferences.Default.SmoothKeyboardNavigation &&
+            JsonSerializer.Deserialize<EditorPreferences>("{}")!.SmoothKeyboardNavigation,
+            "new installations and existing settings both enable smooth navigation");
+        var off = EditorPreferences.Default with { SmoothKeyboardNavigation = false };
+        Check(!JsonSerializer.Deserialize<EditorPreferences>(JsonSerializer.Serialize(off))!.SmoothKeyboardNavigation,
+            "disabling smooth navigation survives a settings round trip");
+        Console.WriteLine("Pinch frame, keyboard navigation and preferences passed.");
     }
 
     private static void Check(bool condition, string scenario)

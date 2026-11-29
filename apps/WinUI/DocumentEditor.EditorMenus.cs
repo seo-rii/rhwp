@@ -76,12 +76,12 @@ public sealed partial class DocumentEditor
         var input = new TextBox
         {
             Header = $"확대 비율 (%) · {min:0}–{max:0}",
-            Text = (zoom * 100).ToString("0.##", CultureInfo.CurrentCulture),
+            Text = (ViewZoom * 100).ToString("0.##", CultureInfo.CurrentCulture),
             InputScope = new InputScope { Names = { new InputScopeName(InputScopeNameValue.Number) } },
         };
         AutomationProperties.SetAutomationId(input, "CustomZoomValue");
 
-        double requested = zoom;
+        double requested = ViewZoom;
         bool apply = false;
         editorBusy = true;
         RefreshButtons();

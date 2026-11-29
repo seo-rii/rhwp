@@ -13,17 +13,13 @@ public sealed partial class DocumentEditor
     private bool fitResizeScheduled;
     private ulong zoomRequest;
     private readonly PinchZoomState pinchZoom = new();
-    private PinchZoomTarget? pinchZoomTarget;
-    private bool requestingPinchReset;
-    private bool discardPinchZoom;
+    private float? requestedNativeZoom;
+    private double ViewZoom => zoom * pinchZoom.Scale;
+    private bool PinchOwnsViewport => pinchZoom.OwnsViewport || PageScroll.ZoomFactor != pinchZoom.Scale ||
+        (requestedNativeZoom is float requested && PageScroll.ZoomFactor != requested);
 
-    private sealed record PinchZoomTarget(ContinuousPageLayout Layout, ulong DocumentId,
-        double Zoom, double Left, double Top);
-
-    private bool PinchOwnsViewport => pinchZoom.OwnsViewport || PageScroll.ZoomFactor != 1;
-
-    private void OnZoomOutClicked(object sender, RoutedEventArgs args) => ZoomTo(zoom / 1.25);
-    private void OnZoomInClicked(object sender, RoutedEventArgs args) => ZoomTo(zoom * 1.25);
+    private void OnZoomOutClicked(object sender, RoutedEventArgs args) => ZoomTo(ViewZoom / 1.25);
+    private void OnZoomInClicked(object sender, RoutedEventArgs args) => ZoomTo(ViewZoom * 1.25);
     private void OnActualSizeClicked(object sender, RoutedEventArgs args) => ZoomTo(1);
 
     private void OnZoomAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -42,8 +38,8 @@ public sealed partial class DocumentEditor
 
         double? next = key switch
         {
-            VirtualKey.Up or VirtualKey.Right or VirtualKey.Add => zoom * 1.25,
-            VirtualKey.Down or VirtualKey.Left or VirtualKey.Subtract => zoom / 1.25,
+            VirtualKey.Up or VirtualKey.Right or VirtualKey.Add => ViewZoom * 1.25,
+            VirtualKey.Down or VirtualKey.Left or VirtualKey.Subtract => ViewZoom / 1.25,
             VirtualKey.Number0 or VirtualKey.NumberPad0 => 1,
             _ => null,
         };
@@ -59,135 +55,71 @@ public sealed partial class DocumentEditor
 
     private void ObservePinchScale(float factor)
     {
-        if (!closing && pinchZoom.ObserveScale(factor))
-        {
+        if (closing || suspendedView is not null || !pinchZoom.ObserveScale(factor))
+            return;
+        if (requestedNativeZoom is null)
             zoomRequest++;
-            renderRequest?.Cancel();
-        }
+        InvalidateKeyboardViewport();
+        CancelPictureResize();
+        renderRequest?.Cancel();
     }
 
     private bool HandleGestureZoom(bool isIntermediate)
     {
-        if (closing || requestingPinchReset)
+        if (closing)
             return true;
 
         float factor = PageScroll.ZoomFactor;
         ObservePinchScale(factor);
-        switch (pinchZoom.ViewChanged(factor, isIntermediate))
+        if (!pinchZoom.OwnsViewport)
         {
-            case PinchZoomAction.Scroll:
-                discardPinchZoom = false;
-                return false;
-            case PinchZoomAction.Reset:
-                QueuePinchZoomReset();
-                break;
-            case PinchZoomAction.Apply:
-                double left = PageScroll.HorizontalOffset;
-                double top = PageScroll.VerticalOffset;
-                DispatcherQueue.TryEnqueue(() => ApplyPinchZoom(left, top));
-                break;
+            if (!isIntermediate && requestedNativeZoom == factor)
+                requestedNativeZoom = null;
+            return false;
         }
-        return true;
-    }
+        if (isIntermediate)
+            return true;
 
-    private void QueuePinchZoomReset(bool retry = true)
-    {
-        ulong settlement = pinchZoom.Settlement;
-        DispatcherQueue.TryEnqueue(() => ResetPinchZoom(settlement, retry));
-    }
-
-    private void ResetPinchZoom(ulong settlement, bool retry)
-    {
-        if (closing || !pinchZoom.BeginReset(settlement))
-            return;
-
-        float factor = PageScroll.ZoomFactor;
-        if (!discardPinchZoom && factor != 1 && page is { } current &&
-            continuousPages is { } layout && layout.Matches(current))
+        bool changed = pinchZoom.Settle(factor);
+        if (changed && requestedNativeZoom != factor)
+            zoomFitMode = null;
+        requestedNativeZoom = null;
+        if (changed)
         {
-            var result = PinchZoomState.Fold(zoom, factor, MinZoom, MaxZoom,
-                PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
-            pinchZoomTarget = new(layout, current.Target.DocumentId, result.Zoom, result.Left, result.Top);
-        }
-
-        // WinUI can report the native reset later. Keep the existing extent until then,
-        // and preserve the panned offsets before resetting can clamp them.
-        bool accepted = true;
-        requestingPinchReset = true;
-        try
-        {
-            if (factor != 1)
-                accepted = PageScroll.ChangeView(pinchZoomTarget?.Left, pinchZoomTarget?.Top, 1, true);
-        }
-        finally
-        {
-            requestingPinchReset = false;
-        }
-
-        float applied = PageScroll.ZoomFactor;
-        if (pinchZoom.ResetObserved(applied) == PinchZoomAction.Apply)
-            ApplyPinchZoom(PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
-        else if (!accepted)
-        {
-            pinchZoomTarget = null;
-            pinchZoom.RetryLater();
-            if (retry && pinchZoom.ViewChanged(applied, intermediate: false) == PinchZoomAction.Reset)
-                QueuePinchZoomReset(retry: false);
-        }
-    }
-
-    private void ApplyPinchZoom(double resetLeft, double resetTop)
-    {
-        if (closing)
-            return;
-
-        PinchZoomTarget? target = pinchZoomTarget;
-        pinchZoomTarget = null;
-        if (PageScroll.ZoomFactor != 1)
-        {
-            // A new native gesture started before the deferred commit could run.
-            pinchZoom.RetryLater();
-            return;
-        }
-
-        try
-        {
-            if (target is not null && page?.Target.DocumentId == target.DocumentId &&
-                ReferenceEquals(continuousPages, target.Layout))
-            {
-                double left = target.Left + (PageScroll.HorizontalOffset - resetLeft);
-                double top = target.Top + (PageScroll.VerticalOffset - resetTop);
-                zoomFitMode = null;
-                zoom = target.Zoom;
-                UpdatePageExtent(target.Layout);
-                PageScroll.UpdateLayout();
-                PageScroll.ChangeView(Math.Max(0, left), Math.Max(0, top), null, true);
-            }
             UpdateNativeZoomLimits();
+            RefreshViewportOverlays(page);
+            RefreshButtons();
         }
-        finally
-        {
-            discardPinchZoom = false;
-            pinchZoom.Release();
-        }
-
-        UpdateViewportPage();
-        RefreshViewportOverlays(page);
-        RefreshButtons();
-        QueueRender();
+        // ViewChanged handles the final pan and schedules tiles at ViewZoom.
+        // The page visuals and their compositor transform stay in place.
+        return false;
     }
 
-    private void DiscardPendingPinchZoom()
+    private void ResetDocumentZoom(double documentZoom)
     {
-        pinchZoomTarget = null;
-        discardPinchZoom = PinchOwnsViewport;
+        zoom = documentZoom;
+        pinchZoom.Settle(PageScroll.ZoomFactor);
+        // A different document has its own canvas scale. Normalize the native
+        // transform while the previous document's canvas is empty.
+        if (pinchZoom.Scale != 1)
+        {
+            requestedNativeZoom = 1;
+            PageScroll.MinZoomFactor = Math.Min(PageScroll.MinZoomFactor, 1f);
+            PageScroll.MaxZoomFactor = Math.Max(PageScroll.MaxZoomFactor, 1f);
+            if (!PageScroll.ChangeView(0, 0, 1f, disableAnimation: true))
+            {
+                requestedNativeZoom = null;
+                pinchZoom.Settle(PageScroll.ZoomFactor);
+                zoom = documentZoom / pinchZoom.Scale;
+            }
+        }
+        UpdateNativeZoomLimits();
     }
 
     private void UpdateNativeZoomLimits()
     {
-        // Keep the native transform within the document limits throughout the gesture.
-        PageScroll.MinZoomFactor = (float)(Math.Min(MinZoom, zoom) / zoom);
         PageScroll.MaxZoomFactor = (float)(MaxZoom / zoom);
+        PageScroll.MinZoomFactor = (float)(Math.Min(MinZoom, ViewZoom) / zoom);
     }
 
     private async void OnFitWidthClicked(object sender, RoutedEventArgs args)
@@ -252,17 +184,29 @@ public sealed partial class DocumentEditor
     private void ApplyZoom(PageInfo current, ContinuousPageLayout layout, double nextZoom,
         PagePlacement? sheet = null, bool alignPageTop = false)
     {
-        double ratio = nextZoom / zoom;
+        double ratio = nextZoom / ViewZoom;
         double left = PageScroll.HorizontalOffset * ratio;
         double top = PageScroll.VerticalOffset * ratio;
-        if (nextZoom != zoom)
+        float? native = null;
+        if (nextZoom != ViewZoom)
         {
+            InvalidateKeyboardViewport();
             renderRequest?.Cancel();
-            zoom = nextZoom;
-            UpdateNativeZoomLimits();
-            UpdatePageExtent(layout);
-            RefreshViewportOverlays(current);
-            PageScroll.UpdateLayout();
+            if (pinchZoom.Scale == 1)
+            {
+                zoom = nextZoom;
+                UpdateNativeZoomLimits();
+                UpdatePageExtent(layout);
+                PageScroll.UpdateLayout();
+            }
+            else
+            {
+                // Keep the existing canvas coordinates and change the same native
+                // transform that positioned the last pinch. The final event commits it.
+                native = (float)(nextZoom / zoom);
+                PageScroll.MinZoomFactor = Math.Min(PageScroll.MinZoomFactor, native.Value);
+                requestedNativeZoom = native;
+            }
         }
         else if (sheet is null)
         {
@@ -271,18 +215,20 @@ public sealed partial class DocumentEditor
 
         if (sheet is { } placement)
         {
-            left = Math.Max(0, (placement.Left + placement.Width / 2) * zoom - PageScroll.ViewportWidth / 2);
+            left = Math.Max(0, (placement.Left + placement.Width / 2) * nextZoom - PageScroll.ViewportWidth / 2);
             if (alignPageTop)
-                top = placement.Top * zoom;
+                top = placement.Top * nextZoom;
         }
-        PageScroll.ChangeView(left, top, null, true);
+        if (!PageScroll.ChangeView(left, top, native, disableAnimation: true))
+            requestedNativeZoom = null;
+        RefreshViewportOverlays(current);
         RefreshButtons();
         QueueRender();
     }
 
     private void OnViewportSizeChanged(object sender, SizeChangedEventArgs args)
     {
-        viewportCaretVersion++;
+        CancelKeyboardNavigation();
         QueueRender();
         if (zoomFitMode is null || fitResizeScheduled || PinchOwnsViewport)
             return;
