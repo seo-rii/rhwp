@@ -18,8 +18,14 @@ $report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash;
 $sample = '안녕 Hello 123'
 
 function Control($root, [string]$id) {
-    $v = Find-RhwpId $root $id
-    if ($v -and -not $v.Current.IsOffscreen -and -not $v.Current.BoundingRectangle.IsEmpty) { $v }
+    $ae=[System.Windows.Automation.AutomationElement]
+    $condition=[System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,$id),
+        [System.Windows.Automation.PropertyCondition]::new($ae::IsOffscreenProperty,$false))
+    foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+        $bounds=$element.Current.BoundingRectangle
+        if (-not $bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) { return $element }
+    }
 }
 function Click($v) {
     if (!$v -or !$v.Current.IsEnabled) { throw 'Unavailable control.' }
