@@ -34,6 +34,7 @@ $desktopPowerShell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\po
 $form=Join-Path $repo 'samples/issue5599_oracle/3191107_leave_request_form.hwpx'
 $table=Join-Path $repo 'samples/hwpx/basic-table-01.hwpx'
 $textFixture=Join-Path $repo 'samples/hwpx/ref/ref_text.hwpx'
+$largeFixture=Join-Path $repo 'samples/issue2006/1790387_prep_final_report.hwpx'
 if (-not $WorkspaceProbe) {
     $WorkspaceProbe=Join-Path $PSScriptRoot 'Verify-WorkspaceAndColor.ps1'
     if (-not (Test-Path -LiteralPath $WorkspaceProbe)) { $WorkspaceProbe=Join-Path $smokeRoot 'Verify-WorkspaceAndColor.ps1' }
@@ -103,6 +104,8 @@ try {
         }
     }
     foreach ($spec in @(
+        @{name='status-progress';args=@('--status-progress-contract-only')},
+        @{name='editor-and-pdf';args=@((Join-Path $repo 'samples/hwp-multi-001.hwp'),$form,'--live-pdf')},
         @{name='live-property';args=@('--live-property-contract-only')},
         @{name='typing-paint';args=@('--typing-paint-contract-only')},
         @{name='local-agent';args=@('--local-agent-contract-only')},
@@ -117,15 +120,17 @@ try {
         $label='gui-workspace-'+$scenario.ToLowerInvariant()
         Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario) } @('publish','inputs')
     }
-    Invoke-Check 'gui-tab-paint' { Run-Gui 'gui-tab-paint' (Join-Path $PSScriptRoot 'Verify-TabPaint.ps1') $candidate @('-ProbeTools',$helpersDir) } @('publish','inputs')
-    Invoke-Check 'gui-key-paint' { Run-Gui 'gui-key-paint' (Join-Path $helpersDir 'Verify-NativeKeyPaint.ps1') $candidate @('-Trials','3') } @('publish','inputs')
+    Invoke-Check 'gui-pdf-progress' { Run-Gui 'gui-pdf-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Scenario','Pdf','-Helpers',$helper,'-Fixture',(Join-Path $repo 'samples/issue5755/rewind_overflow_page_break.hwpx')) } @('publish','inputs')
+    Invoke-Check 'gui-status-progress' { Run-Gui 'gui-status-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Fixture',$largeFixture) } @('publish','inputs')
+    Invoke-Check 'gui-tab-paint' { Run-Gui 'gui-tab-paint' (Join-Path $smokeRoot 'Verify-TabPaint.ps1') $candidate @('-ProbeTools',$helpersDir) } @('publish','inputs')
+    Invoke-Check 'gui-key-paint' { Run-Gui 'gui-key-paint' (Join-Path $smokeRoot 'Verify-KeyPaint.ps1') $candidate @('-ProbeTools',$helpersDir,'-Trials','3') } @('publish','inputs')
     Invoke-Check 'baseline-lookup' { Find-Baseline }
     if ($baseline) {
         Invoke-Check 'gui-key-paint-baseline' {
             $currentSource=$env:RHWP_APP_SOURCE
             try {
                 $env:RHWP_APP_SOURCE=$manifest.baseline.source
-                Run-Gui 'gui-key-paint-baseline' (Join-Path $helpersDir 'Verify-NativeKeyPaint.ps1') $baseline @('-Trials','3')
+                Run-Gui 'gui-key-paint-baseline' (Join-Path $smokeRoot 'Verify-KeyPaint.ps1') $baseline @('-ProbeTools',$helpersDir,'-Trials','3')
             } finally { $env:RHWP_APP_SOURCE=$currentSource }
         } @('inputs','baseline-lookup')
         Invoke-Check 'key-paint-comparison' {
