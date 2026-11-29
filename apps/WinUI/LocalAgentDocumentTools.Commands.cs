@@ -3,12 +3,24 @@ using System.Text.Json.Nodes;
 
 namespace Rhwp.WinUI;
 
+internal sealed record LocalAgentEditorCommand(string Id, string Label, string? Character = null, string? Alignment = null,
+    bool Break = false, Func<TextSelection, bool>? CanRun = null,
+    Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, TextSelection, CancellationToken, Task<EditResult>>? Apply = null,
+    string? Requires = null, Func<LocalAgentContext, bool>? Available = null);
+
 internal static partial class LocalAgentDocumentTools
 {
-    private sealed record EditorCommand(string Id, string Label, string? Character = null, string? Alignment = null, bool Break = false);
+    static partial void AddStyleCommands(List<LocalAgentEditorCommand> commands);
+    static partial void AddTableCommands(List<LocalAgentEditorCommand> commands);
+    static partial void AddInsertionCommands(List<LocalAgentEditorCommand> commands);
 
-    private static EditorCommand[] SupportedEditorCommands() =>
-    [
+    internal static bool CommandBodyCaret(TextSelection range) => SameTextLeaf(range.Anchor, range.Focus) &&
+        range.Anchor.CellPath.Length == 0 && range.Anchor.ScalarOffset == range.Focus.ScalarOffset;
+
+    private static LocalAgentEditorCommand[] SupportedEditorCommands()
+    {
+        List<LocalAgentEditorCommand> commands =
+        [
         new("format:bold", "굵게", "bold"), new("format:italic", "기울임", "italic"),
         new("format:underline", "밑줄", "underline"), new("format:strikethrough", "취소선", "strikethrough"),
         new("format:superscript", "위 첨자", "superscript"), new("format:subscript", "아래 첨자", "subscript"),
@@ -16,18 +28,28 @@ internal static partial class LocalAgentDocumentTools
         new("format:align-right", "오른쪽 정렬", Alignment: "right"), new("format:align-justify", "양쪽 정렬", Alignment: "justify"),
         new("format:align-distribute", "배분 정렬", Alignment: "distribute"), new("format:align-split", "나눔 정렬", Alignment: "split"),
         new("page:break", "쪽 나누기", Break: true), new("page:column-break", "단 나누기", Break: true)
-    ];
+        ];
+        AddStyleCommands(commands);
+        AddTableCommands(commands);
+        AddInsertionCommands(commands);
+        return commands.ToArray();
+    }
 
     static partial void AddCommandTools(List<LocalAgentMcpTool> tools)
     {
         var commands = SupportedEditorCommands();
         tools.Add(new("list_commands", "List the native document commands offered by run_command. Breaks require a body-text caret.",
             new { type = "object", properties = new { }, additionalProperties = false }, _ => true,
-            Read: (_, _, ctx, _, _) => Task.FromResult<object>(new { commands = commands.Select(cmd => new { id = cmd.Id, label = cmd.Label,
-                enabled = ctx.CanPropose && (!cmd.Break || (ctx.SelectedRange?.Anchor ?? ctx.Caret)?.CellPath is not { Length: > 0 }) }) })));
+            Read: (_, _, ctx, _, _) =>
+            {
+                var target = ctx.SelectedRange ?? (ctx.Caret is { } caret ? new TextSelection(caret, caret) : null);
+                return Task.FromResult<object>(new { commands = commands.Where(cmd => cmd.Available?.Invoke(ctx) != false).Select(cmd => new { id = cmd.Id, label = cmd.Label,
+                    enabled = ctx.CanPropose && (cmd.Break ? target is not null && CommandBodyCaret(target) :
+                        cmd.CanRun is null || target is not null && cmd.CanRun(target)) }) });
+            }));
         tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text.",
             WriteSchema(new {
-                command = new { type = "string", @enum = commands.Select(c => c.Id) }, targetId = new { type = "string" },
+                command = new { type = "string", minLength = 1, maxLength = 100, description = "Use an id returned by list_commands for this document." }, targetId = new { type = "string" },
                 find = new { type = "string", minLength = 1, maxLength = 500 }, occurrence = new { type = "integer", minimum = 1 },
                 place = new { type = "string", @enum = new[] { "select", "before", "after" } }
             }, "command"), ctx => ctx.CanPropose,
@@ -36,7 +58,7 @@ internal static partial class LocalAgentDocumentTools
                 if (args.EnumerateObject().Any(p => p.Name is not ("command" or "targetId" or "find" or "occurrence" or "place" or "expectedSha256")))
                     throw new InvalidDataException("Unrecognized run_command argument.");
                 var id = args.GetProperty("command").GetString();
-                var command = commands.SingleOrDefault(c => c.Id == id) ?? throw new InvalidDataException("Choose a command from list_commands.");
+                var command = commands.SingleOrDefault(c => c.Id == id && c.Available?.Invoke(context) != false) ?? throw new InvalidDataException("Choose a command from list_commands.");
                 var target = FormatTarget(context, args, false);
                 var match = target.Match;
                 string? place = args.TryGetProperty("place", out var p) ? p.GetString() : "select";
@@ -51,13 +73,15 @@ internal static partial class LocalAgentDocumentTools
                     match = new(position, position);
                 }
                 else if (place != "select") throw new InvalidDataException("Unknown command placement.");
-                if (command.Break && (!SameTextLeaf(match.Anchor, match.Focus) || match.Focus.ScalarOffset != match.Anchor.ScalarOffset ||
-                    match.Anchor.CellPath.Length != 0)) throw new InvalidDataException("A break requires a body caret. Use place before or after the text.");
+                if (command.Break && !CommandBodyCaret(match))
+                    throw new InvalidDataException("A break requires a body caret. Use place before or after the text.");
+                if (command.CanRun is not null && !command.CanRun(match))
+                    throw new InvalidDataException(command.Requires ?? "This command is unavailable at the captured target.");
                 return new(context.ComputeHash(), command.Label, target.Id) { Operation = new EditorCommandOperation(command, target.Range, match) };
             }));
     }
 
-    private sealed record EditorCommandOperation(EditorCommand Command, TextSelection Original, TextSelection Match) : LocalAgentOperation(Command.Label)
+    private sealed record EditorCommandOperation(LocalAgentEditorCommand Command, TextSelection Original, TextSelection Match) : LocalAgentOperation(Command.Label)
     {
         internal override TextSelection PreviewRange(TextSelection target) => Match;
         internal override async Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
@@ -65,6 +89,7 @@ internal static partial class LocalAgentDocumentTools
         {
             VerifyFormatTarget(Original, range);
             await ActivateFormatRange(worker, page, context, Match, true, token);
+            if (Command.Apply is not null) return await Command.Apply(worker, page, context, Match, token);
             if (Command.Break) return await worker.InsertLayoutBreakAsync(page.Target, Command.Id == "page:column-break", token);
             if (Command.Alignment is { } align)
                 return await worker.FormatTextShapeAsync(page.Target, Match, false, true, new() { ["alignment"] = align }, token);
