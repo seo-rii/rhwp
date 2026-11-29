@@ -483,7 +483,6 @@ public sealed partial class DocumentEditor : UserControl
         UndoButton.IsEnabled = available && page is not null && editorInfo?.CanUndo == true;
         RedoButton.IsEnabled = available && page is not null && editorInfo?.CanRedo == true;
         RefreshDocumentStatusBar(page);
-        ZoomValueText.Text = page is null ? "" : $"{(int)Math.Round(ViewZoom * 100)}%";
         RefreshSearchActions();
         RefreshClipboardActions(available);
         RefreshLocalAgentActions(available);
@@ -508,8 +507,9 @@ public sealed partial class DocumentEditor : UserControl
             selectedTable is not null ? "표 선택" :
             selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :
             directEditing ? "편집" : "보기";
-        SetStatusBarText(PagePositionText, pages);
-        SetStatusBarText(DocumentSectionText, section);
+        SetStatusNumber(PagePositionButton, pages);
+        SetStatusNumber(DocumentSectionButton, section);
+        SetStatusNumber(ZoomValueButton, shown is null ? "" : $"{(int)Math.Round(ViewZoom * 100)}%");
         SetStatusBarText(DocumentModeText, mode);
     }
 

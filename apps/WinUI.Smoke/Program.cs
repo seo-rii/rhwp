@@ -7,6 +7,12 @@ if (args is ["--document-backup-contract-only"])
     return;
 }
 
+if (args is ["--status-navigation-contract-only"])
+{
+    await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--blank-tab-contract-only"])
 {
     await EditorSmoke.CheckBlankTabContractAsync();
@@ -67,6 +73,7 @@ if (args.Length != 2 && !testLivePdf)
 
 PinchZoomSmoke.Run();
 DrawingInteractionSmoke.Run();
+await StatusNavigationSmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try
