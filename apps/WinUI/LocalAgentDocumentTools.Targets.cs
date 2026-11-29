@@ -44,6 +44,9 @@ internal static partial class LocalAgentDocumentTools
             throw new InvalidDataException("Supply an editable targetId from read_context or select a paragraph.");
         }
 
+        if (find.Length == 0 || occurrence is <= 0)
+            throw new InvalidDataException("Supply nonempty search text and a one-based occurrence.");
+
         // Native positions are Unicode scalars. String.IndexOf returns UTF-16 units.
         LocalAgentTextTarget? match = null;
         int count = 0;

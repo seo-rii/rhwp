@@ -108,8 +108,8 @@ internal static partial class LocalAgentDocumentTools
                     throw new InvalidDataException("Use a case-sensitive search to change only letter case.");
                 return new(c.ComputeHash(), replacement, LocalAgentContext.StartTarget) { Operation = new AgentReplaceAll(find, replacement, exact, null) };
             }));
-        tools.Add(new("insert_paragraphs", "Insert body paragraphs at the document start or end or after a paragraph found on the observed page. Inherits the adjacent paragraph style. An empty array item makes an empty paragraph.",
-            WriteSchema(new { position = at, after = text, targetId = id, style = new { type = "string", minLength = 1, maxLength = 100 }, paragraphs = new { type = "array", minItems = 1,
+        tools.Add(new("insert_paragraphs", "Write consecutive paragraphs in one edit. Use start or end for the document boundary, or after with exact text and an optional one-based occurrence or targetId. Body paragraphs can use a named style. New cell paragraphs inherit adjacent formatting. An empty item creates a blank paragraph.",
+            WriteSchema(new { position = at, after = text, occurrence, targetId = id, style = new { type = "string", minLength = 1, maxLength = 100 }, paragraphs = new { type = "array", minItems = 1,
                 maxItems = 128, items = text } }, "position", "paragraphs"), c => c.Scope == "page" && c.CanPropose, InsertParagraphs));
     }
 
@@ -167,8 +167,9 @@ internal static partial class LocalAgentDocumentTools
         if (placement == "after")
         {
             string? find = args.TryGetProperty("after", out var after) ? after.GetString() : null;
-            if (find is null && !args.TryGetProperty("targetId", out _)) throw new InvalidDataException("Supply after text or a targetId.");
-            var target = ResolveTextTarget(context, args, find);
+            if (find is null && (!args.TryGetProperty("targetId", out _) || args.TryGetProperty("occurrence", out _)))
+                throw new InvalidDataException("Supply after text or a targetId. An occurrence requires after text.");
+            var target = ResolveTextTarget(context, args, find, args.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
             id = target.Id;
             point = target.Range.Focus;
             if (point.CellPath.Length == 0 && context.CanInsertBodyParagraphs)
@@ -177,8 +178,8 @@ internal static partial class LocalAgentDocumentTools
         }
         else
         {
-            if (args.TryGetProperty("after", out _) || args.TryGetProperty("targetId", out _))
-                throw new InvalidDataException("after and targetId apply only to position after.");
+            if (args.TryGetProperty("after", out _) || args.TryGetProperty("targetId", out _) || args.TryGetProperty("occurrence", out _))
+                throw new InvalidDataException("after, occurrence and targetId apply only to position after.");
             (id, point) = placement switch
             {
                 "start" when context.FirstBody is { } first => (LocalAgentContext.StartTarget, first),
