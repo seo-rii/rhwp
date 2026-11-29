@@ -28,6 +28,18 @@ internal sealed record AgentBodyParagraphs(string Position, TextPosition Anchor,
         worker.InsertAgentBodyParagraphsAsync(page, context, Position, Anchor, Paragraphs, Style, token);
 }
 
+internal sealed record AgentCellParagraphs(TextPosition Anchor, string[] Paragraphs, string? Style, string? SelectedLocation)
+    : LocalAgentOperation(Style is null ? "이 셀 문단 뒤에 새 문단 추가" : $"이 셀 문단 뒤에 새 문단 추가 · {Style}")
+{
+    internal override string DisplayBefore(string original) => "";
+    internal override string DisplayAfter(string replacement) => string.Join('\n', Paragraphs.Select(p => p.Length == 0 ? "(빈 문단)" : p));
+    internal override string? DisplayLocation => SelectedLocation;
+    internal override string EmptyPreviewHint => $"승인하면 이 셀의 {Anchor.CellPath[^1].Paragraph + 1}번째 문단 바로 뒤에 새 문단이 생깁니다.";
+    internal override TextSelection PreviewRange(TextSelection target) => new(Anchor, Anchor);
+    internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+        TextSelection range, CancellationToken token) => worker.InsertAgentCellParagraphsAsync(page, Anchor, Paragraphs, Style, token);
+}
+
 internal sealed record AgentDeleteParagraph : LocalAgentOperation
 {
     internal AgentDeleteParagraph() : base("문단 삭제 · 문서 개체 보존") { }
@@ -108,9 +120,10 @@ internal static partial class LocalAgentDocumentTools
                     throw new InvalidDataException("Use a case-sensitive search to change only letter case.");
                 return new(c.ComputeHash(), replacement, LocalAgentContext.StartTarget) { Operation = new AgentReplaceAll(find, replacement, exact, null) };
             }));
-        tools.Add(new("insert_paragraphs", "Write consecutive paragraphs in one edit. Use start or end for the document boundary, or after with exact text and an optional one-based occurrence or targetId. Body paragraphs can use a named style. New cell paragraphs inherit adjacent formatting. An empty item creates a blank paragraph.",
+        tools.Add(new("insert_paragraphs", "Write consecutive paragraphs in one edit. Use start or end for the document boundary, or after with exact text and an optional one-based occurrence or targetId. In a table or nested table, after adds paragraphs directly after the addressed cell paragraph. With a single selected cell paragraph, after can use the selection itself. Omit style to inherit adjacent formatting, or supply a named paragraph style for body text and for cells when read_context.supportsStyledCellParagraphs is true. An empty item creates a blank paragraph.",
             WriteSchema(new { position = at, after = text, occurrence, targetId = id, style = new { type = "string", minLength = 1, maxLength = 100 }, paragraphs = new { type = "array", minItems = 1,
-                maxItems = 128, items = text } }, "position", "paragraphs"), c => c.Scope == "page" && c.CanPropose, InsertParagraphs));
+                maxItems = 128, items = text } }, "position", "paragraphs"), c => c.CanPropose && (c.Scope == "page" ||
+                    c.CanInsertCellParagraphs && c.SelectedRange is { Anchor.CellPath.Length: > 0 } selected && SameTextLeaf(selected.Anchor, selected.Focus)), InsertParagraphs));
     }
 
     private static LocalAgentProposal Insert(LocalAgentContext context, JsonElement args, bool split)
@@ -154,10 +167,11 @@ internal static partial class LocalAgentDocumentTools
     private static LocalAgentProposal InsertParagraphs(LocalAgentContext context, JsonElement args)
     {
         if (args.GetProperty("paragraphs") is not { ValueKind: JsonValueKind.Array } list || list.GetArrayLength() is < 1 or > 128)
-            throw new InvalidDataException("Supply 1 to 128 body paragraphs.");
+            throw new InvalidDataException("Supply 1 to 128 paragraphs.");
         string[] paragraphs = list.EnumerateArray().Select(item =>
             BodyText(item.GetString() ?? throw new InvalidDataException("Each paragraph must be text."), multiline: false)).ToArray();
         string content = string.Join('\n', paragraphs);
+        if (content.Length > LocalAgentCli.MaxSelectionLength) throw new InvalidDataException("The added paragraphs exceed the document tool limit.");
         string? style = args.TryGetProperty("style", out var named) ? named.GetString() : null;
         if (style is not null && (string.IsNullOrWhiteSpace(style) || style.Length > 100 || style.Any(char.IsControl)))
             throw new InvalidDataException("Supply a paragraph style name of at most 100 characters.");
@@ -167,17 +181,24 @@ internal static partial class LocalAgentDocumentTools
         if (placement == "after")
         {
             string? find = args.TryGetProperty("after", out var after) ? after.GetString() : null;
-            if (find is null && (!args.TryGetProperty("targetId", out _) || args.TryGetProperty("occurrence", out _)))
+            if (find is null && ((!args.TryGetProperty("targetId", out _) && context.Scope != "selection") || args.TryGetProperty("occurrence", out _)))
                 throw new InvalidDataException("Supply after text or a targetId. An occurrence requires after text.");
             var target = ResolveTextTarget(context, args, find, args.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
             id = target.Id;
             point = target.Range.Focus;
+            if (point.CellPath.Length != 0 && context.CanInsertCellParagraphs)
+            {
+                if (!SameTextLeaf(target.Range.Anchor, point)) throw new InvalidDataException("Choose a single table-cell paragraph.");
+                string? where = context.Scope == "selection" ? DescribeCellParagraph(point) : null;
+                return new(context.ComputeHash(), content, id) { Operation = new AgentCellParagraphs(point, paragraphs, style, where) };
+            }
             if (point.CellPath.Length == 0 && context.CanInsertBodyParagraphs)
                 return NewBody(context, id, placement, point, paragraphs, style);
             content = "\n" + content;
         }
         else
         {
+            if (context.Scope != "page") throw new InvalidDataException("A selected cell paragraph supports position after only.");
             if (args.TryGetProperty("after", out _) || args.TryGetProperty("targetId", out _) || args.TryGetProperty("occurrence", out _))
                 throw new InvalidDataException("after, occurrence and targetId apply only to position after.");
             (id, point) = placement switch
@@ -195,7 +216,9 @@ internal static partial class LocalAgentDocumentTools
             if (placement == "end" && point.ScalarOffset > 0) content = "\n" + content;
             if (content.Length == 0) content = "\n";
         }
-        if (style is not null) throw new NotSupportedException("A named style on new paragraphs requires a supported native body paragraph.");
+        if (style is not null) throw new NotSupportedException(point.CellPath.Length == 0
+            ? "Update the native library to assign a style to new body paragraphs."
+            : "Update the native library to assign a style to new table-cell paragraphs. Omit style to inherit adjacent formatting.");
         return Proposal(context, id, "새 문단 추가", new(point, point), content, "");
     }
 
