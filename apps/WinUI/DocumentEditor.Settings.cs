@@ -169,11 +169,13 @@ public sealed partial class DocumentEditor
             }
             void ObserveToggle(CheckBox box, Func<EditorPreferences, bool, EditorPreferences> change)
             {
-                box.Click += async (_, _) =>
+                async void Changed(object sender, RoutedEventArgs args)
                 {
                     bool value = box.IsChecked == true;
                     await SaveEditorPreferenceAsync(current => change(current, value));
-                };
+                }
+                box.Checked += Changed;
+                box.Unchecked += Changed;
             }
             void ObserveNumber(NumberBox field, Func<EditorPreferences, int, EditorPreferences> change)
             {

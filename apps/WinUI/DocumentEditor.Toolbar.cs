@@ -90,12 +90,14 @@ public sealed partial class DocumentEditor
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.Children.Add(show);
-                show.Click += async (_, _) =>
+                async void PinChanged(object sender, RoutedEventArgs args)
                 {
                     if (show.IsChecked == true) pinned.Add(name);
                     else pinned.Remove(name);
                     await CommitAsync();
-                };
+                }
+                show.Checked += PinChanged;
+                show.Unchecked += PinChanged;
                 void AddMoveButton(int direction, int column, string glyph)
                 {
                     var move = new Button

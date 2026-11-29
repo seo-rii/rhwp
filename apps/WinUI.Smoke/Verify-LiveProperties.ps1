@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
@@ -81,6 +81,25 @@ try {
     Set-RhwpForeground $app
     $w = Open-TableProperties $w
     if ($app.MainWindowTitle.Contains(' * ')) { throw 'Opening the form mutated the document.' }
+    Click-Element (Visible $w 'LocalAgentMenu')
+    $w = Wait-RhwpState $app 'AI command while the table form is open' { param($w) Visible $w 'OpenLocalAgentChat' } 12
+    Invoke-Property $w 'OpenLocalAgentChat'
+    $w = Wait-RhwpState $app 'both side tabs with the chat active' {param($w)
+        (Visible $w 'SideTabChat') -and (Visible $w 'SideTabProperties') -and (Visible $w 'LocalAgentChatInstruction') -and
+            !(Visible $w 'TableObjectRepeatHeader')
+    } 12
+    $draft = Visible $w 'LocalAgentChatInstruction'
+    $draft.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('panel draft')
+    Click-Element (Visible $w 'SideTabProperties')
+    $w = Wait-RhwpState $app 'same table tab restored' {param($w) Visible $w 'TableObjectRepeatHeader'} 12
+    Click-Element (Visible $w 'SideTabChat')
+    $w = Wait-RhwpState $app 'retained chat input' {param($w)
+        $v=Visible $w 'LocalAgentChatInstruction'
+        $v -and $v.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -eq 'panel draft'
+    } 12
+    Invoke-Property $w 'CloseLocalAgentChat'
+    $w = Wait-RhwpState $app 'closing chat returns to the live table form' {param($w) Visible $w 'TableObjectRepeatHeader'} 12
+    $result.sidePanelTabs = 'properties-chat-properties-chat-close'
     $repeat = Find-RhwpId $w 'TableObjectRepeatHeader'
     $repeat.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
     $first = Save-Live 'first header toggle'
