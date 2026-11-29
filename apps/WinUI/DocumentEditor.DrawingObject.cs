@@ -8,7 +8,7 @@ namespace Rhwp.WinUI;
 public sealed partial class DocumentEditor
 {
     private const string ShapeSelectedStatus = "도형 선택됨";
-    private sealed record ShapeContext(PageInfo Page, NativeDrawingShapeObject Shape);
+    private sealed record ShapeContext(PageInfo Page, NativeDrawingShapeObject Shape, bool BoundsKnown = true);
     private ShapeContext? selectedShape;
     private NativeDrawingShapeAddress? shapeTextOwner;
     private bool InShapeParagraph(TextPosition? position) =>
@@ -23,7 +23,7 @@ public sealed partial class DocumentEditor
             return;
 
         if (!ReferenceEquals(context, selectedShape))
-            CancelObjectPropertiesPane();
+            CancelObjectPropertiesOnSelectionChange();
         ClearPictureObjectSelection();
         DismissDirectEditor(preservePointer);
         selectedShape = context;
@@ -89,6 +89,11 @@ public sealed partial class DocumentEditor
             return;
         }
 
+        if (!current.BoundsKnown)
+        {
+            ShapeObjectOverlay.Children.Clear();
+            return;
+        }
         CaretBounds bounds = current.Shape.Bounds;
         double width = bounds.Width * zoom;
         double height = bounds.Height * zoom;
@@ -108,7 +113,7 @@ public sealed partial class DocumentEditor
         if (selectedShape is null)
             return;
         selectedShape = null;
-        CancelObjectPropertiesPane();
+        CancelObjectPropertiesOnSelectionChange();
         ShapeObjectOverlay.Children.Clear();
         if (StatusText.Text == ShapeSelectedStatus)
             StatusText.Text = "";

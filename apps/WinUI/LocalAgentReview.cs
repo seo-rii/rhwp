@@ -1,0 +1,144 @@
+namespace Rhwp.WinUI;
+
+internal enum LocalAgentEditStatus { Pending, Applying, Applied, Rejected, Stale }
+
+internal sealed record LocalAgentEdit(int Id, LocalAgentContext Original, LocalAgentProposal Proposal)
+{
+    internal LocalAgentEditStatus Status { get; set; }
+    internal LocalAgentPageTarget? Address => Original.Targets?.FirstOrDefault(t => t.Id == Proposal.TargetId);
+    internal string Before => Address is { } target ? Original.TextAt(target) : Original.Text;
+    internal string Location => Address is { } target ? $"{Original.PageNumber}쪽 · {target.Location}" : "선택한 텍스트";
+}
+
+// One user turn owns the document snapshots it has actually exposed through read_context.
+// Only an edit accepted in this turn can advance its expected revision.
+internal sealed class LocalAgentReview(LocalAgentContext initial)
+{
+    private readonly object gate = new();
+    private readonly List<LocalAgentEdit> edits = [];
+    private readonly Dictionary<string, LocalAgentContext> observed = new(StringComparer.Ordinal);
+    private TaskCompletionSource changed = NewSignal();
+    private LocalAgentContext current = initial;
+    private bool invalid;
+    private int replacementBytes;
+    private const int MaxReplacementChars = 256 * 1024;
+
+    internal event Action<LocalAgentEdit>? EditChanged;
+    internal event Action<string>? ToolCalled;
+    internal volatile bool Discovered;
+    internal LocalAgentContext Initial { get; } = initial;
+    internal LocalAgentContext Context { get { lock (gate) return current; } }
+    internal LocalAgentEdit[] Edits { get { lock (gate) return edits.ToArray(); } }
+    internal void NotifyTool(string name) => ToolCalled?.Invoke(name);
+
+    internal (LocalAgentContext Context, string Digest) Read()
+    {
+        lock (gate)
+        {
+            var context = invalid ? LocalAgentContext.NoDocument : current;
+            string digest = context.ComputeHash();
+            observed[digest] = context;
+            return (context, digest);
+        }
+    }
+
+    internal LocalAgentEdit Propose(LocalAgentProposal proposal)
+    {
+        LocalAgentEdit entry;
+        lock (gate)
+        {
+            if (invalid || !observed.TryGetValue(proposal.ContextSha256, out var source) || !source.Accepts(proposal))
+                throw new InvalidOperationException("Read the current context and use an editable target and its digest.");
+            if (edits.Count >= LocalAgentContext.MaxTargets || proposal.Replacement.Length > MaxReplacementChars - replacementBytes)
+                throw new InvalidOperationException("This turn has reached its edit limit. Start another turn.");
+            entry = new(edits.Count + 1, source, proposal);
+            if (!TryResolve(entry, current, out _) || edits.Any(e => e.Proposal.TargetId == proposal.TargetId &&
+                (e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying ||
+                 e.Status == LocalAgentEditStatus.Rejected && e.Proposal.Replacement == proposal.Replacement)))
+                throw new InvalidOperationException("This target has changed, has a pending edit, or the same change was already rejected.");
+            edits.Add(entry);
+            replacementBytes += proposal.Replacement.Length;
+        }
+        EditChanged?.Invoke(entry);
+        return entry;
+    }
+
+    // A page target may survive edits to other cells. Compare its structural caret addresses
+    // and text; matching only the displayed text would conflate identical empty cells.
+    internal static bool TryResolve(LocalAgentEdit edit, LocalAgentContext latest, out LocalAgentProposal proposal)
+    {
+        proposal = edit.Proposal;
+        if (edit.Original.Scope == "selection")
+            return latest == edit.Original && latest.Accepts(proposal);
+        if (edit.Address is not { Range: { } oldRange } || latest.Scope != "page" ||
+            latest.Source?.DocumentId != edit.Original.Source?.DocumentId ||
+            latest.FontGeneration != edit.Original.FontGeneration || latest.PageNumber != edit.Original.PageNumber)
+            return false;
+        var target = latest.Targets?.FirstOrDefault(t => t.Range is { } range &&
+            SamePosition(range.Anchor, oldRange.Anchor) && SamePosition(range.Focus, oldRange.Focus));
+        if (target is null || latest.TextAt(target) != edit.Before)
+            return false;
+        proposal = new(latest.ComputeHash(), edit.Proposal.Replacement, target.Id);
+        return latest.Accepts(proposal);
+    }
+
+    private static bool SamePosition(TextPosition a, TextPosition b) => a.Section == b.Section &&
+        a.Paragraph == b.Paragraph && a.ScalarOffset == b.ScalarOffset && a.CellPath.SequenceEqual(b.CellPath);
+
+    internal bool Begin(LocalAgentEdit edit)
+    {
+        lock (gate)
+        {
+            if (invalid || edit.Status != LocalAgentEditStatus.Pending || !edits.Contains(edit))
+                return false;
+            edit.Status = LocalAgentEditStatus.Applying;
+        }
+        EditChanged?.Invoke(edit);
+        return true;
+    }
+
+    internal void Finish(LocalAgentEdit edit, LocalAgentEditStatus status, LocalAgentContext? updated = null)
+    {
+        lock (gate)
+        {
+            if (edit.Status is not (LocalAgentEditStatus.Applying or LocalAgentEditStatus.Pending))
+                return;
+            if (updated is not null)
+                current = updated;
+            edit.Status = status;
+            changed.TrySetResult();
+            changed = NewSignal();
+        }
+        EditChanged?.Invoke(edit);
+    }
+
+    internal void Invalidate()
+    {
+        LocalAgentEdit[] pending;
+        lock (gate)
+        {
+            invalid = true;
+            pending = edits.Where(e => e.Status == LocalAgentEditStatus.Pending).ToArray();
+        }
+        foreach (var item in pending)
+            Finish(item, LocalAgentEditStatus.Stale);
+    }
+
+    internal async Task<object> DecisionsAsync(bool wait, CancellationToken token)
+    {
+        while (true)
+        {
+            Task signal;
+            lock (gate)
+            {
+                if (!wait || edits.All(e => e.Status is not (LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying)))
+                    return edits.Select(e => new { id = e.Id, targetId = e.Proposal.TargetId,
+                        status = e.Status.ToString().ToLowerInvariant() }).ToArray();
+                signal = changed.Task;
+            }
+            await signal.WaitAsync(token).ConfigureAwait(false);
+        }
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+}

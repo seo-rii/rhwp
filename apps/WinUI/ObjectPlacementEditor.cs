@@ -17,12 +17,13 @@ internal sealed class ObjectPlacementEditor
     private readonly NumberBox verticalOffset;
     private readonly ComboBox wrap;
     private readonly NativeObjectPlacement initial;
+    private NativeObjectPlacement lastFloating;
 
     public FrameworkElement Content { get; }
 
     public ObjectPlacementEditor(NativeObjectPlacement initial, bool editable, string prefix = "Picture", bool table = false)
     {
-        this.initial = initial;
+        this.initial = lastFloating = initial;
         inline = new CheckBox { Content = "글자처럼 취급", IsChecked = initial.TreatAsChar };
         overlap = new CheckBox { Content = "다른 개체와 겹치기 허용", IsChecked = initial.AllowOverlap };
         horizontalReference = Choice("가로 기준", prefix + "HorizontalReference", initial.HorzRelTo,
@@ -40,8 +41,8 @@ internal sealed class ObjectPlacementEditor
             : [("Square", "어울림"), ("Tight", "외곽선에 맞춤"), ("Through", "통과"),
                ("TopAndBottom", "자리 차지"), ("BehindText", "글 뒤로"), ("InFrontOfText", "글 앞으로")];
         wrap = Choice("본문과의 배치", prefix + "TextWrap", initial.TextWrap, wrapping);
-        var positioning = new StackPanel { Spacing = 8, Children = { horizontalReference, horizontalAlignment,
-            horizontalOffset, verticalReference, verticalAlignment, verticalOffset, wrap, overlap } };
+        var positioning = new StackPanel { Spacing = 8, Children = { wrap, Pair(horizontalReference, horizontalAlignment),
+            horizontalOffset, Pair(verticalReference, verticalAlignment), verticalOffset, overlap } };
         AutomationProperties.SetAutomationId(overlap, prefix + "AllowOverlap");
         var panel = new StackPanel { Spacing = 8, Children = { inline, positioning } };
         var section = new Expander { Header = "배치", IsExpanded = table, Content = panel, HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -57,19 +58,27 @@ internal sealed class ObjectPlacementEditor
         void UpdateAvailability()
         {
             positioning.Visibility = inline.IsChecked == true ? Visibility.Collapsed : Visibility.Visible;
-            foreach (UIElement child in positioning.Children)
-                if (child is Control control)
-                    control.IsEnabled = editable && inline.IsChecked != true;
+            foreach (Control control in new Control[] { horizontalReference, horizontalAlignment, horizontalOffset,
+                         verticalReference, verticalAlignment, verticalOffset, wrap, overlap })
+                control.IsEnabled = editable && inline.IsChecked != true;
         }
+    }
+
+    private static Grid Pair(Control first, Control second)
+    {
+        var row = new Grid { ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(), new ColumnDefinition() } };
+        Grid.SetColumn(second, 1);
+        row.Children.Add(first);
+        row.Children.Add(second);
+        return row;
     }
 
     public NativeObjectPlacement? Read()
     {
-        if (inline.IsChecked == true)
-            return initial with { TreatAsChar = true };
+        if (inline.IsChecked == true) return lastFloating with { TreatAsChar = true };
         if (!double.IsFinite(horizontalOffset.Value) || !double.IsFinite(verticalOffset.Value))
             return null;
-        return new(false, Selected(horizontalReference), Selected(horizontalAlignment),
+        return lastFloating = new(false, Selected(horizontalReference), Selected(horizontalAlignment),
             ReadOffset(horizontalOffset, initial.HorzOffset), Selected(verticalReference), Selected(verticalAlignment),
             ReadOffset(verticalOffset, initial.VertOffset), Selected(wrap), overlap.IsChecked == true);
     }
@@ -85,7 +94,11 @@ internal sealed class ObjectPlacementEditor
                 control.SelectedItem = item;
         }
         if (control.SelectedIndex < 0)
-            control.SelectedIndex = 0;
+        {
+            var preserved = new ComboBoxItem { Content = "기존 값 " + initial, Tag = initial };
+            control.Items.Add(preserved);
+            control.SelectedItem = preserved;
+        }
         AutomationProperties.SetAutomationId(control, id);
         return control;
     }

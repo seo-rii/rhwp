@@ -237,10 +237,13 @@ internal sealed partial class NativeWorkerDispatcher
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation)
     {
+        RasterWindow window = viewport.Pixels;
+        RenderRegion region = viewport.Region.Width > 0 && viewport.Region.Height > 0 && viewport.Scale > 0
+            ? window.ToNativeRegion(viewport.Scale) : viewport.Region;
         JsonElement frame = Submit(handle, new
         {
             op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
-            viewport.Region, viewport.Scale,
+            region, viewport.Scale,
         }, cancellation);
         ulong buffer = frame.GetProperty("buffer").GetUInt64();
         try
@@ -258,15 +261,12 @@ internal sealed partial class NativeWorkerDispatcher
 
             int originX = frame.GetProperty("originX").GetInt32();
             int originY = frame.GetProperty("originY").GetInt32();
-            RenderRegion region = viewport.Region;
-            double scale = viewport.Scale;
             int pixelWidth = frame.GetProperty("width").GetInt32();
             int pixelHeight = frame.GetProperty("height").GetInt32();
             int stride = frame.GetProperty("stride").GetInt32();
             int length = frame.GetProperty("byteLength").GetInt32();
-            if (originX != Math.Floor(region.X * scale) || originY != Math.Floor(region.Y * scale) ||
-                originX + (double)pixelWidth != Math.Ceiling((region.X + region.Width) * scale) ||
-                originY + (double)pixelHeight != Math.Ceiling((region.Y + region.Height) * scale) ||
+            if (originX != window.Left || originY != window.Top ||
+                originX + (double)pixelWidth != window.Right || originY + (double)pixelHeight != window.Bottom ||
                 pixelWidth is <= 0 or > PageViewport.MaxRasterDimension ||
                 pixelHeight is <= 0 or > PageViewport.MaxRasterDimension ||
                 stride < pixelWidth * 4L || length <= 0 || length > MaxFrameBytes ||

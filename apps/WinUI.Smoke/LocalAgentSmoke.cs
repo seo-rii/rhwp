@@ -102,14 +102,14 @@ internal static partial class LocalAgentSmoke
             ProposalRequest(6, digest),
         ]));
         using var response = new StringWriter();
-        var proposals = new List<LocalAgentProposal>();
-        bool discovered = false;
-        LocalAgentMcpServer.Run(requests, response, context, proposals.Add, () => discovered = true);
+        var review = new LocalAgentReview(context);
+        await LocalAgentMcpServer.RunAsync(requests, response, review, CancellationToken.None);
+        var proposals = review.Edits.Select(e => e.Proposal).ToArray();
         JsonElement[] replies = response.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(ParseLine).ToArray();
         JsonElement document = ParseLine(replies[2].GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!);
-        Assert(discovered && replies.Length == 6 &&
+        Assert(review.Discovered && replies.Length == 6 &&
             replies[0].GetProperty("result").GetProperty("protocolVersion").GetString() == "2025-06-18" &&
-            replies[1].GetProperty("result").GetProperty("tools").GetArrayLength() == 2 &&
+            replies[1].GetProperty("result").GetProperty("tools").GetArrayLength() == 3 &&
             document.GetProperty("text").GetString() == selection && document.GetProperty("sha256").GetString() == digest &&
             replies[3].GetProperty("result").GetProperty("isError").GetBoolean() &&
             !replies[4].GetProperty("result").GetProperty("isError").GetBoolean() &&
@@ -176,12 +176,14 @@ internal static partial class LocalAgentSmoke
     public static async Task RunStubAsync(string[] args)
     {
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+        if (args is ["mcp-provider", var streamedProvider, .. var providerFlags])
+        {
+            await RunPageProviderAsync(Enum.Parse<LocalAgentProvider>(streamedProvider), providerFlags);
+            return;
+        }
         string input = await Console.In.ReadToEndAsync();
         switch (args)
         {
-            case ["mcp-provider", var provider, .. var flags]:
-                await RunPageProviderAsync(Enum.Parse<LocalAgentProvider>(provider), flags);
-                return;
             case ["echo", "", Literal]:
                 Assert(Path.GetFileName(Environment.CurrentDirectory).StartsWith("rhwp-agent-smoke-", StringComparison.Ordinal),
                     "injected scratch working directory");

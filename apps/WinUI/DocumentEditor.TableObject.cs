@@ -107,64 +107,35 @@ public sealed partial class DocumentEditor
         if (!DocumentActionsAvailable || !IsSelectedTable(context))
             return;
 
-        bool applying = false;
-        try
+        bool Current() => IsCurrentTablePage(context.Page) && IsSelectedTable(context);
+        var dialog = new TableObjectDialog(context.Table, resize);
+        await ShowLiveObjectPropertiesAsync(resize ? "표 크기" : "표 속성", dialog, resize ? 212 : 580,
+            dialog.CanApply, Current, async () =>
         {
-            TableObjectDialog? dialog = null;
-            ObjectPropertiesForm CreateForm()
-            {
-                var form = new TableObjectDialog(context.Table, resize);
-                dialog = form;
-                return new ObjectPropertiesForm(form, form.CanApply ? form.TryApply : null);
-            }
-            if (!await ShowObjectPropertiesAsync(resize ? "표 크기" : "표 속성", CreateForm, height: resize ? 212 : 580,
-                    isCurrentSelection: () => IsCurrentTablePage(context.Page) && IsSelectedTable(context)) ||
-                !DocumentActionsAvailable || !IsCurrentTablePage(context.Page) || !IsSelectedTable(context) ||
-                page is not PageInfo active)
-                return;
-
-            applying = true;
-            editorBusy = true;
-            RefreshButtons();
-            CancellationToken token = CancellationToken.None;
+            if (page is not { } active || !dialog.TryApply(context.Table.Properties)) return;
+            var token = CancellationToken.None;
+            var previous = context.Table.Properties;
             EditResult edit;
-            if (dialog?.SizeChange is { } size)
+            if (dialog.SizeChange is { } size)
             {
-                edit = await worker.ResizeTableObjectAsync(active.Target, context.Table.Address,
-                    size.Width, size.Height, token);
+                if (size.Width == previous.TableWidth && size.Height == previous.TableHeight) return;
+                edit = await worker.ResizeTableObjectAsync(active.Target, context.Table.Address, size.Width, size.Height, token);
             }
-            else if (dialog?.PropertyChanges is { } properties)
+            else if (dialog.PropertyChanges is { } properties)
             {
-                edit = await worker.SetTableObjectPropertiesAsync(active.Target, context.Table.Address, properties,
-                    token);
+                var unchanged = new TableObjectPropertyChanges(previous.CellSpacing, previous.PaddingLeft, previous.PaddingRight,
+                    previous.PaddingTop, previous.PaddingBottom, previous.OuterLeft, previous.OuterRight, previous.OuterTop,
+                    previous.OuterBottom, previous.PageBreak, previous.RepeatHeader);
+                if (properties == unchanged) return;
+                edit = await worker.SetTableObjectPropertiesAsync(active.Target, context.Table.Address, properties, token);
             }
-            else
-            {
-                return;
-            }
-
+            else return;
+            if (!edit.Outcome.DocumentChanged) return;
             await RefreshEditedPageAsync(active, edit);
-            if (edit.Outcome.DocumentChanged)
-                await RestoreTableObjectAfterEditAsync(edit);
-            StatusText.Text = edit.Outcome.DocumentChanged
-                ? (resize ? "표 크기를 변경했습니다." : "표 속성을 변경했습니다.")
-                : "표 설정이 변경되지 않았습니다.";
-        }
-        catch (Exception error)
-        {
-            StatusText.Text = "표 설정을 적용할 수 없습니다. " + error.Message;
-        }
-        finally
-        {
-            if (applying)
-                editorBusy = false;
-            if (!closing)
-            {
-                RefreshButtons();
-                if (DocumentActionsAvailable && dragPointer is null)
-                    RestorePageEditFocus();
-            }
-        }
+            await RestoreTableObjectAfterEditAsync(edit);
+            if (selectedTable?.Context is { } next && next.Page.Target == edit.Target && next.Table.Address == context.Table.Address)
+                context = next;
+        });
     }
 
     private async Task RestoreTableObjectAfterEditAsync(EditResult edit)
@@ -251,7 +222,7 @@ public sealed partial class DocumentEditor
     {
         if (selectedTable is not { Context.Table: var table })
             return;
-        CancelObjectPropertiesPane();
+        CancelObjectPropertiesOnSelectionChange();
         selectedTable = null;
         TableObjectOverlay.Children.Clear();
         if (StatusText.Text == TableSelectionStatus(table))

@@ -1,6 +1,22 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--typing-paint-contract-only"])
+{
+    await ResponsivePaintSmoke.RunAsync();
+    return;
+}
+
+// The interactive Windows probe copies this test host to a private PATH directory.
+if (Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_FIXTURE_APP") is { Length: > 0 } editorExe &&
+    Path.GetFileNameWithoutExtension(Environment.ProcessPath) is "codex" or "claude")
+{
+    Console.InputEncoding = Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+    var provider = args.Contains("app-server") ? LocalAgentProvider.Codex : LocalAgentProvider.Claude;
+    await LocalAgentSmoke.RunPageProviderAsync(provider, args, editorExe);
+    return;
+}
+
 if (args is ["--document-backup-contract-only"])
 {
     await DocumentBackupSmoke.RunAsync();
@@ -70,6 +86,12 @@ if (args is ["--local-agent-stub", .. var stubArguments])
 if (args is ["--pdf-contract-only"])
 {
     await LivePdfSmoke.RunAsync(expectExport: false);
+    return;
+}
+
+if (args is ["--live-property-contract-only"])
+{
+    LivePropertySmoke.Run();
     return;
 }
 

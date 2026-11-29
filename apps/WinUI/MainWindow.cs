@@ -98,6 +98,7 @@ public sealed partial class MainWindow : Window
             },
         };
         root.Children.Add(CreateHeader());
+        editorHost.Style = (Style)Application.Current.Resources["EditorHostSurface"];
         Grid.SetRow(editorHost, 1);
         root.Children.Add(editorHost);
         return root;

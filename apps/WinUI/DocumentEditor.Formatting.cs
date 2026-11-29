@@ -17,6 +17,7 @@ public sealed partial class DocumentEditor
     private bool decorationFormattingAvailable;
     private bool highlightFormattingAvailable;
     private bool typingFormattingAvailable;
+    private bool multiParagraphCharacterFormatting;
     private FontSizeDraft? fontSizeDraft;
 
     private sealed record FontSizeDraft(FormattingContext Context, string OriginalText);
@@ -37,6 +38,7 @@ public sealed partial class DocumentEditor
             decorationFormattingAvailable = formattingInspectionAvailable && capabilities.Decorations;
             highlightFormattingAvailable = formattingInspectionAvailable && capabilities.Highlight;
             typingFormattingAvailable = capabilities.Typing;
+            multiParagraphCharacterFormatting = capabilities.MultiParagraphCharacters;
             characterMetricsAvailable = capabilities.CharacterMetrics;
             textShapeAvailable = capabilities.TextShape;
             if (!closing)
@@ -81,10 +83,11 @@ public sealed partial class DocumentEditor
         RefreshTextShapeActions();
         bool canAlign = TryGetFormattingSelection(requireSelectedText: false, out _, out TextSelection? selection) &&
             DocumentActionsAvailable;
-        bool canFormatText = canAlign && (CurrentCellFormatTarget is not null || typingFormattingAvailable ||
-            selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
+        TextSelection? characterSelection = null;
+        bool canFormatText = DocumentActionsAvailable && TryGetFormattingSelection(!typingFormattingAvailable,
+            out _, out characterSelection, allowCharacterRange: true);
         ParagraphStyleButton.IsEnabled = canAlign && (CurrentCellFormatTarget is not null || selection!.Focus.CellPath.Length <= 1);
-        CharacterMetricsMenuItem.IsEnabled = textShapeAvailable ? TextCharacterShapeMenu.IsEnabled : characterMetricsAvailable && canFormatText;
+        CharacterMetricsMenuItem.IsEnabled = textShapeAvailable ? TextCharacterShapeMenu.IsEnabled : characterMetricsAvailable && canAlign && canFormatText;
         FontLanguageScope.IsEnabled = canFormatText;
         FormattingFontButton.IsEnabled = canFormatText;
         FormattingTextColorButton.IsEnabled = canFormatText;
@@ -93,14 +96,14 @@ public sealed partial class DocumentEditor
         ApplyItalicButton.IsEnabled = canFormatText && decorationFormattingAvailable;
         ApplyUnderlineButton.IsEnabled = canFormatText && decorationFormattingAvailable;
         ApplyStrikethroughButton.IsEnabled = canFormatText && decorationFormattingAvailable;
-        FormattingFontSize.IsEnabled = canAlign;
+        FormattingFontSize.IsEnabled = canFormatText || canAlign;
         FormattingFontSize.IsReadOnly = !canFormatText;
         AlignLeftButton.IsEnabled = canAlign;
         AlignCenterButton.IsEnabled = canAlign;
         AlignRightButton.IsEnabled = canAlign;
         AlignJustifyButton.IsEnabled = canAlign;
         MoreAlignmentButton.IsEnabled = canAlign;
-        RefreshSelectionFormatting(canAlign ? page : null, canAlign ? selection : null);
+        RefreshSelectionFormatting(canAlign || canFormatText ? page : null, canAlign ? selection : characterSelection);
     }
 
     private async void OnApplyBoldClicked(SplitButton sender, SplitButtonClickEventArgs args) => await ToggleBoldAsync();
@@ -152,7 +155,7 @@ public sealed partial class DocumentEditor
             };
             bool enabled = value is not { Kind: "uniform", Value: true };
             return await worker.FormatCharacterDecorationAsync(current.Target, decoration, enabled, CancellationToken.None, cells);
-        });
+        }, allowCharacterRange: true);
 
     private Task ToggleBoldAsync() => QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
             async (current, selection, cells) =>
@@ -161,7 +164,7 @@ public sealed partial class DocumentEditor
                     current.FontGeneration, selection, CancellationToken.None, cells);
                 bool bold = formatting?.Bold is not { Kind: "uniform", Value: true };
                 return await worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None, cells);
-            });
+            }, allowCharacterRange: true);
 
     private async void OnSetBoldClicked(object sender, RoutedEventArgs args) =>
         await ChangeBoldAsync(true);
@@ -171,12 +174,12 @@ public sealed partial class DocumentEditor
 
     private async Task ChangeBoldAsync(bool bold) =>
         await QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
-            (current, _, cells) => worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None, cells));
+            (current, _, cells) => worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None, cells), allowCharacterRange: true);
 
     private void OnFormattingSizeGotFocus(object sender, RoutedEventArgs args)
     {
         if (!FormattingFontSize.IsReadOnly &&
-            TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? current, out TextSelection? selection))
+            TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? current, out TextSelection? selection, allowCharacterRange: true))
         {
             fontSizeDraft = new FontSizeDraft(new FormattingContext(current.Target, current.FontGeneration, selection, selectedTableCells),
                 FormattingFontSize.Text);
@@ -224,7 +227,7 @@ public sealed partial class DocumentEditor
         fontSizeDraft = null;
         return QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
             (current, _, cells) => worker.FormatCharactersAsync(current.Target, bold: null, fontSize: size, CancellationToken.None, cells),
-            draft.Context, restoreEditorFocus);
+            draft.Context, restoreEditorFocus, allowCharacterRange: true);
     }
 
     private bool TryReadFontSize(out int result)
@@ -253,10 +256,10 @@ public sealed partial class DocumentEditor
     }
 
     private async Task QueueFormattingAsync(bool requireSelectedText, Func<PageInfo, TextSelection, CellFormatTarget?, Task<EditResult>> execute,
-        FormattingContext? expected = null, bool restoreEditorFocus = true)
+        FormattingContext? expected = null, bool restoreEditorFocus = true, bool allowCharacterRange = false)
     {
         if (!DocumentActionsAvailable || dragPointer is not null ||
-            !TryGetFormattingSelection(requireSelectedText, out PageInfo? initialPage, out TextSelection? requested) ||
+            !TryGetFormattingSelection(requireSelectedText, out PageInfo? initialPage, out TextSelection? requested, allowCharacterRange) ||
             expected?.Matches(initialPage, requested, selectedTableCells) == false)
             return;
 
@@ -264,7 +267,7 @@ public sealed partial class DocumentEditor
         TableCellBlock? block = selectedTableCells;
         await EnqueueDirectEdit(async () =>
         {
-            if (!TryGetFormattingSelection(requireSelectedText, out PageInfo? currentPage, out TextSelection? current) ||
+            if (!TryGetFormattingSelection(requireSelectedText, out PageInfo? currentPage, out TextSelection? current, allowCharacterRange) ||
                 !ReferenceEquals(block, selectedTableCells) || currentPage.Target.DocumentId != documentId || !SamePosition(requested.Anchor, current.Anchor) ||
                 !SamePosition(requested.Focus, current.Focus) || expected?.Matches(currentPage, current, selectedTableCells) == false)
                 return;
@@ -296,7 +299,7 @@ public sealed partial class DocumentEditor
     }
 
     private bool TryGetFormattingSelection(bool requireSelectedText, [NotNullWhen(true)] out PageInfo? currentPage,
-        [NotNullWhen(true)] out TextSelection? selection)
+        [NotNullWhen(true)] out TextSelection? selection, bool allowCharacterRange = false)
     {
         currentPage = page;
         if (!closing && basicFormattingAvailable && !HasActiveComposition && currentPage is not null &&
@@ -310,8 +313,11 @@ public sealed partial class DocumentEditor
             currentPage is not null && selection is not null &&
             editorInfo is { Editing: true, CompositionId: null } info &&
             info.Target == currentPage.Target && info.FontGeneration == currentPage.FontGeneration &&
-            SharesTextLeaf(selection.Anchor, selection.Focus) &&
-            (!requireSelectedText || selection.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
+            (SharesTextLeaf(selection.Anchor, selection.Focus) || allowCharacterRange && multiParagraphCharacterFormatting &&
+                selection.Anchor.Section == selection.Focus.Section &&
+                (selection.Anchor.CellPath.Length == 0 && selection.Focus.CellPath.Length == 0 ||
+                 SharesTableCell(selection.Anchor, selection.Focus))) &&
+            (!requireSelectedText || !SamePosition(selection.Anchor, selection.Focus));
     }
 
 }

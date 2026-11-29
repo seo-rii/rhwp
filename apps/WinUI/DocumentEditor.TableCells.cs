@@ -145,7 +145,8 @@ public sealed partial class DocumentEditor
         StatusText.Text = CellBlockStatus(cells);
         RefreshFormattingActions();
         RefreshDocumentStatusBar(page);
-        PageCanvas.Focus(FocusState.Programmatic);
+        if (!refreshingPropertySelection)
+            PageCanvas.Focus(FocusState.Programmatic);
     }
 
     private async Task LeaveTableCellBlockAsync()

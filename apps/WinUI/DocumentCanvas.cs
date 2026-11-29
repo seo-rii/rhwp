@@ -7,6 +7,8 @@ namespace Rhwp.WinUI;
 public sealed partial class DocumentCanvas : Canvas
 {
     internal DocumentAutomationSnapshot? AutomationDocument { get; private set; }
+    internal bool AutomationActive { get; private set; }
+    internal event Action? AutomationStarted;
     private ScrollViewer? automationViewport;
     private double zoom = 1;
     private double pageLeft;
@@ -55,7 +57,15 @@ public sealed partial class DocumentCanvas : Canvas
         }
     }
 
-    protected override AutomationPeer OnCreateAutomationPeer() => new DocumentCanvasAutomationPeer(this);
+    protected override AutomationPeer OnCreateAutomationPeer()
+    {
+        if (!AutomationActive)
+        {
+            AutomationActive = true;
+            DispatcherQueue.TryEnqueue(() => AutomationStarted?.Invoke());
+        }
+        return new DocumentCanvasAutomationPeer(this);
+    }
 }
 
 internal sealed class DocumentCanvasAutomationPeer : FrameworkElementAutomationPeer
