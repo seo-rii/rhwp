@@ -283,7 +283,7 @@
                 <MenuBarItem Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
                     <ToggleMenuFlyoutItem x:Name="ShowToolbarMenu" Text="도구 모음 표시" Click="OnToggleEditorToolbar"
                                           KeyboardAcceleratorTextOverride="Ctrl+F1" AutomationProperties.AutomationId="ShowToolbarMenu" />
-                    <MenuFlyoutItem Text="빠른 실행 도구 모음 사용자 지정…" Click="OnCustomizeQuickActions"
+                    <MenuFlyoutItem Text="빠른 실행 설정…" Click="OnCustomizeQuickActions"
                                     AutomationProperties.AutomationId="CustomizeQuickActions" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
@@ -292,10 +292,10 @@
                                     Click="OnNextClicked" IsEnabled="False" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="확대" Icon="ZoomIn" Click="OnZoomInClicked"
-                                    KeyboardAcceleratorTextOverride="Ctrl+↑ / Ctrl+→"
+                                    KeyboardAcceleratorTextOverride="Ctrl+↑"
                                     IsEnabled="{x:Bind ZoomInButton.IsEnabled, Mode=OneWay}" />
                     <MenuFlyoutItem Text="축소" Icon="ZoomOut" Click="OnZoomOutClicked"
-                                    KeyboardAcceleratorTextOverride="Ctrl+↓ / Ctrl+←"
+                                    KeyboardAcceleratorTextOverride="Ctrl+↓"
                                     IsEnabled="{x:Bind ZoomOutButton.IsEnabled, Mode=OneWay}" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="FitWidthMenuItem" Text="너비 맞춤" Click="OnFitWidthClicked"
@@ -352,7 +352,7 @@
                         <x:Double x:Key="AppBarThemeCompactHeight">38</x:Double>
                         <Thickness x:Key="AppBarButtonContentViewboxCollapsedMargin">0,11</Thickness>
                         <Thickness x:Key="AppBarButtonInnerBorderMargin">2,3</Thickness>
-                        <Thickness x:Key="CommandBarMoreButtonMargin">12,0</Thickness>
+                        <Thickness x:Key="CommandBarMoreButtonMargin">5,0</Thickness>
                         <Style TargetType="AppBarButton" BasedOn="{StaticResource DefaultAppBarButtonStyle}">
                             <Setter Property="Width" Value="40" />
                             <Setter Property="VerticalAlignment" Value="Center" />
