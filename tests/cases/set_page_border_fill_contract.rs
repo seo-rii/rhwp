@@ -145,3 +145,73 @@ fn mcp_declared() {
         .iter()
         .any(|t| t["name"] == "hwp_set_page_border_fill"));
 }
+
+#[test]
+fn page_border_paint_hides_only_the_selected_pages_and_clips_hatching_to_the_border() {
+    use rhwp::document_core::DocumentCore;
+    use rhwp::renderer::render_tree::RenderNodeType;
+
+    let mut core = DocumentCore::from_bytes(include_bytes!("../../saved/blank_hwpx.hwpx")).unwrap();
+    core.insert_page_break_native(0, 0, 0).unwrap();
+    assert_eq!(core.page_count(), 2);
+    let patch = serde_json::json!({
+        "basis": "paper", "spacingLeft": 1440, "spacingTop": 720,
+        "spacingRight": 1800, "spacingBottom": 960, "fillArea": "border",
+        "borderLeft": {"type": 1, "width": 7, "color": "#c40044"},
+        "fillType": "solid", "fillColor": "#ddeeff", "patternType": 0, "patternColor": "#017329",
+        "hideFill": true, "hideBorder": true
+    });
+    core.set_page_border_fill_native(0, &patch.to_string())
+        .unwrap();
+
+    fn check(core: &DocumentCore, page: u32, decorated: bool) {
+        let tree = core.build_page_render_tree(page).unwrap();
+        let node = tree
+            .root
+            .children
+            .iter()
+            .find(|node| matches!(node.node_type, RenderNodeType::PageBackground(_)))
+            .unwrap();
+        let RenderNodeType::PageBackground(background) = &node.node_type else {
+            unreachable!()
+        };
+        assert_eq!(
+            background.pattern.map(|p| p.pattern_type),
+            decorated.then_some(0)
+        );
+        let svg = core
+            .render_page_svg_native(page)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert_eq!(
+            svg.contains("#c40044"),
+            decorated,
+            "page border ink on {page}"
+        );
+        assert_eq!(
+            svg.contains("#017329"),
+            decorated,
+            "page hatch ink on {page}"
+        );
+        if decorated {
+            assert!(node.bbox.x > 15.0 && node.bbox.y > 7.0);
+            assert!(node.bbox.width + node.bbox.x < tree.root.bbox.width);
+            assert!(node.bbox.height + node.bbox.y < tree.root.bbox.height);
+        } else {
+            assert_eq!((node.bbox.x, node.bbox.y), (0.0, 0.0));
+        }
+    }
+
+    check(&core, 0, false);
+    check(&core, 1, true);
+    let current: serde_json::Value =
+        serde_json::from_str(&core.get_page_border_fill_native(0).unwrap()).unwrap();
+    let first_only = serde_json::json!({
+        "borderFillId": current["borderFillId"], "hideFill": false, "hideBorder": false,
+        "firstPageFill": true, "firstPageBorder": true
+    });
+    core.set_page_border_fill_native(0, &first_only.to_string())
+        .unwrap();
+    check(&core, 0, true);
+    check(&core, 1, false);
+}

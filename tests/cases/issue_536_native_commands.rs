@@ -932,3 +932,13 @@ fn native_formatting_validates_properties_and_selection_before_mutation() {
         before
     );
 }
+
+#[test]
+fn external_callers_can_construct_sparse_character_formatting_with_struct_update() {
+    use rhwp::native_host::commands::NativeCharacterFormatting;
+    let format = NativeCharacterFormatting {
+        bold: Some(true),
+        ..NativeCharacterFormatting::default()
+    };
+    assert_eq!(serde_json::to_value(format).unwrap()["bold"], true);
+}

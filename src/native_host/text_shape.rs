@@ -485,8 +485,8 @@ fn runs(para: &Paragraph, range: Range<usize>) -> Vec<(Range<usize>, u32)> {
         .collect()
 }
 
-fn typing_patch(format: &NativeCharacterFormatting) -> Props {
-    let mut result = serde_json::to_value(format)
+fn typing_patch(format: &super::NativeTypingFormat) -> Props {
+    let mut result = serde_json::to_value(&format.basic)
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
@@ -690,11 +690,10 @@ impl NativeEditor {
                     basic.insert(k.into(), value);
                 }
             }
-            let mut format: NativeCharacterFormatting =
-                serde_json::from_value(Value::Object(basic))
-                    .map_err(|_| invalid("invalid typing format"))?;
-            format.effects = character;
+            let format: NativeCharacterFormatting = serde_json::from_value(Value::Object(basic))
+                .map_err(|_| invalid("invalid typing format"))?;
             self.typing_format.merge(format);
+            overlay(&mut self.typing_format.effects, &character);
         }
         Ok(outcome)
     }
@@ -758,7 +757,7 @@ pub(super) fn apply_typing_effects(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
     range: Range<usize>,
-    format: &NativeCharacterFormatting,
+    format: &super::NativeTypingFormat,
 ) -> Result<(), NativeHostError> {
     let patch = typing_patch(format);
     let para = core.native_text_paragraph(position)?;

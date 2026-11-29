@@ -689,7 +689,10 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
     let result: Result<Value, NativeHostError> = (|| {
         Ok(match output {
             NativeRuntimeOutput::CommandExecuted(result) => {
-                json!({"ok":true,"kind":"command","outcome":result.outcome,"preferredX":result.preferred_x,"movedPicture":result.moved_picture})
+                json!({"ok":true,"kind":"command","outcome":result.outcome,"preferredX":result.preferred_x})
+            }
+            NativeRuntimeOutput::PictureMoved { result, address } => {
+                json!({"ok":true,"kind":"command","outcome":result.outcome,"preferredX":result.preferred_x,"movedPicture":address})
             }
             NativeRuntimeOutput::SelectionFormatting {
                 target,
@@ -1176,7 +1179,12 @@ pub unsafe extern "C" fn rhwp_session_request(
                     });
                     Ok(json!({"ok":true,"snapshot":session.accessibility_snapshot(&request, selection)?}))
                 }
-                Request::ExecuteCommand {command,expected_revision}=>{let result=record.editor_mut()?.execute_command(expected_revision,command)?;Ok(json!({"ok":true,"outcome":result.outcome,"preferredX":result.preferred_x,"movedPicture":result.moved_picture}))},
+                Request::ExecuteCommand {command,expected_revision}=>{
+                    let (result,moved)=record.editor_mut()?.execute_command_with_picture(expected_revision,command)?;
+                    let mut reply=json!({"ok":true,"outcome":result.outcome,"preferredX":result.preferred_x});
+                    if let Some(address)=moved {reply["movedPicture"]=json!(address);}
+                    Ok(reply)
+                },
                 Request::SelectionFormatting {expected_revision, font_generation, selection}=>{
                     let formatting=record.editor_mut()?.selection_formatting(expected_revision,font_generation,&selection)?;
                     Ok(json!({"ok":true,"kind":"selectionFormatting","revision":expected_revision,

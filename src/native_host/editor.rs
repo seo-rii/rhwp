@@ -11,7 +11,7 @@ use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelec
 use crate::model::control::Control;
 use crate::DocumentCore;
 
-use super::commands::{format_inserted_text, NativeCharacterFormatting};
+use super::commands::{format_inserted_text, NativeTypingFormat};
 use super::{NativeDocumentSession, NativeHostError};
 
 #[path = "ime_edit.rs"]
@@ -58,7 +58,7 @@ struct Composition {
     original_text: String,
     preview_text: Option<String>,
     changed: bool,
-    typing_format: NativeCharacterFormatting,
+    typing_format: NativeTypingFormat,
 }
 
 /// A single owner of document edits, selection, composition and bounded history.
@@ -72,7 +72,7 @@ struct Composition {
 pub struct NativeEditor {
     session: NativeDocumentSession,
     selection: NativeTextSelection,
-    pub(super) typing_format: NativeCharacterFormatting,
+    pub(super) typing_format: NativeTypingFormat,
     undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     history_capacity: usize,
@@ -141,7 +141,7 @@ impl NativeEditor {
         Ok(Self {
             session,
             selection,
-            typing_format: NativeCharacterFormatting::default(),
+            typing_format: NativeTypingFormat::default(),
             undo: VecDeque::new(),
             redo: Vec::new(),
             history_capacity,
@@ -240,7 +240,7 @@ impl NativeEditor {
 
     fn adopt_non_typing_selection(&mut self, selection: NativeTextSelection) {
         if self.selection != selection {
-            self.typing_format = NativeCharacterFormatting::default();
+            self.typing_format = NativeTypingFormat::default();
         }
         self.selection = selection;
     }
@@ -279,7 +279,7 @@ impl NativeEditor {
         let formatting = if selection == &self.selection {
             self.typing_format.clone()
         } else {
-            NativeCharacterFormatting::default()
+            NativeTypingFormat::default()
         };
         let edit = |core: &mut DocumentCore| {
             Self::apply_replacement_with_format(core, selection, text, &formatting)?;
@@ -534,7 +534,7 @@ impl NativeEditor {
         self.session.did_mutate()?;
         let entry = self.undo.pop_back().expect("checked history entry");
         self.selection = entry.selection_before.clone();
-        self.typing_format = NativeCharacterFormatting::default();
+        self.typing_format = NativeTypingFormat::default();
         self.redo.push(entry);
         Ok(self.outcome(true, true))
     }
@@ -550,7 +550,7 @@ impl NativeEditor {
         self.session.did_mutate()?;
         let entry = self.redo.pop().expect("checked history entry");
         self.selection = entry.selection_after.clone();
-        self.typing_format = NativeCharacterFormatting::default();
+        self.typing_format = NativeTypingFormat::default();
         self.undo.push_back(entry);
         Ok(self.outcome(true, true))
     }
@@ -779,7 +779,7 @@ impl NativeEditor {
         core: &mut DocumentCore,
         selection: &NativeTextSelection,
         text: &str,
-        formatting: &NativeCharacterFormatting,
+        formatting: &NativeTypingFormat,
     ) -> Result<(), NativeHostError> {
         Self::apply_replacement(core, selection, text)?;
         format_inserted_text(core, selection.ordered().0, text, formatting)

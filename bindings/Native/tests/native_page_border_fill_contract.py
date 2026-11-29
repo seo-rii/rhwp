@@ -107,6 +107,16 @@ def run(library):
                 before, after = sides(blank), sides(data)
                 assert after["EVEN"] == before["EVEN"] and after["ODD"] == before["ODD"]
                 assert after["BOTH"]["fillArea"] == "BORDER"
+                visibility = contents(data, sheet, "visibility")[0]
+                assert visibility["border"] == visibility["fill"] == "HIDE_FIRST"
+        apply({"hideBorder": False, "hideFill": False, "firstPageBorder": True, "firstPageFill": True})
+        for fmt in ("hwp", "hwpx"):
+            data = save(fmt)
+            state = reloaded(data)
+            assert state["firstPageBorder"] and state["firstPageFill"] and not state["hideFill"]
+            if fmt == "hwpx":
+                visibility = contents(data, "Contents/section0.xml", "visibility")[0]
+                assert visibility["border"] == visibility["fill"] == "SHOW_FIRST"
         apply({"fillType": "none"})
         assert get()["fillType"] == "none" and get()["borderRight"] == final["borderRight"]
         print("Page borders: worker + direct queries, partial edges, hatch, section flags, undo/redo, HWP/HWPX and parity preservation.")
