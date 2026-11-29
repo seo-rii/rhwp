@@ -73,6 +73,43 @@ def run(library):
         assert initial["editable"] and initial["selectedCellCount"] == 4
         assert appearance(block(a), all=True) == initial
 
+        # Newly created cells still own a persisted paragraph mark. A block edit
+        # must style each mark before the user has typed any text.
+        apply(top, {"fillColor": "#871463", "borderLeft": {"type": 3, "width": 2}},
+              borderScope="outer")
+        painted = appearance(top)
+        color = {"kind": "uniform", "value": "#125436"}
+        paint_text = {"textColor": color["value"]}
+        edit_result = command("formatTableCellText", selection=top, characters=paint_text)
+        assert edit_result["documentChanged"] and edit_result["historyChanged"], edit_result
+        for selected in (top, block(a), block(b)):
+            actual = appearance(selected)
+            assert actual["values"]["fillColor"] == "#871463", actual["values"]
+            assert actual["formatting"]["textColor"] == color, actual["formatting"]
+        assert appearance(block(c))["formatting"]["textColor"] != color
+        unchanged = command("formatTableCellText", selection=top, characters=paint_text)
+        assert not unchanged["documentChanged"] and not unchanged["historyChanged"]
+        for file_format in ("hwp", "hwpx"):
+            data = save(file_format)
+            assert saved_appearance(data, top)["formatting"]["textColor"] == color, file_format
+        edit("undo")
+        assert appearance(top) == painted
+        edit("redo")
+        for pos in (a, b):
+            edit("setSelection", selection=block(pos))
+            edit("replace", text="한")
+            assert appearance(block(pos))["formatting"]["textColor"] == color
+        # A block mixing an occupied cell and an empty cell applies to both.
+        edit("undo")
+        blue = {"kind": "uniform", "value": "#345678"}
+        command("formatTableCellText", selection=top, characters={"textColor": blue["value"]})
+        assert appearance(top)["formatting"]["textColor"] == blue
+        edit("undo")
+        edit("undo")
+        edit("undo")
+        edit("undo")
+        assert appearance(whole) == initial
+
         changed = apply(block(a), {"borderLeft": {"type": 3, "width": 3, "color": "#123456"}})
         assert changed["documentChanged"] and changed["historyChanged"]
         apply(block(c), {"borderLeft": {"type": 7, "width": 11, "color": "#654321"}})

@@ -1397,7 +1397,11 @@ fn changes_character_runs(
     range: &Range<usize>,
     formatting: &NativeCharacterFormatting,
 ) -> Result<bool, NativeHostError> {
-    let ids = paragraph.char_shape_ids_in_range(range.start, range.end);
+    let ids = if range.start == 0 && range.is_empty() && paragraph.text.is_empty() {
+        vec![paragraph.char_shape_id_at(0).unwrap_or(0)]
+    } else {
+        paragraph.char_shape_ids_in_range(range.start, range.end)
+    };
     if ids.is_empty() {
         return Err(NativeHostError::InvalidArgument(
             "invalid character format range".into(),
@@ -1462,18 +1466,62 @@ fn apply_character_runs(
     let properties = serde_json::to_string(formatting).map_err(|error| {
         NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
     })?;
+    apply_character_run_properties(core, position, range, &properties)
+}
+
+fn apply_character_run_properties(
+    core: &mut DocumentCore,
+    position: &NativeTextPosition,
+    range: Range<usize>,
+    properties: &str,
+) -> Result<(), NativeHostError> {
     let section = position.section as usize;
     let paragraph = position.paragraph as usize;
-    if position.cell_path.is_empty() {
-        core.apply_char_format_native(section, paragraph, range.start, range.end, &properties)?;
+    let path = legacy_cell_path(&position.cell_path);
+    if range.is_empty() {
+        let para = core.native_text_paragraph(position)?;
+        if range.start != 0 || !para.text.is_empty() {
+            return Ok(());
+        }
+        // An empty paragraph has a persisted default run for the first inserted
+        // character. A scalar range alone cannot reach this run. Preserve other
+        // entries, including those belonging to non-text controls.
+        let base = para.char_shape_id_at(0).unwrap_or(0);
+        let mut mods = crate::document_core::parse_char_shape_mods(properties);
+        core.resolve_font_name_mods(&mut mods)?;
+        if crate::document_core::json_has_border_keys(properties) {
+            mods.border_fill_id = Some(core.create_border_fill_from_json(properties));
+        }
+        let id = core.document.find_or_create_char_shape(base, &mods);
+        let para = if path.is_empty() {
+            &mut core.document.sections[section].paragraphs[paragraph]
+        } else {
+            core.get_cell_paragraph_mut_by_path(section, paragraph, &path)?
+        };
+        if let Some(mark) = para.char_shapes.iter_mut().rfind(|r| r.start_pos == 0) {
+            mark.char_shape_id = id;
+        } else {
+            para.char_shapes.insert(
+                0,
+                crate::model::paragraph::CharShapeRef {
+                    start_pos: 0,
+                    char_shape_id: id,
+                },
+            );
+        }
+    }
+    // The regular setter invalidates the raw section and rendering and emits
+    // the same change notification for both paragraph marks and visible text.
+    if path.is_empty() {
+        core.apply_char_format_native(section, paragraph, range.start, range.end, properties)?;
     } else {
         core.apply_char_format_in_cell_by_path(
             section,
             paragraph,
-            &legacy_cell_path(&position.cell_path),
+            &path,
             range.start,
             range.end,
-            &properties,
+            properties,
         )?;
     }
     Ok(())
