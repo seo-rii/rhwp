@@ -9,6 +9,7 @@ public sealed partial class DocumentEditor
 {
     private bool pageSetupAvailable;
     private bool pageLayoutCommandsAvailable;
+    private bool pageBorderFillAvailable;
 
     private async Task LoadPageSetupCapabilityAsync()
     {
@@ -16,6 +17,7 @@ public sealed partial class DocumentEditor
         {
             pageSetupAvailable = await worker.SupportsPageSetupAsync(CancellationToken.None);
             pageLayoutCommandsAvailable = await worker.SupportsPageLayoutCommandsAsync(CancellationToken.None);
+            pageBorderFillAvailable = await worker.SupportsPageBorderFillAsync(CancellationToken.None);
             if (!closing && pageSetupAvailable)
             {
                 PageMenu.Visibility = Visibility.Visible;
@@ -32,6 +34,11 @@ public sealed partial class DocumentEditor
     {
         if (PageSetupMenuItem is not null)
             PageSetupMenuItem.IsEnabled = pageSetupAvailable && DocumentActionsAvailable && page is not null;
+        if (PageBorderFillMenuItem is not null)
+        {
+            PageBorderFillMenuItem.Visibility = pageBorderFillAvailable ? Visibility.Visible : Visibility.Collapsed;
+            PageBorderFillMenuItem.IsEnabled = pageBorderFillAvailable && DocumentActionsAvailable && page is not null;
+        }
         if (PageBreakMenuItem is null)
             return;
         Visibility visibility = pageLayoutCommandsAvailable ? Visibility.Visible : Visibility.Collapsed;
@@ -126,6 +133,42 @@ public sealed partial class DocumentEditor
             return null;
         return new NativePageColumns((int)count.Value, kind.SelectedIndex, same.IsChecked == true,
             (int)Math.Round(gap.Value * unitsPerMillimeter));
+    }
+
+    private async void OnPageBorderFillClicked(object sender, RoutedEventArgs args)
+    {
+        await SettleDirectInputAsync();
+        if (!pageBorderFillAvailable || !DocumentActionsAvailable || page is not { } requested)
+            return;
+        editorBusy = true;
+        RefreshButtons();
+        try
+        {
+            CancellationToken token = CancellationToken.None;
+            NativePageBorderFill original = await worker.GetPageBorderFillAsync(requested, token);
+            var dialog = new PageBorderFillDialog(original);
+            if (!await PropertyWindow.ShowAsync(OwnerWindow, "쪽 테두리/배경", dialog, dialog.TryApply, height: 660) ||
+                dialog.Changes.Count == 0 || closing || page is not { } active || active.Target != requested.Target)
+                return;
+            if (editorInfo is not { Editing: true } editing || editing.Target != active.Target)
+            {
+                if (original.StartPosition is not { } start)
+                    throw new InvalidOperationException("현재 구역에 편집할 본문 위치가 없습니다.");
+                editorInfo = await worker.BeginEditAsync(active.Target, new TextSelection(start, start), token);
+            }
+            EditResult edit = await worker.SetPageBorderFillAsync(active.Target, original.Section, dialog.Changes, token);
+            await RefreshEditedPageAsync(active, edit);
+            await UpdateDirectGeometryAsync(followCaret: false, focus: directEditing);
+        }
+        catch (Exception error)
+        {
+            StatusText.Text = "쪽 테두리/배경을 적용할 수 없습니다. " + error.Message;
+        }
+        finally
+        {
+            editorBusy = false;
+            RefreshButtons();
+        }
     }
 
     private async void OnPageSetupClicked(object sender, RoutedEventArgs args)
