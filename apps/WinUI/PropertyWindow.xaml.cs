@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Windows.Graphics;
 
@@ -30,7 +31,12 @@ public sealed partial class PropertyWindow : Window
             ownerRoot.ActualThemeChanged += OnOwnerThemeChanged;
         }
         InitializeWindowChrome();
-        Fields.Content = content;
+        Fields.Content = dock is null ? content : new ScrollViewer
+        {
+            Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Top, HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
         ApplyButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
         DockButton.Visibility = dock is null ? Visibility.Collapsed : Visibility.Visible;
         CloseButton.Content = apply is null ? "닫기" : "취소";

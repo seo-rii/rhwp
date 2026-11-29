@@ -12,10 +12,10 @@ internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint C
         (CellPath ?? []).SequenceEqual(other.CellPath ?? []);
 }
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
-    bool TreatAsChar, bool SizeProtect, bool Locked, NativePicturePlacement? Placement = null,
+    bool TreatAsChar, bool SizeProtect, bool Locked, NativeObjectPlacement? Placement = null,
     NativePictureCaption? Caption = null);
 internal sealed record NativePictureCaption(string Text, bool Exists);
-internal sealed record NativePicturePlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
+internal sealed record NativeObjectPlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
     string VertRelTo, string VertAlign, int VertOffset, string TextWrap, bool AllowOverlap);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
     NativePictureProperties Properties, bool CanResize);
@@ -84,7 +84,7 @@ internal sealed partial class NativeWorkerDispatcher
             SubmitEditCommand(expected, new { command = "resizePictureObject", picture, width, height }, token)), cancellation);
 
     public Task<EditResult> UpdatePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
-        uint? width, uint? height, NativePicturePlacement? placement, string? captionText, CancellationToken cancellation) =>
+        uint? width, uint? height, NativeObjectPlacement? placement, string? captionText, CancellationToken cancellation) =>
         ApplyFormattingCommand(expected, new { command = "updatePictureObject", picture, width, height, placement, captionText },
             cancellation);
 }

@@ -109,7 +109,7 @@ public sealed partial class DocumentEditor
         DisplayDraft();
         var form = new StackPanel { Spacing = 8, Children = { language, ratio, spacing, relativeSize, offset } };
         var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = "글자 모양",
-            Content = new ScrollViewer { Content = form, MaxHeight = 390 },
+            Content = form,
             PrimaryButtonText = "적용", CloseButtonText = "취소", DefaultButton = ContentDialogButton.Primary };
         dialog.PrimaryButtonClick += (_, args) =>
         {

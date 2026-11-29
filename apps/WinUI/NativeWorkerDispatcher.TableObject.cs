@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Rhwp.WinUI;
 
@@ -6,11 +7,15 @@ internal sealed record TableObjectAddress(uint Section, uint Paragraph, uint Con
 
 internal sealed record NativeTableObjectProperties(uint TableWidth, uint TableHeight, short CellSpacing,
     short PaddingLeft, short PaddingRight, short PaddingTop, short PaddingBottom,
-    short OuterLeft, short OuterRight, short OuterTop, short OuterBottom, byte PageBreak, bool RepeatHeader);
+    short OuterLeft, short OuterRight, short OuterTop, short OuterBottom, byte PageBreak, bool RepeatHeader,
+    NativeObjectPlacement? Placement = null, bool? RestrictInPage = null, bool? KeepWithAnchor = null);
 
 internal sealed record TableObjectPropertyChanges(short CellSpacing, short PaddingLeft, short PaddingRight,
     short PaddingTop, short PaddingBottom, short OuterLeft, short OuterRight, short OuterTop, short OuterBottom,
-    byte PageBreak, bool RepeatHeader);
+    byte PageBreak, bool RepeatHeader,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] NativeObjectPlacement? Placement = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? RestrictInPage = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? KeepWithAnchor = null);
 
 internal sealed record NativeTableObject(TableObjectAddress Address, ushort RowCount, ushort ColumnCount,
     CaretBounds? Bounds, NativeTableObjectProperties Properties, bool Editable, bool CanResize);

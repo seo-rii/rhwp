@@ -635,8 +635,10 @@
                             <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8A7;" FontSize="14" />
                         </Button>
                     </Grid>
-                    <ContentControl x:Name="ObjectPropertiesFields" Grid.Row="1" HorizontalContentAlignment="Stretch"
-                                    VerticalContentAlignment="Stretch" />
+                    <ScrollViewer x:Name="ObjectPropertiesFields" Grid.Row="1" HorizontalContentAlignment="Stretch"
+                                  VerticalContentAlignment="Top" HorizontalScrollMode="Disabled"
+                                  HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                                  AutomationProperties.AutomationId="ObjectPropertiesScroll" />
                     <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                         <Button x:Name="ApplyObjectPropertiesButton" Content="적용" Style="{StaticResource AccentButtonStyle}"
                                 MinWidth="76" Click="OnApplyObjectPropertiesClicked" AutomationProperties.AutomationId="PropertyApply" />

@@ -4,7 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace Rhwp.WinUI;
 
-internal sealed class PicturePlacementEditor
+internal sealed class ObjectPlacementEditor
 {
     private const double UnitsPerMillimeter = 7200 / 25.4;
     private readonly CheckBox inline;
@@ -16,35 +16,38 @@ internal sealed class PicturePlacementEditor
     private readonly ComboBox verticalAlignment;
     private readonly NumberBox verticalOffset;
     private readonly ComboBox wrap;
-    private readonly NativePicturePlacement initial;
+    private readonly NativeObjectPlacement initial;
 
     public FrameworkElement Content { get; }
 
-    public PicturePlacementEditor(NativePicturePlacement initial, bool editable)
+    public ObjectPlacementEditor(NativeObjectPlacement initial, bool editable, string prefix = "Picture", bool table = false)
     {
         this.initial = initial;
         inline = new CheckBox { Content = "글자처럼 취급", IsChecked = initial.TreatAsChar };
         overlap = new CheckBox { Content = "다른 개체와 겹치기 허용", IsChecked = initial.AllowOverlap };
-        horizontalReference = Choice("가로 기준", "PictureHorizontalReference", initial.HorzRelTo,
+        horizontalReference = Choice("가로 기준", prefix + "HorizontalReference", initial.HorzRelTo,
             ("Paper", "종이"), ("Page", "쪽"), ("Column", "단"), ("Para", "문단"));
-        horizontalAlignment = Choice("가로 정렬", "PictureHorizontalAlignment", initial.HorzAlign,
+        horizontalAlignment = Choice("가로 정렬", prefix + "HorizontalAlignment", initial.HorzAlign,
             ("Left", "왼쪽"), ("Center", "가운데"), ("Right", "오른쪽"), ("Inside", "안쪽"), ("Outside", "바깥쪽"));
-        horizontalOffset = Offset("가로 위치(mm)", "PictureHorizontalOffset", initial.HorzOffset);
-        verticalReference = Choice("세로 기준", "PictureVerticalReference", initial.VertRelTo,
+        horizontalOffset = Offset("가로 위치(mm)", prefix + "HorizontalOffset", initial.HorzOffset);
+        verticalReference = Choice("세로 기준", prefix + "VerticalReference", initial.VertRelTo,
             ("Paper", "종이"), ("Page", "쪽"), ("Para", "문단"));
-        verticalAlignment = Choice("세로 정렬", "PictureVerticalAlignment", initial.VertAlign,
+        verticalAlignment = Choice("세로 정렬", prefix + "VerticalAlignment", initial.VertAlign,
             ("Top", "위"), ("Center", "가운데"), ("Bottom", "아래"), ("Inside", "안쪽"), ("Outside", "바깥쪽"));
-        verticalOffset = Offset("세로 위치(mm)", "PictureVerticalOffset", initial.VertOffset);
-        wrap = Choice("본문과의 배치", "PictureTextWrap", initial.TextWrap,
-            ("Square", "어울림"), ("Tight", "외곽선에 맞춤"), ("Through", "통과"),
-            ("TopAndBottom", "자리 차지"), ("BehindText", "글 뒤로"), ("InFrontOfText", "글 앞으로"));
+        verticalOffset = Offset("세로 위치(mm)", prefix + "VerticalOffset", initial.VertOffset);
+        (string, string)[] wrapping = table
+            ? [("Square", "어울림"), ("TopAndBottom", "자리 차지"), ("BehindText", "글 뒤로"), ("InFrontOfText", "글 앞으로")]
+            : [("Square", "어울림"), ("Tight", "외곽선에 맞춤"), ("Through", "통과"),
+               ("TopAndBottom", "자리 차지"), ("BehindText", "글 뒤로"), ("InFrontOfText", "글 앞으로")];
+        wrap = Choice("본문과의 배치", prefix + "TextWrap", initial.TextWrap, wrapping);
         var positioning = new StackPanel { Spacing = 8, Children = { horizontalReference, horizontalAlignment,
             horizontalOffset, verticalReference, verticalAlignment, verticalOffset, wrap, overlap } };
+        AutomationProperties.SetAutomationId(overlap, prefix + "AllowOverlap");
         var panel = new StackPanel { Spacing = 8, Children = { inline, positioning } };
-        var section = new Expander { Header = "배치", Content = panel, HorizontalAlignment = HorizontalAlignment.Stretch,
+        var section = new Expander { Header = "배치", IsExpanded = table, Content = panel, HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        AutomationProperties.SetAutomationId(section, "PicturePlacement");
-        AutomationProperties.SetAutomationId(inline, "PictureTreatAsCharacter");
+        AutomationProperties.SetAutomationId(section, prefix + "Placement");
+        AutomationProperties.SetAutomationId(inline, prefix + "TreatAsCharacter");
         inline.IsEnabled = editable;
         inline.Checked += (_, _) => UpdateAvailability();
         inline.Unchecked += (_, _) => UpdateAvailability();
@@ -53,13 +56,14 @@ internal sealed class PicturePlacementEditor
 
         void UpdateAvailability()
         {
+            positioning.Visibility = inline.IsChecked == true ? Visibility.Collapsed : Visibility.Visible;
             foreach (UIElement child in positioning.Children)
                 if (child is Control control)
                     control.IsEnabled = editable && inline.IsChecked != true;
         }
     }
 
-    public NativePicturePlacement? Read()
+    public NativeObjectPlacement? Read()
     {
         if (inline.IsChecked == true)
             return initial with { TreatAsChar = true };
