@@ -22,8 +22,8 @@ env:
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
-  RHWP_APP_VERIFIED_RUN: ''
-  RHWP_APP_VERIFIED_SHA256: ''
+  RHWP_APP_VERIFIED_RUN: '46219749939'
+  RHWP_APP_VERIFIED_SHA256: 0bb4c1e4215999bb0589b8f4971248c8fb7e2fe0d42d33301deedf702dafe231
 
 jobs:
   publish:
@@ -329,8 +329,8 @@ jobs:
           retention-days: 7
 
   trace-window-lifetime:
-    if: contains(github.event.head_commit.message, '[trace-window-lifetime]')
-    name: Diagnose the lifetime of a transferred single-tab window
+    if: contains(github.event.head_commit.message, '[trace-tab-transfer]')
+    name: Trace how an actual cross-window drop reaches its native TabView
     runs-on: windows-2025
     timeout-minutes: 16
     steps:
@@ -370,17 +370,17 @@ jobs:
           name: rhwp-native-cell-feature-windows-x64
           path: native
 
-      - name: Compile a temporary editor and record the single-tab shutdown sequence
+      - name: Compile a temporary editor with native tab registration and drag events
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $evidence = [IO.Directory]::CreateDirectory((Join-Path $env:GITHUB_WORKSPACE 'trace-evidence')).FullName
           & './build-tools/Select-DotNet10.ps1' -Evidence (Join-Path $evidence 'dotnet-sdk.json')
           $dll = (Get-Item './native/rhwp_native_ffi.dll').FullName
-          $patch = Join-Path $env:RUNNER_TEMP 'trace-window-lifetime.patch'
-          [IO.File]::WriteAllBytes($patch, [Convert]::FromBase64String((Get-Content './build-tools/Trace-WindowLifetime.patch.base64' -Raw)))
+          $patch = Join-Path $env:RUNNER_TEMP 'trace-tab-transfer.patch'
+          [IO.File]::WriteAllBytes($patch, [Convert]::FromBase64String((Get-Content './build-tools/Trace-TabTransfer.patch.base64' -Raw)))
           if ((Get-FileHash $dll).Hash -ne $env:RHWP_SKIA_SHA256 -or
-              (Get-FileHash $patch).Hash -ne '2f7f6d16756ffed832c1ae645a1ca9c3d6ca8a51d2a5fa5c6d6df092df9a5e1c' -or
+              (Get-FileHash $patch).Hash -ne '541a9a49ff047517e579acbe2b665e36dda5b32d6f512779f489fc80d02b5b0f' -or
               (git -C ./source rev-parse HEAD) -ne $env:RHWP_APP_SOURCE -or
               (git -C ./source rev-parse 'HEAD^{tree}') -ne $env:RHWP_APP_TREE) { throw 'Unexpected diagnostic source or DLL.' }
           git -C ./source apply --check $patch
@@ -390,19 +390,26 @@ jobs:
             -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true `
             -p:IncludeAllContentForSelfExtract=true -p:PublishSingleFile=true "-p:RhwpNativeDll=$dll" -o $scratch
           $exe = (Get-Item (Join-Path $scratch 'Rhwp.WinUI.exe')).FullName
-          $env:RHWP_TAB_DIAGNOSTICS = Join-Path $evidence 'tab-exit-scope.log'
           [ordered]@{ app=$env:RHWP_APP_SOURCE; appTree=$env:RHWP_APP_TREE; nativeSha256=$env:RHWP_SKIA_SHA256;
             probeSha256=(Get-FileHash $patch).Hash; diagnosticExeSha256=(Get-FileHash $exe).Hash } |
             ConvertTo-Json | Set-Content (Join-Path $evidence 'diagnostic-inputs.json')
+
+      - name: Trace the four physical drops and the native TabView decisions
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $evidence = (Resolve-Path './trace-evidence').Path
+          $exe = (Get-Item (Join-Path $env:RUNNER_TEMP 'diagnostic-editor/Rhwp.WinUI.exe')).FullName
+          $env:RHWP_TAB_DIAGNOSTICS = Join-Path $evidence 'tab-transfer.log'
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
-            -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Scenario IndependentLast `
-            -Evidence (Join-Path $evidence 'gui-independent-last-tab.json')
+            -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Scenario RoundTripHistory `
+            -Evidence (Join-Path $evidence 'gui-document-tabs.json')
 
       - name: Preserve only lifecycle evidence from the instrumented process
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: independent-tab-shutdown-trace
+          name: independent-tab-transfer-trace
           path: trace-evidence/
           if-no-files-found: error
           retention-days: 3
