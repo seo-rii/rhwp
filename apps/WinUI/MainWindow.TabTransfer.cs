@@ -13,7 +13,7 @@ public sealed partial class MainWindow
 
     private void OnTabTearOutWindowRequested(TabView sender, TabViewTabTearOutWindowRequestedEventArgs args)
     {
-        args.NewWindowId = app.CreateTabMoveWindow().AppWindow.Id;
+        args.NewWindowId = app.CreateTabMoveWindow(args.Tabs.FirstOrDefault() as TabViewItem).AppWindow.Id;
     }
 
     private void OnTabTearOutRequested(TabView sender, TabViewTabTearOutRequestedEventArgs args)
@@ -23,7 +23,7 @@ public sealed partial class MainWindow
         if (args.Tabs.FirstOrDefault() is TabViewItem tab && app.TabMoveWindow is { } destination)
         {
             MoveTabTo(destination, tab, index: 0);
-            if (NativeTabDrop.PrimaryButtonDown && destination.OwnsSoleTornOutTab(tab))
+            if (destination.OwnsSoleTornOutTab(tab))
                 app.TrackTornOutTab(destination, tab);
         }
     }
