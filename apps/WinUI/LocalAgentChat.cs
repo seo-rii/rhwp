@@ -59,7 +59,7 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
                 if (cell is { Row: int row, Column: int column })
                     location += $" · {row + 1}행 {column + 1}열";
             }
-            if (paragraph.Range is { Anchor: var anchor })
+            if ((paragraph.Address ?? paragraph.Range?.Anchor) is { } anchor)
             {
                 uint index = anchor.CellPath.Length == 0 ? anchor.Paragraph : anchor.CellPath[^1].Paragraph;
                 location += $" · {index + 1}번째 문단";

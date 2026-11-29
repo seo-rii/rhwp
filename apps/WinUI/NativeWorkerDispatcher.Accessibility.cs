@@ -24,7 +24,7 @@ internal sealed partial class NativeWorkerDispatcher
         // The page tree lists painted text runs. Empty cells may have no run at all.
         // A single-page document can use the logical tree directly, including empty cells.
         if (page.PageCount == 1)
-            return await ReadAutomationAsync(page, false, token, editRanges: true);
+            return await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true);
 
         DocumentAutomationSnapshot? visible = await ReadAutomationAsync(page, true, token, editRanges: true);
         var paragraphs = new Dictionary<string, DocumentAutomationParagraph>(StringComparer.Ordinal);
@@ -32,8 +32,8 @@ internal sealed partial class NativeWorkerDispatcher
             foreach (var node in visible.Paragraphs)
                 paragraphs[node.Key] = node with { Range = null };
 
-        var sections = visible?.Paragraphs.Where(node => node.Range is not null)
-            .Select(node => node.Range!.Anchor).GroupBy(start => start.Section).ToArray();
+        var sections = visible?.Paragraphs.Select(node => node.Address).OfType<TextPosition>()
+            .GroupBy(start => start.Section).ToArray();
         bool truncated = visible?.Truncated ?? false;
         if (sections is { Length: > 0 })
         {
@@ -169,17 +169,26 @@ internal sealed partial class NativeWorkerDispatcher
             boundsCount += bounds.Length;
             TextPosition? end = editRanges && node.End.ValueKind == JsonValueKind.Object ?
                 Read<TextPosition>(node.End) : null;
-            bool exact = end?.CellPath is not null && end.Section == node.Start.Section &&
+            // Logical paragraphs can wrap only an inline table. Such an empty text span has
+            // valid structural endpoints, but the scalar editor cannot begin an edit there.
+            bool editable = expectedPage is null && node.TextComplete && node.Geometry is
+                { Status: "complete", StartCaret: { } first, EndCaret: { } last } &&
+                ValidPageCaret(first) && ValidPageCaret(last) &&
+                end?.CellPath is not null && end.Section == node.Start.Section &&
                 end.Paragraph == node.Start.Paragraph && end.CellPath.SequenceEqual(path) &&
                 node.Start.ScalarOffset == 0 && end.ScalarOffset == node.Text.EnumerateRunes().Count();
             paragraphs.Add(new DocumentAutomationParagraph(node.Key, node.Text, node.TextComplete, cells, bounds)
             {
-                Range = exact ? new TextSelection(node.Start, end!) : null,
+                Address = editRanges ? node.Start : null,
+                Range = editable ? new TextSelection(node.Start, end!) : null,
                 StartPage = node.Geometry?.StartCaret?.Page, EndPage = node.Geometry?.EndCaret?.Page,
             });
         }
 
         return new DocumentAutomationSnapshot(paragraphs, snapshot.Truncated || !snapshot.Complete);
+
+        bool ValidPageCaret(PageCaret caret) => caret.Page == page.Page && double.IsFinite(caret.X) &&
+            double.IsFinite(caret.Y) && double.IsFinite(caret.Height) && caret.Height > 0;
     }
 
     private sealed record AutomationData(ulong Revision, ulong FontGeneration, string Scope, uint? Page,
@@ -189,7 +198,7 @@ internal sealed partial class NativeWorkerDispatcher
         bool TextComplete, GridCellData? CellLayout, CaretBounds[]? PageBounds, JsonElement End,
         NodeGeometry? Geometry);
 
-    private sealed record NodeGeometry(PageCaret? StartCaret, PageCaret? EndCaret);
+    private sealed record NodeGeometry(string? Status, PageCaret? StartCaret, PageCaret? EndCaret);
 
     private sealed record GridCellData(int Row, int Column, int RowSpan, int ColumnSpan,
         int RowCount, int ColumnCount)
