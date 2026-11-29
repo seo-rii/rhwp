@@ -37,6 +37,12 @@ internal static class PinchZoomSmoke
         Check(at.Clamp(80, 160) == new ViewportOffset(80, 160), "the last partial page clamps both axes");
         Check(at.IsNear(new(110.2, 239.7)) && !at.IsNear(new(111, 240)), "fractional settle tolerance");
 
+        // Every editor applies Default before it can load any saved preferences.
+        var defaultActions = EditorPreferences.Default.QuickActions;
+        Check(defaultActions is { Length: > 0 } && defaultActions.SequenceEqual(EditorPreferences.DefaultQuickActions) &&
+            JsonSerializer.Deserialize<EditorPreferences>("{}")!.QuickActions.SequenceEqual(defaultActions),
+            "the first editor and legacy settings both have the initial quick toolbar commands");
+
         Check(EditorPreferences.Default.SmoothKeyboardNavigation &&
             JsonSerializer.Deserialize<EditorPreferences>("{}")!.SmoothKeyboardNavigation,
             "new installations and existing settings both enable smooth navigation");
