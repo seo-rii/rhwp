@@ -281,6 +281,7 @@ pub enum NativeDocumentObjectAction {
     },
     Equation {
         script: String,
+        font_size: u32,
     },
     Shape {
         shape: super::commands::NativeSimpleShape,
@@ -389,9 +390,12 @@ impl NativeEditor {
                         core.insert_text_in_footnote_native(s, para, ctrl, 0, 0, &text)?,
                     )?;
                 }
-                Action::Equation { script } => {
+                Action::Equation { script, font_size } => {
                     one_line(&script, super::commands::MAX_EQUATION_SCRIPT_BYTES, false)?;
-                    checked_result(core.insert_equation_native(s, p, end, &script, 1000, 0)?)?;
+                    if !(500..=10000).contains(&font_size) {
+                        return Err(invalid("equation font size must be 5 to 100 points"));
+                    }
+                    checked_result(core.insert_equation_native(s, p, end, &script, font_size, 0)?)?;
                 }
                 Action::Shape {
                     shape,
