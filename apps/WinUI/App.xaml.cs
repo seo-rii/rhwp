@@ -141,8 +141,8 @@ public partial class App : Application
         windows.Add(window);
         window.Activated += (_, args) =>
         {
-            if (args.WindowActivationState != WindowActivationState.Deactivated && !window.IsEmptyTearOutWindow)
-                recentWindow = window;
+            if (args.WindowActivationState != WindowActivationState.Deactivated)
+                RememberDocumentWindow(window);
         };
         window.Closed += (_, _) =>
         {
@@ -152,6 +152,11 @@ public partial class App : Application
             ExitWhenEmpty();
         };
         return window;
+    }
+
+    internal void RememberDocumentWindow(MainWindow window)
+    {
+        if (!window.IsEmptyTearOutWindow) recentWindow = window;
     }
 
     internal void StartWindowMove(MainWindow source)

@@ -97,6 +97,9 @@ public sealed partial class MainWindow
                     destination.reservedWindowCloaked = false;
                 }
                 destination.AppWindow.IsShownInSwitchers = true;
+                // WinUI may have activated this HWND while it was still an empty host.
+                if (NativeTabDrop.IsForeground(destination.TabWindowHandle))
+                    app.RememberDocumentWindow(destination);
             }
         }
         catch (Exception error) when (error is InvalidOperationException or COMException or ArgumentException)
