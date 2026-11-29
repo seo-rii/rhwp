@@ -106,11 +106,58 @@ internal static class LocalAgentFormattingSmoke
             var bullet = (await Read(found))["paragraph"]!;
             Require(bullet["headType"]!.GetValue<string>() == "Bullet" && bullet["numberingId"]?.GetValue<int>() > 0, "list resource");
             await Undo();
+            var baseline = await Read(all);
+            async Task Command(string id) => await Accept(Submit("run_command", new { command = "format:" + id }).Proposal);
+            foreach (var (action, key, slot, delta) in new[] { ("font-size", "fontSize", false, 100), ("char-ratio", "ratios", true, 1),
+                ("char-spacing", "spacings", true, 1), ("line-spacing", "lineSpacing", false, 10) })
+            {
+                string group = key == "lineSpacing" ? "paragraph" : "character";
+                int Value(JsonObject state) => (slot ? state[group]![key]![0] : state[group]![key])!.GetValue<int>();
+                await Command(action + "-increase");
+                Require(Value(await Read(all)) == Value(baseline) + delta, action + " step");
+                await Command(action + "-decrease");
+                Require(Value(await Read(all)) == Value(baseline), action + " inverse");
+                await Undo();
+                await Undo();
+            }
+            foreach (string kind in new[] { "numbering", "bullet" })
+            {
+                await Command("toggle-" + kind);
+                Require((await Read(all))["paragraph"]!["numberingId"]!.GetValue<int>() > 0, "toggle list definition");
+                await Command("toggle-" + kind);
+                Require((await Read(all))["paragraph"]!["headType"]!.GetValue<string>() == "None", "toggle list removal");
+                await Undo();
+                await Undo();
+            }
+            await Accept(Submit("apply_style", new { style = "개요 2" }).Proposal);
+            await Command("level-increase");
+            var levels = await worker.GetParagraphStylesAsync(page.Target, all, token);
+            Require(levels.Styles.Single(s => s.Id == levels.CurrentStyleId).Name == "개요 1", "outline promotion");
+            await Command("level-decrease");
+            levels = await worker.GetParagraphStylesAsync(page.Target, all, token);
+            Require(levels.Styles.Single(s => s.Id == levels.CurrentStyleId).Name == "개요 2", "outline demotion");
+            await Undo();
+            await Undo();
+            await Undo();
+            await Command("outline");
+            Require((await Read(all))["character"]!["outlineType"]!.GetValue<int>() == 1, "character outline");
+            await Command("outline");
+            Require((await Read(all))["character"]!["outlineType"]!.GetValue<int>() == 0, "clear character outline");
+            await Undo();
+            await Undo();
+            await Command("emboss");
+            await Command("engrave");
+            var relief = (await Read(all))["character"]!;
+            Require(relief["engrave"]!.GetValue<bool>() && !relief["emboss"]!.GetValue<bool>(), "engrave excludes emboss");
+            await Undo();
+            relief = (await Read(all))["character"]!;
+            Require(!relief["engrave"]!.GetValue<bool>() && relief["emboss"]!.GetValue<bool>(), "undo restores prior emboss");
+            await Undo();
             if (sectionsFile is not null) await CheckSectionsAsync(worker, sectionsFile, token);
             Console.WriteLine("Native MCP formatting, section settings, list definitions, editor commands and atomic undo passed.");
 
             LocalAgentContext Context(PageInfo current) => LocalAgentContext.FromSelection(text) with
-                { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all };
+                { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all, CharacterReliefFormatting = true };
             (LocalAgentContext Context, LocalAgentProposal Proposal) Submit(string name, object arguments)
             {
                 var context = Context(page);
