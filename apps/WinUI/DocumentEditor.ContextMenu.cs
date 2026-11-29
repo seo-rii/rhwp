@@ -31,6 +31,8 @@ public sealed partial class DocumentEditor
         bool textContext = false;
         TableContext? tableContext = null;
         PictureContext? pictureContext = null;
+        ShapeContext? shapeContext = null;
+        bool canEditShapeText = false;
         await EnqueueDirectEdit(async () =>
         {
             if (selectedTableCells is { } block && IsCurrentTablePage(block.Sheet) &&
@@ -38,10 +40,30 @@ public sealed partial class DocumentEditor
                     location.X >= bounds.X && location.X <= bounds.X + bounds.Width &&
                     location.Y >= bounds.Y && location.Y <= bounds.Y + bounds.Height))
                 return;
-            pictureContext = await FindPictureContextAsync(current, location);
-            if (pictureContext is { } hitPicture)
+            NativeDrawingObjectHit? hit = await worker.GetDrawingObjectAtAsync(current, location.X, location.Y,
+                pictureLimits is { MaxDimension: > 0 }, CancellationToken.None);
+            if (hit?.Shape is { } shape)
             {
-                SelectPictureObject(hitPicture);
+                shapeContext = new(current, shape);
+                if (IsShapeInterior(shape, location) && directEditing && editorInfo?.Selection is { } selected &&
+                    shape.Address.OwnsText(selected.Focus))
+                {
+                    textContext = IsWithinDocumentSelection(current, location) ||
+                        (await worker.HitTestAsync(current, location.X, location.Y, CancellationToken.None) is { } textHit &&
+                         shape.Address.OwnsText(textHit.Position) &&
+                         await MovePointerSelectionAsync(current, location, extend: false));
+                }
+                if (!textContext)
+                    SelectShapeObject(shapeContext, preservePointer: false);
+                if (worker.ShapeTextAvailable)
+                    canEditShapeText = await worker.GetShapeDetailsAsync(current.Target, shape.Address,
+                        CancellationToken.None) is { Editable: true, CanEditText: true };
+                return;
+            }
+            if (hit?.Picture is { } picture)
+            {
+                pictureContext = new(current, picture);
+                SelectPictureObject(pictureContext);
                 return;
             }
             tableContext = await FindTableContextAsync(current, location);
@@ -87,8 +109,29 @@ public sealed partial class DocumentEditor
 
         if (pictureContext is { } picture && IsCurrentPicture(picture))
         {
+            if (worker.OriginalPictureAvailable)
+                menu.Items.Add(ContextAction("그림 원본 저장…", "ContextSaveOriginalPicture",
+                    async (_, _) => await SaveOriginalPictureAsync(picture), true));
             menu.Items.Add(ContextAction("그림 속성…", "ContextPictureProperties",
                 async (_, _) => await ShowPicturePropertiesAsync(picture), true));
+            menu.Items.Add(new MenuFlyoutSeparator());
+        }
+
+        if (shapeContext is { } hitShape && IsCurrentShape(hitShape))
+        {
+            if (worker.ShapePropertiesAvailable)
+                menu.Items.Add(ContextAction("도형 속성…", "ContextShapeProperties",
+                    async (_, _) =>
+                    {
+                        if (!IsCurrentShape(hitShape) || !DocumentActionsAvailable)
+                            return;
+                        if (!ReferenceEquals(selectedShape, hitShape))
+                            SelectShapeObject(hitShape, preservePointer: false);
+                        await ShowShapePropertiesAsync(hitShape);
+                    }, true));
+            if (canEditShapeText)
+                menu.Items.Add(ContextAction("도형 안 글 편집", "ContextShapeText",
+                    async (_, _) => await EnqueueDirectEdit(() => EnterShapeTextAsync(hitShape)), true, "F2"));
             menu.Items.Add(new MenuFlyoutSeparator());
         }
 

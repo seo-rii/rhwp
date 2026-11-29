@@ -157,6 +157,14 @@ public sealed partial class DocumentEditor
             return;
         }
 
+        if (selectedShape is { } shape && worker.ShapeTextAvailable && args.Key is VirtualKey.F2 or VirtualKey.Enter &&
+            !IsKeyPressed(VirtualKey.Control) && !IsKeyPressed(VirtualKey.Menu) && !IsKeyPressed(VirtualKey.Shift))
+        {
+            args.Handled = true;
+            _ = EnqueueDirectEdit(() => EnterShapeTextAsync(shape));
+            return;
+        }
+
         if (IsKeyPressed(VirtualKey.Control) && !IsKeyPressed(VirtualKey.Shift) && !IsKeyPressed(VirtualKey.Menu) &&
             TryZoomFromKey(args.Key))
         {
@@ -276,15 +284,34 @@ public sealed partial class DocumentEditor
             return false;
         }
 
-        // A text hit can return a nearby caret inside a floating drawing object.
+        // The outline selects the object. Only a scalar hit owned by this
+        // exact shape can enter its text through the usual caret/IME pipeline.
+        TextHit? hit = null;
         if (pickDrawingObject && await worker.GetDrawingObjectAtAsync(current, location.X, location.Y,
             pictureLimits is { MaxDimension: > 0 }, token) is { } drawing)
         {
             if (drawing.Shape is { } shape)
             {
-                if (click is not null)
-                    click.Shape = true;
-                SelectShapeObject(new ShapeContext(current, shape), preservePointer: click is not null);
+                var context = new ShapeContext(current, shape);
+                if (worker.ShapeTextAvailable && IsShapeInterior(shape, location))
+                {
+                    hit = await worker.HitTestAsync(current, location.X, location.Y, token);
+                    if (hit?.Caret?.Page != current.Page || !shape.Address.OwnsText(hit.Position))
+                    {
+                        if (await EnterShapeTextAsync(context, preservePointer: click is not null))
+                            return true;
+                        hit = null;
+                    }
+                }
+                if (hit is not null)
+                    shapeTextOwner = shape.Address;
+                else
+                {
+                    if (click is not null)
+                        click.Shape = context;
+                    SelectShapeObject(context, preservePointer: click is not null);
+                    return false;
+                }
             }
             else if (drawing.Picture is { } picture)
             {
@@ -292,11 +319,11 @@ public sealed partial class DocumentEditor
                 if (click is not null)
                     click.Picture = context;
                 SelectPictureObject(context, preservePointer: click is not null);
+                return false;
             }
-            return false;
         }
 
-        TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
+        hit ??= await worker.HitTestAsync(current, location.X, location.Y, token);
         if (hit?.Caret?.Page != current.Page)
         {
             if (extend)
@@ -360,6 +387,8 @@ public sealed partial class DocumentEditor
 
         if (!extend && !platformComposing)
         {
+            if (shapeTextOwner?.OwnsText(hit.Position) != true)
+                shapeTextOwner = null;
             ClearTableObjectSelection();
             ClearPictureObjectSelection();
             ClearShapeObjectSelection();
@@ -789,7 +818,7 @@ public sealed partial class DocumentEditor
         }
 
         if (!control && args.Key == VirtualKey.Tab &&
-            editorInfo?.Selection is { Focus.CellPath.Length: > 0 })
+            editorInfo?.Selection?.Focus is { CellPath.Length: > 0 } tabFocus && !InShapeParagraph(tabFocus))
         {
             args.Handled = true;
             EmptyInputControl();
@@ -961,6 +990,7 @@ public sealed partial class DocumentEditor
 
     private void DismissDirectEditor(bool preservePointer = false)
     {
+        shapeTextOwner = null;
         directEditing = false;
         directCaretUpdatesPending = 0;
         pendingCaretViewport = null;
