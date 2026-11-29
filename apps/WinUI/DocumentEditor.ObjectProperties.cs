@@ -45,7 +45,16 @@ public sealed partial class DocumentEditor
         }
         refreshingPropertySelection = true;
         try { await apply(); }
-        catch (Exception error) { if (!closing) StatusText.Text = "속성을 변경할 수 없습니다. " + error.Message; }
+        catch (Exception error)
+        {
+            if (!closing)
+            {
+                // A rejected patch may leave the controls ahead of the document. A new
+                // property session reads the actual native values before the next edit.
+                CancelObjectPropertiesForTabTransfer();
+                StatusText.Text = "속성을 변경할 수 없습니다. " + error.Message;
+            }
+        }
         finally { refreshingPropertySelection = false; }
     });
 

@@ -287,7 +287,13 @@ public sealed partial class DocumentEditor
                     return true;
                 if (!TryParseCharacterColor(text.Text, out Color value))
                     return Fail(title + " 값을 #RRGGBB 형식으로 입력하세요.");
-                return Add(key, value.R | value.G << 8 | value.B << 16, initial, force?.Invoke() == true);
+                int next = value.R | value.G << 8 | value.B << 16;
+                // HWP also uses high COLORREF bits (for example automatic colours).
+                // Editing another field must keep those original bits intact.
+                int previous = currentValues().TryGetProperty(key, out var raw) && raw.TryGetInt64(out long full)
+                    ? (int)(full & 0xffffff) : initial;
+                if (next != previous || force?.Invoke() == true) patch[key] = next;
+                return true;
             });
         }
     }

@@ -77,6 +77,8 @@ internal sealed class TextShapeDialog
         return patch;
     }
 
+    public void Close() => dialog.Hide();
+
     public async Task ShowAsync(Func<Task> apply)
     {
         var inputs = new LivePropertyInputs(owner, apply);

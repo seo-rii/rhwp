@@ -54,7 +54,9 @@ public sealed partial class DocumentEditor
             await form.ShowAsync(() => QueuePropertyEditAsync(Current, async () =>
             {
                 if (!editable || TextShapeTarget() is not { } active || form.TakeChanges() is not { Count: > 0 } patch) return;
-                var edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token);
+                EditResult edit;
+                try { edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token); }
+                catch { form.Close(); throw; }
                 formattingRead?.Cancel();
                 lastFormattingContext = null;
                 if (edit.Outcome.DocumentChanged)
