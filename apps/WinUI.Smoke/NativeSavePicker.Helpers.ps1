@@ -11,7 +11,12 @@ public static class RhwpFileExportPicker
 
     private delegate bool WindowCallback(IntPtr window, IntPtr arg);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr arg);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int length);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
@@ -32,6 +37,19 @@ public static class RhwpFileExportPicker
         GetClassName(window,name,name.Capacity); GetWindowThreadProcessId(window,out pid);
         return String.Format("HWND=0x{0:X}, PID={1}, class={2}, owner=0x{3:X}, enabled={4}",
             window.ToInt64(),pid,name,GetWindow(window,4).ToInt64(),IsWindowEnabled(window));
+    }
+    public static void CancelOwnedSaveDialog(IntPtr editor, uint editorProcess, IntPtr dialog, uint dialogProcess) {
+        uint editorPid, dialogPid;
+        var name = new StringBuilder(128);
+        if (GetWindowThreadProcessId(editor,out editorPid) == 0 || editorPid != editorProcess ||
+            GetWindowThreadProcessId(dialog,out dialogPid) == 0 || dialogPid != dialogProcess ||
+            Array.IndexOf(Owned(editor),dialog) < 0 || GetClassName(dialog,name,name.Capacity) == 0 ||
+            name.ToString() != "#32770" || !IsWindowEnabled(dialog) || GetForegroundWindow() != dialog)
+            throw new InvalidOperationException("The confirmed Save dialog is no longer active and owned by the editor.");
+        // WM_COMMAND/IDCANCEL goes to this dialog even if the global focus changes after validation.
+        const int IDCANCEL = 2;
+        if (!PostMessage(dialog,0x0111,new IntPtr(IDCANCEL),GetDlgItem(dialog,IDCANCEL)))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
     public static extern IntPtr GetEditText(IntPtr window, uint message, IntPtr capacity, StringBuilder text);

@@ -198,14 +198,15 @@ function Test-PdfExport([int]$expectedPages) {
     function Cancel-PdfPicker {
         Set-RhwpForeground $app $hwnd
         $picker=Open-PdfPicker
-        $cancel=Find-Visible $picker.Dialog '2'
-        if (-not $cancel -or $cancel.Current.Name.Replace('&','') -notin @('Cancel','취소')) {
-            throw 'The owned native Save dialog did not have its Cancel command.'
+        $receipt.cancelPicker=[ordered]@{dialog=[RhwpFileExportPicker]::Describe($picker.Handle); command='WM_COMMAND IDCANCEL'}
+        [RhwpFileExportPicker]::CancelOwnedSaveDialog($hwnd,$app.Id,$picker.Handle,$picker.Dialog.Current.ProcessId)
+        $null=Wait-Status 'Save dialog closed, editor re-enabled and PDF cancellation idle' {param($s)
+            -not [RhwpFileExportPicker]::IsWindow($picker.Handle) -and
+                [RhwpFileExportPicker]::IsWindowEnabled($hwnd) -and $app.MainWindowHandle -eq $hwnd -and
+                $s.status -ceq 'PDF 저장을 취소했습니다.' -and -not ($s.bar -or $s.label)
         }
-        $cancel.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $null=Wait-Status 'native Save cancellation and idle status' {param($s)
-            $s.status -ceq 'PDF 저장을 취소했습니다.' -and -not ($s.bar -or $s.label)
-        }
+        $receipt.cancelPicker.dialogDestroyed=$true
+        $receipt.cancelPicker.editorEnabled=$true
         $receipt.hiddenAfterPickerCancel=$true
     }
 
