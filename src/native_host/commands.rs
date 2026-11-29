@@ -34,6 +34,8 @@ use super::NativeHostError;
 
 #[path = "cell_appearance.rs"]
 pub(super) mod cell_appearance;
+#[path = "text_shape.rs"]
+pub(crate) mod text_shape;
 pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
@@ -213,6 +215,22 @@ pub struct NativeCharacterFormatting {
     pub shade_color: Option<String>,
 }
 
+/// Editor-owned state; its additional dialog effects never change the public character DTO.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NativeTypingFormat {
+    basic: NativeCharacterFormatting,
+    effects: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NativeTypingFormat {
+    fn merge(&mut self, changes: NativeCharacterFormatting) {
+        if changes.underline.is_some() {
+            self.effects.remove("underlineType");
+        }
+        self.basic.merge(changes);
+    }
+}
+
 impl NativeCharacterFormatting {
     fn merge(&mut self, newer: Self) {
         self.bold = newer.bold.or(self.bold);
@@ -374,6 +392,15 @@ pub enum NativeEditCommand {
     /// Format selected text in one plain paragraph, or set the next typing
     /// format at a caret. Font size is in HWPUNIT (100 units per point).
     FormatCharacters(NativeCharacterFormatting),
+    FormatTextShape {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+        #[serde(default)]
+        paragraph: serde_json::Map<String, serde_json::Value>,
+        #[serde(default)]
+        character: serde_json::Map<String, serde_json::Value>,
+    },
     /// Align the paragraph that owns the selection. A collapsed caret is valid.
     SetParagraphAlignment {
         alignment: NativeParagraphAlignment,
@@ -546,6 +573,18 @@ impl NativeEditor {
                     self.join_previous_cell_paragraph(expected_revision)?
                 }
             }
+            NativeEditCommand::FormatTextShape {
+                selection,
+                cell_block,
+                paragraph,
+                character,
+            } => self.format_text_shape(
+                expected_revision,
+                selection,
+                cell_block,
+                paragraph,
+                character,
+            )?,
             NativeEditCommand::FormatCharacters(formatting) => {
                 self.format_characters(expected_revision, formatting)?
             }
@@ -771,7 +810,7 @@ impl NativeEditor {
         };
         let mut result = shape_formatting(doc_info, paragraph, ids)?;
         if start == end {
-            self.typing_format.overlay(&mut result);
+            self.typing_format.basic.overlay(&mut result);
         }
         Ok(result)
     }
@@ -1483,9 +1522,9 @@ pub(super) fn format_inserted_text(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
     text: &str,
-    formatting: &NativeCharacterFormatting,
+    formatting: &NativeTypingFormat,
 ) -> Result<(), NativeHostError> {
-    if text.is_empty() || formatting.is_empty() {
+    if text.is_empty() || (formatting.effects.is_empty() && formatting.basic.is_empty()) {
         return Ok(());
     }
     let start = position.scalar_offset as usize;
@@ -1493,10 +1532,13 @@ pub(super) fn format_inserted_text(
         NativeHostError::LimitExceeded("inserted text exceeds the scalar address range".into())
     })?;
     let range = start..end;
+    if !formatting.effects.is_empty() {
+        return text_shape::apply_typing_effects(core, position, range, formatting);
+    }
     let paragraph = core.native_text_paragraph(position)?;
     let doc_info = &core.document().doc_info;
-    if changes_character_runs(paragraph, doc_info, &range, formatting)? {
-        apply_character_runs(core, position, range, formatting)?;
+    if changes_character_runs(paragraph, doc_info, &range, &formatting.basic)? {
+        apply_character_runs(core, position, range, &formatting.basic)?;
     }
     Ok(())
 }
