@@ -578,12 +578,13 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 let completion = match runtime.recv_timeout(wait) {
                     Ok(None) => Value::Null,
                     Ok(Some(completion)) => {
-                        failed = Some(completion.request_id) == progress_request_id
-                            && !matches!(&completion.result, Ok(NativeRuntimeOutput::ExportedPdf { .. }));
                         let mut output=match completion.result {
                             Ok(output) => worker_output(&mut host,worker,output),
                             Err(error) => json!({"ok":false,"code":error.code,"error":error.message}),
                         };
+                        // Retaining the finished PDF buffer can also fail at the host boundary.
+                        failed = Some(completion.request_id) == progress_request_id
+                            && output.get("kind").and_then(Value::as_str) != Some("exportedPdf");
                         output["requestId"]=json!(completion.request_id);
                         output
                     }
