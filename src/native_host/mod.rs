@@ -21,6 +21,7 @@ pub mod gpu_metal;
 ))]
 pub(crate) mod gpu_tiles;
 pub mod header_footer_edit;
+pub mod history;
 #[cfg(feature = "native-skia")]
 mod live_pdf;
 mod object_deletion;

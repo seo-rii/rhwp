@@ -210,6 +210,11 @@ pub enum NativeRuntimeCommand {
         font_generation: u64,
         selection: NativeTextSelection,
     },
+    DocumentHistory {
+        target: NativeRuntimeTarget,
+        section: u32,
+        start: u32,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
@@ -779,6 +784,10 @@ impl NativeRuntimePreparedSave {
 }
 
 pub enum NativeRuntimeOutput {
+    DocumentHistory {
+        target: NativeRuntimeTarget,
+        history: super::history::NativeHistoryChunk,
+    },
     Info(NativeRuntimeInfo),
     CommandExecuted(NativeCommandOutcome),
     SelectionFormatting {
@@ -919,6 +928,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::Info(_) => "Info",
             Self::CommandExecuted(_) => "CommandExecuted",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
+            Self::DocumentHistory { .. } => "DocumentHistory",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
             Self::HeaderFooter { .. } => "HeaderFooter",
