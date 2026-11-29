@@ -235,6 +235,7 @@ fn read(
         serde_json::from_str(&source).map_err(|_| invalid("invalid core text shape"))?;
     props.retain(|key, _| {
         key == "borderFillId"
+            || (shape == Shape::Paragraph && key == "numberingId")
             || allowed(key, shape)
             || shape == Shape::Character && is_slot_array(key)
     });
@@ -628,6 +629,23 @@ impl NativeEditor {
                 "the selected text is protected".into(),
             ));
         }
+        // A heading type alone has no visible list marker without a 1-based DocInfo
+        // definition. Resolve its ID before comparing patches and create it only upon commit.
+        let heading = paragraph.get("headType").and_then(Value::as_str);
+        let numbering = match heading {
+            Some("None") => Some(0),
+            Some("Number") => Some(1),
+            Some("Bullet") => Some(
+                core.default_bullet_id('●')
+                    .ok_or_else(|| invalid("too many bullet definitions"))?,
+            ),
+            _ => None,
+        };
+        let default_bullet = heading == Some("Bullet");
+        let default_number = heading == Some("Number");
+        if let Some(id) = numbering {
+            paragraph.insert("numberingId".into(), json!(id));
+        }
         let caret = !cell_block && selection.anchor == selection.focus;
         let mut edits = Vec::new();
         for span in spans {
@@ -661,6 +679,12 @@ impl NativeEditor {
             let retained = self.selection().clone();
             self.edit_explicit_ranges_transaction(revision, move |core| {
                 with_batch(core, |core| {
+                    if default_bullet {
+                        core.ensure_default_bullet_native('●')
+                            .ok_or_else(|| invalid("too many bullet definitions"))?;
+                    } else if default_number {
+                        core.ensure_default_numbering_native();
+                    }
                     for (position, p, chars) in edits {
                         let (sec, index) = (position.section as usize, position.paragraph as usize);
                         if let Some(p) = p {
