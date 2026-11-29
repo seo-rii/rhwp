@@ -31,17 +31,15 @@ public partial class App : Application
         DocumentEditor editor = current.AddEditor();
         current.Activate();
         await editor.WaitForLoadedAsync();
-        if (await editor.RestoreRecoveryAtStartupAsync())
-            return;
+        await editor.RestoreRecoveryAtStartupAsync();
 
         var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
         string? path = activation?.Data is IFileActivatedEventArgs files
             ? FileActivation.FirstDocumentPath(files.Files.OfType<StorageFile>().Select(file => file.Path))
             : FileActivation.FirstDocumentPath(commandLine.Skip(1));
         if (path is not null)
-            await editor.OpenFileInEditorAsync(path);
-        else
-            await editor.OpenNewDocumentAtStartupAsync();
+            await current.OpenDocumentAsync(path);
+        await editor.OpenNewDocumentAtStartupAsync();
     }
 
     internal MainWindow CreateWindow(bool tearOut = false)

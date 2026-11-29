@@ -75,8 +75,13 @@ public sealed partial class DocumentEditor
         editorInfo = info;
         documentError = null;
         UpdateTitle();
-        if (edit.Outcome.HistoryChanged && info.IsDirty)
-            ScheduleCommittedRecovery();
+        if (edit.Outcome.HistoryChanged)
+        {
+            if (info.IsDirty)
+                ScheduleCommittedRecovery();
+            else
+                await ClearRecoveryAsync();
+        }
 
         if (updated is null)
             return;

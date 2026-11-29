@@ -36,7 +36,8 @@ public sealed partial class MainWindow
             if (!editor.CanTransferView)
                 return;
 
-            bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument;
+            bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
+                (path is null || !await editor.IsDisposableBlankAsync());
             DocumentEditor target = inNewTab ? AddEditor() : editor;
             await target.WaitForLoadedAsync();
             if (path is not null)

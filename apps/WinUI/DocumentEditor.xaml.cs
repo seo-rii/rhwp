@@ -314,7 +314,6 @@ public sealed partial class DocumentEditor : UserControl
         documentError = null;
         using var request = new CancellationTokenSource();
         documentRequest = request;
-        ClearPage();
         StatusText.Text = name is null ? "문서 닫는 중…" : "문서 읽는 중…";
         RefreshButtons();
         try
@@ -322,6 +321,7 @@ public sealed partial class DocumentEditor : UserControl
             PageInfo? result = await action(request.Token);
             if (closing || request.IsCancellationRequested)
                 return false;
+            ClearPage();
             if (resetZoom)
             {
                 zoom = 1;

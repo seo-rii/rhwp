@@ -185,6 +185,26 @@ public sealed partial class DocumentEditor
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
+    internal async Task<bool> IsDisposableBlankAsync()
+    {
+        TextPosition? caret = editorInfo?.Selection?.Focus;
+        if (saveLocation is not null || page is not { PageCount: 1 } current ||
+            caret is not (null or { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 }))
+            return false;
+
+        try
+        {
+            return await worker.IsBlankNewDocumentAsync(current.Target, CancellationToken.None) &&
+                page?.Target == current.Target && !directQueueRunning && !HasActiveComposition;
+        }
+        catch (InvalidOperationException error)
+        {
+            // A stale or busy worker cannot confirm the tab is safe to replace.
+            System.Diagnostics.Debug.WriteLine(error);
+            return false;
+        }
+    }
+
     private async Task<UnsavedDecision> ResolveUnsavedChangesAsync(bool closingWindow = false)
     {
         await SettleDirectInputAsync();
@@ -192,10 +212,7 @@ public sealed partial class DocumentEditor
             return UnsavedDecision.Cancel;
 
         bool dirty = editorInfo?.IsDirty == true;
-        TextPosition? caret = editorInfo?.Selection?.Focus;
-        PageInfo? blankCandidate = saveLocation is null && page is { PageCount: 1 } current &&
-            (caret is null or { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 }) ? current : null;
-        if (!dirty && (closingWindow || blankCandidate is null))
+        if (!dirty && (closingWindow || saveLocation is not null))
             return UnsavedDecision.Proceed;
 
         ContentDialogResult result;
@@ -203,8 +220,7 @@ public sealed partial class DocumentEditor
         RefreshButtons();
         try
         {
-            if (blankCandidate is not null &&
-                await worker.IsBlankNewDocumentAsync(blankCandidate.Target, CancellationToken.None))
+            if (await IsDisposableBlankAsync())
                 return UnsavedDecision.Discard;
             if (!dirty)
                 return UnsavedDecision.Proceed;
