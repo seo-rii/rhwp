@@ -40,7 +40,9 @@ public sealed partial class DocumentEditor
             return;
         }
         StopOriginalAutoSave();
-        await SaveDocumentAsync(saveAs: false, autoSaveDocument: expected);
+        // Serialize publication with recovery checkpoints and keep collecting
+        // keystrokes while file I/O is in progress. The queue owns editorBusy.
+        await EnqueueDirectEdit(() => SaveDocumentAsync(saveAs: false, autoSaveDocument: expected));
         // Retry at the normal interval after a transient I/O error. A newer
         // edit or a different document already owns its own schedule.
         if (editorInfo?.DocumentId == expected)

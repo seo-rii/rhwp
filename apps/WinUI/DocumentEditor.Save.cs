@@ -37,9 +37,14 @@ public sealed partial class DocumentEditor
         ulong? autoSaveDocument = null)
     {
         if (autoSaveDocument is null)
+        {
             await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable || SaveTarget is not DocumentTarget target)
+            if (!DocumentActionsAvailable) return false;
+        }
+        else if (!directQueueRunning || closing || confirmingClose || picking || documentRequest is not null ||
+                 HasActiveComposition || dragPointer is not null || PinchOwnsViewport)
             return false;
+        if (SaveTarget is not DocumentTarget target) return false;
 
         DocumentFileLocation? current = saveLocation is { } session && session.DocumentId == target.DocumentId
             ? session.Location
@@ -50,6 +55,7 @@ public sealed partial class DocumentEditor
         if (replaceOriginal && editorInfo?.IsDirty != true)
             return true;
 
+        bool wasBusy = editorBusy;
         editorBusy = true;
         RefreshButtons();
         try
@@ -130,7 +136,7 @@ public sealed partial class DocumentEditor
         }
         finally
         {
-            editorBusy = false;
+            editorBusy = wasBusy;
             RefreshButtons();
         }
     }
