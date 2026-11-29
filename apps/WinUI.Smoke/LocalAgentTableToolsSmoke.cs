@@ -1,0 +1,132 @@
+using System.IO.Compression;
+using System.Text.Json;
+using System.Xml.Linq;
+using Rhwp.WinUI;
+
+internal static partial class LocalAgentSmoke
+{
+    public static async Task CheckTableToolsAsync()
+    {
+        var worker = new NativeWorkerDispatcher();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var token = timeout.Token;
+        try
+        {
+            PageInfo page = await worker.NewAsync(token);
+            async Task<LocalAgentReview> Observe()
+            {
+                var context = await worker.ReadAgentWritingContextAsync(page, null, token);
+                return new LocalAgentReview(context) { ReadDocument = (_, tool, source, args, ct) =>
+                    tool.Read!(worker, page, source, args, ct) };
+            }
+            async Task<LocalAgentEdit> Submit(LocalAgentReview review, string name, object arguments)
+            {
+                var context = review.Context;
+                var args = JsonSerializer.SerializeToElement(arguments).EnumerateObject()
+                    .ToDictionary(p => p.Name, p => p.Value.Clone());
+                args.Add("expectedSha256", JsonSerializer.SerializeToElement(context.ComputeHash()));
+                string Rpc(int id, string method, object parameters) =>
+                    JsonSerializer.Serialize(new { jsonrpc = "2.0", id, method, @params = parameters });
+                string requests = string.Join("\n", Rpc(1,"initialize",new { }), Rpc(2,"tools/list",new { }),
+                    Rpc(3,"tools/call",new { name = "read_context", arguments = new { } }),
+                    Rpc(4,"tools/call",new { name, arguments = args }));
+                using var output = new StringWriter();
+                int count = review.Edits.Length;
+                await LocalAgentMcpServer.RunAsync(new StringReader(requests + "\n"), output, review, token);
+                var replies = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+                Assert(replies[1].GetProperty("result").GetProperty("tools").EnumerateArray()
+                    .Any(t => t.GetProperty("name").GetString() == name), "MCP advertises the table tool");
+                if (review.Edits.Length != count + 1)
+                    throw new InvalidDataException("Table MCP did not queue the proposal: " + replies.Last());
+                var entry = review.Edits.Last();
+                Assert(entry.Status == LocalAgentEditStatus.Pending && entry.Proposal.ContextSha256 == context.ComputeHash(),
+                    "observed table proposal is pending approval");
+                return entry;
+            }
+            async Task Approve(LocalAgentReview review, LocalAgentEdit entry)
+            {
+                var context = review.Context;
+                Assert(review.Begin(entry) && LocalAgentReview.TryResolve(entry, context, out _), "approval starts this exact table edit");
+                LocalAgentReview.TryResolve(entry, context, out var proposal);
+                var change = await proposal.Operation!.ApplyAsync(worker, page, context, context.RangeFor(proposal)!, token);
+                Assert(change.Outcome.HistoryChanged, "approved table operation produced an undo entry");
+                page = page with { Target = change.Target };
+                review.Finish(entry, LocalAgentEditStatus.Applied, await worker.ReadAgentWritingContextAsync(page, null, token));
+            }
+            async Task Apply(string name, object input)
+            {
+                var review = await Observe();
+                await Approve(review, await Submit(review, name, input));
+            }
+            async Task Undo()
+            {
+                page = page with { Target = (await worker.UndoAsync(page.Target, token)).Target };
+            }
+            async Task<XElement[]> Cells()
+            {
+                var saved = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
+                try
+                {
+                    using var zip = new ZipArchive(new MemoryStream(saved.Bytes));
+                    using var xml = zip.GetEntry("Contents/section0.xml")!.Open();
+                    return XDocument.Load(xml).Descendants().Where(n => n.Name.LocalName == "tc").ToArray();
+                }
+                finally { await worker.CancelSaveAsync(saved); }
+            }
+            static string[] Texts(XElement[] grid) => grid.Select(cell => string.Concat(
+                cell.Descendants().Where(n => n.Name.LocalName == "t").Select(n => n.Value))).ToArray();
+            static int Dim(XElement cell, string attribute) => (int)cell.Elements().Single(n => n.Name.LocalName == "cellSz").Attribute(attribute)!;
+            string[] original = ["기준", "날짜", "연구", "수요일"];
+            var table = new { position = "end", columns = 2, cells = original };
+            var firstReview = await Observe();
+            var declined = await Submit(firstReview, "insert_table", table);
+            firstReview.Finish(declined, LocalAgentEditStatus.Rejected);
+            Assert((await Cells()).Length == 0, "rejecting the proposal leaves the document empty");
+
+            await Apply("insert_table", table);
+            Assert(Texts(await Cells()).SequenceEqual(original), "approved insertion saves all four cells");
+            await Undo();
+            Assert((await Cells()).Length == 0, "one undo removes the entire insertion");
+            await Apply("insert_table", table);
+            var batch = await Observe();
+            var firstCell = await Submit(batch, "set_cell_text", new { find = "기준", row = 2, column = 2, text = "목요일🍊" });
+            var otherCell = await Submit(batch, "set_cell_text", new { find = "기준", row = 2, column = 1, text = "실험" });
+            Assert(firstCell.Proposal.TargetId != otherCell.Proposal.TargetId &&
+                firstCell.Proposal.Operation!.DisplayBefore("") == "수요일" && otherCell.Proposal.Operation!.DisplayBefore("") == "연구",
+                "same-heading proposals review the actual original text of distinct destination cells");
+            await Approve(batch, firstCell);
+            await Approve(batch, otherCell);
+            Assert(Texts(await Cells()).SequenceEqual(["기준", "날짜", "실험", "목요일🍊"]), "both independent table proposals apply");
+            await Undo();
+            Assert(Texts(await Cells()).SequenceEqual(["기준", "날짜", "연구", "목요일🍊"]), "one undo reverts only the last proposal");
+            await Undo();
+            Assert(Texts(await Cells()).SequenceEqual(original), "undo restores the original addressed text");
+
+            var before = await Cells();
+            await Apply("set_cell_size", new { find = "기준", columnWidthMm = 25.4, rowHeightMm = 12.7 });
+            var after = await Cells();
+            Assert(Enumerable.Range(0, 4).All(i => Dim(after[i], "width") == (i % 2 == 0 ? 7200 : Dim(before[i], "width")) &&
+                Dim(after[i], "height") == (i / 2 == 0 ? 3600 : Dim(before[i], "height"))), "width and height apply to their grid axes");
+            await Undo();
+            await Apply("format_cell", new { find = "기준", scope = "column", backgroundColor = "#123456", verticalAlign = "bottom" });
+            after = await Cells();
+            string? Fill(XElement cell) => (string?)cell.Attribute("borderFillIDRef");
+            Assert(Fill(after[0]) == Fill(after[2]) && Fill(after[0]) != Fill(after[1]) &&
+                (string?)after[2].Descendants().First(n => n.Name.LocalName == "subList").Attribute("vertAlign") == "BOTTOM",
+                "column fill and alignment are saved together");
+            await Undo();
+            await Apply("set_table_border", new { find = "기준", scope = "row", style = "double", thicknessMm = 0.5, color = "#a04080" });
+            after = await Cells();
+            Assert(Fill(after[0]) == Fill(after[1]) && Fill(after[1]) != Fill(after[2]), "row borders affect only the addressed row");
+            await Undo();
+            await Apply("edit_table", new { find = "기준", action = "merge_down" });
+            after = await Cells();
+            Assert(after.Length == 3 && (int)after[0].Elements().Single(n => n.Name.LocalName == "cellSpan").Attribute("rowSpan")! == 2,
+                "approved vertical merge is saved");
+            await Undo();
+            Assert(Texts(await Cells()).SequenceEqual(original), "one undo restores both merged cells");
+        }
+        finally { await worker.CloseAsync(); }
+    }
+}
