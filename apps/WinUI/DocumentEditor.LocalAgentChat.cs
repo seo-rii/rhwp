@@ -290,13 +290,14 @@ public sealed partial class DocumentEditor
                 content.Children.Add(previewHint);
                 var diff = new StackPanel { Spacing = 4 };
                 diff.Children.Add(ChatText("현재", 12));
-                diff.Children.Add(ChatText(entry.Before.Length == 0 ? "(비어 있음)" : entry.Before, selectable: true));
+                string before = entry.Proposal.Operation?.DisplayBefore(entry.Before) ?? entry.Before;
+                diff.Children.Add(ChatText(before.Length == 0 ? "(비어 있음)" : before, selectable: true));
                 var proposed = ChatText(entry.Proposal.Operation?.Label ?? "제안 문구", 12);
                 proposed.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
                 diff.Children.Add(new Border { Child = proposed, BorderThickness = new(3, 0, 0, 0),
                     Padding = new(6, 0, 0, 0), BorderBrush = (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"] });
                 diff.Children.Add(ChatText(entry.Proposal.Replacement.Length == 0 ? "(비우기)" : entry.Proposal.Replacement, selectable: true));
-                if (entry.Before.Length + entry.Proposal.Replacement.Length > 480)
+                if (before.Length + entry.Proposal.Replacement.Length > 480)
                     content.Children.Add(new Expander { Header = "변경 내용 보기", Content = diff,
                         HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
                 else content.Children.Add(diff);
@@ -459,6 +460,6 @@ public sealed partial class DocumentEditor
 
         TextPosition? caret = editorInfo is { Editing: true, Selection: { } range } info && info.Target == current.Target &&
             SamePosition(range.Anchor, range.Focus) ? range.Focus : null;
-        return LocalAgentContext.FromPage(current, await worker.GetAgentPageAsync(current, cancellation), caret);
+        return await worker.ReadAgentWritingContextAsync(current, caret, cancellation);
     }
 }

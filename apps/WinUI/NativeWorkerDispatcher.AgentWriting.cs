@@ -1,0 +1,75 @@
+using System.Text.Json;
+
+namespace Rhwp.WinUI;
+
+internal sealed partial class NativeWorkerDispatcher
+{
+    internal async Task<LocalAgentContext> ReadAgentWritingContextAsync(PageInfo page, TextPosition? caret,
+        CancellationToken cancellation)
+    {
+        LocalAgentContext context = LocalAgentContext.FromPage(page, await GetAgentPageAsync(page, cancellation), caret);
+        var features = await Dispatch(_ =>
+        {
+            using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+            bool Has(string name) => HasCapability(report.RootElement, name);
+            return (Inspect: Has("agentDocumentInspection"), Tables: Has("addressedTableEdits"), Delete: Has("deleteBodyParagraph"),
+                ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
+        }, cancellation);
+        context = context with { AddressedTableEdits = features.Tables, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll };
+        if (features.Inspect)
+        {
+            var info = await AgentInspectAsync(page.Target, new { kind = "info" }, cancellation);
+            TextPosition? ReadEnd(string name) => info.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Object
+                ? Read<TextPosition>(value) : null;
+            return context with { FirstBody = ReadEnd("firstBody"), LastBody = ReadEnd("lastBody") };
+        }
+        // This complete one-page snapshot proves both document boundaries, even with an older DLL.
+        if (!context.Truncated && page.PageCount == 1 && context.Targets is
+            [{ Range: { Anchor: { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 } start,
+                        Focus: { Section: 0, Paragraph: 0, CellPath.Length: 0 } end } }])
+            return context with { FirstBody = start, LastBody = end };
+        return context;
+    }
+
+    internal Task<bool> SupportsAgentExplicitPasteAsync(CancellationToken token) => AgentCapabilityAsync("pasteTextRange", token);
+
+    internal async Task EnsureAgentEditorAsync(PageInfo page, TextSelection range, CancellationToken token)
+    {
+        var info = await GetDocumentInfoAsync(page.Target, token);
+        if (info.FontGeneration != page.FontGeneration || info.CompositionId is not null)
+            throw new InvalidOperationException("쪽 배치 또는 입력 상태가 바뀌었습니다. 다시 읽어 주세요.");
+        if (!info.Editing) await BeginEditAsync(page.Target, range, token);
+    }
+
+    internal async Task<EditResult> DeleteAgentParagraphAsync(PageInfo page, TextSelection range, CancellationToken token)
+    {
+        await EnsureAgentEditorAsync(page, range, token);
+        return await Dispatch(t => AdoptEditOutcome(page.Target, SubmitEditCommand(page.Target,
+            new { command = "deleteBodyParagraph", selection = range }, t)), token);
+    }
+
+    private Task<bool> AgentCapabilityAsync(string name, CancellationToken cancellation) => Dispatch(_ =>
+    {
+        using var capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
+        return HasCapability(capabilities.RootElement, name);
+    }, cancellation);
+
+    internal async Task<EditResult> WriteAgentTextAsync(PageInfo page, TextSelection range, string text,
+        CancellationToken token)
+    {
+        var info = await GetDocumentInfoAsync(page.Target, token);
+        if (info.FontGeneration != page.FontGeneration || info.CompositionId is not null)
+            throw new InvalidOperationException("쪽 배치 또는 입력 상태가 바뀌었습니다. 다시 읽어 주세요.");
+        bool multiline = text.Contains('\n');
+        bool explicitPaste = multiline && await AgentCapabilityAsync("pasteTextRange", token);
+        if (multiline && !explicitPaste && info.Editing && (info.Selection is not { } selected ||
+            !Same(selected.Anchor, range.Anchor) || !Same(selected.Focus, range.Focus)))
+            throw new NotSupportedException("현재 커서 밖의 여러 문단을 편집하려면 네이티브 라이브러리를 업데이트하세요.");
+        if (!info.Editing) await BeginEditAsync(page.Target, range, token);
+        if (multiline && !explicitPaste) return await PasteTextAsync(page.Target, text, token);
+        return await ApplyEdit(page.Target, new { op = multiline ? "pasteTextRange" : "replaceRange",
+            target = page.Target, selection = range, text }, token);
+
+        static bool Same(TextPosition a, TextPosition b) => LocalAgentDocumentTools.SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset;
+    }
+}

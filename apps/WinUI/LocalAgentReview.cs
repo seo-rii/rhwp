@@ -5,9 +5,10 @@ internal enum LocalAgentEditStatus { Pending, Applying, Applied, Rejected, Stale
 internal sealed record LocalAgentEdit(int Id, LocalAgentContext Original, LocalAgentProposal Proposal)
 {
     internal LocalAgentEditStatus Status { get; set; }
-    internal LocalAgentPageTarget? Address => Original.Targets?.FirstOrDefault(t => t.Id == Proposal.TargetId);
+    internal LocalAgentPageTarget? Address => Original.TargetFor(Proposal.TargetId);
     internal string Before => Address is { } target ? Original.TextAt(target) : Original.Text;
-    internal string Location => Address is { } target ? $"{Original.PageNumber}쪽 · {target.Location}" : "선택한 텍스트";
+    internal string Location => Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget
+        ? Address!.Location : Address is { } target ? $"{Original.PageNumber}쪽 · {target.Location}" : "선택한 텍스트";
 }
 
 // One user turn owns the document snapshots it has actually exposed through read_context.
@@ -87,6 +88,8 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
             latest.Source?.DocumentId != edit.Original.Source?.DocumentId ||
             latest.FontGeneration != edit.Original.FontGeneration || latest.PageNumber != edit.Original.PageNumber)
             return false;
+        if (edit.Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget)
+            return edit.Proposal.Operation is not null && latest.Source == edit.Original.Source && latest.Accepts(proposal);
         var target = latest.Targets?.FirstOrDefault(t => t.Range is { } range &&
             SamePosition(range.Anchor, oldRange.Anchor) && SamePosition(range.Focus, oldRange.Focus));
         if (target is null || latest.TextAt(target) != edit.Before)

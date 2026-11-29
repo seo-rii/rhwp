@@ -210,6 +210,15 @@ internal static class LocalAgentMcpServer
                     var proposal = extra.Propose(source, args);
                     if (proposal.Operation is null || proposal.ContextSha256 != digest)
                         throw new InvalidDataException("The typed proposal did not match the captured document.");
+                    if (proposal.Operation.Prepare is { } prepare)
+                    {
+                        if (review.ReadDocument is null || !review.IsCurrent(source))
+                            throw new InvalidOperationException("Read the current native document before proposing this change.");
+                        proposal = (LocalAgentProposal)await review.ReadDocument(review, extra with { Read = prepare },
+                            source, args, token).ConfigureAwait(false);
+                        if (proposal.Operation?.Prepare is not null || proposal.Operation is null || proposal.ContextSha256 != digest)
+                            throw new InvalidDataException("The edit preview did not match the observed document.");
+                    }
                     var entry = review.Propose(proposal);
                     return TextResult(JsonSerializer.Serialize(new { id = entry.Id, status = entry.Status.ToString().ToLowerInvariant() }));
                 }

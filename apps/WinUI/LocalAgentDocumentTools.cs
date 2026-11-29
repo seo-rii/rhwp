@@ -12,7 +12,10 @@ internal abstract record LocalAgentOperation(string Label)
     // Only a command whose complete precondition is the same addressed text may
     // opt into the existing independent-cell rebase after another accepted edit.
     internal virtual bool CanRebase => false;
+    internal virtual string DisplayBefore(string original) => original;
     internal virtual TextSelection PreviewRange(TextSelection target) => target;
+    internal virtual IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) => [PreviewRange(target)];
+    internal virtual Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Prepare => null;
     internal abstract Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page,
         LocalAgentContext context, TextSelection range, CancellationToken token);
 }

@@ -1,0 +1,183 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Rhwp.WinUI;
+
+internal sealed record AgentWritingOperation(string Title, TextSelection At, string Text, string Before) : LocalAgentOperation(Title)
+{
+    internal override TextSelection PreviewRange(TextSelection target) => At;
+    internal override string DisplayBefore(string original) => Before;
+    internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page,
+        LocalAgentContext context, TextSelection range, CancellationToken token) => worker.WriteAgentTextAsync(page, At, Text, token);
+}
+
+internal sealed record AgentDeleteParagraph : LocalAgentOperation
+{
+    internal AgentDeleteParagraph() : base("문단 삭제 (개체가 있으면 글만 지움)") { }
+    internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+        TextSelection range, CancellationToken token) => worker.DeleteAgentParagraphAsync(page, range, token);
+}
+
+internal sealed record AgentReplaceAll(string Find, string Replacement, bool CaseSensitive, DocumentSearchResult? Search)
+    : LocalAgentOperation(Search is null ? "모두 바꾸기" : $"문서 전체에서 {Search.Matches.Length}곳 바꾸기")
+{
+    internal override string DisplayBefore(string original) => Find;
+    internal override IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) =>
+        Search?.Matches.Select(m => m.Selection).ToArray() ?? [];
+    internal override Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Prepare =>
+        Search is null ? PlanAsync : null;
+
+    private async Task<object> PlanAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+        JsonElement args, CancellationToken token)
+    {
+        var found = await worker.SearchAsync(page.Target, Find, CaseSensitive, token);
+        if (found.Truncated || found.OmittedContent || found.Matches.Length == 0 || found.Matches.Any(m => !m.Editable))
+            throw new InvalidDataException("The native editor must be able to verify every match. Narrow the query or use replace_text on one place.");
+        return new LocalAgentProposal(context.ComputeHash(), Replacement, LocalAgentContext.StartTarget)
+            { Operation = new AgentReplaceAll(Find, Replacement, CaseSensitive, found) };
+    }
+
+    internal override async Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+        TextSelection range, CancellationToken token)
+    {
+        if (Search?.Target != page.Target) throw new InvalidOperationException("다시 검색해 주세요.");
+        await worker.EnsureAgentEditorAsync(page, Search.Matches[0].Selection, token);
+        var result = await worker.ReplaceAllMatchesAsync(page.Target, Find, CaseSensitive, Replacement, token);
+        return result.Edit;
+    }
+}
+
+internal static partial class LocalAgentDocumentTools
+{
+    static partial void AddBodyTools(List<LocalAgentMcpTool> tools)
+    {
+        var id = new { type = "string", description = "Editable id from read_context; omit to use the observed caret or selection." };
+        var offset = new { type = "integer", minimum = 0, description = "Unicode scalar offset within that target." };
+        var text = new { type = "string", maxLength = LocalAgentCli.MaxSelectionLength };
+        var occurrence = new { type = "integer", minimum = 1 };
+        var at = new { type = "string", @enum = new[] { "start", "end", "after" } };
+        bool Writable(LocalAgentContext c) => c.CanPropose;
+        tools.Add(new("insert_text", "Type text at the active caret (including a blank document), replace the selected text, or insert at an explicit target and scalar offset. Newlines create body paragraphs.",
+            WriteSchema(new { text, targetId = id, offset }, "text"), Writable, (c, a) => Insert(c, a, split: false)));
+        tools.Add(new("split_paragraph", "Split the current body paragraph at the observed caret or target offset. One approval and one undo.",
+            WriteSchema(new { targetId = id, offset }), Writable, (c, a) => Insert(c, a, split: true)));
+        tools.Add(new("replace_text", "Replace an exact observed match in body or cell text, preserving surrounding content. Supply occurrence when several matches exist. Empty replacement deletes the match.",
+            WriteSchema(new { find = text, replace = text, occurrence, targetId = id }, "find", "replace"), Writable, (c, a) =>
+            {
+                string find = String(a, "find"), next = BodyText(String(a, "replace"), multiline: false);
+                if (next == find) throw new InvalidDataException("The replacement is identical.");
+                var target = ResolveTextTarget(c, a, find, a.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
+                return Proposal(c, target.Id, "텍스트 바꾸기", target.Match, next, find);
+            }));
+        tools.Add(new("delete_paragraph", "Delete the whole observed body paragraph. Paragraphs holding document controls retain them and clear editable text. The final paragraph of a section is protected.",
+            WriteSchema(new { find = text, occurrence, targetId = id }, "find"), c => c.Scope == "page" && c.CanDeleteBodyParagraph,
+            (c, a) =>
+            {
+                var target = ResolveTextTarget(c, a, String(a, "find"), a.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
+                if (target.Range.Anchor.CellPath.Length != 0) throw new InvalidDataException("Choose a body paragraph.");
+                return new(c.ComputeHash(), "", target.Id) { Operation = new AgentDeleteParagraph() };
+            }));
+        tools.Add(new("replace_all", "Find every editable occurrence in the document, including table text; show the verified match count before approving a single undoable edit.",
+            WriteSchema(new { find = text, replace = text, caseSensitive = new { type = "boolean" } }, "find", "replace"),
+            c => c.Scope == "page" && c.FirstBody is not null && c.CanReplaceAll, (c, a) =>
+            {
+                string find = BodyText(String(a, "find"), false), replacement = BodyText(String(a, "replace"), false);
+                if (find.Length == 0 || find == replacement || Encoding.UTF8.GetByteCount(find) > NativeWorkerDispatcher.MaxSearchQueryBytes)
+                    throw new InvalidDataException("Supply a distinct searchable term and replacement.");
+                bool exact = !a.TryGetProperty("caseSensitive", out var flag) || flag.GetBoolean();
+                if (!exact && string.Equals(find, replacement, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Use a case-sensitive search to change only letter case.");
+                return new(c.ComputeHash(), replacement, LocalAgentContext.StartTarget) { Operation = new AgentReplaceAll(find, replacement, exact, null) };
+            }));
+        tools.Add(new("insert_paragraphs", "Insert body paragraphs at the document start or end or after a paragraph found on the observed page. Inherits the adjacent paragraph style. An empty array item makes an empty paragraph.",
+            WriteSchema(new { position = at, after = text, targetId = id, paragraphs = new { type = "array", minItems = 1,
+                maxItems = 128, items = text } }, "position", "paragraphs"), c => c.Scope == "page" && c.CanPropose, InsertParagraphs));
+    }
+
+    private static LocalAgentProposal Insert(LocalAgentContext context, JsonElement args, bool split)
+    {
+        var target = ResolveTextTarget(context, args);
+        string text = split ? "\n" : BodyText(String(args, "text"), multiline: true);
+        TextSelection range;
+        string before = "";
+        if (args.TryGetProperty("offset", out var relative))
+        {
+            if (!SameTextLeaf(target.Range.Anchor, target.Range.Focus)) throw new InvalidDataException("Offset requires a single paragraph.");
+            uint offset = relative.GetUInt32();
+            if (offset > target.Text.EnumerateRunes().Count()) throw new InvalidDataException("Offset exceeds the observed paragraph.");
+            var p = target.Range.Anchor with { ScalarOffset = checked(Math.Min(target.Range.Anchor.ScalarOffset, target.Range.Focus.ScalarOffset) + offset) };
+            range = new(p, p);
+        }
+        else if (context.Scope == "selection")
+        {
+            range = target.Range;
+            before = target.Text;
+        }
+        else
+        {
+            var p = context.Caret is { } caret && ContainsCaret(target.Range, caret) ? caret : target.Range.Focus;
+            range = new(p, p);
+        }
+        if (text.Length == 0 || text == before)
+            throw new InvalidDataException("Supply text that changes the observed content.");
+        return Proposal(context, target.Id, split ? "문단 나누기" : "글 입력", range, text, before);
+    }
+
+    private static LocalAgentProposal InsertParagraphs(LocalAgentContext context, JsonElement args)
+    {
+        if (args.GetProperty("paragraphs") is not { ValueKind: JsonValueKind.Array } list || list.GetArrayLength() is < 1 or > 128)
+            throw new InvalidDataException("Supply 1 to 128 body paragraphs.");
+        string content = string.Join('\n', list.EnumerateArray().Select(item =>
+            BodyText(item.GetString() ?? throw new InvalidDataException("Each paragraph must be text."), multiline: false)));
+        string placement = String(args, "position");
+        string? id;
+        TextPosition point;
+        if (placement == "after")
+        {
+            string? find = args.TryGetProperty("after", out var after) ? after.GetString() : null;
+            if (find is null && !args.TryGetProperty("targetId", out _)) throw new InvalidDataException("Supply after text or a targetId.");
+            var target = ResolveTextTarget(context, args, find);
+            id = target.Id;
+            point = target.Range.Focus;
+            content = "\n" + content;
+        }
+        else
+        {
+            if (args.TryGetProperty("after", out _) || args.TryGetProperty("targetId", out _))
+                throw new InvalidDataException("after and targetId apply only to position after.");
+            (id, point) = placement switch
+            {
+                "start" when context.FirstBody is { } first => (LocalAgentContext.StartTarget, first),
+                "end" when context.LastBody is { } last => (LocalAgentContext.EndTarget, last),
+                "start" or "end" => throw new NotSupportedException("This library could not verify the document boundary. Use a visible paragraph or update the native library."),
+                _ => throw new InvalidDataException("Use position start, end or after."),
+            };
+            bool soleEmpty = context.FirstBody is { } begin && context.LastBody is { } end && SameTextLeaf(begin, end) && end.ScalarOffset == 0;
+            // At the end an already empty trailing paragraph can be filled directly.
+            if (placement == "start" && !soleEmpty) content += "\n";
+            if (placement == "end" && point.ScalarOffset > 0) content = "\n" + content;
+            if (content.Length == 0) content = "\n";
+        }
+        return Proposal(context, id, "새 문단 추가", new(point, point), content, "");
+    }
+
+    private static LocalAgentProposal Proposal(LocalAgentContext c, string? id, string title, TextSelection range, string text, string before)
+    {
+        if (text.Length > LocalAgentCli.MaxSelectionLength || text.Count(ch => ch == '\n') >= 256)
+            throw new InvalidDataException("The proposed text exceeds the document tool limit.");
+        if (text.Contains('\n') && (range.Anchor.CellPath.Length != 0 || range.Focus.CellPath.Length != 0))
+            throw new InvalidDataException("Multiple paragraphs require a body position. A table cell supports single-line text edits.");
+        return new(c.ComputeHash(), text, id) { Operation = new AgentWritingOperation(title, range, text, before) };
+    }
+
+    private static string BodyText(string value, bool multiline)
+    {
+        string text = value.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        if (text.Length > LocalAgentCli.MaxSelectionLength || text.Any(ch => char.IsControl(ch) && !(multiline && ch == '\n')))
+            throw new InvalidDataException("Text contains unsupported control characters or exceeds the length limit.");
+        return text;
+    }
+
+    private static string String(JsonElement args, string name) => args.GetProperty(name).GetString()
+        ?? throw new InvalidDataException($"Supply {name} as text.");
+}
