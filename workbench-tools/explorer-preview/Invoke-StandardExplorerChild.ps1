@@ -37,6 +37,7 @@ function Confirm-ManagedPreviewActivation {
     $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\CLSID\$($cls.ToString('B'))\InprocServer32")
     if (!$k) {throw 'The interactive application did not register its preview DLL in this HKCU.'}
     try {$global:RhwpStandardPreviewContext.registeredServer=$k.GetValue('')} finally {$k.Dispose()}
+    $global:RhwpStandardPreviewContext.registeredSha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $global:RhwpStandardPreviewContext.registeredServer).Hash
     $obj=$null
     try {
         $obj=[Activator]::CreateInstance([type]::GetTypeFromCLSID($cls,$true))
@@ -98,6 +99,51 @@ function Invoke-DesktopPreview([string]$hwp,[string]$hwpx,[string]$server) {
         } finally {Save-Token $global:RhwpStandardPreviewContext}
     }
 }
+function Confirm-PreviewPixels($result,[string]$registeredServer,[string]$registeredSha256,[int]$clientPid) {
+    $mode=$result.comCaptureMode
+    $direct=$mode -ceq 'prevhost client pixels'
+    $witnessed=$mode -ceq 'prevhost witnessed pixels compared with registered in-process pages'
+    $partial=$mode -ceq 'prevhost lifecycle; registered in-process client pixels'
+    if ((!$direct -and !$witnessed -and !$partial) -or $registeredSha256 -notmatch '^[0-9a-fA-F]{64}$' -or
+        $result.server.path -ine $registeredServer -or $result.server.sha256 -ine $registeredSha256) {
+        throw 'Capture mode or registered native DLL path/SHA-256 does not match the packaged probe.'
+    }
+    if (@($result.com).Count -ne 2 -or (!$direct -and @($result.inProcessFrames).Count -ne 2)) {
+        throw 'Both HWP and HWPX pixel receipts are required.'
+    }
+    $observedWitness=$false;$missingRemote=$false
+    foreach ($extension in @('.hwp','.hwpx')) {
+        $remote=@($result.com | Where-Object {$_.Extension -eq $extension})
+        if ($remote.Count -ne 1 -or (!$partial -and !$remote[0].Passed)) {throw "Incomplete Prevhost evidence for $extension."}
+        if (!$direct) {
+            $local=@($result.inProcessFrames | Where-Object {$_.Extension -eq $extension})
+            if ($local.Count -ne 1 -or !$local[0].Passed -or !$local[0].LifecyclePassed -or !$local[0].WindowDestroyed -or
+                !$local[0].PreviewWindow -or $local[0].ServerPid -ne $clientPid -or $local[0].LoadedServerPath -ine $registeredServer) {
+                throw "The registered in-process handler did not supply both verified frames for $extension."
+            }
+        }
+        foreach ($size in @('Initial','Resized')) {
+            $frame=$remote[0].$size
+            if (!$direct) {
+                $reference=$local[0].$size
+                if (!$reference.ShowsPage -or $reference.Window -ne $local[0].PreviewWindow) {throw "Missing registered handler pixels for $extension $size."}
+            }
+            if (!$frame -and $partial) {$missingRemote=$true;continue}
+            if (!$frame.ShowsPage -or $frame.Window -ne $remote[0].PreviewWindow) {throw "Missing Prevhost page pixels for $extension $size."}
+            if ($frame.Source -like '*witnessed*') {$observedWitness=$true}
+            if (!$direct) {
+                $expected=$frame.SimilarityToRegisteredPage;$other=$frame.SimilarityToOtherRegisteredPage
+                if ($null -eq $expected -or $null -eq $other -or [double]::IsNaN($expected) -or [double]::IsNaN($other) -or
+                    [double]::IsInfinity($expected) -or [double]::IsInfinity($other) -or $expected -lt 0.94 -or $expected -le $other) {
+                    throw "Prevhost pixels do not match the registered $extension more closely than the other document at $size."
+                }
+            }
+        }
+    }
+    if (($witnessed -and !$observedWitness) -or ($direct -and $observedWitness) -or ($partial -and !$missingRemote)) {
+        throw 'The recorded capture source does not match the observed frames.'
+    }
+}
 try {
     if ($job.mode -eq 'disposableStandard') {
         # CodeDom and .NET bundle extraction must use the new user's own loaded profile.
@@ -156,20 +202,11 @@ try {
         $global:RhwpStandardPreviewContext.clrActivation -ne '0x00000000') {throw 'The original registration, COM, or restoration evidence is incomplete.'}
     $global:RhwpStandardPreviewContext.phase='surrogate'
     $global:RhwpStandardPreviewContext.surrogates=@()
-    $fallback=$result.comCaptureMode -eq 'prevhost lifecycle; registered in-process client pixels'
-    if ($fallback -and @($result.inProcessFrames).Count -ne 2) {throw 'Both registered in-process pixel receipts are required.'}
+    Confirm-PreviewPixels $result $global:RhwpStandardPreviewContext.registeredServer $global:RhwpStandardPreviewContext.registeredSha256 $PID
     foreach ($item in $result.com) {
         if ($item.Server -ine 'prevhost' -or !$item.LifecyclePassed -or !$item.WindowDestroyed -or !$item.PreviewWindow -or
             !$item.InitialClientSize -or !$item.ResizedClientSize -or
             $item.ServerIntegrity -notmatch '^S-1-16-([0-9]+)$' -or [int]$Matches[1] -gt 8192) {throw 'Missing low/medium-integrity Prevhost window, resize or unload evidence.'}
-        if ($fallback) {
-            $pixels=@($result.inProcessFrames | Where-Object {$_.Extension -eq $item.Extension})
-            if ($pixels.Count -ne 1 -or !$pixels[0].Passed -or !$pixels[0].Initial -or !$pixels[0].Resized -or
-                !$pixels[0].WindowDestroyed -or $pixels[0].ServerPid -ne $PID -or
-                $pixels[0].LoadedServerPath -ine $global:RhwpStandardPreviewContext.registeredServer) {throw 'Missing real pixel evidence from the registered handler in the client process.'}
-        } elseif ($result.comCaptureMode -ne 'prevhost client pixels' -or !$item.Passed -or !$item.Initial -or !$item.Resized) {
-            throw 'Missing real Prevhost pixels at both requested sizes.'
-        }
         $surrogate=$global:RhwpPreviewSurrogates.FactsFor([int]$item.ServerPid)
         if ($surrogate.Name -ine 'prevhost' -or $surrogate.Sid -ne $job.sid -or $surrogate.Session -ne $job.session -or
             $surrogate.Integrity -gt 8192 -or $surrogate.AdminEnabled) {throw 'Preview HWND belongs to a different or privileged surrogate.'}
