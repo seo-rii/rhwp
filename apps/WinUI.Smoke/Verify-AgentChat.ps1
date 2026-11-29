@@ -66,12 +66,13 @@ function Invoke-Chat([string]$id) {
     $invoke = Get-ChatPattern $id ([System.Windows.Automation.InvokePattern]::Pattern)
     $invoke.Invoke()
 }
-function Open-Chat {
+function Open-Chat([switch]$Blank) {
     $window = Wait-Chat 'loaded document and visible AI menu' {
         param($w)
         $menu = Find-ChatElement $w 'LocalAgentMenu'
         $canvas = Find-ChatElement $w 'DocumentCanvas'
         if (!$menu -or $menu.Current.IsOffscreen -or $menu.Current.BoundingRectangle.IsEmpty -or !$canvas) { return $false }
+        if ($Blank) { return $menu.Current.IsEnabled }
         $paragraph = [System.Windows.Automation.PropertyCondition]::new($uia::ClassNameProperty, 'DocumentParagraph')
         return $null -ne $canvas.FindFirst($scope,$paragraph)
     }
@@ -201,6 +202,21 @@ try {
         $t -and (Find-ChatElement $w 'LocalAgentChatProvider').Current.IsEnabled -and
             $t.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'Off'
     }
+    Invoke-Chat 'NewDocument'
+    $window = Open-Chat -Blank
+    Select-Provider 'Codex'
+    Send-Turn 'WRITE_BODY'
+    $window = Wait-Chat 'blank document has a pending structural body proposal' {
+        param($w)
+        (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled
+    }
+    Invoke-Chat 'LocalAgentChatApprove1'
+    $window = Wait-Chat 'approved Korean paragraphs read back from the real document' {
+        param($w)
+        (Read-LatestChatAnswer $w) -ceq '빈 문서에 두 문단 작성 확인' -and
+            (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
+    }
+    $proof.blankBodyWriting = 'new document tab, real provider stdio, explicit approval, both native paragraphs read back'
     $proof.status = 'passed'
 } catch {
     $proof.error = $_.Exception.Message

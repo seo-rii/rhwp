@@ -197,60 +197,9 @@ internal static partial class LocalAgentSmoke
         JsonElement read = await Call("read_context", new { });
         using var doc = JsonDocument.Parse(read.GetProperty("content")[0].GetProperty("text").GetString()!);
         string sha = doc.RootElement.GetProperty("sha256").GetString()!;
-        var editable = doc.RootElement.GetProperty("targets").EnumerateArray().Where(t =>
-            t.GetProperty("editable").GetBoolean() && t.GetProperty("location").GetString()!.Contains("번 표", StringComparison.Ordinal))
-            .OrderBy(t => t.GetProperty("text").GetString()!.Length).Take(2).ToArray();
-        Assert(editable.Length == 2, "there are two distinct editable table cell paragraphs");
-        string target = editable[0].GetProperty("id").GetString()!;
-        string neighbor = editable[1].GetProperty("id").GetString()!;
-        bool automatic = false;
-        bool nextTurn = false;
-        string firstValue = CellText;
-        string secondValue = "이웃 칸 텍스트";
-        if (editorExe is not null)
-        {
-            using var data = JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
-            string instruction = data.RootElement.GetProperty("instruction").GetString()!;
-            nextTurn = instruction == "AUTO_NEXT";
-            automatic = nextTurn || instruction == "AUTO";
-            if (nextTurn)
-            {
-                var history = data.RootElement.GetProperty("history");
-                Assert(history.GetArrayLength() == 1 && history[0].GetProperty("Decisions")
-                    .EnumerateArray().All(d => d.GetProperty("Status").GetString() == "applied"),
-                    "the next model turn remembers the actual decisions for the previous batch");
-            }
-            Assert(automatic || instruction == "REVIEW", "expected the interactive agent fixture instruction");
-            firstValue += instruction;
-            secondValue += instruction;
-        }
-        Assert((await Propose(target, new string('0', 64), firstValue)).GetProperty("isError").GetBoolean() &&
-            (await Propose("unknown", sha, firstValue)).GetProperty("isError").GetBoolean(), "stale and unknown targets rejected");
-        if (editorExe is null)
-            Assert((await Propose("clipped", sha, firstValue)).GetProperty("isError").GetBoolean(), "incomplete targets rejected");
-        Assert(!(await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
-            (await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
-            !(await Propose(neighbor, sha, secondValue)).GetProperty("isError").GetBoolean(), "independent cells queue while a duplicate target is rejected");
-        var check = await Call("review_edits", new { wait = true });
-        using var decisions = JsonDocument.Parse(check.GetProperty("content")[0].GetProperty("text").GetString()!);
-        Assert(decisions.RootElement.EnumerateArray().Select(e => e.GetProperty("status").GetString())
-            .SequenceEqual(new[] { "applied", automatic ? "applied" : "rejected" }), "agent receives both actual decisions before finishing");
-        var freshRead = await Call("read_context", new { });
-        Assert(!freshRead.GetProperty("isError").GetBoolean(), "agent can continue calling tools after review");
-        string finalText = "첫 답변";
-        if (editorExe is not null)
-        {
-            using var fresh = JsonDocument.Parse(freshRead.GetProperty("content")[0].GetProperty("text").GetString()!);
-            string At(int index)
-            {
-                string location = editable[index].GetProperty("location").GetString()!;
-                return fresh.RootElement.GetProperty("targets").EnumerateArray().Single(t =>
-                    t.GetProperty("location").GetString() == location).GetProperty("text").GetString()!;
-            }
-            Assert(At(0) == firstValue && At(1) == (automatic ? secondValue : editable[1].GetProperty("text").GetString()),
-                "subsequent MCP read sees truly applied cells and preserves a rejected cell");
-            finalText = nextTurn ? "다음 요청 자동 승인 두 칸 확인" : automatic ? "자동 승인 두 칸 확인" : "승인 한 칸과 거부 한 칸 확인";
-        }
+        using var turnInput = editorExe is null ? null : JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
+        string? instruction = turnInput?.RootElement.GetProperty("instruction").GetString();
+        string finalText = instruction == "WRITE_BODY" ? await WriteBlankDocument() : await ReviewTableCells();
         child.StandardInput.Close();
         await child.WaitForExitAsync(timeout.Token);
         Assert(child.ExitCode == 0, "MCP child closed cleanly");
@@ -265,6 +214,82 @@ internal static partial class LocalAgentSmoke
             await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = " 답변" } } });
             await Emit(new { type = "assistant", message = new { id = "msg", content = new[] { new { type = "text", text = finalText } } } });
             await Emit(new { type = "result", subtype = "success", result = finalText, is_error = false });
+        }
+
+        async Task<string> WriteBlankDocument()
+        {
+            Assert(doc.RootElement.GetProperty("text").GetString() == "" && allowed.Contains("insert_paragraphs"),
+                "new tab exposes writing on a blank document");
+            string[] lines = ["새 글의 첫 문단", "두 번째 문단 🌱"];
+            var proposed = await Call("insert_paragraphs", new { expectedSha256 = sha, position = "end", paragraphs = lines });
+            Assert(!proposed.GetProperty("isError").GetBoolean(), "GUI submits a structural writing proposal");
+            var decision = await Call("review_edits", new { wait = true });
+            using var items = JsonDocument.Parse(decision.GetProperty("content")[0].GetProperty("text").GetString()!);
+            Assert(items.RootElement.GetArrayLength() == 1 && items.RootElement[0].GetProperty("status").GetString() == "applied",
+                "the GUI approved the writing in this tab");
+            Assert(!(await Call("read_context", new { })).GetProperty("isError").GetBoolean(), "refresh approved revision");
+            var readback = await Call("read_paragraphs", new { section = 0, from = 0, count = 5 });
+            using var data = JsonDocument.Parse(readback.GetProperty("content")[0].GetProperty("text").GetString()!);
+            Assert(data.RootElement.GetProperty("paragraphs").EnumerateArray().Select(p => p.GetProperty("text").GetString()).SequenceEqual(lines),
+                "MCP reads both real Korean paragraphs from the open editor");
+            return "빈 문서에 두 문단 작성 확인";
+        }
+
+        async Task<string> ReviewTableCells()
+        {
+            var editable = doc.RootElement.GetProperty("targets").EnumerateArray().Where(t =>
+                t.GetProperty("editable").GetBoolean() && t.GetProperty("location").GetString()!.Contains("번 표", StringComparison.Ordinal))
+                .OrderBy(t => t.GetProperty("text").GetString()!.Length).Take(2).ToArray();
+            Assert(editable.Length == 2, "there are two distinct editable table cell paragraphs");
+            string target = editable[0].GetProperty("id").GetString()!;
+            string neighbor = editable[1].GetProperty("id").GetString()!;
+            bool automatic = false;
+            bool nextTurn = false;
+            string firstValue = CellText;
+            string secondValue = "이웃 칸 텍스트";
+            if (editorExe is not null)
+            {
+                nextTurn = instruction == "AUTO_NEXT";
+                automatic = nextTurn || instruction == "AUTO";
+                if (nextTurn)
+                {
+                    var history = turnInput!.RootElement.GetProperty("history");
+                    Assert(history.GetArrayLength() == 1 && history[0].GetProperty("Decisions")
+                        .EnumerateArray().All(d => d.GetProperty("Status").GetString() == "applied"),
+                        "the next model turn remembers the actual decisions for the previous batch");
+                }
+                Assert(automatic || instruction == "REVIEW", "expected the interactive agent fixture instruction");
+                firstValue += instruction;
+                secondValue += instruction;
+            }
+            Assert((await Propose(target, new string('0', 64), firstValue)).GetProperty("isError").GetBoolean() &&
+                (await Propose("unknown", sha, firstValue)).GetProperty("isError").GetBoolean(), "stale and unknown targets rejected");
+            if (editorExe is null)
+                Assert((await Propose("clipped", sha, firstValue)).GetProperty("isError").GetBoolean(), "incomplete targets rejected");
+            Assert(!(await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
+                (await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
+                !(await Propose(neighbor, sha, secondValue)).GetProperty("isError").GetBoolean(), "independent cells queue while a duplicate target is rejected");
+            var check = await Call("review_edits", new { wait = true });
+            using var decisions = JsonDocument.Parse(check.GetProperty("content")[0].GetProperty("text").GetString()!);
+            Assert(decisions.RootElement.EnumerateArray().Select(e => e.GetProperty("status").GetString())
+                .SequenceEqual(new[] { "applied", automatic ? "applied" : "rejected" }), "agent receives both actual decisions before finishing");
+            var freshRead = await Call("read_context", new { });
+            Assert(!freshRead.GetProperty("isError").GetBoolean(), "agent can continue calling tools after review");
+            string answer = "첫 답변";
+            if (editorExe is not null)
+            {
+                using var fresh = JsonDocument.Parse(freshRead.GetProperty("content")[0].GetProperty("text").GetString()!);
+                string At(int index)
+                {
+                    string location = editable[index].GetProperty("location").GetString()!;
+                    return fresh.RootElement.GetProperty("targets").EnumerateArray().Single(t =>
+                        t.GetProperty("location").GetString() == location).GetProperty("text").GetString()!;
+                }
+                Assert(At(0) == firstValue && At(1) == (automatic ? secondValue : editable[1].GetProperty("text").GetString()),
+                    "subsequent MCP read sees truly applied cells and preserves a rejected cell");
+                answer = nextTurn ? "다음 요청 자동 승인 두 칸 확인" : automatic ? "자동 승인 두 칸 확인" : "승인 한 칸과 거부 한 칸 확인";
+            }
+            return answer;
         }
 
         static async Task Emit(object value)
