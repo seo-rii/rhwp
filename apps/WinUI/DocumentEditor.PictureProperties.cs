@@ -64,7 +64,7 @@ public sealed partial class DocumentEditor
         if (pictureResizeDrag is { } drag)
         {
             if (ReferenceEquals(drag.Picture, current) && drag.Zoom == zoom &&
-                Canvas.GetLeft(drag.Outline) == left && Canvas.GetTop(drag.Outline) == top)
+                drag.Origin.X == left && drag.Origin.Y == top)
                 return;
             CancelPictureResize();
         }
@@ -81,7 +81,7 @@ public sealed partial class DocumentEditor
         Canvas.SetLeft(outline, left);
         Canvas.SetTop(outline, top);
         PictureObjectOverlay.Children.Add(outline);
-        if (current.Picture.CanResize && current.Picture.Properties is { Width: > 0, Height: > 0 })
+        if (current.Picture.Properties is { Width: > 0, Height: > 0, Locked: false })
             AddPictureResizeGrips(current, outline);
     }
 
@@ -141,16 +141,8 @@ public sealed partial class DocumentEditor
     private async Task ApplyPictureSizeAsync(PictureContext context, PageInfo current, PictureChange size)
     {
         CancellationToken token = CancellationToken.None;
-        if (editorInfo is not { Editing: true } info || info.Target != current.Target)
-        {
-            NativePageSetup setup = await worker.GetPageSetupAsync(context.Page, token);
-            if (setup.StartPosition is not { } start)
-            {
-                StatusText.Text = "그림 속성을 적용할 수 있는 본문 위치를 찾지 못했습니다.";
-                return;
-            }
-            editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
-        }
+        if (!await EnsurePictureEditSessionAsync(context, current, token))
+            return;
 
         EditResult edit = size.Placement is not null || size.CaptionText is not null
             ? await worker.UpdatePictureObjectAsync(current.Target, context.Picture.Address,
@@ -166,6 +158,22 @@ public sealed partial class DocumentEditor
                 SelectPictureObject(new PictureContext(sheet, resized));
         }
         StatusText.Text = edit.Outcome.DocumentChanged ? "그림 속성을 변경했습니다." : "그림 속성이 변경되지 않았습니다.";
+    }
+
+    private async Task<bool> EnsurePictureEditSessionAsync(PictureContext context, PageInfo current, CancellationToken token)
+    {
+        if (editorInfo is not { Editing: true } info || info.Target != current.Target)
+        {
+            NativePageSetup setup = await worker.GetPageSetupAsync(context.Page, token);
+            if (setup.StartPosition is not { } start)
+            {
+                StatusText.Text = "그림 속성을 적용할 수 있는 본문 위치를 찾지 못했습니다.";
+                return false;
+            }
+            editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
+        }
+
+        return true;
     }
 
     private async Task<PictureChange?> ReadPictureSizeAsync(PictureContext context, uint limit)
