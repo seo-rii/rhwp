@@ -93,6 +93,7 @@ public sealed partial class DocumentEditor
 
     private void ScheduleCommittedRecovery()
     {
+        ScheduleOriginalAutoSave();
         if (editorInfo is not { IsDirty: true } info || checkpointTarget == info.Target ||
             (!preferences.RecoveryEnabled && !preferences.IdleSaveEnabled))
             return;

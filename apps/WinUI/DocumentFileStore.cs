@@ -62,15 +62,17 @@ internal static class DocumentFileStore
     /// Cancellation is accepted before the filesystem publication step.
     /// </summary>
     public static Task<DocumentFileReceipt> PublishAsync(string path, ReadOnlyMemory<byte> bytes,
-        DocumentFileFingerprint? expectedDestination, CancellationToken cancellationToken = default)
+        DocumentFileFingerprint? expectedDestination, CancellationToken cancellationToken = default,
+        bool keepPreviousVersion = false)
     {
         var destination = FullFilePath(path);
         return Task.Run(() => PublishCoreAsync(destination, bytes, expectedDestination,
-            cancellationToken), cancellationToken);
+            cancellationToken, keepPreviousVersion), cancellationToken);
     }
 
     private static async Task<DocumentFileReceipt> PublishCoreAsync(string destination,
-        ReadOnlyMemory<byte> bytes, DocumentFileFingerprint? expected, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte> bytes, DocumentFileFingerprint? expected, CancellationToken cancellationToken,
+        bool keepPreviousVersion)
     {
         await RequireExpectedAsync(destination, expected, cancellationToken).ConfigureAwait(false);
         var directory = Path.GetDirectoryName(destination)!;
@@ -112,6 +114,17 @@ internal static class DocumentFileStore
                     await RequireExpectedAsync(destination, expected, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
 
+                string? permanentBackup = null;
+                if (keepPreviousVersion && expected is not null)
+                {
+                    string extension = Path.GetExtension(destination);
+                    if (!extension.Equals(".hwp", StringComparison.OrdinalIgnoreCase) &&
+                        !extension.Equals(".hwpx", StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("백업할 한글 문서의 확장자가 올바르지 않습니다.");
+                    permanentBackup = Path.ChangeExtension(destination, ".bak");
+                    if (ReadAttributesOrMissing(permanentBackup) is { } attributes)
+                        EnsureRegularFile(permanentBackup, attributes);
+                }
                 string? backup = null;
                 if (expected is null)
                 {
@@ -140,7 +153,7 @@ internal static class DocumentFileStore
                 }
                 ownsStagingFile = false;
 
-                return await VerifyPublicationAsync(destination, fingerprint, backup, expected).ConfigureAwait(false);
+                return await VerifyPublicationAsync(destination, fingerprint, backup, expected, permanentBackup).ConfigureAwait(false);
             }
             finally
             {
@@ -159,7 +172,8 @@ internal static class DocumentFileStore
     }
 
     internal static async Task<DocumentFileReceipt> VerifyPublicationAsync(string destination,
-        DocumentFileFingerprint fingerprint, string? backup, DocumentFileFingerprint? expected)
+        DocumentFileFingerprint fingerprint, string? backup, DocumentFileFingerprint? expected,
+        string? permanentBackup = null)
     {
         // Publication has happened. Verification is independent of cancellation,
         // and a late conflicting writer's displaced bytes remain in the backup.
@@ -174,6 +188,20 @@ internal static class DocumentFileStore
             throw new DocumentFilePublicationException(destination, true, backup, error);
         }
 
+        if (backup is not null && permanentBackup is not null)
+        {
+            try
+            {
+                File.Move(backup, permanentBackup, overwrite: true);
+                return new DocumentFileReceipt(destination, fingerprint, null);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // The document is already verified. Keep the displaced original
+                // and let the caller acknowledge the save and show its location.
+                return new DocumentFileReceipt(destination, fingerprint, backup);
+            }
+        }
         var retainedBackup = backup is not null && TryDelete(backup) is not null ? backup : null;
         return new DocumentFileReceipt(destination, fingerprint, retainedBackup);
     }

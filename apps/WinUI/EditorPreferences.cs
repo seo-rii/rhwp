@@ -45,6 +45,9 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public int RecentFontCount { get; init; } = 3;
     public string[] RecentFonts { get; init; } = [];
     public EditorFontSet[] FontSets { get; init; } = [];
+    public bool AutoSaveOriginal { get; init; }
+    public int AutoSaveIntervalMinutes { get; init; } = 5;
+    public bool BackupOnManualSave { get; init; }
     public bool RecoveryEnabled { get; init; } = true;
     public int RecoveryIntervalMinutes { get; init; } = 10;
     public bool SmoothKeyboardNavigation { get; init; } = true;
@@ -75,6 +78,8 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
                     .Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxRecentFonts).ToArray(),
                 FontSets = (saved.FontSets ?? []).Where(set => set is { IsValid: true } && fontSetNames.Add(set.Name))
                     .ToArray(),
+                AutoSaveIntervalMinutes = Math.Clamp(saved.AutoSaveIntervalMinutes,
+                    MinRecoveryIntervalMinutes, MaxRecoveryIntervalMinutes),
                 RecoveryIntervalMinutes = Math.Clamp(saved.RecoveryIntervalMinutes,
                     MinRecoveryIntervalMinutes, MaxRecoveryIntervalMinutes),
                 IdleDelaySeconds = Math.Clamp(saved.IdleDelaySeconds, MinIdleDelaySeconds, MaxIdleDelaySeconds),
