@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Xml.Linq;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Rhwp.WinUI;
@@ -7,8 +9,39 @@ internal static partial class LocalAgentSmoke
 {
     private const string CellText = "빈칸 🌱 채움";
 
+    private static void CheckPageEditGeometry()
+    {
+        var page = new PageInfo(new(42, 7), 1, 2, 4, 540, 720);
+        var at = new TextPosition(0, 97, 0, []);
+        var caret = new PageCaret(page.Page, 40, 60, 12, null, false);
+
+        DocumentAutomationParagraph Read(uint? pageScope, string? status, PageCaret? start, PageCaret? end)
+        {
+            var response = JsonSerializer.SerializeToElement(new
+            {
+                kind = "accessibility", target = page.Target,
+                snapshot = new { revision = page.Target.Revision, page.FontGeneration, scope = "bodyAndTableCellText",
+                    page = pageScope, complete = true, truncated = false, nodes = new[] {
+                        new { key = "p", role = "bodyParagraph", start = at, end = at, text = "", textComplete = true,
+                            geometry = new { status, startCaret = start, endCaret = end } } } },
+            }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            return NativeWorkerDispatcher.ReadAutomationDocument(response, page, pageScope, editRanges: true).Paragraphs.Single();
+        }
+
+        Assert(Read(null, "complete", caret, caret).Range is not null, "complete empty scalar endpoints are writable");
+        foreach (var status in new string?[] { null, "unsupported", "unavailable", "limited" })
+            Assert(Read(null, status, caret, caret).Range is null, "limited or unsupported geometry is read-only");
+        Assert(Read(null, "complete", null, caret).Range is null && Read(null, "complete", caret, null).Range is null &&
+            Read(null, "complete", caret, caret with { Page = 3 }).Range is null, "both endpoints must belong to this page");
+        var visible = Read(page.Page, null, null, null);
+        Assert(visible.Address?.Paragraph == 97 && visible.Range is null &&
+            Read(page.Page, "complete", caret, caret).Range is null,
+            "page-scoped reads keep the structural address used to find logical records on later pages");
+    }
+
     private static async Task CheckPageProvidersAsync()
     {
+        CheckPageEditGeometry();
         var cell = new TextPosition(0, 2, 0, [new(0, 3, 0)]);
         var snapshot = new DocumentAutomationSnapshot(
         [
@@ -110,11 +143,32 @@ internal static partial class LocalAgentSmoke
         var worker = new NativeWorkerDispatcher();
         CancellationToken token = CancellationToken.None;
         string copy = Path.Combine(Path.GetTempPath(), $"rhwp-agent-cell-{Guid.NewGuid():N}.hwpx");
+        string pagedCopy = Path.Combine(Path.GetTempPath(), $"rhwp-agent-pages-{Guid.NewGuid():N}.hwpx");
         try
         {
             PageInfo page = await worker.OpenAsync(fixture, token);
-            LocalAgentContext context = LocalAgentContext.FromPage(page, await worker.GetAgentPageAsync(page, token));
-            LocalAgentPageTarget cell = context.Targets!.First(t => t.Length == 0 && t.Range?.Anchor.CellPath.Length > 0);
+            CheckPageEditGeometry();
+            var tree = await worker.GetAgentPageAsync(page, token) ?? throw new Exception("Missing accessibility snapshot.");
+            LocalAgentContext context = LocalAgentContext.FromPage(page, tree);
+            CellPathEntry[] ownerPath = [new(0, 1, 1)];
+            CellPathEntry[] leafPath = [.. ownerPath, new(0, 1, 0)];
+            var nested = tree.Paragraphs.FirstOrDefault(p => p.Address is { Section: 0, Paragraph: 1 } a &&
+                a.CellPath.SequenceEqual(leafPath) && p.Text.Length == 0);
+            if (Path.GetFileName(fixture).Contains("3191107_leave_request_form", StringComparison.OrdinalIgnoreCase))
+                Assert(nested is not null, "the leave-request form contains the nested empty leaf");
+            if (nested is not null)
+            {
+                var owner = tree.Paragraphs.Single(p => p.Address is { Section: 0, Paragraph: 1 } a &&
+                    a.CellPath.SequenceEqual(ownerPath));
+                var readOnly = context.Targets!.Single(t => t.Id == owner.Key);
+                Assert(owner.Text.Length == 0 && readOnly.Range is null &&
+                    !context.Accepts(new(context.ComputeHash(), CellText, readOnly.Id)),
+                    "the nested-table host stays readable but cannot authorize a scalar edit");
+                Assert(nested.Range is not null, "the nested leaf with two complete carets remains editable");
+            }
+            LocalAgentPageTarget cell = nested is null ?
+                context.Targets!.First(t => t.Length == 0 && t.Range?.Anchor.CellPath.Length > 0) :
+                context.Targets!.Single(t => t.Id == nested.Key);
             var proposed = new LocalAgentProposal(context.ComputeHash(), CellText, cell.Id);
             NativeDocumentInfo before = await worker.GetDocumentInfoAsync(page.Target, token);
             Assert(!before.IsDirty && context.Accepts(proposed), "creating a proposal leaves the native document clean");
@@ -143,6 +197,42 @@ internal static partial class LocalAgentSmoke
             PageInfo reopened = await worker.OpenAsync(copy, token, discardChanges: true);
             Assert((await ReadCell(reopened)).Text == CellText, "saved HWPX reopens with text at the captured cell address");
 
+            if (nested is not null)
+            {
+                // Keep the exact same nested object graph and place its host paragraph on page two.
+                // This also exercises builds which can read page breaks but cannot insert them.
+                File.Copy(copy, pagedCopy);
+                using (var package = ZipFile.Open(pagedCopy, ZipArchiveMode.Update))
+                {
+                    var entry = package.GetEntry("Contents/section0.xml")!;
+                    using var content = entry.Open();
+                    var xml = XDocument.Load(content, LoadOptions.PreserveWhitespace);
+                    var owner = xml.Root!.Elements().Where(p => p.Name.LocalName == "p")
+                        .ElementAt(checked((int)cell.Range!.Anchor.Paragraph));
+                    owner.SetAttributeValue("pageBreak", "1");
+                    content.Position = 0;
+                    content.SetLength(0);
+                    xml.Save(content, SaveOptions.DisableFormatting);
+                }
+                var split = await worker.OpenAsync(pagedCopy, token);
+                Assert(split.PageCount >= 2, "the same form is now on a later physical page");
+                var later = await worker.GetPageAsync(split, 1, token);
+                var laterTree = await worker.GetAgentPageAsync(later, token);
+                var leaf = laterTree!.Paragraphs.Single(p => p.Address?.CellPath.SequenceEqual(leafPath) == true);
+                var laterContext = LocalAgentContext.FromPage(later, laterTree);
+                Assert(leaf.Text == CellText && leaf.Range is not null &&
+                    laterTree.Paragraphs.Where(p => p.Address?.CellPath.SequenceEqual(ownerPath) == true).All(p => p.Range is null),
+                    "the later page includes the editable nested leaf and keeps any visible host read-only");
+                var second = await worker.ApplyAgentPageEditAsync(later, laterContext,
+                    new(laterContext.ComputeHash(), "둘째 쪽 🌱", leaf.Key), token);
+                var restored = await worker.UndoAsync(second.Target, token);
+                var recovered = await worker.GetAgentPageAsync(later with { Target = restored.Target }, token);
+                Assert(recovered!.Paragraphs.Single(p => p.Address?.CellPath.SequenceEqual(leafPath) == true).Text == CellText,
+                    "Undo restores the same leaf on page two");
+                await worker.OpenAsync(copy, token, discardChanges: true);
+                Console.WriteLine("Nested-only host stayed read-only; Hangul, emoji and Undo reached its editable leaf on pages one and two.");
+            }
+
             PageInfo blank = await worker.NewAsync(token);
             var bodyContext = LocalAgentContext.FromPage(blank, await worker.GetAgentPageAsync(blank, token));
             var body = bodyContext.Targets!.Single(t => t.Range?.Anchor.CellPath.Length == 0);
@@ -163,6 +253,7 @@ internal static partial class LocalAgentSmoke
         finally
         {
             File.Delete(copy);
+            File.Delete(pagedCopy);
             await worker.CloseAsync();
         }
     }

@@ -11,6 +11,8 @@ internal sealed record DocumentAutomationParagraph(
     IReadOnlyList<DocumentAutomationCell> CellPath,
     IReadOnlyList<CaretBounds> PageBounds)
 {
+    // Page-scoped runs can identify their owning paragraph even when scalar editing is unsupported.
+    internal TextPosition? Address { get; init; }
     internal TextSelection? Range { get; init; }
     internal uint? StartPage { get; init; }
     internal uint? EndPage { get; init; }
