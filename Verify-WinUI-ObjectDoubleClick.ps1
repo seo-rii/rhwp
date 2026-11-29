@@ -92,8 +92,12 @@ function Select-DrawnRectangle($window, $drawing) {
                 $canvas.Top -ge ($viewport.Top - 2) -and $canvas.Bottom -le ($viewport.Bottom + 2)
         } 10
         $canvas = (Find-RhwpId $window 'DocumentCanvas').Current.BoundingRectangle
-        $x = [int][Math]::Round($canvas.Left + $drawing.x * $canvas.Width / $drawing.pageWidth)
-        $y = [int][Math]::Round($canvas.Top + $drawing.y * $canvas.Height / $drawing.pageHeight)
+        $x = [int][Math]::Round($canvas.Left + $drawing.outline.x * $canvas.Width / $drawing.pageWidth)
+        $y = [int][Math]::Round($canvas.Top + $drawing.outline.y * $canvas.Height / $drawing.pageHeight)
+        $drawingProbe.centerPoint = [ordered]@{
+            x = [int][Math]::Round($canvas.Left + $drawing.x * $canvas.Width / $drawing.pageWidth)
+            y = [int][Math]::Round($canvas.Top + $drawing.y * $canvas.Height / $drawing.pageHeight)
+        }
         $drawingProbe.screenPoint = [ordered]@{ x = $x; y = $y }
         $element = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
         if ($element) {
@@ -102,7 +106,7 @@ function Select-DrawnRectangle($window, $drawing) {
 
         Assert-RhwpForeground $app
         [RhwpAcceptanceInput]::Click($x, $y, $app.Id)
-        $null = Wait-RhwpState $app 'the rectangle is selected with no document mutation' {
+        $null = Wait-RhwpState $app 'clicking the rectangle outline selects it without changing the document' {
             param($w)
             $drawingProbe.status = (Find-RhwpId $w 'DocumentStatus').Current.Name
             $drawingProbe.mode = (Find-RhwpId $w 'DocumentMode').Current.Name
@@ -332,11 +336,29 @@ try {
         Invoke-ObjectPropertyControl $pane 'PropertyClose'
         $w = Wait-PropertiesClosed '도형 선택됨'
         $result.shapeProperties = 'size and placement in the native pane'
+        $outline = $result.drawingProbe.screenPoint
+        Send-DoubleClick $outline.x $outline.y
+        $pane = Wait-ObjectPane '도형 속성' @('Shape-width', 'Shape-height', 'ShapeSizeProtect')
+        Invoke-ObjectPropertyControl $pane 'PropertyClose'
+        $null = Wait-PropertiesClosed '도형 선택됨'
+        $result.shapeOutlineDoubleClick = $true
         Send-RhwpKeys $app @(0x71)
         $null = Wait-RhwpState $app 'F2 routes the selected shape to the normal native text editor' {
             param($w) (Test-RhwpFocus $app 'DirectEditorInput')
         } 12
         $result.shapeTextFocus = 'DirectEditorInput'
+        Send-RhwpDigits $app '73'
+        Send-RhwpKeys $app @(0x24)
+        Send-RhwpKeys $app @(0x10, 0x23)
+        [System.Windows.Forms.Clipboard]::SetText('rhwp-shape-' + [Guid]::NewGuid().ToString('N'))
+        try {
+            Send-RhwpKeys $app @(0x11, 0x43)
+            $null = Wait-RhwpState $app 'the normal text editor can type, select and copy the shape text' {
+                [System.Windows.Forms.Clipboard]::GetText() -ceq '73'
+            } 12
+            $result.shapeEditedText = '73'
+        }
+        finally { [System.Windows.Forms.Clipboard]::Clear() }
         if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after rectangle selection.' }
         $window = Start-Fixture
     }

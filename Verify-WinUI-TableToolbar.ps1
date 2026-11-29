@@ -30,8 +30,12 @@ function Find-VisibleCell($window, [int] $index) {
 }
 
 function Find-EnabledCommand($window, [string] $id) {
-    $element = Find-RhwpId $window $id
-    if ($element -and $element.Current.IsEnabled -and -not $element.Current.IsOffscreen) { $element }
+    if (-not $window) { return }
+    $idCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $id)
+    $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $idCondition) |
+        Where-Object { $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty } |
+        Select-Object -First 1
 }
 
 function Invoke-RhwpCommand($element) {
@@ -133,7 +137,20 @@ try {
         param($w) Find-EnabledCommand $w 'TableMergeCells'
     } 10
     $result.stage = 'format the selected cell range and inspect its serialized backgrounds'
-    Click-RhwpElement (Find-EnabledCommand $window 'TableCellAppearance')
+    $appearance = Find-EnabledCommand $window 'TableCellAppearance'
+    if (-not $appearance) {
+        $bar = Find-RhwpId $window 'TableContextToolbar'
+        $more = Find-EnabledCommand $bar 'MoreButton'
+        $result.tableToolbarBounds = $bar.Current.BoundingRectangle.ToString()
+        if (-not $more) { throw 'Neither cell formatting nor its table toolbar overflow is visible.' }
+        Click-RhwpElement $more
+        $result.usedTableOverflow = $true
+        $window = Wait-RhwpState $app 'the actual table toolbar overflow exposes its cell formatting action' {
+            param($w) Find-EnabledCommand $w 'TableCellAppearance'
+        } 12
+        $appearance = Find-EnabledCommand $window 'TableCellAppearance'
+    }
+    Click-RhwpElement $appearance
     $window = Wait-RhwpState $app 'the table toolbar offers properties, fill, borders and whole-table formatting' {
         param($w)
         foreach ($id in @('cell', 'fill', 'borders', 'all')) {
@@ -152,7 +169,9 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     $option = $null
     do {
-        $option = $fill.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        $option = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
+            Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -and
+                -not $_.Current.IsOffscreen } | Select-Object -First 1
         if (-not $option) { Start-Sleep -Milliseconds 100 }
     } while (-not $option -and [DateTime]::UtcNow -lt $deadline)
     if (-not $option) { throw 'The native cell fill selector did not expose its solid color option.' }
