@@ -129,6 +129,16 @@ internal static partial class LocalAgentSmoke
                 await worker.BeginEditAsync(page.Target, new(origin, origin), token);
                 visible = await Capture();
                 await MustRefuse(visible, "replace_text", new { find = "중복", replace = "Z", expectedSha256 = visible.ComputeHash() });
+                var append = await Propose(visible, "insert_paragraphs", new { position = "after", after = "중복", occurrence = 2,
+                    paragraphs = new[] { "첫 문단", "둘째 문단" }, expectedSha256 = visible.ComputeHash() });
+                Assert(append.Entry.Proposal.Remote?.Page.Page == 1, "new paragraphs resolve to the requested occurrence on page two");
+                await Apply(append);
+                var inserted = await worker.AgentInspectAsync(page.Target, new { kind = "paragraphs", section = 0, from = 3, count = 2 }, token);
+                Assert(inserted.GetProperty("paragraphs").EnumerateArray().Select(p => p.GetProperty("text").GetString())
+                    .SequenceEqual(new[] { "첫 문단", "둘째 문단" }), "one approved proposal appends both consecutive paragraphs in order");
+                var revertAppend = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = revertAppend.Target };
+                visible = await Capture();
                 var remote = await Propose(visible, "replace_text", new { find = "중복", replace = "바뀜", occurrence = 2, expectedSha256 = visible.ComputeHash() });
                 Assert(remote.Entry.Proposal.Remote?.Page.Page == 1 && remote.Entry.Location.Contains("2쪽"), "the second occurrence has a real named off-page address");
                 var mark = await worker.ReadAgentPreviewAsync(page, remote.Review, remote.Entry, token);

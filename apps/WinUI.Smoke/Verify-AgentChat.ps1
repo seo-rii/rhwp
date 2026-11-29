@@ -73,7 +73,7 @@ function Open-Chat([switch]$Blank) {
         $menu = Find-ChatElement $w 'LocalAgentMenu'
         $canvas = Find-ChatElement $w 'DocumentCanvas'
         if (!$menu -or $menu.Current.IsOffscreen -or $menu.Current.BoundingRectangle.IsEmpty -or !$canvas) { return $false }
-        if ($Blank) { return $menu.Current.IsEnabled }
+        if ($Blank) { return $menu.Current.IsEnabled -and $process.MainWindowTitle -ceq '새 문서 — RHWP' }
         $paragraph = [System.Windows.Automation.PropertyCondition]::new($uia::ClassNameProperty, 'DocumentParagraph')
         return $null -ne $canvas.FindFirst($scope,$paragraph)
     }
@@ -211,7 +211,8 @@ try {
         Invoke-Chat 'LocalAgentChatApprove1'
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         $dialog = $null
-        $cancel = $null
+        $dialogHandle = [IntPtr]::Zero
+        $proof.stage = 'owned Open file dialog for the approved picture'
         do {
             foreach ($h in [RhwpFileExportPicker]::Owned($editorHandle)) {
                 try {
@@ -222,20 +223,21 @@ try {
                     if ($open -and $open.Current.Name.Replace('&','') -in @('Open','열기','열기(O)') -and $candidate -and $candidate.Current.IsEnabled) {
                         $dialog = $d
                         $dialogHandle = $h
-                        $cancel = $candidate
                         break
                     }
                 } catch [System.Windows.Automation.ElementNotAvailableException] { }
             }
             if (!$dialog) { Start-Sleep -Milliseconds 80 }
         } while (!$dialog -and [DateTime]::UtcNow -lt $deadline)
-        if (!$cancel) { throw 'Did not observe the real owned Open file dialog with Open and Cancel actions.' }
-        $proof.picturePicker = [ordered]@{ window = [RhwpFileExportPicker]::Describe($dialogHandle); action='native Cancel'; status='opened' }
-        $cancel.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        if (!$dialog) { throw 'Did not observe the real owned Open file dialog with Open and Cancel actions.' }
+        $proof.stage = 'cancel the confirmed Open file dialog'
+        $proof.picturePicker = [ordered]@{ window = [RhwpFileExportPicker]::Describe($dialogHandle); action='WM_COMMAND IDCANCEL'; status='opened' }
+        [RhwpFileExportPicker]::CancelOwnedFileDialog($editorHandle,$process.Id,$dialogHandle,$dialog.Current.ProcessId)
         $null = Wait-Chat 'picker closed and same document revision after image cancellation' {
             param($w)
             -not [RhwpFileExportPicker]::IsWindow($dialogHandle) -and [RhwpFileExportPicker]::IsWindowEnabled($editorHandle) -and
-                (Read-LatestChatAnswer $w) -ceq '그림 선택 취소와 문서 원본 확인'
+                (Read-LatestChatAnswer $w) -ceq '그림 선택 취소와 문서 원본 확인' -and
+                (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
         }
         $proof.picturePicker.status = 'closed, proposal rejected, document revision and context retained'
     }
@@ -263,7 +265,17 @@ try {
 } finally {
     $env:PATH = $originalPath
     $env:RHWP_GUI_AGENT_FIXTURE_APP = $originalFixture
-    if ($process -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
-    $proof | ConvertTo-Json | Set-Content -LiteralPath $Evidence -Encoding UTF8
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    try {
+        if ($process -and -not $process.HasExited) {
+            # A failed live turn can still own a provider and its MCP child.
+            $null = & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $process.Id /T /F
+            if (!$process.WaitForExit(10000)) { throw 'The fixture editor process tree did not terminate.' }
+        }
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    } catch {
+        $proof.cleanupError = $_.Exception.Message
+        if ($proof.status -eq 'passed') { $proof.status = 'failed'; throw }
+    } finally {
+        $proof | ConvertTo-Json | Set-Content -LiteralPath $Evidence -Encoding UTF8
+    }
 }

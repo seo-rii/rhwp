@@ -38,14 +38,17 @@ public static class RhwpFileExportPicker
         return String.Format("HWND=0x{0:X}, PID={1}, class={2}, owner=0x{3:X}, enabled={4}",
             window.ToInt64(),pid,name,GetWindow(window,4).ToInt64(),IsWindowEnabled(window));
     }
-    public static void CancelOwnedSaveDialog(IntPtr editor, uint editorProcess, IntPtr dialog, uint dialogProcess) {
+    public static void CancelOwnedFileDialog(IntPtr editor, uint editorProcess, IntPtr dialog, uint dialogProcess) {
         uint editorPid, dialogPid;
+        const uint GW_ENABLEDPOPUP = 6;
         var name = new StringBuilder(128);
         if (GetWindowThreadProcessId(editor,out editorPid) == 0 || editorPid != editorProcess ||
             GetWindowThreadProcessId(dialog,out dialogPid) == 0 || dialogPid != dialogProcess ||
             Array.IndexOf(Owned(editor),dialog) < 0 || GetClassName(dialog,name,name.Capacity) == 0 ||
-            name.ToString() != "#32770" || !IsWindowEnabled(dialog) || GetForegroundWindow() != dialog)
-            throw new InvalidOperationException("The confirmed Save dialog is no longer active and owned by the editor.");
+            name.ToString() != "#32770" || !IsWindowEnabled(dialog) ||
+            (GetForegroundWindow() != dialog && (IsWindowEnabled(editor) || GetWindow(editor,GW_ENABLEDPOPUP) != dialog)))
+            throw new InvalidOperationException("The confirmed file dialog is no longer active and owned by the editor.");
+        // GW_ENABLEDPOPUP also identifies the disabled owner's modal dialog when another application has focus.
         // WM_COMMAND/IDCANCEL goes to this dialog even if the global focus changes after validation.
         const int IDCANCEL = 2;
         if (!PostMessage(dialog,0x0111,new IntPtr(IDCANCEL),GetDlgItem(dialog,IDCANCEL)))

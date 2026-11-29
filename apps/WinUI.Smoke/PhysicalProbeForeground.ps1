@@ -14,6 +14,8 @@ public static class RhwpPhysicalProbeWindow
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
 
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out int value, int size);
     public static IntPtr Hit(int x, int y) { return WindowFromPoint(new Point { X = x, Y = y }); }
     public static IntPtr Root(IntPtr window) { return GetAncestor(window, 2); }

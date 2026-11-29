@@ -31,15 +31,43 @@ function Find-Visible($window,[string]$id) {
     }
 }
 
-function Read-PixelLine([int]$x,[int]$y,[int]$width) {
-    $bitmap=[Drawing.Bitmap]::new($width,1)
+function Read-TrackPixels($area) {
+    $bitmap=[Drawing.Bitmap]::new($area.Width,$area.Height)
     $graphics=[Drawing.Graphics]::FromImage($bitmap)
     try {
-        $graphics.CopyFromScreen($x,$y,0,0,$bitmap.Size)
-        return ,@(for ($i=0; $i -lt $width; $i+=4) { $bitmap.GetPixel($i,0).ToArgb() })
+        $graphics.CopyFromScreen($area.X,$area.Y,0,0,$bitmap.Size)
+        return ,@(for ($column=0; $column -lt $area.Width; $column+=4) {
+            for ($row=0; $row -lt $area.Height; $row++) { $bitmap.GetPixel($column,$row).ToArgb() }
+        })
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
+
+function Test-TrackVisible($area) {
+    $middle=$area.Y+[int][Math]::Floor($area.Height/2)
+    return ([RhwpPhysicalProbeWindow]::CanHit($app.MainWindowHandle,$area.X,$middle) -and
+        [RhwpPhysicalProbeWindow]::CanHit($app.MainWindowHandle,$area.Right-1,$middle))
+}
+
 $paintSamples=[Collections.Generic.List[object]]::new()
+$physicalCoordinates=[IntPtr]::Zero
+
+function Measure-BusyTrack($bar) {
+    $bounds=$bar.Current.BoundingRectangle
+    $screen=[System.Windows.Forms.Screen]::FromHandle($app.MainWindowHandle).WorkingArea
+    $area=[Drawing.Rectangle]::FromLTRB([int][Math]::Ceiling($bounds.Left),[int][Math]::Floor($bounds.Top),
+        [int][Math]::Floor($bounds.Right),[int][Math]::Ceiling($bounds.Bottom))
+    $area=[Drawing.Rectangle]::Intersect($area,$screen)
+    # UIA reports physical screen coordinates. Compare the full thickness, using
+    # a centered segment clear of rounded corners and the edges of the monitor.
+    $width=[Math]::Min(480,$area.Width-8)
+    $receipt.lastBarBounds=@($bounds.Left,$bounds.Top,$bounds.Width,$bounds.Height)
+    if ($width -lt 64 -or $area.Height -lt 1) { return }
+    $x=$area.Left+[int][Math]::Floor(($area.Width-$width)/2)
+    $area=[Drawing.Rectangle]::new($x,$area.Y,$width,$area.Height)
+    if (-not (Test-TrackVisible $area)) { $receipt.coveredSamples++; return }
+    $paintSamples.Add(@{area=$area; pixels=(Read-TrackPixels $area)})
+    $receipt.busyTrackCaptures=$paintSamples.Count
+}
 
 function Read-Status {
     $app.Refresh()
@@ -59,14 +87,7 @@ function Read-Status {
         }
         if ($bar) {
             if ($bar.Current.ControlType -ne [System.Windows.Automation.ControlType]::ProgressBar) { throw 'Visible indicator is not a native UI Automation progress bar.' }
-            if ($Scenario -eq 'Open' -and $paintSamples.Count -lt 8) {
-                $bounds=$bar.Current.BoundingRectangle
-                $x=[int]($bounds.Left+12); $y=[int]($bounds.Top+$bounds.Height/2)
-                $width=[int]$bounds.Width-24
-                if ($bounds.Height -ge 4 -and $width -ge 64) {
-                    $paintSamples.Add(@{x=$x; y=$y; width=$width; pixels=(Read-PixelLine $x $y $width)})
-                }
-            }
+            if ($Scenario -eq 'Open' -and $paintSamples.Count -lt 16) { Measure-BusyTrack $bar }
             $pattern=$null
             if ($bar.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern,[ref]$pattern)) {
                 $value=$pattern.Current
@@ -217,7 +238,7 @@ function Test-PdfExport([int]$expectedPages) {
         Set-RhwpForeground $app $hwnd
         $picker=Open-PdfPicker
         $receipt.cancelPicker=[ordered]@{dialog=[RhwpFileExportPicker]::Describe($picker.Handle); command='WM_COMMAND IDCANCEL'}
-        [RhwpFileExportPicker]::CancelOwnedSaveDialog($hwnd,$app.Id,$picker.Handle,$picker.Dialog.Current.ProcessId)
+        [RhwpFileExportPicker]::CancelOwnedFileDialog($hwnd,$app.Id,$picker.Handle,$picker.Dialog.Current.ProcessId)
         $null=Wait-Status 'Save dialog closed, editor re-enabled and PDF cancellation idle' {param($s)
             -not [RhwpFileExportPicker]::IsWindow($picker.Handle) -and
                 [RhwpFileExportPicker]::IsWindowEnabled($hwnd) -and $app.MainWindowHandle -eq $hwnd -and
@@ -283,11 +304,30 @@ function Test-PdfExport([int]$expectedPages) {
 try {
     if (Get-Process -Name 'Rhwp.WinUI' -ErrorAction SilentlyContinue) { throw 'The acceptance scenario requires its own running editor.' }
     if ([IO.Path]::GetExtension($document) -ine '.hwpx') { throw 'Pass a multi-page HWPX fixture.' }
+    if ($Scenario -eq 'Open') {
+        Add-Type -AssemblyName System.Windows.Forms
+        . (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
+        if ($Helpers) { . $Helpers }
+        $physicalCoordinates=[RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
+        if ($physicalCoordinates -eq [IntPtr]::Zero) { throw 'Per-monitor physical screen coordinates unavailable.' }
+        $receipt.coveredSamples=0
+        $receipt.busyTrackCaptures=0
+    }
     $app=Start-Process -FilePath $exe -WorkingDirectory ([IO.Path]::GetDirectoryName($exe)) -PassThru
     $null=Wait-Status 'ready blank document and idle progress' { param($s)
         $s.title.StartsWith('새 문서') -and $s.pages -match '^1\s*/\s*1' -and -not ($s.bar -or $s.label)
     }
     $receipt.blankWasIdle=$true
+    if ($Scenario -eq 'Open') {
+        # Small hosted desktops can otherwise place the bottom of the initial
+        # window outside the monitor even when UI Automation exposes its footer.
+        $window=$ae::FromHandle($app.MainWindowHandle)
+        $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState(
+            [System.Windows.Automation.WindowVisualState]::Maximized)
+        if ($Helpers) { Set-RhwpForeground $app $app.MainWindowHandle }
+        $null=Wait-Status 'maximized blank document' { param($s) $s.pages -match '^1\s*/\s*1' }
+        [void][RhwpPhysicalProbeWindow]::DwmFlush()
+    }
     Open-Document $document
     $name=[IO.Path]::GetFileName($document)
     $ready=Wait-Status 'report pages and completion of its first-page work' { param($s)
@@ -303,17 +343,23 @@ try {
         $pageCount=[int]([regex]::Match($ready.pages,'/\s*(\d+)').Groups[1].Value)
         Test-PdfExport $pageCount
     } else {
+        # UIA can report Collapsed before the desktop compositor presents the idle frame.
+        [void][RhwpPhysicalProbeWindow]::DwmFlush()
         $maxChanged=0
         foreach ($sample in $paintSamples) {
-            $idle=Read-PixelLine $sample.x $sample.y $sample.width
+            $area=$sample.area
+            if (-not (Test-TrackVisible $area)) { continue }
+            $idle=Read-TrackPixels $area
             $changed=0
-            for ($i=0; $i -lt $idle.Length; $i++) {
-                if ($sample.pixels[$i] -ne $idle[$i]) { $changed++ }
+            for ($i=0; $i -lt $idle.Length; $i+=$area.Height) {
+                for ($row=0; $row -lt $area.Height; $row++) {
+                    if ($sample.pixels[$i+$row] -ne $idle[$i+$row]) { $changed++; break }
+                }
             }
             $maxChanged=[Math]::Max($maxChanged,$changed)
         }
         $receipt.changedTrackSamples=$maxChanged
-        if ($maxChanged -lt 12) { throw "The progress bar had accessible bounds but its track was not painted on screen ($maxChanged samples)." }
+        if ($maxChanged -lt 12) { throw "The progress track changed $maxChanged physical columns across $($paintSamples.Count) editor-owned desktop captures." }
         # A bad HWPX exercises the normal worker failure and restores the initial report.
         [IO.File]::WriteAllBytes($invalid,[Text.Encoding]::ASCII.GetBytes('Not a ZIP or HWP document.'))
         Open-Document $invalid
@@ -348,6 +394,9 @@ try {
         }
     }
     if ([IO.File]::Exists($invalid)) { [IO.File]::Delete($invalid) }
+    if ($physicalCoordinates -ne [IntPtr]::Zero) {
+        [void][RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext($physicalCoordinates)
+    }
     $receipt.elapsedMs=$clock.ElapsedMilliseconds
     [IO.File]::WriteAllText($Evidence,($receipt | ConvertTo-Json -Depth 7),[Text.UTF8Encoding]::new($false))
 }
