@@ -770,7 +770,8 @@ impl NativeRuntimeCommand {
             Self::AgentInspect {
                 query:
                     super::agent_document::NativeAgentQuery::TableCell { position, .. }
-                    | super::agent_document::NativeAgentQuery::TextLeaf { position },
+                    | super::agent_document::NativeAgentQuery::TextLeaf { position }
+                    | super::agent_document::NativeAgentQuery::ParagraphStyles { position },
                 ..
             }
             | Self::ExecuteCommand {

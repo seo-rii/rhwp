@@ -21,6 +21,15 @@ pub struct NativeParagraphStyles {
 }
 
 impl NativeParagraphStyles {
+    pub(super) fn for_paragraph(doc_info: &DocInfo, paragraph: &Paragraph) -> Self {
+        let current_style_id = doc_info
+            .styles
+            .get(paragraph.style_id as usize)
+            .filter(|style| is_applicable_style(doc_info, style))
+            .map(|_| paragraph.style_id);
+        Self::from_document(doc_info, current_style_id)
+    }
+
     pub(super) fn from_document(doc_info: &DocInfo, current_style_id: Option<u8>) -> Self {
         let styles = (0..=u8::MAX)
             .map_while(|id| doc_info.styles.get(id as usize).map(|style| (id, style)))
@@ -64,15 +73,7 @@ impl NativeEditor {
         }
         let paragraph = self.paragraph_style_paragraph()?;
         let doc_info = &self.session().document().document().doc_info;
-        let current_style_id = doc_info
-            .styles
-            .get(paragraph.style_id as usize)
-            .filter(|style| is_applicable_style(doc_info, style))
-            .map(|_| paragraph.style_id);
-        Ok(NativeParagraphStyles::from_document(
-            doc_info,
-            current_style_id,
-        ))
+        Ok(NativeParagraphStyles::for_paragraph(doc_info, paragraph))
     }
 
     pub(super) fn apply_paragraph_style(

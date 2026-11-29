@@ -22,6 +22,9 @@ pub enum NativeAgentQuery {
     TextLeaf {
         position: crate::document_core::native_interaction::NativeTextPosition,
     },
+    ParagraphStyles {
+        position: crate::document_core::native_interaction::NativeTextPosition,
+    },
     TableCell {
         position: crate::document_core::native_interaction::NativeTextPosition,
         row: u16,
@@ -96,6 +99,15 @@ impl NativeDocumentSession {
         let core = &self.core;
         let sections = &core.document().sections;
         let data = match query {
+            NativeAgentQuery::ParagraphStyles { position } => {
+                let paragraph = core.native_text_paragraph(&position)?;
+                json!(
+                    super::paragraph_style::NativeParagraphStyles::for_paragraph(
+                        &core.document().doc_info,
+                        paragraph
+                    )
+                )
+            }
             NativeAgentQuery::TextLeaf { position } => {
                 let paragraph = core.native_text_paragraph(&position)?;
                 if paragraph.text.encode_utf16().count() > 32_768 {

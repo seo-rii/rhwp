@@ -1113,6 +1113,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["insertBodyParagraphs"] = true.into();
         capabilities["insertCellParagraphs"] = true.into();
         capabilities["nestedCellParagraphStyles"] = true.into();
+        capabilities["agentParagraphStyles"] = true.into();
         capabilities["pasteTextRange"] = true.into();
         capabilities["pasteCellParagraphRange"] = true.into();
         capabilities["deleteBodyParagraph"] = true.into();
