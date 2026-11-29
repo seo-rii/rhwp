@@ -35,7 +35,7 @@ public sealed partial class DocumentEditor
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || TextShapeTarget() is not { } requested)
             return;
-        var context = new FormattingContext(requested.Page.Target, requested.Page.FontGeneration, requested.Selection);
+        var context = new FormattingContext(requested.Page.Target, requested.Page.FontGeneration, requested.Selection, requested.Block);
         bool isBlock = requested.Block is not null;
         string key = paragraph ? "paragraph" : "character";
         var token = CancellationToken.None;
@@ -69,7 +69,7 @@ public sealed partial class DocumentEditor
         await EnqueueDirectEdit(async () =>
         {
             if (TextShapeTarget() is not { } active || !ReferenceEquals(active.Block, requested.Block) ||
-                !context.Matches(active.Page, active.Selection))
+                !context.Matches(active.Page, active.Selection, active.Block))
                 return;
             EditResult edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token);
             formattingRead?.Cancel();
