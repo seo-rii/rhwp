@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [ValidateSet('All','IndependentLast','RoundTripHistory')][string] $Scenario = 'All'
+    [ValidateSet('All','IndependentLast','RoundTripHistory')][string] $Scenario = 'All',
+    [switch] $SkipOwnedHistory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -388,6 +389,7 @@ $result = [ordered]@{
     historyAttempts = @()
     dragTargets = @()
     scenario = $Scenario
+    historyOpenedDuringDrag = -not $SkipOwnedHistory
     executableSha256 = (Get-FileHash -LiteralPath $exe).Hash
 }
 
@@ -610,12 +612,16 @@ try {
         $mover = @($fromTabs | Where-Object { $_.Current.Name -eq $dirtyTitle })[0]
         if ($move -eq 1) {
             if ($fromTabs.Count -lt 2) { throw 'The old history owner must stay open after its tab moves.' }
-            $result.stage = 'open history from the dirty tab of the first independently launched window'
+            $result.stage = 'transfer the dirty tab between independently launched windows'
             if ((Read-RhwpParagraphs $from) -notcontains '2') { throw 'The dirty tab is not active in the first window.' }
-            $history = Open-OwnedTabHistory $from
-            $historyHandle = [IntPtr]$history.Current.NativeWindowHandle
-            # Leave the real modeless window open while keeping both tab strips visible to the mouse.
-            Position-EditorWindow $history ($area.Left + $area.Width * .24) ($area.Top + $height * .48) $pairWidth $height
+            if (-not $SkipOwnedHistory) {
+                $history = Open-OwnedTabHistory $from
+                $historyHandle = [IntPtr]$history.Current.NativeWindowHandle
+                # Both tab strips must stay visible beneath the real modeless window.
+                Position-EditorWindow $history ($area.Left + $area.Width * .24) ($area.Top + $height * .48) $pairWidth $height
+            } else {
+                Focus-TabCanvas $from
+            }
         }
         [void][RhwpAcceptanceInput]::SetForegroundWindow([IntPtr]$fromHandle)
         Start-Sleep -Milliseconds 200
@@ -632,19 +638,21 @@ try {
         })
         $to = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $toHandle })[0]
         if ($move -eq 1) {
-            $null = Wait-DocumentWindows 'moving an editor closes its old history HWND even while its original document window survives' {
-                param($windows) $windows.Count -eq 2 -and [RhwpTabProbeWindow]::IsWindow([IntPtr]$fromHandle) -and
-                    -not [RhwpTabProbeWindow]::IsWindow($historyHandle)
+            if (-not $SkipOwnedHistory) {
+                $null = Wait-DocumentWindows 'moving an editor closes its old history HWND even while its original document window survives' {
+                    param($windows) $windows.Count -eq 2 -and [RhwpTabProbeWindow]::IsWindow([IntPtr]$fromHandle) -and
+                        -not [RhwpTabProbeWindow]::IsWindow($historyHandle)
+                }
+                $reopened = Open-OwnedTabHistory $to
+                $reopenedHandle = [IntPtr]$reopened.Current.NativeWindowHandle
+                $close = Find-RhwpId $reopened 'PropertyClose'
+                $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                $null = Wait-DocumentWindows 'the history reopened for the moved editor closes normally' {
+                    -not [RhwpTabProbeWindow]::IsWindow($reopenedHandle)
+                }
+                $result.historyAfterTabTransfer = [ordered]@{ oldOwner=$fromHandle; oldHistory=$historyHandle.ToInt64();
+                    oldOwnerSurvived=$true; oldHistoryClosed=$true; newOwner=$toHandle; newHistory=$reopenedHandle.ToInt64() }
             }
-            $reopened = Open-OwnedTabHistory $to
-            $reopenedHandle = [IntPtr]$reopened.Current.NativeWindowHandle
-            $close = Find-RhwpId $reopened 'PropertyClose'
-            $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            $null = Wait-DocumentWindows 'the history reopened for the moved editor closes normally' {
-                -not [RhwpTabProbeWindow]::IsWindow($reopenedHandle)
-            }
-            $result.historyAfterTabTransfer = [ordered]@{ oldOwner=$fromHandle; oldHistory=$historyHandle.ToInt64();
-                oldOwnerSurvived=$true; oldHistoryClosed=$true; newOwner=$toHandle; newHistory=$reopenedHandle.ToInt64() }
             Focus-TabCanvas $to
             Invoke-EditorKeys $to @(0x23)
             Invoke-EditorKeys $to @(0x34)

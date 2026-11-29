@@ -175,6 +175,25 @@ jobs:
           "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
           "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Compare the same 2-to-1 tab drag without opening document history
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success') && contains(github.event.head_commit.message, '[compare-tabs]')
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path './tab-comparison' | Out-Null
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Scenario RoundTripHistory -SkipOwnedHistory -Evidence './tab-comparison/gui-document-tabs-without-history.json'
+          if ($LASTEXITCODE -ne 0) { throw 'The independent two-to-one drag control without a history window failed.' }
+
+      - name: Save the matching cross-window drag control immediately
+        if: always() && contains(github.event.head_commit.message, '[compare-tabs]')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: independent-tabs-without-history
+          path: tab-comparison/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Verify native editor contracts, preferences and live local MCP page edits
         if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
         shell: pwsh
