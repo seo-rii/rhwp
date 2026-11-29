@@ -72,6 +72,10 @@ impl NativeEditor {
         }
         let cell = &table.cells[index];
         let (row, column) = (cell.row, cell.col);
+        let (last_row, last_column) = (
+            row.saturating_add(cell.row_span.saturating_sub(1)),
+            column.saturating_add(cell.col_span.saturating_sub(1)),
+        );
         let merged = cell.row_span > 1 || cell.col_span > 1;
         use NativeTableGridAction as Action;
         match action {
@@ -166,12 +170,24 @@ impl NativeEditor {
                 }
                 Action::InsertRowAbove {} | Action::InsertRowBelow {} => {
                     let below = matches!(action, Action::InsertRowBelow {});
-                    core.insert_table_row_native(section, paragraph, control, row, below)?;
+                    core.insert_table_row_native(
+                        section,
+                        paragraph,
+                        control,
+                        if below { last_row } else { row },
+                        below,
+                    )?;
                     (row + u16::from(!below), column, true)
                 }
                 Action::InsertColumnLeft {} | Action::InsertColumnRight {} => {
                     let right = matches!(action, Action::InsertColumnRight {});
-                    core.insert_table_column_native(section, paragraph, control, column, right)?;
+                    core.insert_table_column_native(
+                        section,
+                        paragraph,
+                        control,
+                        if right { last_column } else { column },
+                        right,
+                    )?;
                     (row, column + u16::from(!right), true)
                 }
                 Action::DeleteRow {} => {

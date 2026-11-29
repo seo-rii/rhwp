@@ -193,6 +193,12 @@ pub enum NativeRuntimeCommand {
         address: NativePictureObjectAddress,
         max_output_bytes: Option<usize>,
     },
+    #[serde(skip)]
+    InsertPictureAt {
+        target: NativeRuntimeTarget,
+        bytes: Vec<u8>,
+        options: super::picture_object::NativePictureInsertOptions,
+    },
     PictureObjectAt {
         target: NativeRuntimeTarget,
         page: u32,
@@ -222,6 +228,10 @@ pub enum NativeRuntimeCommand {
         section: u32,
         start: u32,
     },
+    AgentInspect {
+        target: NativeRuntimeTarget,
+        query: super::agent_document::NativeAgentQuery,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
@@ -239,6 +249,13 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: Option<u32>,
         section: Option<u32>,
+    },
+    TableResizeEdge {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        point: NativeTableCellPoint,
+        tolerance: f64,
     },
     TableObject {
         target: NativeRuntimeTarget,
@@ -394,6 +411,12 @@ pub enum NativeRuntimeCommand {
     },
     Replace {
         target: NativeRuntimeTarget,
+        text: String,
+    },
+    /// One atomic, possibly multi-paragraph paste at a captured scalar range.
+    PasteTextRange {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
         text: String,
     },
     /// Replace a caller-named range, preserving the live selection for undo.
@@ -568,7 +591,7 @@ impl NativeRuntimeCommand {
                 >())
         };
         let bytes = match self {
-            Self::InsertPicture { bytes, .. } => {
+            Self::InsertPicture { bytes, .. } | Self::InsertPictureAt { bytes, .. } => {
                 if bytes.len() > MAX_PICTURE_BYTES {
                     return Err(NativeRuntimeError::InvalidArgument);
                 }
@@ -580,6 +603,29 @@ impl NativeRuntimeCommand {
                 .capacity()
                 .checked_add(password.as_ref().map_or(0, Vec::capacity)),
             Self::OpenRecovery { bytes, .. } => Some(bytes.capacity()),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::InsertBodyParagraphs {
+                        anchor,
+                        paragraphs,
+                        style,
+                        ..
+                    },
+                ..
+            } => {
+                if !anchor.cell_path.is_empty() || paragraphs.is_empty() || paragraphs.len() > 128 {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                paragraphs
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<String>())
+                    .and_then(|n| n.checked_add(style.as_ref().map_or(0, String::capacity)))
+                    .and_then(|n| {
+                        paragraphs
+                            .iter()
+                            .try_fold(n, |total, s| total.checked_add(s.capacity()))
+                    })
+            }
             Self::ExecuteCommand {
                 command: NativeEditCommand::InsertEquation { script, .. },
                 ..
@@ -593,7 +639,9 @@ impl NativeRuntimeCommand {
             | Self::SetSelection { selection, .. }
             | Self::SelectionFormatting { selection, .. }
             | Self::ExecuteCommand {
-                command: NativeEditCommand::EditTableGrid { selection, .. },
+                command:
+                    NativeEditCommand::EditTableGrid { selection, .. }
+                    | NativeEditCommand::DeleteBodyParagraph { selection },
                 ..
             }
             | Self::ParagraphStyles { selection, .. } => selection_bytes(selection),
@@ -616,6 +664,10 @@ impl NativeRuntimeCommand {
                 .and_then(|n| {
                     n.checked_add(super::commands::cell_appearance::property_bytes(character))
                 }),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetDocumentPageLayout { change },
+                ..
+            } => Some(change.retained_bytes()),
             Self::ExecuteCommand {
                 command: NativeEditCommand::SetPageBorderFill { properties, .. },
                 ..
@@ -655,8 +707,55 @@ impl NativeRuntimeCommand {
             }),
             Self::ReplaceRange {
                 selection, text, ..
+            }
+            | Self::PasteTextRange {
+                selection, text, ..
             } => selection_bytes(selection).and_then(|bytes| bytes.checked_add(text.capacity())),
-            Self::CaretRect { position, .. } | Self::TableObject { position, .. } => position
+            Self::ExecuteCommand {
+                command: NativeEditCommand::DocumentObjectAction { selection, action },
+                ..
+            } => selection_bytes(selection)
+                .and_then(|n| n.checked_add(serde_json::to_vec(action).ok()?.len())),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::CreatePopulatedTable { anchor, cells, .. },
+                ..
+            } => cells
+                .capacity()
+                .checked_mul(std::mem::size_of::<String>())
+                .and_then(|bytes| {
+                    cells
+                        .iter()
+                        .try_fold(bytes, |n, value| n.checked_add(value.capacity()))
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(anchor.as_ref().map_or(0, |p| {
+                        p.cell_path.capacity().saturating_mul(std::mem::size_of::<
+                            crate::document_core::native_interaction::NativeCellPathEntry,
+                        >())
+                    }))
+                }),
+            Self::ExecuteCommand {
+                command: NativeEditCommand::EditAddressedTable { position, action },
+                ..
+            } => position
+                .cell_path
+                .capacity()
+                .checked_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >())
+                .and_then(|bytes| bytes.checked_add(action.retained_bytes())),
+            Self::AgentInspect {
+                query:
+                    super::agent_document::NativeAgentQuery::TableCell { position, .. }
+                    | super::agent_document::NativeAgentQuery::TextLeaf { position },
+                ..
+            }
+            | Self::ExecuteCommand {
+                command: NativeEditCommand::ResizeTableEdge { position, .. },
+                ..
+            }
+            | Self::CaretRect { position, .. }
+            | Self::TableObject { position, .. } => position
                 .cell_path
                 .capacity()
                 .checked_mul(std::mem::size_of::<
@@ -837,6 +936,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         formatting: NativeSelectionFormatting,
     },
+    AgentInspection {
+        target: NativeRuntimeTarget,
+        report: String,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
@@ -853,6 +956,12 @@ pub enum NativeRuntimeOutput {
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
+    },
+    TableResizeEdge {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        edge: Option<super::table_resize::NativeTableResizeEdge>,
     },
     TableObject {
         target: NativeRuntimeTarget,
@@ -980,11 +1089,13 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::PictureMoved { .. } => "PictureMoved",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::DocumentHistory { .. } => "DocumentHistory",
+            Self::AgentInspection { .. } => "AgentInspection",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
             Self::PageBorderFill { .. } => "PageBorderFill",
             Self::HeaderFooter { .. } => "HeaderFooter",
             Self::TableObject { .. } => "TableObject",
+            Self::TableResizeEdge { .. } => "TableResizeEdge",
             Self::TextShape { .. } => "TextShape",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",

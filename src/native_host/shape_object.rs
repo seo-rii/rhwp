@@ -316,7 +316,7 @@ impl NativeEditor {
             if Self::validate_selection(core, &retained).is_ok() {
                 Ok(retained)
             } else {
-                super::object_deletion::selection_after_delete(core, owner(&address))
+                super::object_deletion::editable_selection_near_object(core, owner(&address))
             }
         })
     }

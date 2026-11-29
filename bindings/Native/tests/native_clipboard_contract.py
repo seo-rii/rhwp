@@ -2,6 +2,9 @@
 """Actual-library clipboard ABI contracts; no OS clipboard or visual assertions."""
 
 import argparse
+import io
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 import sys
 
@@ -75,6 +78,42 @@ def exercise(call, info):
     assert call("copySelection", cancelled["revision"])["payload"] == formatted
 
 
+def explicit_range(call, info):
+    revision = info()["revision"]
+    # The active selection is intentionally outside the addressed range.
+    original = selection((0, 3), (0, 1))
+    call("setSelection", revision, selection=selection((0, 3), (0, 3)))
+    revision = call("pasteText", revision, text="\nB")["outcome"]["revision"]
+    call("setSelection", revision, selection=original)
+    assert call("copySelection", revision)["payload"]["plainText"] == "새😀"
+    target = selection((1, 0), (1, 1))
+    outcome = call("pasteTextRange", revision, selection=target, text="가🌱\r\n둘\n")["outcome"]
+    changed = outcome["revision"]
+    assert outcome["documentChanged"] and outcome["historyChanged"] and changed > revision, outcome
+    assert outcome["selection"] == selection((3, 0), (3, 0)), outcome
+    call("setSelection", changed, selection=selection((1, 0), (3, 0)))
+    assert call("copySelection", changed)["payload"]["plainText"] == "가🌱\n둘\n"
+    restored = call("undo", changed)["outcome"]
+    assert restored["selection"] == original, restored
+    assert call("copySelection", restored["revision"])["payload"]["plainText"] == "새😀"
+    redone = call("redo", restored["revision"])["outcome"]
+    latest = redone["revision"]
+    call("setSelection", latest, selection=selection((1, 0), (3, 0)))
+    assert call("copySelection", latest)["payload"]["plainText"] == "가🌱\n둘\n"
+    rejected("staleRevision", lambda: call("pasteTextRange", revision, selection=target, text="x\ny"))
+    rejected("invalidArgument", lambda: call("pasteTextRange", latest, selection=selection((999, 1), (999, 1)), text="x\ny"))
+    assert info()["revision"] == latest and call("copySelection", latest)["payload"]["plainText"] == "가🌱\n둘\n"
+    remove = {"command": "deleteBodyParagraph", "selection": selection((2, 0), (2, 1))}
+    active = selection((0, 3), (0, 1))
+    call("setSelection", latest, selection=active)
+    removed = call("executeCommand", latest, command=remove)["outcome"]
+    assert removed["documentChanged"] and removed["historyChanged"]
+    call("setSelection", removed["revision"], selection=selection((1, 0), (2, 0)))
+    assert call("copySelection", removed["revision"])["payload"]["plainText"] == "가🌱\n"
+    restored = call("undo", removed["revision"])["outcome"]
+    assert restored["selection"] == active and call("copySelection", restored["revision"])["payload"]["plainText"] == "새😀"
+
+
 def sync_contract(library):
     host = NativeHost(library)
     handle = host.open_bytes()
@@ -85,6 +124,7 @@ def sync_contract(library):
             return host.request(handle, op=op, expectedRevision=revision, **fields)
 
         exercise(call, lambda: host.request(handle, op="info"))
+        explicit_range(call, lambda: host.request(handle, op="info"))
         for op in ("copySelection", "cutSelection", "pasteText", "pasteHtml"):
             fields = {"text": "x"} if op == "pasteText" else {"html": "<p>x</p>"} if op == "pasteHtml" else {}
             rejected("invalidArgument", lambda op=op, fields=fields: host.request(handle, op=op, **fields))
@@ -125,6 +165,9 @@ def worker_contract(library):
         copied = worker.wait(request)
         assert copied["ok"] and copied["kind"] == "clipboard", copied
         assert copied["payload"]["plainText"] == "새😀", copied
+        explicit_range(call, info)
+        revision = info()["revision"]
+        call("setSelection", revision, selection=selection((0, 1), (0, 3)))
         cut = call("cutSelection", revision)
         assert cut["payload"] == copied["payload"] and cut["outcome"]["documentChanged"], cut
         for op in ("copySelection", "cutSelection", "pasteText", "pasteHtml"):
@@ -135,6 +178,33 @@ def worker_contract(library):
             }))
     assert worker.is_finished()
 
+
+def prepended_section_contract(library):
+    with NativeWorker(library) as worker:
+        opened = completed(worker, {"op": "new", "replace": None})["info"]
+        target = {k: opened[k] for k in ("documentId", "revision")}
+        completed(worker, {"op": "beginEdit", "target": target, "selection": selection()})
+        for placement, lines in (("end", ["A", "B"]), ("start", ["서문", "둘째"])):
+            changed = completed(worker, {"op": "executeCommand", "target": target, "command": {
+                "command": "insertBodyParagraphs", "position": placement, "anchor": position(), "paragraphs": lines}})
+            target["revision"] = changed["outcome"]["revision"]
+        assert completed(worker, {"op": "info"})["info"]["pageCount"] == 1
+        for fmt in ("hwpx", "hwp"):
+            saved = completed(worker, {"op": "prepareSave", "target": target, "format": fmt})
+            content = worker.copy_buffer(saved)
+            completed(worker, {"op": "cancelSave", "documentId": target["documentId"], "token": saved["token"]})
+            if fmt == "hwpx":
+                with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                    root = ET.fromstring(archive.read("Contents/section0.xml"))
+                    paras = [p for p in root if p.tag.rsplit("}", 1)[-1] == "p"]
+                    for name in ("secPr", "colPr"):
+                        assert [sum(e.tag.rsplit("}", 1)[-1] == name for e in p.iter()) for p in paras] == [1, 0, 0, 0]
+            with NativeWorker(library) as reader:
+                reloaded = reader.wait(reader.open_bytes(content))["info"]
+                assert reloaded["pageCount"] == 1, (fmt, reloaded)
+                current = {k: reloaded[k] for k in ("documentId", "revision")}
+                snapshot = completed(reader, {"op": "accessibility", "target": current, "request": {"maxNodes": 16}})["snapshot"]
+                assert [p["text"] for p in snapshot["nodes"]] == ["서문", "둘째", "A", "B"], (fmt, snapshot)
 
 def nested_cell_contract(library, verify_save=False):
     fixture = (Path(__file__).resolve().parents[3]
@@ -170,6 +240,26 @@ def nested_cell_contract(library, verify_save=False):
         assert cell["role"] == "tableCellParagraph" and len(start["cellPath"]) == 2
         assert not cell["text"].strip(), cell
         call("beginEdit", selection={"anchor": start, "focus": cell["end"]})
+        # The last body paragraph in this form owns a table. Appending must add a real
+        # body paragraph after that control; writing into the last empty cell is a different edit.
+        body_nodes = [n for n in original if not n["start"]["cellPath"]]
+        assert body_nodes and any(n["start"]["cellPath"] for n in original)
+        first = min((n["start"] for n in body_nodes), key=lambda p: (p["section"], p["paragraph"], p["scalarOffset"]))
+        last = max((n["end"] for n in body_nodes), key=lambda p: (p["section"], p["paragraph"], p["scalarOffset"]))
+        old_cells = [n["text"] for n in original if n["start"]["cellPath"]]
+        for placement, at in (("end", last), ("start", first)):
+            command = {"command": "insertBodyParagraphs", "position": placement, "anchor": at, "paragraphs": ["새 본문🌱", "끝 문단"]}
+            before = target["revision"]
+            rejected("invalidArgument", lambda: call("executeCommand", command={**command, "style": "missing-no-such-style"}))
+            assert target["revision"] == before and nodes(worker, target) == original
+            inserted = edit("executeCommand", command=command)
+            assert inserted["documentChanged"] and not inserted["selection"]["focus"]["cellPath"], inserted
+            with_body = nodes(worker, target)
+            assert [n["text"] for n in with_body if n["start"]["cellPath"]] == old_cells
+            texts = [n["text"] for n in with_body if not n["start"]["cellPath"]]
+            assert (texts[-2:] if placement == "end" else texts[:2]) == ["새 본문🌱", "끝 문단"], texts
+            undone = edit("undo")
+            assert undone["selection"] == {"anchor": start, "focus": cell["end"]} and nodes(worker, target) == original
         pasted = edit("pasteText", text="가😀")
         end = pasted["selection"]["focus"]
         assert end == {**start, "scalarOffset": 2}, pasted
@@ -186,6 +276,20 @@ def nested_cell_contract(library, verify_save=False):
         assert nodes(worker, target) == before
         info = completed(worker, {"op": "info"})["info"]
         assert info["revision"] == revision and info["selection"] == selected
+
+        # Explicit MCP writing can add paragraphs inside the verified nested leaf.
+        # The interactive OS clipboard contract above intentionally remains single-line.
+        incoming = {"anchor": end, "focus": end}
+        outcome = edit("pasteTextRange", selection=incoming, text="甲\n🌱둘\n셋")
+        leaf = outcome["selection"]["focus"]
+        assert leaf["cellPath"][:-1] == start["cellPath"][:-1]
+        assert leaf["cellPath"][-1]["paragraph"] == start["cellPath"][-1]["paragraph"] + 2
+        assert leaf["scalarOffset"] == 1, leaf
+        selected_content = {"anchor": start, "focus": leaf}
+        edit("setSelection", selection=selected_content)
+        assert call("copySelection")["payload"]["plainText"] == "가😀甲\n🌱둘\n셋"
+        restored = edit("undo")
+        assert restored["selection"] == selected and nodes(worker, target) == before, restored
 
         cut = call("cutSelection")
         assert cut["payload"] == copied["payload"], cut
@@ -249,5 +353,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     sync_contract(args.library)
     worker_contract(args.library)
+    prepended_section_contract(args.library)
     nested_cell_contract(args.library, verify_save=args.verify_save)
     print('{"ok":true,"contract":"native-clipboard","sync":true,"worker":true,"byteReservation":true,"nestedCellText":true}')

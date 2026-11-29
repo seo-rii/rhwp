@@ -446,7 +446,7 @@ fn edge_mask(cell: &Cell, range: CellRange, scope: NativeCellBorderScope) -> [bo
     }
 }
 
-pub(super) fn with_batch(
+pub(in crate::native_host) fn with_batch(
     core: &mut DocumentCore,
     edit: impl FnOnce(&mut DocumentCore) -> Result<(), NativeHostError>,
 ) -> Result<(), NativeHostError> {
@@ -479,7 +479,19 @@ impl NativeEditor {
         selection: NativeTextSelection,
         all: bool,
         scope: NativeCellBorderScope,
+        changes: Properties,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.format_matching_table_cells(revision, selection, all, scope, changes, |_| true)
+    }
+
+    pub(super) fn format_matching_table_cells(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        scope: NativeCellBorderScope,
         mut changes: Properties,
+        include: impl Fn(&Cell) -> bool,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
         validate_patch(&mut changes, scope)?;
@@ -504,7 +516,7 @@ impl NativeEditor {
         let mut zone = None;
         let mut any_visual_difference = false;
         let mut zone_edges: [Option<Value>; 4] = Default::default();
-        for (index, cell) in block.cells() {
+        for (index, cell) in block.cells().filter(|(_, c)| include(c)) {
             let current = block.properties(core, index)?;
             let mask = edge_mask(
                 cell,

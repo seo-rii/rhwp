@@ -1311,6 +1311,43 @@ impl Paragraph {
         self.shift_position_metadata_for_stream_insertion(insert_pos, 8);
     }
 
+    /// Keep the section's initial layout definitions on its first paragraph when
+    /// inserting before it. Other controls and later column changes belong to
+    /// their original paragraph. Preserve both stream slots and CTRL_DATA.
+    pub(crate) fn move_initial_definitions_to(&mut self, first: &mut Self) {
+        let mut section = None;
+        let mut column = None;
+        for (index, (control, position)) in self
+            .controls
+            .iter()
+            .zip(self.control_text_positions())
+            .enumerate()
+        {
+            if position == 0 {
+                match control {
+                    Control::SectionDef(_) if section.is_none() => section = Some(index),
+                    Control::ColumnDef(_) if column.is_none() => column = Some(index),
+                    _ => {}
+                }
+            }
+        }
+        // Remove indices from back to front and prepend each definition to retain
+        // both their order and unrelated field ownership in the displaced paragraph.
+        let mut indices = [section, column];
+        indices.sort_unstable();
+        for index in indices.into_iter().rev().flatten() {
+            let record = self.ctrl_data_records.get_mut(index).and_then(Option::take);
+            let control = self.remove_control_slot_like_hwpx_export(index);
+            first
+                .insert_leading_definition(0, control, &crate::storage::Unbounded)
+                .unwrap_or_else(|never| match never {});
+            first.ctrl_data_records[0] = record;
+            first.char_count = first.char_count.saturating_add(CTRL_CHAR_CODE_UNITS);
+        }
+        first.control_mask =
+            Self::compute_control_mask_for(&first.text, &first.controls, &first.field_ranges);
+    }
+
     /// 구역·단 정의를 보강할 때 기존 선행 컨트롤의 슬롯과 소유 인덱스를 보존한다.
     pub(crate) fn insert_leading_definition<S: crate::storage::Storage>(
         &mut self,

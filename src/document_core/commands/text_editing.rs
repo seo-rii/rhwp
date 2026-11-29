@@ -4965,7 +4965,11 @@ impl DocumentCore {
 
         // 조판 갱신
         self.document.sections[section_idx].raw_stream = None;
-        self.rebuild_section(section_idx);
+        if self.batch_mode {
+            self.recompose_section(section_idx);
+        } else {
+            self.rebuild_section(section_idx);
+        }
         // 단 폭이 바뀌면 각주 영역 폭도 바뀐다. 한/글처럼 이미 있는 각주도 새 폭으로 다시 나눈다.
         if wrap_changed {
             self.reflow_body_footnotes(section_idx);
@@ -5282,6 +5286,7 @@ impl DocumentCore {
             if let [new_first, displaced, ..] = &mut paragraphs[..] {
                 new_first.column_type = std::mem::take(&mut displaced.column_type);
                 new_first.raw_break_type = std::mem::take(&mut displaced.raw_break_type);
+                displaced.move_initial_definitions_to(new_first);
             }
         }
 

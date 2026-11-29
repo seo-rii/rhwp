@@ -476,9 +476,105 @@ def cell_insertion(library):
                 assert accepted("info")["info"]["revision"] == target["revision"]
 
 
+def addressed_insertion(library, ending_fixture=None):
+    from pathlib import Path
+
+    with NativeWorker(library) as worker:
+        def call(**request):
+            return worker.wait(worker.submit(request))
+
+        def accepted(**request):
+            result = call(**request)
+            assert result['ok'], result
+            return result
+
+        def insert(placement, width=None, data=PNG, expected=None):
+            options = {'placement': placement}
+            if width is not None:
+                options['widthMm'] = width
+            issued = worker.host.host_request(op='workerInsertPictureAt', worker=worker.worker,
+                target=expected or target, options=options, data=data)
+            return worker.wait(issued['requestId'])
+
+        def saved():
+            prepared = accepted(op='prepareSave', target=target, format='hwpx')
+            raw = worker.copy_buffer(prepared)
+            accepted(op='cancelSave', documentId=target['documentId'], token=prepared['token'])
+            return raw
+
+        def xml(raw):
+            with ZipFile(BytesIO(raw)) as package:
+                return ElementTree.fromstring(package.read('Contents/section0.xml'))
+
+        def flow(paragraph):
+            result = []
+            for node in paragraph.iter():
+                if node.tag.rsplit('}', 1)[-1] == 't':
+                    result.extend(node.text or '')
+                elif node.tag.rsplit('}', 1)[-1] == 'pic':
+                    result.append('<picture>')
+            return result
+
+        assert worker.host.call('capabilities')['insertPictureAt']
+        info = accepted(op='new', replace=None)['info']
+        target = {key:info[key] for key in ('documentId','revision')}
+        start = dict(section=0,paragraph=0,scalarOffset=0,cellPath=[])
+        accepted(op='beginEdit', target=target, selection=dict(anchor=start,focus=start))
+        target['revision'] = accepted(op='pasteText', target=target, text='서문\n앞😀기준뒤')['outcome']['revision']
+        prior = dict(anchor=start,focus={**start,'scalarOffset':1})
+        accepted(op='setSelection', target=target, selection=prior)
+        original = saved()
+        after = dict(kind='after',section=0,paragraph=1,scalarOffset=4)
+        for options, width, data in [(after,4.9,PNG),(after,400.1,PNG),({**after,'paragraph':999},25.4,PNG),(after,25.4,b'not an image')]:
+            rejected = insert(options,width,data)
+            assert not rejected['ok'], rejected
+            assert accepted(op='info')['info']['revision'] == target['revision']
+            assert saved() == original
+        stale = dict(target)
+        result = insert(after,25.4)
+        assert result['ok'], result
+        target['revision'] = result['outcome']['revision']
+        assert not insert(after,25.4,expected=stale)['ok']
+        document = saved()
+        paragraphs=xml(document).findall('hp:p',PARAGRAPH_NS)
+        assert len(paragraphs)==2 and flow(paragraphs[1]) == [*'앞😀기준','<picture>','뒤'], [flow(p) for p in paragraphs]
+        pic=paragraphs[1].find('.//hp:pic',PARAGRAPH_NS)
+        size=pic.find('hp:sz',PARAGRAPH_NS)
+        assert (size.get('width'),size.get('height')) == ('7200','3600'),size.attrib
+        assert pic.find('hp:pos',PARAGRAPH_NS).get('treatAsChar') == '1'
+        with ZipFile(BytesIO(document)) as package:
+            assert any(package.read(entry)==PNG for entry in package.namelist() if entry.startswith('BinData/'))
+        undone=accepted(op='undo', target=target)['outcome']
+        assert undone['selection'] == prior, undone
+        target['revision']=undone['revision']
+        assert [flow(p) for p in xml(saved()).findall('hp:p',PARAGRAPH_NS)] == [list('서문'),list('앞😀기준뒤')]
+
+        fixture=Path(ending_fixture) if ending_fixture else Path(__file__).resolve().parents[3] / 'samples/issue5599_oracle/3191107_leave_request_form.hwpx'
+        reopened = worker.wait(worker.open_bytes(fixture.read_bytes(),replace=target))
+        assert reopened['ok'],reopened
+        target = {key:reopened['info'][key] for key in ('documentId','revision')}
+        tables=xml(saved()).findall('.//hp:tbl',PARAGRAPH_NS)
+        assert tables
+        first=accepted(op='agentInspect',target=target,query={'kind':'info'})['data']['firstBody']
+        accepted(op='beginEdit',target=target,selection=dict(anchor=first,focus=first))
+        result=insert({'kind':'end'})
+        assert result['ok'],result
+        target['revision']=result['outcome']['revision']
+        root=xml(saved())
+        after_tables=root.findall('.//hp:tbl',PARAGRAPH_NS)
+        assert len(after_tables)==len(tables) and all(ElementTree.tostring(a)==ElementTree.tostring(b) for a,b in zip(tables,after_tables))
+        paragraph=root.findall('hp:p',PARAGRAPH_NS)[-1]
+        pic=paragraph.find('hp:run/hp:pic',PARAGRAPH_NS)
+        assert pic is not None and flow(paragraph)==['<picture>']
+        size=pic.find('hp:sz',PARAGRAPH_NS)
+        assert (size.get('width'),size.get('height'))==('300','150'),size.attrib
+        target['revision']=accepted(op='undo',target=target)['outcome']['revision']
+        assert not xml(saved()).findall('.//hp:pic',PARAGRAPH_NS)
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True)
     library = parser.parse_args().library
     run(library)
     cell_insertion(library)
+    addressed_insertion(library)

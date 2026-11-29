@@ -211,6 +211,7 @@ pub(super) fn draw_svg_fragment(
         0,
         0,
         sampling,
+        None,
     )
 }
 
@@ -230,6 +231,7 @@ pub(super) fn draw_image_bytes(
     brightness: i8,
     contrast: i8,
     sampling: ImageSampling,
+    pdf_raster_scale: Option<f32>,
 ) -> bool {
     // 빈 자르기 선택은 정상적인 빈 출력이며 누락 그림 대체 표시 대상이 아니다.
     if crop.is_some_and(|(l, t, r, b)| r <= l || b <= t) {
@@ -326,8 +328,10 @@ pub(super) fn draw_image_bytes(
     // [#3460] HWPX BinData 는 SVG 를 그대로 담는다(`<hc:img>` → `Format="svg"`). skia 디코더는
     // SVG 를 읽지 못해 종전에는 회색 자리표시자만 남았다. 같은 모듈의 resvg 로 목적지 크기에
     // 맞춰 먼저 래스터화하면 이후 크롭·채움·효과 경로를 그대로 탈 수 있다.
-    let svg_size = crate::renderer::svg_fragment::is_svg_prefix(bytes)
-        .then(|| (width, height, canvas_raster_scale(canvas)));
+    let svg_size = crate::renderer::svg_fragment::is_svg_prefix(bytes).then(|| {
+        let scale = pdf_raster_scale.unwrap_or_else(|| canvas_raster_scale(canvas));
+        (width, height, scale)
+    });
     let binary_effect =
         matches!(effect, ImageEffect::BlackWhite | ImageEffect::Pattern8x8).then_some(effect);
     // 같은 원본의 중립 캐시가 색조 변환을 우회하지 않도록 변환 조건도 구분한다.
@@ -336,6 +340,8 @@ pub(super) fn draw_image_bytes(
     // 소수 좌표에 다시 놓으면 재표본이 0.5px 선과 작은 글자를 이웃 두 픽셀로 흐린다.
     // crop·타일·정렬 배치와 원본 픽셀을 바꾸는 이진·색조 효과는 기존 경로를 유지한다.
     let svg_device_window = svg_size
+        // A PDF has point geometry, not device pixels to snap an inline picture to.
+        .filter(|_| pdf_raster_scale.is_none())
         .filter(|_| !is_raster_only_svg(bytes))
         .filter(|_| {
             binary_effect.is_none()
@@ -424,6 +430,7 @@ pub(super) fn draw_image_bytes(
                 0,
                 0,
                 sampling,
+                None,
             );
         }
         // Binary effects are applied in source pixels before placement/filtering.

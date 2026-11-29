@@ -32,6 +32,10 @@ use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
+#[path = "body_paragraph_writing.rs"]
+mod body_paragraph_writing;
+pub use body_paragraph_writing::NativeBodyParagraphPlacement;
+
 #[path = "cell_appearance.rs"]
 pub(super) mod cell_appearance;
 #[path = "text_shape.rs"]
@@ -39,11 +43,15 @@ pub(crate) mod text_shape;
 pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
+pub(super) use cell_paragraph_commands::check_structural_cell_paragraph;
 #[path = "table_grid.rs"]
 mod table_grid;
 #[path = "table_navigation.rs"]
 mod table_navigation;
 pub use table_grid::NativeTableGridAction;
+#[path = "addressed_table.rs"]
+pub mod addressed_table;
+use addressed_table::{NativeAddressedTableAction, NativeTablePlacement};
 
 pub const MAX_CREATE_TABLE_ROWS: u16 = 256;
 pub const MAX_CREATE_TABLE_COLUMNS: u16 = 256;
@@ -361,6 +369,17 @@ pub enum NativeEditCommand {
     DeleteForward {},
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
+    /// Add real body paragraphs before or after their owning controls in one history entry.
+    InsertBodyParagraphs {
+        position: NativeBodyParagraphPlacement,
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
+    /// Remove one complete plain body paragraph. Preserve controls in their owning paragraph.
+    DeleteBodyParagraph {
+        selection: NativeTextSelection,
+    },
     /// Insert a displayed HWP equation at a collapsed body caret. Font size
     /// uses HWPUNIT (100 per point), with a default of 10 points. Color
     /// is a 24-bit COLORREF (0x00BBGGRR), with black as the default.
@@ -418,6 +437,16 @@ pub enum NativeEditCommand {
         rows: u16,
         columns: u16,
     },
+    CreatePopulatedTable {
+        placement: NativeTablePlacement,
+        anchor: Option<NativeTextPosition>,
+        columns: u16,
+        cells: Vec<String>,
+    },
+    EditAddressedTable {
+        position: NativeTextPosition,
+        action: NativeAddressedTableAction,
+    },
     FormatTableCells {
         selection: NativeTextSelection,
         #[serde(default)]
@@ -445,6 +474,10 @@ pub enum NativeEditCommand {
         section: u32,
         settings: NativePageSetupSettings,
     },
+    /// Apply the same sparse Studio layout change to every document section in one undo step.
+    SetDocumentPageLayout {
+        change: super::page_layout::NativeDocumentPageLayout,
+    },
     SetPageBorderFill {
         section: u32,
         properties: serde_json::Map<String, serde_json::Value>,
@@ -468,6 +501,18 @@ pub enum NativeEditCommand {
     },
     DeleteTableObject {
         position: NativeTextPosition,
+    },
+    DocumentObjectAction {
+        selection: NativeTextSelection,
+        action: super::agent_document::NativeDocumentObjectAction,
+    },
+    ResizeTableEdge {
+        page: u32,
+        font_generation: u64,
+        position: NativeTextPosition,
+        axis: super::table_resize::NativeTableAxis,
+        boundary: u16,
+        delta: i32,
     },
     ResizeTableObject {
         table: NativeTableObjectAddress,
@@ -579,6 +624,21 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
+            NativeEditCommand::InsertBodyParagraphs {
+                position,
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_body_paragraphs(
+                expected_revision,
+                &anchor,
+                position,
+                &paragraphs,
+                style.as_deref(),
+            )?,
+            NativeEditCommand::DeleteBodyParagraph { selection } => {
+                self.delete_body_paragraph(expected_revision, &selection)?
+            }
             NativeEditCommand::InsertEquation {
                 script,
                 font_size,
@@ -633,6 +693,17 @@ impl NativeEditor {
             NativeEditCommand::CreateTable { rows, columns } => {
                 self.create_table(expected_revision, rows, columns)?
             }
+            NativeEditCommand::CreatePopulatedTable {
+                placement,
+                anchor,
+                columns,
+                cells,
+            } => {
+                self.create_populated_table(expected_revision, placement, anchor, columns, cells)?
+            }
+            NativeEditCommand::EditAddressedTable { position, action } => {
+                self.edit_addressed_table(expected_revision, position, action)?
+            }
             NativeEditCommand::FormatTableCells {
                 selection,
                 all,
@@ -664,6 +735,9 @@ impl NativeEditor {
                 all,
                 action,
             } => self.edit_table_grid(expected_revision, selection, all, action)?,
+            NativeEditCommand::SetDocumentPageLayout { change } => {
+                self.set_document_page_layout(expected_revision, change)?
+            }
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }
@@ -735,6 +809,24 @@ impl NativeEditor {
             NativeEditCommand::DeleteTableObject { position } => {
                 self.delete_table_object(expected_revision, position)?
             }
+            NativeEditCommand::DocumentObjectAction { selection, action } => {
+                self.document_object_action(expected_revision, selection, action)?
+            }
+            NativeEditCommand::ResizeTableEdge {
+                page,
+                font_generation,
+                position,
+                axis,
+                boundary,
+                delta,
+            } => self.resize_table_edge(
+                expected_revision,
+                (page, font_generation),
+                position,
+                axis,
+                boundary,
+                delta,
+            )?,
             NativeEditCommand::ResizeTableObject {
                 table,
                 width,
@@ -780,50 +872,60 @@ impl NativeEditor {
         }
 
         self.edit_explicit_ranges_transaction(revision, |core| {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct TableLocation {
-                #[serde(rename = "paraIdx", alias = "cellParaIdx")]
-                paragraph: u32,
-                control_idx: u32,
-            }
-
-            // With semantic controls excluded, the scalar caret is also the
-            // logical caret used by both core table constructors.
-            let section = caret.section as usize;
-            let paragraph = caret.paragraph as usize;
-            let offset = caret.scalar_offset as usize;
-            let created = if caret.cell_path.is_empty() {
-                core.create_table_native(section, paragraph, offset, rows, columns)?
-            } else {
-                core.create_table_in_cell_by_path_native(
-                    section,
-                    paragraph,
-                    &legacy_cell_path(&caret.cell_path),
-                    offset,
-                    rows,
-                    columns,
-                    None,
-                    None,
-                    true,
-                )?
-            };
-            let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
-                HwpError::RenderError(format!("invalid table creation location: {error}"))
-            })?;
-            let mut first_cell = caret;
-            first_cell.set_leaf_paragraph(location.paragraph);
-            first_cell.scalar_offset = 0;
-            first_cell.cell_path.push(NativeCellPathEntry {
-                control: location.control_idx,
-                cell: 0,
-                paragraph: 0,
-            });
+            let first_cell = Self::create_table_at(core, caret, rows, columns)?;
             Ok(NativeTextSelection {
                 anchor: first_cell.clone(),
                 focus: first_cell,
             })
         })
+    }
+
+    fn create_table_at(
+        core: &mut DocumentCore,
+        caret: NativeTextPosition,
+        rows: u16,
+        columns: u16,
+    ) -> Result<NativeTextPosition, NativeHostError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TableLocation {
+            #[serde(rename = "paraIdx", alias = "cellParaIdx")]
+            paragraph: u32,
+            control_idx: u32,
+        }
+
+        // With semantic controls excluded, the scalar caret is also the
+        // logical caret used by both core table constructors.
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let offset = caret.scalar_offset as usize;
+        let created = if caret.cell_path.is_empty() {
+            core.create_table_native(section, paragraph, offset, rows, columns)?
+        } else {
+            core.create_table_in_cell_by_path_native(
+                section,
+                paragraph,
+                &legacy_cell_path(&caret.cell_path),
+                offset,
+                rows,
+                columns,
+                None,
+                None,
+                true,
+            )?
+        };
+        let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
+            HwpError::RenderError(format!("invalid table creation location: {error}"))
+        })?;
+        let mut first_cell = caret;
+        first_cell.set_leaf_paragraph(location.paragraph);
+        first_cell.scalar_offset = 0;
+        first_cell.cell_path.push(NativeCellPathEntry {
+            control: location.control_idx,
+            cell: 0,
+            paragraph: 0,
+        });
+        Ok(first_cell)
     }
 
     pub(super) fn formatting_paragraph(&self) -> Result<&Paragraph, NativeHostError> {
@@ -1314,6 +1416,54 @@ impl NativeEditor {
             Ok(NativeTextSelection {
                 anchor: after.clone(),
                 focus: after,
+            })
+        })
+    }
+
+    fn delete_body_paragraph(
+        &mut self,
+        revision: u64,
+        selection: &NativeTextSelection,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        Self::validate_selection(self.session().document(), selection)?;
+        let (start, end) = selection.ordered();
+        if start.section != end.section
+            || start.paragraph != end.paragraph
+            || !start.cell_path.is_empty()
+            || !end.cell_path.is_empty()
+            || start.scalar_offset != 0
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete body paragraph".into(),
+            ));
+        }
+        let s = start.section as usize;
+        let p = start.paragraph as usize;
+        let paragraphs = &self.session().document().document().sections[s].paragraphs;
+        let item = &paragraphs[p];
+        if end.scalar_offset as usize != item.text.chars().count() || paragraphs.len() <= 1 {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete paragraph in a section with at least two paragraphs".into(),
+            ));
+        }
+        // A section definition, table, footnote or header/footer belongs to its paragraph.
+        // The scalar replacement adapter checks inline controls and preserves their structures.
+        Self::check_editable_text_span(self.session().document(), selection)?;
+        if !item.controls.is_empty()
+            || !item.field_ranges.is_empty()
+            || !item.orphan_field_ends.is_empty()
+        {
+            return self.replace_range(revision, selection, "");
+        }
+        let survivor = p.min(paragraphs.len() - 2);
+        let mut caret = start.clone();
+        caret.paragraph = survivor as u32;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            core.delete_paragraph_native(s, p)?;
+            Ok(NativeTextSelection {
+                anchor: caret.clone(),
+                focus: caret,
             })
         })
     }
