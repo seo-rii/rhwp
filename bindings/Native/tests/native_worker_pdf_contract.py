@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from native_host import NativeCallError
@@ -19,6 +20,8 @@ def run(library, native_skia, proof=None):
         assert capabilities["abiVersion"] == 1
         assert capabilities["livePdfExport"] is native_skia
         assert capabilities["documentPdfExport"] is native_skia
+        assert capabilities["documentPdfProgress"] is native_skia
+        assert worker.host.host_request(op="workerPoll", worker=worker.worker) == {"ok": True, "completion": None}
         info = worker.wait(worker.submit({"op": "new"}))["info"]
         target = {"documentId": info["documentId"], "revision": info["revision"]}
         command = {
@@ -104,16 +107,52 @@ def document_export(page_export):
     }
 
 
+def wait_with_page_counts(worker, command, total, *, cancel_midway=False):
+    request = worker.submit(command)
+    counts = []
+    cancelled = False
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        response = worker.host.host_request(op="workerPoll", worker=worker.worker,
+                                            progressRequestId=request, waitMs=0 if cancel_midway else 1)
+        progress = response["progress"]
+        if progress is not None:
+            assert progress["requestId"] == request and progress["totalPages"] == total, progress
+            done = progress["completedPages"]
+            assert 0 <= done <= total and (not counts or done >= counts[-1]), (counts, progress)
+            if not counts or counts[-1] != done:
+                counts.append(done)
+            if cancel_midway and not cancelled and 0 < done < total:
+                cancelled = worker.cancel(request) == "cancelled"
+        if (completion := response["completion"]) is not None:
+            assert completion["requestId"] == request, completion
+            if cancelled or not completion["ok"]:
+                assert progress is None and "buffer" not in completion, response
+            elif completion["kind"] == "exportedPdf":
+                assert counts and counts[-1] == total, (counts, response)
+            # A drained request, including one that returned an error, has no progress to reuse.
+            drained = worker.host.host_request(op="workerPoll", worker=worker.worker, progressRequestId=request)
+            assert drained["completion"] is None and drained["progress"] is None, drained
+            return completion, counts
+    raise AssertionError(f"PDF request {request} did not finish; observed counts {counts}")
+
+
 def check_document_export(worker, page_export, max_range_pages, proof):
     command = document_export(page_export)
     target = command["target"]
-    for _ in range(max_range_pages):
+    markers = ["WorkerPDF"]
+    for index in range(max_range_pages):
         inserted = worker.wait(worker.submit({
             "op": "executeCommand", "target": target,
             "command": {"command": "insertLayoutBreak", "column": False},
         }))
         assert inserted["ok"], inserted
         target["revision"] = inserted["outcome"]["revision"]
+        marker = f"Sheet{index + 2:03d}"
+        markers.append(marker)
+        typed = worker.wait(worker.submit({"op": "replace", "target": target, "text": marker + " "}))
+        assert typed["ok"], typed
+        target["revision"] = typed["outcome"]["revision"]
 
     last_page_text = "Last selectable PDF page"
     replaced = worker.wait(worker.submit({"op": "replace", "target": target, "text": last_page_text}))
@@ -122,9 +161,14 @@ def check_document_export(worker, page_export, max_range_pages, proof):
     target["revision"] = live["revision"]
     assert live["pageCount"] > max_range_pages and live["isDirty"], live
 
-    short = worker.wait(worker.submit(dict(command, maxOutputBytes=1)))
+    total = live["pageCount"]
+    short, _ = wait_with_page_counts(worker, dict(command, maxOutputBytes=1), total)
     assert short["code"] == "limitExceeded" and "buffer" not in short, short
-    exported = worker.wait(worker.submit(command))
+    cancelled, observed = wait_with_page_counts(worker, command, total, cancel_midway=True)
+    assert cancelled["kind"] == "cancelled" and "buffer" not in cancelled, (observed, cancelled)
+    # Old consumers may omit the optional progress request and still receive one complete PDF.
+    legacy = worker.copy_buffer(worker.wait(worker.submit(command)))
+    exported, counts = wait_with_page_counts(worker, command, total)
     assert exported["ok"] and exported["kind"] == "exportedPdf", exported
     assert exported["target"] == target and exported["fontGeneration"] == command["fontGeneration"]
     assert exported["firstPage"] == 0 and exported["pageCount"] == live["pageCount"], exported
@@ -133,14 +177,19 @@ def check_document_export(worker, page_export, max_range_pages, proof):
     pdf = worker.copy_buffer(exported)
     assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
     assert live["pageCount"] in [int(count) for count in re.findall(rb"/Count\s+(\d+)\b", pdf)]
+    assert legacy.startswith(b"%PDF-") and legacy.rstrip().endswith(b"%%EOF")
+    assert re.findall(rb"/MediaBox\s*\[[^]]+\]", pdf) == re.findall(rb"/MediaBox\s*\[[^]]+\]", legacy)
     if proof:
         # Let the acceptance host run its own text extractor against these exact bytes.
         proof.write_bytes(pdf)
-    elif pdftotext := shutil.which("pdftotext"):
+    if pdftotext := shutil.which("pdftotext"):
         extracted = subprocess.run([pdftotext, "-", "-"], input=pdf, check=True, capture_output=True)
+        old = subprocess.run([pdftotext, "-", "-"], input=legacy, check=True, capture_output=True)
+        assert old.stdout == extracted.stdout
         pages = [b"".join(page.split()) for page in extracted.stdout.split(b"\f")]
-        assert b"WorkerPDF" in pages[0]
+        assert len(markers) == total and all(marker.encode() in pages[i] for i, marker in enumerate(markers))
         assert last_page_text.replace(" ", "").encode() in pages[live["pageCount"] - 1]
+    print(f"Verified {total} PDF pages; progress {counts}; cancelled at {observed[-1]}/{total}.")
 
 
 if __name__ == "__main__":

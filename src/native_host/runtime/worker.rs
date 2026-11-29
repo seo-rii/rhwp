@@ -106,6 +106,7 @@ fn execute(
     shared: &Shared,
     phase: &AtomicU8,
     reservation: &ByteReservation,
+    pdf_progress: Option<&NativePdfProgressObserver>,
 ) -> Result<NativeRuntimeOutput, NativeHostError> {
     use NativeRuntimeCommand as C;
     use NativeRuntimeOutput as O;
@@ -625,10 +626,20 @@ fn execute(
                 } else {
                     (0, session.document().page_count())
                 };
-                let bytes = session.export_pdf(first_page, page_count, max_output_bytes, || {
-                    phase.load(Ordering::Acquire) != CANCELLED
-                        && shared.lifecycle.load(Ordering::Acquire) == RUNNING
-                })?;
+                let bytes = session.export_pdf(
+                    first_page,
+                    page_count,
+                    max_output_bytes,
+                    || {
+                        phase.load(Ordering::Acquire) != CANCELLED
+                            && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+                    },
+                    |completed, total| {
+                        if let Some(progress) = pdf_progress {
+                            progress.report(completed, total);
+                        }
+                    },
+                )?;
                 Ok(match bytes {
                     Some(bytes) => O::ExportedPdf {
                         target,
@@ -642,7 +653,7 @@ fn execute(
             }
             #[cfg(not(feature = "native-skia"))]
             {
-                let _ = (command, max_output_bytes);
+                let _ = (command, max_output_bytes, pdf_progress);
                 Err(NativeHostError::FeatureDisabled)
             }
         }
@@ -982,6 +993,7 @@ pub(super) fn worker_loop(
                 shared,
                 &request.phase,
                 &request.reservation,
+                request.pdf_progress.as_ref(),
             )
             .map_err(NativeRuntimeFailure::from)
         };

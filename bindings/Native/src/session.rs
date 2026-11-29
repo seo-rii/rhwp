@@ -443,6 +443,7 @@ enum HostRequest {
     WorkerPoll {
         worker: u64,
         wait_ms: Option<u64>,
+        progress_request_id: Option<NativeRequestId>,
     },
     WorkerCancel {
         worker: u64,
@@ -567,22 +568,34 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                     bytes: data.to_vec(),
                 })))
             }),
-            HostRequest::WorkerPoll { worker, wait_ms } => HOST.with(|host| {
+            HostRequest::WorkerPoll { worker, wait_ms, progress_request_id } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                // A successful poll removes the request. Hold its bounded observer across that call.
+                let observer = progress_request_id.and_then(|id| runtime.pdf_progress(id));
                 let wait = Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WORKER_POLL_WAIT_MS));
-                match runtime.recv_timeout(wait) {
-                    Ok(None) => Ok(json!({"ok":true,"completion":null})),
+                let mut failed = false;
+                let completion = match runtime.recv_timeout(wait) {
+                    Ok(None) => Value::Null,
                     Ok(Some(completion)) => {
+                        failed = Some(completion.request_id) == progress_request_id
+                            && !matches!(&completion.result, Ok(NativeRuntimeOutput::ExportedPdf { .. }));
                         let mut output=match completion.result {
                             Ok(output) => worker_output(&mut host,worker,output),
                             Err(error) => json!({"ok":false,"code":error.code,"error":error.message}),
                         };
                         output["requestId"]=json!(completion.request_id);
-                        Ok(json!({"ok":true,"completion":output}))
+                        output
                     }
-                    Err(error) => Ok(json!({"ok":false,"code":error.code(),"error":error.to_string()})),
+                    Err(error) => return Ok(json!({"ok":false,"code":error.code(),"error":error.to_string()})),
+                };
+                let mut envelope = json!({"ok":true,"completion":completion});
+                if let Some(id) = progress_request_id {
+                    envelope["progress"] = observer.filter(|_| !failed).and_then(|o| o.pages())
+                        .map(|(completed, total)| json!({"requestId":id,"completedPages":completed,"totalPages":total}))
+                        .unwrap_or(Value::Null);
                 }
+                Ok(envelope)
             }),
             HostRequest::WorkerCancel { worker,request_id } => HOST.with(|host| {
                 let host=host.borrow();
@@ -1064,6 +1077,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
             rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
         capabilities["documentDocxExport"] = true.into();
         capabilities["documentPdfExport"] = cfg!(feature = "native-skia").into();
+        capabilities["documentPdfProgress"] = cfg!(feature = "native-skia").into();
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
         capabilities["shapeObjectProperties"] = true.into();
