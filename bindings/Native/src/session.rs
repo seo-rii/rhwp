@@ -1087,6 +1087,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["characterFontColorFormatting"] = true.into();
         capabilities["characterFontLanguageSlots"] = true.into();
         capabilities["characterMetricsFormatting"] = true.into();
+        capabilities["multiParagraphCharacterFormatting"] = true.into();
         capabilities["characterTypingFormatting"] = true.into();
         capabilities["characterDecorationFormatting"] = true.into();
         capabilities["characterHighlightFormatting"] = true.into();

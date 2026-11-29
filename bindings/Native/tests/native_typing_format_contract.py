@@ -196,6 +196,57 @@ def run(library):
         expect_context("맨왼오")
         assert format_at(starting_caret) == base
 
+        assert capabilities["multiParagraphCharacterFormatting"]
+        for in_cell in (False, True):
+            new_document()
+            first = caret(0)["focus"]
+            if in_cell:
+                first = command("createTable", rows=1, columns=2)["selection"]["focus"]
+                first = command("createTable", rows=1, columns=1)["selection"]["focus"]
+            edit("replace", text="가😀끝")
+            middle = command("splitParagraph")["selection"]["focus"]
+            last = command("splitParagraph")["selection"]["focus"]
+            edit("replace", text="나다끝")
+            selected_tail = selection_at(last, 0, 2)
+            edit("setSelection", selection=selected_tail)
+            command("setParagraphAlignment", alignment="right")
+            command("formatCharacters", italic=True)
+            span = {"anchor": {**last, "scalarOffset": 2}, "focus": {**first, "scalarOffset": 1}}
+            before_range = format_at(span)
+            assert before_range["italic"] == {"kind": "mixed"} and before_range["mixedAlignment"], before_range
+            original_color = before_range["textColor"]
+            expected = uniform("#2040f2")
+            revision = target["revision"]
+            changed = command("formatCharacters", textColor="#2040F2")
+            assert changed["selection"] == span and changed["revision"] == revision + 1 and changed["historyChanged"], changed
+            actual = format_at(span)
+            assert actual == {**before_range, "textColor": expected}, actual
+            assert not command("formatCharacters", textColor="#2040f2")["historyChanged"]
+            for file_format in ("hwp", "hwpx"):
+                save_and_verify(file_format, span, actual)
+            assert format_at(selection_at(first, 0, 1))["textColor"] == original_color
+            assert format_at(selection_at(last, 2, 3))["textColor"] == original_color
+            assert format_at(selection_at(middle, 0))["textColor"] == expected
+            assert format_at(selection_at(last, 0, 2))["italic"] == uniform(True)
+            assert edit("undo")["selection"] == span and format_at(span) == before_range
+            assert edit("redo")["selection"] == span and format_at(span) == actual
+            # The half-open end at the next paragraph's start excludes that paragraph.
+            through_empty = {"anchor": first, "focus": last}
+            edit("setSelection", selection=through_empty)
+            command("formatCharacters", textColor="#785612")
+            assert format_at(selection_at(first, 0, 3))["textColor"] == uniform("#785612")
+            assert format_at(selection_at(last, 0, 2))["textColor"] == expected
+            only_separator = {"anchor": {**first, "scalarOffset": 3}, "focus": middle}
+            edit("setSelection", selection=only_separator)
+            assert not command("formatCharacters", italic=True)["historyChanged"]
+            edit("setSelection", selection=span)
+            rejected = call("executeCommand", command={"command": "setParagraphAlignment", "alignment": "left"})
+            assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
+            if in_cell:
+                other_cell = {**first, "cellPath": [{**first["cellPath"][0], "cell": 1, "paragraph": 0}]}
+                invalid = call("setSelection", selection={"anchor": first, "focus": other_cell})
+                assert not invalid["ok"], invalid
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

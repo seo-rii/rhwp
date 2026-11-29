@@ -400,9 +400,9 @@ fn prepare(base: &Props, patch: &Props) -> Option<String> {
     Some(Value::Object(changes).to_string())
 }
 
-struct Span {
-    position: NativeTextPosition,
-    range: Range<usize>,
+pub(super) struct Span {
+    pub(super) position: NativeTextPosition,
+    pub(super) range: Range<usize>,
 }
 
 fn spans(
@@ -433,13 +433,24 @@ fn spans(
         }
         return Ok((spans, editable));
     }
+    let spans = scalar_spans(core, selection)?;
+    let editable = core
+        .native_editable_text_paragraph(&selection.anchor)
+        .is_ok();
+    Ok((spans, editable))
+}
+
+pub(super) fn scalar_spans(
+    core: &DocumentCore,
+    selection: &NativeTextSelection,
+) -> Result<Vec<Span>, NativeHostError> {
     let (first, last) = selection.ordered();
     if !super::same_container(first, last) {
         return Err(invalid("text selection crosses a container"));
     }
     core.validate_native_text_position(first)?;
     core.validate_native_text_position(last)?;
-    let editable = core.native_editable_text_paragraph(first).is_ok();
+    let mut spans = Vec::new();
     let paragraphs = core.native_text_container(first)?;
     for idx in first.leaf_paragraph()..=last.leaf_paragraph() {
         let para = &paragraphs[idx as usize];
@@ -469,7 +480,7 @@ fn spans(
             range: from..to,
         });
     }
-    Ok((spans, editable))
+    Ok(spans)
 }
 
 fn runs(para: &Paragraph, range: Range<usize>) -> Vec<(Range<usize>, u32)> {

@@ -5,7 +5,7 @@
 //! SelectAll selects the current body section or the current cell paragraph.
 //! Hosts must commit/cancel composition before issuing these commands.
 
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -196,8 +196,10 @@ pub struct NativeSelectionFormatting {
     pub text_color: NativeFormattingValue<Option<String>>,
     /// The Studio highlight (character shade) color. White clears the shade.
     pub shade_color: NativeFormattingValue<Option<String>>,
-    /// Always uniform because the selection belongs to one editable paragraph.
+    /// Alignment of the first included paragraph. Mixed selections mark this below.
     pub alignment: NativeParagraphAlignment,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_alignment: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -836,7 +838,22 @@ impl NativeEditor {
         Ok(core.native_text_paragraph(&selection.focus)?)
     }
 
-    /// Read the current editable leaf without changing selection or history.
+    fn character_format_spans(&self) -> Result<Vec<text_shape::Span>, NativeHostError> {
+        let core = self.session().document();
+        let selection = self.selection();
+        let (start, end) = selection.ordered();
+        if !same_container(start, end)
+            || (start.leaf_paragraph() != end.leaf_paragraph() && core.native_is_shape_text(start))
+        {
+            return Err(NativeHostError::Unsupported(
+                "character formatting requires one body or table-cell text container".into(),
+            ));
+        }
+        Self::check_editable_text_span(core, selection)?;
+        text_shape::scalar_spans(core, selection)
+    }
+
+    /// Read the selected runs without changing selection or history.
     pub fn selection_formatting(
         &self,
         revision: u64,
@@ -852,31 +869,51 @@ impl NativeEditor {
         if selection != self.selection() {
             return Err(NativeHostError::InvalidArgument("stale selection".into()));
         }
-
-        let paragraph = self.formatting_paragraph()?;
-        let doc_info = &self.session().document().document().doc_info;
-        let (from, to) = selection.ordered();
-        let start = from.scalar_offset as usize;
-        let end = to.scalar_offset as usize;
-        if end > paragraph.char_offsets.len() {
-            return Err(NativeHostError::InvalidArgument(
-                "invalid character format range".into(),
-            ));
+        let core = self.session().document();
+        let doc_info = &core.document().doc_info;
+        let caret = selection.anchor == selection.focus;
+        let (first, _) = selection.ordered();
+        let first_paragraph = core.native_text_paragraph(first)?;
+        let mut base = None;
+        let mut ids = BTreeSet::new();
+        let mut mixed_style = false;
+        let mut mixed_alignment = false;
+        for span in self.character_format_spans()? {
+            let paragraph = core.native_text_paragraph(&span.position)?;
+            if span.range.is_empty() {
+                if !caret && !paragraph.text.is_empty() {
+                    continue;
+                }
+                ids.insert(paragraph.char_shape_id_at(span.range.start).unwrap_or(0));
+            } else {
+                ids.extend(paragraph.char_shape_ids_in_range(span.range.start, span.range.end));
+            }
+            let alignment = doc_info
+                .para_shapes
+                .get(paragraph.para_shape_id as usize)
+                .ok_or_else(|| {
+                    NativeHostError::InvalidArgument("unknown paragraph shape in selection".into())
+                })?
+                .alignment;
+            let (first, initial_alignment) = base.get_or_insert((paragraph, alignment));
+            mixed_style |= first.style_id != paragraph.style_id;
+            mixed_alignment |= *initial_alignment != alignment;
         }
-
-        // At a caret use the shape at the insertion offset, including the
-        // paragraph-end shape. Otherwise read only actual selected text runs.
-        let ids = if start == end {
-            vec![paragraph.char_shape_id_at(start).unwrap_or(0)]
-        } else {
-            paragraph
-                .char_shape_runs(start, end)
-                .into_iter()
-                .map(|run| run.char_shape_id)
-                .collect()
-        };
+        // A selection consisting only of a paragraph separator has no character run.
+        let paragraph = base.map_or(first_paragraph, |(paragraph, _)| paragraph);
+        if ids.is_empty() {
+            ids.insert(
+                paragraph
+                    .char_shape_id_at(first.scalar_offset as usize)
+                    .unwrap_or(0),
+            );
+        }
         let mut result = shape_formatting(doc_info, paragraph, ids)?;
-        if start == end {
+        if mixed_style {
+            result.paragraph_style_name = None;
+        }
+        result.mixed_alignment = mixed_alignment;
+        if caret {
             self.typing_format.basic.overlay(&mut result);
         }
         Ok(result)
@@ -888,20 +925,45 @@ impl NativeEditor {
         mut formatting: NativeCharacterFormatting,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         validate_character_formatting(&mut formatting)?;
-        let paragraph = self.formatting_paragraph()?;
-        let (start, end) = self.selection().ordered();
-        let range = start.scalar_offset as usize..end.scalar_offset as usize;
-        if range.is_empty() {
+        let spans = self.character_format_spans()?;
+        let selection = self.selection().clone();
+        if selection.anchor == selection.focus {
             self.typing_format.merge(formatting);
             return Ok(self.outcome(false, false));
         }
-        let doc_info = &self.session().document().document().doc_info;
-        if !changes_character_runs(paragraph, doc_info, &range, &formatting)? {
+        let core = self.session().document();
+        let mut changed = Vec::new();
+        for span in spans {
+            let paragraph = core.native_text_paragraph(&span.position)?;
+            if (!span.range.is_empty() || paragraph.text.is_empty())
+                && changes_character_runs(
+                    paragraph,
+                    &core.document().doc_info,
+                    &span.range,
+                    &formatting,
+                )?
+            {
+                changed.push(span);
+            }
+        }
+        if changed.is_empty() {
             return Ok(self.outcome(false, false));
         }
-        let selection = self.selection().clone();
-        self.edit_transaction(revision, |core| {
-            apply_character_runs(core, &selection.focus, range, &formatting)?;
+        let properties = serde_json::to_string(&formatting)
+            .map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?;
+        let batch = changed.len() > 1;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            let apply = |core: &mut DocumentCore| {
+                for span in changed {
+                    apply_character_run_properties(core, &span.position, span.range, &properties)?;
+                }
+                Ok(())
+            };
+            if batch {
+                cell_appearance::with_batch(core, apply)?;
+            } else {
+                apply(core)?;
+            }
             Ok(selection)
         })
     }
@@ -1494,6 +1556,7 @@ fn shape_formatting(
             NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
         },
         alignment,
+        mixed_alignment: false,
     })
 }
 
