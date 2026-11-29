@@ -44,7 +44,8 @@ function Select-Menu([string]$menu, [string]$item) {
     Invoke-Control $w $item
 }
 function Read-Runs {
-    $zip=[IO.Compression.ZipFile]::OpenRead($temp)
+    $stream=[IO.File]::Open($temp,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read)
     try {
         $xml=@()
         foreach ($p in @('Contents/header.xml','Contents/section0.xml')) {
@@ -60,6 +61,7 @@ function Read-Runs {
 }
 function Save-And-Read([string]$text,[string]$color) {
     Send-RhwpKeys $app @(0x11,0x53)
+    $null=Wait-RhwpState $app 'save committed' { -not $app.MainWindowTitle.Contains(' * ') } 20
     $null=Wait-RhwpState $app "saved $text with color $color" {
         try { @((Read-Runs) | Where-Object { $_.text -ceq $text -and $_.color -ieq $color }).Count -eq 1 }
         catch [IO.IOException] { $false }
