@@ -27,7 +27,7 @@ fn error() -> HwpError {
 type Rect = [f64; 4];
 pub(super) type Key = (bool, usize, usize); // horizontal, boundary index, interval index
 #[derive(Clone, Copy)]
-pub(super) enum StructureEdit {
+pub(crate) enum StructureEdit {
     InsertRow(u16, bool),
     InsertColumn(u16, bool),
     DeleteRow(u16),
@@ -925,19 +925,25 @@ impl DocumentCore {
     /// Merge/split moves cell paragraphs and changes the logical border owners.
     /// Until those edits have a source-paint closure, reject before touching the
     /// model, reflow, events or serializer. Ordinary drawings are not ownership.
-    pub(super) fn ensure_table_cell_topology_supported(
+    pub(super) fn ensure_table_topology_at(
         &self,
         si: usize,
         pi: usize,
-        ti: usize,
+        path: &[(usize, usize, usize)],
     ) -> Result<(), HwpError> {
-        let Some(parent) = self
-            .document
-            .sections
-            .get(si)
-            .and_then(|s| s.paragraphs.get(pi))
-        else {
-            return Ok(()); // The existing table getter owns index/type errors.
+        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
+        let parent = if parents.is_empty() {
+            let Some(p) = self
+                .document
+                .sections
+                .get(si)
+                .and_then(|s| s.paragraphs.get(pi))
+            else {
+                return Ok(());
+            };
+            p
+        } else {
+            self.resolve_paragraph_by_path(si, pi, parents)?
         };
         let Some(Control::Table(table)) = parent.controls.get(ti) else {
             return Ok(());
@@ -957,7 +963,12 @@ impl DocumentCore {
             .any(|binding| binding.0 == table.common.instance_id);
         if has_cell || has_outside {
             return Err(HwpError::RenderError(
-                "이 표의 원본 테두리를 보존하는 셀 병합·나누기는 아직 지원하지 않습니다".into(),
+                if parents.is_empty() {
+                    "이 표의 원본 테두리를 보존하는 셀 병합·나누기는 아직 지원하지 않습니다"
+                } else {
+                    "이 중첩 표의 원본 테두리를 보존하는 격자 변경은 아직 지원하지 않습니다"
+                }
+                .into(),
             ));
         }
         Ok(())

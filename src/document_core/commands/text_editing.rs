@@ -3673,19 +3673,34 @@ impl DocumentCore {
         let Some(cell) = table.cells.get_mut(cell_idx) else {
             return;
         };
-        let stop_para = cell.paragraphs.len();
-        // Width reflow deliberately discards the old fragment coordinate frames.
-        for para in &mut cell.paragraphs {
+        Self::rebuild_grid_cell_ladder(&mut cell.paragraphs, styles, dpi, is_hwp3_variant);
+    }
+
+    pub(super) fn rebuild_nested_grid_cell_ladder(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        path: &[(usize, usize, usize)],
+    ) -> Result<(), HwpError> {
+        let styles = self.resolve_render_styles();
+        let dpi = self.dpi;
+        let legacy = self.document.layout_profile().hwp3_layout();
+        let paragraphs = self.get_cell_paragraphs_mut_by_path(section, paragraph, path)?;
+        Self::rebuild_grid_cell_ladder(paragraphs, &styles, dpi, legacy);
+        Ok(())
+    }
+
+    fn rebuild_grid_cell_ladder(
+        paragraphs: &mut [Paragraph],
+        styles: &ResolvedStyleSet,
+        dpi: f64,
+        legacy: bool,
+    ) {
+        // Separate cells carried independent fragment origins before the width change.
+        for para in &mut *paragraphs {
             para.cell_vpos_reset = Some(false);
         }
-        apply_cell_vpos_ladder(
-            &mut cell.paragraphs,
-            0,
-            stop_para,
-            styles,
-            dpi,
-            is_hwp3_variant,
-        );
+        apply_cell_vpos_ladder(paragraphs, 0, paragraphs.len(), styles, dpi, legacy);
     }
 
     /// [#2755] 컨트롤+cell_idx 로부터 셀 폭·좌우 패딩(HWPUNIT)을 해석한다.

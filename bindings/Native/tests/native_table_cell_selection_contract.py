@@ -85,6 +85,7 @@ def verify(library, nested_fixture):
         assert capabilities["tableCellSelection"] is True
         assert capabilities["tableBorderHitTest"] is True
         assert capabilities["tableGridEditing"] is True
+        assert capabilities["nestedTableGridEditing"] is True
         info = accepted(op="new")["info"]
         target = make_target(info)
         font_generation = info["fontGeneration"]
@@ -228,6 +229,61 @@ def verify(library, nested_fixture):
         assert query(anchor=first_label, focus=second_label)["code"] == "invalidArgument"
         second_center = center(select(anchor=second_label)["bounds"][0])
         assert select(anchor=first_label, point=second_center) is None
+
+        assert nested["gridEditable"], nested
+        accepted(op="beginEdit", target=target, selection={"anchor": first_label, "focus": first_label})
+        original = nested["rowCount"], nested["columnCount"]
+        sibling = select(anchor=second_label)
+        outer_point = {**first_label, "scalarOffset": 0, "cellPath": first_label["cellPath"][:-1]}
+        outer = select(anchor=outer_point)
+
+        def same_dimensions(position, expected):
+            value = select(anchor=position)
+            assert (value["rowCount"], value["columnCount"]) == expected, (value, expected)
+
+        def untouched():
+            for pos, sample in [(outer_point, outer), (second_label, sibling)]:
+                same_dimensions(pos, (sample["rowCount"], sample["columnCount"]))
+
+        def unwind():
+            target["revision"] = accepted(op="undo", target=target)["outcome"]["revision"]
+            same_dimensions(first_label, original)
+            untouched()
+
+        for action, expected in (("insertRowAbove", (original[0] + 1, original[1])),
+                                 ("insertColumnLeft", (original[0], original[1] + 1))):
+            inside = grid(action, anchor=first_label, focus=first_label)
+            assert inside["cellPath"][:-1] == first_label["cellPath"][:-1]
+            same_dimensions(inside, expected)
+            untouched()
+            for fmt in ("hwp", "hwpx"):
+                from native_cell_paragraph_commands_contract import save_bytes
+                data = save_bytes(worker, target, fmt)
+                with NativeWorker(library) as reopened:
+                    ri = reopened.wait(reopened.open_bytes(data))["info"]
+                    rt = make_target(ri)
+                    for pos, dims in ((inside, expected), (second_label, (sibling["rowCount"], sibling["columnCount"])),
+                                      (outer_point, (outer["rowCount"], outer["columnCount"]))):
+                        check = reopened.wait(reopened.submit(dict(op="tableCellSelection", target=rt, page=0,
+                            fontGeneration=ri["fontGeneration"], anchor=pos)))
+                        assert check["ok"], check
+                        sel = check["selection"]
+                        assert (sel["rowCount"], sel["columnCount"]) == dims, (fmt, sel, dims)
+            unwind()
+
+        # Reuse a real, adjacent inside-table cell returned by the editor, without assuming
+        # that the surrounding form has an unmerged neighbour at a particular cell index.
+        right = select(anchor=first_label, movement="right")["focus"]
+        if right == first_label:
+            right = select(anchor=first_label, movement="down")["focus"]
+        assert right != first_label
+        merged = grid("merge", anchor=first_label, focus=right)
+        assert select(anchor=merged)["focusMerged"]
+        untouched()
+        grid("unmerge", anchor=merged, focus=merged)
+        untouched()
+        unwind()
+        unwind()
 
     print("PASS: Native cell blocks, padding hits, grid edits, history, nested identity, and stale stamps")
 
