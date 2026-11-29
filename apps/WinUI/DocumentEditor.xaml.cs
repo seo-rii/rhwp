@@ -191,7 +191,7 @@ public sealed partial class DocumentEditor : UserControl
         {
             AdoptSaveLocation(result, opened?.Location);
             await ClearRecoveryAsync();
-        });
+        }, workLabel: "문서 여는 중…");
         if (committed && opened is not null)
             await RecordRecentDocumentAsync(opened.Location.Path);
     }
@@ -315,13 +315,15 @@ public sealed partial class DocumentEditor : UserControl
     }
 
     private async Task<bool> ChangeDocumentAsync(Func<CancellationToken, Task<PageInfo?>> action,
-        string? name, bool resetZoom, Func<PageInfo?, Task>? onCommitted = null)
+        string? name, bool resetZoom, Func<PageInfo?, Task>? onCommitted = null, string? workLabel = null)
     {
         // Keep an accepted document action in flight until its UI and worker
         // state have both settled. Later open or drop gestures can then retry.
         if (!DocumentActionsAvailable)
             return false;
 
+        var progress = workLabel is null ? null : BeginStatusProgress(workLabel);
+        bool awaitingFirstPaint = false;
         var priorPage = page;
         var priorFile = fileName;
         double priorZoom = ViewZoom;
@@ -360,10 +362,13 @@ public sealed partial class DocumentEditor : UserControl
                 if (!PinchOwnsViewport)
                     PageScroll.ChangeView(0, 0, null, true);
                 StatusText.Text = RenderingStatus;
+                openingPaintProgress = progress;
+                progress?.SetStage("첫 쪽 표시 중…");
                 QueueRender(priorityPage: result.Page);
             }
             if (bookkeeping is not null)
                 await bookkeeping;
+            awaitingFirstPaint = progress is not null && ReferenceEquals(openingPaintProgress, progress);
             return true;
         }
         catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
@@ -381,6 +386,11 @@ public sealed partial class DocumentEditor : UserControl
         }
         finally
         {
+            if (!awaitingFirstPaint && progress is not null)
+            {
+                if (ReferenceEquals(openingPaintProgress, progress)) openingPaintProgress = null;
+                progress.Dispose();
+            }
             if (ReferenceEquals(documentRequest, request))
             {
                 documentRequest = null;
@@ -572,6 +582,8 @@ public sealed partial class DocumentEditor : UserControl
     internal async Task FinishCloseAsync()
     {
         closing = true;
+        FinishOpeningProgress();
+        currentWork?.Dispose();
         try
         {
             Task agentCleanup = StopLocalAgentAsync();

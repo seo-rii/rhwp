@@ -770,6 +770,13 @@
                            AutomationProperties.AutomationId="DocumentStatus"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            Text="HWP 또는 HWPX 파일을 여세요." />
+                <TextBlock x:Name="WorkStatusLabel" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" Visibility="Collapsed"
+                           AutomationProperties.AutomationId="DocumentWorkStatus"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <ProgressBar x:Name="WorkProgressBar" Grid.ColumnSpan="5" Height="3" MinHeight="0"
+                             VerticalAlignment="Top" HorizontalAlignment="Stretch" IsHitTestVisible="False"
+                             Minimum="0" Visibility="Collapsed" AutomationProperties.AutomationId="DocumentWorkProgress" />
                 <Button x:Name="PagePositionButton" Style="{StaticResource StatusNumberButtonStyle}"
                         Tag="Page" Visibility="Collapsed" Click="OnStatusNumberClicked"
                         AutomationProperties.AutomationId="PagePosition" ToolTipService.ToolTip="쪽 번호로 이동" />

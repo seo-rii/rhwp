@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--status-progress-contract-only"])
+{
+    StatusProgressSmoke.Run();
+    return;
+}
+
 if (args is ["--typing-paint-contract-only"])
 {
     await ResponsivePaintSmoke.RunAsync();

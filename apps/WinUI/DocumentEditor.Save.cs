@@ -68,6 +68,7 @@ public sealed partial class DocumentEditor
             if (explicitFormat is { } requested && format != requested)
                 throw new IOException($"파일 이름에 {SaveExtension(requested)} 확장자를 지정하세요.");
 
+            using var progress = BeginStatusProgress(autoSaveDocument.HasValue ? "자동 저장 중…" : "문서 저장 중…");
             StatusText.Text = "저장 중…";
             PreparedDocumentSave prepared = await worker.PrepareSaveAsync(target, format, CancellationToken.None);
             PublishedDocumentCopy? saved = await DocumentSaveCopy.PublishAsync(worker, prepared,
