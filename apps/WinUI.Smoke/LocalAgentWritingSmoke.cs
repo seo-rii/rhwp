@@ -170,15 +170,17 @@ internal static partial class LocalAgentSmoke
                 var prepended = await worker.AgentInspectAsync(page.Target, new { kind = "paragraphs", section = 0, from = 0, count = 2 }, token);
                 Assert(prepended.GetProperty("paragraphs").EnumerateArray().Select(p => p.GetProperty("text").GetString()).SequenceEqual(new[] { "표 앞 첫 줄", "🌱" }) &&
                     (await TableContents()).SequenceEqual(originalForm), "prepend creates two body paragraphs before the existing unchanged table");
-                foreach (uint number in new uint[] { 0, 1 })
-                {
-                    var head = new TextPosition(0, number, 0, []);
-                    Assert((await worker.GetParagraphStylesAsync(page.Target, new(head, head), token)).CurrentStyleId == style.Id,
-                        "the approved style belongs to each inserted paragraph");
-                }
                 var result = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
                 await File.WriteAllBytesAsync(temp, result.Bytes, token);
                 await worker.CancelSaveAsync(result);
+                using (var package = ZipFile.OpenRead(temp))
+                using (var stream = package.GetEntry("Contents/section0.xml")!.Open())
+                {
+                    var styleIds = XDocument.Load(stream).Root!.Elements().Where(e => e.Name.LocalName == "p")
+                        .Take(2).Select(p => (int?)p.Attribute("styleIDRef"));
+                    Assert(styleIds.SequenceEqual(new int?[] { style.Id, style.Id }),
+                        "both saved body paragraphs carry the approved style");
+                }
                 page = await worker.OpenAsync(temp, token, discardChanges: true);
                 var recovered = await worker.AgentInspectAsync(page.Target, new { kind = "paragraphs", section = 0, from = 0, count = 2 }, token);
                 Assert(recovered.GetProperty("paragraphs")[0].GetProperty("text").GetString() == "표 앞 첫 줄" &&
