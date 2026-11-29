@@ -305,7 +305,9 @@ public sealed partial class DocumentEditor
                     hit = await worker.HitTestAsync(current, location.X, location.Y, token);
                     if (hit?.Caret?.Page != current.Page || !shape.Address.OwnsText(hit.Position))
                     {
-                        if (await EnterShapeTextAsync(context, preservePointer: click is not null))
+                        // Selecting a blank shape must not create its first text box.
+                        if (click?.Previous?.Shape is { } previous && previous.Shape.Address.Matches(shape.Address) &&
+                            await EnterShapeTextAsync(context, preservePointer: true))
                             return true;
                         hit = null;
                     }
