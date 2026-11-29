@@ -21,6 +21,7 @@ internal sealed record AgentDeleteParagraph : LocalAgentOperation
 internal sealed record AgentReplaceAll(string Find, string Replacement, bool CaseSensitive, DocumentSearchResult? Search)
     : LocalAgentOperation(Search is null ? "모두 바꾸기" : $"문서 전체에서 {Search.Matches.Length}곳 바꾸기")
 {
+    internal override string? DisplayLocation => "문서 전체";
     internal override string DisplayBefore(string original) => Find;
     internal override IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) =>
         Search?.Matches.Select(m => m.Selection).ToArray() ?? [];
@@ -57,9 +58,9 @@ internal static partial class LocalAgentDocumentTools
         var occurrence = new { type = "integer", minimum = 1 };
         var at = new { type = "string", @enum = new[] { "start", "end", "after" } };
         bool Writable(LocalAgentContext c) => c.CanPropose;
-        tools.Add(new("insert_text", "Type text at the active caret (including a blank document), replace the selected text, or insert at an explicit target and scalar offset. Newlines create body paragraphs.",
+        tools.Add(new("insert_text", "Type text at the active caret (including a blank document), replace the selected text, or insert at an explicit target and scalar offset. Newlines create paragraphs in body text and supported table cells.",
             WriteSchema(new { text, targetId = id, offset }, "text"), Writable, (c, a) => Insert(c, a, split: false)));
-        tools.Add(new("split_paragraph", "Split the current body paragraph at the observed caret or target offset. One approval and one undo.",
+        tools.Add(new("split_paragraph", "Split the current body or table-cell paragraph at the observed caret or target offset. One approval and one undo.",
             WriteSchema(new { targetId = id, offset }), Writable, (c, a) => Insert(c, a, split: true)));
         tools.Add(new("replace_text", "Replace an exact observed match in body or cell text, preserving surrounding content. Supply occurrence when several matches exist. Empty replacement deletes the match.",
             WriteSchema(new { find = text, replace = text, occurrence, targetId = id }, "find", "replace"), Writable, (c, a) =>
@@ -165,8 +166,9 @@ internal static partial class LocalAgentDocumentTools
     {
         if (text.Length > LocalAgentCli.MaxSelectionLength || text.Count(ch => ch == '\n') >= 256)
             throw new InvalidDataException("The proposed text exceeds the document tool limit.");
-        if (text.Contains('\n') && (range.Anchor.CellPath.Length != 0 || range.Focus.CellPath.Length != 0))
-            throw new InvalidDataException("Multiple paragraphs require a body position. A table cell supports single-line text edits.");
+        if (text.Contains('\n') && (range.Anchor.CellPath.Length != 0 || range.Focus.CellPath.Length != 0) &&
+            (!c.CanWriteCellParagraphs || !SameTextLeaf(range.Anchor, range.Focus)))
+            throw new InvalidDataException("Multiple paragraphs in a table require a supported native library and a single editable cell paragraph.");
         return new(c.ComputeHash(), text, id) { Operation = new AgentWritingOperation(title, range, text, before) };
     }
 

@@ -62,7 +62,7 @@ public sealed partial class DocumentEditor
         if (!edits.Any(e => e.Status == LocalAgentEditStatus.Applying) &&
             chatReview is { } review && review.Context is { Source: { } source } captured &&
             (page?.Target != source || page.FontGeneration != captured.FontGeneration ||
-             (captured.Scope == "page" ? page.Page + 1 != captured.PageNumber : chatSelection?.Matches(editorInfo) != true)))
+             (captured.Scope == "page" ? page.Page + 1 != captured.PageNumber && !review.HasPendingDocumentTarget : chatSelection?.Matches(editorInfo) != true)))
             review.Invalidate();
         if (CanQueueDirectEdit && ChatAutoApprove?.IsChecked == true && chatReview is { } autoReview)
             foreach (var edit in edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
@@ -143,9 +143,12 @@ public sealed partial class DocumentEditor
                 if (change.Operation is { } operation)
                 {
                     if (context.Source != current.Target || context.FontGeneration != current.FontGeneration ||
-                        (context.Scope == "page" ? context.PageNumber != current.Page + 1 : chatSelection?.Matches(editorInfo) != true) ||
+                        (context.Scope == "page" ? context.PageNumber != current.Page + 1 && change.Remote is null &&
+                            change.TargetId is not (LocalAgentContext.StartTarget or LocalAgentContext.EndTarget) : chatSelection?.Matches(editorInfo) != true) ||
                         context.RangeFor(change) is not { } range)
                         throw new InvalidOperationException(StaleChatProposal);
+                    var operationPage = change.Remote?.Page ?? current;
+                    var operationContext = change.Remote?.Context ?? context;
                     if (operation is LocalAgentNewTab document)
                     {
                         await OpenAgentDocumentTabAsync(document.Body);
@@ -155,7 +158,7 @@ public sealed partial class DocumentEditor
                     EditResult edit;
                     if (operation is LocalAgentPictureChoice picture)
                     {
-                        EditResult? inserted = await ChooseAgentPictureAsync(review, context, current, range, picture);
+                        EditResult? inserted = await ChooseAgentPictureAsync(review, context, operationPage, range, picture);
                         if (inserted is null)
                         {
                             review.Finish(entry, LocalAgentEditStatus.Rejected, context);
@@ -163,7 +166,7 @@ public sealed partial class DocumentEditor
                         }
                         edit = inserted;
                     }
-                    else edit = await operation.ApplyAsync(worker, current, context, range, CancellationToken.None);
+                    else edit = await operation.ApplyAsync(worker, operationPage, operationContext, range, CancellationToken.None);
                     written = true;
                     directEditing = true;
                     preferredX = null;
@@ -171,8 +174,18 @@ public sealed partial class DocumentEditor
                     await UpdateDirectGeometryAsync(followCaret: false);
                     if (page is not { } updated || updated.Target != edit.Target || updated.FontGeneration != current.FontGeneration)
                         throw new InvalidOperationException(StaleChatProposal);
-                    next = context.Scope == "selection" ? LocalAgentContext.NoDocument :
-                        await CaptureLocalAgentContextAsync(updated, null, CancellationToken.None);
+                    if (context.Scope == "selection")
+                    {
+                        var retained = CurrentLocalAgentSelection();
+                        if (retained is not null && context.SelectedRange is { } previous &&
+                            SamePosition(retained.Range.Anchor, previous.Anchor) && SamePosition(retained.Range.Focus, previous.Focus))
+                        {
+                            chatSelection = retained;
+                            next = await CaptureLocalAgentContextAsync(updated, retained, CancellationToken.None);
+                        }
+                        else next = LocalAgentContext.NoDocument;
+                    }
+                    else next = await CaptureLocalAgentContextAsync(updated, null, CancellationToken.None);
                 }
                 else if (chatSelection is { } selected)
                 {
@@ -301,6 +314,29 @@ public sealed partial class DocumentEditor
                     content.Children.Add(new Expander { Header = "변경 내용 보기", Content = diff,
                         HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
                 else content.Children.Add(diff);
+                if (entry.Proposal.Remote is { } remote)
+                {
+                    var show = new HyperlinkButton { Content = $"{remote.Page.Page + 1}쪽에서 보기" };
+                    AutomationProperties.SetAutomationId(show, $"LocalAgentChatShowTarget{entry.Id}");
+                    show.Click += async (_, _) =>
+                    {
+                        if (entry.Status != LocalAgentEditStatus.Pending || page is not { } current ||
+                            !LocalAgentReview.TryResolve(entry, review.Context, out var change) ||
+                            change.Remote?.Page is not { } destination || destination.Target != current.Target) return;
+                        try
+                        {
+                            if (await EnsurePagePlacementAsync(current, destination.Page, CancellationToken.None) is not { } placement ||
+                                page?.Target != current.Target || entry.Status != LocalAgentEditStatus.Pending) return;
+                            if (previewGeometry.TryGetValue(entry, out var geometry) &&
+                                geometry.Marks.FirstOrDefault(m => m.Page == destination.Page) is { } mark)
+                                NavigateViewport(new(PageScroll.HorizontalOffset, Math.Clamp(
+                                    (placement.Top + mark.Bounds.Y) * ViewZoom - PageScroll.ViewportHeight / 3, 0, PageScroll.ScrollableHeight)), keyboard: true);
+                            else await GoToPageAsync(current, destination.Page, preserveSelection: true);
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException) { SetChatStatus(ex.Message); }
+                    };
+                    content.Children.Add(show);
+                }
                 var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                 var approve = new Button { Content = "승인" };
                 var reject = new Button { Content = "거부" };
@@ -451,8 +487,9 @@ public sealed partial class DocumentEditor
         if (selected is not null)
         {
             ClipboardSelection captured = await worker.CopySelectionAsync(selected.Target, cancellation);
-            return LocalAgentContext.FromSelection(captured.PlainText) with
+            var context = LocalAgentContext.FromSelection(captured.PlainText) with
                 { Source = selected.Target, FontGeneration = current?.FontGeneration, SelectedRange = selected.Range };
+            return await worker.ReadAgentSelectionFeaturesAsync(context, cancellation);
         }
 
         if (current is null)

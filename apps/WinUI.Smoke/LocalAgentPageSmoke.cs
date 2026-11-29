@@ -416,7 +416,7 @@ internal static partial class LocalAgentSmoke
             Assert((await worker.ReadImeEditContextAsync(text.Target, token)).Context.Text == "본문 수정",
                 "addressed body editing also works before the user selects any text");
             await CheckIndependentCellsAsync(worker, await worker.OpenAsync(fixture, token, discardChanges: true), token);
-            await CheckAgentWritingAsync(worker, token);
+            await CheckAgentWritingAsync(worker, fixture, token);
             Console.WriteLine("Native MCP page edits: empty table cell, body, stale revision, Undo and saved HWPX passed.");
 
             async Task<DocumentAutomationParagraph> ReadCell(PageInfo current)

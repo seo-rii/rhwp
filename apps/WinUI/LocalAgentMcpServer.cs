@@ -207,7 +207,7 @@ internal static class LocalAgentMcpServer
                         throw new InvalidDataException("Read the current context and pass its expectedSha256.");
                     var source = review.Observed(digest);
                     if (!extra.Available(source)) throw new InvalidOperationException("This tool is unavailable for the target.");
-                    var proposal = extra.Propose(source, args);
+                    var proposal = LocalAgentDocumentTools.PrepareAtDocumentMatch(extra, source, args);
                     if (proposal.Operation is null || proposal.ContextSha256 != digest)
                         throw new InvalidDataException("The typed proposal did not match the captured document.");
                     if (proposal.Operation.Prepare is { } prepare)
@@ -222,7 +222,7 @@ internal static class LocalAgentMcpServer
                     var entry = review.Propose(proposal);
                     return TextResult(JsonSerializer.Serialize(new { id = entry.Id, status = entry.Status.ToString().ToLowerInvariant() }));
                 }
-                catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or ArgumentException or JsonException or OverflowException or FormatException or NotSupportedException)
+                catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or ArgumentException or JsonException or OverflowException or FormatException or NotSupportedException or KeyNotFoundException)
                 {
                     return TextResult(ex.Message, isError: true);
                 }

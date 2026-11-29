@@ -48,7 +48,7 @@ public sealed partial class DocumentEditor
         }
         if (closing || !chatPanelVisible || chatReview is not { } review || page is not { } sheet ||
             review.Context is not { } context || context.Source != sheet.Target || context.FontGeneration != sheet.FontGeneration ||
-            (context.Scope == "page" ? context.PageNumber != sheet.Page + 1 : chatSelection?.Matches(editorInfo) != true) ||
+            (context.Scope == "page" ? context.PageNumber != sheet.Page + 1 && !review.HasPendingDocumentTarget : chatSelection?.Matches(editorInfo) != true) ||
             !review.Edits.Any(e => e.Status == LocalAgentEditStatus.Pending))
         {
             if (previewReview is not null) ClearChatPreview();
@@ -101,7 +101,7 @@ public sealed partial class DocumentEditor
     {
         if (!chatPanelVisible || previewContext is not { } context || page is not { } current ||
             context.Source != current.Target || context.FontGeneration != current.FontGeneration ||
-            (context.PageNumber is uint sheet && sheet != current.Page + 1) ||
+            (context.PageNumber is uint sheet && sheet != current.Page + 1 && previewReview?.HasPendingDocumentTarget != true) ||
             continuousPages is not { } layout || !layout.Matches(current))
         {
             agentPreviewLayer?.Children.Clear();

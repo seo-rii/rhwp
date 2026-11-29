@@ -12,10 +12,12 @@ internal sealed partial class NativeWorkerDispatcher
         {
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             bool Has(string name) => HasCapability(report.RootElement, name);
-            return (Inspect: Has("agentDocumentInspection"), Tables: Has("addressedTableEdits"), Delete: Has("deleteBodyParagraph"),
+            return (Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
+                CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
-        context = context with { AddressedTableEdits = features.Tables, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll };
+        context = context with { AddressedTableEdits = features.Tables, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
+            CanWriteCellParagraphs = features.CellParagraphs, CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
         if (features.Inspect)
         {
             var info = await AgentInspectAsync(page.Target, new { kind = "info" }, cancellation);
@@ -31,6 +33,12 @@ internal sealed partial class NativeWorkerDispatcher
         return context;
     }
 
+    internal Task<LocalAgentContext> ReadAgentSelectionFeaturesAsync(LocalAgentContext context, CancellationToken cancellation) => Dispatch(_ =>
+    {
+        using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+        return context with { CanWriteCellParagraphs = HasCapability(report.RootElement, "pasteCellParagraphRange"),
+            CharacterReliefFormatting = HasCapability(report.RootElement, "characterReliefFormatting") };
+    }, cancellation);
     internal Task<bool> SupportsAgentExplicitPasteAsync(CancellationToken token) => AgentCapabilityAsync("pasteTextRange", token);
 
     internal async Task EnsureAgentEditorAsync(PageInfo page, TextSelection range, CancellationToken token)

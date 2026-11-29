@@ -15,10 +15,12 @@ internal sealed partial class NativeWorkerDispatcher
         var context = review.Context;
         if (edit.Status != LocalAgentEditStatus.Pending || context.Source != page.Target ||
             context.FontGeneration != page.FontGeneration ||
-            (context.PageNumber is uint sheet && sheet != page.Page + 1) ||
+            (context.PageNumber is uint sheet && sheet != page.Page + 1 && edit.Proposal.Remote is null &&
+                edit.Proposal.TargetId is not (LocalAgentContext.StartTarget or LocalAgentContext.EndTarget)) ||
             !LocalAgentReview.TryResolve(edit, context, out var proposal))
             return AgentPreviewGeometry.Empty;
         if (context.RangeFor(proposal) is not { } captured) return AgentPreviewGeometry.Empty;
+        page = proposal.Remote?.Page ?? page;
         IReadOnlyList<TextSelection> ranges = proposal.Operation?.PreviewRanges(captured) ?? [captured];
         if (ranges.Count == 1) return await Locate(ranges[0]);
         var all = new List<SelectionRectangle>();

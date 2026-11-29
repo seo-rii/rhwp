@@ -1,9 +1,11 @@
+using System.IO.Compression;
 using System.Text.Json;
+using System.Xml.Linq;
 using Rhwp.WinUI;
 
 internal static partial class LocalAgentSmoke
 {
-    private static async Task CheckAgentWritingAsync(NativeWorkerDispatcher worker, CancellationToken token)
+    private static async Task CheckAgentWritingAsync(NativeWorkerDispatcher worker, string fixture, CancellationToken token)
     {
         PageInfo page = await worker.NewAsync(token, discardChanges: true);
         bool explicitPaste = await worker.SupportsAgentExplicitPasteAsync(token);
@@ -99,6 +101,58 @@ internal static partial class LocalAgentSmoke
             await worker.CancelSaveAsync(save);
             page = await worker.OpenAsync(temp, token, discardChanges: true);
             Assert((await Capture()).Text == beforeSave.Text, "native MCP writing persists through HWPX save and reopen");
+            if (global.CanSearchDocumentLeaf)
+            {
+                page = await worker.NewAsync(token, discardChanges: true);
+                await Write("insert_paragraphs", new { position = "end", paragraphs = new[] { "첫 쪽 중복", "사이", "다음 쪽 🌱 중복" } });
+                var paged = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
+                await File.WriteAllBytesAsync(temp, paged.Bytes, token);
+                await worker.CancelSaveAsync(paged);
+                using (var package = ZipFile.Open(temp, ZipArchiveMode.Update))
+                using (var stream = package.GetEntry("Contents/section0.xml")!.Open())
+                {
+                    var xml = XDocument.Load(stream, LoadOptions.PreserveWhitespace);
+                    xml.Root!.Elements().Last(p => p.Name.LocalName == "p").SetAttributeValue("pageBreak", "1");
+                    stream.Position = 0;
+                    stream.SetLength(0);
+                    xml.Save(stream, SaveOptions.DisableFormatting);
+                }
+                page = await worker.OpenAsync(temp, token, discardChanges: true);
+                var visible = await Capture();
+                Assert(page.PageCount >= 2 && !visible.Text.Contains("다음 쪽"), "target fixture has content outside the active page");
+                var origin = visible.Targets!.First(t => t.Range?.Anchor.CellPath.Length == 0).Range!.Anchor;
+                await worker.BeginEditAsync(page.Target, new(origin, origin), token);
+                visible = await Capture();
+                await MustRefuse(visible, "replace_text", new { find = "중복", replace = "Z", expectedSha256 = visible.ComputeHash() });
+                var remote = await Propose(visible, "replace_text", new { find = "중복", replace = "바뀜", occurrence = 2, expectedSha256 = visible.ComputeHash() });
+                Assert(remote.Entry.Proposal.Remote?.Page.Page == 1 && remote.Entry.Location.Contains("2쪽"), "the second occurrence has a real named off-page address");
+                var mark = await worker.ReadAgentPreviewAsync(page, remote.Review, remote.Entry, token);
+                Assert(mark.Marks.Length != 0 && mark.Marks.All(m => m.Page == 1), "the remote proposal preview is drawn on the native second page");
+                await Apply(remote);
+                var later = await worker.GetPageAsync(page, 1, token);
+                var second = await worker.ReadAgentWritingContextAsync(later, null, token);
+                Assert(second.Text.Contains("다음 쪽 🌱 바뀜") && (await Capture()).Text == visible.Text, "an off-page MCP change preserves the visible page");
+                var undo = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = undo.Target };
+                Assert(Same(undo.Outcome.Selection.Focus, origin), "undo restores the original caret on page one");
+                var selected = LocalAgentContext.FromSelection("첫") with { Source = page.Target, FontGeneration = page.FontGeneration,
+                    SelectedRange = new(origin, origin with { ScalarOffset = 1 }), CanSearchDocumentLeaf = true };
+                await MustRefuse(selected, "replace_text", new { find = "다음 쪽", replace = "X", expectedSha256 = selected.ComputeHash() });
+            }
+            if (global.CanWriteCellParagraphs)
+            {
+                page = await worker.OpenAsync(fixture, token, discardChanges: true);
+                var original = await Capture();
+                var cell = original.Targets!.First(t => t.Range?.Anchor.CellPath.Length > 0 && t.Length == 0);
+                await Write("insert_paragraphs", new { position = "after", targetId = cell.Id, paragraphs = new[] { "첫 줄", "또 🌱" } });
+                var current = await worker.GetDocumentInfoAsync(page.Target, token);
+                await worker.SetSelectionAsync(page.Target, new(cell.Range!.Anchor, current.Selection!.Focus), token);
+                Assert((await worker.CopySelectionAsync(page.Target, token)).PlainText == "\n첫 줄\n또 🌱",
+                    "the actual addressed cell contains two inserted paragraphs");
+                var undo = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = undo.Target };
+                Assert((await Capture()).Text == original.Text, "one undo restores the whole form and cell paragraphs");
+            }
             Console.WriteLine($"Native MCP blank typing, Unicode offsets, split/multiline paragraphs, rejection, stale protection and HWPX reopen passed (explicit paste={explicitPaste}, boundaries={global.LastBody is not null}, delete={global.CanDeleteBodyParagraph}).");
         }
         finally { File.Delete(temp); }
@@ -124,7 +178,8 @@ internal static partial class LocalAgentSmoke
             Assert(review.Begin(entry), "only an outstanding proposal can be approved");
             var context = review.Context;
             if (!LocalAgentReview.TryResolve(entry, context, out var proposal)) throw new Exception("proposal lost its captured target");
-            var applied = await proposal.Operation!.ApplyAsync(worker, page, context, context.RangeFor(proposal)!, token);
+            var applied = await proposal.Operation!.ApplyAsync(worker, proposal.Remote?.Page ?? page, proposal.Remote?.Context ?? context,
+                context.RangeFor(proposal)!, token);
             page = page with { Target = applied.Target };
             review.Finish(entry, LocalAgentEditStatus.Applied, await Capture());
         }

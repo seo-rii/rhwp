@@ -15,6 +15,9 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     public bool AddressedTableEdits { get; init; }
     public bool CanDeleteBodyParagraph { get; init; }
     public bool CanReplaceAll { get; init; }
+    public bool CanSearchDocumentLeaf { get; init; }
+    public bool CanWriteCellParagraphs { get; init; }
+    public bool CharacterReliefFormatting { get; init; }
     internal const string StartTarget = "$document:start", EndTarget = "$document:end";
     public TextPosition? FirstBody { get; init; }
     public TextPosition? LastBody { get; init; }
@@ -117,7 +120,10 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
             !text.Any(char.IsControl) && text != TextAt(item);
     }
 
-    internal TextSelection? RangeFor(LocalAgentProposal proposal) => Scope == "selection"
+    internal TextSelection? RangeFor(LocalAgentProposal proposal) => proposal.Remote is { } r
+        ? Scope == "page" && r.Id == proposal.TargetId && r.Page.Target == Source && r.Page.FontGeneration == FontGeneration &&
+            r.Context.Source == Source && r.Context.FontGeneration == FontGeneration ? r.Range : null
+        : Scope == "selection"
         ? proposal.TargetId is null ? SelectedRange : null
         : TargetFor(proposal.TargetId)?.Range;
 
@@ -125,8 +131,8 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     {
         byte[] bytes = Scope switch
         {
-            "page" => JsonSerializer.SerializeToUtf8Bytes(new { Source, FontGeneration, PageNumber, DocumentPageCount, Caret, FirstBody, LastBody, AddressedTableEdits, CanDeleteBodyParagraph, CanReplaceAll, Text, Targets }, LocalAgentCli.PromptJson),
-            "selection" when Source is not null => JsonSerializer.SerializeToUtf8Bytes(new { Source, SelectedRange, Text }, LocalAgentCli.PromptJson),
+            "page" => JsonSerializer.SerializeToUtf8Bytes(new { Source, FontGeneration, PageNumber, DocumentPageCount, Caret, FirstBody, LastBody, AddressedTableEdits, CanDeleteBodyParagraph, CanReplaceAll, CanSearchDocumentLeaf, CanWriteCellParagraphs, CharacterReliefFormatting, Text, Targets }, LocalAgentCli.PromptJson),
+            "selection" when Source is not null => JsonSerializer.SerializeToUtf8Bytes(new { Source, SelectedRange, CanWriteCellParagraphs, CharacterReliefFormatting, Text }, LocalAgentCli.PromptJson),
             _ => Encoding.UTF8.GetBytes(Text),
         };
         return Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -137,6 +143,7 @@ internal sealed record LocalAgentPageTarget(string Id, string Location, int Offs
 internal sealed record LocalAgentProposal(string ContextSha256, string Replacement, string? TargetId = null)
 {
     internal LocalAgentOperation? Operation { get; init; }
+    internal LocalAgentDocumentTarget? Remote { get; init; }
 }
 internal sealed record LocalAgentReply(string Text, LocalAgentReview? Review = null);
 internal sealed record LocalAgentTurn(string Instruction, string Reply)

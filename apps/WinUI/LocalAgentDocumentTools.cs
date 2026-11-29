@@ -5,14 +5,16 @@ namespace Rhwp.WinUI;
 internal sealed record LocalAgentMcpTool(string Name, string Description, object InputSchema,
     Func<LocalAgentContext, bool> Available,
     Func<LocalAgentContext, JsonElement, LocalAgentProposal>? Propose = null,
-    Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Read = null);
+    Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Read = null, string? DocumentMatch = null);
 
 internal abstract record LocalAgentOperation(string Label)
 {
     // Only a command whose complete precondition is the same addressed text may
     // opt into the existing independent-cell rebase after another accepted edit.
     internal virtual bool CanRebase => false;
+    internal virtual bool RechecksRemoteTarget => false;
     internal virtual string DisplayBefore(string original) => original;
+    internal virtual string? DisplayLocation => null;
     internal virtual TextSelection PreviewRange(TextSelection target) => target;
     internal virtual IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) => [PreviewRange(target)];
     internal virtual Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Prepare => null;
