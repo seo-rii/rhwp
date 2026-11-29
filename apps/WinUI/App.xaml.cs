@@ -15,7 +15,9 @@ public partial class App : Application
     private readonly SemaphoreSlim preferencesWrite = new(1);
     private MainWindow? moveSource;
     private sealed record TornOutTab(MainWindow Preview, TabViewItem Item);
+    private TornOutTab? requestedTab;
     private TornOutTab? unmergedTab;
+    private bool moveStartedWithPrimaryButton;
     private uint moveGeneration;
     private MainWindow? recentWindow;
     private EditorLaunchRouter? launchRouter;
@@ -153,12 +155,18 @@ public partial class App : Application
     internal void StartWindowMove(MainWindow source)
     {
         moveGeneration++;
+        moveStartedWithPrimaryButton = NativeTabDrop.PrimaryButtonDown;
+        requestedTab = null;
         unmergedTab = null;
         moveSource = source;
         TabMoveWindow = source;
     }
 
-    internal void TrackTornOutTab(MainWindow preview, TabViewItem item) => unmergedTab = new(preview, item);
+    internal void TrackTornOutTab(MainWindow preview, TabViewItem item)
+    {
+        if (requestedTab is { } request && request.Preview == preview && request.Item == item)
+            unmergedTab = request;
+    }
 
     internal void NativeTabDropReceived(TabViewItem item)
     {
@@ -166,9 +174,13 @@ public partial class App : Application
             unmergedTab = null;
     }
 
-    internal MainWindow CreateTabMoveWindow()
+    internal MainWindow CreateTabMoveWindow(TabViewItem? item)
     {
+        // XAML may finish reparenting the editor after a fast pointer release.
+        // Bind the real pointer gesture to the SDK's exact tab and reserved window now.
+        bool pointerRequest = moveStartedWithPrimaryButton || NativeTabDrop.PrimaryButtonDown;
         MainWindow preview = CreateWindow(tearOut: true);
+        requestedTab = pointerRequest && item is not null ? new(preview, item) : null;
         TabMoveWindow = preview;
         return preview;
     }
@@ -203,7 +215,9 @@ public partial class App : Application
                 Debug.WriteLine(ex);
             }
         }
+        requestedTab = null;
         unmergedTab = null;
+        moveStartedWithPrimaryButton = false;
         moveSource = null;
         TabMoveWindow = null;
         foreach (MainWindow window in windows.ToArray())
