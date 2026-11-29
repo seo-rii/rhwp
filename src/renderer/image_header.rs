@@ -206,8 +206,9 @@ fn jpeg_frame(bytes: &[u8]) -> Option<(u8, &[u8], CanvasKitEncodedImageHeader)> 
     Some((marker, frame, header))
 }
 
-/// A baseline JPEG can be validated a few scanlines at a time and embedded as its
-/// original compressed PDF image. Keep the raster dimension limit on both axes.
+/// Skia can validate a single sequential JPEG scan a few rows at a time and embed
+/// the original compressed image in a PDF. Even SOF0 needs full coefficient
+/// buffers when its components are split across scans.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
 pub(crate) fn is_large_print_jpeg(bytes: &[u8]) -> bool {
     jpeg_frame(bytes).is_some_and(|(marker, frame, h)| {
@@ -217,10 +218,66 @@ pub(crate) fn is_large_print_jpeg(bytes: &[u8]) -> bool {
             && h.width <= CANVASKIT_MAX_IMAGE_DIMENSION
             && h.height <= CANVASKIT_MAX_IMAGE_DIMENSION
             && u64::from(h.width) * u64::from(h.height) > CANVASKIT_MAX_IMAGE_PIXELS
+            && has_single_sequential_scan(bytes, frame)
     })
 }
 
-/// 압축 영상(SOS) 앞에서 조건에 맞는 첫 JPEG 세그먼트의 마커와 payload 범위를 구한다.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+fn has_single_sequential_scan(bytes: &[u8], frame: &[u8]) -> bool {
+    let Some((_, range)) = find_jpeg_segment(bytes, |marker, _| marker == 0xda) else {
+        return false;
+    };
+    let scan = &bytes[range.clone()];
+    let components = usize::from(frame[5]);
+    if scan.len() != 4 + 2 * components
+        || scan[0] != frame[5]
+        || scan[1 + 2 * components..] != [0, 63, 0]
+    {
+        return false;
+    }
+    let mut seen = 0u8;
+    for selector in scan[1..1 + 2 * components].chunks_exact(2) {
+        let Some(index) = frame[6..].chunks_exact(3).position(|c| c[0] == selector[0]) else {
+            return false;
+        };
+        let bit = 1 << index;
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+
+    // A stuffed FF is image data. Restart markers and fill can occur throughout
+    // the scan. Trailing table or metadata segments can contain arbitrary bytes.
+    let mut offset = range.end;
+    while let Some(index) = bytes[offset..].iter().position(|&b| b == 0xff) {
+        offset += index + 1;
+        while bytes.get(offset) == Some(&0xff) {
+            offset += 1;
+        }
+        let Some(&marker) = bytes.get(offset) else {
+            return false;
+        };
+        offset += 1;
+        match marker {
+            0x00 | 0xd0..=0xd7 => {}
+            0xd9 => return true,
+            0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {
+                let Some(len) = read_be_u16(bytes, offset) else {
+                    return false;
+                };
+                offset += usize::from(len);
+                if len < 2 || bytes.get(offset) != Some(&0xff) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// SOS 헤더까지 읽어 조건에 맞는 첫 JPEG 세그먼트의 마커와 payload 범위를 구한다.
 pub(super) fn find_jpeg_segment(
     bytes: &[u8],
     matches: impl Fn(u8, &[u8]) -> bool,
@@ -240,7 +297,7 @@ pub(super) fn find_jpeg_segment(
         let marker = *bytes.get(offset)?;
         offset += 1;
 
-        if marker == 0x00 || matches!(marker, 0xd8..=0xda) {
+        if marker == 0x00 || matches!(marker, 0xd8 | 0xd9) {
             return None;
         }
         if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
@@ -259,6 +316,9 @@ pub(super) fn find_jpeg_segment(
         let payload = offset + 2..segment_end;
         if matches(marker, &bytes[payload.clone()]) {
             return Some((marker, payload));
+        }
+        if marker == 0xda {
+            return None;
         }
         offset = segment_end;
     }
@@ -357,6 +417,93 @@ mod tests {
         bytes.extend_from_slice(&width.to_be_bytes());
         bytes.extend_from_slice(&[1, 1, 0x11, 0]);
         bytes
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+    mod print_jpeg {
+        use super::*;
+
+        fn segment(bytes: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+            bytes.extend_from_slice(&[0xff, marker]);
+            bytes.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            bytes.extend_from_slice(payload);
+        }
+
+        fn frame(ids: &[u8]) -> Vec<u8> {
+            let mut bytes = vec![0xff, 0xd8];
+            // Same dimensions as the four large scans in the 140-page public report.
+            let mut header = vec![8];
+            header.extend_from_slice(&7015u16.to_be_bytes());
+            header.extend_from_slice(&4961u16.to_be_bytes());
+            header.push(ids.len() as u8);
+            for &id in ids {
+                header.extend_from_slice(&[id, 0x11, 0]);
+            }
+            segment(&mut bytes, 0xc0, &header);
+            bytes
+        }
+
+        fn scan(bytes: &mut Vec<u8>, ids: &[u8], parameters: [u8; 3]) {
+            let mut header = vec![ids.len() as u8];
+            for &id in ids {
+                header.extend_from_slice(&[id, 0]);
+            }
+            header.extend_from_slice(&parameters);
+            segment(bytes, 0xda, &header);
+            bytes.push(0x27);
+        }
+
+        #[test]
+        fn admits_complete_sequential_color_and_grayscale_scans() {
+            for ids in [&[0, 1, 2][..], &[19]] {
+                let mut bytes = frame(ids);
+                scan(&mut bytes, ids, [0, 63, 0]);
+                bytes.extend_from_slice(&[0xff, 0x00, 0xda, 0xff, 0xff, 0xd0, 0x2a]);
+                segment(&mut bytes, 0xfe, &[0xff, 0xda]);
+                bytes.extend_from_slice(&[0xff, 0xff, 0xd9]);
+                assert!(is_large_print_jpeg(&bytes));
+            }
+        }
+
+        #[test]
+        fn rejects_multiscan_sequential_frames_before_full_buffer_decode() {
+            let mut bytes = frame(&[0, 1, 2]);
+            for id in [0, 1, 2] {
+                scan(&mut bytes, &[id], [0, 63, 0]);
+            }
+            bytes.extend_from_slice(&[0xff, 0xd9]);
+            assert_eq!(parse_jpeg_header(&bytes).unwrap().width, 4961);
+            assert!(!is_large_print_jpeg(&bytes));
+
+            let mut twice = frame(&[0, 1, 2]);
+            scan(&mut twice, &[0, 1, 2], [0, 63, 0]);
+            scan(&mut twice, &[0, 1, 2], [0, 63, 0]);
+            twice.extend_from_slice(&[0xff, 0xd9]);
+            assert!(!is_large_print_jpeg(&twice));
+        }
+
+        #[test]
+        fn rejects_incomplete_or_mismatched_scans() {
+            let mut bytes = frame(&[0, 1, 2]);
+            assert!(!is_large_print_jpeg(&bytes));
+            scan(&mut bytes, &[0, 1, 2], [0, 63, 0]);
+            assert!(!is_large_print_jpeg(&bytes));
+            bytes.extend_from_slice(&[0xff, 0xfe, 0x00, 0xff, 0xff, 0xd9]);
+            assert!(!is_large_print_jpeg(&bytes));
+
+            for (ids, params) in [
+                ([0, 1, 1], [0, 63, 0]),
+                ([0, 1, 9], [0, 63, 0]),
+                ([0, 1, 2], [1, 63, 0]),
+                ([0, 1, 2], [0, 0, 0]),
+                ([0, 1, 2], [0, 63, 1]),
+            ] {
+                let mut bytes = frame(&[0, 1, 2]);
+                scan(&mut bytes, &ids, params);
+                bytes.extend_from_slice(&[0xff, 0xd9]);
+                assert!(!is_large_print_jpeg(&bytes));
+            }
+        }
     }
 
     #[test]
