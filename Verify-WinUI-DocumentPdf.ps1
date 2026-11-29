@@ -201,10 +201,18 @@ try {
     $result.activePageAtExport = 2
 
     Click-Control (Find-RhwpId $window 'FileMenu') $app.Id
+    $window = Wait-RhwpState $app 'the Export submenu of File' {
+        param($w) Test-Visible (Find-RhwpId $w 'FileExportMenu')
+    } 10
+    $group = Find-RhwpId $window 'FileExportMenu'
+    $expand = $null
+    if ($group.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expand)) {
+        $expand.Expand()
+    } else { Click-Control $group $app.Id }
     $window = Wait-RhwpState $app 'the whole-document PDF File menu command' {
         param($w)
         $item = Find-RhwpId $w 'ExportDocumentPdf'
-        (Test-Visible $item) -and $item.Current.IsEnabled -and $item.Current.Name -ceq 'PDF로 저장…'
+        (Test-Visible $item) -and $item.Current.IsEnabled -and $item.Current.Name -ceq '문서 전체 PDF…'
     } 10
     Click-Control (Find-RhwpId $window 'ExportDocumentPdf') $app.Id
 

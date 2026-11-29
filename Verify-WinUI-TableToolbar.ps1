@@ -68,6 +68,28 @@ function Read-Table($path) {
     finally { $file.Dispose() }
 }
 
+function Test-SavedCellColor([string] $path, [string] $expected) {
+    $file = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $documents = @()
+        foreach ($part in @('Contents/section0.xml', 'Contents/header.xml')) {
+            $reader = [IO.StreamReader]::new($file.GetEntry($part).Open())
+            try { $documents += ,([xml]$reader.ReadToEnd()) }
+            finally { $reader.Dispose() }
+        }
+        $cells = @($documents[0].SelectNodes("//*[local-name()='tbl'][1]/*[local-name()='tr'][1]/*[local-name()='tc']"))
+        if ($cells.Length -lt 2) { throw 'The selected row has fewer than two saved cells.' }
+        foreach ($cell in $cells[0..1]) {
+            $id = $cell.GetAttribute('borderFillIDRef')
+            $brush = $documents[1].SelectSingleNode("//*[local-name()='borderFill' and @id='$id']//*[local-name()='winBrush']")
+            if (-not $brush -or $brush.GetAttribute('faceColor') -ine $expected) {
+                throw "The saved cell fill did not resolve to $expected (borderFill $id)."
+            }
+        }
+    }
+    finally { $file.Dispose() }
+}
+
 function Save-Table([string] $name) {
     $window = Wait-RhwpState $app "${name} leaves the document dirty" {
         param($w) $app.MainWindowTitle.Contains(' * ') -and (Find-EnabledCommand $w 'SaveDocument')
@@ -110,6 +132,41 @@ try {
     $window = Wait-RhwpState $app 'two selected cells enable merge' {
         param($w) Find-EnabledCommand $w 'TableMergeCells'
     } 10
+    $result.stage = 'format the selected cell range and inspect its serialized backgrounds'
+    Click-RhwpElement (Find-EnabledCommand $window 'TableCellAppearance')
+    $window = Wait-RhwpState $app 'the table toolbar offers properties, fill, borders and whole-table formatting' {
+        param($w)
+        foreach ($id in @('cell', 'fill', 'borders', 'all')) {
+            if (-not (Find-EnabledCommand $w ('TableCellFormat-' + $id))) { return $false }
+        }
+        $true
+    } 12
+    Invoke-RhwpCommand (Find-EnabledCommand $window 'TableCellFormat-fill')
+    $window = Wait-RhwpState $app 'an editable cell background form appears for the two selected cells' {
+        param($w) (Find-RhwpId $w 'CellAppearance-fillColor') -and (Find-RhwpId $w 'CellAppearance-fillType')
+    } 15
+    $fill = Find-RhwpId $window 'CellAppearance-fillType'
+    $expand = $fill.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expand.Expand()
+    $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '색')
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    $option = $null
+    do {
+        $option = $fill.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        if (-not $option) { Start-Sleep -Milliseconds 100 }
+    } while (-not $option -and [DateTime]::UtcNow -lt $deadline)
+    if (-not $option) { throw 'The native cell fill selector did not expose its solid color option.' }
+    $option.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse() }
+    $color = Find-RhwpId $window 'CellAppearance-fillColor'
+    $color.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('#376FAB')
+    Invoke-RhwpCommand (Find-RhwpId $window 'PropertyApply')
+    $null = Save-Table 'cell range background'
+    Test-SavedCellColor $copy '#376FAB'
+    $result.savedTwoCellFill = '#376FAB'
+    $window = Wait-RhwpState $app 'the formatted cell block is still selected for merging' {
+        param($w) Find-EnabledCommand $w 'TableMergeCells'
+    } 12
     Invoke-RhwpCommand (Find-EnabledCommand $window 'TableMergeCells')
     $result.merged = Save-Table 'merge'
     if ($result.merged.cells -ne ($original.cells - 1) -or $result.merged.firstSpan -ne 2 -or

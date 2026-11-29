@@ -109,12 +109,23 @@ $result = [ordered]@{
 
 try {
     $result.stage = 'open general and font settings'
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($settingsPath))
+    $settingsChanged = $true
+    [IO.File]::WriteAllText($settingsPath, '{}')
     $app = Start-RhwpProbe $exe
     $null = Wait-RhwpState $app 'the blank document receives editor focus' { Test-RhwpFocus $app 'DirectEditorInput' } 35
     $dialog = Open-EditorSettings
     foreach ($id in @('EditorTheme', 'DefaultLocalAgent')) {
         if (-not (Test-SettingsControl (Find-RhwpId $dialog $id))) { throw "$id is unavailable." }
     }
+    $smooth = (Find-RhwpId $dialog 'SmoothKeyboardNavigation').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    if ($smooth.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+        throw 'Smooth caret-follow and keyboard scrolling must be on in a fresh profile.'
+    }
+    $tabPosition = (Find-RhwpId $dialog 'DocumentTabPlacement').GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+    $result.defaultTabPlacement = $tabPosition.Current.GetSelection()[0].Current.Name
+    if ($result.defaultTabPlacement -cne '상단 메뉴 옆') { throw 'New profiles must place tabs beside the top menu.' }
+    $result.defaultSmoothKeyboardNavigation = $true
     $dialog = Show-SettingsTab $dialog 'SettingsFontsTab' 'ShowRecentFonts'
     foreach ($id in @('RecentFontCount', 'FontSetList', 'AddFontSet', 'InstalledFontList')) {
         if (-not (Find-RhwpId $dialog $id)) { throw "$id is unavailable." }
@@ -150,7 +161,11 @@ try {
     Send-RhwpKeys $app @(0x1B)
 
     $result.stage = 'change and persist a file recovery preference'
-    $dialog = Show-SettingsTab (Open-EditorSettings) 'SettingsFilesTab' 'RecoveryEnabled'
+    $dialog = Open-EditorSettings
+    $smooth = (Find-RhwpId $dialog 'SmoothKeyboardNavigation').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    $smooth.Toggle()
+    if ($smooth.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off) { throw 'Navigation toggle failed.' }
+    $dialog = Show-SettingsTab $dialog 'SettingsFilesTab' 'RecoveryEnabled'
     foreach ($id in @('RecoveryIntervalMinutes', 'IdleSaveEnabled', 'IdleDelaySeconds')) {
         if (-not (Find-RhwpId $dialog $id)) { throw "$id is unavailable." }
     }
@@ -172,7 +187,13 @@ try {
     if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close before reloading Settings.' }
     $app = Start-RhwpProbe $exe
     $null = Wait-RhwpState $app 'the restarted editor is ready' { Test-RhwpFocus $app 'DirectEditorInput' } 35
-    $dialog = Show-SettingsTab (Open-EditorSettings) 'SettingsFilesTab' 'RecoveryEnabled'
+    $dialog = Open-EditorSettings
+    $smooth = (Find-RhwpId $dialog 'SmoothKeyboardNavigation').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    if ($smooth.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off) {
+        throw 'The restarted editor forgot the reduced-navigation preference.'
+    }
+    $result.reloadedSmoothKeyboardNavigation = $false
+    $dialog = Show-SettingsTab $dialog 'SettingsFilesTab' 'RecoveryEnabled'
     $reloaded = (Get-RecoveryToggle $dialog).Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On
     if ($reloaded -ne $desired) { throw 'The restarted editor did not load the saved recovery setting.' }
     $result.reloadedRecovery = $reloaded

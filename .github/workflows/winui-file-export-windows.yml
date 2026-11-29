@@ -12,13 +12,13 @@ permissions:
 env:
   RHWP_APP_SOURCE: 425eae33fdfbd84d664def9972a40fa558cfedaa
   RHWP_APP_TREE: 0346beaf6503ebb2067859f5af3af817721498fc
-  RHWP_SKIA_SOURCE: dfb96f20a2bcf283f15f6f28663f145f2d36837a
-  RHWP_SKIA_TREE: 74c74640c29fbb807492a023a2bf65eaeabd91cb
-  RHWP_SKIA_RUN: '46201927379'
+  RHWP_SKIA_SOURCE: 8728c6f3567065d280ec4e2efa47e0f4516826f5
+  RHWP_SKIA_TREE: d390ce2ebf670f8792450af713e03c90bb24749c
+  RHWP_SKIA_RUN: '46213095559'
   RHWP_SKIA_LTO: 'thin'
-  RHWP_SKIA_TEST_SOURCE: dfb96f20a2bcf283f15f6f28663f145f2d36837a
-  RHWP_SKIA_TEST_TREE: 74c74640c29fbb807492a023a2bf65eaeabd91cb
-  RHWP_SKIA_SHA256: 7c4124a74b4bf3a3eed31dddd2eeee779d450f7c12db86482923e06ef7355f48
+  RHWP_SKIA_TEST_SOURCE: 8728c6f3567065d280ec4e2efa47e0f4516826f5
+  RHWP_SKIA_TEST_TREE: d390ce2ebf670f8792450af713e03c90bb24749c
+  RHWP_SKIA_SHA256: 962cd5c081a62d1a6f17ad57039ddcaefae2262c1ca53dcef676f9aa8fc5ee8d
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
@@ -72,13 +72,11 @@ jobs:
           path: native-contracts
 
       - name: Make the stable .NET 10 SDK available
-        if: env.RHWP_APP_VERIFIED_RUN == ''
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: '10.0.x'
 
       - name: Select and record the .NET 10 SDK without editing app source
-        if: env.RHWP_APP_VERIFIED_RUN == ''
         shell: pwsh
         run: |
           & './build-tools/Select-DotNet10.ps1' -Evidence './toolchain/dotnet-sdk.json'
@@ -97,6 +95,10 @@ jobs:
         run: |
           & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
           $receipt = Get-Content './native/native-build-receipt.json' -Raw | ConvertFrom-Json -AsHashtable
+          foreach ($contract in @('table-cell-appearance', 'shape-text-and-properties', 'picture-body-move',
+              'character-and-paragraph-shapes', 'page-border-and-fill', 'document-history')) {
+            if ($receipt.contracts[$contract].status -ne 'passed') { throw "Unverified native contract: $contract" }
+          }
           if ($receipt.contracts['live-document-markup'].status -ne 'passed' -or
               $receipt.nativeCapabilities.documentDocxExport -ne $true -or
               $receipt.nativeCapabilities.maxDocumentMarkupBytes -ne 33554432) {
@@ -153,15 +155,6 @@ jobs:
           & './build-tools/verify-native-windows.ps1' -Repository './source' -Output './rhwp-winui-native-x64' -Evidence './evidence' -VerifyManaged -RequireSdkPayloadExcluded
           Copy-Item './toolchain/dotnet-sdk.json' './evidence/dotnet-sdk.json'
 
-      - name: Run managed table object smoke against the exact Windows Native DLL
-        if: env.RHWP_APP_VERIFIED_RUN == ''
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $smoke = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke/Rhwp.WinUI.Smoke.dll'
-          dotnet $smoke --table-object-contract-only
-          dotnet $smoke --pinch-zoom-contract-only
-
       - name: Preserve the exact compiled standalone editor and licenses
         if: env.RHWP_APP_VERIFIED_RUN == ''
         id: package
@@ -181,6 +174,23 @@ jobs:
         run: |
           "$env:PACKAGE_DIGEST  rhwp-winui-native-x64.zip" | Set-Content './evidence/rhwp-winui-native-x64.zip.sha256' -Encoding ascii
           "Candidate artifact ID: $env:PACKAGE_ID" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify native editor contracts, preferences and live local MCP page edits
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $smokeDirectory = Join-Path $env:RUNNER_TEMP 'rhwp-native-managed-smoke'
+          if ($env:RHWP_APP_VERIFIED_RUN) {
+            dotnet build './source/apps/WinUI.Smoke/Rhwp.WinUI.Smoke.csproj' -c Release -o $smokeDirectory
+            Copy-Item -LiteralPath './native/rhwp_native_ffi.dll' -Destination $smokeDirectory
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP 'rhwp-agent-empty-cell.hwpx'
+          python './build-tools/New-AgentPageFixture.py' --tests './native-contracts/bindings/Native/tests' `
+            --library './native/rhwp_native_ffi.dll' --output $fixture
+          & './build-tools/verify-winui-editor-contracts.ps1' `
+            -SmokeDirectory $smokeDirectory `
+            -PageFixture $fixture -Evidence './evidence'
 
       - name: Double-click a table border and picture without replacing text word selection
         if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
@@ -273,6 +283,14 @@ jobs:
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-EditorSettings.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-editor-settings.json'
           if ($LASTEXITCODE -ne 0) { throw 'Editor settings failed.' }
+
+      - name: Record and compare document history, navigate to a difference and recover last saved bytes
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentHistory.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Evidence './evidence/gui-document-history.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Document history or original-file autosave and .bak failed.' }
 
       - name: Chat through the actual MCP protocol using Codex and Claude CLI test hosts
         if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')

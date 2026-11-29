@@ -226,7 +226,10 @@ try
     string? reply = instruction switch
     {
         "FIRST" when !claude && scope == "page" && view.GetProperty("page").GetInt32() == 1 &&
-            tools is ["read_context"] && history.GetArrayLength() == 0 => "Codex MCP read the current page",
+            tools is ["read_context", "propose_page_edit"] &&
+            view.GetProperty("targets").EnumerateArray().Any(t => t.GetProperty("editable").GetBoolean() &&
+                t.GetProperty("id").GetString() is { Length: > 0 } && t.GetProperty("text").GetString()!.Contains("Hello")) &&
+            history.GetArrayLength() == 0 => "Codex MCP read the current page",
         "SECOND" when !claude && scope == "selection" && tools is ["read_context", "propose_replacement"] &&
             history.GetArrayLength() == 1 && history[0].GetProperty("Instruction").GetString() == "FIRST" &&
             history[0].GetProperty("Reply").GetString() == "Codex MCP read the current page" => "Codex MCP read the new selection",

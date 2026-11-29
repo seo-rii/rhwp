@@ -11,6 +11,8 @@ $ErrorActionPreference = 'Stop'
 if (-not $Helpers) { $Helpers = Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1' }
 . $Helpers
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+. (Join-Path $PSScriptRoot 'NativeSavePicker.Helpers.ps1')
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -202,6 +204,20 @@ function Wait-ObjectWindow([string] $title, [string[]] $controls) {
     return $script:foundObjectWindow
 }
 
+function Measure-ObjectPaneBody($pane) {
+    $scroll = Find-RhwpId $pane 'ObjectPropertiesScroll'
+    $top = (Find-RhwpId $pane 'ObjectPropertiesPopOut').Current.BoundingRectangle
+    $bottom = (Find-RhwpId $pane 'PropertyClose').Current.BoundingRectangle
+    if (-not $scroll -or $top.IsEmpty -or $bottom.IsEmpty) { throw 'The object pane did not expose its header, body and footer.' }
+    $bounds = $scroll.Current.BoundingRectangle
+    $available = $bottom.Top - $top.Bottom
+    if ($bounds.IsEmpty -or $available -le 0 -or $bounds.Height -lt $available * 0.78 -or
+        $bounds.Top -lt $top.Top -or $bounds.Bottom -gt $bottom.Bottom) {
+        throw "The property body did not occupy the space between the header and footer: $bounds / $available."
+    }
+    return [ordered]@{ body = $bounds.Height; available = $available }
+}
+
 function Invoke-ObjectPropertyControl($container, [string] $id) {
     $control = Find-RhwpId $container $id
     if (-not $control -or -not $control.Current.IsEnabled) { throw "$id is unavailable." }
@@ -224,6 +240,52 @@ function Assert-PresentationPreference([int] $expected) {
     $saved = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
     if ($null -eq $saved.ObjectProperties -or $saved.ObjectProperties -ne $expected) {
         throw "The object property presentation was not persisted as $expected."
+    }
+}
+
+function Open-ObjectContext($point, [string[]] $commands) {
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::RightClick($point.x, $point.y, $app.Id)
+    return Wait-RhwpState $app 'the native object context menu offers all expected commands' {
+        param($w)
+        foreach ($id in $commands) {
+            $item = Find-RhwpId $w $id
+            if (-not (Test-Visible $item) -or -not $item.Current.IsEnabled) { return $false }
+        }
+        return $true
+    } 12
+}
+
+function Confirm-PictureExport($center) {
+    $w = Open-ObjectContext $center @('ContextSaveOriginalPicture', 'ContextPictureProperties')
+    Invoke-ObjectPropertyControl $w 'ContextSaveOriginalPicture'
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    $picker = $null
+    do {
+        try { $picker = Get-NativeSavePicker $app.MainWindowHandle }
+        catch [System.Windows.Automation.ElementNotAvailableException] {}
+        if (-not $picker) { Start-Sleep -Milliseconds 100 }
+    } while (-not $picker -and [DateTime]::UtcNow -lt $deadline)
+    if (-not $picker) { throw 'Saving the original image did not open an owned Windows file picker.' }
+    $png = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), 'original.png')
+    $null = Submit-PickerFileName $picker $png
+    $null = Wait-RhwpState $app 'the Windows picker writes the original PNG' {
+        ($app.MainWindowHandle -eq [RhwpAcceptanceInput]::GetForegroundWindow()) -and
+            (Test-Path -LiteralPath $png)
+    } 18
+    $package = [System.IO.Compression.ZipFile]::OpenRead($copy)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $parts = @($package.Entries | Where-Object { $_.FullName -match '^BinData/[^/]+\.png$' })
+        if ($parts.Count -ne 1) { throw 'Expected one original PNG in the controlled HWPX fixture.' }
+        $stream = $parts[0].Open()
+        try { $expected = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $stream.Dispose() }
+    }
+    finally { $sha.Dispose(); $package.Dispose() }
+    $result.originalImageSha256 = (Get-FileHash -LiteralPath $png -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($result.originalImageSha256 -ne $expected -or $app.MainWindowTitle.Contains(' * ')) {
+        throw 'Saving the picture changed its bytes or altered the open document.'
     }
 }
 
@@ -264,6 +326,17 @@ try {
         $result.stage = 'select the drawn rectangle through a physical click'
         Select-DrawnRectangle $window $geometryData.drawing
         $result.drawingSelected = $true
+        $w = Open-ObjectContext $result.drawingProbe.screenPoint @('ContextShapeProperties', 'ContextShapeText')
+        Invoke-ObjectPropertyControl $w 'ContextShapeProperties'
+        $pane = Wait-ObjectPane '도형 속성' @('Shape-width', 'Shape-height', 'ShapeSizeProtect')
+        Invoke-ObjectPropertyControl $pane 'PropertyClose'
+        $w = Wait-PropertiesClosed '도형 선택됨'
+        $result.shapeProperties = 'size and placement in the native pane'
+        Send-RhwpKeys $app @(0x71)
+        $null = Wait-RhwpState $app 'F2 routes the selected shape to the normal native text editor' {
+            param($w) (Test-RhwpFocus $app 'DirectEditorInput')
+        } 12
+        $result.shapeTextFocus = 'DirectEditorInput'
         if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after rectangle selection.' }
         $window = Start-Fixture
     }
@@ -277,6 +350,14 @@ try {
     Select-ObjectWithDoubleClick $border '표 속성' $tableStatus
     $pane = Wait-ObjectPane '표 속성' $tableControls
     $result.defaultPresentation = 'side'
+    $result.tableBody = Measure-ObjectPaneBody $pane
+    $inline = Find-RhwpId $pane 'TableObjectTreatAsCharacter'
+    if (-not $inline -or -not $inline.Current.IsEnabled) { throw 'The editable table placement control is missing.' }
+    $inlinePattern = $inline.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    $initialInline = $inlinePattern.Current.ToggleState
+    $inlinePattern.Toggle()
+    $draftInline = $inlinePattern.Current.ToggleState
+    if ($initialInline -eq $draftInline) { throw 'Table inline placement did not toggle.' }
     $repeat = (Find-RhwpId $pane 'TableObjectRepeatHeader').GetCurrentPattern(
         [System.Windows.Automation.TogglePattern]::Pattern)
     $initialToggle = $repeat.Current.ToggleState
@@ -286,6 +367,10 @@ try {
     Invoke-ObjectPropertyControl $pane 'ObjectPropertiesPopOut'
     $popup = Wait-ObjectWindow '표 속성' $tableControls
     Assert-PresentationPreference 1
+    $inline = Find-RhwpId $popup 'TableObjectTreatAsCharacter'
+    if ($inline.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne $draftInline) {
+        throw 'Table inline placement was lost when the property pane was detached.'
+    }
     $toggled = (Find-RhwpId $popup 'TableObjectRepeatHeader').GetCurrentPattern(
         [System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState
     if ($toggled -ne $draftToggle) { throw 'The table draft was lost when opening the separate window.' }
@@ -313,10 +398,33 @@ try {
     $result.pictureAfterRestart = 'window'
     Invoke-ObjectPropertyControl $popup 'ObjectPropertiesDock'
     $pane = Wait-ObjectPane '그림 속성' $pictureControls
+    $result.pictureBody = Measure-ObjectPaneBody $pane
     Assert-PresentationPreference 0
     Invoke-ObjectPropertyControl $pane 'PropertyClose'
     $window = Wait-PropertiesClosed '그림 선택됨'
     $result.pictureReturnedToSide = $true
+    $result.stage = 'export the original picture from its context menu'
+    Confirm-PictureExport $center
+    $result.stage = 'drag the selected inline picture body and undo exactly once'
+    $window = Wait-RhwpState $app 'the selected picture remains movable' {
+        param($w) (Find-RhwpId $w 'DocumentMode').Current.Name -ceq '그림 선택'
+    } 12
+    $targetCell = Find-TableCell $window 1 '이웃'
+    $cellRect = $targetCell.Current.BoundingRectangle
+    $targetX = [int]($cellRect.Left + $cellRect.Width / 2)
+    $targetY = [int]($cellRect.Top + $cellRect.Height / 2)
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::Drag($center.x, $center.y, $app.Id, ($targetX - $center.x), ($targetY - $center.y))
+    $null = Wait-RhwpState $app 'a native picture drop changes the document' {
+        param($w) $app.MainWindowTitle.Contains(' * ') -and (Find-RhwpId $w 'DocumentMode').Current.Name -ceq '그림 선택'
+    } 15
+    Send-RhwpKeys $app @(0x11, 0x5A)
+    # A saved-file revision may stay dirty after undo. Hit the old location to verify the actual move.
+    $null = Open-ObjectContext $center @('ContextSaveOriginalPicture', 'ContextPictureProperties')
+    Send-RhwpKeys $app @(0x1B)
+    $result.pictureMoveUndoneInOneStep = $true
+    if (-not (Stop-RhwpProbe $app)) { throw 'The object-editing window could not discard the temporary edit.' }
+    $window = Start-Fixture
 
     $result.stage = 'verify that an interior table double click still selects a word'
     $neighbor = Find-TableCell $window 1 '이웃'
