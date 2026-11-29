@@ -147,7 +147,8 @@ public partial class App : Application
         window.Closed += (_, _) =>
         {
             windows.Remove(window);
-            if (recentWindow == window) recentWindow = windows.LastOrDefault();
+            if (recentWindow == window)
+                recentWindow = windows.LastOrDefault(candidate => !candidate.IsEmptyTearOutWindow);
             ExitWhenEmpty();
         };
         return window;
