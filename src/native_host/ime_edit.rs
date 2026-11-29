@@ -323,10 +323,9 @@ impl NativeEditor {
             &selected,
             Some(preview_scalars.start..preview_end),
         )?;
-        let id = expected
-            .composition_id
-            .expect("validated composition context");
-        let outcome = self.update_composition(expected.revision, id, &preview)?;
+        // Only the incoming delta is new text. The rest of the tracked preview may
+        // retain an existing tab from the original selection.
+        let outcome = self.update_preedit_text(&preview)?;
         self.selection = selected;
         Ok(self.outcome(outcome.document_changed, false))
     }

@@ -411,8 +411,16 @@ impl NativeEditor {
         text: &str,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.session.check_revision(expected_revision)?;
-        let composition = self.require_composition(composition_id)?;
+        self.require_composition(composition_id)?;
         Self::validate_text(text)?;
+        self.update_preedit_text(text)
+    }
+
+    pub(super) fn update_preedit_text(
+        &mut self,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let composition = self.composition.as_ref().expect("validated active preedit");
         if composition.preview_text.as_deref() == Some(text) {
             return Ok(self.outcome(false, false));
         }
