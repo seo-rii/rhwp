@@ -469,6 +469,10 @@ pub enum NativeEditCommand {
     DeleteTableObject {
         position: NativeTextPosition,
     },
+    DocumentObjectAction {
+        selection: NativeTextSelection,
+        action: super::agent_document::NativeDocumentObjectAction,
+    },
     ResizeTableEdge {
         page: u32,
         font_generation: u64,
@@ -742,6 +746,9 @@ impl NativeEditor {
             }
             NativeEditCommand::DeleteTableObject { position } => {
                 self.delete_table_object(expected_revision, position)?
+            }
+            NativeEditCommand::DocumentObjectAction { selection, action } => {
+                self.document_object_action(expected_revision, selection, action)?
             }
             NativeEditCommand::ResizeTableEdge {
                 page,

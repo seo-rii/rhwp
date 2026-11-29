@@ -222,6 +222,10 @@ pub enum NativeRuntimeCommand {
         section: u32,
         start: u32,
     },
+    AgentInspect {
+        target: NativeRuntimeTarget,
+        query: super::agent_document::NativeAgentQuery,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
@@ -664,6 +668,11 @@ impl NativeRuntimeCommand {
                 selection, text, ..
             } => selection_bytes(selection).and_then(|bytes| bytes.checked_add(text.capacity())),
             Self::ExecuteCommand {
+                command: NativeEditCommand::DocumentObjectAction { selection, action },
+                ..
+            } => selection_bytes(selection)
+                .and_then(|n| n.checked_add(serde_json::to_vec(action).ok()?.len())),
+            Self::ExecuteCommand {
                 command: NativeEditCommand::ResizeTableEdge { position, .. },
                 ..
             }
@@ -849,6 +858,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         formatting: NativeSelectionFormatting,
     },
+    AgentInspection {
+        target: NativeRuntimeTarget,
+        report: String,
+    },
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
@@ -998,6 +1011,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::PictureMoved { .. } => "PictureMoved",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::DocumentHistory { .. } => "DocumentHistory",
+            Self::AgentInspection { .. } => "AgentInspection",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
             Self::PageBorderFill { .. } => "PageBorderFill",

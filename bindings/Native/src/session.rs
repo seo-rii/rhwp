@@ -212,6 +212,10 @@ enum Request {
         section: u32,
         start: u32,
     },
+    AgentInspect {
+        expected_revision: u64,
+        query: rhwp_core::native_host::agent_document::NativeAgentQuery,
+    },
     ParagraphStyles {
         expected_revision: u64,
         selection: NativeTextSelection,
@@ -724,6 +728,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"selectionFormatting","target":target,
                     "fontGeneration":font_generation,"selection":selection,"formatting":formatting})
             }
+            NativeRuntimeOutput::AgentInspection { target, report } => {
+                json!({"ok":true,"kind":"agentInspection","target":target,"data":serde_json::from_str::<Value>(&report).map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?})
+            }
             NativeRuntimeOutput::DocumentHistory { target, history } => {
                 json!({"ok":true,"kind":"documentHistory","target":target,
                 "sectionCount":history.section_count,"paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs})
@@ -1127,6 +1134,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["insertShape"] = true.into();
         capabilities["minShapeSize"] = MIN_SHAPE_SIZE.into();
         capabilities["maxShapeSize"] = MAX_SHAPE_SIZE.into();
+        capabilities["agentDocumentInspection"] = true.into();
         capabilities["paragraphStyles"] = true.into();
         capabilities["insertPicture"] = true.into();
         capabilities["insertPictureInCell"] = true.into();
@@ -1226,6 +1234,11 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let history=session.document_history(expected_revision,section,start)?;
                     Ok(json!({"ok":true,"kind":"documentHistory","revision":expected_revision,"sectionCount":history.section_count,
                         "paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs}))
+                },
+                Request::AgentInspect { expected_revision, query } => {
+                    let report = session.agent_inspect(expected_revision,query)?;
+                    Ok(json!({"ok":true,"kind":"agentInspection","revision":expected_revision,
+                        "data":serde_json::from_str::<Value>(&report).map_err(|e|NativeHostError::InvalidArgument(e.to_string()))?}))
                 },
                 Request::ParagraphStyles { expected_revision, selection } => {
                     let styles = record.editor_mut()?.paragraph_styles(expected_revision, &selection)?;

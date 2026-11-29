@@ -262,6 +262,12 @@ fn execute(
                     .document_history(target.revision, section, start)?,
             })
         }
+        C::AgentInspect { target, query } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let report = doc.session().agent_inspect(target.revision, query)?;
+            Ok(O::AgentInspection { target, report })
+        }
         C::ParagraphStyles { target, selection } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -992,6 +998,7 @@ pub(super) fn worker_loop(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::DocumentHistory { .. }
+                | NativeRuntimeCommand::AgentInspect { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
                 | NativeRuntimeCommand::TextShape { .. }
                 | NativeRuntimeCommand::PageBorderFill { .. }
@@ -1042,6 +1049,7 @@ pub(super) fn worker_loop(
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
             }
+            Ok(NativeRuntimeOutput::AgentInspection { report, .. }) => report.capacity(),
             Ok(NativeRuntimeOutput::DocumentHistory { history, .. }) => history.retained_bytes(),
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
             Ok(NativeRuntimeOutput::TextShape { values, .. }) => values.retained_bytes(),

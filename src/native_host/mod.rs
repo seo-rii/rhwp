@@ -4,6 +4,7 @@
 //! 페이지 좌표는 기존 layer tree의 96-DPI 논리 좌표를 그대로 사용한다.
 
 pub mod accessibility;
+pub mod agent_document;
 pub mod clipboard;
 pub mod commands;
 pub mod editor;
