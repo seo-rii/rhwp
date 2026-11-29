@@ -15,6 +15,8 @@ public sealed partial class DocumentEditor
     {
         preferences = updated;
         InitializeStudioShortcuts();
+        if (!sidePanelResizing)
+            LayoutSidePanel(updated.SidePanelWidth);
         ElementTheme theme = updated.Theme switch
         {
             EditorTheme.Light => ElementTheme.Light,

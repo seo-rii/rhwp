@@ -542,7 +542,7 @@
             </Border>
         </StackPanel>
 
-        <Grid x:Name="EditorWorkspace" Grid.Row="2" ColumnDefinitions="*,Auto,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
+        <Grid x:Name="EditorWorkspace" Grid.Row="2" ColumnDefinitions="*,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
               Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
             <ScrollViewer x:Name="PageScroll" Margin="16,12,16,0" AllowDrop="True"
                           ZoomMode="Enabled" MinZoomFactor="0.5" MaxZoomFactor="4" IsZoomChainingEnabled="False"
@@ -655,9 +655,37 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="ObjectPropertiesPane" Grid.Column="1" Visibility="Collapsed" Padding="16,12"
+            <Grid x:Name="SidePanelDock" Grid.Column="1" HorizontalAlignment="Right" Visibility="Collapsed"
+                  ColumnDefinitions="8,*" RowDefinitions="Auto,*" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                  AutomationProperties.AutomationId="EditorSidePanels">
+                <Border Grid.RowSpan="2" Width="1" HorizontalAlignment="Left"
+                        Background="{ThemeResource DividerStrokeColorDefaultBrush}" IsHitTestVisible="False" />
+                <local:PanelResizeThumb Grid.RowSpan="2" HorizontalContentAlignment="Stretch"
+                                       VerticalContentAlignment="Stretch" IsTabStop="False">
+                    <Thumb x:Name="SidePanelDivider" IsTabStop="True" ToolTipService.ToolTip="패널 너비 조절"
+                           AutomationProperties.Name="패널 너비 조절" AutomationProperties.AutomationId="SidePanelResize"
+                           AutomationProperties.HelpText="왼쪽 또는 오른쪽 화살표 키로 너비를 조절합니다."
+                           DragStarted="OnSidePanelResizeStarted" DragDelta="OnSidePanelResized"
+                           DragCompleted="OnSidePanelResizeCompleted" KeyDown="OnSidePanelResizeKeyDown">
+                        <Thumb.Template>
+                            <ControlTemplate TargetType="Thumb">
+                                <Grid Background="Transparent">
+                                    <Border Width="3" Height="30" CornerRadius="2" VerticalAlignment="Center"
+                                            Background="{ThemeResource ControlStrongFillColorDefaultBrush}" />
+                                </Grid>
+                            </ControlTemplate>
+                        </Thumb.Template>
+                    </Thumb>
+                </local:PanelResizeThumb>
+                <SelectorBar x:Name="SidePanelTabs" Grid.Column="1" Visibility="Collapsed"
+                             SelectionChanged="OnSidePanelTabChanged" AutomationProperties.Name="열린 패널"
+                             AutomationProperties.AutomationId="SidePanelTabs">
+                    <SelectorBarItem x:Name="PropertiesPanelTab" Text="개체 속성" AutomationProperties.AutomationId="SideTabProperties" />
+                    <SelectorBarItem x:Name="ChatPanelTab" Text="AI 채팅" AutomationProperties.AutomationId="SideTabChat" />
+                </SelectorBar>
+
+            <Border x:Name="ObjectPropertiesPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
                     PreviewKeyDown="OnObjectPropertiesPanePreviewKeyDown"
                     AutomationProperties.AutomationId="ObjectPropertiesPane">
                 <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
@@ -683,9 +711,8 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="LocalAgentChatPane" Grid.Column="2" Width="392" Visibility="Collapsed" Padding="16,12"
+            <Border x:Name="LocalAgentChatPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
                     AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
                 <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
                     <Grid ColumnDefinitions="*,Auto">
@@ -729,6 +756,7 @@
                     </StackPanel>
                 </Grid>
             </Border>
+            </Grid>
         </Grid>
 
         <Border Grid.Row="3" Padding="16,0,12,0" MinHeight="36"

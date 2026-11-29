@@ -152,9 +152,7 @@ public sealed partial class DocumentEditor
         ObjectPropertiesFields.ChangeView(null, 0, null, disableAnimation: true);
         ApplyObjectPropertiesButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
         CloseObjectPropertiesButton.Content = apply is null ? "닫기" : "취소";
-        SetObjectPropertiesPaneWidth(EditorWorkspace.ActualWidth);
-        EditorWorkspace.SizeChanged += OnObjectPropertiesWorkspaceSizeChanged;
-        ObjectPropertiesPane.Visibility = Visibility.Visible;
+        ShowEditorSidePanel(EditorSidePanel.Properties);
         DispatcherQueue.TryEnqueue(() =>
         {
             if (objectPropertiesPane?.Result == result && !closing)
@@ -166,18 +164,11 @@ public sealed partial class DocumentEditor
         }
         finally
         {
-            EditorWorkspace.SizeChanged -= OnObjectPropertiesWorkspaceSizeChanged;
             objectPropertiesPane = null;
             ObjectPropertiesFields.Content = null;
-            ObjectPropertiesPane.Visibility = Visibility.Collapsed;
+            CloseEditorSidePanel(EditorSidePanel.Properties);
         }
     }
-
-    private void OnObjectPropertiesWorkspaceSizeChanged(object? sender, SizeChangedEventArgs args) =>
-        SetObjectPropertiesPaneWidth(args.NewSize.Width);
-
-    private void SetObjectPropertiesPaneWidth(double workspaceWidth) =>
-        ObjectPropertiesPane.Width = Math.Min(Math.Clamp(workspaceWidth * 0.36, 344, 440), workspaceWidth * 0.54);
 
     private void OnApplyObjectPropertiesClicked(object sender, RoutedEventArgs args)
     {

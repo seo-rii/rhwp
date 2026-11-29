@@ -75,7 +75,7 @@ public sealed partial class DocumentEditor : UserControl
     internal MainWindow? WindowOwner => owner;
     internal bool HasDocument => fileName is not null;
     internal string DocumentTitle => (fileName ?? UntitledDocumentName) + (editorInfo?.IsDirty == true ? " *" : "");
-    internal bool CanSwitchAway => !closing && !confirmingClose && !picking && !objectPropertiesOpen &&
+    internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
         documentRequest is null && (!editorBusy || directQueueRunning);
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
         dragPointer is null && !PinchOwnsViewport;

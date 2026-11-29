@@ -16,11 +16,6 @@ public sealed partial class DocumentEditor
 
     private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
     {
-        if (LocalAgentChatPane.Visibility == Visibility.Visible)
-        {
-            HideLocalAgentChat();
-            return;
-        }
         if (!DocumentActionsAvailable)
             return;
 
@@ -30,7 +25,7 @@ public sealed partial class DocumentEditor
             ChatProvider.SelectedIndex = (int)PreferredLocalAgent;
             ChatInstruction.MaxLength = LocalAgentCli.MaxInstructionLength;
         }
-        LocalAgentChatPane.Visibility = Visibility.Visible;
+        ShowEditorSidePanel(EditorSidePanel.Chat);
         RefreshLocalAgentChat();
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -39,18 +34,11 @@ public sealed partial class DocumentEditor
         });
     }
 
-    private void OnEditorWorkspaceSizeChanged(object sender, SizeChangedEventArgs args)
-    {
-        double width = args.NewSize.Width;
-        LocalAgentChatPane.Width = Math.Min(Math.Clamp(width * 0.35, 320, 456), width * 0.54);
-    }
-
     private void OnCloseLocalAgentChatClicked(object sender, RoutedEventArgs args) => HideLocalAgentChat();
 
     private void HideLocalAgentChat()
     {
-        LocalAgentChatPane.Visibility = Visibility.Collapsed;
-        RestorePageEditFocus();
+        CloseEditorSidePanel(EditorSidePanel.Chat);
     }
 
     private LocalAgentSelection? CurrentLocalAgentSelection()

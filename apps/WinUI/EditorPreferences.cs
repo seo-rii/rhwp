@@ -39,6 +39,10 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public static readonly EditorPreferences Default = new(EditorTheme.System, LocalAgentProvider.Codex);
 
     public ObjectPropertiesPresentation ObjectProperties { get; init; } = ObjectPropertiesPresentation.Side;
+    public const double DefaultSidePanelWidth = 392;
+    public const double MinSidePanelWidth = 280;
+    public const double MaxSidePanelWidth = 752;
+    public double SidePanelWidth { get; init; } = DefaultSidePanelWidth;
     public bool OpenDocumentsInTabs { get; init; } = true;
     public DocumentTabPlacement TabPlacement { get; init; } = DocumentTabPlacement.BesideMenu;
     public bool ShowRecentFonts { get; init; } = true;
@@ -72,6 +76,8 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
                 Theme = Enum.IsDefined(saved.Theme) ? saved.Theme : Default.Theme,
                 DefaultAgent = Enum.IsDefined(saved.DefaultAgent) ? saved.DefaultAgent : Default.DefaultAgent,
                 ObjectProperties = Enum.IsDefined(saved.ObjectProperties) ? saved.ObjectProperties : Default.ObjectProperties,
+                SidePanelWidth = double.IsFinite(saved.SidePanelWidth)
+                    ? Math.Clamp(saved.SidePanelWidth, MinSidePanelWidth, MaxSidePanelWidth) : DefaultSidePanelWidth,
                 TabPlacement = Enum.IsDefined(saved.TabPlacement) ? saved.TabPlacement : Default.TabPlacement,
                 RecentFontCount = Math.Clamp(saved.RecentFontCount, 1, MaxRecentFonts),
                 RecentFonts = (saved.RecentFonts ?? []).Where(name => !string.IsNullOrWhiteSpace(name))
