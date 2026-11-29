@@ -187,7 +187,8 @@ impl NativeDocumentSession {
         })?;
         let selected_cell_count = range.count_cells(table);
         let focus_merged = is_merged(&table.cells[cell_index(&focus)?]);
-        let grid_editable = focus.cell_path.len() == 1 && can_edit_table(table);
+        let grid_editable =
+            can_edit_table(table) && core.native_editable_text_paragraph(&focus).is_ok();
         Ok(Some(NativeTableCellSelection {
             anchor,
             focus,

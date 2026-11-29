@@ -323,35 +323,11 @@ impl NativeEditor {
             &selected,
             Some(preview_scalars.start..preview_end),
         )?;
-        let composition = self
-            .composition
-            .as_ref()
-            .expect("validated composition context");
-        let baseline = composition.before;
-        let range = composition.replacement_range.clone();
-        let formatting = composition.typing_format.clone();
-        let changed = preview != composition.original_text;
-        let mutation = replacement.changed;
-        let (_, rollback) = self.ime_transaction(usize::from(mutation), mutation, |core, _| {
-            if mutation {
-                core.restore_snapshot_native(baseline)?;
-                if changed {
-                    Self::apply_replacement_with_format(core, &range, &preview, &formatting)?;
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(rollback) = rollback {
-            self.session.core.discard_snapshot_native(rollback);
-        }
+        // Only the incoming delta is new text. The rest of the tracked preview may
+        // retain an existing tab from the original selection.
+        let outcome = self.update_preedit_text(&preview)?;
         self.selection = selected;
-        let composition = self
-            .composition
-            .as_mut()
-            .expect("validated composition context");
-        composition.preview_text = Some(preview);
-        composition.changed = changed;
-        Ok(self.outcome(mutation, false))
+        Ok(self.outcome(outcome.document_changed, false))
     }
 
     fn commit_ime_edit(

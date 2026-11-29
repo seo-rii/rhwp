@@ -3,7 +3,8 @@ use super::cell_appearance::{property_bytes, with_batch, CellBlock};
 use super::{NativeCellBorderScope, NativeEditOutcome, NativeEditor, NativeTableGridAction};
 use crate::document_core::helpers::logical_paragraph_length;
 use crate::document_core::native_interaction::{
-    legacy_cell_path, NativeTextPosition, NativeTextSelection,
+    legacy_cell_path, NativeCellPathEntry, NativeTextPosition, NativeTextSelection,
+    NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::model::shape::SizeCriterion;
 use crate::native_host::table_cell_selection::{
@@ -19,6 +20,7 @@ pub enum NativeTablePlacement {
     Start,
     End,
     After,
+    AfterCell,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -150,6 +152,36 @@ pub(in crate::native_host) fn addressed_text<'a>(
     Ok((range, &paragraph.text))
 }
 
+fn populate_table(
+    core: &mut crate::DocumentCore,
+    first: NativeTextPosition,
+    cells: &[String],
+) -> Result<NativeTextSelection, NativeHostError> {
+    let mut path = legacy_cell_path(&first.cell_path);
+    let leaf = path
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| invalid("created table has no cell address"))?;
+    with_batch(core, |core| {
+        for (index, text) in cells
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| !text.is_empty())
+        {
+            path[leaf].1 = index;
+            core.insert_text_in_cell_by_path(
+                first.section as usize,
+                first.paragraph as usize,
+                &path,
+                0,
+                text,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(caret(&first))
+}
+
 impl NativeEditor {
     pub(super) fn create_populated_table(
         &mut self,
@@ -173,6 +205,39 @@ impl NativeEditor {
         }
         let rows = (cells.len() / usize::from(columns)) as u16;
         let model = self.session().document();
+        if placement == NativeTablePlacement::AfterCell {
+            let mut at =
+                anchor.ok_or_else(|| invalid("afterCell requires an observed cell paragraph"))?;
+            model.native_editable_text_paragraph(&at)?;
+            if at.cell_path.is_empty() || model.native_is_shape_text(&at) {
+                return Err(invalid("afterCell requires a table-cell paragraph"));
+            }
+            if at.cell_path.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
+                return Err(NativeHostError::LimitExceeded(format!(
+                    "a nested table would exceed {NATIVE_CELL_PATH_MAX_DEPTH} levels"
+                )));
+            }
+            return self.edit_explicit_ranges_transaction(revision, |core| {
+                let index = core.create_table_after_cell_paragraph(
+                    at.section as usize,
+                    at.paragraph as usize,
+                    &legacy_cell_path(&at.cell_path),
+                    rows,
+                    columns,
+                )?;
+                at.set_leaf_paragraph(
+                    u32::try_from(index)
+                        .map_err(|_| invalid("cell paragraph index is too large"))?,
+                );
+                at.cell_path.push(NativeCellPathEntry {
+                    control: 0,
+                    cell: 0,
+                    paragraph: 0,
+                });
+                at.scalar_offset = 0;
+                populate_table(core, at, &cells)
+            });
+        }
         let (section, paragraph, split_at) = match (placement, anchor) {
             (NativeTablePlacement::Start, None) => (0, 0, Some(0)),
             (NativeTablePlacement::End, None) => {
@@ -199,7 +264,7 @@ impl NativeEditor {
             }
             _ => {
                 return Err(invalid(
-                    "only placement after takes an anchor in a body paragraph",
+                    "start/end take no anchor; after requires a body paragraph and afterCell a cell paragraph",
                 ))
             }
         };
@@ -227,21 +292,7 @@ impl NativeEditor {
                 cell_path: vec![],
             };
             let first = Self::create_table_at(core, at, rows, columns)?;
-            let mut path = legacy_cell_path(&first.cell_path);
-            with_batch(core, |core| {
-                for (index, text) in cells.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
-                    path[0].1 = index;
-                    core.insert_text_in_cell_by_path(
-                        section,
-                        first.paragraph as usize,
-                        &path,
-                        0,
-                        text,
-                    )?;
-                }
-                Ok(())
-            })?;
-            Ok(caret(&first))
+            populate_table(core, first, &cells)
         })
     }
 

@@ -1481,6 +1481,60 @@ impl DocumentCore {
         delete_count: usize,
         text: &str,
     ) -> Result<String, HwpError> {
+        self.replace_body_text_local(section_idx, para_idx, char_offset, delete_count, text, None)
+    }
+
+    /// An IME owns the single provisional scalar it previously inserted. Replacing one
+    /// letter with another of the same UTF-16 width preserves every style, marker and
+    /// control offset. Normal paragraph reflow and pagination still see the new glyph.
+    pub(crate) fn overwrite_body_preedit_scalar(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        offset: usize,
+        previous: char,
+        next: char,
+    ) -> Result<bool, HwpError> {
+        if !previous.is_alphabetic()
+            || !next.is_alphabetic()
+            || previous.len_utf16() != next.len_utf16()
+        {
+            return Ok(false);
+        }
+        let Some((byte, found)) = self
+            .document
+            .sections
+            .get(section)
+            .and_then(|s| s.paragraphs.get(paragraph))
+            .and_then(|p| p.text.char_indices().nth(offset))
+        else {
+            return Ok(false);
+        };
+        if found != previous {
+            return Ok(false);
+        }
+        let mut utf8 = [0; 4];
+        self.replace_body_text_local(
+            section,
+            paragraph,
+            offset,
+            1,
+            next.encode_utf8(&mut utf8),
+            Some(byte..byte + previous.len_utf8()),
+        )?;
+        self.paginate_if_needed();
+        Ok(true)
+    }
+
+    fn replace_body_text_local(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        delete_count: usize,
+        text: &str,
+        preedit_bytes: Option<std::ops::Range<usize>>,
+    ) -> Result<String, HwpError> {
         if section_idx >= self.document.sections.len() {
             return Err(HwpError::RenderError(format!(
                 "구역 인덱스 {} 범위 초과 (총 {}개)",
@@ -1521,14 +1575,14 @@ impl DocumentCore {
         self.document.sections[section_idx].raw_stream = None;
 
         let active = active_field_control(self.active_field.as_ref(), section_idx, para_idx, None);
-        let deleted_count = replace_paragraph_text(
-            &mut self.document.sections[section_idx].paragraphs[para_idx],
-            char_offset,
-            delete_count,
-            text,
-            active,
-            false,
-        );
+        let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
+        let deleted_count = if let Some(bytes) = preedit_bytes {
+            paragraph.text.replace_range(bytes, text);
+            paragraph.invalidate_layout_inputs();
+            delete_count
+        } else {
+            replace_paragraph_text(paragraph, char_offset, delete_count, text, active, false)
+        };
 
         self.reflow_paragraph(section_idx, para_idx);
         let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
@@ -3619,19 +3673,34 @@ impl DocumentCore {
         let Some(cell) = table.cells.get_mut(cell_idx) else {
             return;
         };
-        let stop_para = cell.paragraphs.len();
-        // Width reflow deliberately discards the old fragment coordinate frames.
-        for para in &mut cell.paragraphs {
+        Self::rebuild_grid_cell_ladder(&mut cell.paragraphs, styles, dpi, is_hwp3_variant);
+    }
+
+    pub(super) fn rebuild_nested_grid_cell_ladder(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        path: &[(usize, usize, usize)],
+    ) -> Result<(), HwpError> {
+        let styles = self.resolve_render_styles();
+        let dpi = self.dpi;
+        let legacy = self.document.layout_profile().hwp3_layout();
+        let paragraphs = self.get_cell_paragraphs_mut_by_path(section, paragraph, path)?;
+        Self::rebuild_grid_cell_ladder(paragraphs, &styles, dpi, legacy);
+        Ok(())
+    }
+
+    fn rebuild_grid_cell_ladder(
+        paragraphs: &mut [Paragraph],
+        styles: &ResolvedStyleSet,
+        dpi: f64,
+        legacy: bool,
+    ) {
+        // Separate cells carried independent fragment origins before the width change.
+        for para in &mut *paragraphs {
             para.cell_vpos_reset = Some(false);
         }
-        apply_cell_vpos_ladder(
-            &mut cell.paragraphs,
-            0,
-            stop_para,
-            styles,
-            dpi,
-            is_hwp3_variant,
-        );
+        apply_cell_vpos_ladder(paragraphs, 0, paragraphs.len(), styles, dpi, legacy);
     }
 
     /// [#2755] 컨트롤+cell_idx 로부터 셀 폭·좌우 패딩(HWPUNIT)을 해석한다.
