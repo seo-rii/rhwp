@@ -414,6 +414,10 @@ pub enum NativeEditCommand {
         section: u32,
         settings: NativePageSetupSettings,
     },
+    SetPageBorderFill {
+        section: u32,
+        properties: serde_json::Map<String, serde_json::Value>,
+    },
     InsertLayoutBreak {
         column: bool,
     },
@@ -592,6 +596,10 @@ impl NativeEditor {
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }
+            NativeEditCommand::SetPageBorderFill {
+                section,
+                properties,
+            } => self.set_page_border_fill(expected_revision, section, properties)?,
             NativeEditCommand::UpdatePictureObject {
                 picture,
                 width,

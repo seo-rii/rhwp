@@ -2552,6 +2552,7 @@ mod tests {
     ) -> PageBackgroundNode {
         PageBackgroundNode {
             background_color: None,
+            pattern: None,
             border_color: None,
             border_width: 0.0,
             gradient,

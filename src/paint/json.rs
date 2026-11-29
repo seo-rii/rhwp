@@ -662,6 +662,10 @@ impl PaintOp {
                         json_escape(&color_ref_to_css(color))
                     );
                 }
+                if let Some(pattern) = &background.pattern {
+                    buf.push_str(",\"pattern\":");
+                    write_pattern_fill(buf, pattern);
+                }
                 if let Some(color) = background.border_color {
                     let _ = write!(
                         buf,
@@ -5220,6 +5224,7 @@ mod tests {
         let image_bytes: Vec<u8> = (0..=255u8).collect();
         let background = PageBackgroundNode {
             background_color: None,
+            pattern: None,
             border_color: None,
             border_width: 0.0,
             gradient: None,

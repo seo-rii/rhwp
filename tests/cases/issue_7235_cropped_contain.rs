@@ -112,6 +112,7 @@ fn page_background_none_keeps_its_existing_stretch_contract() {
                 bbox,
                 PageBackgroundNode {
                     background_color: None,
+                    pattern: None,
                     border_color: None,
                     border_width: 0.0,
                     gradient: None,

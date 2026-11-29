@@ -310,7 +310,7 @@ fn is_geometry(key: &str) -> bool {
     )
 }
 
-fn color(value: &mut Value) -> bool {
+pub(crate) fn color(value: &mut Value) -> bool {
     let Some(s) = value.as_str() else {
         return false;
     };
@@ -321,8 +321,20 @@ fn color(value: &mut Value) -> bool {
     true
 }
 
-fn integer(value: &Value, min: i64, max: i64) -> bool {
+pub(crate) fn integer(value: &Value, min: i64, max: i64) -> bool {
     value.as_i64().is_some_and(|n| (min..=max).contains(&n))
+}
+
+pub(crate) fn border_edge(value: &mut Value) -> bool {
+    value.as_object_mut().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts.iter_mut().all(|(part, v)| match part.as_str() {
+                "type" => integer(v, 0, 17),
+                "width" => integer(v, 0, 15),
+                "color" => color(v),
+                _ => false,
+            })
+    })
 }
 
 fn validate_patch(
@@ -360,15 +372,7 @@ fn validate_patch(
                     Some("NONE" | "HORIZONTAL" | "VERTICAL" | "CROSS")
                 ) && (scope != NativeCellBorderScope::AsOne || value == "NONE")
             }
-            edge if EDGES.contains(&edge) => value.as_object_mut().is_some_and(|parts| {
-                !parts.is_empty()
-                    && parts.iter_mut().all(|(part, v)| match part.as_str() {
-                        "type" => integer(v, 0, 17),
-                        "width" => integer(v, 0, 15),
-                        "color" => color(v),
-                        _ => false,
-                    })
-            }),
+            edge if EDGES.contains(&edge) => border_edge(value),
             _ => false,
         };
         if !valid {

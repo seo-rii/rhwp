@@ -128,6 +128,7 @@ fn renders_gradient_background_hard_stops_opacity_and_radial_shapes() {
         positions: vec![0.0, 1.0],
     };
     let background = PageBackgroundNode {
+        pattern: None,
         gradient: Some(Box::new(linear.clone())),
         background_color: None,
         border_color: None,

@@ -1242,6 +1242,7 @@ fn direct_replay_preserves_plane_order_nested_clips_and_debug_projection() {
             page,
             PageBackgroundNode {
                 background_color: Some(0x00AA0000),
+                pattern: None,
                 border_color: None,
                 border_width: 0.0,
                 gradient: None,
