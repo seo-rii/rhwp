@@ -11,7 +11,26 @@ internal static class NativeTabDrop
     private const int SwapButtonMetric = 23;
     private const uint RootAncestor = 2;
     private const uint NextWindow = 2;
+    private const uint CloakAttribute = 13;
     private const uint CloakedAttribute = 14;
+    private const int CloakedByApp = 1;
+
+    internal static bool TrySetCloak(nint window, bool cloak)
+    {
+        int value = cloak ? 1 : 0;
+        return DwmSetWindowAttribute(window, CloakAttribute, in value, sizeof(int)) >= 0;
+    }
+
+    internal static void RevealReservedWindow(nint window)
+    {
+        if (TrySetCloak(window, false)) return;
+        // If desktop composition restarted, our cloak may have disappeared already.
+        if (DwmGetWindowAttribute(window, CloakedAttribute, out int state, sizeof(int)) >= 0 && (state & CloakedByApp) == 0)
+            return;
+        throw new InvalidOperationException("떼어낸 문서 창을 표시할 수 없습니다.");
+    }
+
+    internal static bool IsForeground(nint window) => window != 0 && GetForegroundWindow() == window;
 
     internal static bool PrimaryButtonDown =>
         GetAsyncKeyState(GetSystemMetrics(SwapButtonMetric) == 0 ? VirtualLeftButton : VirtualRightButton) < 0;
@@ -56,5 +75,6 @@ internal static class NativeTabDrop
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint window);
     [DllImport("user32.dll")] private static extern bool IsIconic(nint window);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out NativeRect result);
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint window, uint attribute, in int value, int size);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint window, uint attribute, out int value, int size);
 }

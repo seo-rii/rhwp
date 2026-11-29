@@ -141,12 +141,14 @@ public partial class App : Application
         windows.Add(window);
         window.Activated += (_, args) =>
         {
-            if (args.WindowActivationState != WindowActivationState.Deactivated) recentWindow = window;
+            if (args.WindowActivationState != WindowActivationState.Deactivated && !window.IsEmptyTearOutWindow)
+                recentWindow = window;
         };
         window.Closed += (_, _) =>
         {
             windows.Remove(window);
-            if (recentWindow == window) recentWindow = windows.LastOrDefault();
+            if (recentWindow == window)
+                recentWindow = windows.LastOrDefault(candidate => !candidate.IsEmptyTearOutWindow);
             ExitWhenEmpty();
         };
         return window;
@@ -220,6 +222,10 @@ public partial class App : Application
         moveStartedWithPrimaryButton = false;
         moveSource = null;
         TabMoveWindow = null;
+        // A click with no transfer may have momentarily activated the reserved HWND.
+        if (windows.Contains(source) && !source.IsEmptyTearOutWindow && windows.Any(w =>
+            w.IsEmptyTearOutWindow && NativeTabDrop.IsForeground(w.TabWindowHandle)))
+            source.Activate();
         foreach (MainWindow window in windows.ToArray())
             window.FinishWindowMove();
     }

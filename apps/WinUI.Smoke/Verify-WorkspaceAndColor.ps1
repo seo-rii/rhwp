@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . $Helpers
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $exe = (Resolve-Path $AppPath).Path
 $app = $null
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-workspace-' + [Guid]::NewGuid().ToString('N') + '.hwpx')
@@ -18,8 +18,14 @@ $report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash;
 $sample = '안녕 Hello 123'
 
 function Control($root, [string]$id) {
-    $v = Find-RhwpId $root $id
-    if ($v -and -not $v.Current.IsOffscreen -and -not $v.Current.BoundingRectangle.IsEmpty) { $v }
+    $ae=[System.Windows.Automation.AutomationElement]
+    $condition=[System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,$id),
+        [System.Windows.Automation.PropertyCondition]::new($ae::IsOffscreenProperty,$false))
+    foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+        $bounds=$element.Current.BoundingRectangle
+        if (-not $bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) { return $element }
+    }
 }
 function Click($v) {
     if (!$v -or !$v.Current.IsEnabled) { throw 'Unavailable control.' }
@@ -45,8 +51,9 @@ function Select-Menu([string]$menu, [string]$item) {
 }
 function Read-Runs {
     $stream=[IO.File]::Open($temp,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
-    $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read)
+    $zip=$null
     try {
+        $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
         $xml=@()
         foreach ($p in @('Contents/header.xml','Contents/section0.xml')) {
             $s=[IO.StreamReader]::new($zip.GetEntry($p).Open())
@@ -57,7 +64,9 @@ function Read-Runs {
         foreach ($run in $xml[1].SelectNodes("//*[local-name()='run'][*[local-name()='t']]")) {
             [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join ''); color=$colors[$run.GetAttribute('charPrIDRef')]}
         }
-    } finally { $zip.Dispose() }
+    } finally {
+        try { if ($zip) { $zip.Dispose() } } finally { $stream.Dispose() }
+    }
 }
 function Save-And-Read([string]$text,[string]$color) {
     Send-RhwpKeys $app @(0x11,0x53)
@@ -176,7 +185,13 @@ try {
     }
     $report.status='passed'
 }
-catch { $report.error=$_.Exception.ToString(); throw }
+catch {
+    $report.error=$_.Exception.ToString()
+    if ($Scenario -in @('All','Color') -and [IO.File]::Exists($temp)) {
+        try { $report.savedRuns=@(Read-Runs) } catch { $report.savedReadError=$_.Exception.Message }
+    }
+    throw
+}
 finally {
     try { if ($app) { $report.closed=Stop-RhwpProbe $app } }
     finally {

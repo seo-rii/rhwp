@@ -58,7 +58,7 @@ public sealed partial class DocumentEditor
         PageCanvas.Height = layout.Height * zoom;
         foreach (var (index, surface) in pageSurfaces)
             if (layout.TryGet(index, out PagePlacement placement))
-                ArrangePage(surface, placement);
+                surface.Arrange(placement, zoom);
     }
 
     private void RefreshViewportOverlays(PageInfo? current)
@@ -272,8 +272,8 @@ public sealed partial class DocumentEditor
                 return;
 
             PageSurface painted = GetPageSurface(placement);
+            painted.Arrange(placement, zoom);
             painted.Commit(measured, tile, viewport, renderZoom, frame);
-            ArrangePage(painted, placement);
             if (pendingEditPaint is { } paintedEdit && paintedEdit.Target == measured.Target &&
                 IsCaretTile(missing, paintedEdit.Caret, scale))
                 pendingEditPaint = null;
@@ -471,18 +471,8 @@ public sealed partial class DocumentEditor
         var surface = new PageSurface(sheet);
         pageSurfaces.Add(placement.Index, surface);
         PageLayers.Children.Add(sheet);
-        ArrangePage(surface, placement);
+        surface.Arrange(placement, zoom);
         return surface;
-    }
-
-    private void ArrangePage(PageSurface surface, PagePlacement placement)
-    {
-        surface.Layer.Width = placement.Width * zoom;
-        surface.Layer.Height = placement.Height * zoom;
-        ((RectangleGeometry)surface.Layer.Clip!).Rect = new Rect(0, 0, surface.Layer.Width, surface.Layer.Height);
-        Canvas.SetLeft(surface.Layer, placement.Left * zoom);
-        Canvas.SetTop(surface.Layer, placement.Top * zoom);
-        surface.Arrange(zoom);
     }
 
     private sealed class PageSurface(Canvas layer)
@@ -490,6 +480,7 @@ public sealed partial class DocumentEditor
         private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale);
         private readonly Dictionary<PageTile, Raster> rasters = [];
         private readonly List<Raster> fallback = [];
+        private (PagePlacement Placement, double Zoom) arrangement;
 
         public Canvas Layer { get; } = layer;
 
@@ -548,22 +539,37 @@ public sealed partial class DocumentEditor
                 image.Source = bitmap;
 
             double scale = frame.DeviceScale * zoom;
-            rasters[tile] = new Raster(image, new RenderRegion(frame.OriginX / scale, frame.OriginY / scale,
+            var raster = new Raster(image, new RenderRegion(frame.OriginX / scale, frame.OriginY / scale,
                 frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale);
+            rasters[tile] = raster;
+            if (previous?.Bounds != raster.Bounds)
+                ArrangeRaster(raster, arrangement.Zoom);
             if (!cached)
                 Layer.Children.Add(image);
         }
 
-        public void Arrange(double zoom)
+        public void Arrange(PagePlacement placement, double zoom)
         {
+            if (arrangement == (placement, zoom))
+                return;
+
+            arrangement = (placement, zoom);
+            Layer.Width = placement.Width * zoom;
+            Layer.Height = placement.Height * zoom;
+            ((RectangleGeometry)Layer.Clip!).Rect = new Rect(0, 0, Layer.Width, Layer.Height);
+            Canvas.SetLeft(Layer, placement.Left * zoom);
+            Canvas.SetTop(Layer, placement.Top * zoom);
             foreach (Raster raster in fallback.Concat(rasters.Values))
-            {
-                RenderRegion bounds = raster.Bounds;
-                Canvas.SetLeft(raster.Image, bounds.X * zoom);
-                Canvas.SetTop(raster.Image, bounds.Y * zoom);
-                raster.Image.Width = bounds.Width * zoom;
-                raster.Image.Height = bounds.Height * zoom;
-            }
+                ArrangeRaster(raster, zoom);
+        }
+
+        private static void ArrangeRaster(Raster raster, double zoom)
+        {
+            RenderRegion bounds = raster.Bounds;
+            Canvas.SetLeft(raster.Image, bounds.X * zoom);
+            Canvas.SetTop(raster.Image, bounds.Y * zoom);
+            raster.Image.Width = bounds.Width * zoom;
+            raster.Image.Height = bounds.Height * zoom;
         }
     }
 }

@@ -30,6 +30,7 @@ public sealed partial class MainWindow : Window
     private readonly bool hasBackdrop;
     private readonly bool createdForTabTearOut;
     private bool showingTearOutStrip;
+    private bool reservedWindowCloaked;
     private TabViewItem? activeTab;
     private DocumentEditor? ActiveEditor => activeTab?.Tag as DocumentEditor;
     private bool windowActive;
@@ -44,6 +45,13 @@ public sealed partial class MainWindow : Window
     {
         this.app = app;
         createdForTabTearOut = tearOut;
+        if (tearOut)
+        {
+            // WinUI can request and briefly show this HWND even for a plain tab click.
+            // Keep its native move-size identity while it has no document to display.
+            AppWindow.IsShownInSwitchers = false;
+            reservedWindowCloaked = NativeTabDrop.TrySetCloak(TabWindowHandle, true);
+        }
         showingTearOutStrip = tearOut;
         Title = "RHWP";
         extendsTitleBar = AppWindowTitleBar.IsCustomizationSupported();
