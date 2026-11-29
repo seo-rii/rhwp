@@ -12,10 +12,30 @@ internal enum NativeParagraphAlignment
     Split,
 }
 
-internal sealed record NativeFormattingCapabilities(bool Edit, bool Inspect);
+internal enum NativeCharacterDecoration
+{
+    Italic,
+    Underline,
+    Strikethrough,
+}
+
+internal sealed record NativeFormattingCapabilities(bool Edit, bool Inspect, bool FontAndColor, bool SystemFonts,
+    bool ParagraphStyles, bool Decorations, bool Highlight, bool Typing, bool FontLanguageSlots,
+    bool CharacterMetrics, bool TextShape = false);
 internal sealed record NativeFormattingValue<T>(string Kind, T Value);
 internal sealed record NativeSelectionFormatting(NativeFormattingValue<bool> Bold,
-    NativeFormattingValue<int> FontSize, string Alignment);
+    NativeFormattingValue<int> FontSize, string? Alignment,
+    NativeFormattingValue<string?>[]? FontNames, NativeFormattingValue<string?>? TextColor,
+    NativeFormattingValue<bool>? Italic, NativeFormattingValue<bool>? Underline, NativeFormattingValue<bool>? Strikethrough,
+    NativeFormattingValue<string?>? ShadeColor, string? ParagraphStyleName = null,
+    NativeCharacterMetricsValue[]? Metrics = null);
+
+internal sealed record NativeParagraphStyle(byte Id, string Name)
+{
+    public string DisplayName => string.IsNullOrWhiteSpace(Name) ? $"스타일 {Id}" : Name;
+}
+
+internal sealed record NativeParagraphStyleCatalog(byte? CurrentStyleId, NativeParagraphStyle[] Styles);
 
 internal sealed partial class NativeWorkerDispatcher
 {
@@ -34,15 +54,25 @@ internal sealed partial class NativeWorkerDispatcher
 
         using var report = ReadSuccess(RhwpNative.SessionCapabilities());
         formattingCapabilities = new(HasCapability(report.RootElement, "basicTextFormatting"),
-            HasCapability(report.RootElement, "selectionFormatting"));
+            HasCapability(report.RootElement, "selectionFormatting"),
+            HasCapability(report.RootElement, "characterFontColorFormatting"),
+            HasCapability(report.RootElement, "systemFontFamilies"),
+            HasCapability(report.RootElement, "paragraphStyles"),
+            HasCapability(report.RootElement, "characterDecorationFormatting"),
+            HasCapability(report.RootElement, "characterHighlightFormatting"),
+            HasCapability(report.RootElement, "characterTypingFormatting"),
+            HasCapability(report.RootElement, "characterFontLanguageSlots"),
+            HasCapability(report.RootElement, "characterMetricsFormatting"),
+            HasCapability(report.RootElement, "textShapeFormatting"));
         return formattingCapabilities;
     }
 
     public Task<NativeSelectionFormatting?> GetSelectionFormattingAsync(DocumentTarget expected, ulong fontGeneration,
-        TextSelection selection, CancellationToken cancellation) =>
-        Dispatch<NativeSelectionFormatting?>(token =>
+        TextSelection selection, CancellationToken cancellation, CellFormatTarget? cells = null) =>
+        cells is not null ? ReadBlockFormattingAsync(expected, cells, cancellation) : Dispatch<NativeSelectionFormatting?>(token =>
         {
-            if (!ReadFormattingCapabilities().Inspect)
+            NativeFormattingCapabilities capabilities = ReadFormattingCapabilities();
+            if (!capabilities.Inspect)
                 return null;
 
             JsonElement reply = Submit(EnsureWorker(),
@@ -56,6 +86,10 @@ internal sealed partial class NativeWorkerDispatcher
             NativeSelectionFormatting formatting = Read<NativeSelectionFormatting>(reply.GetProperty("formatting"));
             if (formatting.Bold is not { Kind: "uniform" or "mixed" } ||
                 formatting.FontSize is not ({ Kind: "uniform", Value: > 0 } or { Kind: "mixed" }) ||
+                (capabilities.Decorations && (formatting.Italic is not { Kind: "uniform" or "mixed" } ||
+                    formatting.Underline is not { Kind: "uniform" or "mixed" } ||
+                    formatting.Strikethrough is not { Kind: "uniform" or "mixed" })) ||
+                (capabilities.Highlight && formatting.ShadeColor is not { Kind: "uniform" or "mixed" }) ||
                 !Enum.TryParse(formatting.Alignment, ignoreCase: true, out NativeParagraphAlignment alignment) ||
                 !Enum.IsDefined(alignment))
                 throw new InvalidDataException("Native 서식 조회 결과가 올바르지 않습니다.");
@@ -63,17 +97,89 @@ internal sealed partial class NativeWorkerDispatcher
             return formatting;
         }, cancellation);
 
+    private async Task<NativeSelectionFormatting?> ReadBlockFormattingAsync(DocumentTarget expected, CellFormatTarget cells,
+        CancellationToken cancellation) => (await ReadCellAppearanceAsync(expected, cells, cancellation)).Formatting;
+
     public Task<EditResult> FormatCharactersAsync(DocumentTarget expected, bool? bold, int? fontSize,
-        CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new { command = "formatCharacters", bold, fontSize }, cancellation);
+        CancellationToken cancellation, CellFormatTarget? cells = null) =>
+        ApplyFormattingCommand(expected, new { command = "formatCharacters", bold, fontSize }, cancellation, cells);
+
+    public Task<EditResult> FormatCharacterAppearanceAsync(DocumentTarget expected, string? fontName, string? textColor,
+        CancellationToken cancellation, int? language = null, CellFormatTarget? cells = null)
+    {
+        if (language is not int slot)
+            return ApplyFormattingCommand(expected, new { command = "formatCharacters", fontName, textColor }, cancellation, cells);
+
+        var fontSlotNames = new string?[7];
+        fontSlotNames[slot] = fontName;
+        return ApplyFormattingCommand(expected, new { command = "formatCharacters", fontSlotNames, textColor }, cancellation, cells);
+    }
+
+    public Task<EditResult> FormatFontSetAsync(DocumentTarget expected, string[] families, CancellationToken cancellation, CellFormatTarget? cells = null) =>
+        ApplyFormattingCommand(expected, new { command = "formatCharacters", fontSlotNames = families }, cancellation, cells);
+
+    public Task<EditResult> SetCharacterHighlightAsync(DocumentTarget expected, string shadeColor,
+        CancellationToken cancellation, CellFormatTarget? cells = null) =>
+        ApplyFormattingCommand(expected, new { command = "formatCharacters", shadeColor }, cancellation, cells);
+
+    public Task<EditResult> FormatCharacterDecorationAsync(DocumentTarget expected, NativeCharacterDecoration decoration,
+        bool enabled, CancellationToken cancellation, CellFormatTarget? cells = null) =>
+        ApplyFormattingCommand(expected, new
+        {
+            command = "formatCharacters",
+            italic = decoration == NativeCharacterDecoration.Italic ? enabled : (bool?)null,
+            underline = decoration == NativeCharacterDecoration.Underline ? enabled : (bool?)null,
+            strikethrough = decoration == NativeCharacterDecoration.Strikethrough ? enabled : (bool?)null,
+        }, cancellation, cells);
+
+    public Task<string[]> GetSystemFontFamiliesAsync(DocumentTarget expected, CancellationToken cancellation) =>
+        Dispatch(token =>
+        {
+            JsonElement reply = Submit(EnsureWorker(), new { op = "systemFontFamilies", target = expected }, token);
+            if (reply.GetProperty("kind").GetString() != "systemFontFamilies" ||
+                Read<DocumentTarget>(reply.GetProperty("target")) != expected)
+                throw new InvalidDataException("Native 글꼴 목록의 문서가 일치하지 않습니다.");
+
+            return Read<string[]>(reply.GetProperty("families"));
+        }, cancellation);
 
     public Task<EditResult> SetParagraphAlignmentAsync(DocumentTarget expected, NativeParagraphAlignment alignment,
-        CancellationToken cancellation) =>
+        CancellationToken cancellation, CellFormatTarget? cells = null) =>
         ApplyFormattingCommand(expected,
             new { command = "setParagraphAlignment", alignment = alignment.ToString().ToLowerInvariant() },
-            cancellation);
+            cancellation, cells);
+
+    public Task<NativeParagraphStyleCatalog> GetParagraphStylesAsync(DocumentTarget expected, TextSelection selection,
+        CancellationToken cancellation) => Dispatch(token =>
+    {
+        JsonElement reply = Submit(EnsureWorker(), new { op = "paragraphStyles", target = expected, selection }, token);
+        if (reply.GetProperty("kind").GetString() != "paragraphStyles" ||
+            Read<DocumentTarget>(reply.GetProperty("target")) != expected ||
+            !JsonElement.DeepEquals(reply.GetProperty("selection"), JsonSerializer.SerializeToElement(selection, WireJson)))
+            throw new InvalidDataException("Native 문단 양식의 문서 위치가 일치하지 않습니다.");
+
+        return Read<NativeParagraphStyleCatalog>(reply);
+    }, cancellation);
+
+    public Task<EditResult> ApplyParagraphStyleAsync(DocumentTarget expected, byte styleId,
+        CancellationToken cancellation, CellFormatTarget? cells = null) =>
+        ApplyFormattingCommand(expected, new { command = "applyParagraphStyle", styleId }, cancellation, cells);
 
     private Task<EditResult> ApplyFormattingCommand(DocumentTarget expected, object command,
-        CancellationToken cancellation) =>
-        Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected, command, token)), cancellation);
+        CancellationToken cancellation, CellFormatTarget? cells = null)
+    {
+        if (cells is not null)
+        {
+            var properties = JsonSerializer.SerializeToElement(command, WireJson);
+            var attributes = properties.EnumerateObject().Where(p => p.Name != "command" && p.Value.ValueKind != JsonValueKind.Null)
+                .ToDictionary(p => p.Name, p => p.Value);
+            object? characters = null;
+            if (properties.GetProperty("command").GetString() == "formatCharacters")
+                characters = attributes;
+            command = new { command = "formatTableCellText", selection = cells.Selection, all = cells.All, characters,
+                alignment = attributes.TryGetValue("alignment", out var align) ? (JsonElement?)align : null,
+                styleId = attributes.TryGetValue("styleId", out var id) ? (JsonElement?)id : null };
+        }
+        return Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected, command, token)), cancellation);
+    }
 }

@@ -3,11 +3,12 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record LivePdfLimits(int MaxOutputBytes);
+internal sealed record LivePdfLimits(int MaxOutputBytes, int? MaxDocumentOutputBytes);
 
 internal static class LivePdfContract
 {
     private const int MaxUiOutputBytes = 32 * 1024 * 1024;
+    private const int MaxUiDocumentOutputBytes = 128 * 1024 * 1024;
 
     public static LivePdfLimits? Limits(JsonElement capabilities)
     {
@@ -19,10 +20,21 @@ internal static class LivePdfContract
             bytes.ValueKind != JsonValueKind.Number || !bytes.TryGetInt32(out int maxBytes) || maxBytes < 1)
             return null;
 
-        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes));
+        int? documentBytes = null;
+        if (capabilities.TryGetProperty("documentPdfExport", out JsonElement documentExport) &&
+            documentExport.ValueKind == JsonValueKind.True &&
+            capabilities.TryGetProperty("maxDocumentPdfBytes", out JsonElement documentLimit) &&
+            documentLimit.ValueKind == JsonValueKind.Number && documentLimit.TryGetInt32(out int maxDocumentBytes) &&
+            maxDocumentBytes > 0)
+        {
+            documentBytes = Math.Min(maxDocumentBytes, MaxUiDocumentOutputBytes);
+        }
+
+        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes);
     }
 
-    public static int ValidateReceipt(JsonElement receipt, PageInfo expected, int maxOutputBytes)
+    public static int ValidateReceipt(JsonElement receipt, PageInfo expected, uint firstPage, uint pageCount,
+        int maxOutputBytes)
     {
         JsonElement target = receipt.GetProperty("target");
         int length = receipt.GetProperty("byteLength").GetInt32();
@@ -30,8 +42,8 @@ internal static class LivePdfContract
             target.GetProperty("documentId").GetUInt64() != expected.Target.DocumentId ||
             target.GetProperty("revision").GetUInt64() != expected.Target.Revision ||
             receipt.GetProperty("fontGeneration").GetUInt64() != expected.FontGeneration ||
-            receipt.GetProperty("firstPage").GetUInt32() != expected.Page ||
-            receipt.GetProperty("pageCount").GetUInt32() != 1 ||
+            receipt.GetProperty("firstPage").GetUInt32() != firstPage ||
+            receipt.GetProperty("pageCount").GetUInt32() != pageCount ||
             length <= 0 || length > maxOutputBytes)
         {
             throw new InvalidDataException("PDF 응답이 요청한 문서 버전, 쪽 또는 크기와 일치하지 않습니다.");

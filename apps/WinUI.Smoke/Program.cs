@@ -1,15 +1,93 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--document-backup-contract-only"])
+{
+    await DocumentBackupSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--status-navigation-contract-only"])
+{
+    await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--document-history-contract-only"])
+{
+    await DocumentHistorySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--launch-routing-contract-only"])
+{
+    await EditorLaunchSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--blank-tab-contract-only"])
+{
+    await EditorSmoke.CheckBlankTabContractAsync();
+    return;
+}
+
+if (args is ["--drawing-interaction-contract-only"])
+{
+    DrawingInteractionSmoke.Run();
+    return;
+}
+
+if (args is [LocalAgentMcpServer.Command, var sessionId])
+{
+    Environment.ExitCode = LocalAgentMcpServer.RunChild([Environment.ProcessPath!, LocalAgentMcpServer.Command, sessionId]);
+    return;
+}
+
+if (args is ["--local-agent-page-worker", var fixture])
+{
+    await LocalAgentSmoke.CheckPageWorkerAsync(fixture);
+    return;
+}
+
+if (args is ["--pinch-zoom-contract-only"])
+{
+    PinchZoomSmoke.Run();
+    return;
+}
+
+if (args is ["--local-agent-contract-only"])
+{
+    await LocalAgentSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--local-agent-stub", .. var stubArguments])
+{
+    await LocalAgentSmoke.RunStubAsync(stubArguments);
+    return;
+}
+
 if (args is ["--pdf-contract-only"])
 {
     await LivePdfSmoke.RunAsync(expectExport: false);
     return;
 }
 
+if (args is ["--table-object-contract-only"])
+{
+    await TableObjectSmoke.RunAsync();
+    return;
+}
+
 bool testLivePdf = args.Length == 3 && args[2] == "--live-pdf";
+await EditorLaunchSmoke.RunAsync();
+
 if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
+
+PinchZoomSmoke.Run();
+DrawingInteractionSmoke.Run();
+await StatusNavigationSmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try
@@ -119,10 +197,12 @@ catch (OperationCanceledException)
 }
 
 await EditorSmoke.RunAsync(args[1]);
+await LocalAgentSmoke.CheckPageWorkerAsync(args[1]);
 await DirectEditSmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();
+await LocalAgentSmoke.RunAsync();
 if (testLivePdf)
     await LivePdfSmoke.RunAsync(expectExport: true, multipageDocument: args[0]);
 

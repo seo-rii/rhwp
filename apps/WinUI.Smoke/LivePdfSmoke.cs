@@ -11,7 +11,7 @@ internal static class LivePdfSmoke
         var worker = new NativeWorkerDispatcher();
         try
         {
-            LivePdfLimits? limits = await worker.GetLivePdfLimitsAsync(CancellationToken.None);
+            var (limits, _, _) = await worker.GetDocumentExportCapabilitiesAsync(CancellationToken.None);
             if (!expectExport)
             {
                 Assert(limits is null, "native library must advertise PDF as unavailable");
@@ -43,14 +43,20 @@ internal static class LivePdfSmoke
         using var disabled = JsonDocument.Parse("""{"livePdfExport":false,"maxLivePdfPages":32,"maxLivePdfBytes":10000}""");
         using var invalid = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":"10000"}""");
         using var valid = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":10000}""");
+        using var document = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":10000,"documentPdfExport":true,"maxDocumentPdfBytes":50000}""");
         Assert(LivePdfContract.Limits(missing.RootElement) is null &&
             LivePdfContract.Limits(disabled.RootElement) is null &&
             LivePdfContract.Limits(invalid.RootElement) is null &&
-            LivePdfContract.Limits(valid.RootElement)?.MaxOutputBytes == 10000,
+            LivePdfContract.Limits(valid.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: null } &&
+            LivePdfContract.Limits(document.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: 50000 },
             "PDF availability and negotiated budget");
 
         JsonElement receipt = Receipt(7, 3, 8, 1, 1, 31);
-        Assert(LivePdfContract.ValidateReceipt(receipt, page, 1000) == 31, "valid response metadata");
+        Assert(LivePdfContract.ValidateReceipt(receipt, page, 1, 1, 1000) == 31, "valid response metadata");
+        JsonElement wholeDocument = Receipt(7, 3, 8, 0, 2, 31);
+        Assert(LivePdfContract.ValidateReceipt(wholeDocument, page, 0, 2, 1000) == 31,
+            "whole-document response starts at the first page even when the second page is active");
+        RejectInvalid(() => LivePdfContract.ValidateReceipt(receipt, page, 0, 2, 1000));
         foreach (JsonElement invalidReceipt in new[]
         {
             Receipt(6, 3, 8, 1, 1, 31), Receipt(7, 4, 8, 1, 1, 31),
@@ -59,7 +65,7 @@ internal static class LivePdfSmoke
             Receipt(7, 3, 8, 1, 1, 1001),
         })
         {
-            RejectInvalid(() => LivePdfContract.ValidateReceipt(invalidReceipt, page, 1000));
+            RejectInvalid(() => LivePdfContract.ValidateReceipt(invalidReceipt, page, 1, 1, 1000));
         }
 
         LivePdfContract.ValidateBytes("%PDF-1.4\nxref\nstartxref\n9\n%%EOF\r\n"u8);
@@ -125,6 +131,12 @@ internal static class LivePdfSmoke
         PageInfo second = await worker.GetPageAsync(first, 1, token);
         byte[] next = await worker.ExportPagePdfAsync(second, limits.MaxOutputBytes, token);
         Assert(next.Length > 0, "export the current second page");
+        if (limits.MaxDocumentOutputBytes is int documentBudget)
+        {
+            byte[] document = await worker.ExportDocumentPdfAsync(second, documentBudget, token);
+            Assert(!document.AsSpan().SequenceEqual(next), "export all pages from the second-page viewport");
+            await CheckPublishedAsync(document, token);
+        }
         Console.WriteLine($"Live PDF: current second page; unpublished edit export SHA256 {Convert.ToHexString(SHA256.HashData(pdf))}");
     }
 

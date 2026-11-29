@@ -1,7 +1,18 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text.Json;
 
 namespace Rhwp.WinUI;
+
+internal sealed class NativeRequestException(string? code, string? detail) : InvalidOperationException($"{detail} ({code})")
+{
+    public string? Code { get; } = code;
+    public bool IsUnmappedTextPosition => Code == "invalidArgument" && detail == "text position is outside the document";
+    public bool IsUnsupportedTextPosition => Code == "unsupported" && detail is not null &&
+        (detail.Contains("inline-object affinity", StringComparison.Ordinal) ||
+         detail.Contains("object/textbox hits", StringComparison.Ordinal));
+}
 
 // The ABI's worker handle and transferred buffers belong to the OS thread
 // that created the handle. Only managed page pixels leave the dispatcher.
@@ -11,6 +22,8 @@ internal sealed partial class NativeWorkerDispatcher
     private const int MaxFrameBytes = PageViewport.MaxRasterDimension * PageViewport.MaxRasterDimension * 4;
     private const int PollIntervalMs = 10;
     private static readonly JsonSerializerOptions WireJson = new(JsonSerializerDefaults.Web);
+    private static readonly Vector128<byte> BgraShuffle = Vector128.Create(
+        (byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
 
     private readonly BlockingCollection<Action> requests = new(boundedCapacity: 4);
     private readonly object gate = new();
@@ -52,6 +65,7 @@ internal sealed partial class NativeWorkerDispatcher
                 Submit(handle, new { op = "closeDocument", target = current }, token);
                 target = null;
                 dirty = false;
+                newDocumentBaseline = null;
             }
             return true;
         }, cancellation);
@@ -142,6 +156,10 @@ internal sealed partial class NativeWorkerDispatcher
 
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
+        drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
+        ShapePropertiesAvailable = HasCapability(capabilities, "shapeObjectProperties");
+        ShapeTextAvailable = HasCapability(capabilities, "shapeTextEditing");
+        OriginalPictureAvailable = HasCapability(capabilities, "exportPictureOriginal");
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 
@@ -151,10 +169,12 @@ internal sealed partial class NativeWorkerDispatcher
         ulong handle = EnsureWorker();
         string fullPath = Path.GetFullPath(path);
         byte[] contents = ReadFile(fullPath);
-        DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         using var submitted = Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
+        // The accepted worker request already owns its input. Checksum the same
+        // file snapshot for conflict detection while Native opens the document.
+        DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
         JsonElement opened = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
         return new OpenedDocument(InitialPage(handle, GetCompleted(opened), cancellation), location);
     }
@@ -182,6 +202,7 @@ internal sealed partial class NativeWorkerDispatcher
 
         if (expected is null)
         {
+            newDocumentBaseline = null;
             committedRevision = info.Revision;
             dirty = info.IsDirty;
         }
@@ -206,7 +227,12 @@ internal sealed partial class NativeWorkerDispatcher
         if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
             throw new InvalidDataException("쪽 크기가 올바르지 않습니다.");
 
-        return new PageInfo(current, fontGeneration, page, pageCount, width, height);
+        var info = new PageInfo(current, fontGeneration, page, pageCount, width, height);
+        if (size.TryGetProperty("section", out JsonElement sectionValue) && sectionValue.TryGetUInt32(out uint section) &&
+            size.TryGetProperty("sectionCount", out JsonElement countValue) && countValue.TryGetUInt32(out uint count) &&
+            section < count)
+            info = info with { Section = section, SectionCount = count };
+        return info;
     }
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation)
@@ -278,14 +304,22 @@ internal sealed partial class NativeWorkerDispatcher
     {
         int rowBytes = width * 4;
         byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
-        for (int row = 0; row < height; row++)
-        {
-            if (stride != rowBytes)
+        if (stride != rowBytes)
+            for (int row = 0; row < height; row++)
                 Buffer.BlockCopy(rgba, row * stride, bgra, row * rowBytes, rowBytes);
-            int end = (row + 1) * rowBytes;
-            for (int i = row * rowBytes; i < end; i += 4)
-                (bgra[i], bgra[i + 2]) = (bgra[i + 2], bgra[i]);
+
+        int offset = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            ref byte first = ref MemoryMarshal.GetArrayDataReference(bgra);
+            for (; offset <= bgra.Length - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+            {
+                Vector128<byte> pixels = Vector128.LoadUnsafe(ref first, (nuint)offset);
+                Vector128.Shuffle(pixels, BgraShuffle).StoreUnsafe(ref first, (nuint)offset);
+            }
         }
+        for (; offset < bgra.Length; offset += 4)
+            (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
         return bgra;
     }
@@ -410,6 +444,7 @@ internal sealed partial class NativeWorkerDispatcher
     private static void RequireSuccess(JsonElement result)
     {
         if (!result.GetProperty("ok").GetBoolean())
-            throw new InvalidOperationException($"{result.GetProperty("error").GetString()} ({result.GetProperty("code").GetString()})");
+            throw new NativeRequestException(result.GetProperty("code").GetString(), result.GetProperty("error").GetString());
     }
+
 }

@@ -4,11 +4,21 @@ namespace Rhwp.WinUI;
 
 internal sealed partial class NativeWorkerDispatcher
 {
-    public Task<LivePdfLimits?> GetLivePdfLimitsAsync(CancellationToken cancellation) =>
-        Dispatch(_ => ReadLivePdfLimits(), cancellation);
+    public Task<(LivePdfLimits? Pdf, int? MarkupBytes, bool Docx)> GetDocumentExportCapabilitiesAsync(CancellationToken cancellation) =>
+        Dispatch(_ =>
+        {
+            using var response = ReadSuccess(RhwpNative.SessionCapabilities());
+            JsonElement capabilities = response.RootElement;
+            bool docx = capabilities.TryGetProperty("documentDocxExport", out JsonElement value)
+                && value.ValueKind == JsonValueKind.True;
+            return (LivePdfContract.Limits(capabilities), ReadDocumentMarkupLimit(capabilities), docx);
+        }, cancellation);
 
     public Task<byte[]> ExportPagePdfAsync(PageInfo page, int maxOutputBytes, CancellationToken cancellation) =>
         Dispatch(token => ExportPagePdf(page, maxOutputBytes, token), cancellation);
+
+    public Task<byte[]> ExportDocumentPdfAsync(PageInfo page, int maxOutputBytes, CancellationToken cancellation) =>
+        Dispatch(token => ExportDocumentPdf(page, maxOutputBytes, token), cancellation);
 
     private static LivePdfLimits? ReadLivePdfLimits()
     {
@@ -25,7 +35,7 @@ internal sealed partial class NativeWorkerDispatcher
         if (page.Page >= page.PageCount)
             throw new ArgumentOutOfRangeException(nameof(page));
 
-        JsonElement receipt = Submit(EnsureWorker(), new
+        return ReadPdf(new
         {
             op = "exportPdf",
             target = page.Target,
@@ -33,13 +43,36 @@ internal sealed partial class NativeWorkerDispatcher
             firstPage = page.Page,
             pageCount = 1,
             maxOutputBytes,
-        }, cancellation);
+        }, page, page.Page, 1, maxOutputBytes, cancellation);
+    }
 
+    private byte[] ExportDocumentPdf(PageInfo page, int maxOutputBytes, CancellationToken cancellation)
+    {
+        int maxBytes = ReadLivePdfLimits()?.MaxDocumentOutputBytes ??
+            throw new NotSupportedException("이 Native 라이브러리는 전체 문서의 PDF 출력을 지원하지 않습니다.");
+        if (maxOutputBytes <= 0 || maxOutputBytes > maxBytes)
+            throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
+        if (page.PageCount == 0)
+            throw new ArgumentOutOfRangeException(nameof(page));
+
+        return ReadPdf(new
+        {
+            op = "exportDocumentPdf",
+            target = page.Target,
+            page.FontGeneration,
+            maxOutputBytes,
+        }, page, 0, page.PageCount, maxOutputBytes, cancellation);
+    }
+
+    private byte[] ReadPdf(object command, PageInfo page, uint firstPage, uint pageCount, int maxOutputBytes,
+        CancellationToken cancellation)
+    {
+        JsonElement receipt = Submit(EnsureWorker(), command, cancellation);
         ulong buffer = receipt.GetProperty("buffer").GetUInt64();
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            int length = LivePdfContract.ValidateReceipt(receipt, page, maxOutputBytes);
+            int length = LivePdfContract.ValidateReceipt(receipt, page, firstPage, pageCount, maxOutputBytes);
             byte[] bytes = CopyExactBuffer(buffer, length);
             LivePdfContract.ValidateBytes(bytes);
             cancellation.ThrowIfCancellationRequested();

@@ -91,10 +91,12 @@ internal sealed class ContinuousPageLayout
             known.PageCount == current.PageCount ? known : null;
     }
 
-    public PageInfo Describe(PageInfo document, PagePlacement placement) => document with
-    {
-        Page = placement.Index, Width = placement.Width, Height = placement.Height,
-    };
+    public PageInfo Describe(PageInfo document, PagePlacement placement) =>
+        Measured(document, placement.Index) ?? document with
+        {
+            Page = placement.Index, Width = placement.Width, Height = placement.Height,
+            Section = placement.Index == document.Page ? document.Section : null,
+        };
 
     public PagePlacement AtOffset(double y)
     {
@@ -116,6 +118,13 @@ internal sealed class ContinuousPageLayout
         placement = AtOffset(y);
         return x >= placement.Left && x < placement.Left + placement.Width &&
             y >= placement.Top && y < placement.Bottom;
+    }
+
+    public PagePlacement NearestPage(double y)
+    {
+        PagePlacement above = AtOffset(y);
+        return y >= above.Bottom && TryGet(above.Index + 1, out PagePlacement below) &&
+            below.Top - y <= y - above.Bottom ? below : above;
     }
 
     public IEnumerable<PagePlacement> Intersecting(double top, double bottom)
