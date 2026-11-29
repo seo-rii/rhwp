@@ -227,6 +227,20 @@ def nested_cell_contract(library, verify_save=False):
         info = completed(worker, {"op": "info"})["info"]
         assert info["revision"] == revision and info["selection"] == selected
 
+        # Explicit MCP writing can add paragraphs inside the verified nested leaf.
+        # The interactive OS clipboard contract above intentionally remains single-line.
+        incoming = {"anchor": end, "focus": end}
+        outcome = edit("pasteTextRange", selection=incoming, text="甲\n🌱둘\n셋")
+        leaf = outcome["selection"]["focus"]
+        assert leaf["cellPath"][:-1] == start["cellPath"][:-1]
+        assert leaf["cellPath"][-1]["paragraph"] == start["cellPath"][-1]["paragraph"] + 2
+        assert leaf["scalarOffset"] == 1, leaf
+        selected_content = {"anchor": start, "focus": leaf}
+        edit("setSelection", selection=selected_content)
+        assert call("copySelection")["payload"]["plainText"] == "가😀甲\n🌱둘\n셋"
+        restored = edit("undo")
+        assert restored["selection"] == selected and nodes(worker, target) == before, restored
+
         cut = call("cutSelection")
         assert cut["payload"] == copied["payload"], cut
         target["revision"] = cut["outcome"]["revision"]

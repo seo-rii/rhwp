@@ -12,7 +12,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeTextPosition, NativeTextSelection,
+};
 use crate::DocumentCore;
 
 use super::editor::{NativeEditOutcome, NativeEditor};
@@ -138,10 +140,24 @@ impl NativeEditor {
         if !text.contains('\n') {
             return self.replace_range(expected_revision, &selection, &text);
         }
-        if !selection.anchor.cell_path.is_empty() {
-            return Err(NativeHostError::Unsupported(
-                "clipboard paste into a table cell requires a single paragraph".into(),
-            ));
+        let (start, end) = selection.ordered();
+        if !start.cell_path.is_empty() {
+            if explicit.is_none() {
+                return Err(NativeHostError::Unsupported(
+                    "clipboard paste into a table cell requires a single paragraph".into(),
+                ));
+            }
+            if start.leaf_paragraph() != end.leaf_paragraph()
+                || self.session().document().native_is_shape_text(start)
+            {
+                return Err(NativeHostError::Unsupported(
+                    "inserting cell paragraphs requires a range in one table-cell paragraph".into(),
+                ));
+            }
+            super::cell_paragraph_commands::check_structural_cell_paragraph(
+                self.session().document(),
+                start,
+            )?;
         }
         let lines: Vec<&str> = text
             .split('\n')
@@ -152,7 +168,6 @@ impl NativeEditor {
                 "clipboard paragraph limit exceeded".into(),
             ));
         }
-        let (start, end) = selection.ordered();
         // The comparison allocates selected text only after its byte bound is
         // known; replacing a larger selection with a small payload is allowed.
         if clipboard_selection_size(self.session().document(), &selection)
@@ -176,21 +191,29 @@ impl NativeEditor {
                 .checked_add(lines[0].chars().count() as u32)
                 .ok_or_else(clipboard_limit)?;
             for line in &lines[1..] {
-                core.split_paragraph_native(
-                    focus.section as usize,
-                    focus.paragraph as usize,
-                    focus.scalar_offset as usize,
-                    None,
-                )?;
-                focus.paragraph = focus.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
-                focus.scalar_offset = 0;
-                if !line.is_empty() {
-                    core.insert_text_native(
-                        focus.section as usize,
-                        focus.paragraph as usize,
-                        0,
-                        line,
-                    )?;
+                let section = focus.section as usize;
+                let paragraph = focus.paragraph as usize;
+                let offset = focus.scalar_offset as usize;
+                if focus.cell_path.is_empty() {
+                    core.split_paragraph_native(section, paragraph, offset, None)?;
+                    focus.paragraph = focus.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
+                    if !line.is_empty() {
+                        core.insert_text_native(section, focus.paragraph as usize, 0, line)?;
+                    }
+                } else {
+                    let path = legacy_cell_path(&focus.cell_path);
+                    core.split_paragraph_in_cell_by_path(section, paragraph, &path, offset, None)?;
+                    let leaf = focus.cell_path.last_mut().ok_or_else(clipboard_limit)?;
+                    leaf.paragraph = leaf.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
+                    if !line.is_empty() {
+                        core.insert_text_in_cell_by_path(
+                            section,
+                            paragraph,
+                            &legacy_cell_path(&focus.cell_path),
+                            0,
+                            line,
+                        )?;
+                    }
                 }
                 focus.scalar_offset = line.chars().count() as u32;
             }

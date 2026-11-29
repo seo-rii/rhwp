@@ -1099,6 +1099,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["pasteTextRange"] = true.into();
+        capabilities["pasteCellParagraphRange"] = true.into();
         capabilities["deleteBodyParagraph"] = true.into();
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
