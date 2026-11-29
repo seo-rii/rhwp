@@ -376,6 +376,12 @@ pub enum NativeEditCommand {
         paragraphs: Vec<String>,
         style: Option<String>,
     },
+    /// Insert sibling paragraphs after an addressed table-cell paragraph in a single edit.
+    InsertCellParagraphs {
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
     /// Remove one complete plain body paragraph. Preserve controls in their owning paragraph.
     DeleteBodyParagraph {
         selection: NativeTextSelection,
@@ -633,6 +639,16 @@ impl NativeEditor {
                 expected_revision,
                 &anchor,
                 position,
+                &paragraphs,
+                style.as_deref(),
+            )?,
+            NativeEditCommand::InsertCellParagraphs {
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_cell_paragraphs(
+                expected_revision,
+                &anchor,
                 &paragraphs,
                 style.as_deref(),
             )?,

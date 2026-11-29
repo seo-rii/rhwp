@@ -6691,6 +6691,63 @@ impl DocumentCore {
         })
     }
 
+    /// Insert sibling paragraphs without splitting an anchor or transferring its controls.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn insert_paragraphs_after_cell_by_path(
+        &mut self,
+        section: usize,
+        host: usize,
+        path: &[(usize, usize, usize)],
+        lines: &[String],
+        style: Option<(u8, u16, u32)>,
+    ) -> Result<(), HwpError> {
+        let &(outer_control, outer_cell, _) = path
+            .first()
+            .ok_or_else(|| HwpError::RenderError("빈 셀 경로".into()))?;
+        let anchor = path.last().unwrap().2;
+        let mut template =
+            Paragraph::new_empty_like(self.get_cell_paragraph_mut_by_path(section, host, path)?);
+        if let Some((style_id, para_shape, char_shape)) = style {
+            template.style_id = style_id;
+            template.para_shape_id = para_shape;
+            template.set_single_char_shape(char_shape);
+        }
+        // A newly inserted paragraph belongs to this cell fragment. Preserve any stored
+        // reset on the following sibling before its predecessor changes.
+        template.cell_vpos_reset = Some(false);
+        let cell = self.get_cell_paragraphs_mut_by_path(section, host, path)?;
+        let first = anchor + 1;
+        if let Some(next) = cell.get(first) {
+            let reset = cell_vpos_resets(&cell[anchor], next);
+            cell[first].cell_vpos_reset = Some(reset);
+        }
+        cell.splice(
+            first..first,
+            lines.iter().map(|line| {
+                let mut paragraph = template.clone();
+                if !line.is_empty() {
+                    paragraph.insert_text_at(0, line);
+                }
+                paragraph
+            }),
+        );
+        for index in first..first + lines.len() {
+            self.reflow_cell_paragraph_by_path(section, host, path, index);
+        }
+        self.recalculate_cell_paragraph_vpos_by_path(section, host, path, anchor, None);
+        self.mark_cell_control_dirty(section, host, outer_control);
+        self.document.sections[section].raw_stream = None;
+        self.mark_section_dirty(section);
+        self.paginate_if_needed();
+        self.event_log.push(DocumentEvent::CellTextChanged {
+            section,
+            para: host,
+            ctrl: outer_control,
+            cell: outer_cell,
+        });
+        Ok(())
+    }
+
     /// 경로 기반 문자 인덱스 삽입. 깊이 1은 기존 셀의 리플로우 경로를 쓴다.
     pub fn insert_text_in_cell_by_path(
         &mut self,

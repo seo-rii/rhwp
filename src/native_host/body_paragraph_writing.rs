@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
 use crate::native_host::editor::{NativeEditOutcome, NativeEditor};
-use crate::native_host::paragraph_style::is_applicable_style;
+use crate::native_host::paragraph_style::named_paragraph_style;
 use crate::native_host::NativeHostError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +12,22 @@ pub enum NativeBodyParagraphPlacement {
     Start,
     End,
     After,
+}
+
+pub(super) fn check_plain_paragraphs(lines: &[String]) -> Result<(), NativeHostError> {
+    if lines.is_empty()
+        || lines.len() > 128
+        || lines.iter().any(|s| s.chars().any(char::is_control))
+        || lines
+            .iter()
+            .try_fold(0usize, |n, s| n.checked_add(s.len()))
+            .is_none_or(|n| n > 128 * 1024)
+    {
+        return Err(NativeHostError::InvalidArgument(
+            "expected 1 to 128 bounded plain paragraphs".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl NativeEditor {
@@ -26,18 +42,9 @@ impl NativeEditor {
         use NativeBodyParagraphPlacement as At;
         self.check_edit_ready(revision)?;
         let invalid = |reason: &str| NativeHostError::InvalidArgument(reason.into());
-        if !anchor.cell_path.is_empty()
-            || lines.is_empty()
-            || lines.len() > 128
-            || lines.iter().any(|s| s.chars().any(char::is_control))
-            || lines
-                .iter()
-                .try_fold(0usize, |n, s| n.checked_add(s.len()))
-                .is_none_or(|n| n > 128 * 1024)
-        {
-            return Err(invalid(
-                "expected a body boundary and 1 to 128 bounded plain paragraphs",
-            ));
+        check_plain_paragraphs(lines)?;
+        if !anchor.cell_path.is_empty() {
+            return Err(invalid("expected a body paragraph boundary"));
         }
         let section = anchor.section as usize;
         let paragraph = anchor.paragraph as usize;
@@ -65,27 +72,9 @@ impl NativeEditor {
                 ))
             }
         }
-        let style_id = if let Some(name) = style {
-            if name.trim().is_empty() || name.chars().count() > 100 {
-                return Err(invalid("invalid paragraph style name"));
-            }
-            Some(
-                doc.doc_info
-                    .styles
-                    .iter()
-                    .take(256)
-                    .enumerate()
-                    .find(|(_, item)| {
-                        is_applicable_style(&doc.doc_info, item)
-                            && (item.local_name == name.trim()
-                                || item.english_name.eq_ignore_ascii_case(name.trim()))
-                    })
-                    .map(|(index, _)| index)
-                    .ok_or_else(|| invalid("unknown or unavailable paragraph style"))?,
-            )
-        } else {
-            None
-        };
+        let style_id = style
+            .map(|name| named_paragraph_style(&doc.doc_info, name).map(|(id, _)| id))
+            .transpose()?;
         let point = NativeTextSelection {
             anchor: anchor.clone(),
             focus: anchor.clone(),
@@ -115,7 +104,7 @@ impl NativeEditor {
                     core.insert_text_native(section, at, 0, text)?;
                 }
                 if let Some(id) = style_id {
-                    core.apply_style_native(section, at, id)?;
+                    core.apply_style_native(section, at, usize::from(id))?;
                 }
                 last.paragraph = u32::try_from(at)
                     .map_err(|_| invalid("paragraph index exceeds the address range"))?;

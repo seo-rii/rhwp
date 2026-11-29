@@ -132,3 +132,35 @@ pub(super) fn is_applicable_style(doc_info: &DocInfo, style: &Style) -> bool {
         && (style.para_shape_id as usize) < doc_info.para_shapes.len()
         && (style.char_shape_id as usize) < doc_info.char_shapes.len()
 }
+
+/// Resolve the names exposed by the document. A localized name and an English alias
+/// can also collide across two different styles.
+pub(super) fn named_paragraph_style<'a>(
+    doc_info: &'a DocInfo,
+    name: &str,
+) -> Result<(u8, &'a Style), NativeHostError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(NativeHostError::InvalidArgument(
+            "invalid paragraph style name".into(),
+        ));
+    }
+    let mut matches = doc_info
+        .styles
+        .iter()
+        .take(256)
+        .enumerate()
+        .filter(|(_, item)| {
+            is_applicable_style(doc_info, item)
+                && (item.local_name == name || item.english_name.eq_ignore_ascii_case(name))
+        });
+    let (index, style) = matches.next().ok_or_else(|| {
+        NativeHostError::InvalidArgument("unknown or unavailable paragraph style".into())
+    })?;
+    if matches.next().is_some() {
+        return Err(NativeHostError::InvalidArgument(
+            "ambiguous paragraph style name".into(),
+        ));
+    }
+    Ok((index as u8, style))
+}
