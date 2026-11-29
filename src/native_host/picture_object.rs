@@ -25,7 +25,7 @@ use crate::renderer::{
 use crate::{DocumentCore, HwpError};
 
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::object_deletion::{editable_selection_near_object, object_start};
+use super::object_deletion::{editable_selection_near_object, existing_object_caret, object_start};
 use super::{NativeDocumentSession, NativeHostError};
 
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -599,14 +599,14 @@ fn can_resize(picture: &Picture) -> bool {
         && picture.common.height_criterion == SizeCriterion::Absolute
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativePictureInsertOptions {
     pub placement: NativePictureInsertPlacement,
     pub width_mm: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -618,6 +618,9 @@ pub enum NativePictureInsertPlacement {
         section: u32,
         paragraph: u32,
         scalar_offset: u32,
+    },
+    Cell {
+        position: NativeTextPosition,
     },
     End,
 }
@@ -755,8 +758,8 @@ impl NativeEditor {
         })
     }
 
-    /// Insert after an explicit body-text match or after the final document content. The editor's
-    /// original selection is part of the same undo snapshot as the image, sizing and placement.
+    /// Insert inline at an observed body/cell position or after the final document content.
+    /// The original selection, image bytes, size and placement share one undo snapshot.
     pub fn insert_picture_at(
         &mut self,
         revision: u64,
@@ -796,6 +799,28 @@ impl NativeEditor {
                     )?;
                     at
                 }
+                NativePictureInsertPlacement::Cell { position } => {
+                    let paragraph =
+                        super::commands::check_structural_cell_paragraph(core, &position)?;
+                    if position.cell_path.is_empty() || core.native_is_shape_text(&position) {
+                        return Err(NativeHostError::InvalidArgument(
+                            "picture cell placement requires a table-cell paragraph".into(),
+                        ));
+                    }
+                    super::table_cell_selection::resolve_table(core, &position)?;
+                    if super::commands::grapheme_span(
+                        &paragraph.text,
+                        position.scalar_offset,
+                        false,
+                    )
+                    .0 != position.scalar_offset
+                    {
+                        return Err(NativeHostError::InvalidArgument(
+                            "picture cell placement requires a grapheme boundary".into(),
+                        ));
+                    }
+                    position
+                }
                 NativePictureInsertPlacement::End => {
                     let sections = &core.document().sections;
                     let section = sections.len().checked_sub(1).ok_or_else(|| {
@@ -825,10 +850,54 @@ impl NativeEditor {
             };
             picture.insert(core, &position, PictureSizing::BodyWidth(options.width_mm))?;
             if Self::validate_selection(core, &before).is_ok() {
-                Ok(before)
-            } else {
-                editable_selection_near_object(core, position)
+                return Ok(before);
             }
+            if position.cell_path.is_empty() {
+                return editable_selection_near_object(core, position);
+            }
+            if let Some(selection) = existing_object_caret(core, position.clone())? {
+                return Ok(selection);
+            }
+            // A document can consist of a single table. Find another usable cell before adding
+            // a paragraph. A new caret, when required, belongs inside the approved destination.
+            let mut parent = position.clone();
+            while !parent.cell_path.is_empty() {
+                if let Ok(table) = super::table_cell_selection::resolve_table(core, &parent) {
+                    for index in 0..table.cells.len() {
+                        if let Some(point) = super::table_cell_selection::position_in_cell(
+                            core, &parent, table, index,
+                        )
+                        .filter(|p| {
+                            core.check_native_interaction_support(p).is_ok()
+                                && core.native_editable_text_paragraph(p).is_ok()
+                        }) {
+                            return Ok(NativeTextSelection {
+                                anchor: point.clone(),
+                                focus: point,
+                            });
+                        }
+                    }
+                }
+                parent.cell_path.pop();
+            }
+            let path = legacy_cell_path(&position.cell_path);
+            core.insert_paragraphs_after_cell_by_path(
+                position.section as usize,
+                position.paragraph as usize,
+                &path,
+                &[String::new()],
+                None,
+            )?;
+            let mut caret = position;
+            let next = caret.leaf_paragraph().checked_add(1).ok_or_else(|| {
+                NativeHostError::LimitExceeded("cell paragraph address range exhausted".into())
+            })?;
+            caret.set_leaf_paragraph(next);
+            caret.scalar_offset = 0;
+            Ok(NativeTextSelection {
+                anchor: caret.clone(),
+                focus: caret,
+            })
         })
     }
 

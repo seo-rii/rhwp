@@ -95,6 +95,47 @@ internal static partial class LocalAgentSmoke
             await Undo();
             Assert((await Cells()).Length == 0, "one undo removes the entire insertion");
             await Apply("insert_table", table);
+            // Choose a non-first outer cell and then an empty inner cell. Filling the new grid
+            // must change only its own cell indices, independently of the current editor caret.
+            var parentReview = await Observe();
+            var parentCell = parentReview.Context.Targets!.Single(t => parentReview.Context.TextAt(t) == "날짜");
+            string[] childCells = ["자식 표", "", "안쪽 이웃", "마지막"];
+            var childArgs = new { position = "after", after = "날짜", targetId = parentCell.Id, columns = 2, cells = childCells };
+            var oldLibrary = parentReview.Context with { CanInsertTableAtCell = false };
+            var insert = LocalAgentDocumentTools.For(oldLibrary).Single(t => t.Name == "insert_table");
+            try
+            {
+                insert.Propose!(oldLibrary, JsonSerializer.SerializeToElement(childArgs));
+                throw new InvalidDataException("An older library accepted insertion inside a cell.");
+            }
+            catch (NotSupportedException) { }
+            await Approve(parentReview, await Submit(parentReview, "insert_table", childArgs));
+            var nestedReview = await Observe();
+            var empty = nestedReview.Context.Targets!.Single(t => t.Range?.Anchor is { CellPath.Length: 2 } p &&
+                p.CellPath[0].Cell == 1 && p.CellPath[1].Cell == 1 && nestedReview.Context.TextAt(t) == "");
+            string[] inside = ["깊은 셀🐙", "둘째", "", "넷째"];
+            var nested = await Submit(nestedReview, "insert_table", new { position = "after", targetId = empty.Id, columns = 2, cells = inside });
+            Assert(nested.Proposal.TargetId == empty.Id &&
+                nested.Proposal.Operation!.DisplayBefore("") == LocalAgentDocumentTools.DescribeCellParagraph(empty.Range!.Anchor) + " 다음" &&
+                nested.Proposal.Replacement == "깊은 셀🐙 | 둘째\n | 넷째", "nested approval identifies the actual empty paragraph and every cell value");
+            var infoBefore = await worker.GetDocumentInfoAsync(page.Target, token);
+            var beforeNested = await Cells();
+            await Approve(nestedReview, nested);
+            var infoAfter = await worker.GetDocumentInfoAsync(page.Target, token);
+            Assert(infoAfter.Target.Revision == infoBefore.Target.Revision + 1 && infoAfter.Selection?.Focus is { CellPath.Length: 3 } entered &&
+                entered.CellPath[0].Cell == 1 && entered.CellPath[1].Cell == 1 && entered.CellPath[2].Cell == 0,
+                "one approved command enters the first cell of the new table at the observed path");
+            static string OwnText(XElement cell) => string.Concat(cell.Descendants().Where(n => n.Name.LocalName == "t" &&
+                n.Ancestors().First(a => a.Name.LocalName == "tc") == cell).Select(n => n.Value));
+            string[] AtDepth(XElement[] cells, int depth) => cells.Where(x => x.Ancestors().Count(a => a.Name.LocalName == "tc") == depth).Select(OwnText).ToArray();
+            var populated = await Cells();
+            Assert(AtDepth(populated, 0).SequenceEqual(original) && AtDepth(populated, 1).SequenceEqual(childCells) &&
+                AtDepth(populated, 2).SequenceEqual(inside), "every ancestor, sibling and nested cell serializes at its own depth");
+            await Undo();
+            Assert(Texts(await Cells()).SequenceEqual(Texts(beforeNested)), "one undo removes only the newly populated inner table");
+            await Undo();
+            Assert(Texts(await Cells()).SequenceEqual(original), "a second undo removes only the earlier outer-cell insertion");
+
             var batch = await Observe();
             var firstCell = await Submit(batch, "set_cell_text", new { find = "기준", row = 2, column = 2, text = "목요일🍊" });
             var otherCell = await Submit(batch, "set_cell_text", new { find = "기준", row = 2, column = 1, text = "실험" });
@@ -142,16 +183,16 @@ internal static partial class LocalAgentSmoke
             var addressed = ctx.Targets!.Single(t => ctx.TextAt(t) == "기준");
             var at = addressed.Range!.Anchor;
             var list = LocalAgentDocumentTools.For(ctx).Single(tool => tool.Name == "list_commands");
-            async Task<string[]> EnabledTableCommands(TextPosition p)
+            async Task<string[]> EnabledTableCommands(LocalAgentContext source, TextPosition p)
             {
-                var available = ctx with { Caret = p };
+                var available = source with { Caret = p };
                 var result = await list.Read!(worker, page, available, JsonSerializer.SerializeToElement(new { }), token);
                 return JsonSerializer.SerializeToElement(result).GetProperty("commands").EnumerateArray()
                     .Where(v => v.GetProperty("enabled").GetBoolean())
                     .Select(v => v.GetProperty("id").GetString()!).Where(v => v.StartsWith("table:", StringComparison.Ordinal)).Order().ToArray();
             }
-            Assert((await EnabledTableCommands(at)).SequenceEqual(expectedCounts.Keys.Order()), "the selected table cell enables all seven Studio table commands");
-            Assert((await EnabledTableCommands(ctx.FirstBody!)).Length == 0, "body text does not enable table commands");
+            Assert((await EnabledTableCommands(ctx, at)).SequenceEqual(expectedCounts.Keys.Order()), "the selected table cell enables all seven Studio table commands");
+            Assert((await EnabledTableCommands(ctx, ctx.FirstBody!)).Length == 0, "body text does not enable table commands");
             foreach (var (command, count) in expectedCounts)
             {
                 await Apply("run_command", new { command, find = "기준" });
@@ -171,6 +212,77 @@ internal static partial class LocalAgentSmoke
                     "an approved table appends after the original template, including a terminal inline table");
                 await Undo();
                 Assert(Texts(await Cells()).SequenceEqual(originalTemplate), "undo preserves every original template cell");
+                if (Path.GetFileName(fixture).Equals("3191107_leave_request_form.hwpx", StringComparison.OrdinalIgnoreCase))
+                {
+                    static XElement[] Grids(XElement[] cells) => cells.Select(c => c.Ancestors().First(n => n.Name.LocalName == "tbl")).Distinct().ToArray();
+                    static XElement[] GridCells(XElement table) => table.Elements().Where(n => n.Name.LocalName == "tr")
+                        .SelectMany(row => row.Elements().Where(n => n.Name.LocalName == "tc")).ToArray();
+                    static string OwnGrid(XElement table)
+                    {
+                        // Isolate each grid. The enclosing cell can grow when a nested row is added.
+                        var snap = new XElement(table);
+                        var innerTables = snap.Descendants().Where(x => x.Name.LocalName == "tbl").ToArray();
+                        foreach (var inner in innerTables) inner.ReplaceWith(new XElement(inner.Name));
+                        // Paragraph ids are archive traversal ordinals. New cells renumber later
+                        // paragraphs even in other tables. Preserve their text, styles and grid.
+                        snap.Descendants().Where(x => x.Name.LocalName == "p").Attributes("id").Remove();
+                        foreach (var layout in snap.Descendants().Where(x => x.Name.LocalName == "linesegarray" ||
+                            innerTables.Length > 0 && x.Name.LocalName is "sz" or "cellSz").ToArray())
+                            layout.Remove();
+                        return snap.ToString(SaveOptions.DisableFormatting);
+                    }
+                    static LocalAgentPageTarget Field(LocalAgentContext c, uint cell) => c.Targets!.Single(t =>
+                        t.Range?.Anchor is { CellPath.Length: 2 } leaf && leaf.CellPath[0] is { Cell: 1, Paragraph: 1 } &&
+                        leaf.CellPath[1].Cell == cell && leaf.CellPath[1].Paragraph == 0);
+                    var grids = Grids(await Cells());
+                    int index = Array.FindIndex(grids, x => GridCells(x).Any(c => OwnText(c).Replace(" ", "") == "성명"));
+                    Assert(index > 0 && grids.Length == 4, "the form contains the applicant grid and two other nested tables");
+                    var initial = grids.Select(OwnGrid).ToArray();
+                    var inspected = (await Observe()).Context;
+                    Assert(inspected.CanEditNestedTableGrid && inspected.TextAt(Field(inspected, 5)) == "", "the empty applicant cell has a verified targetId");
+                    var older = inspected with { CanEditNestedTableGrid = false };
+                    var blank = Field(inspected, 5);
+                    Assert((await EnabledTableCommands(inspected, blank.Range!.Anchor)).SequenceEqual(expectedCounts.Keys.Where(k => k != "table:delete").Order()) &&
+                        (await EnabledTableCommands(older, blank.Range.Anchor)).Length == 0, "the current DLL enables six nested grid commands and an older DLL enables none");
+                    var deniedRequests = new (string Tool, object Args)[] {
+                        ("edit_table", new { targetId = blank.Id, action = "insert_row_below" }),
+                        ("run_command", new { command = "table:insert-col-right", targetId = blank.Id }),
+                    };
+                    foreach (var (toolName, input) in deniedRequests)
+                    {
+                        bool denied = false;
+                        try { LocalAgentDocumentTools.For(older).Single(t => t.Name == toolName).Propose!(older, JsonSerializer.SerializeToElement(input)); }
+                        catch (InvalidDataException) { denied = true; }
+                        Assert(denied, $"an older library refuses nested {toolName} before approval");
+                    }
+                    async Task VerifyGrid(string name, Func<LocalAgentContext, object> arguments, int rows, int columns, bool merged = false)
+                    {
+                        var review = await Observe();
+                        var entry = await Submit(review, name, arguments(review.Context));
+                        ulong revision = page.Target.Revision;
+                        Assert(Grids(await Cells()).Select(OwnGrid).SequenceEqual(initial), "a pending nested edit leaves all four grids intact");
+                        await Approve(review, entry);
+                        var actual = Grids(await Cells());
+                        var changed = actual[index];
+                        Assert(page.Target.Revision == revision + 1 && actual.Length == grids.Length &&
+                            (int)changed.Attribute("rowCnt")! == rows && (int)changed.Attribute("colCnt")! == columns &&
+                            actual.Where((_, i) => i != index).Select(OwnGrid).SequenceEqual(initial.Where((_, i) => i != index)),
+                            "one approval changes only the addressed inner grid, preserving its parent and siblings");
+                        if (merged)
+                        {
+                            var joined = GridCells(changed).Single(c => OwnText(c).Replace(" ", "") == "성명");
+                            Assert(GridCells(changed).Length == 5 && (int)joined.Elements().Single(n => n.Name.LocalName == "cellSpan").Attribute("colSpan")! == 2,
+                                "the approved merge spans the selected applicant name cell and its right neighbor");
+                        }
+                        await Undo();
+                        Assert(Grids(await Cells()).Select(OwnGrid).SequenceEqual(initial), "one undo restores every original inner and outer cell");
+                    }
+                    await VerifyGrid("edit_table", c => new { targetId = Field(c, 5).Id, action = "insert_row_below" }, 3, 4);
+                    await VerifyGrid("run_command", c => new { command = "table:insert-col-left", targetId = Field(c, 5).Id }, 2, 5);
+                    // This form contains content outside the search surface. Match the exact
+                    // name text within the editable target that read_context returned.
+                    await VerifyGrid("edit_table", c => new { targetId = Field(c, 2).Id, find = c.TextAt(Field(c, 2)), action = "merge_right" }, 2, 4, merged: true);
+                }
             }
         }
         finally { await worker.CloseAsync(); }

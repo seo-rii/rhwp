@@ -342,6 +342,16 @@ worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으�
 직접 지정한 글자 및 문단 모양과 선택은 유지하며, 변경은 한 번의 undo로 되돌릴 수 있다.
 현재 스타일을 다시 적용해도 revision은 바뀌지 않는다.
 
+`insertTableAtCell`은 `createPopulatedTable`의 `placement: "afterCell"`과 전체 `anchor.cellPath`를 사용한다.
+대상 셀의 기준 문단 바로 다음에 표를 만들고, 모든 셀 값을 한 작업으로 기록한다. `insertPictureAtCell`은
+`insertPictureAt`에 `placement: {kind: "cell", position}`을 보낸다. `position`은 안쪽 셀까지 포함한
+`NativeTextPosition`이다. 그림은 지정한 글자 위치에 들어가며 셀 폭에 맞게 원래 비율을 유지한다.
+
+`nestedTableGridEditing`이 있으면 `editTableGrid`와 `editAddressedTable`의 병합 명령은 기준 셀을
+직접 포함하는 표에서 동작한다. `tableCellSelection.gridEditable`로 잠긴 표나 상위 셀의 쓰기 보호를
+확인할 수 있다. 가져온 문서의 테두리가 별도 벡터 개체로 저장된 중첩 표는 원본을 보존할 수 있는
+경우에만 구조를 변경한다. 새 기능은 세션의 capability 응답에서 각각 확인한다.
+
 `agentParagraphStyles` 기능이 있는 worker에서는 `{op:"agentInspect",target,query:{kind:"paragraphStyles",position}}`으로
 편집 세션을 열기 전이나 다른 문단을 선택한 상태에서도 해당 주소의 스타일을 읽을 수 있다.
 성공 응답의 `kind`는 `agentInspection`이며 `data`에 `currentStyleId`와 `styles`가 있다.

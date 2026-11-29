@@ -285,9 +285,67 @@ def cell_insertion(library):
             )
             return worker.wait(reply["requestId"])
 
+        def insert_at_cell(position, data, stamp=None):
+            reply = worker.host.host_request(op="workerInsertPictureAt", worker=worker.worker,
+                target=stamp or target, options={"placement": {"kind": "cell", "position": position},
+                    "widthMm": 400}, data=data)
+            return worker.wait(reply["requestId"])
+
+        def inspect_inline_cell(raw, nested, prefix, tail, image):
+            with ZipFile(BytesIO(raw)) as package:
+                section = ElementTree.fromstring(package.read("Contents/section0.xml"))
+                outer, = section.findall("hp:p/hp:run/hp:tbl", PARAGRAPH_NS)
+                outer_paras = cell_paragraphs(outer)
+                assert direct_texts(outer_paras[-1:]) == ["이웃"]
+                if nested:
+                    assert direct_texts(outer_paras) == ["앞😀", "", "뒤", "이웃"]
+                    table, = outer_paras[1].findall("hp:run/hp:tbl", PARAGRAPH_NS)
+                else:
+                    table = outer
+                cell = table.find("hp:tr/hp:tc", PARAGRAPH_NS)
+                paragraph, = cell.findall("hp:subList/hp:p", PARAGRAPH_NS)
+                picture, = section.findall(".//hp:pic", PARAGRAPH_NS)
+                assert picture in paragraph.findall("hp:run/hp:pic", PARAGRAPH_NS)
+                flow = "".join("<picture>" if n is picture else n.text or "" for run in paragraph.findall("hp:run", PARAGRAPH_NS)
+                    for n in run if n is picture or n.tag.endswith("}t"))
+                assert flow == prefix + "<picture>" + tail, flow
+                assert picture.find("hp:pos", PARAGRAPH_NS).get("treatAsChar") == "1"
+                width = int(picture.find("hp:sz", PARAGRAPH_NS).get("width"))
+                height = int(picture.find("hp:sz", PARAGRAPH_NS).get("height"))
+                cell_width = int(cell.find("hp:cellSz", PARAGRAPH_NS).get("width"))
+                assert 0 < width <= cell_width and abs(width - 2 * height) <= 1, (width, height, cell_width)
+                assets = [name for name in package.namelist() if name.lower().startswith("bindata/")]
+                assert len(assets) == 1 and package.read(assets[0]) == image
+
+        def check_addressed_cell(inner, neighbor, nested, prefix, tail, image):
+            original = select(neighbor, {**neighbor, "scalarOffset": 1})
+            expected = dict(target)
+            position = {**inner, "scalarOffset": len(prefix)}
+            for invalid in ({**position, "scalarOffset": 9999}, {**position, "cellPath": []}):
+                assert not insert_at_cell(invalid, image)["ok"]
+                assert accepted("info")["info"]["revision"] == expected["revision"]
+            if "\u0301" in prefix:
+                rejected = insert_at_cell({**inner, "scalarOffset": prefix.index("\u0301")}, image)
+                assert rejected["code"] == "invalidArgument", rejected
+            assert advance(insert_at_cell(position, image)) == original
+            assert insert_at_cell(position, image, expected)["code"] == "staleRevision"
+            inspect_inline_cell(save(worker, target, "hwpx"), nested, prefix, tail, image)
+            if nested:
+                for file_format in ("hwp", "hwpx"):
+                    session = worker.host.open_bytes(save(worker, target, file_format))
+                    try:
+                        output = worker.host.request(session, op="prepareSave", format="hwpx")
+                        inspect_inline_cell(worker.host.copy_buffer(output), nested, prefix, tail, image)
+                        worker.host.request(session, op="cancelSave", token=output["token"])
+                    finally:
+                        worker.host.call("close", session)
+            assert advance(accepted("undo")) == original
+            inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail)
+            select(inner)
+
         capabilities = worker.host.call("capabilities")
         assert capabilities["createTableInCell"] and capabilities["insertPictureInCell"]
-        assert capabilities["cellPictureObjectProperties"]
+        assert capabilities["cellPictureObjectProperties"] and capabilities["insertPictureAtCell"]
         target = None
         for nested, prefix, tail, image in (
             (False, "", "첫 문단", PNG),
@@ -318,7 +376,9 @@ def cell_insertion(library):
             else:
                 inner = left
 
+            check_addressed_cell(inner, right, nested, "", "", image)
             advance(accepted("replace", text=prefix + tail))
+            check_addressed_cell(inner, right, nested, prefix, tail, image)
             select(inner, {**inner, "scalarOffset": 1})
             assert create(1, 1)["code"] == "invalidArgument"
             assert insert(image)["code"] == "invalidArgument"
@@ -461,6 +521,9 @@ def cell_insertion(library):
                 assert opened["ok"], opened
                 target = {key: opened["info"][key] for key in ("documentId", "revision")}
                 accepted("beginEdit", selection=after)
+                rejected = insert_at_cell(after["focus"], PNG)
+                assert rejected["code"] == "unsupported" and "protected" in rejected["error"], rejected
+                assert accepted("info")["info"]["revision"] == target["revision"]
                 protected = query()
                 assert protected["properties"]["locked"] and not protected["canResize"], protected
                 assert call("executeCommand", command=update)["code"] == "unsupported"

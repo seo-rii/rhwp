@@ -255,6 +255,10 @@ def saved_paragraph_model(data):
     with ZipFile(BytesIO(data)) as package:
         section = ET.fromstring(package.read("Contents/section0.xml"))
 
+    return section_paragraph_model(section)
+
+
+def section_paragraph_model(section):
     def paragraphs(owner):
         return [(p.get("styleIDRef"), p.get("paraPrIDRef"),
                  tuple((run.get("charPrIDRef"), "".join(t.text or "" for t in run.findall("{*}t")),
@@ -297,22 +301,23 @@ def open_insertion_form(worker, form, protect=None):
     return target, anchor, sel
 
 
+def rejected(worker, target, expected_code, command):
+    try:
+        failure = worker.wait(worker.submit(dict(op="executeCommand", target=target, command=command)))
+    except NativeCallError as e:
+        failure = e.response
+    assert not failure["ok"] and failure["code"] == expected_code, (command, failure)
+
+def advanced(worker, target, op, **kwargs):
+    outcome = call(worker, dict(op=op, target=target, **kwargs))["outcome"]
+    assert outcome["documentChanged"] and outcome["historyChanged"], outcome
+    assert outcome["revision"] == target["revision"] + 1, outcome
+    target["revision"] = outcome["revision"]
+    return outcome["selection"]
+
+
 def insert_cell_paragraphs(library):
     form = Path(__file__).resolve().parents[3] / "samples/issue5599_oracle/3191107_leave_request_form.hwpx"
-
-    def rejected(worker, target, expected_code, command):
-        try:
-            failure = worker.wait(worker.submit(dict(op="executeCommand", target=target, command=command)))
-        except NativeCallError as e:
-            failure = e.response
-        assert not failure["ok"] and failure["code"] == expected_code, (command, failure)
-
-    def advanced(worker, target, op, **kwargs):
-        outcome = call(worker, dict(op=op, target=target, **kwargs))["outcome"]
-        assert outcome["documentChanged"] and outcome["historyChanged"], outcome
-        assert outcome["revision"] == target["revision"] + 1, outcome
-        target["revision"] = outcome["revision"]
-        return outcome["selection"]
 
     with NativeWorker(library) as worker:
         caps = worker.host.call("capabilities")
@@ -419,6 +424,101 @@ def insert_cell_paragraphs(library):
     print("PASS: named/inherited nested cell paragraph insertion, exact styles, guards, one undo/redo, HWP/HWPX")
 
 
+def insert_populated_cell_tables(library):
+    form = Path(__file__).resolve().parents[3] / "samples/issue5599_oracle/3191107_leave_request_form.hwpx"
+
+    def verify_insertion(data, anchor, expected_cells, expected_model):
+        with ZipFile(BytesIO(data)) as package:
+            root = ET.fromstring(package.read("Contents/section0.xml"))
+        paragraph = root.findall("{*}p")[anchor["paragraph"]]
+        for entry in anchor["cellPath"]:
+            # In this fixture and in every table we create, the directly owned table is control 0.
+            assert entry["control"] == 0
+            table, = paragraph.findall("./{*}run/{*}tbl")
+            cell = table.findall("./{*}tr/{*}tc")[entry["cell"]]
+            owner = cell.find("{*}subList")
+            paragraph = owner.findall("{*}p")[entry["paragraph"]]
+        added = owner.findall("{*}p")[anchor["cellPath"][-1]["paragraph"] + 1]
+        table, = added.findall("./{*}run/{*}tbl")
+        assert (table.get("rowCnt"), table.get("colCnt")) == ("2", "2")
+        values = ["".join(n.text or "" for n in cell.iterfind("./{*}subList/{*}p/{*}run/{*}t"))
+                  for cell in table.findall("./{*}tr/{*}tc")]
+        assert values == expected_cells, values
+        # Removing the single new paragraph from the XML must give back the entire original
+        # paragraph/control/style model, including the empty anchor and all other table cells.
+        owner.remove(added)
+        assert_model(section_paragraph_model(root), expected_model)
+
+    def serialized_model(library, worker, target, file_format):
+        data = save_bytes(worker, target, file_format)
+        with NativeWorker(library) as reader:
+            info = reader.wait(reader.open_bytes(data))["info"]
+            return saved_paragraph_model(save_bytes(reader, {k: info[k] for k in target}))
+
+    def first_cell(anchor):
+        position = deepcopy(anchor)
+        position["scalarOffset"] = 0
+        position["cellPath"][-1]["paragraph"] += 1
+        position["cellPath"].append(dict(control=0, cell=0, paragraph=0))
+        return position
+
+    values = ["확인🌱", "", "이웃", "마지막"]
+    deeper = ["", "빈 셀 아래", "깊은 칸🦊", "끝"]
+    with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities").get("insertTableAtCell")
+        target, at, original_selection = open_insertion_form(worker, form)
+        before = saved_paragraph_model(save_bytes(worker, target))
+        before_info = call(worker, {"op": "info"})["info"]
+        request = dict(command="createPopulatedTable", placement="afterCell", anchor=at, columns=2, cells=values)
+        for bad in (dict(placement="after"), dict(anchor=None), dict(anchor=dict(at, cellPath=[])),
+                    dict(anchor=dict(at, scalarOffset=800)), dict(columns=3), dict(cells=values[:-1] + ["bad\nline"])):
+            rejected(worker, target, "invalidArgument", {**request, **bad})
+        rejected(worker, dict(target, revision=target["revision"] + 1), "staleRevision", request)
+        assert call(worker, {"op": "info"})["info"] == before_info
+        assert_model(saved_paragraph_model(save_bytes(worker, target)), before)
+
+        first = first_cell(at)
+        selection = {"anchor": first, "focus": first}
+        assert advanced(worker, target, "executeCommand", command=request) == selection
+        verify_insertion(save_bytes(worker, target), at, values, before)
+        middle = saved_paragraph_model(save_bytes(worker, target))
+        empty = deepcopy(first)
+        empty["cellPath"][-1]["cell"] = 1  # An empty, non-first cell in the newly created table.
+        assert any(start == empty and not text for _, start, _, text in contents(worker, target))
+        normalized = {fmt: serialized_model(library, worker, target, fmt) for fmt in ("hwp", "hwpx")}
+        inner_request = {**request, "anchor": empty, "cells": deeper}
+        deepest = first_cell(empty)
+        deep_selection = {"anchor": deepest, "focus": deepest}
+        assert advanced(worker, target, "executeCommand", command=inner_request) == deep_selection
+        verify_insertion(save_bytes(worker, target), empty, deeper, middle)
+        nodes = contents(worker, target)
+        for fmt, expected in normalized.items():
+            data = save_bytes(worker, target, fmt)
+            with NativeWorker(library) as reader:
+                info = reader.wait(reader.open_bytes(data))["info"]
+                current = {k: info[k] for k in target}
+                assert contents(reader, current) == nodes, fmt
+                verify_insertion(save_bytes(reader, current), empty, deeper, expected)
+
+        assert advanced(worker, target, "undo") == selection
+        assert_model(saved_paragraph_model(save_bytes(worker, target)), middle)
+        assert advanced(worker, target, "redo") == deep_selection
+        verify_insertion(save_bytes(worker, target), empty, deeper, middle)
+        assert advanced(worker, target, "undo") == selection
+        assert advanced(worker, target, "undo") == original_selection
+        assert_model(saved_paragraph_model(save_bytes(worker, target)), before)
+
+    for protected in ("leaf", "ancestor"):
+        with NativeWorker(library) as worker:
+            target, anchor, _ = open_insertion_form(worker, form, protected)
+            before = saved_paragraph_model(save_bytes(worker, target))
+            info = call(worker, {"op": "info"})["info"]
+            rejected(worker, target, "unsupported", {**request, "anchor": anchor})
+            assert call(worker, {"op": "info"})["info"] == info
+            assert_model(saved_paragraph_model(save_bytes(worker, target)), before)
+    print("PASS: populated tables after nested and empty cell paragraphs, guards, single undo, HWP/HWPX")
+
+
 def inspect_paragraph_styles(library):
     form = Path(__file__).resolve().parents[3] / "samples/issue5599_oracle/3191107_leave_request_form.hwpx"
     with NativeWorker(library) as writer:
@@ -466,4 +566,5 @@ if __name__ == "__main__":
     library = parser.parse_args().library
     run(library)
     insert_cell_paragraphs(library)
+    insert_populated_cell_tables(library)
     inspect_paragraph_styles(library)

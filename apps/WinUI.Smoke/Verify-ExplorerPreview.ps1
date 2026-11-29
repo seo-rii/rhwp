@@ -243,7 +243,8 @@ function Clear-TrialRegistration {
     $report.cleanedInterruptedRegistration=$true
 }
 function Try-Explorer {
-    $proof=[ordered]@{windowOpened=$false; firstFileSelected=$false; previewPixelsObserved=$false}
+    $proof=[ordered]@{windowOpened=$false; firstFileSelected=$false; previewPixelsObserved=$false; captureSource='desktop'}
+    $report.explorer=$proof
     $shell=$null; $browser=$null; $toggleSent=$false
     try {
         try {
@@ -299,7 +300,8 @@ function Try-Explorer {
         $proof.hwp=[RhwpExplorerPreviewProbe]::ExplorerFrame($window,$null)
         Select-File $files['.hwpx']
         $proof.secondFileSelected=$true
-        $proof.hwpx=[RhwpExplorerPreviewProbe]::ExplorerFrame($window,$proof.hwp.Signature)
+        $proof.hwpx=[RhwpExplorerPreviewProbe]::ExplorerFrame($window,$proof.hwp)
+        if ($proof.hwp.Source -ne 'desktop' -or $proof.hwpx.Source -ne 'desktop') {throw 'Physical Explorer evidence needs two desktop captures.'}
         $proof.previewPixelsObserved=$true
     } finally {
         try {

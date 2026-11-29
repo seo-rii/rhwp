@@ -1922,7 +1922,7 @@ fn text_segment_at<'a>(segments: impl Iterator<Item = &'a str>, offset: u32) -> 
 }
 
 /// Called only after scalar_len proved that the paragraph fits the public range.
-fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
+pub(super) fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
     let mut start = 0;
     for grapheme in text.graphemes(true) {
         let end = start + grapheme.chars().count() as u32;

@@ -127,6 +127,8 @@ unsafe extern "system" fn window_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        // Standard WM_PRINT flag handling forwards the client area to the Skia page painter.
+        WM_PRINT => DefWindowProcW(hwnd, msg, wp, lp),
         WM_PRINTCLIENT => {
             let content = view.content.borrow().clone();
             paint(hwnd, HDC(wp.0 as *mut _), &content);

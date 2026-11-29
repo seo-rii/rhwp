@@ -49,6 +49,8 @@ pub use commands::paragraph_block::{
     TemplateFillTarget, TemplateOperation, TemplateOperationResult, TemplateScope,
     TEMPLATE_REQUEST_MAX_BYTES,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use commands::StructureEdit;
 pub use commands::{
     check_picture_props, check_shape_props, ComposeHost, ControlCode, TableColumnWidths,
     TableCreationOptions,

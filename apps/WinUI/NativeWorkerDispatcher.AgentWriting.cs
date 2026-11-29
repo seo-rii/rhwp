@@ -17,10 +17,12 @@ internal sealed partial class NativeWorkerDispatcher
                 InsertCellParagraphs: Has("insertCellParagraphs"), NestedStyles: Has("nestedCellParagraphStyles"),
                 Styles: Has("agentParagraphStyles"),
                 Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
-                Pictures: Has("insertPictureAt"), Delete: Has("deleteBodyParagraph"),
+                Pictures: Has("insertPictureAt"), CellPictures: Has("insertPictureAtCell"),
+                CellTables: Has("insertTableAtCell"), NestedGrid: Has("nestedTableGridEditing"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
         context = context with { AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
+            CanInsertPictureAtCell = features.CellPictures, CanInsertTableAtCell = features.CellTables, CanEditNestedTableGrid = features.NestedGrid,
             CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
             CanInsertCellParagraphs = features.InsertCellParagraphs, CanReadParagraphStyles = features.Styles, NestedCellParagraphStyles = features.NestedStyles,
             CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };

@@ -71,6 +71,71 @@ internal static partial class LocalAgentSmoke
             Assert(undo.Outcome.Selection.Anchor.Paragraph == 0 && undo.Outcome.Selection.Focus.ScalarOffset == 1 &&
                 !(await Saved()).Original, "one undo restores the user's other selection and removes the image");
 
+            page = await worker.NewAsync(token, discardChanges: true);
+            await worker.BeginEditAsync(page.Target, new(first, first), token);
+            async Task<TextPosition> Advance(Task<EditResult> task)
+            {
+                var changed = await task;
+                page = page with { Target = changed.Target };
+                return changed.Outcome.Selection.Focus;
+            }
+            async Task Select(TextPosition position) =>
+                await worker.SetSelectionAsync(page.Target, new(position, position), token);
+            var outer = await Advance(worker.CreateTableAsync(page.Target, 1, 2, token));
+            var outerNeighbor = outer with { CellPath = [outer.CellPath[0] with { Cell = 1 }] };
+            await Select(outerNeighbor);
+            await Advance(worker.PasteTextAsync(page.Target, "바깥 이웃", token));
+            await Select(outer);
+            var inner = await Advance(worker.CreateTableAsync(page.Target, 1, 2, token));
+            var innerNeighbor = inner with { CellPath = [inner.CellPath[0], inner.CellPath[1] with { Cell = 1 }] };
+            await Select(innerNeighbor);
+            await Advance(worker.PasteTextAsync(page.Target, "안쪽 이웃", token));
+            await Select(outerNeighbor);
+
+            foreach (string marker in new[] { "", "한글😀" })
+            {
+                if (marker.Length > 0)
+                {
+                    await Select(inner);
+                    await Advance(worker.PasteTextAsync(page.Target, marker + "뒤", token));
+                    await Select(outerNeighbor);
+                }
+                var context = await worker.ReadAgentWritingContextAsync(page, null, token);
+                var observed = context.Targets!.Single(target => target.Range is { } r &&
+                    LocalAgentDocumentTools.SameTextLeaf(r.Anchor, inner) && context.TextAt(target) == (marker.Length == 0 ? "" : marker + "뒤"));
+                var args = marker.Length == 0 ? JsonSerializer.SerializeToElement(new { position = "after", targetId = observed.Id, widthMm = 400 })
+                    : JsonSerializer.SerializeToElement(new { position = "after", after = marker, targetId = observed.Id, widthMm = 400 });
+                var tool = LocalAgentDocumentTools.For(context).Single(t => t.Name == "insert_picture");
+                var proposal = tool.Propose!(context, args);
+                var choice = (LocalAgentPictureChoice)proposal.Operation!;
+                Assert(choice.Anchor.CellPath.SequenceEqual(inner.CellPath) && choice.Anchor.ScalarOffset == (marker.Length == 0 ? 0 : 3),
+                    "review preview identifies the observed nested cell and Unicode scalar insertion point");
+                var cancel = new LocalAgentReview(context);
+                cancel.Read();
+                var pending = cancel.Propose(proposal);
+                Assert(cancel.Begin(pending), "approved nested proposal can open the picker");
+                cancel.Finish(pending, LocalAgentEditStatus.Rejected, context);
+                Assert((await worker.GetDocumentInfoAsync(page.Target, token)).Target == page.Target && !(await Saved()).Original,
+                    "canceling the nested picture request leaves the revision and image resources alone");
+                var legacy = context with { CanInsertPictureAtCell = false };
+                bool refused = false;
+                try { tool.Propose!(legacy, args); } catch (InvalidDataException) { refused = true; }
+                Assert(refused, "legacy addressed-picture DLL only receives verified body requests");
+                await Choose(args);
+                var placed = await Saved();
+                var tables = placed.Root.Descendants().Where(e => e.Name.LocalName == "tbl").ToArray();
+                var cells = tables[1].Elements().Where(e => e.Name.LocalName == "tr").SelectMany(row => row.Elements().Where(e => e.Name.LocalName == "tc")).ToArray();
+                var p = cells[0].Descendants().Single(e => e.Name.LocalName == "p");
+                string textFlow = string.Concat(p.Descendants().Where(e => e.Name.LocalName is "t" or "pic").Select(e => e.Name.LocalName == "pic" ? "<pic>" : e.Value));
+                string CellText(XElement node) => string.Concat(node.Descendants().Where(e => e.Name.LocalName == "t").Select(e => e.Value));
+                var outside = tables[0].Elements().Single(e => e.Name.LocalName == "tr").Elements().Where(e => e.Name.LocalName == "tc").Last();
+                Assert(placed.Original && textFlow == marker + "<pic>" + (marker.Length == 0 ? "" : "뒤") &&
+                    CellText(cells[1]) == "안쪽 이웃" && CellText(outside) == "바깥 이웃", "inline image is saved only in the chosen nested paragraph");
+                var restored = await Advance(worker.UndoAsync(page.Target, token));
+                Assert(LocalAgentDocumentTools.SameTextLeaf(restored, outerNeighbor) && !(await Saved()).Original,
+                    "one undo removes the image and restores the independent outer-cell caret");
+            }
+
             if (template is not null)
             {
                 page = await worker.OpenAsync(template, token, discardChanges:true);

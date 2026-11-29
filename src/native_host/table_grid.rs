@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::NativeTextSelection;
+use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelection};
+use crate::document_core::StructureEdit;
 use crate::native_host::editor::{NativeEditOutcome, NativeEditor};
 use crate::native_host::table_cell_selection::{
     cell_index, position_in_cell, resolve_table, same_table, CellRange,
@@ -46,18 +47,13 @@ impl NativeEditor {
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let core = self.session().document();
         let NativeTextSelection { anchor, focus } = selection;
-        let [leaf] = focus.cell_path.as_slice() else {
-            return Err(NativeHostError::Unsupported(
-                "grid editing requires a top-level table".into(),
-            ));
-        };
         if !same_table(&anchor, &focus) {
             return Err(invalid(
                 "cell selection endpoints belong to different tables",
             ));
         }
-        core.validate_native_text_position(&anchor)?;
-        core.validate_native_text_position(&focus)?;
+        core.native_editable_text_paragraph(&anchor)?;
+        core.native_editable_text_paragraph(&focus)?;
         let table = resolve_table(core, &focus)?;
         if !can_edit_table(table) {
             return Err(NativeHostError::Unsupported(
@@ -110,18 +106,16 @@ impl NativeEditor {
             _ => {}
         }
 
-        let (section, paragraph, control) = (
-            focus.section as usize,
-            focus.paragraph as usize,
-            leaf.control as usize,
-        );
+        let section = focus.section as usize;
+        let paragraph = focus.paragraph as usize;
+        let path = legacy_cell_path(&focus.cell_path);
         self.edit_explicit_ranges_transaction(revision, |core| {
             let (new_row, new_column, keep_offset) = match action {
                 Action::Merge {} => {
-                    core.merge_table_cells_native(
+                    core.merge_table_cells_at(
                         section,
                         paragraph,
-                        control,
+                        &path,
                         range.top,
                         range.left,
                         range.bottom - 1,
@@ -136,10 +130,10 @@ impl NativeEditor {
                     merge_first,
                 } => {
                     if count == 1 {
-                        core.split_table_cell_into_native(
+                        core.split_table_cell_into_at(
                             section,
                             paragraph,
-                            control,
+                            &path,
                             row,
                             column,
                             rows,
@@ -149,10 +143,10 @@ impl NativeEditor {
                         )?;
                         (row, column, true)
                     } else {
-                        core.split_table_cells_in_range_native(
+                        core.split_table_cells_in_range_at(
                             section,
                             paragraph,
-                            control,
+                            &path,
                             range.top,
                             range.left,
                             range.bottom - 1,
@@ -165,37 +159,48 @@ impl NativeEditor {
                     }
                 }
                 Action::Unmerge {} => {
-                    core.split_table_cell_native(section, paragraph, control, row, column)?;
+                    core.split_table_cell_at(section, paragraph, &path, row, column)?;
                     (row, column, true)
                 }
                 Action::InsertRowAbove {} | Action::InsertRowBelow {} => {
                     let below = matches!(action, Action::InsertRowBelow {});
-                    core.insert_table_row_native(
+                    core.edit_table_structure_at(
                         section,
                         paragraph,
-                        control,
-                        if below { last_row } else { row },
-                        below,
+                        &path,
+                        StructureEdit::InsertRow(if below { last_row } else { row }, below),
                     )?;
                     (row + u16::from(!below), column, true)
                 }
                 Action::InsertColumnLeft {} | Action::InsertColumnRight {} => {
                     let right = matches!(action, Action::InsertColumnRight {});
-                    core.insert_table_column_native(
+                    core.edit_table_structure_at(
                         section,
                         paragraph,
-                        control,
-                        if right { last_column } else { column },
-                        right,
+                        &path,
+                        StructureEdit::InsertColumn(
+                            if right { last_column } else { column },
+                            right,
+                        ),
                     )?;
                     (row, column + u16::from(!right), true)
                 }
                 Action::DeleteRow {} => {
-                    core.delete_table_row_native(section, paragraph, control, row)?;
+                    core.edit_table_structure_at(
+                        section,
+                        paragraph,
+                        &path,
+                        StructureEdit::DeleteRow(row),
+                    )?;
                     (row, column, false)
                 }
                 Action::DeleteColumn {} => {
-                    core.delete_table_column_native(section, paragraph, control, column)?;
+                    core.edit_table_structure_at(
+                        section,
+                        paragraph,
+                        &path,
+                        StructureEdit::DeleteColumn(column),
+                    )?;
                     (row, column, false)
                 }
             };
@@ -208,7 +213,10 @@ impl NativeEditor {
                 .ok_or_else(|| invalid("edited cell is missing from the table grid"))?;
             let mut next = focus.clone();
             if keep_offset {
-                next.cell_path[0].cell = index
+                next.cell_path
+                    .last_mut()
+                    .ok_or_else(|| invalid("missing edited table cell"))?
+                    .cell = index
                     .try_into()
                     .map_err(|_| invalid("edited cell index is out of range"))?;
             }
