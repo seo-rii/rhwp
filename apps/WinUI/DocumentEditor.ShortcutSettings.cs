@@ -15,6 +15,7 @@ public sealed partial class DocumentEditor
         ("파일", "저장", "Ctrl+S"),
         ("파일", "다른 이름으로 저장", "Ctrl+Shift+S"),
         ("파일", "인쇄", "Ctrl+P"),
+        ("보기", "도구 모음 접기·펼치기", "Ctrl+F1"),
         ("편집", "실행 취소", "Ctrl+Z"),
         ("편집", "다시 실행", "Ctrl+Shift+Z / Ctrl+Y"),
         ("편집", "잘라내기", "Ctrl+X"),

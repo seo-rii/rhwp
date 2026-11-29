@@ -27,6 +27,14 @@
             </Style>
         </Grid.Resources>
         <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="N" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="S" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="S" Modifiers="Control,Shift" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="Z" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="Y" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="F1" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
             <KeyboardAccelerator Key="Up" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="Right" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="Down" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
@@ -53,7 +61,7 @@
                 AutomationProperties.AccessibilityView="Raw" />
 
         <Border x:Name="MenuBarPlaceholder" Visibility="Collapsed">
-            <Grid x:Name="TitleBarLeadingContent" ColumnDefinitions="Auto,Auto" ColumnSpacing="8"
+            <Grid x:Name="TitleBarLeadingContent" ColumnDefinitions="Auto,Auto,Auto" ColumnSpacing="8"
                   Margin="16,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
                 <Image x:Name="RhwpTitleLogo" Width="20" Height="20" VerticalAlignment="Center"
                        IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw"
@@ -273,6 +281,11 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditFooter" />
                 </MenuBarItem>
                 <MenuBarItem Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
+                    <ToggleMenuFlyoutItem x:Name="ShowToolbarMenu" Text="도구 모음 표시" Click="OnToggleEditorToolbar"
+                                          KeyboardAcceleratorTextOverride="Ctrl+F1" AutomationProperties.AutomationId="ShowToolbarMenu" />
+                    <MenuFlyoutItem Text="빠른 실행 도구 모음 사용자 지정…" Click="OnCustomizeQuickActions"
+                                    AutomationProperties.AutomationId="CustomizeQuickActions" />
+                    <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
                                     Click="OnPreviousClicked" IsEnabled="False" />
                     <MenuFlyoutItem x:Name="NextPageMenuItem" Text="다음 쪽" Icon="Forward"
@@ -321,10 +334,15 @@
                                     AutomationProperties.AutomationId="ClaudeSelectedText" />
                 </MenuBarItem>
                 </MenuBar>
+                <Button x:Name="ToolbarFoldButton" Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}"
+                        Click="OnToggleEditorToolbar" TitleBar.IsDragRegion="False"
+                        AutomationProperties.AutomationId="ToggleEditorToolbar">
+                    <FontIcon x:Name="ToolbarFoldIcon" FontSize="12" Glyph="&#xE70E;" />
+                </Button>
             </Grid>
         </Border>
 
-        <StackPanel Grid.Row="1">
+        <StackPanel x:Name="ToolbarRows" Grid.Row="1">
             <Border Margin="12,2,12,4" Padding="4,0" CornerRadius="6"
                     Background="{ThemeResource LayerFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
@@ -345,57 +363,29 @@
                                 AutomationProperties.Name="문서 도구 모음"
                                 AutomationProperties.AutomationId="DocumentCommands">
                         <AppBarButton x:Name="NewButton" Label="새 문서" Icon="Add" Click="OnNewDocumentClicked"
-                                      IsEnabled="False" AutomationProperties.AutomationId="NewDocument">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="N" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
+                                      IsEnabled="False" AutomationProperties.AutomationId="NewDocument" />
                         <AppBarButton x:Name="OpenButton" Label="열기" Icon="OpenFile" Click="OnOpenClicked"
-                                      AutomationProperties.AutomationId="OpenDocument">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="O" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
+                                      AutomationProperties.AutomationId="OpenDocument" />
                         <AppBarButton x:Name="SaveButton" Label="저장" Icon="Save" Click="OnSaveClicked" IsEnabled="False"
-                                      AutomationProperties.AutomationId="SaveDocument">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="S" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
-                        <AppBarSeparator DynamicOverflowOrder="3" />
+                                      AutomationProperties.AutomationId="SaveDocument" />
                         <AppBarButton x:Name="UndoButton" Label="실행 취소" Icon="Undo" DynamicOverflowOrder="3"
-                                      Click="OnUndoClicked" IsEnabled="False">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="Z" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
+                                      Click="OnUndoClicked" IsEnabled="False" />
                         <AppBarButton x:Name="RedoButton" Label="다시 실행" Icon="Redo" DynamicOverflowOrder="3"
-                                      Click="OnRedoClicked" IsEnabled="False">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" />
-                                <KeyboardAccelerator Key="Y" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
-                        <AppBarSeparator DynamicOverflowOrder="2" />
-                        <AppBarButton Label="잘라내기" Icon="Cut" Click="OnCutClicked" DynamicOverflowOrder="2"
+                                      Click="OnRedoClicked" IsEnabled="False" />
+                        <AppBarButton x:Name="QuickCut" Label="잘라내기" Icon="Cut" Click="OnCutClicked" DynamicOverflowOrder="2"
                                       IsEnabled="{x:Bind CutMenuItem.IsEnabled, Mode=OneWay}" />
-                        <AppBarButton Label="복사" Icon="Copy" Click="OnCopyClicked" DynamicOverflowOrder="2"
+                        <AppBarButton x:Name="QuickCopy" Label="복사" Icon="Copy" Click="OnCopyClicked" DynamicOverflowOrder="2"
                                       IsEnabled="{x:Bind CopyMenuItem.IsEnabled, Mode=OneWay}" />
-                        <AppBarButton Label="붙여넣기" Icon="Paste" Click="OnPasteClicked" DynamicOverflowOrder="2"
+                        <AppBarButton x:Name="QuickPaste" Label="붙여넣기" Icon="Paste" Click="OnPasteClicked" DynamicOverflowOrder="2"
                                       IsEnabled="{x:Bind PasteMenuItem.IsEnabled, Mode=OneWay}" />
 
                         <AppBarButton x:Name="FindToolbarButton" Label="찾기" Icon="Find" Click="OnFindClicked"
                                       DynamicOverflowOrder="4" AutomationProperties.AutomationId="FindToolbar" IsEnabled="False" />
                         <CommandBar.SecondaryCommands>
                             <AppBarButton x:Name="SaveCopyButton" Label="다른 이름으로 저장" Icon="Copy"
-                                          Click="OnSaveCopyClicked" IsEnabled="False">
-                                <AppBarButton.KeyboardAccelerators>
-                                    <KeyboardAccelerator Key="S" Modifiers="Control,Shift" />
-                                </AppBarButton.KeyboardAccelerators>
-                            </AppBarButton>
+                                          Click="OnSaveCopyClicked" IsEnabled="False" />
                             <AppBarButton x:Name="ExportPdfButton" Label="현재 쪽 PDF 미리보기" Icon="View"
                                           Click="OnExportPdfClicked" IsEnabled="False" />
-                            <AppBarSeparator />
                             <AppBarButton x:Name="CloseButton" Label="문서 닫기" Icon="Cancel"
                                           Click="OnCloseClicked" IsEnabled="False" />
                         </CommandBar.SecondaryCommands>

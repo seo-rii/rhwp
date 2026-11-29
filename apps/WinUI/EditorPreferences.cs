@@ -43,6 +43,10 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public const double MinSidePanelWidth = 280;
     public const double MaxSidePanelWidth = 752;
     public double SidePanelWidth { get; init; } = DefaultSidePanelWidth;
+    public static readonly string[] DefaultQuickActions =
+        ["NewButton", "OpenButton", "SaveButton", "UndoButton", "RedoButton", "QuickCut", "QuickCopy", "QuickPaste", "FindToolbarButton"];
+    public bool ToolbarCollapsed { get; init; }
+    public string[] QuickActions { get; init; } = DefaultQuickActions;
     public bool OpenDocumentsInTabs { get; init; } = true;
     public DocumentTabPlacement TabPlacement { get; init; } = DocumentTabPlacement.BesideMenu;
     public bool ShowRecentFonts { get; init; } = true;
@@ -78,6 +82,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
                 ObjectProperties = Enum.IsDefined(saved.ObjectProperties) ? saved.ObjectProperties : Default.ObjectProperties,
                 SidePanelWidth = double.IsFinite(saved.SidePanelWidth)
                     ? Math.Clamp(saved.SidePanelWidth, MinSidePanelWidth, MaxSidePanelWidth) : DefaultSidePanelWidth,
+                QuickActions = (saved.QuickActions ?? DefaultQuickActions).Distinct(StringComparer.Ordinal).ToArray(),
                 TabPlacement = Enum.IsDefined(saved.TabPlacement) ? saved.TabPlacement : Default.TabPlacement,
                 RecentFontCount = Math.Clamp(saved.RecentFontCount, 1, MaxRecentFonts),
                 RecentFonts = (saved.RecentFonts ?? []).Where(name => !string.IsNullOrWhiteSpace(name))
