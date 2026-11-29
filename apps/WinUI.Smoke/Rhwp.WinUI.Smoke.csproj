@@ -23,6 +23,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.Pdf.cs" Link="NativeWorkerDispatcher.Pdf.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Markup.cs" Link="NativeWorkerDispatcher.Markup.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Table.cs" Link="NativeWorkerDispatcher.Table.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.CellAppearance.cs" Link="NativeWorkerDispatcher.CellAppearance.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableCells.cs" Link="NativeWorkerDispatcher.TableCells.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Equation.cs" Link="NativeWorkerDispatcher.Equation.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Shape.cs" Link="NativeWorkerDispatcher.Shape.cs" />

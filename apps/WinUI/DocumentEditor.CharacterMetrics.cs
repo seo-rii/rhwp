@@ -15,14 +15,14 @@ public sealed partial class DocumentEditor
             !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection))
             return;
 
-        var context = new FormattingContext(requested.Target, requested.FontGeneration, selection);
+        var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
         CharacterMetricChanges[]? changes;
         editorBusy = true;
         RefreshButtons();
         try
         {
             NativeSelectionFormatting? value = await worker.GetSelectionFormattingAsync(context.Target,
-                context.FontGeneration, context.Selection, CancellationToken.None);
+                context.FontGeneration, context.Selection, CancellationToken.None, CurrentCellFormatTarget);
             if (value?.Metrics is not { Length: 7 } metrics)
                 throw new InvalidDataException("Native 글자 모양을 읽을 수 없습니다.");
             changes = await ShowCharacterMetricsAsync(metrics);
@@ -39,8 +39,8 @@ public sealed partial class DocumentEditor
         }
 
         if (changes is { } values)
-            await QueueFormattingAsync(false, (document, _) =>
-                worker.SetCharacterMetricsAsync(document.Target, values, CancellationToken.None), context);
+            await QueueFormattingAsync(false, (document, _, cells) =>
+                worker.SetCharacterMetricsAsync(document.Target, values, CancellationToken.None, cells), context);
         RestorePageEditFocus();
     }
 

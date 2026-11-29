@@ -54,6 +54,7 @@ public sealed partial class DocumentEditor
             !TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? requested, out TextSelection? original))
             return;
 
+        var context = new FormattingContext(requested.Target, requested.FontGeneration, original, selectedTableCells);
         int? language = SelectedFontLanguage;
         string? color = null;
         FontChoice? font = null;
@@ -62,7 +63,7 @@ public sealed partial class DocumentEditor
         try
         {
             NativeSelectionFormatting? current = await worker.GetSelectionFormattingAsync(requested.Target,
-                requested.FontGeneration, original, CancellationToken.None);
+                requested.FontGeneration, original, CancellationToken.None, CurrentCellFormatTarget);
             if (appearance == CharacterAppearance.Font)
                 font = await ShowFontChooserAsync(requested.Target, current, language);
             else
@@ -86,21 +87,21 @@ public sealed partial class DocumentEditor
             return;
         }
 
-        await QueueFormattingAsync(!typingFormattingAvailable, async (current, _) =>
+        await QueueFormattingAsync(!typingFormattingAvailable, async (current, _, cells) =>
         {
             if (font?.Set is { } set)
-                return await worker.FormatFontSetAsync(current.Target, set.Families, CancellationToken.None);
+                return await worker.FormatFontSetAsync(current.Target, set.Families, CancellationToken.None, cells);
             if (font?.Family is { } family)
             {
                 EditResult edit = await worker.FormatCharacterAppearanceAsync(current.Target, family, textColor: null,
-                    CancellationToken.None, language);
+                    CancellationToken.None, language, cells);
                 await RememberFontAsync(family);
                 return edit;
             }
             return appearance == CharacterAppearance.TextColor
-                ? await worker.FormatCharacterAppearanceAsync(current.Target, fontName: null, color, CancellationToken.None)
-                : await worker.SetCharacterHighlightAsync(current.Target, color!, CancellationToken.None);
-        }, new FormattingContext(requested.Target, requested.FontGeneration, original));
+                ? await worker.FormatCharacterAppearanceAsync(current.Target, fontName: null, color, CancellationToken.None, cells: cells)
+                : await worker.SetCharacterHighlightAsync(current.Target, color!, CancellationToken.None, cells);
+        }, context);
     }
 
     private async Task RememberFontAsync(string family)
@@ -258,7 +259,7 @@ public sealed partial class DocumentEditor
             ? NoHighlightColor : selected;
     }
 
-    private static bool TryParseCharacterColor(string text, out Color color)
+    internal static bool TryParseCharacterColor(string text, out Color color)
     {
         ReadOnlySpan<char> digits = text.AsSpan().Trim();
         if (!digits.IsEmpty && digits[0] == '#')
@@ -274,5 +275,5 @@ public sealed partial class DocumentEditor
         return false;
     }
 
-    private static string FormatCharacterColor(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+    internal static string FormatCharacterColor(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
 }

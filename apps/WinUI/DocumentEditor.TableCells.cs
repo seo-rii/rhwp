@@ -126,7 +126,7 @@ public sealed partial class DocumentEditor
     {
         if (!IsCurrentTablePage(current))
             return;
-        if (selectedTableCells is { } active && active.Sheet.Page == current.Page && active.Phase == phase &&
+        if (selectedTableCells is { } active && active.Sheet.Target == current.Target && active.Sheet.Page == current.Page && active.Phase == phase &&
             SamePosition(active.Selection.Anchor, cells.Anchor) && SamePosition(active.Selection.Focus, cells.Focus))
             return;
 
@@ -141,6 +141,7 @@ public sealed partial class DocumentEditor
         selectedTableCells = new TableCellBlock(current, cells, phase);
         DrawTableCellBlock();
         StatusText.Text = CellBlockStatus(cells);
+        RefreshFormattingActions();
         RefreshDocumentStatusBar(page);
         PageCanvas.Focus(FocusState.Programmatic);
     }
