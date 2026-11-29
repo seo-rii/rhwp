@@ -142,6 +142,22 @@ try {
         $test=Join-Path $repo 'bindings/Native/tests/native_cell_paragraph_commands_contract.py'
         Run-Tool 'native-cell-paragraph-styles' $python @($test,'--library',$dll) 150
     } @('inputs')
+    foreach ($nativeCheck in @(
+        @{name='nested-table-grid'; script='native_table_cell_selection_contract.py'},
+        @{name='nested-picture-insertion'; script='native_picture_contract.py'},
+        @{name='native-ime-editing'; script='native_ime_edit_contract.py'}
+    )) {
+        Invoke-Check $nativeCheck.name {
+            $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+            $test=Join-Path $repo ('bindings/Native/tests/'+$nativeCheck.script)
+            Run-Tool $nativeCheck.name $python @('-X','utf8',$test,'--library',$dll) 300
+        } @('inputs')
+    }
+    Invoke-Check 'large-report-input-to-tile' {
+        $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+        $test=Join-Path $repo 'bindings/Native/tests/native_input_ink_contract.py'
+        Run-Tool 'large-report-input-to-tile' $python @('-X','utf8',$test,'--library',$dll,'--fixture',$largeFixture,'--rounds','2','--output',(Join-Path $evidence 'large-report-input-to-tile.json')) 600
+    } @('inputs')
     Invoke-Check 'gui-pdf-progress' { Run-Gui 'gui-pdf-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Scenario','Pdf','-Helpers',$helper,'-Fixture',$pdfFixture,'-RequirePdfProgress') } @('publish','inputs','make-pdf-fixture')
     Invoke-Check 'gui-table-edge-drag' { Run-Gui 'gui-table-edge-drag' (Join-Path $smokeRoot 'Verify-TableEdgeDrag.ps1') $candidate @('-Fixture',$table,'-Helpers',$helper) } @('publish','inputs')
     Invoke-Check 'gui-status-progress' { Run-Gui 'gui-status-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Fixture',$largeFixture,'-Helpers',$helper) } @('publish','inputs')
