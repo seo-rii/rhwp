@@ -888,6 +888,14 @@ mod direct_pdf_validation {
         ));
         match op {
             PaintOp::PageBackground { bbox, background } => {
+                if background.pattern.is_some() {
+                    inspection.reject(unsupported(
+                        page_index,
+                        "page background",
+                        Reason::UnsupportedPatternFill,
+                        "pattern fill",
+                    ));
+                }
                 if let Some(gradient) = background.gradient.as_deref() {
                     validate_gradient(gradient, *bbox, page_index, "page background", inspection);
                 }

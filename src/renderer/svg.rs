@@ -957,6 +957,13 @@ impl SvgRenderer {
                         node.bbox.x, node.bbox.y, node.bbox.width, node.bbox.height, color_str,
                     ));
                 }
+                if let Some(pattern) = &bg.pattern {
+                    let id = self.create_pattern_def(pattern);
+                    self.output.push_str(&format!(
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"url(#{})\"/>\n",
+                        node.bbox.x, node.bbox.y, node.bbox.width, node.bbox.height, id,
+                    ));
+                }
                 // 그라데이션 (배경색 위에 덮음)
                 if let Some(grad) = &bg.gradient {
                     let grad_id = self.create_gradient_def(

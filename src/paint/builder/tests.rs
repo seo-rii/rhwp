@@ -221,6 +221,7 @@ fn preserves_leaf_payloads() {
         1,
         RenderNodeType::PageBackground(PageBackgroundNode {
             background_color: Some(0x00FFFFFF),
+            pattern: None,
             border_color: None,
             border_width: 0.0,
             gradient: None,
@@ -275,6 +276,7 @@ fn lowers_all_leaf_variants_to_explicit_paint_ops() {
         (
             RenderNodeType::PageBackground(PageBackgroundNode {
                 background_color: Some(0x00FFFFFF),
+                pattern: None,
                 border_color: None,
                 border_width: 0.0,
                 gradient: None,

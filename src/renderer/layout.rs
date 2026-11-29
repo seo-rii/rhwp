@@ -3924,6 +3924,7 @@ pub struct LayoutEngine {
     /// HWPX visibility SHOW_FIRST). (border, fill) 순. 기본 (false, false) =
     /// 제한 없음 — 전 쪽 적용(한글 실측: 156494214 테두리 3/3쪽).
     page_border_fill_first_page_only: std::cell::Cell<(bool, bool)>,
+    page_border_fill_hide_first: std::cell::Cell<(bool, bool)>,
     /// 파일 이름 (머리말/꼬리말 필드 치환용)
     file_name: std::cell::RefCell<String>,
     /// 문단 테두리/배경 범위 수집
@@ -4262,6 +4263,7 @@ impl LayoutEngine {
             current_page_number: std::cell::Cell::new(0),
             current_page_is_section_first: std::cell::Cell::new(true),
             page_border_fill_first_page_only: std::cell::Cell::new((false, false)),
+            page_border_fill_hide_first: std::cell::Cell::new((false, false)),
             file_name: std::cell::RefCell::new(String::new()),
             para_border_ranges: std::cell::RefCell::new(Vec::new()),
             paragraph_spacing_consumed: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -5110,6 +5112,18 @@ impl LayoutEngine {
         self.page_border_fill_first_page_only.set((border, fill));
     }
 
+    pub(crate) fn set_page_border_fill_hide_first(&self, border: bool, fill: bool) {
+        self.page_border_fill_hide_first.set((border, fill));
+    }
+
+    fn hidden_page_border_fill(&self) -> (bool, bool) {
+        if self.current_page_is_section_first.get() {
+            self.page_border_fill_hide_first.get()
+        } else {
+            self.page_border_fill_first_page_only.get()
+        }
+    }
+
     /// 파일 이름을 설정한다 (머리말/꼬리말 필드 치환용).
     pub fn set_file_name(&self, name: &str) {
         *self.file_name.borrow_mut() = name.to_string();
@@ -5906,9 +5920,7 @@ impl LayoutEngine {
         // [#5717] 구역정의 bit9(첫 쪽에만 배경)가 켜진 구역에서는 첫 쪽이 아니면
         // 커스텀 채우기 전체를 hide_fill 과 동일하게 억제한다(흰 종이 바탕 유지).
         // 성북구 실측: 한글은 남색 배경을 1쪽에만 칠한다 — rhwp 는 172쪽 전부였다.
-        let hide_fill = hide_fill
-            || (self.page_border_fill_first_page_only.get().1
-                && !self.current_page_is_section_first.get());
+        let hide_fill = hide_fill || self.hidden_page_border_fill().1;
         let (page_bg_color, page_bg_gradient, page_bg_image) = if hide_fill {
             (Some(0x00FFFFFF), None, None)
         } else if let Some(pbf) = page_border_fill {
@@ -5953,6 +5965,15 @@ impl LayoutEngine {
                 .unwrap_or(0)
         };
         let bg_bbox = match fill_area {
+            2 if page_border_fill.is_some() => {
+                let bounds = page_border_rect(page_border_fill.unwrap(), layout, self.dpi);
+                BoundingBox::new(
+                    bounds.x,
+                    bounds.y,
+                    bounds.width.max(0.0),
+                    bounds.height.max(0.0),
+                )
+            }
             1 => BoundingBox::new(
                 layout.body_area.x,
                 layout.body_area.y,
@@ -5967,6 +5988,14 @@ impl LayoutEngine {
             bg_id,
             RenderNodeType::PageBackground(PageBackgroundNode {
                 background_color: page_bg_color,
+                pattern: if hide_fill {
+                    None
+                } else {
+                    page_border_fill
+                        .and_then(|fill| fill.border_fill_id.checked_sub(1))
+                        .and_then(|id| styles.border_styles.get(usize::from(id)))
+                        .and_then(|style| style.pattern)
+                },
                 border_color: None,
                 border_width: 0.0,
                 gradient: page_bg_gradient,
@@ -6078,9 +6107,7 @@ impl LayoutEngine {
         // [#5717] 구역정의 bit8(첫 쪽에만 테두리)가 켜진 구역에서는 첫 쪽이 아니면
         // 쪽 테두리를 그리지 않는다. 꺼진 문서(코퍼스 [X,1,1] 테두리 11건)는 한글도
         // 전 쪽에 그리므로 현행 유지.
-        if self.page_border_fill_first_page_only.get().0
-            && !self.current_page_is_section_first.get()
-        {
+        if self.hidden_page_border_fill().0 {
             return;
         }
         if let Some(pbf) = page_border_fill.filter(|p| p.border_fill_id > 0) {
