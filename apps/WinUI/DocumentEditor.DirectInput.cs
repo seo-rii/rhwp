@@ -1029,7 +1029,7 @@ public sealed partial class DocumentEditor
 
     private void RestorePageEditFocus()
     {
-        if (closing || !editorWindowActive)
+        if (closing || !editorWindowActive || refreshingPropertySelection)
             return;
         if (directEditing && DirectInput.Visibility == Visibility.Visible &&
             DirectInput.Focus(FocusState.Programmatic))

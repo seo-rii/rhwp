@@ -73,6 +73,12 @@ if (args is ["--pdf-contract-only"])
     return;
 }
 
+if (args is ["--live-property-contract-only"])
+{
+    LivePropertySmoke.Run();
+    return;
+}
+
 if (args is ["--table-object-contract-only"])
 {
     await TableObjectSmoke.RunAsync();

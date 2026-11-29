@@ -115,19 +115,28 @@ public sealed partial class DocumentEditor
             Title = "문단 양식",
             XamlRoot = Root.XamlRoot,
             Content = styles,
-            PrimaryButtonText = "적용",
-            CloseButtonText = "취소",
-            IsPrimaryButtonEnabled = false,
+            CloseButtonText = "닫기",
         };
-        styles.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = styles.SelectedIndex >= 0;
         styles.SelectedIndex = Array.FindIndex(catalog.Styles, style => style.Id == catalog.CurrentStyleId);
+        byte? picked = null;
+        styles.IsItemClickEnabled = true;
+        styles.ItemClick += (_, e) =>
+        {
+            int i = Array.IndexOf((string[])styles.ItemsSource, (string)e.ClickedItem);
+            if (i >= 0) { picked = catalog.Styles[i].Id; dialog.Hide(); }
+        };
+        styles.KeyDown += (_, e) =>
+        {
+            if (e.Key == Windows.System.VirtualKey.Enter && styles.SelectedIndex >= 0)
+            { picked = catalog.Styles[styles.SelectedIndex].Id; e.Handled = true; dialog.Hide(); }
+        };
         styles.Loaded += (_, _) =>
         {
             if (styles.SelectedItem is string selected)
                 styles.ScrollIntoView(selected);
             styles.Focus(FocusState.Programmatic);
         };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary && styles.SelectedIndex >= 0
-            ? catalog.Styles[styles.SelectedIndex].Id : null;
+        await dialog.ShowAsync();
+        return picked;
     }
 }
