@@ -471,6 +471,8 @@ public sealed partial class DocumentEditor : UserControl
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
         RefreshPdfActions(available);
         RefreshMarkupExportActions(available);
+        FileExportMenu.IsEnabled = ExportPdfButton.IsEnabled || ExportDocumentPdfMenuItem.IsEnabled ||
+            ExportDocxDocumentMenuItem.IsEnabled || ExportWordDocumentMenuItem.IsEnabled || ExportHtmlDocumentMenuItem.IsEnabled;
         RefreshPrintAction(available);
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };

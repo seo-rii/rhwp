@@ -12,9 +12,9 @@ public sealed partial class DocumentEditor
     private void RefreshMarkupExportActions(bool available)
     {
         bool supported = documentMarkupLimit is not null;
-        Refresh(ExportDocxDocumentMenuItem, DocumentMarkupFormat.Docx, "Word 문서(.docx)로 내보내기…", supported && supportsDocx);
-        Refresh(ExportWordDocumentMenuItem, DocumentMarkupFormat.WordCompatible, "Word 호환 문서(.doc)로 내보내기…", supported);
-        Refresh(ExportHtmlDocumentMenuItem, DocumentMarkupFormat.Html, "HTML로 내보내기…", supported);
+        Refresh(ExportDocxDocumentMenuItem, DocumentMarkupFormat.Docx, "Word 문서(.docx)…", supported && supportsDocx);
+        Refresh(ExportWordDocumentMenuItem, DocumentMarkupFormat.WordCompatible, "Word 호환 문서(.doc)…", supported);
+        Refresh(ExportHtmlDocumentMenuItem, DocumentMarkupFormat.Html, "HTML 문서…", supported);
 
         void Refresh(MenuFlyoutItem item, DocumentMarkupFormat format, string label, bool enabled)
         {
