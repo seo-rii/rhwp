@@ -113,12 +113,13 @@ try {
         @{name='local-agent-objects';args=@('--local-agent-objects-contract-only',(Join-Path $repo 'samples/chart/세로막대형/묶은세로막대형.hwpx'))},
         @{name='local-agent-formatting';args=@('--local-agent-formatting-contract-only',(Join-Path $repo 'tests/fixtures/page_number_position/hancom-page-number-sections.hwpx'))},
         @{name='local-agent-tables';args=@('--local-agent-table-worker',$form)},
+        @{name='local-agent-pictures';args=@('--local-agent-picture-worker',$form)},
         @{name='pinch-zoom';args=@('--pinch-zoom-contract-only')}
     )) {
         Invoke-Check $spec.name { With-ProbeProfile { Run-Tool $spec.name $smokeExe $spec.args 240 } } @('smoke-build')
     }
     Invoke-Check 'gui-live-properties' { Run-Gui 'gui-live-properties' (Join-Path $smokeRoot 'Verify-LiveProperties.ps1') $candidate @('-Helpers',$helper,'-Fixture',$table) } @('publish','inputs')
-    Invoke-Check 'gui-agent-chat' { Run-Gui 'gui-agent-chat' (Join-Path $smokeRoot 'Verify-AgentChat.ps1') $candidate @('-SmokePath',$smokeExe,'-Fixture',$form) } @('publish','smoke-build')
+    Invoke-Check 'gui-agent-chat' { Run-Gui 'gui-agent-chat' (Join-Path $smokeRoot 'Verify-AgentChat.ps1') $candidate @('-SmokePath',$smokeExe,'-Fixture',$form,'-PicturePicker') } @('publish','smoke-build')
     foreach ($scenario in @('Color','Toolbar','Settings','Panels')) {
         $label='gui-workspace-'+$scenario.ToLowerInvariant()
         Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario) } @('publish','inputs')
