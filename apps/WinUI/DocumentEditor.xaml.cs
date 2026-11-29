@@ -46,6 +46,11 @@ public sealed partial class DocumentEditor : UserControl
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
         InitializeViewportNavigation();
+        PageCanvas.AutomationStarted += () =>
+        {
+            if (!closing && suspendedView is null)
+                UpdateAutomationDocument(page);
+        };
         searchUiReady = true;
         renderTimer = DispatcherQueue.CreateTimer();
         renderTimer.Interval = TimeSpan.FromMilliseconds(32);
@@ -67,6 +72,7 @@ public sealed partial class DocumentEditor : UserControl
     internal void DetachFromWindow()
     {
         historyWindow?.Cancel();
+        CancelObjectPropertiesForTabTransfer();
         SetWindowActivation(false);
         viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner = null;
@@ -75,7 +81,7 @@ public sealed partial class DocumentEditor : UserControl
     internal MainWindow? WindowOwner => owner;
     internal bool HasDocument => fileName is not null;
     internal string DocumentTitle => (fileName ?? UntitledDocumentName) + (editorInfo?.IsDirty == true ? " *" : "");
-    internal bool CanSwitchAway => !closing && !confirmingClose && !picking && !objectPropertiesOpen &&
+    internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
         documentRequest is null && (!editorBusy || directQueueRunning);
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
         dragPointer is null && !PinchOwnsViewport;
@@ -452,6 +458,8 @@ public sealed partial class DocumentEditor : UserControl
         if (observedXamlRoot is { } root)
             root.Changed -= OnXamlRootChanged;
         observedXamlRoot = null;
+        if (closing)
+            ClearPage();
     }
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => QueueRender();
@@ -526,6 +534,8 @@ public sealed partial class DocumentEditor : UserControl
             control.Visibility = visibility;
     }
 
+    internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true;
+
     internal async Task<bool> CanCloseAsync()
     {
         if (confirmingClose || closing || picking || documentRequest is not null)
@@ -572,9 +582,9 @@ public sealed partial class DocumentEditor : UserControl
             printCancellation?.Cancel();
             pdfCancellation?.Cancel();
             markupExport?.Operation.Cancel();
-            ClearPage();
-            RefreshButtons();
-            StatusText.Text = "닫는 중…";
+            renderRequest?.Cancel();
+            automationRequest?.Cancel();
+            renderTimer.Stop();
 
             // The worker owns its native handles. Give it time to close and
             // release them on its own thread while the remaining cleanup runs.

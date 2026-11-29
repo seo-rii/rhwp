@@ -23,24 +23,16 @@ public sealed partial class DocumentEditor
             var appearance = await worker.ReadCellAppearanceAsync(context.Page.Target, cells, CancellationToken.None);
             if (!Current())
                 return;
-            CellAppearanceForm? form = null;
-            ObjectPropertiesForm Build()
+            var form = new CellAppearanceForm(appearance, section);
+            string title = (cells.All ? "표 전체" : "셀") + (section == "borders" ? " 테두리" : section == "fill" ? " 배경" : " 속성");
+            await ShowLiveObjectPropertiesAsync(title, form.Fields, 590,
+                appearance.Editable, Current, async () =>
             {
-                form = new(appearance, section);
-                return new(form.Fields, appearance.Editable ? form.TryApply : null);
-            }
-            if (!await ShowObjectPropertiesAsync(cells.All ? "표 전체 셀 서식" : "셀 서식", Build, 590, Current) ||
-                form is null || form.Changes.Count == 0 || !DocumentActionsAvailable || !Current())
-                return;
-            await EnqueueDirectEdit(async () =>
-            {
-                if (!Current() || page is not { } current)
-                    return;
-                await EnsureCellFormattingEditorAsync(current, cells);
-                var edit = await worker.SetCellAppearanceAsync(current.Target, cells, form.BorderScope,
-                    form.Changes, CancellationToken.None);
-                if (edit.Outcome.DocumentChanged)
+                while (form.Take(out var change) && Current() && page is { } current)
                 {
+                    await EnsureCellFormattingEditorAsync(current, cells);
+                    var edit = await worker.SetCellAppearanceAsync(current.Target, cells, change.Scope, change.Patch, CancellationToken.None);
+                    if (!edit.Outcome.DocumentChanged) continue;
                     await RefreshEditedPageAsync(current, edit);
                     if (context.Block is { } block)
                         await RestoreFormattedCellBlockAsync(block, edit.Target);
@@ -50,9 +42,15 @@ public sealed partial class DocumentEditor
                         var table = await worker.GetTableObjectAsync(sheet, selected.Context.Position, CancellationToken.None);
                         await SelectTableObjectAsync(new(sheet, selected.Context.Position, table));
                     }
+                    if (!TryGetTableToolbarContext(out var updated) || updated.Page.Target != edit.Target ||
+                        !SamePosition(updated.Selection.Anchor, cells.Selection.Anchor) ||
+                        !SamePosition(updated.Selection.Focus, cells.Selection.Focus)) return;
+                    context = updated;
+                    if (change.Patch.Keys.Any(k => k.StartsWith("border", StringComparison.Ordinal)))
+                        form.RefreshBorders((await worker.ReadCellAppearanceAsync(edit.Target, cells, CancellationToken.None)).Values);
+                    RefreshFormattingActions();
                 }
-                RefreshFormattingActions();
-            });
+            }, form.Bind);
         }
         catch (Exception error)
         {

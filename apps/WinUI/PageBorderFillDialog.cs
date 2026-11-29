@@ -77,7 +77,7 @@ internal sealed class PageBorderFillDialog : UserControl
             if (i % 2 == 0) AddRow(spacingGrid);
             Put(spacingGrid, distance, i / 2, i % 2);
         }
-        var copy = new Button { Content = "위쪽 선을 전체에 적용" };
+        var copy = new Button { Content = "위쪽 선으로 통일" };
         AutomationProperties.SetAutomationId(copy, "PageBorderCopyTop");
         copy.Click += (_, _) =>
         {
@@ -86,6 +86,7 @@ internal sealed class PageBorderFillDialog : UserControl
                 SetChoice(strokes[i], ChoiceValue(strokes[0]));
                 SetChoice(widths[i], ChoiceValue(widths[0]));
                 colors[i].Set(colors[0].Value);
+                colors[i].Committed?.Invoke();
             }
         };
         var clear = new Button { Content = "테두리 모두 지우기" };
@@ -122,22 +123,31 @@ internal sealed class PageBorderFillDialog : UserControl
             HorizontalScrollMode = ScrollMode.Disabled };
     }
 
-    internal bool TryApply()
+    internal void Bind(LivePropertyInputs inputs)
+    {
+        inputs.Watch(this);
+        foreach (var swatch in colors.Append(background).Append(hatch)) swatch.Committed = inputs.Changed;
+    }
+
+    internal bool TryApply(PageBorderProperties current)
     {
         Changes.Clear();
+        validation.Visibility = Visibility.Collapsed;
+        int[] previousSpacing = [current.SpacingTop, current.SpacingBottom, current.SpacingLeft, current.SpacingRight];
+        PageBorderEdge[] previousEdges = [current.BorderTop, current.BorderBottom, current.BorderLeft, current.BorderRight];
         if (scope.SelectedIndex is 0 or 1 or 2)
         {
             bool hide = scope.SelectedIndex == 1;
-            Changed("hideBorder", original.HideBorder, hide);
-            Changed("hideFill", original.HideFill, hide);
-            Changed("firstPageBorder", original.FirstPageBorder, scope.SelectedIndex == 2);
-            Changed("firstPageFill", original.FirstPageFill, scope.SelectedIndex == 2);
+            Changed("hideBorder", current.HideBorder, hide);
+            Changed("hideFill", current.HideFill, hide);
+            Changed("firstPageBorder", current.FirstPageBorder, scope.SelectedIndex == 2);
+            Changed("firstPageFill", current.FirstPageFill, scope.SelectedIndex == 2);
         }
-        Changed("basis", original.Basis, basis.SelectedIndex == 0 ? "paper" : "page");
+        Changed("basis", current.Basis, basis.SelectedIndex == 0 ? "paper" : "page");
         for (int i = 0; i < Sides.Length; i++)
         {
             double mm = distances[i].Value;
-            if (mm != ToMillimeters(originalSpacing[i]))
+            if (mm != ToMillimeters(previousSpacing[i]))
             {
                 if (!double.IsFinite(mm) || mm < 0 || mm > 25)
                 {
@@ -146,9 +156,9 @@ internal sealed class PageBorderFillDialog : UserControl
                     distances[i].Focus(FocusState.Programmatic);
                     return false;
                 }
-                Changed("spacing" + Sides[i], originalSpacing[i], (int)Math.Round(mm * UnitsPerMillimeter));
+                Changed("spacing" + Sides[i], previousSpacing[i], mm == ToMillimeters(originalSpacing[i]) ? originalSpacing[i] : (int)Math.Round(mm * UnitsPerMillimeter));
             }
-            PageBorderEdge originalEdge = originalEdges[i];
+            PageBorderEdge originalEdge = previousEdges[i];
             // Submit individual members so editing a color on an uncommon imported
             // line does not normalize the stored width or stroke.
             var edited = new Dictionary<string, object>();
@@ -158,14 +168,14 @@ internal sealed class PageBorderFillDialog : UserControl
             if (edited.Count != 0) Changes["border" + Sides[i]] = edited;
         }
         if (area.SelectedIndex >= 0)
-            Changed("fillArea", original.FillArea, Areas[area.SelectedIndex]);
+            Changed("fillArea", current.FillArea, Areas[area.SelectedIndex]);
         if (fill.SelectedIndex is 0 or 1)
-            Changed("fillType", original.FillType, fill.SelectedIndex == 0 ? "none" : "solid");
+            Changed("fillType", current.FillType, fill.SelectedIndex == 0 ? "none" : "solid");
         if (fill.SelectedIndex == 1)
         {
-            Changed("fillColor", original.FillColor.ToLowerInvariant(), background.Value);
-            Changed("patternColor", original.PatternColor.ToLowerInvariant(), hatch.Value);
-            Changed("patternType", original.PatternType, ChoiceValue(pattern) - 1);
+            Changed("fillColor", current.FillColor.ToLowerInvariant(), background.Value);
+            Changed("patternColor", current.PatternColor.ToLowerInvariant(), hatch.Value);
+            Changed("patternType", current.PatternType, ChoiceValue(pattern) - 1);
         }
         return true;
 
@@ -224,6 +234,7 @@ internal sealed class PageBorderFillDialog : UserControl
         private readonly string label;
         private readonly Flyout flyout = new();
         private Color color;
+        internal Action? Committed { get; set; }
 
         internal Swatch(string label, string id, string initial, bool showValue = false)
         {
@@ -235,13 +246,11 @@ internal sealed class PageBorderFillDialog : UserControl
             AutomationProperties.SetAutomationId(Button, id);
             Button.Flyout = flyout;
             Set(initial);
-            flyout.Opening += (_, _) =>
-            {
-                var picker = new ColorPicker { Color = color, IsAlphaEnabled = false, IsHexInputVisible = true };
-                AutomationProperties.SetAutomationId(picker, id + "Picker");
-                picker.ColorChanged += (_, e) => Update(e.NewColor);
-                flyout.Content = picker;
-            };
+            var picker = new ColorPicker { Color = color, IsAlphaEnabled = false, IsHexInputVisible = true };
+            AutomationProperties.SetAutomationId(picker, id + "Picker");
+            flyout.Opening += (_, _) => picker.Color = color;
+            PropertyColourPicker.Connect(flyout, picker, next => { Update(next); Committed?.Invoke(); });
+            flyout.Content = picker;
         }
 
         internal void Set(string css)

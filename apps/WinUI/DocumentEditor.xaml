@@ -27,6 +27,14 @@
             </Style>
         </Grid.Resources>
         <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="N" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="S" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="S" Modifiers="Control,Shift" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="Z" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="Y" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
+            <KeyboardAccelerator Key="F1" Modifiers="Control" Invoked="OnQuickActionAccelerator" />
             <KeyboardAccelerator Key="Up" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="Right" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="Down" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
@@ -53,7 +61,7 @@
                 AutomationProperties.AccessibilityView="Raw" />
 
         <Border x:Name="MenuBarPlaceholder" Visibility="Collapsed">
-            <Grid x:Name="TitleBarLeadingContent" ColumnDefinitions="Auto,Auto" ColumnSpacing="8"
+            <Grid x:Name="TitleBarLeadingContent" ColumnDefinitions="Auto,Auto,Auto" ColumnSpacing="8"
                   Margin="16,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center">
                 <Image x:Name="RhwpTitleLogo" Width="20" Height="20" VerticalAlignment="Center"
                        IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw"
@@ -273,6 +281,11 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditFooter" />
                 </MenuBarItem>
                 <MenuBarItem Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
+                    <ToggleMenuFlyoutItem x:Name="ShowToolbarMenu" Text="도구 모음 표시" Click="OnToggleEditorToolbar"
+                                          KeyboardAcceleratorTextOverride="Ctrl+F1" AutomationProperties.AutomationId="ShowToolbarMenu" />
+                    <MenuFlyoutItem Text="빠른 실행 도구 모음 사용자 지정…" Click="OnCustomizeQuickActions"
+                                    AutomationProperties.AutomationId="CustomizeQuickActions" />
+                    <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
                                     Click="OnPreviousClicked" IsEnabled="False" />
                     <MenuFlyoutItem x:Name="NextPageMenuItem" Text="다음 쪽" Icon="Forward"
@@ -321,10 +334,15 @@
                                     AutomationProperties.AutomationId="ClaudeSelectedText" />
                 </MenuBarItem>
                 </MenuBar>
+                <Button x:Name="ToolbarFoldButton" Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}"
+                        Click="OnToggleEditorToolbar" TitleBar.IsDragRegion="False"
+                        AutomationProperties.AutomationId="ToggleEditorToolbar">
+                    <FontIcon x:Name="ToolbarFoldIcon" FontSize="12" Glyph="&#xE70E;" />
+                </Button>
             </Grid>
         </Border>
 
-        <StackPanel Grid.Row="1">
+        <StackPanel x:Name="ToolbarRows" Grid.Row="1">
             <Border Margin="12,2,12,4" Padding="4,0" CornerRadius="6"
                     Background="{ThemeResource LayerFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
@@ -345,57 +363,29 @@
                                 AutomationProperties.Name="문서 도구 모음"
                                 AutomationProperties.AutomationId="DocumentCommands">
                         <AppBarButton x:Name="NewButton" Label="새 문서" Icon="Add" Click="OnNewDocumentClicked"
-                                      IsEnabled="False" AutomationProperties.AutomationId="NewDocument">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="N" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
+                                      IsEnabled="False" AutomationProperties.AutomationId="NewDocument" />
                         <AppBarButton x:Name="OpenButton" Label="열기" Icon="OpenFile" Click="OnOpenClicked"
-                                      AutomationProperties.AutomationId="OpenDocument">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="O" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
+                                      AutomationProperties.AutomationId="OpenDocument" />
                         <AppBarButton x:Name="SaveButton" Label="저장" Icon="Save" Click="OnSaveClicked" IsEnabled="False"
-                                      AutomationProperties.AutomationId="SaveDocument">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="S" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
-                        <AppBarSeparator DynamicOverflowOrder="3" />
+                                      AutomationProperties.AutomationId="SaveDocument" />
                         <AppBarButton x:Name="UndoButton" Label="실행 취소" Icon="Undo" DynamicOverflowOrder="3"
-                                      Click="OnUndoClicked" IsEnabled="False">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="Z" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
+                                      Click="OnUndoClicked" IsEnabled="False" />
                         <AppBarButton x:Name="RedoButton" Label="다시 실행" Icon="Redo" DynamicOverflowOrder="3"
-                                      Click="OnRedoClicked" IsEnabled="False">
-                            <AppBarButton.KeyboardAccelerators>
-                                <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" />
-                                <KeyboardAccelerator Key="Y" Modifiers="Control" />
-                            </AppBarButton.KeyboardAccelerators>
-                        </AppBarButton>
-                        <AppBarSeparator DynamicOverflowOrder="2" />
-                        <AppBarButton Label="잘라내기" Icon="Cut" Click="OnCutClicked" DynamicOverflowOrder="2"
+                                      Click="OnRedoClicked" IsEnabled="False" />
+                        <AppBarButton x:Name="QuickCut" Label="잘라내기" Icon="Cut" Click="OnCutClicked" DynamicOverflowOrder="2"
                                       IsEnabled="{x:Bind CutMenuItem.IsEnabled, Mode=OneWay}" />
-                        <AppBarButton Label="복사" Icon="Copy" Click="OnCopyClicked" DynamicOverflowOrder="2"
+                        <AppBarButton x:Name="QuickCopy" Label="복사" Icon="Copy" Click="OnCopyClicked" DynamicOverflowOrder="2"
                                       IsEnabled="{x:Bind CopyMenuItem.IsEnabled, Mode=OneWay}" />
-                        <AppBarButton Label="붙여넣기" Icon="Paste" Click="OnPasteClicked" DynamicOverflowOrder="2"
+                        <AppBarButton x:Name="QuickPaste" Label="붙여넣기" Icon="Paste" Click="OnPasteClicked" DynamicOverflowOrder="2"
                                       IsEnabled="{x:Bind PasteMenuItem.IsEnabled, Mode=OneWay}" />
 
                         <AppBarButton x:Name="FindToolbarButton" Label="찾기" Icon="Find" Click="OnFindClicked"
                                       DynamicOverflowOrder="4" AutomationProperties.AutomationId="FindToolbar" IsEnabled="False" />
                         <CommandBar.SecondaryCommands>
                             <AppBarButton x:Name="SaveCopyButton" Label="다른 이름으로 저장" Icon="Copy"
-                                          Click="OnSaveCopyClicked" IsEnabled="False">
-                                <AppBarButton.KeyboardAccelerators>
-                                    <KeyboardAccelerator Key="S" Modifiers="Control,Shift" />
-                                </AppBarButton.KeyboardAccelerators>
-                            </AppBarButton>
+                                          Click="OnSaveCopyClicked" IsEnabled="False" />
                             <AppBarButton x:Name="ExportPdfButton" Label="현재 쪽 PDF 미리보기" Icon="View"
                                           Click="OnExportPdfClicked" IsEnabled="False" />
-                            <AppBarSeparator />
                             <AppBarButton x:Name="CloseButton" Label="문서 닫기" Icon="Cancel"
                                           Click="OnCloseClicked" IsEnabled="False" />
                         </CommandBar.SecondaryCommands>
@@ -489,7 +479,11 @@
                                         Click="OnFormattingTextColorClicked" Visibility="Collapsed" IsEnabled="False"
                                         ToolTipService.ToolTip="글자색" AutomationProperties.Name="글자색"
                                         AutomationProperties.AutomationId="FormattingTextColor">
-                                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8D3;" FontSize="16" />
+                                    <StackPanel Spacing="1" VerticalAlignment="Center">
+                                        <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8D3;" FontSize="14" />
+                                        <Border x:Name="TextColorSample" Width="16" Height="3" CornerRadius="1"
+                                                Background="{ThemeResource TextFillColorPrimaryBrush}" />
+                                    </StackPanel>
                                 </Button>
                                 <Button x:Name="FormattingHighlightButton" Style="{StaticResource ToolbarIconButtonStyle}"
                                         Click="OnFormattingHighlightClicked" Visibility="Collapsed" IsEnabled="False"
@@ -542,7 +536,7 @@
             </Border>
         </StackPanel>
 
-        <Grid x:Name="EditorWorkspace" Grid.Row="2" ColumnDefinitions="*,Auto,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
+        <Grid x:Name="EditorWorkspace" Grid.Row="2" ColumnDefinitions="*,Auto" SizeChanged="OnEditorWorkspaceSizeChanged"
               Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}">
             <ScrollViewer x:Name="PageScroll" Margin="16,12,16,0" AllowDrop="True"
                           ZoomMode="Enabled" MinZoomFactor="0.5" MaxZoomFactor="4" IsZoomChainingEnabled="False"
@@ -655,9 +649,37 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="ObjectPropertiesPane" Grid.Column="1" Visibility="Collapsed" Padding="16,12"
+            <Grid x:Name="SidePanelDock" Grid.Column="1" HorizontalAlignment="Right" Visibility="Collapsed"
+                  ColumnDefinitions="8,*" RowDefinitions="Auto,*" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                  AutomationProperties.AutomationId="EditorSidePanels">
+                <Border Grid.RowSpan="2" Width="1" HorizontalAlignment="Left"
+                        Background="{ThemeResource DividerStrokeColorDefaultBrush}" IsHitTestVisible="False" />
+                <local:PanelResizeThumb Grid.RowSpan="2" HorizontalContentAlignment="Stretch"
+                                       VerticalContentAlignment="Stretch" IsTabStop="False">
+                    <Thumb x:Name="SidePanelDivider" IsTabStop="True" ToolTipService.ToolTip="패널 너비 조절"
+                           AutomationProperties.Name="패널 너비 조절" AutomationProperties.AutomationId="SidePanelResize"
+                           AutomationProperties.HelpText="왼쪽 또는 오른쪽 화살표 키로 너비를 조절합니다."
+                           DragStarted="OnSidePanelResizeStarted" DragDelta="OnSidePanelResized"
+                           DragCompleted="OnSidePanelResizeCompleted" KeyDown="OnSidePanelResizeKeyDown">
+                        <Thumb.Template>
+                            <ControlTemplate TargetType="Thumb">
+                                <Grid Background="Transparent">
+                                    <Border Width="3" Height="30" CornerRadius="2" VerticalAlignment="Center"
+                                            Background="{ThemeResource ControlStrongFillColorDefaultBrush}" />
+                                </Grid>
+                            </ControlTemplate>
+                        </Thumb.Template>
+                    </Thumb>
+                </local:PanelResizeThumb>
+                <SelectorBar x:Name="SidePanelTabs" Grid.Column="1" Visibility="Collapsed"
+                             SelectionChanged="OnSidePanelTabChanged" AutomationProperties.Name="열린 패널"
+                             AutomationProperties.AutomationId="SidePanelTabs">
+                    <SelectorBarItem x:Name="PropertiesPanelTab" Text="개체 속성" AutomationProperties.AutomationId="SideTabProperties" />
+                    <SelectorBarItem x:Name="ChatPanelTab" Text="AI 채팅" AutomationProperties.AutomationId="SideTabChat" />
+                </SelectorBar>
+
+            <Border x:Name="ObjectPropertiesPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
                     PreviewKeyDown="OnObjectPropertiesPanePreviewKeyDown"
                     AutomationProperties.AutomationId="ObjectPropertiesPane">
                 <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
@@ -683,52 +705,60 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="LocalAgentChatPane" Grid.Column="2" Width="392" Visibility="Collapsed" Padding="16,12"
+            <Border x:Name="LocalAgentChatPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="1,0,0,0"
                     AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
-                <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <TextBlock Text="AI 채팅" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
-                        <Button Grid.Column="1" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
-                                ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
-                                AutomationProperties.AutomationId="CloseLocalAgentChat">
-                            <SymbolIcon Symbol="Cancel" />
-                        </Button>
-                    </Grid>
-                    <StackPanel Grid.Row="1" Spacing="6">
-                        <ComboBox x:Name="ChatProvider" Header="에이전트" HorizontalAlignment="Stretch"
-                                  AutomationProperties.AutomationId="LocalAgentChatProvider" />
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10">
+                    <StackPanel Spacing="6">
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                            <ComboBox x:Name="ChatProvider" MinWidth="96" HorizontalAlignment="Stretch"
+                                      AutomationProperties.Name="에이전트" AutomationProperties.AutomationId="LocalAgentChatProvider" />
+                            <Button Grid.Column="1" x:Name="ChatReset" Style="{StaticResource ToolbarIconButtonStyle}"
+                                    Click="OnResetChatClicked" AutomationProperties.Name="새 대화" ToolTipService.ToolTip="새 대화"
+                                    AutomationProperties.AutomationId="LocalAgentChatReset"><SymbolIcon Symbol="Add" /></Button>
+                            <Button Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
+                                    ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
+                                    AutomationProperties.AutomationId="CloseLocalAgentChat"><SymbolIcon Symbol="Cancel" /></Button>
+                        </Grid>
                         <TextBlock x:Name="ChatContextSummary" Style="{StaticResource CaptionTextBlockStyle}"
-                                   TextWrapping="Wrap" AutomationProperties.AutomationId="LocalAgentChatContext" />
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                                   AutomationProperties.AutomationId="LocalAgentChatContext" />
                     </StackPanel>
-                    <TextBox x:Name="ChatTranscript" Grid.Row="2" Header="대화" IsReadOnly="True" AcceptsReturn="True"
-                             TextWrapping="Wrap" MinHeight="44" ScrollViewer.VerticalScrollBarVisibility="Auto"
-                             AutomationProperties.AutomationId="LocalAgentChatTranscript" />
-                    <StackPanel Grid.Row="3" Spacing="8">
-                        <TextBlock x:Name="ChatStatus" TextWrapping="Wrap" Visibility="Collapsed"
-                                   AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="LocalAgentChatStatus" />
-                        <TextBox x:Name="ChatProposal" Header="대체 제안" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
-                                 MaxHeight="104" Visibility="Collapsed" ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                 AutomationProperties.AutomationId="LocalAgentChatProposal" />
-                        <Button x:Name="ChatApply" Content="선택한 텍스트 바꾸기" Visibility="Collapsed"
-                                AutomationProperties.AutomationId="LocalAgentChatApply" Click="OnApplyChatProposalClicked" />
-                        <TextBox x:Name="ChatInstruction" Header="메시지" AcceptsReturn="True" TextWrapping="Wrap"
-                                 MinHeight="54" MaxHeight="96" TextChanged="OnChatInstructionChanged"
-                                 AutomationProperties.AutomationId="LocalAgentChatInstruction" />
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <Button x:Name="ChatSend" Content="보내기" Style="{StaticResource AccentButtonStyle}"
-                                    Click="OnSendChatClicked" AutomationProperties.AutomationId="LocalAgentChatSend" />
-                            <Button x:Name="ChatStop" Content="중지" Visibility="Collapsed" Click="OnStopChatClicked"
-                                    AutomationProperties.AutomationId="LocalAgentChatStop" />
-                            <Button x:Name="ChatReset" Content="새 대화" Click="OnResetChatClicked"
-                                    AutomationProperties.AutomationId="LocalAgentChatReset" />
+                    <ScrollViewer x:Name="ChatTranscript" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.Name="대화와 문서 변경" AutomationProperties.AutomationId="LocalAgentChatTranscript">
+                        <StackPanel x:Name="ChatMessages" Spacing="14" Padding="0,2,4,4">
+                            <StackPanel.Resources>
+                                <Style x:Key="ChatCardStyle" TargetType="Border">
+                                    <Setter Property="CornerRadius" Value="8" />
+                                    <Setter Property="Padding" Value="10,8" />
+                                    <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                                    <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                                    <Setter Property="BorderThickness" Value="1" />
+                                </Style>
+                            </StackPanel.Resources>
                         </StackPanel>
-                        <TextBlock Text="에이전트는 설치된 CLI를 통해 선택한 텍스트나 현재 쪽을 MCP로 읽을 수 있습니다."
-                                   Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap" />
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="2" Spacing="8">
+                        <TextBlock x:Name="ChatStatus" TextWrapping="Wrap" Visibility="Collapsed"
+                                   Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite"
+                                   AutomationProperties.AutomationId="LocalAgentChatStatus" />
+                        <CheckBox x:Name="ChatAutoApprove" Content="이 대화의 문서 수정 자동 승인" MinHeight="28"
+                                  Checked="OnChatAutoApproveChanged" AutomationProperties.AutomationId="LocalAgentChatAutoApprove"/>
+                        <TextBox x:Name="ChatInstruction" PlaceholderText="문서에 대해 질문하거나 수정 요청"
+                                 AutomationProperties.Name="메시지" AcceptsReturn="True" TextWrapping="Wrap"
+                                 MinHeight="56" MaxHeight="104" TextChanged="OnChatInstructionChanged"
+                                 AutomationProperties.AutomationId="LocalAgentChatInstruction" />
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                            <Button Grid.Column="1" x:Name="ChatStop" Content="중지" Visibility="Collapsed" Click="OnStopChatClicked"
+                                    AutomationProperties.AutomationId="LocalAgentChatStop" />
+                            <Button Grid.Column="2" x:Name="ChatSend" Content="보내기" Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnSendChatClicked" AutomationProperties.AutomationId="LocalAgentChatSend" />
+                        </Grid>
                     </StackPanel>
                 </Grid>
             </Border>
+            </Grid>
         </Grid>
 
         <Border Grid.Row="3" Padding="16,0,12,0" MinHeight="36"

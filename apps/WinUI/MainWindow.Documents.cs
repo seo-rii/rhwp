@@ -102,8 +102,9 @@ public sealed partial class MainWindow
             if (ActiveEditor is { CanTransferView: false })
                 return;
 
-            ShowTab(tab);
             var selected = (DocumentEditor)tab.Tag;
+            if (selected.NeedsVisibleClosePrompt)
+                ShowTab(tab);
             await selected.WaitForLoadedAsync();
             if (!await selected.CanCloseAsync())
             {
@@ -111,12 +112,17 @@ public sealed partial class MainWindow
                 return;
             }
 
+            if (activeTab == tab && tabs.TabItems.Count > 1)
+            {
+                int index = tabs.TabItems.IndexOf(tab);
+                TabViewItem next = prior is not null && prior != tab ? prior :
+                    (TabViewItem)tabs.TabItems[index + 1 < tabs.TabItems.Count ? index + 1 : index - 1];
+                ShowTab(next);
+            }
             await selected.FinishCloseAsync();
             RemoveTab(tab);
             if (tabs.TabItems.Count == 0)
                 CloseWindow();
-            else if (prior != tab)
-                ShowTab(prior);
         }
         finally
         {
@@ -147,8 +153,9 @@ public sealed partial class MainWindow
             // later prompt keeps all tabs in the window.
             foreach (TabViewItem tab in tabsToClose.OrderBy(tab => tab != original))
             {
-                ShowTab(tab);
                 var editor = (DocumentEditor)tab.Tag;
+                if (editor.NeedsVisibleClosePrompt)
+                    ShowTab(tab);
                 await editor.WaitForLoadedAsync();
                 if (!await editor.CanCloseAsync())
                 {
@@ -232,15 +239,14 @@ public sealed partial class MainWindow
         if (activeTab == tab)
             return;
 
-        if (ActiveEditor is { } previous)
-        {
-            previous.SuspendView();
-            previous.Visibility = Visibility.Collapsed;
-        }
+        DocumentEditor? previous = ActiveEditor;
+        previous?.SuspendView();
         activeTab = tab;
 
         if (ActiveEditor is not { } editor)
         {
+            if (previous is not null)
+                previous.Visibility = Visibility.Collapsed;
             menuHost.Child = null;
             Title = "RHWP";
             return;
@@ -250,6 +256,9 @@ public sealed partial class MainWindow
         editor.Visibility = Visibility.Visible;
         editor.SetWindowActivation(windowActive);
         editor.ResumeView(restoreFocus: tab!.FocusState != FocusState.Keyboard);
+        // Keep a painted editor beneath the incoming page during its layout pass.
+        if (previous is not null)
+            previous.Visibility = Visibility.Collapsed;
         UpdateTitle(editor);
     }
 
@@ -274,9 +283,6 @@ public sealed partial class MainWindow
     private void RemoveTab(TabViewItem tab)
     {
         int index = tabs.TabItems.IndexOf(tab);
-        if (activeTab == tab)
-            PresentTab(null);
-
         changingSelection = true;
         try
         {
@@ -286,12 +292,12 @@ public sealed partial class MainWindow
         {
             changingSelection = false;
         }
+        if (activeTab == tab)
+            ShowTab(tabs.TabItems.Count > 0 ? (TabViewItem)tabs.TabItems[Math.Min(index, tabs.TabItems.Count - 1)] : null);
         var editor = (DocumentEditor)tab.Tag;
         editorHost.Children.Remove(editor);
         editor.DetachFromWindow();
         UpdateTabStrip();
-        if (activeTab is null && tabs.TabItems.Count != 0)
-            ShowTab((TabViewItem)tabs.TabItems[Math.Min(index, tabs.TabItems.Count - 1)]);
     }
 
     private void UpdateTabStrip()
