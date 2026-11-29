@@ -10,8 +10,34 @@ internal sealed record NativePageColumns(int Count, int Kind, bool SameWidth, in
 internal sealed record NativePageSetup(uint Section, NativePageSettings Settings, TextPosition? StartPosition,
     NativePageColumns? Columns = null);
 
+internal sealed record PageBorderEdge(int Type, int Width, string Color);
+internal sealed record PageBorderProperties(string Basis, int SpacingLeft, int SpacingRight, int SpacingTop,
+    int SpacingBottom, PageBorderEdge BorderLeft, PageBorderEdge BorderRight, PageBorderEdge BorderTop,
+    PageBorderEdge BorderBottom, string FillArea, string FillType, string FillColor, string PatternColor,
+    int PatternType, bool HideBorder, bool HideFill, bool FirstPageBorder, bool FirstPageFill);
+internal sealed record NativePageBorderFill(uint Section, TextPosition? StartPosition, PageBorderProperties Properties);
+
 internal sealed partial class NativeWorkerDispatcher
 {
+    public Task<bool> SupportsPageBorderFillAsync(CancellationToken cancellation) => Dispatch(_ =>
+    {
+        using JsonDocument report = ReadSuccess(RhwpNative.SessionCapabilities());
+        return HasCapability(report.RootElement, "pageBorderFill");
+    }, cancellation);
+
+    public Task<NativePageBorderFill> GetPageBorderFillAsync(PageInfo current, CancellationToken cancellation) => Dispatch(token =>
+    {
+        JsonElement reply = Submit(EnsureWorker(), new { op = "pageBorderFill", target = current.Target, page = current.Page }, token);
+        if (reply.GetProperty("kind").GetString() != "pageBorderFill" ||
+            Read<DocumentTarget>(reply.GetProperty("target")) != current.Target)
+            throw new InvalidDataException("쪽 테두리를 읽는 중 문서가 변경되었습니다.");
+        return Read<NativePageBorderFill>(reply.GetProperty("borderFill"));
+    }, cancellation);
+
+    public Task<EditResult> SetPageBorderFillAsync(DocumentTarget expected, uint section,
+        IReadOnlyDictionary<string, object> properties, CancellationToken cancellation) =>
+        ApplyFormattingCommand(expected, new { command = "setPageBorderFill", section, properties }, cancellation);
+
     public Task<bool> SupportsPageSetupAsync(CancellationToken cancellation) => Dispatch(_ =>
     {
         using JsonDocument report = ReadSuccess(RhwpNative.SessionCapabilities());
