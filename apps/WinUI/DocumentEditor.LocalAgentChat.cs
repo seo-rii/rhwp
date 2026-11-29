@@ -15,7 +15,6 @@ public sealed partial class DocumentEditor
     private const string StaleChatProposal = "문서나 대상 위치가 바뀌었습니다. 현재 위치에서 다시 요청하세요.";
     private LocalAgentReview? chatReview;
     private LocalAgentSelection? chatSelection;
-    private bool chatScrollScheduled;
     private readonly HashSet<LocalAgentEdit> queuedChatApprovals = new(ReferenceEqualityComparer.Instance);
 
     private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
@@ -89,6 +88,7 @@ public sealed partial class DocumentEditor
     {
         ChatStatus.Text = message;
         ChatStatus.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        FollowChatEnd();
     }
 
     private void OnChatInstructionChanged(object sender, TextChangedEventArgs args) => RefreshLocalAgentChat();
@@ -107,6 +107,8 @@ public sealed partial class DocumentEditor
         chatDocumentId = null;
         chatSelection = null;
         ChatAutoApprove.IsChecked = false;
+        chatScroll.Reset();
+        restoreChatOffset = null;
         ChatMessages.Children.Clear();
         SetChatStatus("");
         RefreshLocalAgentChat();
@@ -239,17 +241,6 @@ public sealed partial class DocumentEditor
 
     private Border ChatCard(UIElement child) => new() { Style = (Style)ChatMessages.Resources["ChatCardStyle"], Child = child };
 
-    private void FollowChatEnd()
-    {
-        if (chatScrollScheduled || ChatTranscript.ScrollableHeight - ChatTranscript.VerticalOffset > 40) return;
-        chatScrollScheduled = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-        {
-            chatScrollScheduled = false;
-            if (!closing && LocalAgentChatPane.Visibility == Visibility.Visible)
-                ChatTranscript.ChangeView(null, ChatTranscript.ScrollableHeight, null, true);
-        });
-    }
-
     private Action<LocalAgentEdit> AddChatChanges(StackPanel thread, LocalAgentReview review)
     {
         var cards = new Dictionary<int, Action>();
@@ -288,7 +279,6 @@ public sealed partial class DocumentEditor
                 var card = ChatCard(content);
                 AutomationProperties.SetAutomationId(card, $"LocalAgentChatProposal{entry.Id}");
                 AutomationProperties.SetName(card, $"{entry.Location} 변경 제안");
-                FollowChatEnd();
                 thread.Children.Add(card);
                 refresh = () =>
                 {
@@ -310,6 +300,7 @@ public sealed partial class DocumentEditor
                     QueueChatApproval(review, entry, automatic: true);
             }
             refresh();
+            FollowChatEnd();
             RefreshLocalAgentChat();
         };
     }
@@ -352,9 +343,14 @@ public sealed partial class DocumentEditor
             AutomationProperties.SetAutomationId(tools, "LocalAgentToolHistory");
             turn.Children.Add(tools);
             turn.Children.Add(answer);
-            FollowChatEnd();
-            while (ChatMessages.Children.Count >= 12) ChatMessages.Children.RemoveAt(0);
+            while (ChatMessages.Children.Count >= 12)
+            {
+                if (!chatScroll.FollowsEnd && ChatMessages.Children[0] is FrameworkElement oldest)
+                    restoreChatOffset = Math.Max(0, (restoreChatOffset ?? chatScroll.LastOffset) - oldest.ActualHeight - ChatMessages.Spacing);
+                ChatMessages.Children.RemoveAt(0);
+            }
             ChatMessages.Children.Add(turn);
+            FollowChatEnd();
             var update = AddChatChanges(turn, review);
             int calls = 0;
             bool streaming = true;
@@ -374,6 +370,7 @@ public sealed partial class DocumentEditor
                 toolList.Children.Add(ChatText($"{++calls}. {label}", 12));
                 tools.Header = $"문서 도구 {calls}회 · {label}";
                 tools.Visibility = Visibility.Visible;
+                FollowChatEnd();
                 if (tool == "review_edits" && review.Edits.Any(e => e.Status == LocalAgentEditStatus.Pending))
                     SetChatStatus("수정안을 검토해 주세요.");
             });
@@ -381,7 +378,7 @@ public sealed partial class DocumentEditor
             SetChatStatus("응답 중…");
             chatAgentRun = chatSession.SendAsync(message, context, (provider, prompt, _, token) =>
                 LocalAgentCli.RunChatAsync(provider, prompt, review,
-                    text => Post(() => { if (streaming) { FollowChatEnd(); answer.Text = text; } }), token), request.Token);
+                    text => Post(() => { if (streaming) { answer.Text = text; FollowChatEnd(); } }), token), request.Token);
             var reply = await chatAgentRun;
             if (closing) return;
             streaming = false;

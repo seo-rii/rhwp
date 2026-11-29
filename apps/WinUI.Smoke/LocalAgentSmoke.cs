@@ -14,6 +14,17 @@ internal static partial class LocalAgentSmoke
         DirectoryInfo workspace = Directory.CreateTempSubdirectory("rhwp-agent-smoke-");
         try
         {
+            var scroll = new ChatScrollState();
+            scroll.Observe(540, 540);
+            scroll.Observe(540, 750);
+            Assert(scroll.FollowsEnd, "stream growth before a layout pass keeps following");
+            scroll.Observe(750, 750);
+            scroll.Observe(610, 750);
+            scroll.Observe(610, 950);
+            scroll.Observe(800, 950);
+            Assert(!scroll.FollowsEnd && scroll.LastOffset == 800, "history remains detached through streaming and partial return");
+            scroll.Observe(950, 950);
+            Assert(scroll.FollowsEnd, "only returning to the end restarts following");
             CheckLauncherResolution(workspace.FullName);
             await CheckChatAndMcpAsync();
             await CheckPageProvidersAsync();
