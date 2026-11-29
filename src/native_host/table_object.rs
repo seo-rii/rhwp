@@ -14,7 +14,7 @@ use crate::{DocumentCore, HwpError};
 
 use super::commands::MAX_CREATE_TABLE_CELLS;
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::object_deletion::{object_start, selection_after_delete};
+use super::object_deletion::{editable_selection_near_object, object_start};
 use super::picture_object::NativePicturePlacement;
 use super::{NativeDocumentSession, NativeHostError};
 
@@ -338,7 +338,7 @@ impl NativeEditor {
                 let path = DocumentCore::format_path_json(&path);
                 core.delete_cell_table_control_by_path_native(section, paragraph, &path, control)?;
             }
-            selection_after_delete(core, caret)
+            editable_selection_near_object(core, caret)
         })
     }
 

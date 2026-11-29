@@ -320,6 +320,15 @@ pub enum NativeDocumentObjectAction {
     Footnote {
         text: String,
     },
+    Endnote,
+    HeaderFooterField {
+        section: u32,
+        is_header: bool,
+        apply_to: u8,
+        paragraph: u32,
+        offset: u32,
+        field: u8,
+    },
     Equation {
         script: String,
         font_size: u32,
@@ -381,7 +390,10 @@ impl NativeEditor {
         if !a.cell_path.is_empty()
             && !matches!(
                 action,
-                Action::Hyperlink { .. } | Action::FillField { .. } | Action::ChartData { .. }
+                Action::Hyperlink { .. }
+                    | Action::FillField { .. }
+                    | Action::ChartData { .. }
+                    | Action::HeaderFooterField { .. }
             )
         {
             return Err(NativeHostError::Unsupported(
@@ -430,6 +442,54 @@ impl NativeEditor {
                     checked_result(
                         core.insert_text_in_footnote_native(s, para, ctrl, 0, 0, &text)?,
                     )?;
+                }
+                Action::Endnote => {
+                    checked_result(core.insert_endnote_native(s, p, end)?)?;
+                }
+                Action::HeaderFooterField {
+                    section,
+                    is_header,
+                    apply_to,
+                    paragraph,
+                    offset,
+                    field,
+                } => {
+                    let section = section as usize;
+                    let paragraph = paragraph as usize;
+                    if apply_to > 2 || !(1..=3).contains(&field) {
+                        return Err(invalid("invalid header/footer field"));
+                    }
+                    let current = checked_result(
+                        core.get_header_footer_native(section, is_header, apply_to)?,
+                    )?;
+                    if current["exists"] == false {
+                        if paragraph != 0 || offset != 0 {
+                            return Err(invalid("expected the start of the new header or footer"));
+                        }
+                        checked_result(
+                            core.create_header_footer_native(section, is_header, apply_to)?,
+                        )?;
+                    }
+                    let info = checked_result(core.get_header_footer_para_info_native(
+                        section, is_header, apply_to, paragraph,
+                    )?)?;
+                    if !info["paraCount"]
+                        .as_u64()
+                        .is_some_and(|n| (paragraph as u64) < n)
+                        || !info["charCount"]
+                            .as_u64()
+                            .is_some_and(|n| u64::from(offset) <= n)
+                    {
+                        return Err(invalid("header/footer position is out of bounds"));
+                    }
+                    checked_result(core.insert_field_in_hf_native(
+                        section,
+                        is_header,
+                        apply_to,
+                        paragraph,
+                        offset as usize,
+                        field,
+                    )?)?;
                 }
                 Action::Equation { script, font_size } => {
                     one_line(&script, super::commands::MAX_EQUATION_SCRIPT_BYTES, false)?;
@@ -545,7 +605,13 @@ impl NativeEditor {
                     )?;
                 }
             }
-            Ok(selection)
+            if Self::validate_selection(core, &selection).is_ok() {
+                Ok(selection)
+            } else {
+                // Inline controls can make the old scalar caret ambiguous. Keep the
+                // control in its text run and use the nearest valid editing position.
+                super::object_deletion::editable_selection_near_object(core, selection.focus)
+            }
         })
     }
 }

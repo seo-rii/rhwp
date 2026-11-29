@@ -716,7 +716,9 @@ impl NativeRuntimeCommand {
                 >())
                 .and_then(|bytes| bytes.checked_add(action.retained_bytes())),
             Self::AgentInspect {
-                query: super::agent_document::NativeAgentQuery::TableCell { position, .. },
+                query:
+                    super::agent_document::NativeAgentQuery::TableCell { position, .. }
+                    | super::agent_document::NativeAgentQuery::TextLeaf { position },
                 ..
             }
             | Self::ExecuteCommand {

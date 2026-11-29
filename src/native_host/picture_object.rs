@@ -25,7 +25,7 @@ use crate::renderer::{
 use crate::{DocumentCore, HwpError};
 
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::object_deletion::{object_start, selection_after_delete};
+use super::object_deletion::{editable_selection_near_object, object_start};
 use super::{NativeDocumentSession, NativeHostError};
 
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -731,7 +731,7 @@ impl NativeEditor {
             } else {
                 core.delete_control_native(section, paragraph, control)?;
             }
-            selection_after_delete(core, caret)
+            editable_selection_near_object(core, caret)
         })
     }
 
