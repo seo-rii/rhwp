@@ -12,7 +12,7 @@ use super::{Composition, HistoryEntry, NativeEditOutcome, NativeEditor};
 use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
 use crate::native_host::accessibility::{native_scalar_to_utf16, native_utf16_to_scalar};
 use crate::native_host::commands::{
-    NativeCharacterFormatting, NativeImeContext, NATIVE_IME_CONTEXT_SCALARS,
+    NativeImeContext, NativeTypingFormat, NATIVE_IME_CONTEXT_SCALARS,
 };
 use crate::native_host::NativeHostError;
 use crate::DocumentCore;
@@ -271,7 +271,7 @@ impl NativeEditor {
         let typed_here = planned
             .iter()
             .any(|(range, _)| contains_caret(range, caret));
-        let no_format = NativeCharacterFormatting::default();
+        let no_format = NativeTypingFormat::default();
         let outcome = self.edit_transaction(expected.revision, |core| {
             // Each range refers to the original context. Apply from right to
             // left so earlier scalar offsets remain valid. Surrounding-text
@@ -434,7 +434,7 @@ impl NativeEditor {
         let next_preedit_here = preview
             .as_ref()
             .is_some_and(|preview| contains_caret(&preview.range, &committed_selection.focus));
-        let no_format = NativeCharacterFormatting::default();
+        let no_format = NativeTypingFormat::default();
         let committed_format = if typed_here {
             self.composition.as_ref().map_or_else(
                 || self.typing_format.clone(),
