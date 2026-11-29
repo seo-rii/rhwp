@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$NativeDll,
@@ -110,6 +110,9 @@ try {
         @{name='typing-paint';args=@('--typing-paint-contract-only')},
         @{name='local-agent';args=@('--local-agent-contract-only')},
         @{name='local-agent-page';args=@('--local-agent-page-worker',$form)},
+        @{name='local-agent-objects';args=@('--local-agent-objects-contract-only')},
+        @{name='local-agent-formatting';args=@('--local-agent-formatting-contract-only')},
+        @{name='local-agent-tables';args=@('--local-agent-table-worker',$form)},
         @{name='pinch-zoom';args=@('--pinch-zoom-contract-only')}
     )) {
         Invoke-Check $spec.name { With-ProbeProfile { Run-Tool $spec.name $smokeExe $spec.args 240 } } @('smoke-build')
@@ -126,6 +129,7 @@ try {
         Run-Tool 'make-pdf-fixture' $python @((Join-Path $PSScriptRoot 'make-progress-document.py'),'--root',$repo,'--library',$dll,'--output',$pdfFixture) 150
     } @('inputs')
     Invoke-Check 'gui-pdf-progress' { Run-Gui 'gui-pdf-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Scenario','Pdf','-Helpers',$helper,'-Fixture',$pdfFixture,'-RequirePdfProgress') } @('publish','inputs','make-pdf-fixture')
+    Invoke-Check 'gui-table-edge-drag' { Run-Gui 'gui-table-edge-drag' (Join-Path $smokeRoot 'Verify-TableEdgeDrag.ps1') $candidate @('-Fixture',$table,'-Helpers',$helper) } @('publish','inputs')
     Invoke-Check 'gui-status-progress' { Run-Gui 'gui-status-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Fixture',$largeFixture) } @('publish','inputs')
     Invoke-Check 'gui-tab-paint' { Run-Gui 'gui-tab-paint' (Join-Path $smokeRoot 'Verify-TabPaint.ps1') $candidate @('-ProbeTools',$helpersDir) } @('publish','inputs')
     Invoke-Check 'gui-tab-transfer' { Run-Gui 'gui-tab-transfer' (Join-Path $smokeRoot 'Verify-TabPaint.ps1') $candidate @('-Scenario','Transfer','-ProbeTools',$helpersDir) } @('publish','inputs')
