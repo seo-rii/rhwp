@@ -10,6 +10,8 @@ internal static partial class LocalAgentSmoke
         PageInfo page = await worker.NewAsync(token, discardChanges: true);
         bool explicitPaste = await worker.SupportsAgentExplicitPasteAsync(token);
         string temp = Path.Combine(Path.GetTempPath(), $"rhwp-mcp-writing-{Guid.NewGuid():N}.hwpx");
+        XNamespace hp = "http://www.hancom.co.kr/hwpml/2011/paragraph";
+        XName paragraphName = hp + "p";
         try
         {
             var blank = await Capture();
@@ -211,11 +213,166 @@ internal static partial class LocalAgentSmoke
                 page = page with { Target = undo.Target };
                 Assert((await Capture()).Text == original.Text, "one undo restores the whole form and cell paragraphs");
             }
-            Console.WriteLine($"Native MCP blank typing, Unicode offsets, split/multiline paragraphs, rejection, stale protection and HWPX reopen passed (explicit paste={explicitPaste}, boundaries={global.LastBody is not null}, delete={global.CanDeleteBodyParagraph}, documentMatch={global.CanSearchDocumentLeaf}, cellParagraphs={global.CanWriteCellParagraphs}, bodyInsertion={global.CanInsertBodyParagraphs}).");
+            if (global.CanInsertCellParagraphs)
+            {
+                await CheckStyledCell(1);
+                if (global.NestedCellParagraphStyles) await CheckStyledCell(2);
+            }
+            else if (global.CanWriteCellParagraphs)
+            {
+                var fallback = await Capture();
+                var leaf = fallback.Targets!.First(t => t.Range?.Anchor.CellPath.Length > 1);
+                await MustRefuse(fallback, "insert_paragraphs", new { position = "after", targetId = leaf.Id, style = "본문",
+                    paragraphs = new[] { "업데이트 필요" }, expectedSha256 = fallback.ComputeHash() });
+                if (!global.NestedCellParagraphStyles)
+                {
+                    await MustRefuse(fallback, "apply_style", new { targetId = leaf.Id, style = "본문", expectedSha256 = fallback.ComputeHash() });
+                    if (global.CanReadParagraphStyles) await MustRefuse(fallback, "get_paragraph_styles", new { targetId = leaf.Id });
+                }
+                Assert((await Capture()).Text == fallback.Text, "older libraries reject unsupported named styles before approval");
+            }
+            Console.WriteLine($"Native MCP blank typing, Unicode offsets, split/multiline paragraphs, rejection, stale protection and HWPX reopen passed (explicit paste={explicitPaste}, boundaries={global.LastBody is not null}, delete={global.CanDeleteBodyParagraph}, documentMatch={global.CanSearchDocumentLeaf}, cellParagraphs={global.CanWriteCellParagraphs}, bodyInsertion={global.CanInsertBodyParagraphs}, cellInsertion={global.CanInsertCellParagraphs}, nestedStyles={global.NestedCellParagraphStyles}).");
         }
         finally { File.Delete(temp); }
 
-        async Task<string[]> TableContents()
+        async Task CheckStyledCell(int depth)
+        {
+            // The original 3191107 form has only 바탕글. Give our temporary copy a distinct
+            // named style so both the persisted style ID and the later change are observable.
+            File.Copy(fixture, temp, overwrite: true);
+            using (var archive = ZipFile.Open(temp, ZipArchiveMode.Update))
+            using (var stream = archive.GetEntry("Contents/header.xml")!.Open())
+            {
+                var header = XDocument.Load(stream);
+                var styles = header.Descendants().Single(e => e.Name.LocalName == "styles");
+                if (styles.Elements().Count() == 1)
+                {
+                    var alternate = new XElement(styles.Elements().Single());
+                    alternate.SetAttributeValue("id", 1);
+                    alternate.SetAttributeValue("name", "셀 확인 스타일");
+                    styles.Add(alternate);
+                    styles.SetAttributeValue("itemCnt", 2);
+                    stream.SetLength(0);
+                    stream.Position = 0;
+                    header.Save(stream);
+                }
+            }
+            page = await worker.OpenAsync(temp, token, discardChanges: true);
+            var source = await Capture();
+            var cell = source.Targets!.First(t => t.Range?.Anchor.CellPath.Length == depth &&
+                (depth == 1 ? t.Length > 4 && source.Targets!.Count(n => source.TextAt(n) == source.TextAt(t)) == 1 : t.Length == 0));
+            TextSelection anchor = cell.Range!;
+            var originalXml = await SavedSection();
+            var oldCaret = source.Targets!.First(t => t.Range is not null && t.Id != cell.Id).Range!.Anchor;
+            await worker.BeginEditAsync(page.Target, anchor, token);
+            var catalog = await worker.GetParagraphStylesAsync(page.Target, anchor, token);
+            await worker.SetSelectionAsync(page.Target, new(oldCaret, oldCaret), token);
+            source = await Capture();
+            var style = catalog.Styles.First(s => s.Id != catalog.CurrentStyleId && s.Name.Length > 0);
+            var previousStyle = catalog.Styles.Single(s => s.Id == catalog.CurrentStyleId);
+            string[] paragraphs = ["새 셀 문단", "", "새 🌱"];
+            var args = new Dictionary<string, object> { ["position"] = "after", ["style"] = style.Name,
+                ["paragraphs"] = paragraphs, ["targetId"] = cell.Id, ["expectedSha256"] = source.ComputeHash() };
+            if (depth == 1) args["after"] = source.TextAt(cell);
+            var pending = await Propose(source, "insert_paragraphs", args);
+            var operation = pending.Entry.Proposal.Operation as AgentCellParagraphs;
+            Assert(operation is not null && Same(operation.Anchor, anchor.Focus) && operation.Style == style.Name &&
+                pending.Entry.Location.Contains("문단") && pending.Entry.After.Contains("(빈 문단)"),
+                "the approval card identifies the addressed cell paragraph, named style and blank paragraph");
+            var mark = await worker.ReadAgentPreviewAsync(page, pending.Review, pending.Entry, token);
+            var current = await worker.GetDocumentInfoAsync(page.Target, token);
+            Assert(mark.Marks.Length > 0 && current.Target == source.Source && Same(current.Selection!.Focus, oldCaret),
+                "cell preview locates the target without moving the original caret or editing the document");
+            await Apply(pending);
+            var placed = await worker.GetDocumentInfoAsync(page.Target, token);
+            var destination = anchor.Focus with { ScalarOffset = (uint)paragraphs[^1].EnumerateRunes().Count(),
+                CellPath = [..anchor.Focus.CellPath[..^1], anchor.Focus.CellPath[^1] with { Paragraph = anchor.Focus.CellPath[^1].Paragraph + (uint)paragraphs.Length }] };
+            Assert(Same(placed.Selection!.Anchor, destination) && Same(placed.Selection.Focus, destination),
+                "the native caret finishes inside the last new paragraph of the exact cell");
+            VerifySaved(await SavedSection());
+
+            var undo = await worker.UndoAsync(page.Target, token);
+            page = page with { Target = undo.Target };
+            Assert(Same(undo.Outcome.Selection.Anchor, oldCaret) && Same(undo.Outcome.Selection.Focus, oldCaret) &&
+                FormParagraphs(await SavedSection()).SequenceEqual(FormParagraphs(originalXml)),
+                "one undo restores all paragraphs, styles and the previous caret");
+            var redo = await worker.RedoAsync(page.Target, token);
+            page = page with { Target = redo.Target };
+            var saved = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
+            await File.WriteAllBytesAsync(temp, saved.Bytes, token);
+            await worker.CancelSaveAsync(saved);
+            page = await worker.OpenAsync(temp, token, discardChanges: true);
+            VerifySaved(await SavedSection());
+
+            if (depth > 1 && source.CanReadParagraphStyles)
+            {
+                var reopened = await Capture();
+                var inserted = reopened.Targets!.Single(t => t.Range is not null && reopened.TextAt(t) == paragraphs[0]);
+                var beforeRead = await worker.GetDocumentInfoAsync(page.Target, token);
+                var (reader, error, reply) = await Call(reopened, "get_paragraph_styles", new { targetId = inserted.Id });
+                if (error is not null) throw new Exception(error);
+                var styleInfo = JsonSerializer.Deserialize<NativeParagraphStyleCatalog>(
+                    reply.GetProperty("content")[0].GetProperty("text").GetString()!, JsonSerializerOptions.Web)!;
+                var afterRead = await worker.GetDocumentInfoAsync(page.Target, token);
+                Assert(!beforeRead.Editing && !afterRead.Editing && beforeRead.Target == afterRead.Target &&
+                    beforeRead.IsDirty == afterRead.IsDirty && SameSelection(beforeRead.Selection, afterRead.Selection) && reader.Edits.Length == 0 &&
+                    styleInfo.CurrentStyleId == style.Id && styleInfo.Styles.Any(s => s.Name == previousStyle.Name),
+                    "reading the reopened nested paragraph catalog does not start editing, move the caret or change the revision");
+                await Write("apply_style", new { targetId = inserted.Id, style = previousStyle.Name });
+                Assert((await ReadStyle(inserted.Range!)).CurrentStyleId == previousStyle.Id,
+                    "MCP changes an existing nested cell paragraph to another document style");
+                var applied = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = applied.Target };
+                Assert((await ReadStyle(inserted.Range!)).CurrentStyleId == style.Id,
+                    "one undo restores the previous named style");
+
+                var start = inserted.Range!.Anchor with { ScalarOffset = 2 };
+                var selection = new TextSelection(start, start with { ScalarOffset = 3 });
+                await worker.SetSelectionAsync(page.Target, selection, token);
+                string selectedText = (await worker.CopySelectionAsync(page.Target, token)).PlainText;
+                var selected = await worker.ReadAgentSelectionFeaturesAsync(LocalAgentContext.FromSelection(selectedText) with
+                    { Source = page.Target, FontGeneration = page.FontGeneration, SelectedRange = selection }, token);
+                var (selectedReader, readError, _) = await Call(selected, "get_paragraph_styles", new { });
+                var afterSelectionRead = await worker.GetDocumentInfoAsync(page.Target, token);
+                Assert(readError is null && selectedReader.Edits.Length == 0 && afterSelectionRead.Target == selected.Source &&
+                    SameSelection(selection, afterSelectionRead.Selection), "reading a selected cell preserves the exact active range");
+                var selectionArgs = new { position = "after", after = selectedText, paragraphs = new[] { "선택 문단 다음" },
+                    expectedSha256 = selected.ComputeHash() };
+                await MustRefuse(selected, "insert_paragraphs", new { position = "start", paragraphs, expectedSha256 = selected.ComputeHash() });
+                await MustRefuse(selected, "insert_paragraphs", new { position = "after", after = "다른 셀", paragraphs, expectedSha256 = selected.ComputeHash() });
+                var approved = await Propose(selected, "insert_paragraphs", selectionArgs);
+                Assert(approved.Entry.Location.Contains("셀 문단") && approved.Entry.Location.Contains("→") &&
+                    approved.Entry.Proposal.Operation is AgentCellParagraphs, "the selected-range approval shows its nested cell path");
+                var preview = await worker.ReadAgentPreviewAsync(page, approved.Review, approved.Entry, token);
+                var edge = await worker.CaretAsync(page.Target, inserted.Range!.Focus, token);
+                Assert(edge is not null && preview.Cell is not null &&
+                    preview.Marks.Any(m => m.Page == edge.Page && m.Bounds.X == edge.X && m.Bounds.Y == edge.Y && m.Bounds.Width == 2),
+                    "the partial-selection preview marks the end of the entire cell paragraph before approval");
+                await Apply(approved);
+                var first = (await SavedSection()).Root!.Descendants(paragraphName).Single(p => TextOf(p) == paragraphs[0]);
+                Assert(first.ElementsAfterSelf(paragraphName).First() is { } added && TextOf(added) == "선택 문단 다음" &&
+                    (int?)added.Attribute("styleIDRef") == style.Id, "a partial selection inserts after the entire cell paragraph and inherits its named style");
+            }
+
+            void VerifySaved(XDocument doc)
+            {
+                var first = doc.Root!.Descendants(paragraphName).Single(p => TextOf(p) == paragraphs[0]);
+                Assert(first.Ancestors(hp + "tc").Count() == depth && TextOf(first.ElementsBeforeSelf(paragraphName).Last()) == source.TextAt(cell),
+                    "the saved paragraphs follow their original anchor inside the same table depth");
+                var added = new[] { first }.Concat(first.ElementsAfterSelf(paragraphName).Take(paragraphs.Length - 1)).ToArray();
+                Assert(added.Select(TextOf).SequenceEqual(paragraphs) && added.All(p => (int?)p.Attribute("styleIDRef") == style.Id),
+                    "all three real HWPX paragraphs, including the empty paragraph, have the chosen named style");
+                foreach (var p in added) p.Remove();
+                Assert(FormParagraphs(doc).SequenceEqual(FormParagraphs(originalXml)),
+                    "all original form cells, nested tables, paragraph texts and styles keep their order");
+            }
+        }
+
+        async Task<NativeParagraphStyleCatalog> ReadStyle(TextSelection range) =>
+            (await worker.AgentInspectAsync(page.Target, new { kind = "paragraphStyles", position = range.Anchor }, token))
+            .Deserialize<NativeParagraphStyleCatalog>(JsonSerializerOptions.Web)!;
+
+        async Task<XDocument> SavedSection()
         {
             var prepared = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
             try
@@ -223,11 +380,19 @@ internal static partial class LocalAgentSmoke
                 using var bytes = new MemoryStream(prepared.Bytes);
                 using var zip = new ZipArchive(bytes, ZipArchiveMode.Read);
                 using var xml = zip.GetEntry("Contents/section0.xml")!.Open();
-                return XDocument.Load(xml).Descendants().Where(e => e.Name.LocalName == "tc").Select(cell =>
-                    string.Join("\n", cell.Descendants().Where(e => e.Name.LocalName == "t").Select(e => e.Value))).ToArray();
+                return XDocument.Load(xml);
             }
             finally { await worker.CancelSaveAsync(prepared); }
         }
+
+        string TextOf(XElement p) => string.Concat(p.Elements(hp + "run").Elements(hp + "t").Select(t => t.Value));
+
+        IEnumerable<string> FormParagraphs(XDocument doc) => doc.Root!.Descendants()
+            .Where(e => e.Name == paragraphName || e.Name == hp + "tbl" || e.Name == hp + "tc")
+            .Select(e => e.Name == paragraphName ? $"{e.Attribute("styleIDRef")?.Value}|{TextOf(e)}" : e.Name.LocalName);
+
+        async Task<string[]> TableContents() => (await SavedSection()).Descendants(hp + "tc")
+            .Select(cell => string.Join("\n", cell.Descendants(hp + "t").Select(e => e.Value))).ToArray();
 
         async Task<LocalAgentContext> Capture()
         {
@@ -258,7 +423,7 @@ internal static partial class LocalAgentSmoke
 
         async Task<(LocalAgentReview Review, LocalAgentEdit Entry)> Propose(LocalAgentContext context, string name, object arguments)
         {
-            var (review, error) = await Call(context, name, arguments);
+            var (review, error, _) = await Call(context, name, arguments);
             if (error is not null) throw new Exception(name + ": " + error);
             Assert(review.Edits.Length == 1 && review.Edits[0].Status == LocalAgentEditStatus.Pending, "MCP returns a pending proposal before writing");
             return (review, review.Edits[0]);
@@ -266,11 +431,11 @@ internal static partial class LocalAgentSmoke
 
         async Task MustRefuse(LocalAgentContext c, string name, object args)
         {
-            var (review, error) = await Call(c, name, args);
+            var (review, error, _) = await Call(c, name, args);
             Assert(error is not null && review.Edits.Length == 0, name + " rejected invalid input before entering review");
         }
 
-        async Task<(LocalAgentReview, string?)> Call(LocalAgentContext c, string name, object args)
+        async Task<(LocalAgentReview, string?, JsonElement)> Call(LocalAgentContext c, string name, object args)
         {
             var review = new LocalAgentReview(c)
             {
@@ -291,8 +456,11 @@ internal static partial class LocalAgentSmoke
                 "the native MCP advertised " + name);
             var result = replies[^1].GetProperty("result");
             return (review, result.TryGetProperty("isError", out var e) && e.GetBoolean()
-                ? result.GetProperty("content")[0].GetProperty("text").GetString() : null);
+                ? result.GetProperty("content")[0].GetProperty("text").GetString() : null, result);
         }
+
+        static bool SameSelection(TextSelection? a, TextSelection? b) => a is null ? b is null :
+            b is not null && Same(a.Anchor, b.Anchor) && Same(a.Focus, b.Focus);
 
         static bool Same(TextPosition a, TextPosition b) => LocalAgentDocumentTools.SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset;
     }

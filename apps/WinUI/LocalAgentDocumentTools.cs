@@ -26,7 +26,11 @@ internal abstract record LocalAgentOperation(string Label)
 
 internal static partial class LocalAgentDocumentTools
 {
-    private static readonly Dictionary<string, LocalAgentMcpTool> Registered = Build();
+    private static readonly Dictionary<string, LocalAgentMcpTool> Registered;
+
+    // Tool schemas capture fields declared in other parts of this class.
+    static LocalAgentDocumentTools() => Registered = Build();
+
     private static Dictionary<string, LocalAgentMcpTool> Build()
     {
         var tools = new List<LocalAgentMcpTool>();

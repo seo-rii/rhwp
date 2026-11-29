@@ -52,7 +52,8 @@ use super::{
     NativeDocumentSession, NativeFrame, NativeHostError, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS,
 };
 use crate::document_core::native_interaction::{
-    NativeCaretRect, NativeHitTest, NativeSelectionRect, NativeTextPosition, NativeTextSelection,
+    NativeCaretRect, NativeCellPathEntry, NativeHitTest, NativeSelectionRect, NativeTextPosition,
+    NativeTextSelection, NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::renderer::raster_pixels::RasterRegion;
 use crate::serializer::ContentLossReport;
@@ -586,9 +587,7 @@ impl NativeRuntimeCommand {
                 .cell_path
                 .capacity()
                 .checked_add(selection.focus.cell_path.capacity())?
-                .checked_mul(std::mem::size_of::<
-                    crate::document_core::native_interaction::NativeCellPathEntry,
-                >())
+                .checked_mul(std::mem::size_of::<NativeCellPathEntry>())
         };
         let bytes = match self {
             Self::InsertPicture { bytes, .. } | Self::InsertPictureAt { bytes, .. } => {
@@ -610,15 +609,39 @@ impl NativeRuntimeCommand {
                         paragraphs,
                         style,
                         ..
+                    }
+                    | NativeEditCommand::InsertCellParagraphs {
+                        anchor,
+                        paragraphs,
+                        style,
                     },
                 ..
             } => {
-                if !anchor.cell_path.is_empty() || paragraphs.is_empty() || paragraphs.len() > 128 {
+                let cell = matches!(
+                    self,
+                    Self::ExecuteCommand {
+                        command: NativeEditCommand::InsertCellParagraphs { .. },
+                        ..
+                    }
+                );
+                if cell == anchor.cell_path.is_empty()
+                    || anchor.cell_path.len() > NATIVE_CELL_PATH_MAX_DEPTH
+                    || paragraphs.is_empty()
+                    || paragraphs.len() > 128
+                {
                     return Err(NativeRuntimeError::InvalidArgument);
                 }
                 paragraphs
                     .capacity()
                     .checked_mul(std::mem::size_of::<String>())
+                    .and_then(|n| {
+                        n.checked_add(
+                            anchor
+                                .cell_path
+                                .capacity()
+                                .checked_mul(std::mem::size_of::<NativeCellPathEntry>())?,
+                        )
+                    })
                     .and_then(|n| n.checked_add(style.as_ref().map_or(0, String::capacity)))
                     .and_then(|n| {
                         paragraphs
@@ -747,7 +770,8 @@ impl NativeRuntimeCommand {
             Self::AgentInspect {
                 query:
                     super::agent_document::NativeAgentQuery::TableCell { position, .. }
-                    | super::agent_document::NativeAgentQuery::TextLeaf { position },
+                    | super::agent_document::NativeAgentQuery::TextLeaf { position }
+                    | super::agent_document::NativeAgentQuery::ParagraphStyles { position },
                 ..
             }
             | Self::ExecuteCommand {

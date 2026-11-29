@@ -13,12 +13,16 @@ internal sealed partial class NativeWorkerDispatcher
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             bool Has(string name) => HasCapability(report.RootElement, name);
             return (Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
-                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
+                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"),
+                InsertCellParagraphs: Has("insertCellParagraphs"), NestedStyles: Has("nestedCellParagraphStyles"),
+                Styles: Has("agentParagraphStyles"),
+                Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
                 Pictures: Has("insertPictureAt"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
         context = context with { AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
             CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
+            CanInsertCellParagraphs = features.InsertCellParagraphs, CanReadParagraphStyles = features.Styles, NestedCellParagraphStyles = features.NestedStyles,
             CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
         if (features.Inspect)
         {
@@ -39,6 +43,9 @@ internal sealed partial class NativeWorkerDispatcher
     {
         using var report = ReadSuccess(RhwpNative.SessionCapabilities());
         return context with { CanWriteCellParagraphs = HasCapability(report.RootElement, "pasteCellParagraphRange"),
+            CanInsertCellParagraphs = HasCapability(report.RootElement, "insertCellParagraphs"),
+            CanReadParagraphStyles = HasCapability(report.RootElement, "agentParagraphStyles"),
+            NestedCellParagraphStyles = HasCapability(report.RootElement, "nestedCellParagraphStyles"),
             CharacterReliefFormatting = HasCapability(report.RootElement, "characterReliefFormatting") };
     }, cancellation);
     internal Task<bool> SupportsAgentExplicitPasteAsync(CancellationToken token) => AgentCapabilityAsync("pasteTextRange", token);
@@ -62,6 +69,14 @@ internal sealed partial class NativeWorkerDispatcher
         await EnsureAgentEditorAsync(page, new(seed, seed), token);
         return await Dispatch(t => AdoptEditOutcome(page.Target, SubmitEditCommand(page.Target,
             new { command = "insertBodyParagraphs", position, anchor, paragraphs, style }, t)), token);
+    }
+
+    internal async Task<EditResult> InsertAgentCellParagraphsAsync(PageInfo page, TextPosition anchor,
+        string[] paragraphs, string? style, CancellationToken token)
+    {
+        await EnsureAgentEditorAsync(page, new(anchor, anchor), token);
+        return await Dispatch(t => AdoptEditOutcome(page.Target, SubmitEditCommand(page.Target,
+            new { command = "insertCellParagraphs", anchor, paragraphs, style }, t)), token);
     }
 
     internal async Task<EditResult> DeleteAgentParagraphAsync(PageInfo page, TextSelection range, CancellationToken token)

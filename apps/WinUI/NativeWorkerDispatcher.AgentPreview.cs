@@ -54,7 +54,27 @@ internal sealed partial class NativeWorkerDispatcher
                 }
                 catch (NativeRequestException ex) when (ex.Code is "invalidArgument" or "unsupported" or "featureDisabled") { }
             }
-            if (empty && cell is null)
+            if (empty && proposal.Operation is AgentCellParagraphs)
+            {
+                // A selection may end halfway through a cell paragraph. Mark its real insertion
+                // edge in the editor without disclosing the rest of the paragraph to the agent.
+                try
+                {
+                    var edge = a;
+                    if (context.Scope == "selection")
+                    {
+                        var leaf = await AgentInspectAsync(page.Target, new { kind = "textLeaf", position = a }, token).ConfigureAwait(false);
+                        edge = a with { ScalarOffset = leaf.GetProperty("length").GetUInt32() };
+                    }
+                    if (await CaretAsync(page.Target, edge, token).ConfigureAwait(false) is { } at && at.Page < page.PageCount)
+                    {
+                        marks = [new(at.Page, new(at.X, at.Y, 2, at.Height))];
+                        if (at.CellBounds is { } bounds) cell = new(at.Page, bounds);
+                    }
+                }
+                catch (NativeRequestException ex) when (ex.Code is "invalidArgument" or "unsupported" or "featureDisabled") { }
+            }
+            else if (empty && cell is null)
             {
                 var caret = await CaretAsync(page.Target, a, token).ConfigureAwait(false);
                 if (caret is not null && caret.Page < page.PageCount)

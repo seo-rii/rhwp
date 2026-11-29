@@ -18,6 +18,7 @@ public sealed partial class DocumentEditor
     private bool highlightFormattingAvailable;
     private bool typingFormattingAvailable;
     private bool multiParagraphCharacterFormatting;
+    private bool nestedCellParagraphStyles;
     private FontSizeDraft? fontSizeDraft;
 
     private sealed record FontSizeDraft(FormattingContext Context, string OriginalText);
@@ -39,6 +40,7 @@ public sealed partial class DocumentEditor
             highlightFormattingAvailable = formattingInspectionAvailable && capabilities.Highlight;
             typingFormattingAvailable = capabilities.Typing;
             multiParagraphCharacterFormatting = capabilities.MultiParagraphCharacters;
+            nestedCellParagraphStyles = capabilities.NestedCellParagraphStyles;
             characterMetricsAvailable = capabilities.CharacterMetrics;
             textShapeAvailable = capabilities.TextShape;
             if (!closing)
@@ -86,7 +88,7 @@ public sealed partial class DocumentEditor
         TextSelection? characterSelection = null;
         bool canFormatText = DocumentActionsAvailable && TryGetFormattingSelection(!typingFormattingAvailable,
             out _, out characterSelection, allowCharacterRange: true);
-        ParagraphStyleButton.IsEnabled = canAlign && (CurrentCellFormatTarget is not null || selection!.Focus.CellPath.Length <= 1);
+        ParagraphStyleButton.IsEnabled = canAlign && CanUseParagraphStyle(selection!);
         CharacterMetricsMenuItem.IsEnabled = textShapeAvailable ? TextCharacterShapeMenu.IsEnabled : characterMetricsAvailable && canAlign && canFormatText;
         FontLanguageScope.IsEnabled = canFormatText;
         FormattingFontButton.IsEnabled = canFormatText;

@@ -21,6 +21,19 @@ internal static partial class LocalAgentDocumentTools
         Add("search_text", "Search the open document for text, including table cells. Returns addressed ranges with zero-based Unicode scalar offsets.",
             new { query = new { type = "string", minLength = 1, maxLength = 256 }, caseSensitive = new { type = "boolean" }, maxResults = ReadIndex(1, 50) }, ["query"]);
 
+        tools.Add(new("get_paragraph_styles", "Read the current paragraph style ID and existing named styles for an observed paragraph. For nested table cells check read_context.supportsNestedCellParagraphStyles.",
+            new { type = "object", properties = new { targetId = new { type = "string", description = "Editable paragraph id from read_context; omit for the active caret or selected paragraph." } },
+                additionalProperties = false }, c => c.CanPropose && c.CanReadParagraphStyles,
+            Read: async (worker, page, context, args, token) =>
+            {
+                var range = ResolveTextTarget(context, args).Range;
+                if (!SameTextLeaf(range.Anchor, range.Focus))
+                    throw new InvalidDataException("Choose a single paragraph to read its style.");
+                if (range.Anchor.CellPath.Length > 1 && !context.NestedCellParagraphStyles)
+                    throw new NotSupportedException("Update the native library to read paragraph styles in a nested table cell.");
+                return await worker.AgentInspectAsync(page.Target, new { kind = "paragraphStyles", position = range.Anchor }, token);
+            }));
+
         void Add(string name, string description, object properties, string[] required)
         {
             string[] allowed = JsonSerializer.SerializeToElement(properties).EnumerateObject().Select(p => p.Name).ToArray();

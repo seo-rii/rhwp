@@ -10,6 +10,10 @@ internal sealed record LocalAgentDocumentTarget(string Id, PageInfo Page, LocalA
 
 internal static partial class LocalAgentDocumentTools
 {
+    internal static string DescribeCellParagraph(TextPosition position) =>
+        $"{position.Section + 1}구역 · {position.Paragraph + 1}번째 본문 문단 · " +
+        string.Join(" → ", position.CellPath.Select(c => $"{c.Control + 1}번째 개체의 {c.Cell + 1}번째 셀 · {c.Paragraph + 1}번째 셀 문단"));
+
     internal static LocalAgentProposal PrepareAtDocumentMatch(LocalAgentMcpTool tool, LocalAgentContext source, JsonElement args)
     {
         if (source.Scope != "page" || !source.CanSearchDocumentLeaf || tool.Name == "replace_all" ||
@@ -124,7 +128,7 @@ internal static partial class LocalAgentDocumentTools
         private static string Location(PageInfo page, TextPosition position)
         {
             string text = $"{page.Page + 1}쪽 · {position.Section + 1}구역 · {position.Paragraph + 1}번째 문단";
-            return position.CellPath.LastOrDefault() is { } cell ? $"{text} · 표 {cell.Cell + 1}번째 셀 · {cell.Paragraph + 1}번째 셀 문단" : text;
+            return position.CellPath.Length == 0 ? text : $"{page.Page + 1}쪽 · {DescribeCellParagraph(position)}";
         }
     }
 }
