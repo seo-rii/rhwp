@@ -46,8 +46,8 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation);
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
-        bool discardChanges = false) =>
-        Dispatch(token => OpenFile(path, discardChanges, token), cancellation);
+        bool discardChanges = false, DocumentWorkProgress? progress = null) =>
+        Dispatch(token => OpenFile(path, discardChanges, token, progress), cancellation);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
@@ -163,12 +163,15 @@ internal sealed partial class NativeWorkerDispatcher
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 
-    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation)
+    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation, DocumentWorkProgress? progress = null)
     {
         CheckDirty(discardChanges);
-        ulong handle = EnsureWorker();
         string fullPath = Path.GetFullPath(path);
-        byte[] contents = ReadFile(fullPath);
+        byte[] contents;
+        using (var file = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
+            contents = ReadDocumentBytes(file, progress, cancellation);
+        progress?.SetStage("문서 여는 중…");
+        ulong handle = EnsureWorker();
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         using var submitted = Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
@@ -285,15 +288,25 @@ internal sealed partial class NativeWorkerDispatcher
         }
     }
 
-    private static byte[] ReadFile(string path)
+    internal static byte[] ReadDocumentBytes(Stream file, DocumentWorkProgress? progress, CancellationToken cancellation)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        cancellation.ThrowIfCancellationRequested();
         long length = file.Length;
         if (length <= 0 || length > MaxDocumentBytes)
             throw new InvalidDataException("문서 크기는 1바이트부터 128MiB까지 지원합니다.");
 
         byte[] bytes = new byte[(int)length];
-        file.ReadExactly(bytes);
+        int read = 0;
+        progress?.ReportBytes(0, (uint)length);
+        while (read < bytes.Length)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int count = file.Read(bytes, read, Math.Min(256 * 1024, bytes.Length - read));
+            if (count == 0) throw new EndOfStreamException("문서를 읽는 중에 파일이 짧아졌습니다.");
+            read += count;
+            progress?.ReportBytes((uint)read, (uint)length);
+        }
+        cancellation.ThrowIfCancellationRequested();
         if (file.ReadByte() != -1)
             throw new IOException("파일을 읽는 중에 파일 크기가 바뀌었습니다.");
 

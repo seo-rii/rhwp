@@ -48,11 +48,13 @@ public sealed partial class DocumentEditor
                 return false;
 
             RecoveryCandidate selected = candidate;
-            byte[] bytes = await selected.Lease.LoadAsync(selected.Header);
             editorBusy = false;
             RecoveredDocument? recovered = null;
-            return await ChangeDocumentAsync(async token =>
+            return await ChangeDocumentAsync(async (token, progress) =>
             {
+                byte[] bytes = await selected.Lease.LoadAsync(selected.Header);
+                token.ThrowIfCancellationRequested();
+                progress?.SetStage("복구 문서 여는 중…");
                 recovered = await worker.OpenRecoveryAsync(bytes, token);
                 return recovered.Page;
             }, name, resetZoom: true, onCommitted: restoredPage =>
@@ -66,7 +68,7 @@ public sealed partial class DocumentEditor
                     recoverySavedAt = Environment.TickCount64;
                 }
                 return Task.CompletedTask;
-            }, workLabel: "복구 문서 여는 중…");
+            }, workLabel: "복구 파일 읽는 중…");
         }
         catch (Exception error)
         {
