@@ -5286,6 +5286,7 @@ impl DocumentCore {
             if let [new_first, displaced, ..] = &mut paragraphs[..] {
                 new_first.column_type = std::mem::take(&mut displaced.column_type);
                 new_first.raw_break_type = std::mem::take(&mut displaced.raw_break_type);
+                displaced.move_initial_definitions_to(new_first);
             }
         }
 

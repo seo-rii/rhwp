@@ -2,6 +2,9 @@
 """Actual-library clipboard ABI contracts; no OS clipboard or visual assertions."""
 
 import argparse
+import io
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 import sys
 
@@ -176,6 +179,33 @@ def worker_contract(library):
     assert worker.is_finished()
 
 
+def prepended_section_contract(library):
+    with NativeWorker(library) as worker:
+        opened = completed(worker, {"op": "new", "replace": None})["info"]
+        target = {k: opened[k] for k in ("documentId", "revision")}
+        completed(worker, {"op": "beginEdit", "target": target, "selection": selection()})
+        for placement, lines in (("end", ["A", "B"]), ("start", ["서문", "둘째"])):
+            changed = completed(worker, {"op": "executeCommand", "target": target, "command": {
+                "command": "insertBodyParagraphs", "position": placement, "anchor": position(), "paragraphs": lines}})
+            target["revision"] = changed["outcome"]["revision"]
+        assert completed(worker, {"op": "info"})["info"]["pageCount"] == 1
+        for fmt in ("hwpx", "hwp"):
+            saved = completed(worker, {"op": "prepareSave", "target": target, "format": fmt})
+            content = worker.copy_buffer(saved)
+            completed(worker, {"op": "cancelSave", "documentId": target["documentId"], "token": saved["token"]})
+            if fmt == "hwpx":
+                with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                    root = ET.fromstring(archive.read("Contents/section0.xml"))
+                    paras = [p for p in root if p.tag.rsplit("}", 1)[-1] == "p"]
+                    for name in ("secPr", "colPr"):
+                        assert [sum(e.tag.rsplit("}", 1)[-1] == name for e in p.iter()) for p in paras] == [1, 0, 0, 0]
+            with NativeWorker(library) as reader:
+                reloaded = reader.wait(reader.open_bytes(content))["info"]
+                assert reloaded["pageCount"] == 1, (fmt, reloaded)
+                current = {k: reloaded[k] for k in ("documentId", "revision")}
+                snapshot = completed(reader, {"op": "accessibility", "target": current, "request": {"maxNodes": 16}})["snapshot"]
+                assert [p["text"] for p in snapshot["nodes"]] == ["서문", "둘째", "A", "B"], (fmt, snapshot)
+
 def nested_cell_contract(library, verify_save=False):
     fixture = (Path(__file__).resolve().parents[3]
                / "samples/issue5599_oracle/3191107_leave_request_form.hwpx")
@@ -323,5 +353,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     sync_contract(args.library)
     worker_contract(args.library)
+    prepended_section_contract(args.library)
     nested_cell_contract(args.library, verify_save=args.verify_save)
     print('{"ok":true,"contract":"native-clipboard","sync":true,"worker":true,"byteReservation":true,"nestedCellText":true}')
