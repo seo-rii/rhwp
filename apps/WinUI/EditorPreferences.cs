@@ -36,8 +36,6 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public const int MinIdleDelaySeconds = 5;
     public const int MaxIdleDelaySeconds = 600;
 
-    public static readonly EditorPreferences Default = new(EditorTheme.System, LocalAgentProvider.Codex);
-
     public ObjectPropertiesPresentation ObjectProperties { get; init; } = ObjectPropertiesPresentation.Side;
     public const double DefaultSidePanelWidth = 392;
     public const double MinSidePanelWidth = 280;
@@ -45,6 +43,8 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public double SidePanelWidth { get; init; } = DefaultSidePanelWidth;
     public static readonly string[] DefaultQuickActions =
         ["NewButton", "OpenButton", "SaveButton", "UndoButton", "RedoButton", "QuickCut", "QuickCopy", "QuickPaste", "FindToolbarButton"];
+    public static readonly EditorPreferences Default = new(EditorTheme.System, LocalAgentProvider.Codex);
+
     public bool ToolbarCollapsed { get; init; }
     public string[] QuickActions { get; init; } = DefaultQuickActions;
     public bool OpenDocumentsInTabs { get; init; } = true;
