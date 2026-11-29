@@ -9,7 +9,12 @@ internal sealed record DocumentAutomationParagraph(
     string Text,
     bool TextComplete,
     IReadOnlyList<DocumentAutomationCell> CellPath,
-    IReadOnlyList<CaretBounds> PageBounds);
+    IReadOnlyList<CaretBounds> PageBounds)
+{
+    internal TextSelection? Range { get; init; }
+    internal uint? StartPage { get; init; }
+    internal uint? EndPage { get; init; }
+}
 
 internal sealed record DocumentAutomationCell(
     string TableKey,

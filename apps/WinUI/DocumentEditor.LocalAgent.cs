@@ -200,14 +200,14 @@ public sealed partial class DocumentEditor
         return box;
     }
 
-    private async Task ApplyLocalAgentTextAsync(LocalAgentSelection selected, string response)
+    private async Task<bool> ApplyLocalAgentTextAsync(LocalAgentSelection selected, string response)
     {
         CancellationToken token = CancellationToken.None;
         if (HasActiveComposition || page is not PageInfo current || current.Target != selected.Target ||
             !selected.Matches(editorInfo) || !selected.Matches(await worker.GetDocumentInfoAsync(selected.Target, token)))
         {
             StatusText.Text = "선택한 텍스트 또는 문서가 바뀌었습니다. 대체 제안을 적용하지 않았습니다.";
-            return;
+            return false;
         }
 
         EditResult edit = await worker.PasteTextAsync(selected.Target, response, token);
@@ -215,5 +215,6 @@ public sealed partial class DocumentEditor
         await RefreshEditedPageAsync(current, edit);
         await UpdateDirectGeometryAsync(followCaret: true);
         RestorePageEditFocus();
+        return true;
     }
 }
