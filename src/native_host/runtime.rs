@@ -1231,12 +1231,36 @@ struct Request {
     command: NativeRuntimeCommand,
     phase: Arc<AtomicU8>,
     reservation: Arc<ByteReservation>,
+    pdf_progress: Option<NativePdfProgressObserver>,
 }
 struct InFlight {
     render: bool,
     cooperative_cancel: bool,
     phase: Arc<AtomicU8>,
     reservation: Arc<ByteReservation>,
+    pdf_progress: Option<NativePdfProgressObserver>,
+}
+
+/// Latest count of pages replayed into one live PDF. Polling does not consume the completion.
+#[derive(Clone, Default)]
+pub struct NativePdfProgressObserver(Arc<AtomicU64>);
+
+impl NativePdfProgressObserver {
+    /// Returns (completed pages, total pages) once the requested range has been validated.
+    pub fn pages(&self) -> Option<(u32, u32)> {
+        let value = self.0.load(Ordering::Relaxed);
+        let total = (value >> 32) as u32;
+        (total != 0).then_some((value as u32, total))
+    }
+
+    #[cfg(feature = "native-skia")]
+    fn report(&self, completed: u32, total: u32) {
+        // One atomic snapshot keeps the page count and its denominator together.
+        self.0.store(
+            (u64::from(total) << 32) | u64::from(completed),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// A movable host handle; the !Send engine is constructed only inside its worker.
@@ -1331,6 +1355,13 @@ impl NativeRuntime {
         };
         let phase = Arc::new(AtomicU8::new(QUEUED));
         let render = command.is_render();
+        let pdf_progress = (cfg!(feature = "native-skia")
+            && matches!(
+                command,
+                NativeRuntimeCommand::ExportPdf { .. }
+                    | NativeRuntimeCommand::ExportDocumentPdf { .. }
+            ))
+        .then(NativePdfProgressObserver::default);
         let cooperative_cancel = matches!(
             command,
             NativeRuntimeCommand::RenderTiledRegion { .. }
@@ -1342,6 +1373,7 @@ impl NativeRuntime {
             command,
             phase: Arc::clone(&phase),
             reservation: Arc::clone(&reservation),
+            pdf_progress: pdf_progress.clone(),
         };
         let Some(sender) = &self.sender else {
             return Err(reject(NativeRuntimeError::Closed, request.command));
@@ -1355,6 +1387,7 @@ impl NativeRuntime {
                         cooperative_cancel,
                         phase,
                         reservation,
+                        pdf_progress,
                     },
                 );
                 if render {
@@ -1377,6 +1410,10 @@ impl NativeRuntime {
                 request.command,
             )),
         }
+    }
+
+    pub fn pdf_progress(&self, id: NativeRequestId) -> Option<NativePdfProgressObserver> {
+        self.in_flight.get(&id)?.pdf_progress.clone()
     }
 
     pub fn cancel(&self, id: NativeRequestId) -> NativeRuntimeCancelOutcome {
