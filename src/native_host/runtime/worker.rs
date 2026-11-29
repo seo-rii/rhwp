@@ -271,6 +271,22 @@ fn execute(
                 table: session.table_object(target.revision, &position, page)?,
             })
         }
+        C::TextShape {
+            target,
+            selection,
+            cell_block,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let (values, editable) =
+                doc.editor()?
+                    .text_shape(target.revision, &selection, cell_block)?;
+            Ok(O::TextShape {
+                target,
+                values,
+                editable,
+            })
+        }
         C::TableCellAppearance {
             target,
             selection,
@@ -891,6 +907,7 @@ pub(super) fn worker_loop(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::TextShape { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
         );
         let mut result = if request
@@ -934,6 +951,7 @@ pub(super) fn worker_loop(
                 accessibility_retained_bytes(snapshot)
             }
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::TextShape { values, .. }) => values.retained_bytes(),
             Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
                 appearance.retained_bytes()
             }

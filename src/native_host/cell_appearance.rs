@@ -80,17 +80,17 @@ fn invalid(message: impl Into<String>) -> NativeHostError {
     NativeHostError::InvalidArgument(message.into())
 }
 
-struct CellBlock<'a> {
+pub(super) struct CellBlock<'a> {
     table: &'a Table,
     range: CellRange,
-    editable: bool,
+    pub(super) editable: bool,
     section: usize,
     paragraph: usize,
     path: Vec<(usize, usize, usize)>,
 }
 
 impl<'a> CellBlock<'a> {
-    fn resolve(
+    pub(super) fn resolve(
         core: &'a DocumentCore,
         selection: &NativeTextSelection,
         all: bool,
@@ -139,7 +139,7 @@ impl<'a> CellBlock<'a> {
         })
     }
 
-    fn cells(&self) -> impl Iterator<Item = (usize, &Cell)> {
+    pub(super) fn cells(&self) -> impl Iterator<Item = (usize, &Cell)> {
         self.table
             .cells
             .iter()
@@ -442,7 +442,7 @@ fn edge_mask(cell: &Cell, range: CellRange, scope: NativeCellBorderScope) -> [bo
     }
 }
 
-fn with_batch(
+pub(super) fn with_batch(
     core: &mut DocumentCore,
     edit: impl FnOnce(&mut DocumentCore) -> Result<(), NativeHostError>,
 ) -> Result<(), NativeHostError> {

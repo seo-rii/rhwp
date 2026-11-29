@@ -196,6 +196,12 @@ pub enum NativeRuntimeCommand {
         page: u32,
         address: NativePictureObjectAddress,
     },
+    TextShape {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+    },
     SelectionFormatting {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -524,7 +530,25 @@ impl NativeRuntimeCommand {
                 ..
             }
             | Self::ParagraphStyles { selection, .. } => selection_bytes(selection),
-            Self::TableCellAppearance { selection, .. } => selection_bytes(selection),
+            Self::TextShape { selection, .. } | Self::TableCellAppearance { selection, .. } => {
+                selection_bytes(selection)
+            }
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTextShape {
+                        selection,
+                        paragraph,
+                        character,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection)
+                .and_then(|n| {
+                    n.checked_add(super::commands::cell_appearance::property_bytes(paragraph))
+                })
+                .and_then(|n| {
+                    n.checked_add(super::commands::cell_appearance::property_bytes(character))
+                }),
             Self::ExecuteCommand {
                 command:
                     NativeEditCommand::FormatTableCells {
@@ -753,6 +777,11 @@ pub enum NativeRuntimeOutput {
         page: u32,
         table: NativeTableObject,
     },
+    TextShape {
+        target: NativeRuntimeTarget,
+        values: super::commands::text_shape::NativeTextShape,
+        editable: bool,
+    },
     TableCellAppearance {
         target: NativeRuntimeTarget,
         appearance: super::commands::NativeTableCellAppearance,
@@ -862,6 +891,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::PageSetup { .. } => "PageSetup",
             Self::HeaderFooter { .. } => "HeaderFooter",
             Self::TableObject { .. } => "TableObject",
+            Self::TextShape { .. } => "TextShape",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",
             Self::PictureObject { .. } => "PictureObject",

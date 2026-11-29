@@ -219,6 +219,12 @@ enum Request {
         position: NativeTextPosition,
         page: u32,
     },
+    TextShape {
+        expected_revision: u64,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+    },
     TableCellAppearance {
         expected_revision: u64,
         selection: NativeTextSelection,
@@ -700,6 +706,13 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"tableObject","target":target,
                     "fontGeneration":font_generation,"page":page,"table":table})
             }
+            NativeRuntimeOutput::TextShape {
+                target,
+                values,
+                editable,
+            } => {
+                json!({"ok":true,"kind":"textShape","target":target,"values":values,"editable":editable})
+            }
             NativeRuntimeOutput::TableCellAppearance { target, appearance } => {
                 json!({"ok":true,"kind":"tableCellAppearance","target":target,"appearance":appearance})
             }
@@ -1002,6 +1015,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["textShapeFormatting"] = true.into();
         capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
@@ -1126,6 +1140,10 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let table=session.table_object(expected_revision,&position,page)?;
                     Ok(json!({"ok":true,"kind":"tableObject","revision":expected_revision,
                         "fontGeneration":session.font_generation(),"page":page,"table":table}))
+                },
+                Request::TextShape { expected_revision, selection, cell_block } => {
+                    let (values, editable) = record.editor_mut()?.text_shape(expected_revision, &selection, cell_block)?;
+                    Ok(json!({"ok":true,"kind":"textShape","revision":expected_revision,"values":values,"editable":editable}))
                 },
                 Request::TableCellAppearance { expected_revision, selection, all } => {
                     let appearance = session.table_cell_appearance(expected_revision, &selection, all)?;

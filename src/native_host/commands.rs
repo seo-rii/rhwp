@@ -34,6 +34,8 @@ use super::NativeHostError;
 
 #[path = "cell_appearance.rs"]
 pub(super) mod cell_appearance;
+#[path = "text_shape.rs"]
+pub(crate) mod text_shape;
 pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
@@ -211,10 +213,17 @@ pub struct NativeCharacterFormatting {
     pub metric_slots: Option<[CharacterMetricChanges; 7]>,
     pub text_color: Option<String>,
     pub shade_color: Option<String>,
+    /// Sparse dialog effects kept with the current typing/IME state.
+    #[serde(skip)]
+    pub(crate) effects: serde_json::Map<String, serde_json::Value>,
 }
 
 impl NativeCharacterFormatting {
     fn merge(&mut self, newer: Self) {
+        if newer.underline.is_some() {
+            self.effects.remove("underlineType");
+        }
+        text_shape::overlay(&mut self.effects, &newer.effects);
         self.bold = newer.bold.or(self.bold);
         self.italic = newer.italic.or(self.italic);
         self.underline = newer.underline.or(self.underline);
@@ -374,6 +383,15 @@ pub enum NativeEditCommand {
     /// Format selected text in one plain paragraph, or set the next typing
     /// format at a caret. Font size is in HWPUNIT (100 units per point).
     FormatCharacters(NativeCharacterFormatting),
+    FormatTextShape {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        cell_block: bool,
+        #[serde(default)]
+        paragraph: serde_json::Map<String, serde_json::Value>,
+        #[serde(default)]
+        character: serde_json::Map<String, serde_json::Value>,
+    },
     /// Align the paragraph that owns the selection. A collapsed caret is valid.
     SetParagraphAlignment {
         alignment: NativeParagraphAlignment,
@@ -546,6 +564,18 @@ impl NativeEditor {
                     self.join_previous_cell_paragraph(expected_revision)?
                 }
             }
+            NativeEditCommand::FormatTextShape {
+                selection,
+                cell_block,
+                paragraph,
+                character,
+            } => self.format_text_shape(
+                expected_revision,
+                selection,
+                cell_block,
+                paragraph,
+                character,
+            )?,
             NativeEditCommand::FormatCharacters(formatting) => {
                 self.format_characters(expected_revision, formatting)?
             }
@@ -1437,7 +1467,7 @@ fn changes_character_runs(
                     })
                 });
     }
-    Ok(changes_style)
+    Ok(changes_style || !formatting.effects.is_empty())
 }
 
 fn normalize_font_name(name: &mut String) -> Result<(), NativeHostError> {
@@ -1459,6 +1489,9 @@ fn apply_character_runs(
     range: Range<usize>,
     formatting: &NativeCharacterFormatting,
 ) -> Result<(), NativeHostError> {
+    if !formatting.effects.is_empty() {
+        return text_shape::apply_typing_effects(core, position, range, formatting);
+    }
     let properties = serde_json::to_string(formatting).map_err(|error| {
         NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
     })?;
