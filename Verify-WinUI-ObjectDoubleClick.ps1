@@ -271,11 +271,16 @@ function Find-VisibleFormField($pane, $clip, [string[]] $ids) {
 
 function Save-PropertyScreenshot([string] $label) {
     try {
-        $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-        $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+        $app.Refresh()
+        $hostWindow = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+        $rect = $hostWindow.Current.BoundingRectangle
+        $screen = [System.Windows.Forms.Screen]::FromHandle($app.MainWindowHandle).Bounds
+        $clip = [System.Windows.Rect]::Intersect($rect, [System.Windows.Rect]::new($screen.X,$screen.Y,$screen.Width,$screen.Height))
+        if ($clip.IsEmpty -or $clip.Width -lt 1 -or $clip.Height -lt 1) { throw 'No visible editor bounds.' }
+        $bitmap = [System.Drawing.Bitmap]::new([int]$clip.Width, [int]$clip.Height)
         try {
             $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-            try { $graphics.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bounds.Size) }
+            try { $graphics.CopyFromScreen([int]$clip.X, [int]$clip.Y, 0, 0, $bitmap.Size) }
             finally { $graphics.Dispose() }
             $path = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), "$label.png")
             $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -307,7 +312,7 @@ function Test-PhysicalFormField($field, $clip) {
     return $false
 }
 
-function Measure-ObjectPaneBody($pane, [string[]] $lowerIds) {
+function Measure-ObjectPaneBody($pane, [string[]] $lowerIds, [string] $frameName) {
     $scroll = Find-RhwpId $pane 'ObjectPropertiesScroll'
     $header = Find-RhwpId $pane 'ObjectPropertiesPopOut'
     $close = Find-RhwpId $pane 'PropertyClose'
@@ -340,7 +345,10 @@ function Measure-ObjectPaneBody($pane, [string[]] $lowerIds) {
     }
     $measurement.lowerField = $lower.id
     $measurement.footerRemainedFixed = $true
+    Save-PropertyScreenshot "$frameName-bottom"
     if ($canScroll) { $null = Move-FormToEdge $pattern $visible $false }
+    Start-Sleep -Milliseconds 300
+    Save-PropertyScreenshot $frameName
     return $measurement
 }
 
@@ -516,8 +524,7 @@ try {
     Select-ObjectWithDoubleClick $border '표 속성' $tableStatus
     $pane = Wait-ObjectPane '표 속성' $tableControls
     $result.defaultPresentation = 'side'
-    Save-PropertyScreenshot 'table-properties'
-    try { $result.tableBody = Measure-ObjectPaneBody $pane @('TableObjectOuterBottom', 'TableObjectOuterTop') }
+    try { $result.tableBody = Measure-ObjectPaneBody $pane @('TableObjectOuterBottom', 'TableObjectOuterTop') 'table-properties' }
     catch {
         $result.formErrors['table'] = $_.Exception.Message
         Save-PropertyScreenshot 'table-measurement'
@@ -572,8 +579,7 @@ try {
     $result.pictureAfterRestart = 'window'
     Invoke-ObjectPropertyControl $popup 'ObjectPropertiesDock'
     $pane = Wait-ObjectPane '그림 속성' $pictureControls
-    Save-PropertyScreenshot 'picture-properties'
-    try { $result.pictureBody = Measure-ObjectPaneBody $pane @('PictureCaptionText', 'PicturePlacement', 'PictureKeepAspect') }
+    try { $result.pictureBody = Measure-ObjectPaneBody $pane @('PictureCaptionText', 'PicturePlacement', 'PictureKeepAspect') 'picture-properties' }
     catch {
         $result.formErrors['picture'] = $_.Exception.Message
         Save-PropertyScreenshot 'picture-measurement'

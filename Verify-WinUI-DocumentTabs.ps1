@@ -13,7 +13,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'RhwpShellFileDrop.cs') `
     -ReferencedAssemblies @('System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll')
 
-Add-Type -ReferencedAssemblies 'System.Drawing.dll' -TypeDefinition @'
+Add-Type -ReferencedAssemblies @('System.dll','System.Drawing.dll') -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
@@ -59,6 +59,57 @@ public static class RhwpTabProbeWindow
         GetClassNameW(hwnd, kind, kind.Capacity);
         return String.Format("{0} owner={1} visible={2} class={3} title={4}",
             hwnd.ToInt64(), GetWindow(hwnd,4).ToInt64(), IsWindowVisible(hwnd), kind, title);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public UIntPtr ExtraInfo;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input { public uint Type; public MouseInput Mouse; }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, ref Input packet, int size);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    private static void MoveTo(int x, int y)
+    {
+        if (!SetCursorPos(x,y)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    private static void LeftButton(uint flags)
+    {
+        var packet = new Input { Mouse = new MouseInput { Flags = flags } };
+        if (SendInput(1, ref packet, Marshal.SizeOf(typeof(Input))) != 1)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    private static void MoveBetween(int x1, int y1, int x2, int y2, int steps)
+    {
+        for (int i = 1; i <= steps; i++) {
+            MoveTo(x1+(x2-x1)*i/steps, y1+(y2-y1)*i/steps);
+            System.Threading.Thread.Sleep(20);
+        }
+    }
+    public static void DragAcrossTabStrips(int x, int y, int endX, int endY)
+    {
+        // A multi-tab strip first tears out the document. The move-size loop then
+        // detects the destination when the still-held pointer enters its tab strip.
+        int below = Math.Max(y, endY) + 70;
+        MoveTo(x,y);
+        LeftButton(2);
+        try {
+            System.Threading.Thread.Sleep(80);
+            MoveBetween(x,y,x,below,10);
+            MoveBetween(x,below,endX,below,20);
+            MoveBetween(endX,below,endX,endY,12);
+            for (int i=0; i<6; i++) {
+                MoveTo(endX+(i%2==0?2:0),endY);
+                System.Threading.Thread.Sleep(40);
+            }
+        } finally { LeftButton(4); }
     }
 
     public static IntPtr RootAt(int x, int y)
@@ -147,7 +198,7 @@ function Position-EditorWindow($window, [double] $x, [double] $y, [double] $widt
     Start-Sleep -Milliseconds 200
 }
 
-function Drag-DocumentTab($tab, [int] $endX, [int] $endY, [IntPtr] $source = [IntPtr]::Zero, [IntPtr] $destination = [IntPtr]::Zero) {
+function Drag-DocumentTab($tab, [int] $endX, [int] $endY, [IntPtr] $source = [IntPtr]::Zero, [IntPtr] $destination = [IntPtr]::Zero, [switch] $CrossTabStrips) {
     $bounds = $tab.Current.BoundingRectangle
     $x = [int]($bounds.Left + [Math]::Min($bounds.Width / 3, 35))
     $y = [int]($bounds.Top + $bounds.Height / 2)
@@ -157,7 +208,13 @@ function Drag-DocumentTab($tab, [int] $endX, [int] $endY, [IntPtr] $source = [In
     if ($destination -ne [IntPtr]::Zero -and [RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $destination) {
         throw "The drop point at ($endX,$endY) is covered by another window; expected $destination."
     }
-    [RhwpAcceptanceInput]::Drag($x, $y, $app.Id, $endX - $x, $endY - $y)
+    if ($CrossTabStrips) {
+        $result.dragTargets += [ordered]@{source=$source.ToInt64(); destination=$destination.ToInt64();
+            start=@($x,$y); landing=@($endX,$endY); sourceTab=$bounds.ToString()}
+        [RhwpTabProbeWindow]::DragAcrossTabStrips($x,$y,$endX,$endY)
+    } else {
+        [RhwpAcceptanceInput]::Drag($x, $y, $app.Id, $endX - $x, $endY - $y)
+    }
 }
 
 function Send-LaunchProbe([uint32] $primaryPid, [Guid] $receipt, [switch]$DropAcknowledgement) {
@@ -329,6 +386,7 @@ $original = if (Test-Path -LiteralPath $settingsPath) { [IO.File]::ReadAllBytes(
 $result = [ordered]@{
     status = 'failed'
     historyAttempts = @()
+    dragTargets = @()
     scenario = $Scenario
     executableSha256 = (Get-FileHash -LiteralPath $exe).Hash
 }
@@ -562,7 +620,7 @@ try {
         [void][RhwpAcceptanceInput]::SetForegroundWindow([IntPtr]$fromHandle)
         Start-Sleep -Milliseconds 200
         $targetBounds = $toTabs[0].Current.BoundingRectangle
-        Drag-DocumentTab $mover ([int]($targetBounds.Left + $targetBounds.Width * .5)) ([int]($targetBounds.Top + $targetBounds.Height / 2)) -source $fromHandle -destination $toHandle
+        Drag-DocumentTab $mover ([int]($targetBounds.Left + $targetBounds.Width * .5)) ([int]($targetBounds.Top + $targetBounds.Height / 2)) -source $fromHandle -destination $toHandle -CrossTabStrips
         $windows = @(Wait-DocumentWindows "transfer $move between independently launched windows" {
             param($windows)
             $src = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $fromHandle })[0]
