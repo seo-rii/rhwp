@@ -18,7 +18,7 @@ internal static class ExplorerPreviewWindows
     internal static ExplorerPreviewState Read()
     {
         using var registry = new ExplorerRegistry();
-        return ExplorerPreviewRegistration.Inspect(registry, DirectoryPath, IsCurrent, ShellUsesRhwp);
+        return ExplorerPreviewRegistration.Inspect(registry, DirectoryPath, IsCurrent, () => QueryAssociations(registry));
 
         static bool IsCurrent(string path)
         {
@@ -51,7 +51,18 @@ internal static class ExplorerPreviewWindows
                 ExplorerPreviewRegistration.Configure(registry, DirectoryPath, server);
                 registry.Commit();
             }
-            SHChangeNotify(0x08000000 /* SHCNE_ASSOCCHANGED */, 0x1000 /* SHCNF_FLUSH */, 0, 0);
+            NotifyShell();
+            if (enabled)
+            {
+                // Shell queries see committed registry values. The first receipt can already undo
+                // the whole base registration if the app exits before this supplementary transaction.
+                using var snapshot = new ExplorerRegistry();
+                var associations = QueryAssociations(snapshot);
+                using var supplement = new ExplorerRegistry(writable: true);
+                ExplorerPreviewRegistration.ConfigureEffective(supplement, associations);
+                supplement.Commit();
+                NotifyShell();
+            }
         }
         finally
         {
@@ -97,19 +108,197 @@ internal static class ExplorerPreviewWindows
         finally { NativeLibrary.Free(module); }
     }
 
-    private static bool ShellUsesRhwp(string extension)
+    private static void NotifyShell() => SHChangeNotify(0x08000000 /* SHCNE_ASSOCCHANGED */, 0x1000 /* SHCNF_FLUSH */, 0, 0);
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem
     {
-        var result = new StringBuilder(64);
-        uint count = (uint)result.Capacity;
-        return AssocQueryStringW(0, 16 /* ASSOCSTR_SHELLEXTENSION */, extension,
-            ExplorerPreviewRegistration.InterfaceId, result, ref count) == 0 &&
-            string.Equals(result.ToString(), ExplorerPreviewRegistration.ClassId, StringComparison.OrdinalIgnoreCase);
+        void BindToHandler(nint context, in Guid kind, in Guid iid, [MarshalAs(UnmanagedType.Interface)] out IQueryAssociations associations);
     }
 
+    [ComImport, Guid("C46CA590-3C3F-11D2-BEE6-0000F805CA57"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IQueryAssociations
+    {
+        [PreserveSig] int Init(uint flags, [MarshalAs(UnmanagedType.LPWStr)] string name, nint key, nint window);
+        [PreserveSig] int GetString(uint flags, uint type, [MarshalAs(UnmanagedType.LPWStr)] string? extra,
+            [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder output, ref uint length);
+    }
+
+    [ComImport, Guid("4E530B0A-E611-4C77-A3AC-9031D022281B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IApplicationAssociationRegistration
+    {
+        [PreserveSig] int QueryCurrentDefault([MarshalAs(UnmanagedType.LPWStr)] string extension, int type, int level,
+            [MarshalAs(UnmanagedType.LPWStr)] out string? progId);
+    }
+
+    private static string? ReadString(RegistryKey? key, string name = "") =>
+        key?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+
+    private static string? EffectiveProgId(string extension)
+    {
+        var output = new StringBuilder(256);
+        uint length = (uint)output.Capacity;
+        return AssocQueryStringW(0, 20 /* ASSOCSTR_PROGID */, extension, null, output, ref length) == 0 ?
+            output.ToString() : null;
+    }
+
+    private static List<PreviewAssociation> QueryAssociations(IPreviewRegistry registry)
+    {
+        int hr = CoInitializeEx(0, 0 /* COINIT_MULTITHREADED */);
+        if (hr < 0 && hr != unchecked((int)0x80010106) /* already STA */) Marshal.ThrowExceptionForHR(hr);
+        try { return FileAssociations(registry); }
+        finally { if (hr >= 0) CoUninitialize(); }
+    }
+
+    private static List<PreviewAssociation> FileAssociations(IPreviewRegistry registry)
+    {
+        // Ask for the actual file-system item's ordered association array. A lookup on just
+        // ".hwp" can see a different slot from Explorer when the default application has a ProgID.
+        using var classes = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64);
+        var result = new List<PreviewAssociation>(2);
+        var directory = Directory.CreateTempSubdirectory("rhwp-preview-associations-");
+        try
+        {
+            foreach (string extension in ExplorerPreviewRegistration.Extensions)
+            {
+                string file = Path.Combine(directory.FullName, "document" + extension);
+                using (File.Create(file)) { }
+                SHCreateItemFromParsingName(file, 0, typeof(IShellItem).GUID, out var item);
+                string? handler, progId;
+                try
+                {
+                    item.BindToHandler(0, new Guid("BEA9EF17-82F1-4F60-9284-4F8DB75C3BE9"), typeof(IQueryAssociations).GUID, out var array);
+                    try
+                    {
+                        string? Get(uint field, string? extra = null)
+                        {
+                            var output = new StringBuilder(256);
+                            uint length = (uint)output.Capacity;
+                            return array.GetString(0, field, extra, output, ref length) == 0 ? output.ToString() : null;
+                        }
+                        handler = Get(16 /* ASSOCSTR_SHELLEXTENSION */, ExplorerPreviewRegistration.InterfaceId);
+                        progId = Get(20 /* ASSOCSTR_PROGID */) ?? EffectiveProgId(extension);
+                        if (string.IsNullOrEmpty(progId))
+                        {
+                            var regType = Type.GetTypeFromCLSID(new Guid("591209C7-767B-42B2-9FBA-44EE4615F2C7"), true)!;
+                            var registration = (IApplicationAssociationRegistration)Activator.CreateInstance(regType)!;
+                            try { if (registration.QueryCurrentDefault(extension, 0 /* AT_FILEEXTENSION */, 1 /* AL_EFFECTIVE */, out progId) != 0) progId = null; }
+                            finally { Marshal.ReleaseComObject(registration); }
+                        }
+                    }
+                    finally { Marshal.ReleaseComObject(array); }
+                }
+                finally { Marshal.ReleaseComObject(item); }
+                bool safe = ExplorerPreviewRegistration.SafeProgId(progId);
+                // A version-independent ProgID can refer to the provider through CurVer. Generic
+                // application classes may also be read to explain a limit, but are never modified.
+                string? preview = null;
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (string? id = progId; id is { Length: > 0 and <= 255 } && !id.StartsWith('\\') &&
+                    !id.Contains("..", StringComparison.Ordinal) && visited.Add(id);)
+                {
+                    using var slot = classes.OpenSubKey(id + @"\shellex\" + ExplorerPreviewRegistration.InterfaceId);
+                    if (slot?.GetValue("") is string provider && string.Equals(provider, handler, StringComparison.OrdinalIgnoreCase))
+                    {
+                        progId = id;
+                        safe &= ExplorerPreviewRegistration.SafeProgId(id);
+                        preview = provider;
+                        break;
+                    }
+                    using var version = classes.OpenSubKey(id + @"\CurVer");
+                    id = ReadString(version);
+                }
+                result.Add(new(extension, handler, progId, preview, safe));
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+
+        // Ordinary document opens never enter here. Check the registered universe only for a
+        // ProgID that actually supplies the current preview and that we might need to override.
+        var candidates = result.Where(a => a.Dedicated && a.ProgIdHandler is not null &&
+            string.Equals(a.ProgIdHandler, a.Handler, StringComparison.OrdinalIgnoreCase) &&
+            (!string.Equals(a.Handler, ExplorerPreviewRegistration.ClassId, StringComparison.OrdinalIgnoreCase) ||
+                ExplorerPreviewRegistration.HasProgIdBackup(registry, a.ProgId!)))
+            .Select(a => a.ProgId!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (candidates.Count != 0)
+        {
+            var exclusive = ExclusiveProgIds(candidates, classes);
+            for (int i = 0; i < result.Count; i++)
+                if (candidates.Contains(result[i].ProgId!)) result[i] = result[i] with { Dedicated = exclusive.Contains(result[i].ProgId!) };
+        }
+        return result;
+    }
+
+    // A ProgID can also be offered as a non-default handler for another extension. Include
+    // HKCU and HKLM defaults, OpenWithProgids, active file choices and app capability mappings.
+    private static HashSet<string> ExclusiveProgIds(HashSet<string> candidates, RegistryKey classes)
+    {
+        try
+        {
+            using var user = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var userClasses = user.OpenSubKey(@"Software\Classes");
+            using var machineClasses = machine.OpenSubKey(@"Software\Classes");
+            using var userExt = user.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts");
+            var roots = new[] { userClasses, machineClasses, userExt };
+            IEnumerable<(string, string?)> Registrations()
+            {
+                var extensions = roots.SelectMany(key => key?.GetSubKeyNames() ?? []).Where(k => k.StartsWith('.'))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Except(ExplorerPreviewRegistration.Extensions, StringComparer.OrdinalIgnoreCase);
+                foreach (string extension in extensions)
+                {
+                    yield return (extension, EffectiveProgId(extension));
+                    foreach (var root in roots)
+                    {
+                        using var ext = root?.OpenSubKey(extension);
+                        yield return (extension, ReadString(ext));
+                        yield return (extension, ReadString(ext, "PerceivedType"));
+                        using var available = ext?.OpenSubKey("OpenWithProgids");
+                        foreach (string id in available?.GetValueNames() ?? []) yield return (extension, id);
+                        if (ReferenceEquals(root, userExt))
+                        {
+                            using var choice = ext?.OpenSubKey("UserChoice");
+                            yield return (extension, ReadString(choice, "ProgId"));
+                        }
+                    }
+                }
+                using var user32 = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry32);
+                using var machine32 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32);
+                foreach (var root in new[] { user, machine, user32, machine32 })
+                {
+                    using var registered = root.OpenSubKey(@"Software\RegisteredApplications");
+                    foreach (string name in registered?.GetValueNames() ?? [])
+                    {
+                        if (ReadString(registered, name) is not { Length: > 0 } path) continue;
+                        using var formats = root.OpenSubKey(path + @"\FileAssociations");
+                        foreach (string extension in formats?.GetValueNames() ?? [])
+                            if (extension.StartsWith('.')) yield return (extension, ReadString(formats, extension));
+                    }
+                }
+            }
+            return ExplorerPreviewRegistration.ExclusiveProgIds(candidates, Registrations(), id =>
+            {
+                using var curVer = classes.OpenSubKey(id + @"\CurVer");
+                return ReadString(curVer);
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // If an association cannot be inspected, do not claim this ProgID is exclusive.
+            return [];
+        }
+    }
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int CoInitializeEx(nint reserved, uint mode);
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern void CoUninitialize();
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, PreserveSig = false)]
+    private static extern void SHCreateItemFromParsingName(string file, nint context, in Guid iid, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern uint GetModuleFileNameW(nint module, StringBuilder path, uint count);
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern int AssocQueryStringW(uint flags, uint type, string extension, string extra,
+    private static extern int AssocQueryStringW(uint flags, uint type, string extension, string? extra,
         StringBuilder output, ref uint length);
     [DllImport("shell32.dll", ExactSpelling = true)]
     private static extern void SHChangeNotify(int change, uint flags, nint first, nint second);
