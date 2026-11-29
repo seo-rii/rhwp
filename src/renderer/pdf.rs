@@ -827,6 +827,9 @@ mod direct_pdf_validation {
         decode: bool,
     ) -> Result<(), Failure> {
         let format = match crate::renderer::image_resolver::detect_image_mime_type(data) {
+            // Embedded SVG uses the bounded SVG document decoder during strict Skia replay.
+            // Only bitmap formats go through the image crate's decoder here.
+            "image/svg+xml" => return Ok(()),
             "image/png" => image::ImageFormat::Png,
             "image/jpeg" => image::ImageFormat::Jpeg,
             "image/gif" => image::ImageFormat::Gif,

@@ -8,7 +8,7 @@ param(
     [switch]$RequirePdfProgress
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing
 $ae = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
@@ -31,6 +31,16 @@ function Find-Visible($window,[string]$id) {
     }
 }
 
+function Read-PixelLine([int]$x,[int]$y,[int]$width) {
+    $bitmap=[Drawing.Bitmap]::new($width,1)
+    $graphics=[Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($x,$y,0,0,$bitmap.Size)
+        return ,@(for ($i=0; $i -lt $width; $i+=4) { $bitmap.GetPixel($i,0).ToArgb() })
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+$paintSamples=[Collections.Generic.List[object]]::new()
+
 function Read-Status {
     $app.Refresh()
     if ($app.HasExited) { throw "Editor exited with code $($app.ExitCode)." }
@@ -49,6 +59,14 @@ function Read-Status {
         }
         if ($bar) {
             if ($bar.Current.ControlType -ne [System.Windows.Automation.ControlType]::ProgressBar) { throw 'Visible indicator is not a native UI Automation progress bar.' }
+            if ($Scenario -eq 'Open' -and $paintSamples.Count -lt 8) {
+                $bounds=$bar.Current.BoundingRectangle
+                $x=[int]($bounds.Left+12); $y=[int]($bounds.Top+$bounds.Height/2)
+                $width=[int]$bounds.Width-24
+                if ($bounds.Height -ge 4 -and $width -ge 64) {
+                    $paintSamples.Add(@{x=$x; y=$y; width=$width; pixels=(Read-PixelLine $x $y $width)})
+                }
+            }
             $pattern=$null
             if ($bar.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern,[ref]$pattern)) {
                 $value=$pattern.Current
@@ -81,7 +99,7 @@ function Open-Document([string]$path) {
 }
 
 function Record-Progress($state) {
-    if ($state.bar -and $state.label -and $state.work -in @('문서 여는 중…','첫 쪽 표시 중…')) {
+    if ($state.bar -and $state.label -and $state.work -match '^(파일 읽는 중…|문서 여는 중…|첫 쪽 표시 중…)') {
         if ($receipt.stages.label -notcontains $state.work) {
             $receipt.stages += [ordered]@{label=$state.work; observedMs=$clock.ElapsedMilliseconds}
         }
@@ -285,6 +303,17 @@ try {
         $pageCount=[int]([regex]::Match($ready.pages,'/\s*(\d+)').Groups[1].Value)
         Test-PdfExport $pageCount
     } else {
+        $maxChanged=0
+        foreach ($sample in $paintSamples) {
+            $idle=Read-PixelLine $sample.x $sample.y $sample.width
+            $changed=0
+            for ($i=0; $i -lt $idle.Length; $i++) {
+                if ($sample.pixels[$i] -ne $idle[$i]) { $changed++ }
+            }
+            $maxChanged=[Math]::Max($maxChanged,$changed)
+        }
+        $receipt.changedTrackSamples=$maxChanged
+        if ($maxChanged -lt 12) { throw "The progress bar had accessible bounds but its track was not painted on screen ($maxChanged samples)." }
         # A bad HWPX exercises the normal worker failure and restores the initial report.
         [IO.File]::WriteAllBytes($invalid,[Text.Encoding]::ASCII.GetBytes('Not a ZIP or HWP document.'))
         Open-Document $invalid

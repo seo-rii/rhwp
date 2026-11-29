@@ -1,3 +1,4 @@
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Windows.Foundation;
@@ -6,6 +7,23 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentCanvas : Canvas
 {
+    private InputSystemCursor? columnResizeCursor;
+    private InputSystemCursor? rowResizeCursor;
+
+    private string? tableCursorAxis;
+    private InputCursor? normalPageCursor;
+
+    internal void SetTableResizeCursor(string? axis)
+    {
+        if (axis == tableCursorAxis) return;
+        if (tableCursorAxis is null) normalPageCursor ??= ProtectedCursor ?? InputSystemCursor.Create(InputSystemCursorShape.Arrow);
+        tableCursorAxis = axis;
+        if (axis is null) ProtectedCursor = normalPageCursor;
+        else ProtectedCursor = axis == "column"
+            ? columnResizeCursor ??= InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast)
+            : rowResizeCursor ??= InputSystemCursor.Create(InputSystemCursorShape.SizeNorthSouth);
+    }
+
     internal DocumentAutomationSnapshot? AutomationDocument { get; private set; }
     internal bool AutomationActive { get; private set; }
     internal event Action? AutomationStarted;

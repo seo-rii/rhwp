@@ -11,7 +11,7 @@ public sealed partial class DocumentEditor
     private DocumentWorkStatus? displayedWork;
     private DispatcherQueueTimer? workTimer;
 
-    private DocumentWorkProgress BeginStatusProgress(string label)
+    private DocumentWorkProgress BeginStatusProgress(string label, bool showImmediately = false)
     {
         var previous = currentWork;
         var next = new DocumentWorkProgress(label, EndStatusProgress);
@@ -25,7 +25,7 @@ public sealed partial class DocumentEditor
         }
         // Short operations finish before the first frame and do not flash the bar.
         workTimer.Start();
-        if (displayedWork is not null) DisplayStatusProgress();
+        if (showImmediately || displayedWork is not null) DisplayStatusProgress();
         return next;
     }
 
@@ -38,16 +38,18 @@ public sealed partial class DocumentEditor
         if (displayedWork?.Label != status.Label)
             AutomationProperties.SetName(WorkProgressBar, status.Label);
         displayedWork = status;
-        WorkProgressBar.IsIndeterminate = status.TotalPages == 0;
-        if (status.TotalPages == 0)
+        WorkProgressBar.IsIndeterminate = status.Total == 0;
+        if (status.Total == 0)
         {
             WorkStatusLabel.Text = status.Label;
         }
         else
         {
-            WorkProgressBar.Maximum = status.TotalPages;
-            WorkProgressBar.Value = status.CompletedPages;
-            WorkStatusLabel.Text = $"{status.Label}  {status.CompletedPages:N0} / {status.TotalPages:N0}쪽";
+            WorkProgressBar.Maximum = status.Total;
+            WorkProgressBar.Value = status.Completed;
+            WorkStatusLabel.Text = status.Unit == DocumentWorkUnit.Bytes
+                ? $"{status.Label}  {(double)status.Completed / status.Total:P0}"
+                : $"{status.Label}  {status.Completed:N0} / {status.Total:N0}쪽";
         }
         StatusText.Visibility = Visibility.Collapsed;
         WorkStatusLabel.Visibility = Visibility.Visible;

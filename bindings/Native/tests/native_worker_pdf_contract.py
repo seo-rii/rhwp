@@ -2,12 +2,15 @@
 """Exercise live Print PDF transport using a real Native FFI library."""
 
 import argparse
+import io
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import time
+import zipfile
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from native_host import NativeCallError
@@ -96,6 +99,68 @@ def run(library, native_skia, proof=None):
             pass
         else:
             raise AssertionError("PDF buffer could be consumed twice")
+
+    check_inline_svg(library)
+
+
+def check_inline_svg(library):
+    # Equal red and blue rectangles on the sixth page, placed as a 72 x 36 pt inline picture.
+    fixture = Path(__file__).with_name("fixtures") / "inline-svg-page-6.hwpx"
+    with NativeWorker(library) as worker:
+        opened = worker.wait(worker.open_bytes(fixture.read_bytes()))
+        assert opened["ok"], opened
+        info = opened["info"]
+        assert info["pageCount"] == 6, info
+        command = {"op": "exportDocumentPdf", "target": {key: info[key] for key in ("documentId", "revision")},
+                   "fontGeneration": info["fontGeneration"], "maxOutputBytes": 2 * 1024 * 1024}
+        result, counts = wait_with_page_counts(worker, command, 6)
+        assert result["ok"] and result["pageCount"] == counts[-1] == 6, result
+        pdf = worker.copy_buffer(result)
+
+    # Malformed embedded vectors must fail the request without a partial PDF buffer.
+    damaged = io.BytesIO()
+    with zipfile.ZipFile(fixture) as original, zipfile.ZipFile(damaged, "w") as rewritten:
+        for item in original.infolist():
+            data = b'<svg xmlns="http://www.w3.org/2000/svg"><path' if item.filename == "BinData/image1.svg" else original.read(item)
+            rewritten.writestr(item, data)
+    with NativeWorker(library) as worker:
+        info = worker.wait(worker.open_bytes(damaged.getvalue()))["info"]
+        command.update(target={key: info[key] for key in ("documentId", "revision")}, fontGeneration=info["fontGeneration"])
+        failed, _ = wait_with_page_counts(worker, command, 6)
+        assert failed.get("code") == "documentError" and "buffer" not in failed, failed
+
+    if pdfimages := shutil.which("pdfimages"):
+        output = subprocess.run([pdfimages, "-f", "6", "-l", "6", "-list", "-"], input=pdf, check=True, capture_output=True)
+        listed = [line.split() for line in output.stdout.splitlines() if line.split()[:1] == [b"6"]]
+        assert any(row[2:5] == [b"image", b"144", b"72"] for row in listed), listed
+
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        return
+    xhtml = subprocess.run([pdftotext, "-bbox", "-", "-"], input=pdf, check=True, capture_output=True).stdout
+    pages = ElementTree.fromstring(xhtml).findall(".//{*}page")
+    assert len(pages) == 6
+    for index, page in enumerate(pages, start=1):
+        assert f"Page{index:02}" in {word.text for word in page.findall(".//{*}word")}
+    words = {word.text: word.attrib for word in pages[-1].findall(".//{*}word")}
+    before, after = words["BeforeInline"], words["AfterInline"]
+    left, right = float(before["xMax"]), float(after["xMin"])
+    assert abs(float(before["yMin"]) - float(after["yMin"])) < 0.1 and abs(right - left - 72) < 4
+
+    if pdftoppm := shutil.which("pdftoppm"):
+        # Sample the printed pixels between the words using an independent PDF renderer.
+        pixels = subprocess.run([pdftoppm, "-f", "6", "-l", "6", "-singlefile", "-r", "72", "-"],
+                                input=pdf, check=True, capture_output=True).stdout
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", pixels)
+        assert header, pixels[:64]
+        width, height = map(int, header.groups())
+        y = round((float(before["yMin"]) + float(before["yMax"])) / 2)
+        for fraction, rgb in ((0.25, (200, 30, 60)), (0.75, (0, 110, 205))):
+            x = round(left + (right - left) * fraction)
+            assert 0 <= x < width and 0 <= y < height
+            offset = header.end() + 3 * (y * width + x)
+            actual = pixels[offset:offset + 3]
+            assert all(abs(channel - expected) <= 5 for channel, expected in zip(actual, rgb, strict=True)), (x, y, actual, rgb)
 
 
 def document_export(page_export):

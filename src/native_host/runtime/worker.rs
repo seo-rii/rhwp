@@ -161,6 +161,17 @@ fn execute(
                 .insert_picture(target.revision, &bytes)
                 .map(O::Edited)
         }
+        C::InsertPictureAt {
+            target,
+            bytes,
+            options,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .insert_picture_at(target.revision, &bytes, options)
+                .map(O::Edited)
+        }
         C::ShapeObject { target, address } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -262,6 +273,12 @@ fn execute(
                     .document_history(target.revision, section, start)?,
             })
         }
+        C::AgentInspect { target, query } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let report = doc.session().agent_inspect(target.revision, query)?;
+            Ok(O::AgentInspection { target, report })
+        }
         C::ParagraphStyles { target, selection } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -307,6 +324,29 @@ fn execute(
             doc.check(target)?;
             let page_setup = doc.session().page_setup(target.revision, page, section)?;
             Ok(O::PageSetup { target, page_setup })
+        }
+        C::TableResizeEdge {
+            target,
+            font_generation,
+            page,
+            point,
+            tolerance,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let edge = doc.session().table_resize_edge(
+                target.revision,
+                font_generation,
+                page,
+                point,
+                tolerance,
+            )?;
+            Ok(O::TableResizeEdge {
+                target,
+                font_generation,
+                page,
+                edge,
+            })
         }
         C::TableObject {
             target,
@@ -444,6 +484,17 @@ fn execute(
             doc.check(target)?;
             doc.editor()?
                 .paste_text(target.revision, &text)
+                .map(O::Edited)
+        }
+        C::PasteTextRange {
+            target,
+            selection,
+            text,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_text_range(target.revision, &selection, &text)
                 .map(O::Edited)
         }
         C::PasteHtml { target, html } => {
@@ -969,6 +1020,7 @@ pub(super) fn worker_loop(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::DocumentHistory { .. }
+                | NativeRuntimeCommand::AgentInspect { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
                 | NativeRuntimeCommand::TextShape { .. }
                 | NativeRuntimeCommand::PageBorderFill { .. }
@@ -1019,6 +1071,7 @@ pub(super) fn worker_loop(
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
             }
+            Ok(NativeRuntimeOutput::AgentInspection { report, .. }) => report.capacity(),
             Ok(NativeRuntimeOutput::DocumentHistory { history, .. }) => history.retained_bytes(),
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
             Ok(NativeRuntimeOutput::TextShape { values, .. }) => values.retained_bytes(),

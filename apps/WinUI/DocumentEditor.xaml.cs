@@ -183,15 +183,15 @@ public sealed partial class DocumentEditor : UserControl
             return;
 
         OpenedDocument? opened = null;
-        bool committed = await ChangeDocumentAsync(async token =>
+        bool committed = await ChangeDocumentAsync(async (token, progress) =>
         {
-            opened = await worker.OpenWithLocationAsync(path, token, discardChanges: decision == UnsavedDecision.Discard);
+            opened = await worker.OpenWithLocationAsync(path, token, discardChanges: decision == UnsavedDecision.Discard, progress: progress);
             return opened.Page;
         }, Path.GetFileName(path), resetZoom: true, async result =>
         {
             AdoptSaveLocation(result, opened?.Location);
             await ClearRecoveryAsync();
-        }, workLabel: "문서 여는 중…");
+        }, workLabel: "파일 읽는 중…");
         if (committed && opened is not null)
             await RecordRecentDocumentAsync(opened.Location.Path);
     }
@@ -291,7 +291,7 @@ public sealed partial class DocumentEditor : UserControl
         if (decision == UnsavedDecision.Cancel)
             return;
 
-        await ChangeDocumentAsync(async token =>
+        await ChangeDocumentAsync(async (token, _) =>
         {
             await worker.CloseDocumentAsync(token, discardChanges: decision == UnsavedDecision.Discard);
             return null;
@@ -314,7 +314,7 @@ public sealed partial class DocumentEditor : UserControl
             await GoToPageAsync(current, current.Page + 1);
     }
 
-    private async Task<bool> ChangeDocumentAsync(Func<CancellationToken, Task<PageInfo?>> action,
+    private async Task<bool> ChangeDocumentAsync(Func<CancellationToken, DocumentWorkProgress?, Task<PageInfo?>> action,
         string? name, bool resetZoom, Func<PageInfo?, Task>? onCommitted = null, string? workLabel = null)
     {
         // Keep an accepted document action in flight until its UI and worker
@@ -322,7 +322,7 @@ public sealed partial class DocumentEditor : UserControl
         if (!DocumentActionsAvailable)
             return false;
 
-        var progress = workLabel is null ? null : BeginStatusProgress(workLabel);
+        var progress = workLabel is null ? null : BeginStatusProgress(workLabel, showImmediately: true);
         bool awaitingFirstPaint = false;
         var priorPage = page;
         var priorFile = fileName;
@@ -335,7 +335,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshButtons();
         try
         {
-            PageInfo? result = await action(request.Token);
+            PageInfo? result = await action(request.Token, progress);
             if (closing || request.IsCancellationRequested)
                 return false;
             if (priorPage?.Target.DocumentId != result?.Target.DocumentId)

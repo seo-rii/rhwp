@@ -1,4 +1,4 @@
-//! Restore a scalar caret after removing a whole display object.
+//! Restore an editable scalar caret when an inline object changes.
 
 use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
 use crate::model::{control::Control, paragraph::Paragraph};
@@ -18,7 +18,7 @@ pub(super) fn object_start(
     Ok(position)
 }
 
-pub(super) fn selection_after_delete(
+pub(super) fn editable_selection_near_object(
     core: &mut DocumentCore,
     mut position: NativeTextPosition,
 ) -> Result<NativeTextSelection, NativeHostError> {
@@ -28,7 +28,7 @@ pub(super) fn selection_after_delete(
     position.cell_path.clear();
     position.scalar_offset = 0;
     // A document containing only unsupported inline positions still needs one
-    // valid caret after deletion. Add a paragraph next to the former object.
+    // valid caret. Add a paragraph next to the object only as a last resort.
     position.paragraph = position.paragraph.checked_add(1).ok_or_else(|| {
         NativeHostError::LimitExceeded("paragraph address range exhausted".into())
     })?;

@@ -5,9 +5,11 @@ internal enum LocalAgentEditStatus { Pending, Applying, Applied, Rejected, Stale
 internal sealed record LocalAgentEdit(int Id, LocalAgentContext Original, LocalAgentProposal Proposal)
 {
     internal LocalAgentEditStatus Status { get; set; }
-    internal LocalAgentPageTarget? Address => Original.Targets?.FirstOrDefault(t => t.Id == Proposal.TargetId);
-    internal string Before => Address is { } target ? Original.TextAt(target) : Original.Text;
-    internal string Location => Address is { } target ? $"{Original.PageNumber}쪽 · {target.Location}" : "선택한 텍스트";
+    internal LocalAgentPageTarget? Address => Original.TargetFor(Proposal.TargetId);
+    internal string After => Proposal.Operation?.DisplayAfter(Proposal.Replacement) ?? (Proposal.Replacement.Length == 0 ? "(비우기)" : Proposal.Replacement);
+    internal string Before => Proposal.Remote is { } remote ? remote.Text : Address is { } target ? Original.TextAt(target) : Original.Text;
+    internal string Location => Proposal.Remote?.Location ?? Proposal.Operation?.DisplayLocation ?? (Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget
+        ? Address!.Location : Address is { } target ? $"{Original.PageNumber}쪽 · {target.Location}" : "선택한 텍스트");
 }
 
 // One user turn owns the document snapshots it has actually exposed through read_context.
@@ -27,8 +29,24 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     internal event Action<string>? ToolCalled;
     internal volatile bool Discovered;
     internal LocalAgentContext Initial { get; } = initial;
+    internal Func<LocalAgentReview, LocalAgentMcpTool, LocalAgentContext, System.Text.Json.JsonElement,
+        CancellationToken, Task<object>>? ReadDocument { get; init; }
+
+    internal bool IsCurrent(LocalAgentContext value) { lock (gate) return !invalid && ReferenceEquals(current, value); }
+
+    internal LocalAgentContext Observed(string digest)
+    {
+        lock (gate)
+            return !invalid && observed.TryGetValue(digest, out var snapshot) ? snapshot :
+                throw new InvalidOperationException("Read the current document context and supply its digest.");
+    }
     internal LocalAgentContext Context { get { lock (gate) return current; } }
     internal LocalAgentEdit[] Edits { get { lock (gate) return edits.ToArray(); } }
+    internal bool HasPendingDocumentTarget
+    {
+        get { lock (gate) return edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying &&
+            (e.Proposal.Remote is not null || e.Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget)); }
+    }
     internal void NotifyTool(string name) => ToolCalled?.Invoke(name);
 
     internal (LocalAgentContext Context, string Digest) Read()
@@ -68,17 +86,30 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     internal static bool TryResolve(LocalAgentEdit edit, LocalAgentContext latest, out LocalAgentProposal proposal)
     {
         proposal = edit.Proposal;
+        if (proposal.Remote is { } remote)
+        {
+            if (latest.Scope != "page" || latest.Source is not { } document || document.DocumentId != remote.Page.Target.DocumentId ||
+                latest.FontGeneration != remote.Page.FontGeneration || latest.Source != edit.Original.Source &&
+                proposal.Operation?.RechecksRemoteTarget != true) return false;
+            proposal = proposal with { ContextSha256 = latest.ComputeHash(),
+                Remote = remote with { Page = remote.Page with { Target = document }, Context = remote.Context with { Source = document } } };
+            return latest.Accepts(proposal);
+        }
+        if (edit.Proposal.Operation is { CanRebase: false } && latest.Source != edit.Original.Source)
+            return false;
         if (edit.Original.Scope == "selection")
             return latest == edit.Original && latest.Accepts(proposal);
         if (edit.Address is not { Range: { } oldRange } || latest.Scope != "page" ||
             latest.Source?.DocumentId != edit.Original.Source?.DocumentId ||
             latest.FontGeneration != edit.Original.FontGeneration || latest.PageNumber != edit.Original.PageNumber)
             return false;
+        if (edit.Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget)
+            return edit.Proposal.Operation is not null && latest.Source == edit.Original.Source && latest.Accepts(proposal);
         var target = latest.Targets?.FirstOrDefault(t => t.Range is { } range &&
             SamePosition(range.Anchor, oldRange.Anchor) && SamePosition(range.Focus, oldRange.Focus));
         if (target is null || latest.TextAt(target) != edit.Before)
             return false;
-        proposal = new(latest.ComputeHash(), edit.Proposal.Replacement, target.Id);
+        proposal = edit.Proposal with { ContextSha256 = latest.ComputeHash(), TargetId = target.Id };
         return latest.Accepts(proposal);
     }
 
@@ -99,17 +130,23 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
 
     internal void Finish(LocalAgentEdit edit, LocalAgentEditStatus status, LocalAgentContext? updated = null)
     {
+        LocalAgentEdit[] stale = [];
         lock (gate)
         {
             if (edit.Status is not (LocalAgentEditStatus.Applying or LocalAgentEditStatus.Pending))
                 return;
-            if (updated is not null)
-                current = updated;
             edit.Status = status;
+            if (updated is not null)
+            {
+                current = updated;
+                stale = edits.Where(e => e.Status == LocalAgentEditStatus.Pending && !TryResolve(e, current, out _)).ToArray();
+                foreach (var pending in stale) pending.Status = LocalAgentEditStatus.Stale;
+            }
             changed.TrySetResult();
             changed = NewSignal();
         }
         EditChanged?.Invoke(edit);
+        foreach (var pending in stale) EditChanged?.Invoke(pending);
     }
 
     internal void Invalidate()

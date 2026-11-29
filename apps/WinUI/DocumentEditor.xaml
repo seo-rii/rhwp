@@ -283,7 +283,7 @@
                 <MenuBarItem Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
                     <ToggleMenuFlyoutItem x:Name="ShowToolbarMenu" Text="도구 모음 표시" Click="OnToggleEditorToolbar"
                                           KeyboardAcceleratorTextOverride="Ctrl+F1" AutomationProperties.AutomationId="ShowToolbarMenu" />
-                    <MenuFlyoutItem Text="빠른 실행 도구 모음 사용자 지정…" Click="OnCustomizeQuickActions"
+                    <MenuFlyoutItem Text="빠른 실행 설정…" Click="OnCustomizeQuickActions"
                                     AutomationProperties.AutomationId="CustomizeQuickActions" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
@@ -292,10 +292,10 @@
                                     Click="OnNextClicked" IsEnabled="False" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="확대" Icon="ZoomIn" Click="OnZoomInClicked"
-                                    KeyboardAcceleratorTextOverride="Ctrl+↑ / Ctrl+→"
+                                    KeyboardAcceleratorTextOverride="Ctrl+↑"
                                     IsEnabled="{x:Bind ZoomInButton.IsEnabled, Mode=OneWay}" />
                     <MenuFlyoutItem Text="축소" Icon="ZoomOut" Click="OnZoomOutClicked"
-                                    KeyboardAcceleratorTextOverride="Ctrl+↓ / Ctrl+←"
+                                    KeyboardAcceleratorTextOverride="Ctrl+↓"
                                     IsEnabled="{x:Bind ZoomOutButton.IsEnabled, Mode=OneWay}" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="FitWidthMenuItem" Text="너비 맞춤" Click="OnFitWidthClicked"
@@ -352,7 +352,7 @@
                         <x:Double x:Key="AppBarThemeCompactHeight">38</x:Double>
                         <Thickness x:Key="AppBarButtonContentViewboxCollapsedMargin">0,11</Thickness>
                         <Thickness x:Key="AppBarButtonInnerBorderMargin">2,3</Thickness>
-                        <Thickness x:Key="CommandBarMoreButtonMargin">12,0</Thickness>
+                        <Thickness x:Key="CommandBarMoreButtonMargin">5,0</Thickness>
                         <Style TargetType="AppBarButton" BasedOn="{StaticResource DefaultAppBarButtonStyle}">
                             <Setter Property="Width" Value="40" />
                             <Setter Property="VerticalAlignment" Value="Center" />
@@ -764,29 +764,34 @@
         <Border Grid.Row="3" Padding="16,0,12,0" MinHeight="36"
                 Background="{ThemeResource LayerFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
-            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="12">
-                <TextBlock x:Name="StatusText" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
+            <Grid RowDefinitions="5,*" ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="12">
+                <ProgressBar x:Name="WorkProgressBar" Grid.ColumnSpan="5" Height="5" MinHeight="5"
+                             HorizontalAlignment="Stretch" IsHitTestVisible="False"
+                             Background="{ThemeResource ControlStrongFillColorDefaultBrush}"
+                             Minimum="0" Visibility="Collapsed" AutomationProperties.AutomationId="DocumentWorkProgress">
+                    <ProgressBar.Resources>
+                        <x:Double x:Key="ProgressBarTrackHeight">3</x:Double>
+                    </ProgressBar.Resources>
+                </ProgressBar>
+                <TextBlock x:Name="StatusText" Grid.Row="1" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
                            AutomationProperties.AutomationId="DocumentStatus"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            Text="HWP 또는 HWPX 파일을 여세요." />
-                <TextBlock x:Name="WorkStatusLabel" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
+                <TextBlock x:Name="WorkStatusLabel" Grid.Row="1" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" Visibility="Collapsed"
                            AutomationProperties.AutomationId="DocumentWorkStatus"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <ProgressBar x:Name="WorkProgressBar" Grid.ColumnSpan="5" Height="3" MinHeight="0"
-                             VerticalAlignment="Top" HorizontalAlignment="Stretch" IsHitTestVisible="False"
-                             Minimum="0" Visibility="Collapsed" AutomationProperties.AutomationId="DocumentWorkProgress" />
-                <Button x:Name="PagePositionButton" Style="{StaticResource StatusNumberButtonStyle}"
+                <Button x:Name="PagePositionButton" Grid.Row="1" Style="{StaticResource StatusNumberButtonStyle}"
                         Tag="Page" Visibility="Collapsed" Click="OnStatusNumberClicked"
                         AutomationProperties.AutomationId="PagePosition" ToolTipService.ToolTip="쪽 번호로 이동" />
-                <Button x:Name="DocumentSectionButton" Grid.Column="1" Style="{StaticResource StatusNumberButtonStyle}"
+                <Button x:Name="DocumentSectionButton" Grid.Row="1" Grid.Column="1" Style="{StaticResource StatusNumberButtonStyle}"
                         Tag="Section" Visibility="Collapsed" Click="OnStatusNumberClicked"
                         AutomationProperties.AutomationId="DocumentSection" ToolTipService.ToolTip="구역 첫 쪽으로 이동" />
-                <TextBlock x:Name="DocumentModeText" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
+                <TextBlock x:Name="DocumentModeText" Grid.Row="1" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
                            AutomationProperties.AutomationId="DocumentMode" Visibility="Collapsed"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="2"
+                <StackPanel Grid.Row="1" Grid.Column="4" Orientation="Horizontal" Spacing="2"
                             AutomationProperties.Name="화면 배율">
                     <Button x:Name="StatusFitWidthButton" Style="{StaticResource ToolbarIconButtonStyle}"
                             IsEnabled="False" Click="OnFitWidthClicked" ToolTipService.ToolTip="너비 맞춤"

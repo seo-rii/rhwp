@@ -1,6 +1,18 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
+{
+    await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-contract-only", _])
+{
+    await LocalAgentObjectSmoke.RunAsync(args.Length > 1 ? args[1] : null);
+    return;
+}
+
 if (args is ["--status-progress-contract-only"])
 {
     StatusProgressSmoke.Run();
@@ -62,6 +74,18 @@ if (args is ["--drawing-interaction-contract-only"])
 if (args is [LocalAgentMcpServer.Command, var sessionId])
 {
     Environment.ExitCode = LocalAgentMcpServer.RunChild([Environment.ProcessPath!, LocalAgentMcpServer.Command, sessionId]);
+    return;
+}
+
+if (args is ["--local-agent-picture-worker"] or ["--local-agent-picture-worker", _])
+{
+    await LocalAgentSmoke.CheckPictureToolAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-table-worker"] or ["--local-agent-table-worker", _])
+{
+    await LocalAgentSmoke.CheckTableToolsAsync(args.Length == 2 ? args[1] : null);
     return;
 }
 

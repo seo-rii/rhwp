@@ -7,6 +7,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../WinUI/ChatScrollState.cs" Link="ChatScrollState.cs" />
+    <Compile Include="../WinUI/LocalAgentDocumentTools*.cs" />
     <Compile Include="../WinUI/LocalAgentChat.cs" Link="LocalAgentChat.cs" />
     <Compile Include="../WinUI/FileActivation.cs" Link="FileActivation.cs" />
     <Compile Include="../WinUI/EditorLaunchRequest.cs" Link="EditorLaunchRequest.cs" />
@@ -17,11 +19,15 @@
     <Compile Include="../WinUI/LocalAgentCli.cs" Link="LocalAgentCli.cs" />
     <Compile Include="../WinUI/LocalAgentMcpServer.cs" Link="LocalAgentMcpServer.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.cs" Link="NativeWorkerDispatcher.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.AgentWriting.cs" Link="NativeWorkerDispatcher.AgentWriting.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.AgentPreview.cs" Link="NativeWorkerDispatcher.AgentPreview.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Accessibility.cs" Link="NativeWorkerDispatcher.Accessibility.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Editor.cs" Link="NativeWorkerDispatcher.Editor.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.DirectEdit.cs" Link="NativeWorkerDispatcher.DirectEdit.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Clipboard.cs" Link="NativeWorkerDispatcher.Clipboard.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Formatting.cs" Link="NativeWorkerDispatcher.Formatting.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.TextShape.cs" Link="NativeWorkerDispatcher.TextShape.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.PageSetup.cs" Link="NativeWorkerDispatcher.PageSetup.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Search.cs" Link="NativeWorkerDispatcher.Search.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Save.cs" Link="NativeWorkerDispatcher.Save.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Recovery.cs" Link="NativeWorkerDispatcher.Recovery.cs" />
@@ -30,12 +36,15 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.Table.cs" Link="NativeWorkerDispatcher.Table.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.CellAppearance.cs" Link="NativeWorkerDispatcher.CellAppearance.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableCells.cs" Link="NativeWorkerDispatcher.TableCells.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.HeaderFooter.cs" Link="NativeWorkerDispatcher.HeaderFooter.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Equation.cs" Link="NativeWorkerDispatcher.Equation.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Shape.cs" Link="NativeWorkerDispatcher.Shape.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Picture.cs" Link="NativeWorkerDispatcher.Picture.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.DrawingObject.cs" Link="NativeWorkerDispatcher.DrawingObject.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.CharacterMetrics.cs" Link="NativeWorkerDispatcher.CharacterMetrics.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.TableResize.cs" Link="NativeWorkerDispatcher.TableResize.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableObject.cs" Link="NativeWorkerDispatcher.TableObject.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.ObjectDeletion.cs" Link="NativeWorkerDispatcher.ObjectDeletion.cs" />
     <Compile Include="../WinUI/LivePdfContract.cs" Link="LivePdfContract.cs" />
     <Compile Include="../WinUI/DocumentHistory.cs" Link="DocumentHistory.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.History.cs" Link="NativeWorkerDispatcher.History.cs" />

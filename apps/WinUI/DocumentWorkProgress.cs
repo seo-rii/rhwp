@@ -1,6 +1,9 @@
 namespace Rhwp.WinUI;
 
-internal readonly record struct DocumentWorkStatus(string Label, uint CompletedPages = 0, uint TotalPages = 0);
+internal enum DocumentWorkUnit { Pages, Bytes }
+
+internal readonly record struct DocumentWorkStatus(string Label, uint Completed = 0, uint Total = 0,
+    DocumentWorkUnit Unit = DocumentWorkUnit.Pages);
 
 // The native worker and print spooler can report from background threads.
 // The status bar samples the latest snapshot on its UI dispatcher.
@@ -23,13 +26,17 @@ internal sealed class DocumentWorkProgress(string label, Action<DocumentWorkProg
         }
     }
 
-    public void ReportPages(uint completed, uint total)
+    public void ReportPages(uint completed, uint total) => Report(completed, total, DocumentWorkUnit.Pages);
+
+    public void ReportBytes(uint completed, uint total) => Report(completed, total, DocumentWorkUnit.Bytes);
+
+    private void Report(uint completed, uint total, DocumentWorkUnit unit)
     {
         lock (gate)
         {
             if (ended || total == 0 || completed > total ||
-                (status.TotalPages == total && completed < status.CompletedPages)) return;
-            status = new(status.Label, completed, total);
+                (status.Unit == unit && status.Total == total && completed < status.Completed)) return;
+            status = new(status.Label, completed, total, unit);
         }
     }
 
