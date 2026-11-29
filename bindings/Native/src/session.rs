@@ -1121,6 +1121,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["tableObjectProperties"] = true.into();
         capabilities["tableEdgeResize"] = true.into();
         capabilities["addressedTableEdits"] = true.into();
+        capabilities["insertTableAtCell"] = true.into();
         capabilities["deleteTableAndPictureObjects"] = true.into();
         capabilities["maxDocumentMarkupBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
@@ -1138,6 +1139,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["documentHistory"] = true.into();
         capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
+        capabilities["nestedTableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
         capabilities["documentPageLayout"] = true.into();
@@ -1166,6 +1168,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["paragraphStyles"] = true.into();
         capabilities["insertPicture"] = true.into();
         capabilities["insertPictureAt"] = true.into();
+        capabilities["insertPictureAtCell"] = true.into();
         capabilities["insertPictureInCell"] = true.into();
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();
