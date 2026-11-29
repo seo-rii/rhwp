@@ -161,12 +161,12 @@ function With-ProbeProfile([scriptblock]$Action) {
         }
     }
 }
-function Run-Gui([string]$Label,[string]$Script,[string]$Exe,[string[]]$Extra) {
+function Run-Gui([string]$Label,[string]$Script,[string]$Exe,[string[]]$Extra,[int]$TimeoutSeconds=300) {
     if (-not (Test-Path -LiteralPath $Script -PathType Leaf)) { throw "Missing physical probe $Script" }
     $receipt=Join-Path $evidence ($Label+'.json')
     $argv=@('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-Sta','-File',$Script,'-AppPath',$Exe,'-Evidence',$receipt)+$Extra
     With-ProbeProfile {
-        Run-Tool $Label $desktopPowerShell $argv 300
+        Run-Tool $Label $desktopPowerShell $argv $TimeoutSeconds
         Confirm-Receipt $Label $Exe
     }
 }

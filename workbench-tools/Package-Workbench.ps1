@@ -173,7 +173,13 @@ try {
     }
     Invoke-Check 'gui-explorer-preview' {
         $hwp=Join-Path $repo 'samples/hwp-multi-001.hwp'
-        Run-Gui 'gui-explorer-preview' (Join-Path $smokeRoot 'Verify-ExplorerPreview.ps1') $candidate @('-Helpers',$helper,'-HwpFixture',$hwp,'-HwpxFixture',$form,'-NativeDll',$dll,'-DisposableProfile')
+        # A hosted runner can use an unfiltered administrator token. Exercise the per-user
+        # Shell registration from a standard interactive client in the same Windows job.
+        $standard=Join-Path $PSScriptRoot 'explorer-preview/Invoke-StandardExplorerPreview.ps1'
+        $probe=Join-Path $smokeRoot 'Verify-ExplorerPreview.ps1'
+        $previewArgs=@('-ProbeScript',$probe,'-Helpers',$helper,'-HwpFixture',$hwp,'-HwpxFixture',$form,'-NativeDll',$dll,'-DisposableProfile')
+        if ($env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted') { $previewArgs+='-AllowDisposableAccount' }
+        Run-Gui 'gui-explorer-preview' $standard $candidate $previewArgs 540
     } @('publish','inputs')
     $failed=@($manifest.checks.Values | Where-Object {$_.status -ne 'passed'})
     $manifest.status=if ($failed.Count) {'failed'} else {'passed'}
