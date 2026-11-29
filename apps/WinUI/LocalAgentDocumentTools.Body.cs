@@ -30,7 +30,7 @@ internal sealed record AgentBodyParagraphs(string Position, TextPosition Anchor,
 
 internal sealed record AgentDeleteParagraph : LocalAgentOperation
 {
-    internal AgentDeleteParagraph() : base("문단 삭제 (개체가 있으면 글만 지움)") { }
+    internal AgentDeleteParagraph() : base("문단 삭제 · 문서 개체 보존") { }
     internal override string DisplayAfter(string replacement) => "(문단 삭제)";
     internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
         TextSelection range, CancellationToken token) => worker.DeleteAgentParagraphAsync(page, range, token);
@@ -88,7 +88,7 @@ internal static partial class LocalAgentDocumentTools
                 var target = ResolveTextTarget(c, a, find, a.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
                 return Proposal(c, target.Id, "텍스트 바꾸기", target.Match, next, find);
             }));
-        tools.Add(new("delete_paragraph", "Delete the whole observed body paragraph. Paragraphs holding document controls retain them and clear editable text. The final paragraph of a section is protected.",
+        tools.Add(new("delete_paragraph", "Delete a plain body paragraph. Section and column definitions are preserved when clearing text. Paragraphs holding protected objects and the last paragraph of a section are protected.",
             WriteSchema(new { find = text, occurrence, targetId = id }, "find"), c => c.Scope == "page" && c.CanDeleteBodyParagraph,
             (c, a) =>
             {

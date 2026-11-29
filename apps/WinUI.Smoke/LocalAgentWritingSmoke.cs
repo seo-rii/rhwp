@@ -102,7 +102,10 @@ internal static partial class LocalAgentSmoke
             await File.WriteAllBytesAsync(temp, save.Bytes, token);
             await worker.CancelSaveAsync(save);
             page = await worker.OpenAsync(temp, token, discardChanges: true);
-            Assert((await Capture()).Text == beforeSave.Text, "native MCP writing persists through HWPX save and reopen");
+            var reopened = await Capture();
+            Assert(reopened.Text == beforeSave.Text, "native MCP writing persists through HWPX save and reopen: " +
+                JsonSerializer.Serialize(new { before = beforeSave.Text, beforeSave.DocumentPageCount, after = reopened.Text,
+                    reopened.PageNumber, pages = page.PageCount }));
             if (global.CanSearchDocumentLeaf)
             {
                 page = await worker.NewAsync(token, discardChanges: true);
