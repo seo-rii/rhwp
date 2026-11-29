@@ -273,10 +273,13 @@ impl NativeDocumentSession {
                     };
                     let value: Value =
                         serde_json::from_str(&raw).map_err(|_| invalid("invalid chart data"))?;
-                    if value["ok"] != true {
-                        break;
+                    if value["ok"] == true {
+                        charts.push(json!({"chart":index+1,"readable":true,"plot":value["plot"],"labels":value["labels"],"series":value["series"]}));
+                    } else {
+                        // Keep the file's chart numbering even when one representation
+                        // has no readable data. Later valid charts remain addressable.
+                        charts.push(json!({"chart":index+1,"readable":false,"reason":value["invalid"][0]["reason"]}));
                     }
-                    charts.push(json!({"chart":index+1,"plot":value["plot"],"labels":value["labels"],"series":value["series"]}));
                 }
                 let mut result = page_items(charts, 0, "charts")?;
                 if let Some(next) = result["nextFrom"].as_u64() {
@@ -367,6 +370,7 @@ fn checked_result(raw: String) -> Result<Value, NativeHostError> {
         return Err(invalid(
             data["error"]
                 .as_str()
+                .or_else(|| data["invalid"][0]["message"].as_str())
                 .unwrap_or("document edit was rejected"),
         ));
     }
