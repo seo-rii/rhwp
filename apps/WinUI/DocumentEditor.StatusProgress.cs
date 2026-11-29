@@ -53,7 +53,7 @@ public sealed partial class DocumentEditor
         }
         StatusText.Visibility = Visibility.Collapsed;
         WorkStatusLabel.Visibility = Visibility.Visible;
-        WorkProgressBar.Visibility = Visibility.Visible;
+        WorkProgressRail.Visibility = Visibility.Visible;
     }
 
     private void EndStatusProgress(DocumentWorkProgress operation)
@@ -67,7 +67,7 @@ public sealed partial class DocumentEditor
         currentWork = null;
         workTimer?.Stop();
         displayedWork = null;
-        WorkProgressBar.Visibility = Visibility.Collapsed;
+        WorkProgressRail.Visibility = Visibility.Collapsed;
         WorkProgressBar.IsIndeterminate = false;
         WorkStatusLabel.Visibility = Visibility.Collapsed;
         StatusText.Visibility = Visibility.Visible;

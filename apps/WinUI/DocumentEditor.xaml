@@ -765,14 +765,14 @@
                 Background="{ThemeResource LayerFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
             <Grid RowDefinitions="5,*" ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="12">
-                <ProgressBar x:Name="WorkProgressBar" Grid.ColumnSpan="5" Height="5" MinHeight="5"
-                             HorizontalAlignment="Stretch" IsHitTestVisible="False"
-                             Background="{ThemeResource ControlStrongFillColorDefaultBrush}"
-                             Minimum="0" Visibility="Collapsed" AutomationProperties.AutomationId="DocumentWorkProgress">
-                    <ProgressBar.Resources>
-                        <x:Double x:Key="ProgressBarTrackHeight">3</x:Double>
-                    </ProgressBar.Resources>
-                </ProgressBar>
+                <Grid x:Name="WorkProgressRail" Grid.ColumnSpan="5" Height="5"
+                      IsHitTestVisible="False" Visibility="Collapsed">
+                    <Border Background="{ThemeResource TextFillColorSecondaryBrush}" Opacity="0.45"
+                            Height="3" CornerRadius="1.5" VerticalAlignment="Center" />
+                    <ProgressBar x:Name="WorkProgressBar" Height="5" MinHeight="5" Minimum="0"
+                                 Padding="0" BorderThickness="0" Background="Transparent"
+                                 HorizontalAlignment="Stretch" AutomationProperties.AutomationId="DocumentWorkProgress" />
+                </Grid>
                 <TextBlock x:Name="StatusText" Grid.Row="1" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
                            AutomationProperties.AutomationId="DocumentStatus"
