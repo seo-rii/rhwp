@@ -7,7 +7,8 @@ use rhwp::document_core::native_interaction::{
 use rhwp::model::control::Control;
 use rhwp::model::{style::Alignment, table::Table};
 use rhwp::native_host::commands::{
-    NativeCommandOutcome, NativeEditCommand as Command, NativeParagraphAlignment,
+    NativeCharacterFormatting, NativeCommandOutcome, NativeEditCommand as Command,
+    NativeParagraphAlignment,
 };
 use rhwp::native_host::editor::NativeEditor;
 use rhwp::native_host::save::NativeSaveFormat;
@@ -683,7 +684,7 @@ fn ime_context_is_read_only_bounded_and_scalar_based_during_preedit() {
     assert!(editor.ime_context(0).is_err());
     editor.cancel_composition(revision, id).unwrap();
     let long = "x".repeat(5000);
-    let mut editor = NativeEditor::new(
+    let editor = NativeEditor::new(
         NativeDocumentSession::from_core(core(&[&long])),
         caret(0, 4000),
     )
@@ -766,10 +767,11 @@ fn exercise_native_formatting(
     select(&mut editor, selected_characters.clone());
     let (bold, font_size) = before.characters[1];
     let new_size = if font_size == 1500 { 1600 } else { 1500 };
-    let characters = Command::FormatCharacters {
+    let characters = Command::FormatCharacters(NativeCharacterFormatting {
         bold: Some(!bold),
         font_size: Some(new_size),
-    };
+        ..Default::default()
+    });
     let mut expected = before.clone();
     expected.characters[1] = (!bold, new_size);
     let formatted = run(&mut editor, characters.clone());
@@ -896,25 +898,14 @@ fn native_formatting_validates_properties_and_selection_before_mutation() {
         assert!(matches!(
             editor.execute_command(
                 0,
-                Command::FormatCharacters {
-                    bold: None,
+                Command::FormatCharacters(NativeCharacterFormatting {
                     font_size,
-                }
+                    ..Default::default()
+                })
             ),
             Err(NativeHostError::InvalidArgument(_))
         ));
     }
-    select(&mut editor, caret(0, 1));
-    assert!(matches!(
-        editor.execute_command(
-            0,
-            Command::FormatCharacters {
-                bold: Some(true),
-                font_size: None
-            }
-        ),
-        Err(NativeHostError::InvalidArgument(_))
-    ));
     select(&mut editor, selected(position(0, 1), position(1, 1)));
     assert!(matches!(
         editor.execute_command(
@@ -934,8 +925,48 @@ fn native_formatting_validates_properties_and_selection_before_mutation() {
 }
 
 #[test]
+fn native_caret_formatting_changes_only_typed_text_and_undoes_with_that_input() {
+    let mut editor = editor(&["가😀나"]);
+    let token = editor.prepare_save(NativeSaveFormat::Hwpx).unwrap().token();
+    editor.acknowledge_save(token).unwrap();
+    select(&mut editor, caret(0, 1));
+    let point = position(0, 1);
+    let before = paragraph_formatting(editor.session().document(), &point);
+    let bold = !before.characters[1].0;
+    let pending = run(
+        &mut editor,
+        Command::FormatCharacters(NativeCharacterFormatting {
+            bold: Some(bold),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(pending.outcome.selection, caret(0, 1));
+    assert_eq!(pending.outcome.revision, 0);
+    assert!(!pending.outcome.document_changed && !pending.outcome.history_changed);
+    assert!(!editor.session().is_dirty() && !editor.can_undo() && !editor.can_redo());
+    assert_eq!(
+        paragraph_formatting(editor.session().document(), &point),
+        before
+    );
+
+    let typed = editor.replace_selection(0, "한").unwrap();
+    assert!(typed.document_changed && typed.history_changed);
+    assert_eq!(typed.selection, caret(0, 2));
+    let after = paragraph_formatting(editor.session().document(), &point);
+    assert_eq!(after.text, "가한😀나");
+    let mut characters = before.characters.clone();
+    characters.insert(1, (bold, before.characters[0].1));
+    assert_eq!(after.characters, characters);
+    assert_eq!(editor.undo(typed.revision).unwrap().selection, caret(0, 1));
+    assert!(!editor.can_undo());
+    assert_eq!(
+        paragraph_formatting(editor.session().document(), &point),
+        before
+    );
+}
+
+#[test]
 fn external_callers_can_construct_sparse_character_formatting_with_struct_update() {
-    use rhwp::native_host::commands::NativeCharacterFormatting;
     let format = NativeCharacterFormatting {
         bold: Some(true),
         ..NativeCharacterFormatting::default()
