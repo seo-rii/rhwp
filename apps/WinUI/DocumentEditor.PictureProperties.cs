@@ -136,7 +136,7 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private sealed record PictureChange(uint Width, uint Height, NativePicturePlacement? Placement, string? CaptionText);
+    private sealed record PictureChange(uint Width, uint Height, NativeObjectPlacement? Placement, string? CaptionText);
 
     private async Task ApplyPictureSizeAsync(PictureContext context, PageInfo current, PictureChange size)
     {
@@ -208,8 +208,8 @@ public sealed partial class DocumentEditor
             var validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
             AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
             var fields = new StackPanel { Spacing = 12, Children = { dimensions, keepAspect, validation } };
-            PicturePlacementEditor? placement = properties.Placement is { } initial
-                ? new PicturePlacementEditor(initial, !properties.Locked) : null;
+            ObjectPlacementEditor? placement = properties.Placement is { } initial
+                ? new ObjectPlacementEditor(initial, !properties.Locked) : null;
             if (placement is not null)
                 fields.Children.Add(placement.Content);
             TextBox? captionBox = null;
@@ -240,7 +240,7 @@ public sealed partial class DocumentEditor
             {
                 double w = ReadUnits(width, properties.Width);
                 double h = ReadUnits(height, properties.Height);
-                NativePicturePlacement? position = properties.Locked ? null : placement?.Read();
+                NativeObjectPlacement? position = properties.Locked ? null : placement?.Read();
                 if (placement is not null && !properties.Locked && position is null)
                 {
                     validation.Text = "가로와 세로 위치를 올바르게 입력하세요.";
@@ -249,7 +249,7 @@ public sealed partial class DocumentEditor
                 }
                 if (!picture.CanResize || (w >= 1 && w <= limit && h >= 1 && h <= limit))
                 {
-                    NativePicturePlacement? changed = position == properties.Placement ? null : position;
+                    NativeObjectPlacement? changed = position == properties.Placement ? null : position;
                     string? captionText = !properties.Locked && captionBox is { Text: var text } &&
                         text != properties.Caption?.Text ? text : null;
                     if (captionText is not null && (captionText.Any(char.IsControl) ||

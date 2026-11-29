@@ -46,6 +46,13 @@ internal sealed class TableObjectDialog : UserControl
         }
         else
         {
+            ObjectPlacementEditor? placement = original.Placement is { } position
+                ? new(position, editable, "TableObject", table: true) : null;
+            if (placement is not null)
+                panel.Children.Add(placement.Content);
+            var restrict = PlacementOption("쪽 영역 안에 제한", "RestrictInPage", original.RestrictInPage);
+            var anchor = PlacementOption("기준 문단과 함께 이동", "KeepWithAnchor", original.KeepWithAnchor);
+
             var pageBreak = new ComboBox
             {
                 Header = "쪽 경계에서", HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = editable,
@@ -87,8 +94,14 @@ internal sealed class TableObjectDialog : UserControl
                     }
                     values[index] = (short)units;
                 }
+                NativeObjectPlacement? next = placement?.Read();
+                if (placement is not null && next is null)
+                    return Reject("가로와 세로 위치를 확인하세요.");
                 PropertyChanges = new((short)gap, values[0], values[1], values[2], values[3],
-                    values[4], values[5], values[6], values[7], (byte)pageBreak.SelectedIndex, repeat.IsChecked == true);
+                    values[4], values[5], values[6], values[7], (byte)pageBreak.SelectedIndex, repeat.IsChecked == true,
+                    next == original.Placement ? null : next,
+                    restrict?.IsChecked == original.RestrictInPage ? null : restrict?.IsChecked,
+                    anchor?.IsChecked == original.KeepWithAnchor ? null : anchor?.IsChecked);
                 return true;
             };
         }
@@ -106,6 +119,16 @@ internal sealed class TableObjectDialog : UserControl
         {
             panel.Children.Add(validation);
             Content = panel;
+        }
+
+        CheckBox? PlacementOption(string label, string id, bool? originalValue)
+        {
+            if (originalValue is null)
+                return null;
+            var box = new CheckBox { Content = label, IsChecked = originalValue, IsEnabled = editable };
+            AutomationProperties.SetAutomationId(box, "TableObject" + id);
+            panel.Children.Add(box);
+            return box;
         }
 
         NumberBox Margin(string label, string id, short value) =>
