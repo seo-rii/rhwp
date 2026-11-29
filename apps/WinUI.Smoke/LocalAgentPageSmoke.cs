@@ -234,8 +234,7 @@ internal static partial class LocalAgentSmoke
             var fresh = await Call("read_context",new { });
             using var digest = JsonDocument.Parse(fresh.GetProperty("content")[0].GetProperty("text").GetString()!);
             Assert(digest.RootElement.GetProperty("sha256").GetString() == sha, "the exact document context survives chooser cancellation");
-            await Finish("그림 선택 취소와 문서 원본 확인");
-            return;
+            return "그림 선택 취소와 문서 원본 확인";
         }
 
         async Task<string> WriteBlankDocument()
