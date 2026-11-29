@@ -129,6 +129,18 @@ try {
         $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
         Run-Tool 'make-pdf-fixture' $python @((Join-Path $PSScriptRoot 'make-progress-document.py'),'--root',$repo,'--library',$dll,'--output',$pdfFixture) 150
     } @('inputs')
+    Invoke-Check 'large-report-pdf' {
+        $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+        $test=Join-Path $repo 'bindings/Native/tests/native_worker_pdf_contract.py'
+        $reportPdf=Join-Path $work 'large-report.pdf'
+        Run-Tool 'large-report-pdf' $python @($test,'--library',$dll,'--native-skia','enabled','--large-jpeg-report',$largeFixture,'--document-proof',$reportPdf) 900
+        Run-Tool 'large-report-pdf-reader' $desktopPowerShell @('-NoProfile','-File',(Join-Path $PSScriptRoot 'Read-ReportPdf.ps1'),'-Path',$reportPdf,'-ExpectedPages','140') 60
+    } @('inputs')
+    Invoke-Check 'native-cell-paragraph-styles' {
+        $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+        $test=Join-Path $repo 'bindings/Native/tests/native_cell_paragraph_commands_contract.py'
+        Run-Tool 'native-cell-paragraph-styles' $python @($test,'--library',$dll) 150
+    } @('inputs')
     Invoke-Check 'gui-pdf-progress' { Run-Gui 'gui-pdf-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Scenario','Pdf','-Helpers',$helper,'-Fixture',$pdfFixture,'-RequirePdfProgress') } @('publish','inputs','make-pdf-fixture')
     Invoke-Check 'gui-table-edge-drag' { Run-Gui 'gui-table-edge-drag' (Join-Path $smokeRoot 'Verify-TableEdgeDrag.ps1') $candidate @('-Fixture',$table,'-Helpers',$helper) } @('publish','inputs')
     Invoke-Check 'gui-status-progress' { Run-Gui 'gui-status-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Fixture',$largeFixture,'-Helpers',$helper) } @('publish','inputs')
