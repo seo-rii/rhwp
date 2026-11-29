@@ -213,17 +213,26 @@ pub struct NativeCharacterFormatting {
     pub metric_slots: Option<[CharacterMetricChanges; 7]>,
     pub text_color: Option<String>,
     pub shade_color: Option<String>,
-    /// Sparse dialog effects kept with the current typing/IME state.
-    #[serde(skip)]
-    pub(crate) effects: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Editor-owned state; its additional dialog effects never change the public character DTO.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NativeTypingFormat {
+    basic: NativeCharacterFormatting,
+    effects: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NativeTypingFormat {
+    fn merge(&mut self, changes: NativeCharacterFormatting) {
+        if changes.underline.is_some() {
+            self.effects.remove("underlineType");
+        }
+        self.basic.merge(changes);
+    }
 }
 
 impl NativeCharacterFormatting {
     fn merge(&mut self, newer: Self) {
-        if newer.underline.is_some() {
-            self.effects.remove("underlineType");
-        }
-        text_shape::overlay(&mut self.effects, &newer.effects);
         self.bold = newer.bold.or(self.bold);
         self.italic = newer.italic.or(self.italic);
         self.underline = newer.underline.or(self.underline);
@@ -801,7 +810,7 @@ impl NativeEditor {
         };
         let mut result = shape_formatting(doc_info, paragraph, ids)?;
         if start == end {
-            self.typing_format.overlay(&mut result);
+            self.typing_format.basic.overlay(&mut result);
         }
         Ok(result)
     }
@@ -1467,7 +1476,7 @@ fn changes_character_runs(
                     })
                 });
     }
-    Ok(changes_style || !formatting.effects.is_empty())
+    Ok(changes_style)
 }
 
 fn normalize_font_name(name: &mut String) -> Result<(), NativeHostError> {
@@ -1489,9 +1498,6 @@ fn apply_character_runs(
     range: Range<usize>,
     formatting: &NativeCharacterFormatting,
 ) -> Result<(), NativeHostError> {
-    if !formatting.effects.is_empty() {
-        return text_shape::apply_typing_effects(core, position, range, formatting);
-    }
     let properties = serde_json::to_string(formatting).map_err(|error| {
         NativeHostError::InvalidArgument(format!("invalid character formatting: {error}"))
     })?;
@@ -1516,9 +1522,9 @@ pub(super) fn format_inserted_text(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
     text: &str,
-    formatting: &NativeCharacterFormatting,
+    formatting: &NativeTypingFormat,
 ) -> Result<(), NativeHostError> {
-    if text.is_empty() || formatting.is_empty() {
+    if text.is_empty() || (formatting.effects.is_empty() && formatting.basic.is_empty()) {
         return Ok(());
     }
     let start = position.scalar_offset as usize;
@@ -1526,10 +1532,13 @@ pub(super) fn format_inserted_text(
         NativeHostError::LimitExceeded("inserted text exceeds the scalar address range".into())
     })?;
     let range = start..end;
+    if !formatting.effects.is_empty() {
+        return text_shape::apply_typing_effects(core, position, range, formatting);
+    }
     let paragraph = core.native_text_paragraph(position)?;
     let doc_info = &core.document().doc_info;
-    if changes_character_runs(paragraph, doc_info, &range, formatting)? {
-        apply_character_runs(core, position, range, formatting)?;
+    if changes_character_runs(paragraph, doc_info, &range, &formatting.basic)? {
+        apply_character_runs(core, position, range, &formatting.basic)?;
     }
     Ok(())
 }
