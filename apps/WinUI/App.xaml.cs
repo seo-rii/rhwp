@@ -53,13 +53,13 @@ public partial class App : Application
         DispatcherQueue ui = DispatcherQueue.GetForCurrentThread();
         try
         {
-            launchRouter = await EditorLaunchRouter.StartAsync(path, document =>
+            launchRouter = await EditorLaunchRouter.StartAsync(path, (document, permit) =>
             {
                 lock (launchGate)
                 {
                     if (exiting) return false;
                     pendingLaunches++;
-                    if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(document))) return true;
+                    if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(document, permit))) return true;
                     pendingLaunches--;
                     return false;
                 }
@@ -78,12 +78,12 @@ public partial class App : Application
         finally { launchOrder.Release(); }
     }
 
-    private async void OpenRedirectedWindowAsync(string? path)
+    private async void OpenRedirectedWindowAsync(string? path, Semaphore permit)
     {
         await launchOrder.WaitAsync();
         try
         {
-            if (exiting) return;
+            if (exiting || !EditorLaunchRequest.Claim(permit)) return;
             if (path is not null && Preferences.OpenDocumentsInTabs && recentWindow is { CanAcceptFileActivation: true } owner)
             {
                 owner.Activate();
@@ -94,6 +94,7 @@ public partial class App : Application
         }
         finally
         {
+            permit.Dispose();
             launchOrder.Release();
             lock (launchGate) pendingLaunches--;
             ExitWhenEmpty();

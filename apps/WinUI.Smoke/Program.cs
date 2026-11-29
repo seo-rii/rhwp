@@ -19,6 +19,12 @@ if (args is ["--document-history-contract-only"])
     return;
 }
 
+if (args is ["--launch-routing-contract-only"])
+{
+    await EditorLaunchSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--blank-tab-contract-only"])
 {
     await EditorSmoke.CheckBlankTabContractAsync();
@@ -74,6 +80,8 @@ if (args is ["--table-object-contract-only"])
 }
 
 bool testLivePdf = args.Length == 3 && args[2] == "--live-pdf";
+await EditorLaunchSmoke.RunAsync();
+
 if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
