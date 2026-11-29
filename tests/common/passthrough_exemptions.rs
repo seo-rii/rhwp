@@ -5,6 +5,18 @@
 /// 파일 경로는 [`SCAN_ROOT`] 기준 상대 경로다. 병합 `devel` 기준 46건(2026-08-30 동결).
 const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
     (
+        "commands/table_ops.rs",
+        "set_cell_properties_native",
+        Exempt::DelegatesTo("set_cell_properties_by_path_native"),
+        "최상위 셀 주소를 공통 경로로 넘긴다. 중첩 표와 함께 쓰는 구현이 구역 원본 스트림을 무효화한다.",
+    ),
+    (
+        "commands/formatting.rs",
+        "apply_cell_style_native",
+        Exempt::DelegatesTo("apply_cell_style_by_path_native"),
+        "최상위 셀 문단 스타일도 전체 셀 경로로 적용하고 그 함수가 구역 원본 스트림을 무효화한다.",
+    ),
+    (
         "queries/memo_query.rs",
         "remove_memo",
         Exempt::DelegatesTo("remove_memo_only"),

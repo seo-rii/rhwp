@@ -2510,6 +2510,24 @@ impl DocumentCore {
         cell_para_idx: usize,
         style_id: usize,
     ) -> Result<String, HwpError> {
+        self.apply_cell_style_by_path_native(
+            sec_idx,
+            parent_para_idx,
+            &[(control_idx, cell_idx, cell_para_idx)],
+            style_id,
+        )
+    }
+
+    pub(crate) fn apply_cell_style_by_path_native(
+        &mut self,
+        sec_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        style_id: usize,
+    ) -> Result<String, HwpError> {
+        let &(_, _, cell_para_idx) = path
+            .last()
+            .ok_or_else(|| HwpError::RenderError("셀 경로가 비어 있습니다".into()))?;
         let style = self
             .document
             .doc_info
@@ -2521,15 +2539,8 @@ impl DocumentCore {
 
         // 현재 셀 문단의 기존 스타일/문단 모양을 먼저 읽어서 직접 서식 여부를 판단한다.
         let (current_style_id, current_psid) = self
-            .get_cell_paragraph_ref(
-                sec_idx,
-                parent_para_idx,
-                control_idx,
-                cell_idx,
-                cell_para_idx,
-            )
-            .map(|p| (p.style_id, p.para_shape_id))
-            .ok_or_else(|| HwpError::RenderError("셀 문단을 찾을 수 없음".to_string()))?;
+            .resolve_paragraph_by_path(sec_idx, parent_para_idx, path)
+            .map(|p| (p.style_id, p.para_shape_id))?;
         let old_style = self
             .document
             .doc_info
@@ -2539,27 +2550,16 @@ impl DocumentCore {
 
         if style.style_type == 1 {
             let text_len = {
-                let cell_para = self.get_cell_paragraph_mut(
-                    sec_idx,
-                    parent_para_idx,
-                    control_idx,
-                    cell_idx,
-                    cell_para_idx,
-                )?;
+                let cell_para =
+                    self.get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?;
                 cell_para.apply_char_shape_to_entire_text(new_char_shape_id);
                 cell_para.cell_format_vpos_dirty = true;
                 cell_para.text.chars().count()
             };
 
-            self.reflow_cell_paragraph(
-                sec_idx,
-                parent_para_idx,
-                control_idx,
-                cell_idx,
-                cell_para_idx,
-            );
+            self.reflow_cell_paragraph_by_path(sec_idx, parent_para_idx, path, cell_para_idx);
             self.pending_cell_format_vpos = true;
-            self.mark_cell_control_dirty(sec_idx, parent_para_idx, control_idx);
+            self.mark_cell_control_dirty(sec_idx, parent_para_idx, path[0].0);
             self.document.sections[sec_idx].raw_stream = None;
             self.rebuild_section_deferred_in_batch(sec_idx);
             self.event_log.push(DocumentEvent::CharFormatChanged {
@@ -2576,26 +2576,16 @@ impl DocumentCore {
             _ => self.resolve_style_para_shape_id(style_id, current_psid),
         };
         let (old_indent, new_indent) = self.para_shape_indents(current_psid, new_para_shape_id);
-        self.restamp_cell_format_origin(
-            (
-                sec_idx,
-                parent_para_idx,
-                control_idx,
-                cell_idx,
-                cell_para_idx,
-            ),
+        self.restamp_cell_format_origin_by_path(
+            sec_idx,
+            parent_para_idx,
+            path,
             current_psid,
             new_para_shape_id,
         )?;
 
         {
-            let cell_para = self.get_cell_paragraph_mut(
-                sec_idx,
-                parent_para_idx,
-                control_idx,
-                cell_idx,
-                cell_para_idx,
-            )?;
+            let cell_para = self.get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?;
             cell_para.style_id = style_id as u8;
             cell_para.para_shape_id = new_para_shape_id;
             cell_para.cell_format_vpos_dirty = true;
@@ -2610,15 +2600,9 @@ impl DocumentCore {
             }
         }
 
-        self.reflow_cell_paragraph(
-            sec_idx,
-            parent_para_idx,
-            control_idx,
-            cell_idx,
-            cell_para_idx,
-        );
+        self.reflow_cell_paragraph_by_path(sec_idx, parent_para_idx, path, cell_para_idx);
         self.pending_cell_format_vpos = true;
-        self.mark_cell_control_dirty(sec_idx, parent_para_idx, control_idx);
+        self.mark_cell_control_dirty(sec_idx, parent_para_idx, path[0].0);
         self.document.sections[sec_idx].raw_stream = None;
         self.rebuild_section_deferred_in_batch(sec_idx);
         self.event_log.push(DocumentEvent::ParaFormatChanged {

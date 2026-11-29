@@ -271,6 +271,22 @@ fn execute(
                 table: session.table_object(target.revision, &position, page)?,
             })
         }
+        C::TableCellAppearance {
+            target,
+            selection,
+            all,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::TableCellAppearance {
+                target,
+                appearance: doc.session().table_cell_appearance(
+                    target.revision,
+                    &selection,
+                    all,
+                )?,
+            })
+        }
         C::TableCellSelection {
             target,
             font_generation,
@@ -875,6 +891,7 @@ pub(super) fn worker_loop(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::TableCellAppearance { .. }
         );
         let mut result = if request
             .phase
@@ -917,6 +934,9 @@ pub(super) fn worker_loop(
                 accessibility_retained_bytes(snapshot)
             }
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
+                appearance.retained_bytes()
+            }
             Ok(NativeRuntimeOutput::ParagraphStyles {
                 paragraph_styles, ..
             }) => paragraph_styles.retained_bytes(),
