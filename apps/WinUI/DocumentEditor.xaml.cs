@@ -452,6 +452,8 @@ public sealed partial class DocumentEditor : UserControl
         if (observedXamlRoot is { } root)
             root.Changed -= OnXamlRootChanged;
         observedXamlRoot = null;
+        if (closing)
+            ClearPage();
     }
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => QueueRender();
@@ -526,6 +528,8 @@ public sealed partial class DocumentEditor : UserControl
             control.Visibility = visibility;
     }
 
+    internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true;
+
     internal async Task<bool> CanCloseAsync()
     {
         if (confirmingClose || closing || picking || documentRequest is not null)
@@ -572,9 +576,9 @@ public sealed partial class DocumentEditor : UserControl
             printCancellation?.Cancel();
             pdfCancellation?.Cancel();
             markupExport?.Operation.Cancel();
-            ClearPage();
-            RefreshButtons();
-            StatusText.Text = "닫는 중…";
+            renderRequest?.Cancel();
+            automationRequest?.Cancel();
+            renderTimer.Stop();
 
             // The worker owns its native handles. Give it time to close and
             // release them on its own thread while the remaining cleanup runs.
