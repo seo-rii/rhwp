@@ -1,0 +1,21 @@
+{
+  "core": "86937fd0a7d9f9eeeafe89aa366775c84d986e9e",
+  "app": "2912760adb21e1557941ba2260a588e823feffe6",
+  "appTree": "6f0f17358324f9a5f9b91f16a75d052f2d8a837d",
+  "coreTree": "7475e93b458ff51bc9cf2ba954353639655c18e5",
+  "inputs": {
+    "apps/WinUI": "ad3e59f5cb49b5e772a915d3b186ea659b4be4b9",
+    "apps/WinUI.Smoke": "565f498169e89016af626e973315046f9c760683",
+    "bindings/csharp": "4a900e5b1bb7deea4119911607ee12efac012145",
+    "bindings/Native": "6d4b53cc46537b27abb54b975451754111dbd426",
+    "crates": "a27f3d1c546a224f394aaf48716ea28b1a574d72",
+    "src": "00975cffbb7f35b10d0857c2f3ffb43de9df563f",
+    "rhwp-desk/icons": "55e491a39c406bb2ec5d62ef64adc6e859a91071",
+    "vendor": "e4d530bf15c5ba159e7dc16f35c531566d7f26e7",
+    "Cargo.lock": "a8b79029d1bd09f40902e2bf6d7124db1bf3dddc"
+  },
+  "releaseProfile": {
+    "lto": "thin",
+    "codegen-units": 16
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "revision": "b6f9f5af3421ee80ba9e9fb33bab926fa49d6b09",
+  "helpers": [
+    {
+      "file": "NativeGuiProbe.Helpers.ps1",
+      "sha256": "943455e22f9fbfc7ec23f8e44cb1efd842d5e5e3a0ae937abbb6ad3899e04387",
+      "blob": "1d898f499139265ea0861abefc5cddb859aed535"
+    },
+    {
+      "file": "NativeKeyPaintSampler.cs",
+      "sha256": "c7470de8184c2c261bb1876132c89c8b7d7464e614bf5d48ea0a0ec6939e7b58",
+      "blob": "438f3ebe75ad87856e84368f2e6074e72f30a054"
+    },
+    {
+      "file": "Verify-NativeKeyPaint.ps1",
+      "sha256": "af81b38cda5bb5980bb5d4ceb1c46c83754118473e8779a9dcd229b0158db494",
+      "blob": "58bae0d9861450c3bf0cdbfd4bf0db902cbb2b7c"
+    }
+  ]
+}

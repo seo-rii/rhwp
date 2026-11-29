@@ -300,6 +300,30 @@ def main():
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1
+    if (sys.platform == "win32" and args.library is not None
+            and args.output.resolve() == (SOURCE_ROOT / "dist/rhwp-native-host-windows-x86_64").resolve()
+            and os.environ.get("GITHUB_SHA") == args.source_revision):
+        # Keep the binary and individual diagnostic records available after a GUI test failure.
+        directory = SOURCE_ROOT / "workbench-tools"
+        product = json.loads((directory / "product-sources.json").read_text(encoding="utf-8"))
+        for path, expected in product["inputs"].items():
+            actual = subprocess.check_output(["git", "rev-parse", f"HEAD:{path}"],
+                                             cwd=SOURCE_ROOT, text=True).strip()
+            if actual != expected:
+                raise ValueError(f"unexpected product input: {path}")
+        client = args.output.resolve() / "client"
+        run = subprocess.run([
+            "pwsh", "-NoProfile", "-File", str(directory / "Package-Workbench.ps1"),
+            "-Repository", str(SOURCE_ROOT), "-NativeDll", str(args.library.resolve()), "-Output", str(client),
+        ])
+        evidence = client / "evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(directory / "product-sources.json", client / "product-sources.json")
+        (evidence / "runner-exit.json").write_text(
+            json.dumps({"exitCode": run.returncode, "buildRevision": args.source_revision}) + "\n",
+            encoding="utf-8")
+        if run.returncode:
+            print(f"::warning::Windows editor acceptance exited {run.returncode}. See client/evidence/acceptance.json.")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     return 0
 

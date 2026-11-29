@@ -1,0 +1,138 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Repository,
+    [Parameter(Mandatory)][string]$NativeDll,
+    [Parameter(Mandatory)][string]$Output,
+    [string]$WorkspaceProbe,
+    [string]$BaselineExe=$env:RHWP_BASELINE_EXE,
+    [string]$BaselineArchive=$env:RHWP_BASELINE_ARCHIVE
+)
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$false
+. (Join-Path $PSScriptRoot 'Harness.ps1')
+. (Join-Path $PSScriptRoot 'Toolchain.ps1')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.Net.Http
+$repo=(Resolve-Path -LiteralPath $Repository).Path
+$dll=(Resolve-Path -LiteralPath $NativeDll).Path
+$client=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+if ([IO.Directory]::Exists($client) -and @(Get-ChildItem -LiteralPath $client -Force).Count) {
+    throw "Choose a fresh client output directory: $client"
+}
+$evidence=Join-Path $client 'evidence'
+$null=[IO.Directory]::CreateDirectory($evidence)
+$work=Join-Path ([IO.Path]::GetTempPath()) ('rhwp-workbench-package-'+[guid]::NewGuid().ToString('N'))
+$null=[IO.Directory]::CreateDirectory($work)
+$helpersDir=Join-Path $PSScriptRoot 'helpers'
+$helper=Join-Path $helpersDir 'NativeGuiProbe.Helpers.ps1'
+$appProject=Join-Path $repo 'apps/WinUI/Rhwp.WinUI.csproj'
+$smokeRoot=Join-Path $repo 'apps/WinUI.Smoke'
+$smokeDir=Join-Path $work 'smoke'
+$smokeExe=Join-Path $smokeDir 'Rhwp.WinUI.Smoke.exe'
+$candidate=Join-Path $client 'Rhwp.WinUI.exe'
+$desktopPowerShell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$form=Join-Path $repo 'samples/issue5599_oracle/3191107_leave_request_form.hwpx'
+$table=Join-Path $repo 'samples/hwpx/basic-table-01.hwpx'
+$textFixture=Join-Path $repo 'samples/hwpx/ref/ref_text.hwpx'
+if (-not $WorkspaceProbe) {
+    $WorkspaceProbe=Join-Path $PSScriptRoot 'Verify-WorkspaceAndColor.ps1'
+    if (-not (Test-Path -LiteralPath $WorkspaceProbe)) { $WorkspaceProbe=Join-Path $smokeRoot 'Verify-WorkspaceAndColor.ps1' }
+}
+$envKeys=@('PATH','DOTNET_ROOT','DOTNET_ROOT_X64','DOTNET_NOLOGO','DOTNET_CLI_TELEMETRY_OPTOUT','DOTNET_BUNDLE_EXTRACT_BASE_DIR','WEBVIEW2_BROWSER_EXECUTABLE_FOLDER','RHWP_APP_SOURCE')
+$before=@{}
+foreach ($key in $envKeys) {$before[$key]=[Environment]::GetEnvironmentVariable($key)}
+$baseline=$null
+$dotnet=$null
+$manifest=[ordered]@{status='running';source=(git -C $repo rev-parse HEAD);tree=(git -C $repo rev-parse 'HEAD^{tree}');nativeSha256=(File-Sha $dll);checks=[ordered]@{}}
+$env:RHWP_APP_SOURCE=$manifest.source
+$env:DOTNET_BUNDLE_EXTRACT_BASE_DIR=Join-Path $work 'bundle'
+$env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=Join-Path $work 'intentionally-unavailable-browser'
+try {
+    Invoke-Check 'toolchain' { Select-Toolchain }
+    Invoke-Check 'inputs' {
+        Read-PE $dll
+        if ([IO.Path]::GetFileName($dll) -ne 'rhwp_native_ffi.dll') { throw 'Expected the explicit Cargo native DLL.' }
+        $descriptor=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'helper-receipt.json') -Raw | ConvertFrom-Json
+        foreach ($item in $descriptor.helpers) {
+            if ((Helper-Sha (Join-Path $helpersDir $item.file)) -ne $item.sha256) { throw "Probe helper checksum mismatch: $($item.file)" }
+        }
+        $manifest.probeHelperRevision=$descriptor.revision
+    }
+    Invoke-Check 'publish' {
+        $raw=Join-Path $work 'publish'
+        $argv=@('publish',$appProject,'-c','Release','-r','win-x64','--self-contained','true',
+            '-p:Platform=x64','-p:WindowsAppSDKSelfContained=true','-p:EnableMsixTooling=true',
+            '-p:IncludeAllContentForSelfExtract=true','-p:PublishSingleFile=true',("-p:RhwpNativeDll="+$dll),'-o',$raw)
+        Run-Tool 'publish' $dotnet $argv 900
+        $exe=Join-Path $raw 'Rhwp.WinUI.exe'
+        Read-PE $exe
+        Copy-Item -LiteralPath $exe -Destination $candidate
+        foreach ($name in @('LICENSE','THIRD_PARTY.md','THIRD_PARTY_LICENSES.md','licenses')) {
+            Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $client -Recurse
+        }
+        $manifest.executableSha256=File-Sha $candidate
+        $manifest.executableBytes=(Get-Item -LiteralPath $candidate).Length
+        [IO.File]::WriteAllText((Join-Path $client 'Rhwp.WinUI.exe.sha256'),($manifest.executableSha256+'  Rhwp.WinUI.exe'+[Environment]::NewLine),[Text.Encoding]::ASCII)
+        Write-JsonFile (Join-Path $client 'build-receipt.json') ([ordered]@{
+            sourceRevision=$manifest.source;sourceTree=$manifest.tree;nativeSha256=$manifest.nativeSha256
+            target='x86_64-pc-windows-msvc';dotnetSdk=$manifest.dotnetSdk;executable='Rhwp.WinUI.exe'
+            executableBytes=$manifest.executableBytes;executableSha256=$manifest.executableSha256;acceptance='evidence/acceptance.json'
+        })
+    } @('inputs','toolchain')
+    Invoke-Check 'smoke-build' {
+        Run-Tool 'smoke-build' $dotnet @('build',(Join-Path $smokeRoot 'Rhwp.WinUI.Smoke.csproj'),'-c','Release','-r','win-x64','--self-contained','false','-p:UseAppHost=true','-o',$smokeDir) 300
+        Copy-Item -LiteralPath $dll -Destination $smokeDir
+        Read-PE $smokeExe
+        if ((File-Sha (Join-Path $smokeDir 'rhwp_native_ffi.dll')) -ne $manifest.nativeSha256) { throw 'Smoke native DLL differs from the published input.' }
+    } @('inputs','toolchain')
+    Invoke-Check 'standalone-runtime' { With-ProbeProfile { Check-Standalone $textFixture } } @('publish')
+    foreach ($spec in @(
+        @{name='live-property';args=@('--live-property-contract-only')},
+        @{name='typing-paint';args=@('--typing-paint-contract-only')},
+        @{name='local-agent';args=@('--local-agent-contract-only')},
+        @{name='local-agent-page';args=@('--local-agent-page-worker',$form)},
+        @{name='pinch-zoom';args=@('--pinch-zoom-contract-only')}
+    )) {
+        Invoke-Check $spec.name { With-ProbeProfile { Run-Tool $spec.name $smokeExe $spec.args 240 } } @('smoke-build')
+    }
+    Invoke-Check 'gui-live-properties' { Run-Gui 'gui-live-properties' (Join-Path $smokeRoot 'Verify-LiveProperties.ps1') $candidate @('-Helpers',$helper,'-Fixture',$table) } @('publish','inputs')
+    Invoke-Check 'gui-agent-chat' { Run-Gui 'gui-agent-chat' (Join-Path $smokeRoot 'Verify-AgentChat.ps1') $candidate @('-SmokePath',$smokeExe,'-Fixture',$form) } @('publish','smoke-build')
+    Invoke-Check 'gui-workspace-color' { Run-Gui 'gui-workspace-color' $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture) } @('publish','inputs')
+    Invoke-Check 'gui-tab-paint' { Run-Gui 'gui-tab-paint' (Join-Path $PSScriptRoot 'Verify-TabPaint.ps1') $candidate @('-ProbeTools',$helpersDir) } @('publish','inputs')
+    Invoke-Check 'gui-key-paint' { Run-Gui 'gui-key-paint' (Join-Path $helpersDir 'Verify-NativeKeyPaint.ps1') $candidate @('-Trials','3') } @('publish','inputs')
+    Invoke-Check 'baseline-lookup' { Find-Baseline }
+    if ($baseline) {
+        Invoke-Check 'gui-key-paint-baseline' {
+            $currentSource=$env:RHWP_APP_SOURCE
+            try {
+                $env:RHWP_APP_SOURCE=$manifest.baseline.source
+                Run-Gui 'gui-key-paint-baseline' (Join-Path $helpersDir 'Verify-NativeKeyPaint.ps1') $baseline @('-Trials','3')
+            } finally { $env:RHWP_APP_SOURCE=$currentSource }
+        } @('inputs','baseline-lookup')
+        Invoke-Check 'key-paint-comparison' {
+            $prior=Get-Content -Raw -LiteralPath (Join-Path $evidence 'gui-key-paint-baseline.json') -Encoding UTF8 | ConvertFrom-Json
+            $now=Get-Content -Raw -LiteralPath (Join-Path $evidence 'gui-key-paint.json') -Encoding UTF8 | ConvertFrom-Json
+            Write-JsonFile (Join-Path $evidence 'key-paint-comparison.json') ([ordered]@{
+                status='measured'; baselineSha256=$manifest.baseline.executableSha256;candidateSha256=$manifest.executableSha256
+                baselineMs=$prior.medianFirstInkMs;candidateMs=$now.medianFirstInkMs;deltaMs=[Math]::Round(($now.medianFirstInkMs-$prior.medianFirstInkMs),2)
+                metric='key to first confirmed visible ink for a physical digit in a new document';trialsPerBinary=3
+            })
+        } @('gui-key-paint','gui-key-paint-baseline')
+    } elseif ($manifest.baseline.status -eq 'unavailable') {
+        Write-JsonFile (Join-Path $evidence 'key-paint-comparison.json') ([ordered]@{
+            status='notRun'; reason=$manifest.baseline.reason; candidate='gui-key-paint.json'
+        })
+    }
+    $failed=@($manifest.checks.Values | Where-Object {$_.status -ne 'passed'})
+    $manifest.status=if ($failed.Count) {'failed'} else {'passed'}
+} catch {
+    $manifest.status='failed';$manifest.error=$_.Exception.Message
+} finally {
+    Save-Manifest
+    foreach ($key in $envKeys) { [Environment]::SetEnvironmentVariable($key,$before[$key]) }
+    # Generated tools and extracted runtimes are not release payloads.
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+if ($manifest.status -ne 'passed') { Write-Warning "Inspect $evidence\acceptance.json"; exit 1 }
+Write-Host "Verified $candidate. Individual acceptance records are in $evidence."
+exit 0
