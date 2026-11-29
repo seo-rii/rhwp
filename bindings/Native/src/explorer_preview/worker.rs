@@ -6,9 +6,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use windows::core::{Error, Interface, Result, GUID, PCWSTR};
+use windows::core::{Error, Interface, Result, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    FreeLibrary, E_ABORT, E_FAIL, E_OUTOFMEMORY, HMODULE, RECT, STG_E_READFAULT, S_FALSE,
+    FreeLibrary, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SEEK_ON_DEVICE, E_ABORT,
+    E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, HMODULE, RECT, STG_E_INVALIDFUNCTION, STG_E_READFAULT,
+    S_FALSE,
 };
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{
@@ -19,6 +21,8 @@ use windows::Win32::System::Threading::{
 };
 
 const STD_GLOBAL_INTERFACE_TABLE: GUID = GUID::from_u128(0x00000323_0000_0000_c000_000000000046);
+// A managed IStream may surface System.IO.Stream.Seek's NotSupportedException directly.
+const COR_E_NOTSUPPORTED: HRESULT = HRESULT(0x8013_1515u32 as i32);
 
 fn global_table() -> Result<IGlobalInterfaceTable> {
     unsafe { CoCreateInstance(&STD_GLOBAL_INTERFACE_TABLE, None, CLSCTX_INPROC_SERVER) }
@@ -169,15 +173,22 @@ fn read_stream(cookie: u32, job: &Job) -> Result<Vec<u8>> {
     if job.cancelled() {
         return Err(E_ABORT.into());
     }
-    // Preserve the source position when supported. Non-seekable streams supplied
-    // by a namespace provider start at the document and can be read directly.
-    let stream = unsafe { stream.Clone() }.unwrap_or(stream);
-    let _ = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) };
     let mut stat = STATSTG::default();
     if unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.is_ok()
         && stat.cbSize > MAX_PREVIEW_BYTES as u64
     {
         return Err(E_OUTOFMEMORY.into());
+    }
+    if job.cancelled() {
+        return Err(E_ABORT.into());
+    }
+    // Cloning is optional. A clone shares the bytes but has its own seek pointer.
+    // A forward-only namespace stream can only be consumed from its supplied position.
+    let stream = unsafe { stream.Clone() }.unwrap_or(stream);
+    if let Err(error) = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) } {
+        if !seek_unsupported(error.code()) {
+            return Err(error);
+        }
     }
     // Non-seekable provider streams may not implement Stat. Check the actual count
     // independently, including a final one-byte read at the exact boundary.
@@ -205,6 +216,76 @@ fn read_stream(cookie: u32, job: &Job) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&buffer[..read]);
         if read == 0 || hr == S_FALSE {
             return Ok(bytes);
+        }
+    }
+}
+
+fn seek_unsupported(code: HRESULT) -> bool {
+    matches!(code, E_NOTIMPL | STG_E_INVALIDFUNCTION | COR_E_NOTSUPPORTED)
+        || [
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+            ERROR_SEEK_ON_DEVICE,
+        ]
+        .iter()
+        .any(|error| code == error.to_hresult())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{STG_E_ACCESSDENIED, STG_E_SEEKERROR};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    #[test]
+    fn reads_the_whole_cloned_shell_stream_without_moving_the_host_cursor() {
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let _apartment = Apartment;
+        let bytes = b"first bytes and remaining document content";
+        let stream = unsafe { SHCreateMemStream(Some(bytes)) }.unwrap();
+        unsafe { stream.Seek(16, STREAM_SEEK_SET, None).unwrap() };
+        let registration = StreamRegistration::new(&stream).unwrap();
+        let job = Job::default();
+        assert_eq!(read_stream(registration.cookie, &job).unwrap(), bytes);
+        let mut host_cursor = 0;
+        unsafe {
+            stream
+                .Seek(0, STREAM_SEEK_CUR, Some(&mut host_cursor))
+                .unwrap()
+        };
+        assert_eq!(host_cursor, 16);
+        job.cancel();
+        assert_eq!(
+            read_stream(registration.cookie, &job).unwrap_err().code(),
+            E_ABORT
+        );
+    }
+
+    #[test]
+    fn distinguishes_forward_only_streams_from_storage_failures() {
+        for code in [
+            E_NOTIMPL,
+            STG_E_INVALIDFUNCTION,
+            COR_E_NOTSUPPORTED,
+            ERROR_INVALID_FUNCTION.to_hresult(),
+            ERROR_NOT_SUPPORTED.to_hresult(),
+            ERROR_SEEK_ON_DEVICE.to_hresult(),
+        ] {
+            assert!(seek_unsupported(code));
+        }
+        for code in [
+            E_ABORT,
+            STG_E_ACCESSDENIED,
+            STG_E_SEEKERROR,
+            STG_E_READFAULT,
+        ] {
+            assert!(!seek_unsupported(code));
         }
     }
 }
