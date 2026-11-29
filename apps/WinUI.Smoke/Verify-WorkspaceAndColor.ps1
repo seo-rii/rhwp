@@ -130,6 +130,24 @@ try {
     $null=Wait-RhwpState $app 'unpin reflected on toolbar' {param($x) !(Control $x 'SaveDocument')}
     $report.quickActions=([IO.File]::ReadAllText($settings) | ConvertFrom-Json).QuickActions
 
+    $report.stage='live application settings'
+    Set-RhwpForeground $app
+    Select-Menu 'FileMenu' 'EditorSettings'
+    $null=Wait-RhwpState $app 'owned settings window' {
+        if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
+            $root=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+            Control $root 'SmoothKeyboardNavigation'
+        }
+    } 15
+    $dialog=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+    if (Control $dialog 'PropertyApply') {throw 'Settings still require confirmation.'}
+    (Control $dialog 'SmoothKeyboardNavigation').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    $null=Wait-RhwpState $app 'preference persisted before closing settings' {
+        $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+        $false -eq $data.SmoothKeyboardNavigation -and (Control $dialog 'PropertyClose')
+    } 12
+    $report.settingsImmediate=$true
+    Invoke-Control $dialog 'PropertyClose'
     $report.stage='panel width'
     Set-RhwpForeground $app
     Select-Menu 'LocalAgentMenu' 'OpenLocalAgentChat'
