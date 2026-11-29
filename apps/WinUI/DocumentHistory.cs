@@ -1,0 +1,209 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Rhwp.WinUI;
+
+internal sealed record HistoryControl(string Kind, uint Slot, string Hash, string Preview);
+internal sealed record HistoryParagraph(uint Section, uint Paragraph, string Identity, string Text, string TextHash,
+    string FormatHash, HistoryControl[] Controls);
+internal sealed record HistoryEntry(Guid Id, string Label, string Source, DateTimeOffset Created)
+{
+    public long Bytes { get; init; }
+    public string Description => $"{Label} · {Source} · {Created.ToLocalTime():g} · {Bytes / 1024.0:N1} KB";
+}
+internal sealed record HistoryDifference(string Kind, string Change, string Before, string After, HistoryParagraph? Anchor)
+{
+    public string Description => Caption + (Before.Length > 0 ? "\n이전  " + Before : "") + (After.Length > 0 ? "\n현재  " + After : "");
+    public string Caption => Anchor is { } p ? $"{Kind} {Change} · {p.Section + 1}구역 {p.Paragraph + 1}문단" : $"{Kind} {Change}";
+}
+
+internal sealed class DocumentHistoryStore(string directory)
+{
+    internal const int Capacity = 24;
+    private const long MaxEntryBytes = 128L * 1024 * 1024;
+    private string EntryPath(Guid id) => Path.Combine(directory, id.ToString("N") + ".history");
+
+    private async Task<FileStream> AcquireAsync(CancellationToken token)
+    {
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, ".history.lock");
+        for (int attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (attempt < 60) { await Task.Delay(50, token).ConfigureAwait(false); }
+        }
+    }
+
+    internal async Task<List<HistoryEntry>> ListAsync(CancellationToken token)
+    {
+        using var lease = await AcquireAsync(token).ConfigureAwait(false);
+        return ReadIndex(token);
+    }
+
+    private List<HistoryEntry> ReadIndex(CancellationToken token)
+    {
+        var entries = new List<HistoryEntry>();
+        foreach (string path in Directory.EnumerateFiles(directory, "*.history"))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id)) continue;
+            using var stream = File.OpenRead(path);
+            if (stream.Length is < 6 or > MaxEntryBytes) continue;
+            try
+            {
+                HistoryEntry entry = ReadHeader(stream);
+                if (entry.Id == id) entries.Add(entry with { Bytes = stream.Length });
+            }
+            catch (Exception error) when (error is JsonException or InvalidDataException or EndOfStreamException)
+            {
+                System.Diagnostics.Debug.WriteLine(error);
+            }
+        }
+        return entries.OrderByDescending(e => e.Created).ThenByDescending(e => e.Id).ToList();
+    }
+
+    private static HistoryEntry ReadHeader(Stream stream)
+    {
+        using var input = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+        int length = input.ReadInt32();
+        if (length is < 1 or > 16_384) throw new InvalidDataException("문서 이력 머리말이 손상되었습니다.");
+        return JsonSerializer.Deserialize<HistoryEntry>(input.ReadBytes(length))
+            ?? throw new InvalidDataException("문서 이력 정보를 읽을 수 없습니다.");
+    }
+
+    internal async Task<HistoryEntry> SaveAsync(string label, string fileName, HistoryParagraph[] paragraphs, CancellationToken token)
+    {
+        var now = DateTimeOffset.Now;
+        var entry = new HistoryEntry(Guid.NewGuid(), string.IsNullOrWhiteSpace(label) ? now.ToString("g") : label.Trim(),
+            Path.GetFileName(fileName), now);
+        if (entry.Label.Length > 160) throw new ArgumentException("이력 이름은 160자까지 입력할 수 있습니다.");
+        using var lease = await AcquireAsync(token).ConfigureAwait(false);
+        string temp = Path.Combine(directory, "." + entry.Id.ToString("N") + ".tmp");
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
+            {
+                byte[] header = JsonSerializer.SerializeToUtf8Bytes(entry);
+                using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+                writer.Write(header.Length);
+                writer.Write(header);
+                await JsonSerializer.SerializeAsync(stream, paragraphs, cancellationToken: token).ConfigureAwait(false);
+                if (stream.Length > MaxEntryBytes) throw new IOException("이 버전은 이력 파일의 크기 한도를 초과했습니다.");
+                stream.Flush(flushToDisk: true);
+            }
+            token.ThrowIfCancellationRequested();
+            File.Move(temp, EntryPath(entry.Id));
+            foreach (HistoryEntry expired in ReadIndex(CancellationToken.None).Skip(Capacity))
+                File.Delete(EntryPath(expired.Id));
+            return entry;
+        }
+        finally { File.Delete(temp); }
+    }
+
+    internal async Task<HistoryParagraph[]> LoadAsync(Guid id, CancellationToken token)
+    {
+        using var lease = await AcquireAsync(token).ConfigureAwait(false);
+        using var stream = File.OpenRead(EntryPath(id));
+        if (stream.Length > MaxEntryBytes || ReadHeader(stream).Id != id)
+            throw new InvalidDataException("선택한 문서 이력을 확인할 수 없습니다.");
+        return await JsonSerializer.DeserializeAsync<HistoryParagraph[]>(stream, cancellationToken: token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("문서 이력 본문을 읽을 수 없습니다.");
+    }
+
+    internal async Task DeleteAsync(Guid? id, CancellationToken token)
+    {
+        using var lease = await AcquireAsync(token).ConfigureAwait(false);
+        if (id is { } selected) File.Delete(EntryPath(selected));
+        else foreach (var entry in ReadIndex(token)) File.Delete(EntryPath(entry.Id));
+    }
+}
+
+internal static class DocumentHistoryComparison
+{
+    internal static List<HistoryDifference> Compare(HistoryParagraph[] before, HistoryParagraph[] after)
+    {
+        var differences = new List<HistoryDifference>();
+        var oldSections = before.ToLookup(p => p.Section);
+        var newSections = after.ToLookup(p => p.Section);
+        foreach (uint sec in oldSections.Select(g => g.Key).Union(newSections.Select(g => g.Key)).Order())
+        {
+            var left = oldSections[sec].ToArray();
+            var right = newSections[sec].ToArray();
+            int[] matches = Enumerable.Repeat(-1, left.Length).ToArray();
+            bool[] used = new bool[right.Length];
+            // IDs can be absent or repeated in imported HWP. Match unique IDs
+            // first, unchanged contents second, then pair adjacent edits.
+            Align(p => p.Identity, unique: true);
+            Align(p => p.TextHash + "/" + string.Join("/", p.Controls.Select(c => c.Hash)), unique: false);
+            int cursor = 0;
+            for (int i = 0; i < left.Length;)
+            {
+                if (matches[i] >= 0) { cursor = Math.Max(cursor, matches[i++] + 1); continue; }
+                int end = i + 1;
+                while (end < left.Length && matches[end] < 0) end++;
+                int limit = end == left.Length ? right.Length : matches[end];
+                while (i < end)
+                {
+                    while (cursor < limit && used[cursor]) cursor++;
+                    if (cursor < limit) { used[cursor] = true; matches[i] = cursor++; }
+                    i++;
+                }
+            }
+            HistoryParagraph? next = right.LastOrDefault() ?? after.FirstOrDefault(p => p.Section > sec) ?? after.LastOrDefault();
+            var deletionAnchors = new HistoryParagraph?[left.Length];
+            for (int i = left.Length - 1; i >= 0; i--)
+            {
+                if (matches[i] >= 0) next = right[matches[i]];
+                deletionAnchors[i] = next;
+            }
+            for (int i = 0; i < left.Length; i++)
+            {
+                var old = left[i];
+                if (matches[i] < 0)
+                {
+                    differences.Add(new("문단", "삭제", old.Text, "", deletionAnchors[i]));
+                    continue;
+                }
+                var current = right[matches[i]];
+                if (old.TextHash != current.TextHash)
+                    differences.Add(new("본문", "변경", old.Text, current.Text, current));
+                if (old.FormatHash != current.FormatHash)
+                    differences.Add(new("문단 서식", "변경", old.Text, current.Text, current));
+                var oldObjects = old.Controls.ToDictionary(c => (c.Kind, c.Slot));
+                foreach (var control in current.Controls)
+                {
+                    oldObjects.Remove((control.Kind, control.Slot), out var previous);
+                    if (previous?.Hash != control.Hash)
+                        differences.Add(new(Kind(control.Kind), previous is null ? "추가" : "변경", previous?.Preview ?? "", control.Preview, current));
+                }
+                foreach (var control in oldObjects.Values)
+                    differences.Add(new(Kind(control.Kind), "삭제", control.Preview, "", current));
+            }
+            for (int i = 0; i < right.Length; i++)
+                if (!used[i]) differences.Add(new("문단", "추가", "", right[i].Text, right[i]));
+
+            void Align(Func<HistoryParagraph, string> key, bool unique)
+            {
+                var candidates = Enumerable.Range(0, right.Length).Where(i => !used[i])
+                    .GroupBy(i => key(right[i])).Where(g => g.Key.Length > 0 && (!unique || g.Count() == 1))
+                    .ToDictionary(g => g.Key, g => new Queue<int>(g));
+                var duplicateIds = unique ? left.GroupBy(key).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet() : null;
+                for (int i = 0; i < left.Length; i++)
+                {
+                    if (matches[i] >= 0) continue;
+                    string k = key(left[i]);
+                    if (duplicateIds?.Contains(k) == true || !candidates.TryGetValue(k, out var queue) || !queue.TryDequeue(out int j)) continue;
+                    matches[i] = j;
+                    used[j] = true;
+                }
+            }
+        }
+        return differences.OrderBy(d => d.Anchor?.Section).ThenBy(d => d.Anchor?.Paragraph).ToList();
+    }
+
+    private static string Kind(string kind) => kind switch
+    {
+        "table" => "표", "image" => "그림", "shape" => "도형", "chart" => "차트", _ => "개체",
+    };
+}

@@ -468,6 +468,7 @@ public sealed partial class DocumentEditor : UserControl
         OpenButton.IsEnabled = available;
         RecentDocumentsMenu.IsEnabled = available && recentDocumentPaths.Length > 0;
         SaveButton.IsEnabled = available && SaveTarget is not null;
+        DocumentHistoryMenu.IsEnabled = available && page is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
         RefreshPdfActions(available);
         RefreshMarkupExportActions(available);
@@ -562,6 +563,7 @@ public sealed partial class DocumentEditor : UserControl
         {
             Task agentCleanup = StopLocalAgentAsync();
             StopOriginalAutoSave();
+            historyWindow?.Cancel();
             recoveryTimer.Stop();
             documentRequest?.Cancel();
             printCancellation?.Cancel();

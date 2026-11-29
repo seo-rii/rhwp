@@ -13,6 +13,12 @@ if (args is ["--status-navigation-contract-only"])
     return;
 }
 
+if (args is ["--document-history-contract-only"])
+{
+    await DocumentHistorySmoke.RunAsync();
+    return;
+}
+
 if (args is ["--blank-tab-contract-only"])
 {
     await EditorSmoke.CheckBlankTabContractAsync();

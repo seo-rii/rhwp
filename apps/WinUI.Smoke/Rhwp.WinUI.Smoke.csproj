@@ -32,6 +32,8 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.CharacterMetrics.cs" Link="NativeWorkerDispatcher.CharacterMetrics.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableObject.cs" Link="NativeWorkerDispatcher.TableObject.cs" />
     <Compile Include="../WinUI/LivePdfContract.cs" Link="LivePdfContract.cs" />
+    <Compile Include="../WinUI/DocumentHistory.cs" Link="DocumentHistory.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.History.cs" Link="NativeWorkerDispatcher.History.cs" />
     <Compile Include="../WinUI/DocumentFileStore.cs" Link="DocumentFileStore.cs" />
     <Compile Include="../WinUI/DocumentRecoveryStore.cs" Link="DocumentRecoveryStore.cs" />
     <Compile Include="../WinUI/DocumentAutomationSnapshot.cs" Link="DocumentAutomationSnapshot.cs" />
