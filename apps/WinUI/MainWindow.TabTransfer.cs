@@ -1,6 +1,9 @@
 using System.Runtime.InteropServices;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
 
 namespace Rhwp.WinUI;
 
@@ -10,7 +13,7 @@ public sealed partial class MainWindow
 
     private void OnTabTearOutWindowRequested(TabView sender, TabViewTabTearOutWindowRequestedEventArgs args)
     {
-        args.NewWindowId = app.CreateTabMoveWindow().AppWindow.Id;
+        args.NewWindowId = app.CreateTabMoveWindow(args.Tabs.FirstOrDefault() as TabViewItem).AppWindow.Id;
     }
 
     private void OnTabTearOutRequested(TabView sender, TabViewTabTearOutRequestedEventArgs args)
@@ -18,7 +21,11 @@ public sealed partial class MainWindow
         // The same native move can merge a tab and then tear it out again.
         // Keep using the window that WinUI is already moving.
         if (args.Tabs.FirstOrDefault() is TabViewItem tab && app.TabMoveWindow is { } destination)
+        {
             MoveTabTo(destination, tab, index: 0);
+            if (destination.OwnsSoleTornOutTab(tab))
+                app.TrackTornOutTab(destination, tab);
+        }
     }
 
     private void OnExternalTornOutTabsDropping(TabView sender, TabViewExternalTornOutTabsDroppingEventArgs args)
@@ -30,7 +37,35 @@ public sealed partial class MainWindow
     private void OnExternalTornOutTabsDropped(TabView sender, TabViewExternalTornOutTabsDroppedEventArgs args)
     {
         if (args.Tabs.FirstOrDefault() is TabViewItem tab && tab.Tag is DocumentEditor { WindowOwner: { } source })
+        {
+            app.NativeTabDropReceived(tab);
             source.MoveTabTo(this, tab, args.DropIndex);
+        }
+    }
+
+    internal nint TabWindowHandle => windowClosed ? 0 : Win32Interop.GetWindowFromWindowId(AppWindow.Id);
+
+    internal bool OwnsSoleTornOutTab(TabViewItem item) => createdForTabTearOut && !windowClosed &&
+        tabs.TabItems.Count == 1 && tabs.TabItems[0] == item && CanTransfer(item);
+
+    internal void AcceptReleasedTab(MainWindow preview, TabViewItem item, PointInt32 pointer)
+    {
+        if (!CanAcceptTransfer || !tabs.CanTearOutTabs || tabs.Visibility != Visibility.Visible ||
+            !AppWindow.IsVisible || tabs.XamlRoot is not { } root)
+            return;
+
+        var point = root.CoordinateConverter.ConvertScreenToLocal(pointer);
+        DependencyObject? hitElement = VisualTreeHelper.FindElementsInHostCoordinates(point, root.Content).FirstOrDefault();
+        while (hitElement is not null && hitElement is not TabViewItem && hitElement != tabs)
+            hitElement = VisualTreeHelper.GetParent(hitElement);
+        var hit = hitElement as TabViewItem;
+        int index = hit is null ? -1 : tabs.TabItems.IndexOf(hit);
+        if (hit is null || index < 0)
+            return;
+        var inTab = root.Content.TransformToVisual(hit).TransformPoint(point);
+        preview.MoveTabTo(this, item, inTab.X < hit.ActualWidth / 2 ? index : index + 1);
+        if (item.Tag is DocumentEditor editor && editor.WindowOwner == this)
+            Activate();
     }
 
     private bool CanAcceptTransfer => !managingDocuments && !closingWindow &&
@@ -69,11 +104,15 @@ public sealed partial class MainWindow
 
     internal void UpdateTabDragAvailability()
     {
-        if (app.TabMoveWindow is null && !windowClosed)
-        {
-            tabs.CanTearOutTabs = tabs.Visibility == Visibility.Visible && tabs.TabItems.Count != 0 &&
-                !managingDocuments && !closingWindow &&
-                tabs.TabItems.OfType<TabViewItem>().All(CanTransfer);
-        }
+        if (windowClosed)
+            return;
+
+        bool ready = tabs.Visibility == Visibility.Visible && tabs.TabItems.Count != 0 &&
+            !managingDocuments && !closingWindow && tabs.TabItems.OfType<TabViewItem>().All(CanTransfer);
+        // WinUI discovers drop targets through CanTearOutTabs. A reserved tear-out window
+        // can outlive the pointer gesture, including while a new editor window opens.
+        // Keep the source registered during the native move, and register ready targets immediately.
+        if (ready || app.TabMoveWindow is null)
+            tabs.CanTearOutTabs = ready;
     }
 }

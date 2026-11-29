@@ -23,6 +23,7 @@ public sealed partial class MainWindow
     private readonly Border tabDragRegion = new() { MinWidth = 48 };
     private bool? tabsBesideMenu;
     private UIElement? currentDragRegion;
+    private OverlappedPresenterState? captionWindowState;
 
     private UIElement CreateHeader()
     {
@@ -119,11 +120,14 @@ public sealed partial class MainWindow
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
     {
-        if (args.DidPresenterChange)
+        var windowState = (sender.Presenter as OverlappedPresenter)?.State;
+        if (args.DidPresenterChange || (args.DidSizeChange && windowState != captionWindowState))
         {
+            captionWindowState = windowState;
             RefreshCaptionTheme();
-            currentDragRegion = null;
         }
+        if (args.DidPresenterChange)
+            currentDragRegion = null;
         if (args.DidPresenterChange || args.DidSizeChange)
             UpdateHeaderLayout();
     }
@@ -135,8 +139,22 @@ public sealed partial class MainWindow
         // Windows draws minimize, maximize/restore, close and their pointer states.
         // Its legacy default follows a different theme from an explicitly themed XAML root.
         AppWindowTitleBar caption = AppWindow.TitleBar;
-        caption.PreferredTheme = header.ActualTheme == ElementTheme.Dark ? TitleBarTheme.Dark : TitleBarTheme.Light;
+        bool dark = header.ActualTheme == ElementTheme.Dark;
+        caption.PreferredTheme = dark ? TitleBarTheme.Dark : TitleBarTheme.Light;
         caption.ButtonBackgroundColor = Colors.Transparent;
         caption.ButtonInactiveBackgroundColor = Colors.Transparent;
+        if (new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
+        {
+            caption.ButtonHoverBackgroundColor = null;
+            caption.ButtonPressedBackgroundColor = null;
+        }
+        else
+        {
+            var tint = dark ? Colors.White : Colors.Black;
+            tint.A = dark ? (byte)24 : (byte)15;
+            caption.ButtonHoverBackgroundColor = tint;
+            tint.A = dark ? (byte)15 : (byte)9;
+            caption.ButtonPressedBackgroundColor = tint;
+        }
     }
 }

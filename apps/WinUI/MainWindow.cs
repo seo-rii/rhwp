@@ -28,6 +28,7 @@ public sealed partial class MainWindow : Window
     };
     private readonly bool extendsTitleBar;
     private readonly bool hasBackdrop;
+    private readonly bool createdForTabTearOut;
     private bool showingTearOutStrip;
     private TabViewItem? activeTab;
     private DocumentEditor? ActiveEditor => activeTab?.Tag as DocumentEditor;
@@ -37,9 +38,12 @@ public sealed partial class MainWindow : Window
     private bool closingWindow;
     private bool windowClosed;
 
+    internal bool IsEmptyTearOutWindow => createdForTabTearOut && tabs.TabItems.Count == 0;
+
     internal MainWindow(App app, bool tearOut)
     {
         this.app = app;
+        createdForTabTearOut = tearOut;
         showingTearOutStrip = tearOut;
         Title = "RHWP";
         extendsTitleBar = AppWindowTitleBar.IsCustomizationSupported();
@@ -163,7 +167,7 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnExitedMoveSize(InputNonClientPointerSource sender, ExitedMoveSizeEventArgs args) =>
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => app.FinishWindowMove(this));
+        app.ScheduleFinishWindowMove(this);
 
     private void InitializeAppIcon()
     {
