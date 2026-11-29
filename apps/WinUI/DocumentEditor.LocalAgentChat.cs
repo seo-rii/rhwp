@@ -309,7 +309,7 @@ public sealed partial class DocumentEditor
                 proposed.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
                 diff.Children.Add(new Border { Child = proposed, BorderThickness = new(3, 0, 0, 0),
                     Padding = new(6, 0, 0, 0), BorderBrush = (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"] });
-                diff.Children.Add(ChatText(entry.Proposal.Replacement.Length == 0 ? "(비우기)" : entry.Proposal.Replacement, selectable: true));
+                diff.Children.Add(ChatText(entry.After, selectable: true));
                 if (before.Length + entry.Proposal.Replacement.Length > 480)
                     content.Children.Add(new Expander { Header = "변경 내용 보기", Content = diff,
                         HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });

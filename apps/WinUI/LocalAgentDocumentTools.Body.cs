@@ -7,6 +7,7 @@ internal sealed record AgentWritingOperation(string Title, TextSelection At, str
 {
     internal override TextSelection PreviewRange(TextSelection target) => At;
     internal override string DisplayBefore(string original) => Before;
+    internal override string DisplayAfter(string replacement) => Title == "문단 나누기" ? "(새 문단)" : base.DisplayAfter(replacement);
     internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page,
         LocalAgentContext context, TextSelection range, CancellationToken token) => worker.WriteAgentTextAsync(page, At, Text, token);
 }
@@ -15,6 +16,9 @@ internal sealed record AgentBodyParagraphs(string Position, TextPosition Anchor,
     : LocalAgentOperation(Style is null ? "새 본문 문단 추가" : $"새 본문 문단 추가 · {Style}")
 {
     internal override string DisplayBefore(string original) => "";
+    internal override string DisplayAfter(string replacement) => string.Join('\n', Paragraphs.Select(p => p.Length == 0 ? "(빈 문단)" : p));
+    internal override string? EmptyPreviewHint => Position switch { "start" => "승인하면 문서 처음에 새 본문 문단이 생깁니다.",
+        "end" => "승인하면 문서 끝에 새 본문 문단이 생깁니다.", _ => "승인하면 지정한 문단 다음에 새 본문 문단이 생깁니다." };
     internal override string? DisplayLocation => Position switch { "start" => "문서 처음 · 새 본문 문단",
         "end" => "문서 끝 · 새 본문 문단", _ => null };
     internal override IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) => ScalarPreview ? [new(Anchor, Anchor)] : [];
@@ -27,6 +31,7 @@ internal sealed record AgentBodyParagraphs(string Position, TextPosition Anchor,
 internal sealed record AgentDeleteParagraph : LocalAgentOperation
 {
     internal AgentDeleteParagraph() : base("문단 삭제 (개체가 있으면 글만 지움)") { }
+    internal override string DisplayAfter(string replacement) => "(문단 삭제)";
     internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
         TextSelection range, CancellationToken token) => worker.DeleteAgentParagraphAsync(page, range, token);
 }

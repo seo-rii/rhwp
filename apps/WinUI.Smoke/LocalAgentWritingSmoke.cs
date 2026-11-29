@@ -173,6 +173,14 @@ internal static partial class LocalAgentSmoke
                     Assert((await worker.GetParagraphStylesAsync(page.Target, new(head, head), token)).CurrentStyleId == style.Id,
                         "the approved style belongs to each inserted paragraph");
                 }
+                var result = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
+                await File.WriteAllBytesAsync(temp, result.Bytes, token);
+                await worker.CancelSaveAsync(result);
+                page = await worker.OpenAsync(temp, token, discardChanges: true);
+                var recovered = await worker.AgentInspectAsync(page.Target, new { kind = "paragraphs", section = 0, from = 0, count = 2 }, token);
+                Assert(recovered.GetProperty("paragraphs")[0].GetProperty("text").GetString() == "표 앞 첫 줄" &&
+                    recovered.GetProperty("paragraphs")[1].GetProperty("text").GetString() == "🌱" &&
+                    (await TableContents()).SequenceEqual(originalForm), "styled body and unchanged form cells survive another HWPX open");
             }
             if (global.CanWriteCellParagraphs)
             {

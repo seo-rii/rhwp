@@ -6,6 +6,7 @@ internal sealed record LocalAgentEdit(int Id, LocalAgentContext Original, LocalA
 {
     internal LocalAgentEditStatus Status { get; set; }
     internal LocalAgentPageTarget? Address => Original.TargetFor(Proposal.TargetId);
+    internal string After => Proposal.Operation?.DisplayAfter(Proposal.Replacement) ?? (Proposal.Replacement.Length == 0 ? "(비우기)" : Proposal.Replacement);
     internal string Before => Proposal.Remote is { } remote ? remote.Text : Address is { } target ? Original.TextAt(target) : Original.Text;
     internal string Location => Proposal.Remote?.Location ?? Proposal.Operation?.DisplayLocation ?? (Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget
         ? Address!.Location : Address is { } target ? $"{Original.PageNumber}쪽 · {target.Location}" : "선택한 텍스트");

@@ -89,7 +89,7 @@ public sealed partial class DocumentEditor
                 if (entry.Status != LocalAgentEditStatus.Pending) continue;
                 previewGeometry[entry] = geometry;
                 if (previewHints.TryGetValue(entry, out var hint))
-                    hint.Text = geometry.Marks.Length == 0 ? "이 범위의 화면 위치를 표시할 수 없습니다." : $"문서에 제안 {entry.Id} 표시 중";
+                    hint.Text = geometry.Marks.Length == 0 ? entry.Proposal.Operation?.EmptyPreviewHint ?? "이 범위의 화면 위치를 표시할 수 없습니다." : $"문서에 제안 {entry.Id} 표시 중";
                 DrawChatPreview(force: true);
             }
         }
@@ -151,7 +151,7 @@ public sealed partial class DocumentEditor
                 double maxRight = Math.Min(placement.Width, cell is null ? placement.Width : cell.X + cell.Width);
                 double available = (maxRight - x) * zoom;
                 if (available < 24) continue;
-                string replacement = entry.Proposal.Replacement;
+                string replacement = entry.After;
                 if (replacement.Length > 90)
                 {
                     int end = char.IsHighSurrogate(replacement[89]) ? 89 : 90;

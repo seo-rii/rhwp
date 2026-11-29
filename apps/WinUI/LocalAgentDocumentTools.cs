@@ -15,6 +15,8 @@ internal abstract record LocalAgentOperation(string Label)
     internal virtual bool RechecksRemoteTarget => false;
     internal virtual string DisplayBefore(string original) => original;
     internal virtual string? DisplayLocation => null;
+    internal virtual string DisplayAfter(string replacement) => replacement.Length == 0 ? "(비우기)" : replacement;
+    internal virtual string? EmptyPreviewHint => null;
     internal virtual TextSelection PreviewRange(TextSelection target) => target;
     internal virtual IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) => [PreviewRange(target)];
     internal virtual Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Prepare => null;
