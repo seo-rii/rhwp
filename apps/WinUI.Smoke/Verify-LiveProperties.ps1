@@ -252,6 +252,50 @@ function Close-DashOptions {
     $expand = (Visible $w 'CellAppearance-borderStyle').GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse() }
 }
+function Invoke-ClearBorderPreset {
+    $id = 'CellAppearance-preset-none'
+    $trace = [ordered]@{ id = $id }
+    $result.clearBorderPreset = $trace
+    $w = Wait-RhwpState $app 'the same property pane remains open after saving the borders' {
+        param($w) $form = Visible $w 'ObjectPropertiesPane'
+        $trace.title = $form.Current.Name
+        $trace.title -ceq '셀 테두리' -and (Visible $form 'PropertyClose') -and (Visible $form 'ObjectPropertiesScroll')
+    } 12
+    $viewport = Visible $w 'ObjectPropertiesScroll'
+    $button = Visible $viewport $id
+    $trace.initiallyVisible = [bool]$button
+    if (!$button) {
+        $peer = Find-RhwpId $viewport $id
+        $trace.peerFound = [bool]$peer
+        if ($peer) { $trace.peerOffscreen = $peer.Current.IsOffscreen; $trace.peerEnabled = $peer.Current.IsEnabled }
+        $item = $null
+        if ($peer -and $peer.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$item)) {
+            $item.ScrollIntoView()
+            $button = Visible $viewport $id
+        }
+    }
+    if (!$button) {
+        $scroll = $viewport.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+        $trace.initialScrollPercent = $scroll.Current.VerticalScrollPercent
+        if (!$scroll.Current.VerticallyScrollable) { throw "The open property pane cannot scroll to $id." }
+        $scroll.SetScrollPercent(-1, 0)
+        $w = Wait-RhwpState $app 'clear border preset in the scrolled property pane' {
+            param($w) $pane = Visible $w 'ObjectPropertiesScroll'
+            if (!$pane) { return $false }
+            if (Visible $pane $id) { return $true }
+            $scroll = $pane.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+            $trace.scrollPercent = $scroll.Current.VerticalScrollPercent
+            if ($trace.scrollPercent -lt 100) {
+                $scroll.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::SmallIncrement)
+            }
+            return $false
+        } 12
+        $button = Visible (Visible $w 'ObjectPropertiesScroll') $id
+    }
+    $trace.button = Control-Path $button
+    $trace.name = $button.Current.Name
+    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
 try {
     Copy-Item -LiteralPath $Fixture -Destination $copy
     $before = Read-TableFile
@@ -335,8 +379,7 @@ try {
     $dashed = Save-Live 'dashed edges on two cells'
     # HWPX LineType2 serializes the model's HWP5 dash (code 2) as DOT.
     Check-BorderEdit $before $dashed 'DOT'
-    $w = Wait-RhwpState $app 'clear border preset' { param($w) Visible $w 'CellAppearance-preset-none' } 12
-    Invoke-Property $w 'CellAppearance-preset-none'
+    Invoke-ClearBorderPreset
     $empty = Save-Live 'clear preset in the existing panel'
     Check-BorderEdit $before $empty 'NONE'
     $w = Close-LiveProperties
