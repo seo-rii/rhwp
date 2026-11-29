@@ -8,16 +8,19 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $ProbeTools 'NativeGuiProbe.Helpers.ps1')
 . (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
-if (-not ('NativeKeyPaintSampler' -as [type])) {
-    Add-Type -Path (Join-Path $ProbeTools 'NativeKeyPaintSampler.cs')
+if ($Scenario -eq 'Paint') {
+    . (Join-Path $PSScriptRoot 'TabFrameSampler.ps1')
+    $pixelReader=[RhwpTabCapture.NativeKeyPaintSampler]
+} else {
+    if (-not ('NativeKeyPaintSampler' -as [type])) { Add-Type -Path (Join-Path $ProbeTools 'NativeKeyPaintSampler.cs') }
+    $pixelReader=[NativeKeyPaintSampler]
 }
 $result = [ordered]@{status='running'; switches=@(); scenario=$Scenario; sampleArea='blank paper in the center of the document viewport'; coverage='fraction of previously white pixels darkened in each physical desktop capture'}
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $result.executableSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
-$coordinates = [NativeKeyPaintSampler]::EnterPhysicalCoordinates()
+$coordinates = $pixelReader::EnterPhysicalCoordinates()
 if ($coordinates -eq [IntPtr]::Zero) { throw 'Per-monitor desktop capture coordinates unavailable.' }
 $app = $null
-$samplers=@{}
 $ownerWindow = [IntPtr]::Zero
 $desc = [System.Windows.Automation.TreeScope]::Descendants
 $ae = [System.Windows.Automation.AutomationElement]
@@ -162,64 +165,71 @@ function Test-TabTransfer($source) {
     $result.stage='finished'
 }
 
-function Read-Paper($record) {
-    $retry=[Diagnostics.Stopwatch]::StartNew()
+function Wait-WhiteBaseline($recorder,[switch]$pump) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
     do {
-        $foreground=[RhwpAcceptanceInput]::GetForegroundWindow()
-        $hit=[RhwpPhysicalProbeWindow]::Hit($paperX+[int]($paperWidth/2),$paperY+[int]($paperHeight/2))
-        $rootHit=[RhwpPhysicalProbeWindow]::Root($hit)
-        $fingerprint="$foreground/$rootHit"
-        if ($record -and $record.lastOwner -ne $fingerprint) {
-            $record.lastOwner=$fingerprint
-            if ($record.owners.Count -lt 18) {
-                $record.owners+=@{foreground=$foreground.ToInt64(); foregroundPid=[RhwpPhysicalProbeWindow]::Owner($foreground);
-                    foregroundCloak=[RhwpPhysicalProbeWindow]::Cloak($foreground); hit=$hit.ToInt64(); hitRoot=$rootHit.ToInt64();
-                    hitPid=[RhwpPhysicalProbeWindow]::Owner($hit); hitCloak=[RhwpPhysicalProbeWindow]::Cloak($rootHit)}
-            }
-        }
-        if ($foreground -ne [IntPtr]::Zero -and [RhwpPhysicalProbeWindow]::Owner($hit) -eq $app.Id) {
-            if (-not $samplers.ContainsKey($foreground)) {
-                $samplers[$foreground]=[NativeKeyPaintSampler]::new($foreground,[uint32]$app.Id,$paperWidth,$paperHeight)
-            }
-            try {
-                # GDI reads the real composited desktop. The established sampler requires all
-                # four corners and the midpoint to belong to the editor PID before AND after.
-                # Its foreground HWND is the one actually observed (including a tear-out host).
-                $pixels=$samplers[$foreground].ReadPixels($paperX,$paperY)
-                return ,$pixels
-            } catch [Management.Automation.MethodInvocationException] {
-                if ($_.Exception.InnerException -isnot [InvalidOperationException]) { throw }
-            }
-        }
-        Start-Sleep -Milliseconds 1
-    } while ($retry.ElapsedMilliseconds -lt 85)
-    throw "No editor-owned physical frame within 85 ms. Origin=$ownerWindow, foreground=$foreground, hit=$hit, hit root=$rootHit."
+        if ($pump) { [System.Windows.Forms.Application]::DoEvents() }
+        if ($recorder.IsReady(25)) { return }
+    } while ($watch.ElapsedMilliseconds -lt 6000)
+    throw 'Could not observe a stable white baseline for 350 ms with the correct five screen owners.'
 }
-
-function Click-And-Sample($target,[bool]$close,[string]$description) {
+function Test-PhysicalColourControl {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $form=[System.Windows.Forms.Form]::new()
+    $recorder=$null
+    try {
+        $form.FormBorderStyle=[System.Windows.Forms.FormBorderStyle]::None
+        $form.StartPosition=[System.Windows.Forms.FormStartPosition]::Manual
+        $form.ShowInTaskbar=$false; $form.TopMost=$true
+        $form.BackColor=[Drawing.Color]::White
+        $form.Bounds=[Drawing.Rectangle]::new($paperX-12,$paperY-12,$paperWidth+24,$paperHeight+24)
+        $form.Show()
+        $form.Refresh()
+        $recorder=[RhwpTabCapture.Recorder]::new([uint32]$PID,$paperX,$paperY,$paperWidth,$paperHeight)
+        Wait-WhiteBaseline $recorder -pump
+        $recorder.MarkInput()
+        $form.BackColor=[Drawing.Color]::Black
+        $form.Refresh()
+        $recorder.InputReturned()
+        $pulse=[Diagnostics.Stopwatch]::StartNew()
+        while ($pulse.ElapsedMilliseconds -lt 180) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 6
+        }
+        $form.BackColor=[Drawing.Color]::White
+        $form.Refresh()
+        while ($pulse.ElapsedMilliseconds -lt [RhwpTabCapture.Recorder]::Duration+20) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 15
+        }
+        $recorder.Finish()
+        $result.colourControl=Measure-TabFrames $recorder $paperPixels
+        $result.colourControl.finalWhite=$recorder.Frames[-1].Dark -le $paperPixels*0.05
+        if ($result.colourControl.blackFrames -eq 0 -or -not $result.colourControl.finalWhite) {
+            throw 'The physical desktop recorder failed to detect the black pulse and return to white on the probe window.'
+        }
+    } finally {
+        if ($recorder) { $recorder.Dispose() }
+        $form.Close(); $form.Dispose()
+    }
+}
+function Click-And-Sample($target,[bool]$close,[string]$description,[int]$attempt) {
     $bounds=$target.Current.BoundingRectangle
     $clickX=if ($close) {[int]($bounds.Left+$bounds.Width/2)} else {[int]($bounds.Left+[Math]::Min(35,$bounds.Width/3))}
     $clickY=[int]($bounds.Top+$bounds.Height/2)
-    $rec=[ordered]@{action=$description;samples=0;maximumSampleGapMs=0;maximumDarkenedPixels=0;paperPixels=$paperPixels;blackFrames=0;owners=@();lastOwner=''}
-    $result.switches+=$rec
-    $baseline=Read-Paper $rec
-    $ink=[NativeKeyPaintSampler]::CompareInk($null,$baseline,$paperWidth)
-    if ($ink.AddedPixels -gt $paperPixels*0.05) { throw 'Reference area is not white document paper.' }
-    $clock=[Diagnostics.Stopwatch]::StartNew()
-    [RhwpAcceptanceInput]::Click($clickX,$clickY,$app.Id)
-    $last=0.0
-    while ($clock.Elapsed.TotalMilliseconds -le 650) {
-        $pixels=Read-Paper $rec
-        $now=$clock.Elapsed.TotalMilliseconds
-        $rec.maximumSampleGapMs=[Math]::Max([double]$rec.maximumSampleGapMs,$now-$last);$last=$now
-        $filled=[NativeKeyPaintSampler]::CompareInk($baseline,$pixels,$paperWidth).AddedPixels
-        $rec.maximumDarkenedPixels=[Math]::Max([int]$rec.maximumDarkenedPixels,[int]$filled)
-        if ($filled -ge $paperPixels*0.85) { $rec.blackFrames++ }
-        $rec.samples++
-        Start-Sleep -Milliseconds 4
-    }
-    $rec.maximumSampleGapMs=[Math]::Round($rec.maximumSampleGapMs,1)
-    if ($rec.samples -lt 8 -or $rec.maximumSampleGapMs -gt 100 -or $rec.blackFrames -gt 0) { throw "Insufficient coverage or black document frames during $description." }
+    $recorder=[RhwpTabCapture.Recorder]::new([uint32]$app.Id,$paperX,$paperY,$paperWidth,$paperHeight)
+    try {
+        Wait-WhiteBaseline $recorder
+        $recorder.MarkInput()
+        [RhwpAcceptanceInput]::Click($clickX,$clickY,$app.Id)
+        $recorder.InputReturned()
+        $recorder.Finish()
+        $rec=Measure-TabFrames $recorder $paperPixels
+        $rec.action=$description; $rec.attempt=$attempt
+        $result.switches+=$rec
+        if ($rec.blackFrames -gt 0) { throw "Observed a black paper frame during $description." }
+        return $rec
+    } finally { $recorder.Dispose() }
 }
 
 try {
@@ -245,33 +255,48 @@ try {
     $paperWidth=40; $paperHeight=14; $paperPixels=$paperWidth*$paperHeight
     $paperX=[int]($v.Left+$v.Width/2-$paperWidth/2); $paperY=[int]($v.Top+$v.Height/2-$paperHeight/2)
     $result.paper=@{x=$paperX;y=$paperY;width=$paperWidth;height=$paperHeight}
-    $deadline=[DateTime]::UtcNow.AddSeconds(8)
-    do {
-        $seed=Read-Paper $null
-        if ([NativeKeyPaintSampler]::CompareInk($null,$seed,$paperWidth).AddedPixels -le $paperPixels*0.05) { break }
-        Start-Sleep -Milliseconds 35
-    } while ([DateTime]::UtcNow -lt $deadline)
+    Test-PhysicalColourControl
+    Set-RhwpForeground $app $ownerWindow
+    $undersampled=@()
     foreach ($index in @(0,1,0,1)) {
+        for ($attempt=1; $attempt -le 2; $attempt++) {
+            $items=@(Read-Tabs $win)
+            if ($attempt -gt 1) {
+                $items[1-$index].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+                $win=Wait-Tabs 2 (1-$index)
+                $items=@(Read-Tabs $win)
+            }
+            $rec=Click-And-Sample $items[$index] $false "switch to tab $index" $attempt
+            $win=Wait-Tabs 2 $index
+            if ($rec.validCoverage) { break }
+            if ($attempt -eq 2) { $undersampled+=$rec.action }
+        }
+    }
+    for ($attempt=1; $attempt -le 2; $attempt++) {
+        if ($attempt -gt 1) {
+            Set-RhwpForeground $app $ownerWindow
+            Send-RhwpKeys $app @(0x11,0x4e)
+            $win=Wait-Tabs 2 1
+        }
         $items=@(Read-Tabs $win)
-        Click-And-Sample $items[$index] $false "switch to tab $index"
-        $win=Wait-Tabs 2 $index
+        $closeButton=Find-RhwpId $items[1] 'CloseButton'
+        if (-not $closeButton) {
+            $closeButton=$items[1].FindFirst($desc,[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button))
+        }
+        if (-not $closeButton -or $closeButton.Current.BoundingRectangle.Width -le 0) { throw 'Cannot physically locate the active tab close button.' }
+        $rec=Click-And-Sample $closeButton $true 'close active tab' $attempt
+        $win=Wait-Tabs 1 0
+        if ($rec.validCoverage) { break }
+        if ($attempt -eq 2) { $undersampled+=$rec.action }
     }
-    $items=@(Read-Tabs $win)
-    $closeButton=Find-RhwpId $items[1] 'CloseButton'
-    if (-not $closeButton) {
-        $closeButton=$items[1].FindFirst($desc,[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button))
-    }
-    if (-not $closeButton -or $closeButton.Current.BoundingRectangle.Width -le 0) { throw 'Cannot physically locate the active tab close button.' }
-    Click-And-Sample $closeButton $true 'close active tab'
-    $win=Wait-Tabs 1 0
+    if ($undersampled.Count) { throw ('Insufficient physical sampling on both attempts for '+($undersampled -join ', ')+'.') }
     $result.status='passed'
 } catch {
     $result.status='failed'; $result.error=$_.Exception.Message
     throw
 } finally {
-    foreach ($sampler in $samplers.Values) { $sampler.Dispose() }
     if ($app) { $result.closedNormally=Stop-RhwpProbe $app }
-    [NativeKeyPaintSampler]::RestoreCoordinates($coordinates)
+    $pixelReader::RestoreCoordinates($coordinates)
     $badExit=$result.status -eq 'passed' -and -not $result.closedNormally
     if ($badExit) { $result.status='failed'; $result.error='The editor did not exit after closing its document window.' }
     Write-RhwpEvidence $Evidence $result
