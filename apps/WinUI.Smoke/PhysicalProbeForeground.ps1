@@ -14,6 +14,16 @@ public static class RhwpPhysicalProbeWindow
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
 
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out int value, int size);
+    public static IntPtr Hit(int x, int y) { return WindowFromPoint(new Point { X = x, Y = y }); }
+    public static IntPtr Root(IntPtr window) { return GetAncestor(window, 2); }
+    public static int Cloak(IntPtr window) {
+        int value;
+        return DwmGetWindowAttribute(window,14,out value,4) >= 0 ? value : -1;
+    }
+    public static bool Position(IntPtr window, int x, int y, int width, int height) {
+        return SetWindowPos(window,IntPtr.Zero,x,y,width,height,0x14);
+    }
     public static uint Owner(IntPtr window) {
         uint pid;
         return GetWindowThreadProcessId(window, out pid) == 0 ? 0 : pid;
