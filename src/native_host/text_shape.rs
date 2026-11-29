@@ -57,6 +57,8 @@ fn allowed(key: &str, shape: Shape) -> bool {
                     | "underlineShape"
                     | "underlineColor"
                     | "strikethrough"
+                    | "emboss"
+                    | "engrave"
                     | "strikeShape"
                     | "strikeColor"
                     | "superscript"
@@ -192,6 +194,11 @@ fn validate(props: &mut Props, shape: Shape) -> Result<(), NativeHostError> {
                 *s = json!(s.as_str().unwrap_or_default().to_ascii_lowercase());
             }
         }
+    }
+    if props.get("emboss") == Some(&Value::Bool(true))
+        && props.get("engrave") == Some(&Value::Bool(true))
+    {
+        return Err(invalid("emboss and engrave are mutually exclusive"));
     }
     if props.get("superscript") == Some(&Value::Bool(true))
         && props.get("subscript") == Some(&Value::Bool(true))
@@ -516,7 +523,12 @@ fn normalized_character(props: &mut Props) {
             json!(if active { "Bottom" } else { "None" }),
         );
     }
-    for (a, b) in [("superscript", "subscript"), ("subscript", "superscript")] {
+    for (a, b) in [
+        ("superscript", "subscript"),
+        ("subscript", "superscript"),
+        ("emboss", "engrave"),
+        ("engrave", "emboss"),
+    ] {
         if props.get(a) == Some(&Value::Bool(true)) {
             props.insert(b.into(), Value::Bool(false));
         }

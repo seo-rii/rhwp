@@ -33,7 +33,8 @@ def run(library):
         def apply(selection, cells=False, **kw):
             return command("formatTextShape", selection=selection, cellBlock=cells, **kw)
 
-        assert worker.host.call("capabilities")["textShapeFormatting"]
+        caps = worker.host.call("capabilities")
+        assert caps["textShapeFormatting"] and caps["characterReliefFormatting"]
         info = ok("new")["info"]
         target = {k: info[k] for k in ("documentId", "revision")}
         cursor = caret(0)
@@ -64,7 +65,7 @@ def run(library):
             restored = get(cursor)["paragraph"]
             assert (restored["headType"], restored["numberingId"]) == original_list
         style = {"underlineType": "Top", "underlineShape": 7, "underlineColor": "#2277bb",
-                 "superscript": True, "kerning": True}
+                 "superscript": True, "kerning": True, "emboss": True, "engrave": False}
         metric_slots = [{"ratio": 121, "spacing": -3}, {"ratio": 97}, {}, {}, {}, {}, {}]
         pending = apply(cursor, character={**style, "metricSlots": metric_slots,
                         "fontSlotNames": ["바탕", None, None, None, None, None, None]})
@@ -90,6 +91,12 @@ def run(library):
         committed = get(first)["character"]
         assert {k: committed[k] for k in style} == style, committed
         assert committed["ratios"][:2] == [121, 97] and committed["spacings"][0] == -3
+        assert apply(first, character={"engrave": True})["historyChanged"]
+        assert get(first)["character"]["engrave"] and not get(first)["character"]["emboss"]
+        edit("undo")
+        assert get(first)["character"]["emboss"] and not get(first)["character"]["engrave"]
+        assert reply("executeCommand", target=target, command={"command": "formatTextShape", "selection": first,
+                     "character": {"emboss": True, "engrave": True}})["code"] == "invalidArgument"
         assert not apply(first, character={"metricSlots": metric_slots})["documentChanged"]
         flow = {"alignment": "right", "marginLeft": 2000, "marginRight": 1000, "indent": -600,
                 "spacingBefore": 150, "spacingAfter": 250, "lineSpacingType": "Fixed", "lineSpacing": 1400,
