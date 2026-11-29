@@ -307,8 +307,17 @@ jobs:
         run: |
           powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
             -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
-            -Evidence './evidence/gui-document-tabs.json'
+            -Evidence './evidence/gui-document-tabs.json' -Scenario RoundTripHistory
           if ($LASTEXITCODE -ne 0) { throw 'Document tab transfer or opening files in tabs failed.' }
+
+      - name: Join the only dirty tab from an independently launched editor and close both windows
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success')
+        shell: pwsh
+        run: |
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Evidence './evidence/gui-independent-last-tab.json' -Scenario IndependentLast
+          if ($LASTEXITCODE -ne 0) { throw 'Last dirty tab transfer or shutting down its editor failed.' }
 
       - name: Save focused Windows acceptance evidence
         if: always()

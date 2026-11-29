@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
-    [Parameter(Mandatory)][string] $Evidence
+    [Parameter(Mandatory)][string] $Evidence,
+    [ValidateSet('All','IndependentLast','RoundTripHistory')][string] $Scenario = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Text;
 
 public static class RhwpTabProbeWindow
 {
@@ -44,18 +46,34 @@ public static class RhwpTabProbeWindow
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumProc callback, IntPtr arg);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hwnd, StringBuilder name, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int count);
+
+    public static string Describe(IntPtr hwnd)
+    {
+        var title = new StringBuilder(200);
+        var kind = new StringBuilder(200);
+        GetWindowTextW(hwnd, title, title.Capacity);
+        GetClassNameW(hwnd, kind, kind.Capacity);
+        return String.Format("{0} owner={1} visible={2} class={3} title={4}",
+            hwnd.ToInt64(), GetWindow(hwnd,4).ToInt64(), IsWindowVisible(hwnd), kind, title);
+    }
+
     public static IntPtr RootAt(int x, int y)
     {
         return GetAncestor(WindowFromPoint(new Point(x, y)), 2);
     }
 
-    public static IntPtr[] VisibleWindows(int process)
+    public static IntPtr[] VisibleWindows(int process) { return ProcessWindows(process, true); }
+    public static IntPtr[] ProcessWindows(int process, bool visibleOnly)
     {
         var result = new List<IntPtr>();
         EnumWindows(delegate(IntPtr hwnd, IntPtr arg) {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            if (pid == process && IsWindowVisible(hwnd)) result.Add(hwnd);
+            if (pid == process && (!visibleOnly || IsWindowVisible(hwnd))) result.Add(hwnd);
             return true;
         }, IntPtr.Zero);
         return result.ToArray();
@@ -310,6 +328,7 @@ $original = if (Test-Path -LiteralPath $settingsPath) { [IO.File]::ReadAllBytes(
 $result = [ordered]@{
     status = 'failed'
     historyAttempts = @()
+    scenario = $Scenario
     executableSha256 = (Get-FileHash -LiteralPath $exe).Hash
 }
 
@@ -319,108 +338,111 @@ try {
     $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $pairWidth = [int]($area.Width * .48)
     $height = [Math]::Min(620, $area.Height * 0.78)
-    $result.stage = 'move the last dirty tab from an independently launched single-tab window'
-    $app = Start-RhwpProbe $exe
-    $destination = @(Wait-DocumentWindows 'the new primary has exactly one blank tab' {
-        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 1 -and
-            (Find-RhwpId $windows[0] 'DocumentCanvas')
-    })[0]
-    $destinationHandle = $destination.Current.NativeWindowHandle
-    Position-EditorWindow $destination ($area.Left + 6) ($area.Top + 25) $pairWidth $height
-    # The destination remains a distinct, editable document after another window's last tab moves in.
-    Focus-TabCanvas $destination
-    Invoke-EditorKeys $destination @(0x35)
-    $null = Wait-DocumentWindows 'the destination tab contains its own unsaved text' {
-        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '5'
-    }
-    $lastLaunch = Start-Process -FilePath $exe -PassThru
-    $windows = @(Wait-DocumentWindows 'independently launched source and destination each contain exactly one tab' {
-        param($windows) $windows.Count -eq 2 -and
-            @($windows | Where-Object { @(Get-DocumentTabs $_).Count -eq 1 }).Count -eq 2
-    })
-    if ($lastLaunch.Id -eq $app.Id -or -not $lastLaunch.WaitForExit(10000) -or $lastLaunch.ExitCode -ne 0) {
-        throw 'The second executable did not redirect its single-tab window.'
-    }
-    $senderWindow = @($windows | Where-Object { $_.Current.NativeWindowHandle -ne $destinationHandle })[0]
-    $senderHandle = $senderWindow.Current.NativeWindowHandle
-    Position-EditorWindow $senderWindow ($area.Right - $pairWidth - 6) ($area.Top + 25) $pairWidth $height
-    Focus-TabCanvas $senderWindow
-    Invoke-EditorKeys $senderWindow @(0x36)
-    $null = Wait-DocumentWindows 'the source window committed the first edit into its native Undo history' {
-        param($windows) $w = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $senderHandle })[0]
-        $w -and (Read-RhwpParagraphs $w) -contains '6'
-    }
-    Invoke-EditorKeys $senderWindow @(0x37)
-    $windows = @(Wait-DocumentWindows 'each original window still owns one dirty document' {
-        param($windows) $sender = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $senderHandle })[0]
-        $windows.Count -eq 2 -and (Read-RhwpParagraphs $sender) -contains '67' -and
-            @($windows | Where-Object { @(Get-DocumentTabs $_).Count -eq 1 -and @(Get-DocumentTabs $_)[0].Current.Name.Contains('*') }).Count -eq 2
-    })
-    $senderWindow = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $senderHandle })[0]
-    $destination = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $destinationHandle })[0]
-    $targetBounds = @(Get-DocumentTabs $destination)[0].Current.BoundingRectangle
-    Drag-DocumentTab (@(Get-DocumentTabs $senderWindow)[0]) ([int]($targetBounds.Left + $targetBounds.Width / 2)) ([int]($targetBounds.Top + $targetBounds.Height / 2)) -source $senderHandle -destination $destinationHandle
-    $destination = @(Wait-DocumentWindows 'the source HWND closes and its dirty document is selected in the remaining window' {
-        param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $destinationHandle -and
-            -not [RhwpTabProbeWindow]::IsWindow([IntPtr]$senderHandle) -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
-            (Read-RhwpParagraphs $windows[0]) -contains '67'
-    })[0]
-    Invoke-EditorKeys $destination @(0x11, 0x5a)
-    $destination = @(Wait-DocumentWindows 'one Undo in the receiving window restores the moved tab to six' {
-        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '6'
-    })[0]
-    foreach ($tab in Get-DocumentTabs $destination) {
-        $rect = $tab.Current.BoundingRectangle
-        [RhwpAcceptanceInput]::Click([int]($rect.Left + [Math]::Min(35, $rect.Width / 3)),
-            [int]($rect.Top + $rect.Height / 2), $app.Id)
-        $deadline = [DateTime]::UtcNow.AddSeconds(3)
-        do {
+    if ($Scenario -ne 'RoundTripHistory') {
+        $result.stage = 'move the last dirty tab from an independently launched single-tab window'
+        $app = Start-RhwpProbe $exe
+        $destination = @(Wait-DocumentWindows 'the new primary has exactly one blank tab' {
+            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 1 -and
+                (Find-RhwpId $windows[0] 'DocumentCanvas')
+        })[0]
+        $destinationHandle = $destination.Current.NativeWindowHandle
+        Position-EditorWindow $destination ($area.Left + 6) ($area.Top + 25) $pairWidth $height
+        # The destination remains a distinct, editable document after another window's last tab moves in.
+        Focus-TabCanvas $destination
+        Invoke-EditorKeys $destination @(0x35)
+        $null = Wait-DocumentWindows 'the destination tab contains its own unsaved text' {
+            param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '5'
+        }
+        $lastLaunch = Start-Process -FilePath $exe -PassThru
+        $windows = @(Wait-DocumentWindows 'independently launched source and destination each contain exactly one tab' {
+            param($windows) $windows.Count -eq 2 -and
+                @($windows | Where-Object { @(Get-DocumentTabs $_).Count -eq 1 }).Count -eq 2
+        })
+        if ($lastLaunch.Id -eq $app.Id -or -not $lastLaunch.WaitForExit(10000) -or $lastLaunch.ExitCode -ne 0) {
+            throw 'The second executable did not redirect its single-tab window.'
+        }
+        $senderWindow = @($windows | Where-Object { $_.Current.NativeWindowHandle -ne $destinationHandle })[0]
+        $senderHandle = $senderWindow.Current.NativeWindowHandle
+        Position-EditorWindow $senderWindow ($area.Right - $pairWidth - 6) ($area.Top + 25) $pairWidth $height
+        Focus-TabCanvas $senderWindow
+        Invoke-EditorKeys $senderWindow @(0x36)
+        $null = Wait-DocumentWindows 'the source window committed the first edit into its native Undo history' {
+            param($windows) $w = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $senderHandle })[0]
+            $w -and (Read-RhwpParagraphs $w) -contains '6'
+        }
+        Invoke-EditorKeys $senderWindow @(0x37)
+        $windows = @(Wait-DocumentWindows 'each original window still owns one dirty document' {
+            param($windows) $sender = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $senderHandle })[0]
+            $windows.Count -eq 2 -and (Read-RhwpParagraphs $sender) -contains '67' -and
+                @($windows | Where-Object { @(Get-DocumentTabs $_).Count -eq 1 -and @(Get-DocumentTabs $_)[0].Current.Name.Contains('*') }).Count -eq 2
+        })
+        $senderWindow = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $senderHandle })[0]
+        $destination = @($windows | Where-Object { $_.Current.NativeWindowHandle -eq $destinationHandle })[0]
+        $targetBounds = @(Get-DocumentTabs $destination)[0].Current.BoundingRectangle
+        Drag-DocumentTab (@(Get-DocumentTabs $senderWindow)[0]) ([int]($targetBounds.Left + $targetBounds.Width / 2)) ([int]($targetBounds.Top + $targetBounds.Height / 2)) -source $senderHandle -destination $destinationHandle
+        $destination = @(Wait-DocumentWindows 'the source HWND closes and its dirty document is selected in the remaining window' {
+            param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $destinationHandle -and
+                -not [RhwpTabProbeWindow]::IsWindow([IntPtr]$senderHandle) -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
+                (Read-RhwpParagraphs $windows[0]) -contains '67'
+        })[0]
+        Invoke-EditorKeys $destination @(0x11, 0x5a)
+        $destination = @(Wait-DocumentWindows 'one Undo in the receiving window restores the moved tab to six' {
+            param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '6'
+        })[0]
+        foreach ($tab in Get-DocumentTabs $destination) {
+            $rect = $tab.Current.BoundingRectangle
+            [RhwpAcceptanceInput]::Click([int]($rect.Left + [Math]::Min(35, $rect.Width / 3)),
+                [int]($rect.Top + $rect.Height / 2), $app.Id)
+            $deadline = [DateTime]::UtcNow.AddSeconds(3)
+            do {
+                if ((Read-RhwpParagraphs $destination) -contains '5') { break }
+                Start-Sleep -Milliseconds 100
+            } while ([DateTime]::UtcNow -lt $deadline)
             if ((Read-RhwpParagraphs $destination) -contains '5') { break }
-            Start-Sleep -Milliseconds 100
-        } while ([DateTime]::UtcNow -lt $deadline)
-        if ((Read-RhwpParagraphs $destination) -contains '5') { break }
+        }
+        $null = Wait-DocumentWindows 'the destination still has its original text after Undo in the transferred document' {
+            param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '5'
+        }
+        $result.lastTabTransfer = [ordered]@{ primaryPid=$app.Id; launcherPid=$lastLaunch.Id; source=$senderHandle;
+            destination=$destinationHandle; tabsBefore=@(1,1); tabsAfter=2; originalWindowClosed=$true;
+            movedText='67'; afterOneUndo='6'; originalDocumentText='5' }
+        # Both edits belong to generated untitled documents. Undo one in each original editor,
+        # then close the exact remaining HWND without any confirmation before starting the next scenario.
+        $result.stage = 'return both independent test documents to a clean blank and close their exact window'
+        Focus-TabCanvas $destination
+        Invoke-EditorKeys $destination @(0x11,0x5a)
+        $destination = @(Wait-DocumentWindows 'undo clears only the original 5 document' {
+            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 1 -and
+                (Read-RhwpParagraphs $windows[0]) -notcontains '5'
+        })[0]
+        $remainingDirty = @(Get-DocumentTabs $destination | Where-Object {$_.Current.Name.Contains('*')})[0]
+        $selection=$null
+        if ($remainingDirty.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+            $selection.Select()
+        } else {
+            $bounds=$remainingDirty.Current.BoundingRectangle
+            $x=[int]($bounds.Left+[Math]::Min(30,$bounds.Width/3))
+            $y=[int]($bounds.Top+$bounds.Height/2)
+            if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne [IntPtr]$destinationHandle) { throw 'The remaining dirty tab is covered.' }
+            [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
+        }
+        $destination = @(Wait-DocumentWindows 'the remaining dirty tab is the transferred six' {
+            param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '6'
+        })[0]
+        Focus-TabCanvas $destination
+        Invoke-EditorKeys $destination @(0x11,0x5a)
+        $destination = @(Wait-DocumentWindows 'both independently launched editors undo to their own clean blank' {
+            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
+                @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 0 -and
+                (Read-RhwpParagraphs $windows[0]) -notcontains '6'
+        })[0]
+        Request-TabWindowClose $destination
+        if (-not $app.WaitForExit(15000)) { throw 'The exact HWND with two clean untitled documents did not exit.' }
+        $result.lastTabTransfer.cleanExit = $true
+        $app.Dispose()
+        $app = $null
+        if ($Scenario -eq 'IndependentLast') { $result.status='passed'; return }
     }
-    $null = Wait-DocumentWindows 'the destination still has its original text after Undo in the transferred document' {
-        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '5'
-    }
-    $result.lastTabTransfer = [ordered]@{ primaryPid=$app.Id; launcherPid=$lastLaunch.Id; source=$senderHandle;
-        destination=$destinationHandle; tabsBefore=@(1,1); tabsAfter=2; originalWindowClosed=$true;
-        movedText='67'; afterOneUndo='6'; originalDocumentText='5' }
-    # Both edits belong to generated untitled documents. Undo one in each original editor,
-    # then close the exact remaining HWND without any confirmation before starting the next scenario.
-    $result.stage = 'return both independent test documents to a clean blank and close their exact window'
-    Focus-TabCanvas $destination
-    Invoke-EditorKeys $destination @(0x11,0x5a)
-    $destination = @(Wait-DocumentWindows 'undo clears only the original 5 document' {
-        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 1 -and
-            (Read-RhwpParagraphs $windows[0]) -notcontains '5'
-    })[0]
-    $remainingDirty = @(Get-DocumentTabs $destination | Where-Object {$_.Current.Name.Contains('*')})[0]
-    $selection=$null
-    if ($remainingDirty.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
-        $selection.Select()
-    } else {
-        $bounds=$remainingDirty.Current.BoundingRectangle
-        $x=[int]($bounds.Left+[Math]::Min(30,$bounds.Width/3))
-        $y=[int]($bounds.Top+$bounds.Height/2)
-        if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne [IntPtr]$destinationHandle) { throw 'The remaining dirty tab is covered.' }
-        [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
-    }
-    $destination = @(Wait-DocumentWindows 'the remaining dirty tab is the transferred six' {
-        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '6'
-    })[0]
-    Focus-TabCanvas $destination
-    Invoke-EditorKeys $destination @(0x11,0x5a)
-    $destination = @(Wait-DocumentWindows 'both independently launched editors undo to their own clean blank' {
-        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
-            @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 0 -and
-            (Read-RhwpParagraphs $windows[0]) -notcontains '6'
-    })[0]
-    Request-TabWindowClose $destination
-    if (-not $app.WaitForExit(15000)) { throw 'The exact HWND with two clean untitled documents did not exit.' }
-    $result.lastTabTransfer.cleanExit = $true
-    $app.Dispose()
-    $app = $null
     $app = Start-RhwpProbe $exe
     $source = @(Wait-DocumentWindows 'one default document tab' {
         param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 1
@@ -665,7 +687,18 @@ try {
 catch {
     $result.error = $_.Exception.Message
     if ($app -and -not $app.HasExited) {
-        try { $result.nativeWindowsAtFailure = @(Get-TabWindowState) } catch {}
+        try {
+            $result.nativeWindowsAtFailure = @(Get-TabWindowState)
+            $result.allNativeHandles = @([RhwpTabProbeWindow]::ProcessWindows($app.Id,$false) | ForEach-Object {[RhwpTabProbeWindow]::Describe($_)})
+            $result.threadStates = @($app.Threads | ForEach-Object { "$($_.Id) $($_.ThreadState)" })
+            $testPipe = [IO.Pipes.NamedPipeClientStream]::new('.', "rhwp.winui.launch.$($app.Id)", [IO.Pipes.PipeDirection]::InOut)
+            try { $testPipe.Connect(500); $result.launchRouterResponding=$true }
+            catch { $result.launchRouterResponding=$false }
+            finally { $testPipe.Dispose() }
+            if ($env:RHWP_TAB_DIAGNOSTICS -and (Test-Path $env:RHWP_TAB_DIAGNOSTICS)) {
+                $result.lifecycleTrace=@(Get-Content $env:RHWP_TAB_DIAGNOSTICS -Tail 100)
+            }
+        } catch { $result.shutdownInspection = $_.Exception.Message }
     }
     throw
 }

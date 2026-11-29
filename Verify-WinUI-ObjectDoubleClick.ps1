@@ -219,23 +219,59 @@ function Wait-ObjectWindow([string] $title, [string[]] $controls) {
     return $script:foundObjectWindow
 }
 
-function Get-FormHit([double] $x, [double] $y) {
-    $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
-    for ($i = 0; $hit -and $i -lt 35; $i++) {
-        if ($hit.Current.AutomationId -ceq 'ObjectPropertiesScroll') { return $true }
-        $hit = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
-    }
-    return $false
+function Wait-FormScroll($pattern, [double] $minimum, [double] $maximum) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(4)
+    do {
+        $value = $pattern.Current.VerticalScrollPercent
+        if ($value -ge $minimum -and $value -le $maximum) { return $value }
+        Start-Sleep -Milliseconds 70
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The form scroll percentage stayed at $value (expected $minimum to $maximum)."
 }
 
-function Find-PaneBandHit($rect, [double[]] $heights) {
-    foreach ($fy in $heights) {
-        foreach ($fx in @(0.2, 0.5, 0.8)) {
-            $x = [Math]::Floor($rect.Left + $rect.Width * $fx)
-            $y = [Math]::Floor($rect.Top + $rect.Height * $fy)
-            if (Get-FormHit $x $y) { return [ordered]@{ x=$x; y=$y } }
+function Test-FormWheel($pattern, $visible, [double] $verticalFraction) {
+    $pattern.SetScrollPercent(-1.0, 0.0)
+    $null = Wait-FormScroll $pattern 0 1
+    $x = [int]($visible.Left + $visible.Width * .32)
+    $y = [int]($visible.Top + $visible.Height * $verticalFraction)
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::Wheel($x, $y, $app.Id, -360)
+    $after = Wait-FormScroll $pattern 1 100
+    return [ordered]@{ x=$x; y=$y; percentAfterWheel=$after }
+}
+
+function Find-VisibleFormField($pane, $clip, [string[]] $ids) {
+    foreach ($id in $ids) {
+        $field = Find-RhwpId $pane $id
+        if (-not $field -or $field.Current.IsOffscreen -or -not $field.Current.IsEnabled) { continue }
+        $rect = [System.Windows.Rect]::Intersect($field.Current.BoundingRectangle, $clip)
+        if (-not $rect.IsEmpty -and $rect.Width -ge 4 -and $rect.Height -ge 4) {
+            return [ordered]@{ id=$id; element=$field; bounds=$rect }
         }
     }
+}
+
+function Test-PhysicalFormField($field, $clip) {
+    $target = $field.element
+    $edit = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Edit))
+    if ($edit -and -not $edit.Current.IsOffscreen) { $target = $edit }
+    $r = [System.Windows.Rect]::Intersect($target.Current.BoundingRectangle, $clip)
+    if ($r.IsEmpty -or $r.Height -lt 3) { throw "The field $($field.id) has no visible input target." }
+    $x=$r.Left + $r.Width * .43; $y=$r.Top + $r.Height * .60
+    Assert-RhwpForeground $app
+    [RhwpAcceptanceInput]::Click([int]$x, [int]$y, $app.Id)
+    $deadline = [DateTime]::UtcNow.AddSeconds(4)
+    do {
+        $cursor = [System.Windows.Automation.AutomationElement]::FocusedElement
+        for ($i = 0; $cursor -and $i -lt 30; $i++) {
+            if ($cursor.Current.AutomationId -eq $field.id) { return $true }
+            $cursor = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($cursor)
+        }
+        Start-Sleep -Milliseconds 90
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $false
 }
 
 function Measure-ObjectPaneBody($pane, [string[]] $lowerIds) {
@@ -251,35 +287,29 @@ function Measure-ObjectPaneBody($pane, [string[]] $lowerIds) {
     $band = [System.Windows.Rect]::new($paneBounds.Left, $top.Bottom, $paneBounds.Width, $available)
     $visible = [System.Windows.Rect]::Intersect($bounds, $band)
     if ($visible.IsEmpty -or $visible.Height -lt $available * 0.78) { throw "The visible form is shorter than the header/footer space: $visible / $available." }
-    $upperHit = Find-PaneBandHit $visible @(0.08, 0.16, 0.24)
-    $lowerHit = Find-PaneBandHit $visible @(0.92, 0.84, 0.76)
-    if (-not $upperHit -or -not $lowerHit) { throw "Form hit test failed: visible=$visible, form=$bounds, available=$available, upper=$upperHit, lower=$lowerHit." }
-    $measurement = [ordered]@{ body=$visible.Height; available=$available; upperHit=$upperHit; lowerHit=$lowerHit }
     $pattern = $null
-    if ($scroll.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable) {
+    $canScroll = $scroll.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable
+    $measurement = [ordered]@{ body=$visible.ToString(); form=$bounds.ToString(); available=$available; scrollable=$canScroll }
+    $result.lastFormProbe = $measurement
+    if ($canScroll) {
         $initial = $pattern.Current.VerticalScrollPercent
+        # WinUI's XAML island may return DesktopChildSiteBridge from FromPoint. Real wheel input
+        # at both edges must change this form's own scroll state, not the document behind it.
+        $measurement.upperHit = Test-FormWheel $pattern $visible .10
+        $measurement.lowerHit = Test-FormWheel $pattern $visible .90
         $pattern.SetScrollPercent(-1.0, 100.0)
-        $found = $null
-        $deadline = [DateTime]::UtcNow.AddSeconds(7)
-        do {
-            foreach ($id in $lowerIds) {
-                $field = Find-RhwpId $pane $id
-                if (-not $field -or $field.Current.IsOffscreen) { continue }
-                $region = [System.Windows.Rect]::Intersect($field.Current.BoundingRectangle, $visible)
-                if (-not $region.IsEmpty -and $region.Height -ge 3 -and (Find-PaneBandHit $region @(0.5))) { $found = $id; break }
-            }
-            if ($found -and $pattern.Current.VerticalScrollPercent -ge 97) { break }
-            Start-Sleep -Milliseconds 100
-        } while ([DateTime]::UtcNow -lt $deadline)
-        if (-not $found -or $pattern.Current.VerticalScrollPercent -lt 97 -or
-            [Math]::Abs($header.Current.BoundingRectangle.Top - $top.Top) -gt 1 -or
-            [Math]::Abs($close.Current.BoundingRectangle.Top - $bottom.Top) -gt 1) {
-            throw 'The lower form field could not be reached while the header and Cancel button stayed fixed.'
-        }
-        $measurement.scrolledTo = $found
-        $measurement.footerRemainedFixed = $true
-        $pattern.SetScrollPercent(-1.0, $initial)
+        $null = Wait-FormScroll $pattern 97 100
     } elseif ($bounds.Bottom -gt $bottom.Bottom + 2) { throw 'The long form has no operable vertical scroll provider.' }
+    $lower = Find-VisibleFormField $pane $visible $lowerIds
+    if (-not $lower) { throw ('No lower form field is visible at the end: ' + ($lowerIds -join ', ')) }
+    if (-not (Test-PhysicalFormField $lower $visible) -or
+        [Math]::Abs($header.Current.BoundingRectangle.Top - $top.Top) -gt 1 -or
+        [Math]::Abs($close.Current.BoundingRectangle.Top - $bottom.Top) -gt 1) {
+        throw "The lower field $($lower.id) must receive a physical mouse click while header and Cancel stay fixed."
+    }
+    $measurement.lowerField = $lower.id
+    $measurement.footerRemainedFixed = $true
+    if ($canScroll) { $pattern.SetScrollPercent(-1.0, $initial); $null = Wait-FormScroll $pattern ([Math]::Max(0,$initial-1)) ([Math]::Min(100,$initial+1)) }
     return $measurement
 }
 
@@ -388,6 +418,7 @@ try {
     [IO.File]::WriteAllText($settingsPath, '{"Theme":0,"DefaultAgent":0}')
     $window = Start-Fixture
     $shapeFailure = $null
+    $result.formErrors = [ordered]@{}
     if ($geometryData.drawing) {
         try {
             $result.stage = 'select the drawn rectangle through a physical click'
@@ -453,7 +484,13 @@ try {
     Select-ObjectWithDoubleClick $border '표 속성' $tableStatus
     $pane = Wait-ObjectPane '표 속성' $tableControls
     $result.defaultPresentation = 'side'
-    $result.tableBody = Measure-ObjectPaneBody $pane @('TableObjectOuterBottom', 'TableObjectOuterTop')
+    try { $result.tableBody = Measure-ObjectPaneBody $pane @('TableObjectOuterBottom', 'TableObjectOuterTop') }
+    catch {
+        $result.formErrors['table'] = $_.Exception.Message
+        $scroller = Find-RhwpId $pane 'ObjectPropertiesScroll'
+        $pattern = $null
+        if ($scroller.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable) { $pattern.SetScrollPercent(-1.0, 0.0) }
+    }
     $inline = Find-RhwpId $pane 'TableObjectTreatAsCharacter'
     if (-not $inline -or -not $inline.Current.IsEnabled) { throw 'The editable table placement control is missing.' }
     $inlinePattern = $inline.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
@@ -501,7 +538,13 @@ try {
     $result.pictureAfterRestart = 'window'
     Invoke-ObjectPropertyControl $popup 'ObjectPropertiesDock'
     $pane = Wait-ObjectPane '그림 속성' $pictureControls
-    $result.pictureBody = Measure-ObjectPaneBody $pane @('PictureCaptionText', 'PicturePlacement', 'PictureKeepAspect')
+    try { $result.pictureBody = Measure-ObjectPaneBody $pane @('PictureCaptionText', 'PicturePlacement', 'PictureKeepAspect') }
+    catch {
+        $result.formErrors['picture'] = $_.Exception.Message
+        $scroller = Find-RhwpId $pane 'ObjectPropertiesScroll'
+        $pattern = $null
+        if ($scroller.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable) { $pattern.SetScrollPercent(-1.0, 0.0) }
+    }
     Assert-PresentationPreference 0
     Invoke-ObjectPropertyControl $pane 'PropertyClose'
     $window = Wait-PropertiesClosed '그림 선택됨'
@@ -556,10 +599,30 @@ try {
     }
     $result.pictureAndTableInteractionsPassed = $true
     if ($shapeFailure) { $result.stage = $result.shapeFailureStage; throw $shapeFailure }
+    if ($result.formErrors.Count) { $result.stage = 'physical scrolling in the docked property forms'; throw ($result.formErrors.Values -join ' / ') }
     $result.status = 'passed'
 }
 catch {
     $result.error = $_.Exception.Message
+    try {
+        if ($app -and -not $app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $b = $root.Current.BoundingRectangle
+            $desktop = [System.Windows.Forms.Screen]::FromHandle($app.MainWindowHandle).Bounds
+            $clip = [System.Windows.Rect]::Intersect($b, [System.Windows.Rect]::new($desktop.X, $desktop.Y, $desktop.Width, $desktop.Height))
+            if (-not $clip.IsEmpty -and $clip.Width -gt 1 -and $clip.Height -gt 1) {
+                $bitmap = [Drawing.Bitmap]::new([int]$clip.Width, [int]$clip.Height)
+                try {
+                    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+                    try { $graphics.CopyFromScreen([int]$clip.X, [int]$clip.Y, 0, 0, $bitmap.Size) } finally { $graphics.Dispose() }
+                    $path = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Evidence), 'failure.png')
+                    $bitmap.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+                    $result.failureScreenshot = [IO.Path]::GetFileName($path)
+                }
+                finally { $bitmap.Dispose() }
+            }
+        }
+    } catch { $result.failureScreenshotError = $_.Exception.Message }
     throw
 }
 finally {

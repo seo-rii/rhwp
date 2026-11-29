@@ -57,7 +57,7 @@ function Click-Ui($e) {
     if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0 -or $e.Current.ProcessId -ne $app.Id) {
         throw "The control has no clickable bounds [$($e.Current.Name)]."
     }
-    $point = [System.Windows.Point]::new()
+    $point = [System.Windows.Point]::new(0.0, 0.0)
     if (-not $e.TryGetClickablePoint([ref]$point)) { $point = [System.Windows.Point]::new($r.X + $r.Width / 2, $r.Y + $r.Height / 2) }
     $result.lastClick = [ordered]@{ name=$e.Current.Name; id=$e.Current.AutomationId; bounds=$r.ToString(); x=$point.X; y=$point.Y }
     [RhwpAcceptanceInput]::Click([int]$point.X, [int]$point.Y, $app.Id)
