@@ -50,11 +50,18 @@ public sealed partial class PropertyWindow : Window
     }
 
     internal static async Task<bool> ShowAsync(Window owner, string title, FrameworkElement content,
-        Func<bool>? apply, int height, Action? dock = null)
+        Func<bool>? apply, int height, Action? dock = null, CancellationToken cancellation = default)
     {
+        if (cancellation.IsCancellationRequested) return false;
         var window = new PropertyWindow(owner, title, content, apply, dock);
+        using var registration = cancellation.Register(() =>
+        {
+            if (window.DispatcherQueue.HasThreadAccess) window.Dismiss();
+            else window.DispatcherQueue.TryEnqueue(window.Dismiss);
+        });
         try
         {
+            if (cancellation.IsCancellationRequested) return false;
             window.PlaceOver(owner, height);
             window.Activate();
             return await window.dismissed.Task;
@@ -79,6 +86,7 @@ public sealed partial class PropertyWindow : Window
 
     private void Dismiss()
     {
+        if (dismissed.Task.IsCompleted) return;
         DetachWindowResources();
         Close();
     }

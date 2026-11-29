@@ -7,6 +7,9 @@
           Background="Transparent" AllowDrop="True" KeyboardAcceleratorPlacementMode="Hidden">
 
         <Grid.Resources>
+            <DataTemplate x:Key="HistoryTextItemTemplate">
+                <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,4" />
+            </DataTemplate>
             <Style x:Key="ToolbarIconButtonStyle" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
                 <Setter Property="Width" Value="32" />
                 <Setter Property="Height" Value="32" />
@@ -26,6 +29,7 @@
             <KeyboardAccelerator Key="Number0" Modifiers="Control" Invoked="OnZoomAcceleratorInvoked" />
             <KeyboardAccelerator Key="B" Modifiers="Control" Invoked="OnBoldAcceleratorInvoked" />
             <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
+            <KeyboardAccelerator Key="H" Modifiers="Control,Shift" Invoked="OnHistoryAccelerator" />
             <KeyboardAccelerator Key="H" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
             <KeyboardAccelerator Key="F2" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
             <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="OnPrintAcceleratorInvoked" />
@@ -138,6 +142,9 @@
                                     IsEnabled="{x:Bind FindToolbarButton.IsEnabled, Mode=OneWay}"
                                     AutomationProperties.AutomationId="ReplaceInDocument"
                                     KeyboardAcceleratorTextOverride="Ctrl+H / Ctrl+F2" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem x:Name="DocumentHistoryMenu" Text="문서 이력 관리…" Click="OnHistoryClicked"
+                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+H" AutomationProperties.AutomationId="DocumentHistoryMenu" />
                 </MenuBarItem>
                 <MenuBarItem x:Name="FormattingMenu" Title="서식" Visibility="Collapsed"
                             AutomationProperties.AutomationId="FormattingMenu">

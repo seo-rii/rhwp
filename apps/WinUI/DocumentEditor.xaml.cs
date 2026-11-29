@@ -66,6 +66,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal void DetachFromWindow()
     {
+        historyWindow?.Cancel();
         SetWindowActivation(false);
         viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner = null;
@@ -329,6 +330,8 @@ public sealed partial class DocumentEditor : UserControl
             PageInfo? result = await action(request.Token);
             if (closing || request.IsCancellationRequested)
                 return false;
+            if (priorPage?.Target.DocumentId != result?.Target.DocumentId)
+                historyWindow?.Cancel();
             ClearPage();
             if (resetZoom)
             {
@@ -468,6 +471,7 @@ public sealed partial class DocumentEditor : UserControl
         OpenButton.IsEnabled = available;
         RecentDocumentsMenu.IsEnabled = available && recentDocumentPaths.Length > 0;
         SaveButton.IsEnabled = available && SaveTarget is not null;
+        DocumentHistoryMenu.IsEnabled = available && page is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
         RefreshPdfActions(available);
         RefreshMarkupExportActions(available);
@@ -561,6 +565,7 @@ public sealed partial class DocumentEditor : UserControl
         try
         {
             Task agentCleanup = StopLocalAgentAsync();
+            historyWindow?.Cancel();
             recoveryTimer.Stop();
             documentRequest?.Cancel();
             printCancellation?.Cancel();
