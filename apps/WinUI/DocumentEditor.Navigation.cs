@@ -113,9 +113,9 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private void NavigateViewport(ViewportOffset target, bool keyboard)
+    private void NavigateViewport(ViewportOffset target, bool keyboard, bool fromOwnedWindow = false)
     {
-        if (!editorWindowActive || directViewportManipulation || PinchOwnsViewport || suspendedView is not null)
+        if ((!editorWindowActive && !fromOwnedWindow) || directViewportManipulation || PinchOwnsViewport || suspendedView is not null)
             return;
 
         target = target.Clamp(PageScroll.ScrollableWidth, PageScroll.ScrollableHeight);
