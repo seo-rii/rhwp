@@ -126,6 +126,33 @@ internal static partial class LocalAgentSmoke
                 "approved vertical merge is saved");
             await Undo();
             Assert(Texts(await Cells()).SequenceEqual(original), "one undo restores both merged cells");
+
+            var expectedCounts = new Dictionary<string,int> {
+                ["table:insert-row-above"] = 6, ["table:insert-row-below"] = 6,
+                ["table:insert-col-left"] = 6, ["table:insert-col-right"] = 6,
+                ["table:delete-row"] = 2, ["table:delete-col"] = 2, ["table:delete"] = 0,
+            };
+            var ctx = (await Observe()).Context;
+            var addressed = ctx.Targets!.Single(t => ctx.TextAt(t) == "기준");
+            var at = addressed.Range!.Anchor;
+            var list = LocalAgentDocumentTools.For(ctx).Single(tool => tool.Name == "list_commands");
+            async Task<string[]> EnabledTableCommands(TextPosition p)
+            {
+                var available = ctx with { Caret = p };
+                var result = await list.Read!(worker, page, available, JsonSerializer.SerializeToElement(new { }), token);
+                return JsonSerializer.SerializeToElement(result).GetProperty("commands").EnumerateArray()
+                    .Where(v => v.GetProperty("enabled").GetBoolean())
+                    .Select(v => v.GetProperty("id").GetString()!).Where(v => v.StartsWith("table:", StringComparison.Ordinal)).Order().ToArray();
+            }
+            Assert((await EnabledTableCommands(at)).SequenceEqual(expectedCounts.Keys.Order()), "the selected table cell enables all seven Studio table commands");
+            Assert((await EnabledTableCommands(ctx.FirstBody!)).Length == 0, "body text does not enable table commands");
+            foreach (var (command, count) in expectedCounts)
+            {
+                await Apply("run_command", new { command, find = "기준" });
+                Assert((await Cells()).Length == count, $"approved {command} changes the actual HWPX grid");
+                await Undo();
+                Assert(Texts(await Cells()).SequenceEqual(original), $"one undo restores {command}");
+            }
         }
         finally { await worker.CloseAsync(); }
     }

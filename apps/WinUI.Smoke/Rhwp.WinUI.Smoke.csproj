@@ -44,6 +44,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.CharacterMetrics.cs" Link="NativeWorkerDispatcher.CharacterMetrics.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableResize.cs" Link="NativeWorkerDispatcher.TableResize.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableObject.cs" Link="NativeWorkerDispatcher.TableObject.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.ObjectDeletion.cs" Link="NativeWorkerDispatcher.ObjectDeletion.cs" />
     <Compile Include="../WinUI/LivePdfContract.cs" Link="LivePdfContract.cs" />
     <Compile Include="../WinUI/DocumentHistory.cs" Link="DocumentHistory.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.History.cs" Link="NativeWorkerDispatcher.History.cs" />
