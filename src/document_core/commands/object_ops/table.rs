@@ -1705,7 +1705,15 @@ impl DocumentCore {
             HwpError::RenderError(format!("셀 내 컨트롤 {} 범위 초과", inner_control_idx))
         })?;
         let pic = match ctrl {
-            Control::Picture(p) => p,
+            Control::Picture(p) => p.as_ref(),
+            Control::Shape(shape)
+                if matches!(shape.as_ref(), crate::model::shape::ShapeObject::Picture(_)) =>
+            {
+                let crate::model::shape::ShapeObject::Picture(picture) = shape.as_ref() else {
+                    unreachable!()
+                };
+                picture.as_ref()
+            }
             _ => {
                 return Err(HwpError::RenderError(
                     "지정된 셀 내 컨트롤이 그림이 아닙니다".to_string(),
@@ -1779,7 +1787,15 @@ impl DocumentCore {
                     HwpError::RenderError(format!("셀 내 컨트롤 {} 범위 초과", inner_control_idx))
                 })?;
             let pic = match ctrl {
-                Control::Picture(p) => p,
+                Control::Picture(p) => p.as_mut(),
+                Control::Shape(shape)
+                    if matches!(shape.as_ref(), crate::model::shape::ShapeObject::Picture(_)) =>
+                {
+                    let crate::model::shape::ShapeObject::Picture(picture) = shape.as_mut() else {
+                        unreachable!()
+                    };
+                    picture.as_mut()
+                }
                 _ => {
                     return Err(HwpError::RenderError(
                         "지정된 셀 내 컨트롤이 그림이 아닙니다".to_string(),
@@ -1789,6 +1805,7 @@ impl DocumentCore {
             let had_caption = pic.caption.is_some();
             let caption_width_before = super::picture::picture_caption_text_width(pic);
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
+            Self::apply_picture_caption_text(pic, props_json, &caption_styles, dpi, hwp3_layout)?;
             super::picture::reflow_picture_caption_if_width_changed(
                 pic,
                 caption_width_before,
@@ -1841,7 +1858,7 @@ impl DocumentCore {
             parent_para_idx,
             cell_path_json,
             inner_control_idx,
-            |c| matches!(c, Control::Picture(_)),
+            |c| matches!(c, Control::Picture(_)) || matches!(c,Control::Shape(shape) if matches!(shape.as_ref(),crate::model::shape::ShapeObject::Picture(_))),
             "그림이",
         )
     }

@@ -55,7 +55,7 @@ impl NativePictureObjectAddress {
         let paragraph = core.native_text_paragraph(&position).ok()?;
         let picture = match paragraph.controls.get(self.control as usize)? {
             Control::Picture(picture) => picture,
-            Control::Shape(shape) if self.cell_path.is_empty() => match shape.as_ref() {
+            Control::Shape(shape) => match shape.as_ref() {
                 ShapeObject::Picture(picture) => picture,
                 _ => return None,
             },
@@ -117,8 +117,7 @@ pub struct NativePicturePlacement {
 }
 
 impl NativePicturePlacement {
-    fn from_picture(picture: &Picture) -> Self {
-        let attr = &picture.common;
+    pub(super) fn from_common(attr: &crate::model::shape::CommonObjAttr) -> Self {
         Self {
             treat_as_char: attr.treat_as_char,
             horz_rel_to: format!("{:?}", attr.horz_rel_to),
@@ -132,7 +131,7 @@ impl NativePicturePlacement {
         }
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         matches!(
             self.horz_rel_to.as_str(),
             "Paper" | "Page" | "Column" | "Para"
@@ -170,12 +169,82 @@ pub struct NativeDrawingObject {
     pub shape_type: &'static str,
 }
 
+/// Original embedded file bytes, with no scaling, preview transcoding or recompression.
+pub struct NativePictureOriginal {
+    pub bytes: Box<[u8]>,
+    pub mime_type: &'static str,
+    pub extension: &'static str,
+}
+
 pub(super) enum DrawingObjectHit {
     Picture(NativePictureObject),
     Shape(NativeDrawingObject),
 }
 
 impl NativeDocumentSession {
+    pub fn picture_original(
+        &self,
+        revision: u64,
+        address: &NativePictureObjectAddress,
+        limit: usize,
+        reserve: impl FnOnce(usize) -> bool,
+    ) -> Result<NativePictureOriginal, NativeHostError> {
+        use crate::model::bin_data::{content_index, BinDataBytes};
+
+        self.check_revision(revision)?;
+        let core = self.document();
+        let (picture, _) = address.resolve(core).ok_or_else(|| {
+            NativeHostError::InvalidArgument("picture address is outside the document".into())
+        })?;
+        let contents = &core.document().bin_data_content;
+        let resource = content_index(contents, picture.image_attr.bin_data_id)
+            .and_then(|index| contents.get(index))
+            .ok_or_else(|| {
+                NativeHostError::Unsupported("this picture has no embedded original".into())
+            })?;
+        let size = match &resource.data {
+            BinDataBytes::Loaded(bytes) => Some(bytes.len()),
+            BinDataBytes::Lazy { resolver, key } => resolver.stable_size_bound(key),
+        };
+        let budget = size.unwrap_or(limit).min(limit);
+        if !reserve(budget) {
+            return Err(NativeHostError::LimitExceeded(
+                "original image exceeds the buffer budget".into(),
+            ));
+        }
+        let bytes = resource.data.load_limited(budget).ok_or_else(|| {
+            NativeHostError::LimitExceeded("original image exceeds the byte limit".into())
+        })?;
+        if bytes.is_empty() {
+            return Err(NativeHostError::Unsupported(
+                "this picture has no embedded original".into(),
+            ));
+        }
+        let mime_type = crate::renderer::image_resolver::detect_image_mime_type(&bytes);
+        let extension = match mime_type {
+            "image/png" => "png",
+            "image/jpeg" if resource.extension.eq_ignore_ascii_case("jpeg") => "jpeg",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            "image/tiff" if resource.extension.eq_ignore_ascii_case("tif") => "tif",
+            "image/tiff" => "tiff",
+            "image/svg+xml" => "svg",
+            "image/x-wmf" => "wmf",
+            "image/x-emf" => "emf",
+            "image/x-pcx" => "pcx",
+            "application/postscript" if resource.extension.eq_ignore_ascii_case("ai") => "ai",
+            "application/postscript" => "eps",
+            _ => "bin",
+        };
+        Ok(NativePictureOriginal {
+            bytes: bytes.into_boxed_slice(),
+            mime_type,
+            extension,
+        })
+    }
+
     pub(super) fn drawing_object_at(
         &self,
         revision: u64,
@@ -193,8 +262,8 @@ impl NativeDocumentSession {
         let core = self.document();
         let point = BoundingBox::new(x, y, 0.0, 0.0);
         Ok(core.with_page_tree_cached(page, |tree| {
-            Ok(find_drawn_object(&tree.root, &|node| {
-                drawing_shape(core, node, x, y)
+            Ok(find_drawn_object(&tree.root, None, &|node, enclosing| {
+                drawing_shape(core, node, enclosing, x, y)
                     .map(DrawingObjectHit::Shape)
                     .or_else(|| {
                         picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
@@ -309,18 +378,29 @@ fn find_picture(
     node: &RenderNode,
     matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
 ) -> Option<NativePictureObject> {
-    find_drawn_object(node, &|node| picture_from_node(core, node, matches))
+    find_drawn_object(node, None, &|node, _| {
+        picture_from_node(core, node, matches)
+    })
 }
 
-fn find_drawn_object<T>(node: &RenderNode, hit: &impl Fn(&RenderNode) -> Option<T>) -> Option<T> {
+fn find_drawn_object<'a, T>(
+    node: &'a RenderNode,
+    table: Option<&'a RenderNode>,
+    hit: &impl Fn(&RenderNode, Option<&RenderNode>) -> Option<T>,
+) -> Option<T> {
     if node.node_type.is_page_area() || matches!(node.node_type, RenderNodeType::FootnoteArea) {
         return None;
     }
+    let containing_table = if matches!(node.node_type, RenderNodeType::Table(_)) {
+        Some(node)
+    } else {
+        table
+    };
     node.children
         .iter()
         .rev()
-        .find_map(|child| find_drawn_object(child, hit))
-        .or_else(|| hit(node))
+        .find_map(|child| find_drawn_object(child, containing_table, hit))
+        .or_else(|| hit(node, table))
 }
 
 fn picture_from_node(
@@ -340,15 +420,8 @@ fn picture_from_node(
         return None;
     }
     let (picture, owner_editable) = address.resolve(core)?;
-    let placement = address
-        .cell_path
-        .is_empty()
-        .then(|| NativePicturePlacement::from_picture(picture));
-    let caption = address
-        .cell_path
-        .is_empty()
-        .then(|| read_picture_caption(picture))
-        .flatten();
+    let placement = Some(NativePicturePlacement::from_common(&picture.common));
+    let caption = read_picture_caption(picture);
     Some(NativePictureObject {
         address,
         bounds: NativeInteractionBounds {
@@ -375,6 +448,7 @@ fn picture_from_node(
 fn drawing_shape(
     core: &DocumentCore,
     node: &RenderNode,
+    enclosing_table: Option<&RenderNode>,
     x: f64,
     y: f64,
 ) -> Option<NativeDrawingObject> {
@@ -404,35 +478,6 @@ fn drawing_shape(
         RenderNodeType::Path(shape) => {
             (address!(shape), shape.transform, shape.connector_endpoints)
         }
-        _ => return None,
-    };
-    let (section, paragraph, control, cell, cell_paragraph, table) = address;
-    let cell_path = match (cell, cell_paragraph, table) {
-        (None, None, None) => Vec::new(),
-        (Some(cell), Some(para), Some(table)) => vec![NativeCellPathEntry {
-            control: u32::try_from(table).ok()?,
-            cell: u32::try_from(cell).ok()?,
-            paragraph: u32::try_from(para).ok()?,
-        }],
-        _ => return None,
-    };
-    let position = NativeTextPosition {
-        section: u32::try_from(section).ok()?,
-        paragraph: u32::try_from(paragraph).ok()?,
-        scalar_offset: 0,
-        cell_path,
-    };
-    let model = core.native_text_paragraph(&position).ok()?;
-    let Control::Shape(shape) = model.controls.get(control)? else {
-        return None;
-    };
-    let shape_type = match shape.as_ref() {
-        ShapeObject::Line(_) => "line",
-        ShapeObject::Rectangle(_) => "rectangle",
-        ShapeObject::Ellipse(_) => "ellipse",
-        ShapeObject::Arc(_) => "arc",
-        ShapeObject::Polygon(_) => "polygon",
-        ShapeObject::Curve(_) => "curve",
         _ => return None,
     };
     let bbox = node.bbox;
@@ -468,6 +513,39 @@ fn drawing_shape(
     if !hit {
         return None;
     }
+    let (section, paragraph, control, cell, cell_paragraph, table) = address;
+    let position = match (cell, cell_paragraph, table, enclosing_table) {
+        (None, None, None, None) => NativeTextPosition {
+            section: section.try_into().ok()?,
+            paragraph: paragraph.try_into().ok()?,
+            scalar_offset: 0,
+            cell_path: Vec::new(),
+        },
+        (Some(index), Some(para), Some(_), Some(container)) => {
+            let RenderNodeType::Table(meta) = &container.node_type else {
+                return None;
+            };
+            let table =
+                super::table_cell_selection::LayoutTableAddress::from_node(container, meta)?;
+            let mut position = table.cell_position(index)?;
+            position.cell_path.last_mut()?.paragraph = para.try_into().ok()?;
+            position
+        }
+        _ => return None,
+    };
+    let model = core.native_text_paragraph(&position).ok()?;
+    let Control::Shape(shape) = model.controls.get(control)? else {
+        return None;
+    };
+    let shape_type = match shape.as_ref() {
+        ShapeObject::Line(_) => "line",
+        ShapeObject::Rectangle(_) => "rectangle",
+        ShapeObject::Ellipse(_) => "ellipse",
+        ShapeObject::Arc(_) => "arc",
+        ShapeObject::Polygon(_) => "polygon",
+        ShapeObject::Curve(_) => "curve",
+        _ => return None,
+    };
     let points = [
         (bbox.x, bbox.y),
         (bbox.x + bbox.width, bbox.y),
@@ -695,10 +773,10 @@ impl NativeEditor {
         let width = width.filter(|v| *v != picture.common.width);
         let height = height.filter(|v| *v != picture.common.height);
         if (placement.is_some() || caption_text.is_some())
-            && (!address.cell_path.is_empty() || picture.common.locked || picture.lock)
+            && (!owner_editable || picture.common.locked || picture.lock)
         {
             return Err(NativeHostError::Unsupported(
-                "placement and caption editing require an unlocked picture in the body".into(),
+                "placement and caption editing require an unlocked picture and owner".into(),
             ));
         }
         if placement.as_ref().is_some_and(|value| !value.valid()) {
@@ -706,8 +784,8 @@ impl NativeEditor {
                 "invalid picture placement".into(),
             ));
         }
-        let placement =
-            placement.filter(|value| *value != NativePicturePlacement::from_picture(picture));
+        let placement = placement
+            .filter(|value| *value != NativePicturePlacement::from_common(&picture.common));
         let caption_text = if let Some(text) = caption_text {
             if text.len() > 4096 || text.chars().any(char::is_control) {
                 return Err(NativeHostError::InvalidArgument(

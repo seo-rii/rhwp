@@ -183,6 +183,15 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         bytes: Vec<u8>,
     },
+    ShapeObject {
+        target: NativeRuntimeTarget,
+        address: NativePictureObjectAddress,
+    },
+    ExportPictureOriginal {
+        target: NativeRuntimeTarget,
+        address: NativePictureObjectAddress,
+        max_output_bytes: Option<usize>,
+    },
     PictureObjectAt {
         target: NativeRuntimeTarget,
         page: u32,
@@ -443,6 +452,50 @@ impl NativeRuntimeCommand {
                 return Err(NativeRuntimeError::InvalidArgument);
             }
             return Ok(*max_output_bytes);
+        }
+        if let Self::ShapeObject { address, .. }
+        | Self::ExecuteCommand {
+            command: NativeEditCommand::EditShapeText { shape: address },
+            ..
+        } = self
+        {
+            return Ok(address
+                .cell_path
+                .capacity()
+                .saturating_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >()));
+        }
+        if let Self::ExecuteCommand {
+            command: NativeEditCommand::UpdateShapeObject { shape, properties },
+            ..
+        } = self
+        {
+            let address_bytes = shape
+                .cell_path
+                .capacity()
+                .saturating_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >());
+            return Ok(
+                address_bytes.saturating_add(super::shape_object::property_bytes(properties))
+            );
+        }
+        if let Self::ExportPictureOriginal {
+            address,
+            max_output_bytes,
+            ..
+        } = self
+        {
+            if max_output_bytes.is_some_and(|bytes| !(1..=MAX_DOCUMENT_BYTES).contains(&bytes)) {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
+            return Ok(address
+                .cell_path
+                .capacity()
+                .saturating_mul(std::mem::size_of::<
+                    crate::document_core::native_interaction::NativeCellPathEntry,
+                >()));
         }
         let pdf_budget = match self {
             Self::ExportPdf {
@@ -824,6 +877,14 @@ pub enum NativeRuntimeOutput {
         rects: Vec<NativeSelectionRect>,
     },
     Edited(NativeEditOutcome),
+    ShapeObject {
+        target: NativeRuntimeTarget,
+        shape: super::shape_object::NativeShapeObject,
+    },
+    PictureOriginal {
+        target: NativeRuntimeTarget,
+        original: super::picture_object::NativePictureOriginal,
+    },
     ExportedDocumentMarkup {
         target: NativeRuntimeTarget,
         format: NativeMarkupFormat,
@@ -882,6 +943,8 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::HitTest { .. } => "HitTest",
             Self::SelectionRects { .. } => "SelectionRects",
             Self::Edited(_) => "Edited",
+            Self::ShapeObject { .. } => "ShapeObject",
+            Self::PictureOriginal { .. } => "PictureOriginal",
             Self::ExportedPdf { .. } => "ExportedPdf",
             Self::ExportedDocumentMarkup { .. } => "ExportedDocumentMarkup",
             Self::Frame { .. } => "Frame",

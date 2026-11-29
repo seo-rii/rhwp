@@ -857,10 +857,17 @@ def table_object_properties(library):
             assert outcome["selection"] == typed["selection"], outcome
             return outcome
 
-        unchanged = apply("setTableObjectProperties", properties={"paddingTop": properties["paddingTop"]})
+        placement = properties["placement"]
+        assert placement and isinstance(placement["treatAsChar"], bool)
+        unchanged = apply("setTableObjectProperties", properties={"paddingTop": properties["paddingTop"], "placement": placement})
         assert not unchanged["documentChanged"]
         changed_properties = {"outerLeft": 500, "paddingTop": 250, "cellSpacing": 100,
                               "repeatHeader": True, "pageBreak": 2}
+        changed_properties["placement"] = {**placement, "treatAsChar": not placement["treatAsChar"],
+            "textWrap": "TopAndBottom", "horzRelTo": "Column", "horzAlign": "Center", "horzOffset": -170,
+            "vertRelTo": "Para", "vertAlign": "Top", "vertOffset": 270, "allowOverlap": True}
+        changed_properties["restrictInPage"] = True
+        changed_properties["keepWithAnchor"] = True
         initial_revision = target["revision"]
         outcome = apply("setTableObjectProperties", properties=changed_properties)
         assert outcome["documentChanged"] and outcome["historyChanged"]

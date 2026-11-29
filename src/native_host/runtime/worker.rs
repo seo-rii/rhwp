@@ -105,6 +105,7 @@ fn execute(
     command: NativeRuntimeCommand,
     shared: &Shared,
     phase: &AtomicU8,
+    reservation: &ByteReservation,
 ) -> Result<NativeRuntimeOutput, NativeHostError> {
     use NativeRuntimeCommand as C;
     use NativeRuntimeOutput as O;
@@ -154,6 +155,29 @@ fn execute(
             doc.editor()?
                 .insert_picture(target.revision, &bytes)
                 .map(O::Edited)
+        }
+        C::ShapeObject { target, address } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::ShapeObject {
+                target,
+                shape: doc.session().shape_object(target.revision, &address)?,
+            })
+        }
+        C::ExportPictureOriginal {
+            target,
+            address,
+            max_output_bytes,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let original = doc.session().picture_original(
+                target.revision,
+                &address,
+                max_output_bytes.unwrap_or(MAX_DOCUMENT_BYTES),
+                |bytes| reservation.grow_to(bytes),
+            )?;
+            Ok(O::PictureOriginal { target, original })
         }
         C::PictureObjectAt {
             target,
@@ -892,6 +916,7 @@ pub(super) fn worker_loop(
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
+                | NativeRuntimeCommand::ShapeObject { .. }
         );
         let mut result = if request
             .phase
@@ -910,6 +935,7 @@ pub(super) fn worker_loop(
                 request.command,
                 shared,
                 &request.phase,
+                &request.reservation,
             )
             .map_err(NativeRuntimeFailure::from)
         };
@@ -920,6 +946,8 @@ pub(super) fn worker_loop(
                 .text
                 .capacity()
                 .saturating_add(context.context.selected_text.capacity()),
+            Ok(NativeRuntimeOutput::ShapeObject { shape, .. }) => shape.retained_bytes(),
+            Ok(NativeRuntimeOutput::PictureOriginal { original, .. }) => original.bytes.len(),
             Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
             Ok(
                 NativeRuntimeOutput::ExportedPdf { bytes, .. }

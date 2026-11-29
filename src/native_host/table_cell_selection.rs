@@ -393,7 +393,7 @@ impl CellRange {
     }
 }
 
-struct LayoutTableAddress<'a> {
+pub(super) struct LayoutTableAddress<'a> {
     section: usize,
     paragraph: usize,
     control: usize,
@@ -401,7 +401,7 @@ struct LayoutTableAddress<'a> {
 }
 
 impl<'a> LayoutTableAddress<'a> {
-    fn from_node(node: &'a RenderNode, table: &'a TableNode) -> Option<Self> {
+    pub(super) fn from_node(node: &'a RenderNode, table: &'a TableNode) -> Option<Self> {
         let section = table.section_index?;
         let paragraph = table.para_index?;
         let control = table.control_index?;
@@ -451,7 +451,7 @@ impl<'a> LayoutTableAddress<'a> {
             })
     }
 
-    fn cell_position(&self, index: usize) -> Option<NativeTextPosition> {
+    pub(super) fn cell_position(&self, index: usize) -> Option<NativeTextPosition> {
         if self.parents.len() >= NATIVE_CELL_PATH_MAX_DEPTH {
             return None;
         }
