@@ -91,17 +91,29 @@ public sealed partial class DocumentEditor
         PageCanvas.CapturePointer(args.Pointer);
         dragPointer = args.Pointer.PointerId;
         StartPageDragScroll();
+        if (click is not null) BeginTablePress(current, location, click);
         QueuePointerSelection(current, location, extend: false, click: click);
     }
 
     private void OnPagePointerMoved(object sender, PointerRoutedEventArgs args)
     {
+        if (dragPointer is null && args.Pointer.PointerDeviceType == PointerDeviceType.Mouse)
+        {
+            HoverTableEdge(args.GetCurrentPoint(PageCanvas).Position);
+            return;
+        }
         if (dragPointer != args.Pointer.PointerId || !ContinueTextDrag(args.GetCurrentPoint(Root).Position))
             return;
 
         PointerPoint pointer = args.GetCurrentPoint(PageScroll);
         if (!pointer.Properties.IsLeftButtonPressed)
             return;
+
+        if (UpdateTableDrag(args.GetCurrentPoint(PageCanvas).Position))
+        {
+            args.Handled = true;
+            return;
+        }
 
         Point point = OutsidePageViewport(pointer.Position)
             ? PageDragEdgePoint(pointer.Position) : args.GetCurrentPoint(PageCanvas).Position;
@@ -123,7 +135,11 @@ public sealed partial class DocumentEditor
         Point point = OutsidePageViewport(pointer) ? PageDragEdgePoint(pointer) : args.GetCurrentPoint(PageCanvas).Position;
         bool dragged = ContinueTextDrag(args.GetCurrentPoint(Root).Position);
         if (dragged && AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
-            QueuePointerSelection(current, location, extend: true, final: true);
+        {
+            if (!FinishTablePress(args.GetCurrentPoint(PageCanvas).Position, current, location))
+                QueuePointerSelection(current, location, extend: true, final: true);
+        }
+        else ClearTablePress();
         dragPointer = null;
         PageCanvas.ReleasePointerCapture(args.Pointer);
         RefreshFormattingActions();
@@ -153,6 +169,12 @@ public sealed partial class DocumentEditor
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (tablePress?.Moved is not null && args.Key == VirtualKey.Escape)
+        {
+            CancelPageDrag();
+            args.Handled = true;
+            return;
+        }
         if (pictureResizeDrag is not null && args.Key == VirtualKey.Escape)
         {
             CancelPictureResize();
@@ -788,6 +810,12 @@ public sealed partial class DocumentEditor
 
     private async void OnDirectPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (tablePress?.Moved is not null && args.Key == VirtualKey.Escape)
+        {
+            CancelPageDrag();
+            args.Handled = true;
+            return;
+        }
         if (!directEditing || IsKeyPressed(VirtualKey.Menu))
             return;
 
@@ -1049,6 +1077,7 @@ public sealed partial class DocumentEditor
         previewText = "";
         if (!preservePointer)
         {
+            ClearTablePress();
             StopPageDragScroll();
             dragPointer = null;
             lastPageClick = null;
