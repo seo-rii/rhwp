@@ -675,7 +675,7 @@
                                  MaxHeight="104" Visibility="Collapsed" ScrollViewer.VerticalScrollBarVisibility="Auto"
                                  AutomationProperties.AutomationId="LocalAgentChatProposal" />
                         <Button x:Name="ChatApply" Content="선택한 텍스트 바꾸기" Visibility="Collapsed"
-                                Click="OnApplyChatProposalClicked" />
+                                AutomationProperties.AutomationId="LocalAgentChatApply" Click="OnApplyChatProposalClicked" />
                         <TextBox x:Name="ChatInstruction" Header="메시지" AcceptsReturn="True" TextWrapping="Wrap"
                                  MinHeight="54" MaxHeight="96" TextChanged="OnChatInstructionChanged"
                                  AutomationProperties.AutomationId="LocalAgentChatInstruction" />

@@ -37,13 +37,19 @@ internal static class LocalAgentCli
     }
 
     internal static Task<LocalAgentReply> RunChatAsync(LocalAgentProvider provider, string prompt,
-        LocalAgentContext context, CancellationToken cancellation) => InWorkspaceAsync(provider, async (exe, workspace) =>
+        LocalAgentContext context, CancellationToken cancellation) => InWorkspaceAsync(provider, (exe, workspace) =>
     {
         string app = Environment.ProcessPath ?? throw new InvalidOperationException("RHWP 실행 파일을 확인할 수 없습니다.");
-        string[] arguments = ChatProviderArguments(provider, app, Path.GetFileName(workspace), context.CanPropose);
+        string[] arguments = ChatProviderArguments(provider, app, Path.GetFileName(workspace), context);
+        return ExchangeChatAsync(provider, CreateProviderStartInfo(provider, exe, workspace, arguments), prompt, context, cancellation);
+    });
+
+    internal static async Task<LocalAgentReply> ExchangeChatAsync(LocalAgentProvider provider, ProcessStartInfo start,
+        string prompt, LocalAgentContext context, CancellationToken cancellation)
+    {
+        string workspace = start.WorkingDirectory;
         await File.WriteAllTextAsync(Path.Combine(workspace, LocalAgentMcpServer.ContextFile),
             JsonSerializer.Serialize(context, PromptJson), Utf8, cancellation).ConfigureAwait(false);
-        ProcessStartInfo start = CreateProviderStartInfo(provider, exe, workspace, arguments);
         string text = await RunProcessAsync(start, prompt, RunTimeout, cancellation).ConfigureAwait(false);
         if (!File.Exists(Path.Combine(workspace, LocalAgentMcpServer.ReadyFile)))
             throw new InvalidOperationException($"{DisplayName(provider)}에서 RHWP MCP 연결을 확인할 수 없습니다.");
@@ -53,12 +59,11 @@ internal static class LocalAgentCli
         if (context.CanPropose && File.Exists(proposalFile))
         {
             proposal = LocalAgentMcpServer.ReadBoundedFile<LocalAgentProposal>(proposalFile);
-            if (!string.Equals(proposal.ContextSha256, context.ComputeHash(), StringComparison.Ordinal) ||
-                !LocalAgentMcpServer.IsValidReplacement(proposal.Replacement))
-                throw new InvalidDataException("선택한 텍스트와 일치하는 AI 제안을 읽을 수 없습니다.");
+            if (!context.Accepts(proposal))
+                throw new InvalidDataException("현재 문서와 일치하는 AI 제안을 읽을 수 없습니다.");
         }
         return new LocalAgentReply(text, proposal);
-    });
+    }
 
     private static async Task<T> InWorkspaceAsync<T>(LocalAgentProvider provider, Func<string, string, Task<T>> run)
     {
@@ -88,15 +93,16 @@ internal static class LocalAgentCli
         return start;
     }
 
-    internal static string[] ChatProviderArguments(LocalAgentProvider provider, string app, string session, bool canPropose)
+    internal static string[] ChatProviderArguments(LocalAgentProvider provider, string app, string session, LocalAgentContext context)
     {
+        string[] tools = LocalAgentMcpServer.ToolNames(context);
         if (provider == LocalAgentProvider.Codex)
         {
             string[] arguments = ProviderArguments(provider);
             string executable = app.Replace("\\", "\\\\").Replace("\"", "\\\"");
             arguments[Array.IndexOf(arguments, "mcp_servers={}")] =
                 $"mcp_servers={{rhwp={{command=\"{executable}\",args=[\"{LocalAgentMcpServer.Command}\",\"{session}\"]," +
-                "startup_timeout_sec=30,tool_timeout_sec=10}}";
+                $"enabled_tools={JsonSerializer.Serialize(tools)},startup_timeout_sec=30,tool_timeout_sec=10}}}}";
             return arguments;
         }
         if (provider != LocalAgentProvider.Claude)
@@ -110,8 +116,7 @@ internal static class LocalAgentCli
         [
             "--print", "--input-format", "text", "--output-format", "text", "--restricted", "--tools", "",
             "--setting-sources", "", "--strict-mcp-config", "--mcp-config", config,
-            "--permission-mode", "dontAsk", "--allowedTools", canPropose
-                ? "mcp__rhwp__read_context,mcp__rhwp__propose_replacement" : "mcp__rhwp__read_context",
+            "--permission-mode", "dontAsk", "--allowedTools", string.Join(",", tools.Select(name => $"mcp__rhwp__{name}")),
             "--no-chrome", "--no-session-persistence", "--max-turns", "5", "--disable-slash-commands",
         ];
     }

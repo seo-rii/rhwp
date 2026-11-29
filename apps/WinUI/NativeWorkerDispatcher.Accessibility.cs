@@ -19,8 +19,68 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<DocumentAutomationSnapshot?> GetAutomationPageAsync(PageInfo page,
         CancellationToken cancellation) => ReadAutomationAsync(page, pageScoped: true, cancellation);
 
+    public async Task<DocumentAutomationSnapshot?> GetAgentPageAsync(PageInfo page, CancellationToken token)
+    {
+        // The page tree lists painted text runs. Empty cells may have no run at all.
+        // A single-page document can use the logical tree directly, including empty cells.
+        if (page.PageCount == 1)
+            return await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true);
+
+        DocumentAutomationSnapshot? visible = await ReadAutomationAsync(page, true, token, editRanges: true);
+        var paragraphs = new Dictionary<string, DocumentAutomationParagraph>(StringComparer.Ordinal);
+        if (visible is not null)
+            foreach (var node in visible.Paragraphs)
+                paragraphs[node.Key] = node with { Range = null };
+
+        var sections = visible?.Paragraphs.Select(node => node.Address).OfType<TextPosition>()
+            .GroupBy(start => start.Section).ToArray();
+        bool truncated = visible?.Truncated ?? false;
+        if (sections is { Length: > 0 })
+        {
+            foreach (var section in sections)
+                Include(await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true,
+                    range: new { section = section.Key, startParagraph = section.Min(p => p.Paragraph),
+                        endParagraph = checked(section.Max(p => p.Paragraph) + 1) }));
+        }
+        else
+            Include(await ReadAutomationAsync(page, false, token, editRanges: true, geometry: true));
+
+        return new DocumentAutomationSnapshot(paragraphs.Values.ToArray(), truncated);
+
+        void Include(DocumentAutomationSnapshot? logical)
+        {
+            truncated |= logical is null || logical.Truncated;
+            if (logical is null)
+                return;
+            foreach (var node in logical.Paragraphs)
+                if (node.StartPage == page.Page && node.EndPage == page.Page)
+                    paragraphs[node.Key] = node;
+        }
+    }
+
+    internal async Task<EditResult> ApplyAgentPageEditAsync(PageInfo page, LocalAgentContext context,
+        LocalAgentProposal proposal, CancellationToken token)
+    {
+        if (context.Scope != "page" || page.Target != context.Source || page.Page + 1 != context.PageNumber ||
+            page.FontGeneration != context.FontGeneration ||
+            !context.Accepts(proposal) ||
+            context.Targets?.SingleOrDefault(t => t.Id == proposal.TargetId)?.Range is not { } range)
+            throw new InvalidOperationException("문서 또는 쪽이 바뀌어 제안을 적용할 수 없습니다.");
+
+        NativeDocumentInfo info = await GetDocumentInfoAsync(page.Target, token);
+        if (info.FontGeneration != context.FontGeneration)
+            throw new InvalidOperationException("쪽 배치가 바뀌어 제안을 적용할 수 없습니다.");
+        if (info.CompositionId is not null)
+            throw new InvalidOperationException("입력 조합이 끝난 후 다시 시도하세요.");
+        if (!info.Editing)
+            await BeginEditAsync(page.Target, new TextSelection(range.Anchor, range.Anchor), token);
+        return await ApplyEdit(page.Target,
+            new { op = "replaceRange", target = page.Target, selection = range, text = proposal.Replacement }, token);
+    }
+
     private Task<DocumentAutomationSnapshot?> ReadAutomationAsync(PageInfo page, bool pageScoped,
-        CancellationToken cancellation) => Dispatch<DocumentAutomationSnapshot?>(token =>
+        CancellationToken cancellation, bool editRanges = false, bool geometry = false, object? range = null) =>
+        Dispatch<DocumentAutomationSnapshot?>(token =>
     {
         if (accessibilitySnapshots is null)
         {
@@ -42,20 +102,24 @@ internal sealed partial class NativeWorkerDispatcher
         };
         if (pageScoped)
             request["page"] = page.Page;
+        if (geometry)
+            request["geometry"] = true;
+        if (range is not null)
+            request["range"] = range;
 
         JsonElement reply = Submit(EnsureWorker(), new
         {
             op = "accessibility", target = page.Target, request,
         }, token);
 
-        return ReadAutomationDocument(reply, page, pageScoped ? page.Page : null);
+        return ReadAutomationDocument(reply, page, pageScoped ? page.Page : null, editRanges);
     }, cancellation);
 
     private static bool HasCapability(JsonElement report, string name) =>
         report.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.True;
 
     internal static DocumentAutomationSnapshot ReadAutomationDocument(JsonElement reply, PageInfo page,
-        uint? expectedPage)
+        uint? expectedPage, bool editRanges = false)
     {
         if (reply.GetProperty("kind").GetString() != "accessibility" ||
             Read<DocumentTarget>(reply.GetProperty("target")) != page.Target)
@@ -103,17 +167,38 @@ internal sealed partial class NativeWorkerDispatcher
                 !double.IsFinite(bound.Height) || bound.Width <= 0 || bound.Height <= 0))
                 throw new InvalidDataException("Native 접근성 위치가 올바르지 않습니다.");
             boundsCount += bounds.Length;
-            paragraphs.Add(new DocumentAutomationParagraph(node.Key, node.Text, node.TextComplete, cells, bounds));
+            TextPosition? end = editRanges && node.End.ValueKind == JsonValueKind.Object ?
+                Read<TextPosition>(node.End) : null;
+            // Logical paragraphs can wrap only an inline table. Such an empty text span has
+            // valid structural endpoints, but the scalar editor cannot begin an edit there.
+            bool editable = expectedPage is null && node.TextComplete && node.Geometry is
+                { Status: "complete", StartCaret: { } first, EndCaret: { } last } &&
+                ValidPageCaret(first) && ValidPageCaret(last) &&
+                end?.CellPath is not null && end.Section == node.Start.Section &&
+                end.Paragraph == node.Start.Paragraph && end.CellPath.SequenceEqual(path) &&
+                node.Start.ScalarOffset == 0 && end.ScalarOffset == node.Text.EnumerateRunes().Count();
+            paragraphs.Add(new DocumentAutomationParagraph(node.Key, node.Text, node.TextComplete, cells, bounds)
+            {
+                Address = editRanges ? node.Start : null,
+                Range = editable ? new TextSelection(node.Start, end!) : null,
+                StartPage = node.Geometry?.StartCaret?.Page, EndPage = node.Geometry?.EndCaret?.Page,
+            });
         }
 
         return new DocumentAutomationSnapshot(paragraphs, snapshot.Truncated || !snapshot.Complete);
+
+        bool ValidPageCaret(PageCaret caret) => caret.Page == page.Page && double.IsFinite(caret.X) &&
+            double.IsFinite(caret.Y) && double.IsFinite(caret.Height) && caret.Height > 0;
     }
 
     private sealed record AutomationData(ulong Revision, ulong FontGeneration, string Scope, uint? Page,
         AutomationNode[] Nodes, bool Complete, bool Truncated);
 
     private sealed record AutomationNode(string Key, string Role, TextPosition Start, string Text,
-        bool TextComplete, GridCellData? CellLayout, CaretBounds[]? PageBounds);
+        bool TextComplete, GridCellData? CellLayout, CaretBounds[]? PageBounds, JsonElement End,
+        NodeGeometry? Geometry);
+
+    private sealed record NodeGeometry(string? Status, PageCaret? StartCaret, PageCaret? EndCaret);
 
     private sealed record GridCellData(int Row, int Column, int RowSpan, int ColumnSpan,
         int RowCount, int ColumnCount)
