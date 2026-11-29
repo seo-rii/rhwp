@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string] $Helpers,
     [Parameter(Mandatory)][string] $Evidence,
     [string] $NativeDll,
-    [switch] $DisposableProfile
+    [switch] $DisposableProfile,
+    [scriptblock] $ObserveContext
 )
 $ErrorActionPreference='Stop'
 if (!$DisposableProfile -or ![Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') {
@@ -23,11 +24,16 @@ $handlers='Software\Microsoft\Windows\CurrentVersion\PreviewHandlers'
 $receipt='Software\rhwp\ExplorerPreview'
 $appId='{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}'
 $hk=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryView]::Registry64)
+$merged=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::ClassesRoot,[Microsoft.Win32.RegistryView]::Registry64)
+$machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
 $id=[Guid]::NewGuid().ToString('N')
+$prog="RHWP.PreviewAcceptance.HwpDocs.$id"
+$progSlot="$classes\$prog\shellex\$iid"
+$extensions=@('.hwp','.hwpx')
 $folder=Join-Path ([IO.Path]::GetTempPath()) "rhwp-explorer-preview-$id"
 $files=@{'.hwp'=(Join-Path $folder 'binary.hwp');'.hwpx'=(Join-Path $folder 'xml.hwpx')}
 $owners=@{}; $associations=@{}; $defaultSnapshot=@{}; $choices=@{}
-$foreign=[Guid]::NewGuid().ToString('B')
+$trialRoles=@($progSlot)
 $settings=Join-Path $env:LOCALAPPDATA 'rhwp\WinUI\settings.json'
 $settingsExisted=[IO.File]::Exists($settings)
 if ($settingsExisted) {$oldSettings=[IO.File]::ReadAllBytes($settings)}
@@ -36,16 +42,54 @@ $changes=[Collections.Generic.List[object]]::new()
 $testWrites=@{}
 $emptyCandidates=[Collections.Generic.List[string]]::new()
 $report=[ordered]@{status='failed'; stage='disposable profile baseline'; executableSha256=(Get-FileHash $exe -Algorithm SHA256).Hash; probeIntegrity=[RhwpExplorerPreviewProbe]::IntegrityLevel($PID)}
+$report.associationChecks=[Collections.Generic.List[object]]::new()
 $ae=[System.Windows.Automation.AutomationElement]
 
-function Read-Value([string]$path,[string]$name='') {
-    $k=$hk.OpenSubKey($path)
+function Read-Value([string]$path,[string]$name='',[Microsoft.Win32.RegistryKey]$root=$hk) {
+    $k=$root.OpenSubKey($path)
     try {
         if ($k -and $k.GetValueNames() -contains $name) {
             return [pscustomobject]@{path=$path;name=$name;exists=$true;kind=$k.GetValueKind($name);value=$k.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)}
         }
         return [pscustomobject]@{path=$path;name=$name;exists=$false;kind=$null;value=$null}
     } finally {if ($k) {$k.Dispose()}}
+}
+function Is-Amd64Server([string]$path) {
+    $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $reader=[IO.BinaryReader]::new($stream)
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {return $false}
+        $stream.Position=60
+        $pe=$reader.ReadUInt32()
+        if ($pe -lt 64 -or $pe -gt ($stream.Length - 6)) {return $false}
+        $stream.Position=$pe
+        return $reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664
+    } finally {$stream.Dispose()}
+}
+function Installed-Providers {
+    $found=@{}
+    foreach ($hive in @($machine,$hk)) {
+        $list=$hive.OpenSubKey($handlers)
+        if (!$list) {continue}
+        try {
+            foreach ($name in $list.GetValueNames()) {
+                $guid=[Guid]::Empty
+                if (![Guid]::TryParse($name,[ref]$guid)) {continue}
+                $provider=$guid.ToString('B')
+                if ($provider -ieq $cls -or $found.ContainsKey($provider)) {continue}
+                try {$server=(Read-Value "CLSID\$provider\InprocServer32" '' $merged).value}
+                catch [System.Security.SecurityException] {continue} catch [UnauthorizedAccessException] {continue}
+                if ($server -isnot [string] -or !$server) {continue}
+                $server=[Environment]::ExpandEnvironmentVariables($server.Trim('"'))
+                if (![IO.Path]::IsPathRooted($server)) {$server=Join-Path ([Environment]::SystemDirectory) $server}
+                if (![IO.File]::Exists($server)) {continue}
+                try {if (!(Is-Amd64Server $server)) {continue}}
+                catch [IO.IOException] {continue} catch [UnauthorizedAccessException] {continue}
+                $found[$provider]=[pscustomobject]@{clsid=$provider; name=$list.GetValue($name); handlerList=$list.Name; server=$server; peMachine='AMD64'}
+            }
+        } finally {$list.Dispose()}
+    }
+    return @($found.Values | Sort-Object name,clsid)
 }
 function Remember-EmptyAncestors([string]$path) {
     while ($path -and $path -ne 'Software') {
@@ -55,17 +99,23 @@ function Remember-EmptyAncestors([string]$path) {
         $path=[IO.Path]::GetDirectoryName($path)
     }
 }
-function Write-TestValue([string]$path,[string]$name,[string]$value) {
+function Remember-TrialSlot([string]$path,[string]$name='') {
     if (!($changes | Where-Object {$_.path -eq $path -and $_.name -eq $name})) {
         $changes.Add((Read-Value $path $name)); Remember-EmptyAncestors $path
     }
+}
+function Write-TestValue([string]$path,[string]$name,[string]$value) {
+    Remember-TrialSlot $path $name
     $k=$hk.CreateSubKey($path)
     try {$k.SetValue($name,$value,[Microsoft.Win32.RegistryValueKind]::String)} finally {$k.Dispose()}
     $key="$path|$name"; $testWrites[$key]=@($testWrites[$key])+@($value)
 }
 function User-Choice([string]$extension) {
-    $path="Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$extension\UserChoice"
-    return @((Read-Value $path 'ProgId'),(Read-Value $path 'Hash')) | ConvertTo-Json -Compress
+    foreach ($name in @('UserChoice','UserChoiceLatest')) {
+        $k=$hk.OpenSubKey("Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$extension\$name")
+        if ($k) {$k.Dispose();return $true}
+    }
+    return $false
 }
 function Assert-Defaults {
     foreach ($ext in $files.Keys) {
@@ -105,23 +155,48 @@ function Set-Preview([bool]$on) {
     if ($pattern.Current.ToggleState.ToString() -ne $wanted) {$pattern.Toggle()}
     $null=Wait-For "Explorer preview setting $wanted" { $t=Get-Toggle; $t -and $t.Current.ToggleState.ToString() -eq $wanted }
 }
-function Wait-Owners($expected,$shellExpected=$expected) {
-    $null=Wait-For 'registry and Shell association array' {
-        foreach ($ext in $files.Keys) {
-            if ((Read-Value $associations[$ext]).value -ine $expected[$ext] -or [RhwpExplorerPreviewProbe]::Resolve($files[$ext]) -ine $shellExpected[$ext]) {return $false}
+function Role-Evidence([string]$type) {
+    $role="$type\shellex\$iid"
+    [ordered]@{key=$role; currentUser=(Read-Value "$classes\$role").value; effective=(Read-Value $role '' $merged).value}
+}
+function Association-Evidence {
+    $e=[ordered]@{progId=$prog; progIdSlot=(Role-Evidence $prog); extensions=[ordered]@{}; shell=[ordered]@{}}
+    foreach ($ext in $extensions) {
+        $type=(Read-Value $ext 'PerceivedType' $merged).value
+        $roles=[ordered]@{defaultProgId=(Read-Value $ext '' $merged).value; extension=(Role-Evidence $ext); systemFileAssociation=(Role-Evidence "SystemFileAssociations\$ext")}
+        if ($type -and $type -notmatch '[\\/]') {$roles.perceivedTypeRole=Role-Evidence "SystemFileAssociations\$type"}
+        try {$roles.shellProgId=[RhwpExplorerPreviewProbe]::ResolveProgId($files[$ext])}
+        catch {$cause=$_.Exception.GetBaseException();$roles.shellProgId='0x{0:X8} {1}' -f $cause.HResult,$cause.Message}
+        $e.extensions[$ext]=$roles
+        try {$e.shell[$ext]=[RhwpExplorerPreviewProbe]::Resolve($files[$ext])}
+        catch {$cause=$_.Exception.GetBaseException();$e.shell[$ext]='0x{0:X8} {1}' -f $cause.HResult,$cause.Message}
+    }
+    return $e
+}
+function Wait-Owners([string]$phase,$expected,$shellExpected,$expectedProg) {
+    $check=[ordered]@{phase=$phase; expectedExtensionSlots=$expected; expectedShell=$shellExpected; expectedProgIdSlot=$expectedProg; passed=$false}
+    $report.associationChecks.Add($check)
+    $null=Wait-For "$phase registry and Shell association array" {
+        $actual=Association-Evidence
+        $check.actual=$actual
+        if (@($expectedProg) -notcontains $actual.progIdSlot.currentUser) {return $false}
+        foreach ($ext in $extensions) {
+            if ($actual.extensions[$ext].extension.currentUser -ine $expected[$ext] -or
+                @($shellExpected[$ext]) -notcontains $actual.shell[$ext]) {return $false}
         }
         return $true
     }
     Assert-Defaults
+    $check.passed=$true
+    return $check.actual.shell
 }
-# An interrupted UI run may leave its newly registered provider. The random original CLSIDs in
-# its receipt identify this run. Preserve any value which another process replaced meanwhile.
+# Match both saved providers and the run's unique default ProgID before cleaning an interrupted opt-in.
 function Clear-TrialRegistration {
     $value=Read-Value $receipt 'Registration'
     if (!$value.exists) {return}
     $record=$value.value | ConvertFrom-Json
     foreach ($ext in $files.Keys) {
-        if (!$owners[$ext] -or $record.Previous.$ext.Text -ine $owners[$ext]) {throw 'A different registration owns this receipt.'}
+        if ((Read-Value "$classes\$ext").value -cne $prog -or $record.Previous.$ext.Text -ine $owners[$ext]) {throw 'A different registration owns this receipt.'}
     }
     $slots=@(
         @("$class\InprocServer32",'',$record.Server), @("$class\InprocServer32",'ThreadingModel','Apartment'),
@@ -159,6 +234,12 @@ function Try-Explorer {
         } while (!$browser -and [DateTime]::UtcNow -lt $deadline)
         if (!$browser) {$proof.observation='No dedicated Explorer folder HWND was available.';return $proof}
         $window=[IntPtr]([long]$browser.HWND);$proof.windowOpened=$true
+        if ($ObserveContext) {
+            $owner=& $ObserveContext 'explorerWindow' $window
+            if ($null -eq $owner -or $owner.standard -isnot [bool]) {throw 'Explorer context observation did not identify its owner.'}
+            $proof.owner=$owner
+            if (!$owner.standard) {$proof.observation='The dedicated Explorer folder belongs to another security context.';return $proof}
+        }
         function Select-File([string]$p) {
             $item=$browser.Document.Folder.ParseName([IO.Path]::GetFileName($p))
             if (!$item) {throw 'Explorer could not find the copied fixture.'}
@@ -207,33 +288,98 @@ try {
     $existing=$hk.OpenSubKey($class)
     if ($existing) {$existing.Dispose();throw 'The disposable profile must start without an RHWP preview CLSID.'}
     if ((Read-Value $handlers $cls).exists -or (Read-Value $receipt 'Registration').exists) {throw 'The disposable profile contains a prior RHWP preview registration.'}
+    # Check both extensions before changing either. Never replace a real user choice,
+    # a profile's existing class registration, or an existing per-user preview role.
+    $guard=@("$classes\$prog")
+    foreach ($ext in $extensions) {
+        $guard+=@("$classes\$ext","Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext",
+            "$classes\SystemFileAssociations\$ext\shellex\$iid")
+    }
+    foreach ($path in $guard) {
+        $existing=$hk.OpenSubKey($path)
+        if ($existing) {$existing.Dispose();throw "The disposable profile already contains $path. No test associations were written."}
+    }
+    $existing=$merged.OpenSubKey($prog)
+    if ($existing) {$existing.Dispose();throw 'The generated ProgID already exists in the merged classes hive.'}
     foreach ($path in @("$class\InprocServer32",$handlers,$receipt)) {Remember-EmptyAncestors $path}
     $null=[IO.Directory]::CreateDirectory($folder);$folderCreated=$true
     Copy-Item -LiteralPath $HwpFixture -Destination $files['.hwp']
     Copy-Item -LiteralPath $HwpxFixture -Destination $files['.hwpx']
     $report.fixtures=@{hwp=(Get-FileHash $files['.hwp']).Hash;hwpx=(Get-FileHash $files['.hwpx']).Hash}
-    foreach ($ext in $files.Keys) {
+    $providers=@(Installed-Providers)
+    $report.installedProviders=$providers
+    if ($providers.Count -eq 1) {
+        $alias=[Guid]::NewGuid().ToString('B')
+        $occupied=$merged.OpenSubKey("CLSID\$alias")
+        if ($occupied) {$occupied.Dispose();throw 'The generated alias CLSID is already registered.'}
+        Write-TestValue "$classes\CLSID\$alias" '' 'Disposable alias for an installed preview handler'
+        Write-TestValue "$classes\CLSID\$alias\TreatAs" '' $providers[0].clsid
+        Write-TestValue $handlers $alias 'Disposable alias for an installed preview handler'
+        $result=[RhwpExplorerPreviewProbe]::VerifyAlias($alias,$providers[0].clsid)
+        $report.providerAlias=@{clsid=$alias;target=$providers[0].clsid;activation=$result}
+        if ($result -eq 'verified') {$providers+=@([pscustomobject]@{clsid=$alias})}
+    }
+    $distinct=$providers.Count -ge 2
+    $progOwner=if ($providers.Count) {$providers[0].clsid}
+    $extOwner=if ($distinct) {$providers[1].clsid} else {$progOwner}
+    $foreign=$progOwner
+    $foreignProg=$extOwner
+    Write-TestValue "$classes\$prog" '' 'Disposable HWP and HWPX application'
+    Write-TestValue "$classes\$prog\shell\open\command" '' ('"{0}" "%1"' -f $exe)
+    Remember-TrialSlot $progSlot
+    if ($progOwner) {Write-TestValue $progSlot '' $progOwner}
+    foreach ($ext in $extensions) {
         $choices[$ext]=User-Choice $ext
-        $base=Read-Value "$classes\$ext"
-        if (!$base.exists) {
-            $prog="RHWP.PreviewAcceptance.$id$ext"
-            Write-TestValue "$classes\$prog" '' 'Disposable default application'
-            Write-TestValue "$classes\$ext" '' $prog
-        }
-        $defaultSnapshot[$ext]=(Read-Value "$classes\$ext").value
+        Write-TestValue "$classes\$ext" '' $prog
+        $defaultSnapshot[$ext]=$prog
         $associations[$ext]="$classes\$ext\shellex\$iid"
-        $owners[$ext]=[Guid]::NewGuid().ToString('B')
-        Write-TestValue $associations[$ext] '' $owners[$ext]
+        $sfa="$classes\SystemFileAssociations\$ext\shellex\$iid"
+        $trialRoles+=@($associations[$ext],$sfa)
+        Remember-TrialSlot $associations[$ext]
+        Remember-TrialSlot $sfa
+        $owners[$ext]=if ($ext -eq '.hwpx' -and $providers.Count -ge 3) {$providers[2].clsid} else {$extOwner}
+    }
+    if ($report.providerAlias -and $report.providerAlias.activation -eq 'verified') {
+        Write-TestValue $progSlot '' $alias
+        [RhwpExplorerPreviewProbe]::NotifyAssociations()
+        $aliasShell=(Association-Evidence).shell
+        $report.providerAlias.shell=$aliasShell
+        # A Shell implementation might normalize a TreatAs alias to the underlying CLSID.
+        # Such an alias cannot distinguish which association slot actually won.
+        if ($aliasShell['.hwp'] -ine $alias -or $aliasShell['.hwpx'] -ine $alias) {
+            $distinct=$false
+            foreach ($ext in $extensions) {$owners[$ext]=$progOwner}
+        }
+        Write-TestValue $progSlot '' $progOwner
     }
     [RhwpExplorerPreviewProbe]::NotifyAssociations()
-    # A fabricated prior provider has no binary. A shell version may return its CLSID
-    # or report that no provider implements it. Restore the actual pre-opt-in resolution.
-    $originalShell=@{}
-    foreach ($ext in $files.Keys) {$originalShell[$ext]=[RhwpExplorerPreviewProbe]::Resolve($files[$ext])}
-    Wait-Owners $owners $originalShell
+    $report.stage='resolve a shared ProgID without extension preview slots'
+    if ($progOwner) {
+        $null=Wait-Owners 'only the shared ProgID is present' @{'.hwp'=$null;'.hwpx'=$null} @{'.hwp'=$progOwner;'.hwpx'=$progOwner} $progOwner
+    }
+    $report.stage='measure precedence with different extension and ProgID providers'
+    $possible=@{}
+    $baseline=Association-Evidence
+    foreach ($ext in $extensions) {
+        if ($owners[$ext]) {
+            Write-TestValue $associations[$ext] '' $owners[$ext]
+            $possible[$ext]=@($owners[$ext],$progOwner)
+        } else {$possible[$ext]=$baseline.shell[$ext]}
+    }
+    [RhwpExplorerPreviewProbe]::NotifyAssociations()
+    $originalShell=Wait-Owners 'existing extension and shared ProgID providers' $owners $possible $progOwner
+    $report.originalPriority=[ordered]@{}
+    $activeProg=$progOwner
+    foreach ($ext in $extensions) {
+        $report.originalPriority[$ext]=if (!$distinct) {'undetermined'} elseif ($originalShell[$ext] -ieq $progOwner) {'ProgID'} else {'extension'}
+        if ($report.originalPriority[$ext] -eq 'ProgID') {$activeProg=$cls}
+    }
+    if (!$distinct) {$activeProg=@($progOwner,$cls)}
+    $report.expectedOptIn=[ordered]@{extensions=@{'.hwp'=$cls;'.hwpx'=$cls}; sharedProgId=$activeProg}
     $report.previousShell=$originalShell
     $report.stage='default setting in packaged app'
     $app=Start-RhwpProbe $exe $files['.hwpx']
+    if ($ObserveContext) {$null=& $ObserveContext 'appStarted' $app.Id}
     $report.appIntegrity=[RhwpExplorerPreviewProbe]::IntegrityLevel($app.Id)
     $w=Wait-RhwpState $app 'File menu after opening the fixture' {param($v) (Visible $v 'FileMenu') -and @(Read-RhwpParagraphs $v).Count -gt 0} 20
     Set-RhwpForeground $app
@@ -265,7 +411,7 @@ try {
     $report.stage='enable, resolve both associations and verify registered image'
     Set-Preview $true
     $enabled=@{'.hwp'=$cls;'.hwpx'=$cls}
-    Wait-Owners $enabled
+    $null=Wait-Owners 'RHWP opted in' $enabled $enabled $activeProg
     $server=(Read-Value "$class\InprocServer32").value
     $directory=Join-Path $env:LOCALAPPDATA 'rhwp\ExplorerPreview'
     $name='rhwp_native_ffi.dll'
@@ -284,22 +430,29 @@ try {
     $report.shellResolved=@{hwp=[RhwpExplorerPreviewProbe]::Resolve($files['.hwp']);hwpx=[RhwpExplorerPreviewProbe]::Resolve($files['.hwpx'])}
     $report.stage='real out-of-process preview, resize, switch and unload'
     Write-RhwpEvidence $Evidence $report
+    if ($ObserveContext) {$null=& $ObserveContext 'providerEnabled' $null}
     $report.com=@([RhwpExplorerPreviewProbe]::Run($files['.hwp'],$files['.hwpx']))
     $report.stage='interactive Explorer folder'
     $report.explorer=Try-Explorer
     $report.stage='disable and restore both prior providers'
     Set-Preview $false
-    Wait-Owners $owners $originalShell
+    $null=Wait-Owners 'restored extension and shared ProgID providers' $owners $originalShell $progOwner
     $report.restoredBoth=$true
+    if (!$distinct) {throw 'The packaged preview was exercised, but two distinct working provider CLSIDs were unavailable to test an independent replacement.'}
     $report.stage='disable after an independent provider change'
-    Set-Preview $true;Wait-Owners $enabled
+    Set-Preview $true
+    $null=Wait-Owners 'RHWP opted in again' $enabled $enabled $activeProg
     Write-TestValue $associations['.hwpx'] '' $foreign
+    Write-TestValue $progSlot '' $foreignProg
     [RhwpExplorerPreviewProbe]::NotifyAssociations()
-    $replaced=Wait-For 'an external association replacing RHWP' {
-        $resolved=[RhwpExplorerPreviewProbe]::Resolve($files['.hwpx']);if ($resolved -ine $cls) {return $resolved}
-    } 8
+    $report.beforeExternalDisable=Association-Evidence
     Set-Preview $false
-    Wait-Owners @{'.hwp'=$owners['.hwp'];'.hwpx'=$foreign} @{'.hwp'=$originalShell['.hwp'];'.hwpx'=$replaced}
+    $afterForeign=@{'.hwp'=$owners['.hwp'];'.hwpx'=$foreign}
+    $foreignShell=@{}
+    foreach ($ext in $extensions) {
+        $foreignShell[$ext]=if ($report.originalPriority[$ext] -eq 'ProgID') {$foreignProg} else {$afterForeign[$ext]}
+    }
+    $null=Wait-Owners 'independent extension and shared ProgID replacements survived opt-out' $afterForeign $foreignShell $foreignProg
     if ((Read-Value "$class\InprocServer32").exists -or (Read-Value $handlers $cls).exists -or (Read-Value $receipt 'Registration').exists) {throw 'Disabling retained the RHWP preview registration.'}
     $report.preservedReplacement=$true
     $report.defaultAppsPreserved=$true
@@ -309,6 +462,7 @@ try {
     $report.line=$_.InvocationInfo.ScriptLineNumber
     $report.cause=$_.Exception.GetBaseException().Message
     $report.hresult='0x{0:X8}' -f $_.Exception.GetBaseException().HResult
+    if ($report.fixtures) {try {$report.failureAssociations=Association-Evidence} catch {$report.failureAssociationError=$_.Exception.Message}}
     if ($dialog) {try {$report.settingStatus=(Visible $dialog 'ExplorerPreviewStatus').Current.Name} catch {}}
     throw
 } finally {
@@ -332,7 +486,7 @@ try {
                     $slot=$changes[$i]
                     $current=Read-Value $slot.path $slot.name
                     $ours=$testWrites["$($slot.path)|$($slot.name)"]
-                    if (!$current.exists -or ($ours -notcontains $current.value -and !($associations.Values -contains $slot.path -and $current.value -ieq $cls))) {continue}
+                    if (!$current.exists -or ($ours -notcontains $current.value -and !($trialRoles -contains $slot.path -and $current.value -ieq $cls))) {continue}
                     $k=$hk.OpenSubKey($slot.path,$true)
                     if ($k) {
                         try {
@@ -350,7 +504,7 @@ try {
                 }
                 if ($folderCreated -and (Test-Path -LiteralPath $folder)) {Remove-Item -LiteralPath $folder -Recurse -Force}
             } catch {$report.cleanupError=$_.Exception.Message; $report.status='failed';throw}
-            finally {$hk.Dispose();Write-RhwpEvidence $Evidence $report}
+            finally {$machine.Dispose();$merged.Dispose();$hk.Dispose();Write-RhwpEvidence $Evidence $report}
         }
     }
 }
