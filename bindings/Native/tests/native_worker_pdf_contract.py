@@ -172,11 +172,11 @@ def document_export(page_export):
     }
 
 
-def wait_with_page_counts(worker, command, total, *, cancel_midway=False):
+def wait_with_page_counts(worker, command, total, *, cancel_midway=False, timeout=45):
     request = worker.submit(command)
     counts = []
     cancelled = False
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         response = worker.host.host_request(op="workerPoll", worker=worker.worker,
                                             progressRequestId=request, waitMs=0 if cancel_midway else 1)
@@ -257,11 +257,72 @@ def check_document_export(worker, page_export, max_range_pages, proof):
     print(f"Verified {total} PDF pages; progress {counts}; cancelled at {observed[-1]}/{total}.")
 
 
+
+def check_large_jpeg_report(library, report, proof=None):
+    # Four scanned attachments in this report exceed the normal 32-Mpixel surface budget.
+    # Comparing the original byte streams checks the full resolution, including JPEG color data.
+    content = report.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(content)) as package:
+        scans = [package.read(f"BinData/image{i}.jpg") for i in (15, 17, 20, 21)]
+
+    def export(data, expected_pages):
+        with NativeWorker(library) as worker:
+            opened = worker.wait(worker.open_bytes(data), timeout=150)
+            assert opened["ok"], opened
+            info = opened["info"]
+            assert info["pageCount"] == expected_pages, info["pageCount"]
+            command = {"op": "exportDocumentPdf", "target": {k: info[k] for k in ("documentId", "revision")},
+                       "fontGeneration": info["fontGeneration"],
+                       "maxOutputBytes": worker.host.call("capabilities")["maxDocumentPdfBytes"]}
+            result, counts = wait_with_page_counts(worker, command, expected_pages, timeout=720)
+            if not result["ok"]:
+                assert "buffer" not in result
+                return result, None
+            assert counts and result["pageCount"] == counts[-1] == expected_pages, (result, counts)
+            return result, worker.copy_buffer(result)
+
+    # A short six-page document isolates the large JPEG from the rest of the report.
+    inline = Path(__file__).with_name("fixtures") / "inline-svg-page-6.hwpx"
+    def picture(jpeg):
+        dest = io.BytesIO()
+        with zipfile.ZipFile(inline) as source, zipfile.ZipFile(dest, "w") as rewritten:
+            for entry in source.infolist():
+                data = source.read(entry)
+                if entry.filename == "BinData/image1.svg":
+                    entry.filename, data = "BinData/image1.jpg", jpeg
+                elif entry.filename == "Contents/content.hpf":
+                    data = data.replace(b"image1.svg", b"image1.jpg").replace(b"image/svg+xml", b"image/jpeg")
+                rewritten.writestr(entry, data)
+        return dest.getvalue()
+
+    result, fragment = export(picture(scans[0]), 6)
+    assert result["ok"] and scans[0] in fragment, result
+    damaged, _ = export(picture(scans[0][:len(scans[0])//2]), 6)
+    assert not damaged["ok"] and damaged["code"] == "documentError", damaged
+
+    result, pdf = export(content, 140)
+    assert result["ok"], result
+    assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
+    assert all(jpeg in pdf for jpeg in scans), "A full-resolution attachment was lost or recompressed."
+    if pdfinfo := shutil.which("pdfinfo"):
+        meta = subprocess.run([pdfinfo, "-"], input=pdf, check=True, capture_output=True).stdout
+        assert re.search(rb"(?m)^Pages:\s+140\s*$", meta), meta[:1200]
+    if proof:
+        proof.write_bytes(pdf)
+    print(f"Exported 140 pages, all four original 4961 x 7015 JPEGs, {len(pdf)} bytes; truncated image rejected.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--native-skia", choices=("enabled", "disabled"), required=True)
     parser.add_argument("--document-proof", type=Path)
+    parser.add_argument("--large-jpeg-report", type=Path,
+                        help="Run the large scanned-image regression with 1790387_prep_final_report.hwpx.")
     args = parser.parse_args()
-    run(args.library, args.native_skia == "enabled", args.document_proof)
+    if args.large_jpeg_report:
+        assert args.native_skia == "enabled"
+        check_large_jpeg_report(args.library, args.large_jpeg_report, args.document_proof)
+    else:
+        run(args.library, args.native_skia == "enabled", args.document_proof)
     print("Native live PDF worker contract passed")
