@@ -49,9 +49,19 @@ def run(library):
         assert all(get(cursor)["character"][key] == value for key, value in style.items())
         assert get(cursor)["character"]["ratios"][:2] == [121, 97]
         assert get(cursor)["character"]["fontFamilies"][0] == "바탕"
-        composition = edit("beginComposition")["compositionId"]
-        edit("updateComposition", compositionId=composition, text="한")
-        edit("commitComposition", compositionId=composition)
+        # The Windows TextBox uses the UTF-16 delta API, including commit + next preedit.
+        def replace_at(start, end, text):
+            return {"range": {"start": start, "end": end}, "text": text}
+
+        def ime(kind, **changes):
+            expected = ok("imeEditContext", target=target)["context"]
+            return edit("applyImeEdit", expected=expected, edit={"kind": kind, **changes})
+
+        composition = ime("commit", replacement=replace_at(0, 0, ""), preedit={"replacement": replace_at(0, 0, "ㅎ")})
+        assert not composition["historyChanged"]
+        ime("continue", replacement=replace_at(0, 1, "하"))
+        composition = ime("commit", replacement=replace_at(0, 1, "한"), preedit={"replacement": replace_at(1, 1, "ㄱ")})
+        edit("cancelComposition", compositionId=composition["compositionId"])
         first = block(point(0, 0), point(0, 1))
         edit("setSelection", selection=first)
         committed = get(first)["character"]
@@ -85,6 +95,15 @@ def run(library):
                 worker.host.call("close", handle)
 
         cursor = caret(0, 1)
+        edit("setSelection", selection=cursor)
+        apply(cursor, character={"strikeShape": 4, "strikethrough": True, "strikeColor": "#531bd9"})
+        ime("commitBatch", replacements=[replace_at(1, 1, "글")])
+        latest = block(point(0, 1), point(0, 2))
+        edit("setSelection", selection=latest)
+        committed = get(latest)["character"]
+        assert committed["strikeShape"] == 4 and committed["strikeColor"] == "#531bd9"
+        edit("undo")
+        assert ok("imeContext", target=target)["context"]["text"] == "한"
         edit("setSelection", selection=cursor)
         command("splitParagraph")
         second = edit("replace", text="둘")["selection"]
