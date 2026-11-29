@@ -53,7 +53,9 @@ internal static partial class LocalAgentSmoke
                         stale, range, token);
                     throw new Exception("stale native target accepted");
                 }
-                catch (NativeRequestException ex) when (ex.Code is "staleRevision" or "documentMismatch") { }
+                catch (InvalidOperationException ex) when (ex is NativeRequestException { Code: "staleRevision" or "documentMismatch" }
+                    || ex.Message == "문서가 바뀌었습니다.") { }
+                Assert((await Capture()).Text == "가🌱!\nA\nB\n새\n둘나", "the rejected stale write does not mutate the approved document");
             }
             else
             {
@@ -139,6 +141,39 @@ internal static partial class LocalAgentSmoke
                     SelectedRange = new(origin, origin with { ScalarOffset = 1 }), CanSearchDocumentLeaf = true };
                 await MustRefuse(selected, "replace_text", new { find = "다음 쪽", replace = "X", expectedSha256 = selected.ComputeHash() });
             }
+            if (global.CanInsertBodyParagraphs)
+            {
+                page = await worker.OpenAsync(fixture, token, discardChanges: true);
+                var originalForm = await TableContents();
+                Assert(originalForm.Length > 0, "the form contains real HWPX table cells");
+                var noCaret = await Capture();
+                Assert(noCaret.Caret is null, "a freshly opened form has no active caret");
+                var append = await Propose(noCaret, "insert_text", new { text = "표 뒤 새 본문", expectedSha256 = noCaret.ComputeHash() });
+                Assert(append.Entry.Location.Contains("문서 끝") && append.Entry.Proposal.Operation is AgentBodyParagraphs,
+                    "untargeted typing on a form proposes a new body paragraph outside the table");
+                await Apply(append);
+                var boundaries = await worker.AgentInspectAsync(page.Target, new { kind = "info" }, token);
+                var atEnd = boundaries.GetProperty("lastBody");
+                var last = await worker.AgentInspectAsync(page.Target, new { kind = "textLeaf", position = atEnd }, token);
+                Assert(last.GetProperty("text").GetString() == "표 뒤 새 본문" && (await TableContents()).SequenceEqual(originalForm),
+                    "append creates actual body text and preserves every cell");
+                var edge = atEnd.Deserialize<TextPosition>(JsonSerializerOptions.Web)!;
+                var catalog = await worker.GetParagraphStylesAsync(page.Target, new(edge, edge), token);
+                var style = catalog.Styles.FirstOrDefault(s => s.Id != catalog.CurrentStyleId && s.Name.Length != 0)
+                    ?? catalog.Styles.First(s => s.Name.Length != 0);
+                var undo = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = undo.Target };
+                await Write("insert_paragraphs", new { position = "start", paragraphs = new[] { "표 앞 첫 줄", "🌱" }, style = style.Name });
+                var prepended = await worker.AgentInspectAsync(page.Target, new { kind = "paragraphs", section = 0, from = 0, count = 2 }, token);
+                Assert(prepended.GetProperty("paragraphs").EnumerateArray().Select(p => p.GetProperty("text").GetString()).SequenceEqual(new[] { "표 앞 첫 줄", "🌱" }) &&
+                    (await TableContents()).SequenceEqual(originalForm), "prepend creates two body paragraphs before the existing unchanged table");
+                foreach (uint number in new uint[] { 0, 1 })
+                {
+                    var head = new TextPosition(0, number, 0, []);
+                    Assert((await worker.GetParagraphStylesAsync(page.Target, new(head, head), token)).CurrentStyleId == style.Id,
+                        "the approved style belongs to each inserted paragraph");
+                }
+            }
             if (global.CanWriteCellParagraphs)
             {
                 page = await worker.OpenAsync(fixture, token, discardChanges: true);
@@ -153,9 +188,23 @@ internal static partial class LocalAgentSmoke
                 page = page with { Target = undo.Target };
                 Assert((await Capture()).Text == original.Text, "one undo restores the whole form and cell paragraphs");
             }
-            Console.WriteLine($"Native MCP blank typing, Unicode offsets, split/multiline paragraphs, rejection, stale protection and HWPX reopen passed (explicit paste={explicitPaste}, boundaries={global.LastBody is not null}, delete={global.CanDeleteBodyParagraph}).");
+            Console.WriteLine($"Native MCP blank typing, Unicode offsets, split/multiline paragraphs, rejection, stale protection and HWPX reopen passed (explicit paste={explicitPaste}, boundaries={global.LastBody is not null}, delete={global.CanDeleteBodyParagraph}, documentMatch={global.CanSearchDocumentLeaf}, cellParagraphs={global.CanWriteCellParagraphs}, bodyInsertion={global.CanInsertBodyParagraphs}).");
         }
         finally { File.Delete(temp); }
+
+        async Task<string[]> TableContents()
+        {
+            var prepared = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
+            try
+            {
+                using var bytes = new MemoryStream(prepared.Bytes);
+                using var zip = new ZipArchive(bytes, ZipArchiveMode.Read);
+                using var xml = zip.GetEntry("Contents/section0.xml")!.Open();
+                return XDocument.Load(xml).Descendants().Where(e => e.Name.LocalName == "tc").Select(cell =>
+                    string.Join("\n", cell.Descendants().Where(e => e.Name.LocalName == "t").Select(e => e.Value))).ToArray();
+            }
+            finally { await worker.CancelSaveAsync(prepared); }
+        }
 
         async Task<LocalAgentContext> Capture()
         {

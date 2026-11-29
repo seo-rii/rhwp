@@ -13,11 +13,12 @@ internal sealed partial class NativeWorkerDispatcher
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             bool Has(string name) => HasCapability(report.RootElement, name);
             return (Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
-                CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"), Delete: Has("deleteBodyParagraph"),
+                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
         context = context with { AddressedTableEdits = features.Tables, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
-            CanWriteCellParagraphs = features.CellParagraphs, CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
+            CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
+            CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
         if (features.Inspect)
         {
             var info = await AgentInspectAsync(page.Target, new { kind = "info" }, cancellation);
@@ -47,6 +48,19 @@ internal sealed partial class NativeWorkerDispatcher
         if (info.FontGeneration != page.FontGeneration || info.CompositionId is not null)
             throw new InvalidOperationException("쪽 배치 또는 입력 상태가 바뀌었습니다. 다시 읽어 주세요.");
         if (!info.Editing) await BeginEditAsync(page.Target, range, token);
+    }
+
+    internal async Task<EditResult> InsertAgentBodyParagraphsAsync(PageInfo page, LocalAgentContext context,
+        string position, TextPosition anchor, string[] paragraphs, string? style, CancellationToken token)
+    {
+        // Opening a form can leave the editor without an active caret. A table-owning body
+        // boundary is structural. Begin at an independently verified editable leaf so undo
+        // never has to recreate a fictitious scalar selection inside the table control.
+        var seed = context.Targets?.FirstOrDefault(t => t.Range is not null)?.Range?.Anchor
+            ?? throw new InvalidOperationException("이 문서에서 편집을 시작할 수 있는 본문이나 셀 위치를 확인할 수 없습니다.");
+        await EnsureAgentEditorAsync(page, new(seed, seed), token);
+        return await Dispatch(t => AdoptEditOutcome(page.Target, SubmitEditCommand(page.Target,
+            new { command = "insertBodyParagraphs", position, anchor, paragraphs, style }, t)), token);
     }
 
     internal async Task<EditResult> DeleteAgentParagraphAsync(PageInfo page, TextSelection range, CancellationToken token)

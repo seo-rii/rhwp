@@ -11,6 +11,19 @@ internal sealed record AgentWritingOperation(string Title, TextSelection At, str
         LocalAgentContext context, TextSelection range, CancellationToken token) => worker.WriteAgentTextAsync(page, At, Text, token);
 }
 
+internal sealed record AgentBodyParagraphs(string Position, TextPosition Anchor, string[] Paragraphs, string? Style, bool ScalarPreview)
+    : LocalAgentOperation(Style is null ? "새 본문 문단 추가" : $"새 본문 문단 추가 · {Style}")
+{
+    internal override string DisplayBefore(string original) => "";
+    internal override string? DisplayLocation => Position switch { "start" => "문서 처음 · 새 본문 문단",
+        "end" => "문서 끝 · 새 본문 문단", _ => null };
+    internal override IReadOnlyList<TextSelection> PreviewRanges(TextSelection target) => ScalarPreview ? [new(Anchor, Anchor)] : [];
+    internal override TextSelection PreviewRange(TextSelection target) => new(Anchor, Anchor);
+    internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+        TextSelection range, CancellationToken token) =>
+        worker.InsertAgentBodyParagraphsAsync(page, context, Position, Anchor, Paragraphs, Style, token);
+}
+
 internal sealed record AgentDeleteParagraph : LocalAgentOperation
 {
     internal AgentDeleteParagraph() : base("문단 삭제 (개체가 있으면 글만 지움)") { }
@@ -58,7 +71,7 @@ internal static partial class LocalAgentDocumentTools
         var occurrence = new { type = "integer", minimum = 1 };
         var at = new { type = "string", @enum = new[] { "start", "end", "after" } };
         bool Writable(LocalAgentContext c) => c.CanPropose;
-        tools.Add(new("insert_text", "Type text at the active caret (including a blank document), replace the selected text, or insert at an explicit target and scalar offset. Newlines create paragraphs in body text and supported table cells.",
+        tools.Add(new("insert_text", "Type text at the active caret (including a blank document), replace the selected text, or insert at an explicit target and scalar offset. Newlines create paragraphs in body text and supported table cells. If a form has no active caret or target, propose new body paragraphs at the document end.",
             WriteSchema(new { text, targetId = id, offset }, "text"), Writable, (c, a) => Insert(c, a, split: false)));
         tools.Add(new("split_paragraph", "Split the current body or table-cell paragraph at the observed caret or target offset. One approval and one undo.",
             WriteSchema(new { targetId = id, offset }), Writable, (c, a) => Insert(c, a, split: true)));
@@ -91,14 +104,23 @@ internal static partial class LocalAgentDocumentTools
                 return new(c.ComputeHash(), replacement, LocalAgentContext.StartTarget) { Operation = new AgentReplaceAll(find, replacement, exact, null) };
             }));
         tools.Add(new("insert_paragraphs", "Insert body paragraphs at the document start or end or after a paragraph found on the observed page. Inherits the adjacent paragraph style. An empty array item makes an empty paragraph.",
-            WriteSchema(new { position = at, after = text, targetId = id, paragraphs = new { type = "array", minItems = 1,
+            WriteSchema(new { position = at, after = text, targetId = id, style = new { type = "string", minLength = 1, maxLength = 100 }, paragraphs = new { type = "array", minItems = 1,
                 maxItems = 128, items = text } }, "position", "paragraphs"), c => c.Scope == "page" && c.CanPropose, InsertParagraphs));
     }
 
     private static LocalAgentProposal Insert(LocalAgentContext context, JsonElement args, bool split)
     {
-        var target = ResolveTextTarget(context, args);
         string text = split ? "\n" : BodyText(String(args, "text"), multiline: true);
+        if (context.Scope == "page" && context.Caret is null && !args.TryGetProperty("targetId", out _) &&
+            !args.TryGetProperty("offset", out _) && context.Targets?.Where(t => t.Range is not null).ToArray() is { } editable &&
+            editable is not [{ Range.Anchor.CellPath.Length: 0 }])
+        {
+            if (split || !context.CanInsertBodyParagraphs || context.LastBody is not { } end)
+                throw new InvalidDataException("The document has no active text caret. Choose an editable targetId or insert paragraphs at the end.");
+            if (text.Length == 0) throw new InvalidDataException("Supply text to insert.");
+            return NewBody(context, LocalAgentContext.EndTarget, "end", end, text.Split('\n'), null);
+        }
+        var target = ResolveTextTarget(context, args);
         TextSelection range;
         string before = "";
         if (args.TryGetProperty("offset", out var relative))
@@ -128,8 +150,12 @@ internal static partial class LocalAgentDocumentTools
     {
         if (args.GetProperty("paragraphs") is not { ValueKind: JsonValueKind.Array } list || list.GetArrayLength() is < 1 or > 128)
             throw new InvalidDataException("Supply 1 to 128 body paragraphs.");
-        string content = string.Join('\n', list.EnumerateArray().Select(item =>
-            BodyText(item.GetString() ?? throw new InvalidDataException("Each paragraph must be text."), multiline: false)));
+        string[] paragraphs = list.EnumerateArray().Select(item =>
+            BodyText(item.GetString() ?? throw new InvalidDataException("Each paragraph must be text."), multiline: false)).ToArray();
+        string content = string.Join('\n', paragraphs);
+        string? style = args.TryGetProperty("style", out var named) ? named.GetString() : null;
+        if (style is not null && (string.IsNullOrWhiteSpace(style) || style.Length > 100 || style.Any(char.IsControl)))
+            throw new InvalidDataException("Supply a paragraph style name of at most 100 characters.");
         string placement = String(args, "position");
         string? id;
         TextPosition point;
@@ -140,6 +166,8 @@ internal static partial class LocalAgentDocumentTools
             var target = ResolveTextTarget(context, args, find);
             id = target.Id;
             point = target.Range.Focus;
+            if (point.CellPath.Length == 0 && context.CanInsertBodyParagraphs)
+                return NewBody(context, id, placement, point, paragraphs, style);
             content = "\n" + content;
         }
         else
@@ -153,13 +181,25 @@ internal static partial class LocalAgentDocumentTools
                 "start" or "end" => throw new NotSupportedException("This library could not verify the document boundary. Use a visible paragraph or update the native library."),
                 _ => throw new InvalidDataException("Use position start, end or after."),
             };
+            if (context.CanInsertBodyParagraphs)
+                return NewBody(context, id, placement, point, paragraphs, style);
             bool soleEmpty = context.FirstBody is { } begin && context.LastBody is { } end && SameTextLeaf(begin, end) && end.ScalarOffset == 0;
             // At the end an already empty trailing paragraph can be filled directly.
             if (placement == "start" && !soleEmpty) content += "\n";
             if (placement == "end" && point.ScalarOffset > 0) content = "\n" + content;
             if (content.Length == 0) content = "\n";
         }
+        if (style is not null) throw new NotSupportedException("A named style on new paragraphs requires a supported native body paragraph.");
         return Proposal(context, id, "새 문단 추가", new(point, point), content, "");
+    }
+
+    private static LocalAgentProposal NewBody(LocalAgentContext context, string? id, string position, TextPosition at, string[] paragraphs, string? style)
+    {
+        string content = string.Join('\n', paragraphs);
+        if (paragraphs.Length is < 1 or > 128 || content.Length > LocalAgentCli.MaxSelectionLength)
+            throw new InvalidDataException("The added paragraphs exceed the document tool limit.");
+        bool visibleCaret = context.Targets?.Any(t => t.Range is { } r && ContainsCaret(r, at)) == true;
+        return new(context.ComputeHash(), content, id) { Operation = new AgentBodyParagraphs(position, at, paragraphs, style, visibleCaret) };
     }
 
     private static LocalAgentProposal Proposal(LocalAgentContext c, string? id, string title, TextSelection range, string text, string before)
