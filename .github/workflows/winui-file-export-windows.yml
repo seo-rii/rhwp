@@ -12,18 +12,18 @@ permissions:
 env:
   RHWP_APP_SOURCE: 1d6845c8cef3e6c6d2438e910e6ae3357d0bc342
   RHWP_APP_TREE: aabb9ff497cedcf2be0f7252e1064e48a03e6f04
-  RHWP_SKIA_SOURCE: 8728c6f3567065d280ec4e2efa47e0f4516826f5
-  RHWP_SKIA_TREE: d390ce2ebf670f8792450af713e03c90bb24749c
-  RHWP_SKIA_RUN: '46213095559'
+  RHWP_SKIA_SOURCE: 42b1c93be2c75e19392d681576b8b94f7d5464af
+  RHWP_SKIA_TREE: 44a89eea814e4852f5248fb7383b6074bfba0923
+  RHWP_SKIA_RUN: '46215934434'
   RHWP_SKIA_LTO: 'thin'
-  RHWP_SKIA_TEST_SOURCE: 8728c6f3567065d280ec4e2efa47e0f4516826f5
-  RHWP_SKIA_TEST_TREE: d390ce2ebf670f8792450af713e03c90bb24749c
-  RHWP_SKIA_SHA256: 962cd5c081a62d1a6f17ad57039ddcaefae2262c1ca53dcef676f9aa8fc5ee8d
+  RHWP_SKIA_TEST_SOURCE: 42b1c93be2c75e19392d681576b8b94f7d5464af
+  RHWP_SKIA_TEST_TREE: 44a89eea814e4852f5248fb7383b6074bfba0923
+  RHWP_SKIA_SHA256: f55e97ab3671b4d4142ba3f19bead7d3da6eaa6e5e356f6041067467fbfeb0f9
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
-  RHWP_APP_VERIFIED_RUN: '46216155613'
-  RHWP_APP_VERIFIED_SHA256: 0555ec79f054e2c646fc0a21c4db241e91655706093f58ab9896c3261c29fa09
+  RHWP_APP_VERIFIED_RUN: ''
+  RHWP_APP_VERIFIED_SHA256: ''
 
 jobs:
   publish:
@@ -327,3 +327,81 @@ jobs:
           path: evidence/
           if-no-files-found: warn
           retention-days: 7
+
+  trace-window-lifetime:
+    name: Diagnose the lifetime of a transferred single-tab window
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - name: Check out isolated test tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+
+      - name: Check out an independent copy of the editor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /bindings/csharp/
+            /apps/WinUI/
+            /rhwp-desk/icons/icon.ico
+            /rhwp-desk/icons/32x32.png
+            /samples/hwpx/ref/ref_text.hwpx
+          path: source
+
+      - name: Make the .NET 10 SDK available
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download the same accepted Native DLL
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_SKIA_RUN }}
+          name: rhwp-native-cell-feature-windows-x64
+          path: native
+
+      - name: Compile a temporary editor and record the single-tab shutdown sequence
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $evidence = [IO.Directory]::CreateDirectory((Join-Path $env:GITHUB_WORKSPACE 'trace-evidence')).FullName
+          & './build-tools/Select-DotNet10.ps1' -Evidence (Join-Path $evidence 'dotnet-sdk.json')
+          $dll = (Get-Item './native/rhwp_native_ffi.dll').FullName
+          $patch = Join-Path $env:RUNNER_TEMP 'trace-window-lifetime.patch'
+          [IO.File]::WriteAllBytes($patch, [Convert]::FromBase64String((Get-Content './build-tools/Trace-WindowLifetime.patch.base64' -Raw)))
+          if ((Get-FileHash $dll).Hash -ne $env:RHWP_SKIA_SHA256 -or
+              (Get-FileHash $patch).Hash -ne '2f7f6d16756ffed832c1ae645a1ca9c3d6ca8a51d2a5fa5c6d6df092df9a5e1c' -or
+              (git -C ./source rev-parse HEAD) -ne $env:RHWP_APP_SOURCE -or
+              (git -C ./source rev-parse 'HEAD^{tree}') -ne $env:RHWP_APP_TREE) { throw 'Unexpected diagnostic source or DLL.' }
+          git -C ./source apply --check $patch
+          git -C ./source apply $patch
+          $scratch = Join-Path $env:RUNNER_TEMP 'diagnostic-editor'
+          dotnet publish './source/apps/WinUI/Rhwp.WinUI.csproj' -c Release -r win-x64 --self-contained true `
+            -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true `
+            -p:IncludeAllContentForSelfExtract=true -p:PublishSingleFile=true "-p:RhwpNativeDll=$dll" -o $scratch
+          $exe = (Get-Item (Join-Path $scratch 'Rhwp.WinUI.exe')).FullName
+          $env:RHWP_TAB_DIAGNOSTICS = Join-Path $evidence 'tab-exit-scope.log'
+          [ordered]@{ app=$env:RHWP_APP_SOURCE; appTree=$env:RHWP_APP_TREE; nativeSha256=$env:RHWP_SKIA_SHA256;
+            probeSha256=(Get-FileHash $patch).Hash; diagnosticExeSha256=(Get-FileHash $exe).Hash } |
+            ConvertTo-Json | Set-Content (Join-Path $evidence 'diagnostic-inputs.json')
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
+            -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Scenario IndependentLast `
+            -Evidence (Join-Path $evidence 'gui-independent-last-tab.json')
+
+      - name: Preserve only lifecycle evidence from the instrumented process
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: independent-tab-shutdown-trace
+          path: trace-evidence/
+          if-no-files-found: error
+          retention-days: 3
