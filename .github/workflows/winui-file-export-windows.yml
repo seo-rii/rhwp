@@ -10,8 +10,8 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: c09599a2b5ba5dddbc96978dd730948e31dfeeb5
-  RHWP_APP_TREE: 2f7a81c8bb52e0f8192a6d38d392800fa7145076
+  RHWP_APP_SOURCE: ed88933d010957df58c8c6996f1ce2793d3ddc1b
+  RHWP_APP_TREE: b625f1c4c06ea4411c0f0e12869c59d5c90a66a7
   RHWP_SKIA_SOURCE: 42b1c93be2c75e19392d681576b8b94f7d5464af
   RHWP_SKIA_TREE: 44a89eea814e4852f5248fb7383b6074bfba0923
   RHWP_SKIA_RUN: '46215934434'
@@ -22,8 +22,8 @@ env:
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
-  RHWP_APP_VERIFIED_RUN: '46221195404'
-  RHWP_APP_VERIFIED_SHA256: 2eeaa41ba1ebe8a2859ac6c668fb81fd6a7759a90b1f0671b59f3055ecdc8b9b
+  RHWP_APP_VERIFIED_RUN: ''
+  RHWP_APP_VERIFIED_SHA256: ''
 
 jobs:
   publish:
@@ -192,6 +192,26 @@ jobs:
         with:
           name: independent-tabs-without-history
           path: tab-comparison/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check title-bar movement, Escape cancellation and a covered tab strip on the same editor
+        if: always() && (steps.package.outcome == 'success' || steps.replay.outcome == 'success') && contains(github.event.head_commit.message, '[compare-tabs]')
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $evidence = [IO.Directory]::CreateDirectory((Join-Path $env:GITHUB_WORKSPACE 'guard-evidence')).FullName
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
+            -AppPath './rhwp-winui-native-x64/Rhwp.WinUI.exe' -Fixture './source/samples/hwpx/ref/ref_text.hwpx' `
+            -Scenario ReleaseGuards -Evidence (Join-Path $evidence 'gui-tab-release-guards.json')
+          if ($LASTEXITCODE -ne 0) { throw 'An invalid tab drop changed an editor window or remained alive.' }
+
+      - name: Save release guard observations for the published editor
+        if: always() && contains(github.event.head_commit.message, '[compare-tabs]')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-tab-release-guards
+          path: guard-evidence/
           if-no-files-found: error
           retention-days: 7
 
