@@ -60,7 +60,8 @@ internal static partial class LocalAgentDocumentTools
                 {
                     if (match is not null)
                         throw new InvalidDataException("The text appears more than once. Supply occurrence or targetId.");
-                    uint from = checked(origin + (uint)candidate.Text.AsSpan(0, index).EnumerateRunes().Count());
+                    uint from = origin;
+                    foreach (var rune in candidate.Text.AsSpan(0, index).EnumerateRunes()) from = checked(from + 1);
                     uint to = checked(from + (uint)find.EnumerateRunes().Count());
                     match = candidate with { Match = new(range.Anchor with { ScalarOffset = from }, range.Anchor with { ScalarOffset = to }) };
                     if (occurrence is not null) return match;
