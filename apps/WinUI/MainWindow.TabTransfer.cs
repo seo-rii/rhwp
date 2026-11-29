@@ -1,6 +1,9 @@
 using System.Runtime.InteropServices;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
 
 namespace Rhwp.WinUI;
 
@@ -18,7 +21,11 @@ public sealed partial class MainWindow
         // The same native move can merge a tab and then tear it out again.
         // Keep using the window that WinUI is already moving.
         if (args.Tabs.FirstOrDefault() is TabViewItem tab && app.TabMoveWindow is { } destination)
+        {
             MoveTabTo(destination, tab, index: 0);
+            if (NativeTabDrop.PrimaryButtonDown && destination.OwnsSoleTornOutTab(tab))
+                app.TrackTornOutTab(destination, tab);
+        }
     }
 
     private void OnExternalTornOutTabsDropping(TabView sender, TabViewExternalTornOutTabsDroppingEventArgs args)
@@ -30,7 +37,35 @@ public sealed partial class MainWindow
     private void OnExternalTornOutTabsDropped(TabView sender, TabViewExternalTornOutTabsDroppedEventArgs args)
     {
         if (args.Tabs.FirstOrDefault() is TabViewItem tab && tab.Tag is DocumentEditor { WindowOwner: { } source })
+        {
+            app.NativeTabDropReceived(tab);
             source.MoveTabTo(this, tab, args.DropIndex);
+        }
+    }
+
+    internal nint TabWindowHandle => windowClosed ? 0 : Win32Interop.GetWindowFromWindowId(AppWindow.Id);
+
+    internal bool OwnsSoleTornOutTab(TabViewItem item) => createdForTabTearOut && !windowClosed &&
+        tabs.TabItems.Count == 1 && tabs.TabItems[0] == item && CanTransfer(item);
+
+    internal void AcceptReleasedTab(MainWindow preview, TabViewItem item, PointInt32 pointer)
+    {
+        if (!CanAcceptTransfer || !tabs.CanTearOutTabs || tabs.Visibility != Visibility.Visible ||
+            !AppWindow.IsVisible || tabs.XamlRoot is not { } root)
+            return;
+
+        var point = root.CoordinateConverter.ConvertScreenToLocal(pointer);
+        DependencyObject? hitElement = VisualTreeHelper.FindElementsInHostCoordinates(point, root.Content).FirstOrDefault();
+        while (hitElement is not null && hitElement is not TabViewItem && hitElement != tabs)
+            hitElement = VisualTreeHelper.GetParent(hitElement);
+        var hit = hitElement as TabViewItem;
+        int index = hit is null ? -1 : tabs.TabItems.IndexOf(hit);
+        if (hit is null || index < 0)
+            return;
+        var inTab = root.Content.TransformToVisual(hit).TransformPoint(point);
+        preview.MoveTabTo(this, item, inTab.X < hit.ActualWidth / 2 ? index : index + 1);
+        if (item.Tag is DocumentEditor editor && editor.WindowOwner == this)
+            Activate();
     }
 
     private bool CanAcceptTransfer => !managingDocuments && !closingWindow &&

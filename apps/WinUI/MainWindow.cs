@@ -167,7 +167,7 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnExitedMoveSize(InputNonClientPointerSource sender, ExitedMoveSizeEventArgs args) =>
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => app.FinishWindowMove(this));
+        app.ScheduleFinishWindowMove(this);
 
     private void InitializeAppIcon()
     {
