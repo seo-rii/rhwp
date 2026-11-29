@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--local-agent-formatting-contract-only"])
+{
+    await LocalAgentFormattingSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--status-progress-contract-only"])
 {
     StatusProgressSmoke.Run();
