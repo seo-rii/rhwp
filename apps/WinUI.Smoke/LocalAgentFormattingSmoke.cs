@@ -40,6 +40,20 @@ internal static class LocalAgentFormattingSmoke
                 replies[3]["content"]![0]!["text"]!.ToString().Contains("page:column-break", StringComparison.Ordinal) &&
                 replies[4]["isError"]!.GetValue<bool>() && transportReview.Edits.Length == 1 &&
                 transportReview.Edits[0].Status == LocalAgentEditStatus.Pending, "MCP discovery, read-only commands, digest rejection and pending review");
+            var commandIds = JsonNode.Parse(replies[3]["content"]![0]!["text"]!.GetValue<string>())!["commands"]!.AsArray()
+                .Select(c => c!["id"]!.GetValue<string>()).ToArray();
+            string[] studio = """
+                format:bold format:italic format:underline format:strikethrough format:emboss format:engrave format:outline
+                format:superscript format:subscript format:font-size-increase format:font-size-decrease format:char-ratio-increase
+                format:char-ratio-decrease format:char-spacing-increase format:char-spacing-decrease format:align-left format:align-center
+                format:align-right format:align-justify format:align-distribute format:align-split format:line-spacing-increase
+                format:line-spacing-decrease format:toggle-numbering format:toggle-bullet format:level-increase format:level-decrease
+                page:break page:column-break page:insert-field-pagenum page:insert-field-totalpage page:insert-field-filename
+                insert:endnote table:insert-row-above table:insert-row-below table:insert-col-left table:insert-col-right
+                table:delete-row table:delete-col table:delete edit:delete
+                """.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            Require(commandIds.Length == studio.Length && commandIds.ToHashSet(StringComparer.Ordinal).SetEquals(studio),
+                "native run_command discovery must cover the Studio command allowlist");
             transportReview.Finish(transportReview.Edits[0], LocalAgentEditStatus.Rejected);
             var (_, fields) = Submit("format_text", new { find = "글자", occurrence = 2, textColor = "#123456", fontSize = 15.5, bold = true, charSpacing = -4 });
             var readBefore = await Read(found);
@@ -157,7 +171,7 @@ internal static class LocalAgentFormattingSmoke
             Console.WriteLine("Native MCP formatting, section settings, list definitions, editor commands and atomic undo passed.");
 
             LocalAgentContext Context(PageInfo current) => LocalAgentContext.FromSelection(text) with
-                { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all, CharacterReliefFormatting = true };
+                { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all, AddressedTableEdits = true, CharacterReliefFormatting = true };
             (LocalAgentContext Context, LocalAgentProposal Proposal) Submit(string name, object arguments)
             {
                 var context = Context(page);
