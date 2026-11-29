@@ -45,6 +45,7 @@ public static class RhwpExplorerPreviewProbe {
     [DllImport("shell32",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int SHCreateItemFromParsingName(string path, IntPtr context, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
     [DllImport("shell32")] static extern void SHChangeNotify(uint change, uint flags, IntPtr a, IntPtr b);
     [DllImport("ole32")] static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint context, ref Guid iid, out IntPtr instance);
+    [DllImport("ole32")] static extern int CoGetTreatAsClass(ref Guid original,out Guid replacement);
     [DllImport("shlwapi",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int SHCreateStreamOnFileEx(string path, uint mode, uint attributes, bool create, IntPtr template, out IStream stream);
     [DllImport("user32")] static extern bool IsWindow(IntPtr child);
     [DllImport("user32")] static extern bool IsChild(IntPtr parent, IntPtr child);
@@ -86,17 +87,27 @@ public static class RhwpExplorerPreviewProbe {
 
     public static bool Foreground(IntPtr window) { return GetForegroundWindow()==window; }
     public static void NotifyAssociations() { SHChangeNotify(0x08000000,0x1000,IntPtr.Zero,IntPtr.Zero); }
+    public static string VerifyAlias(string aliasId, string targetId) {
+        Guid alias=new Guid(aliasId),target; int hr=CoGetTreatAsClass(ref alias,out target);
+        if(hr!=0 || target!=new Guid(targetId)) return String.Format("TreatAs 0x{0:X8}, target {1:B}",hr,target);
+        Guid iid=new Guid(PreviewInterface); IntPtr instance;
+        hr=CoCreateInstance(ref alias,IntPtr.Zero,5,ref iid,out instance);
+        if(hr!=0 || instance==IntPtr.Zero) return String.Format("IPreviewHandler activation 0x{0:X8}",hr);
+        Marshal.Release(instance); return "verified";
+    }
 
     // Ask the Shell for this actual file's association array, including its extension and ProgID.
-    public static string Resolve(string path) {
+    public static string Resolve(string path) { return AssociationString(path,16,"{"+PreviewInterface+"}"); }
+    public static string ResolveProgId(string path) { return AssociationString(path,20,null); }
+    static string AssociationString(string path, uint field, string extra) {
         IShellItem item=null; IQueryAssociations associations=null;
         try {
             Guid iid=typeof(IShellItem).GUID;
             Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(path,IntPtr.Zero,ref iid,out item));
             Guid array=new Guid("BEA9EF17-82F1-4F60-9284-4F8DB75C3BE9"); iid=typeof(IQueryAssociations).GUID;
             Marshal.ThrowExceptionForHR(item.BindToHandler(IntPtr.Zero,ref array,ref iid,out associations));
-            var text=new StringBuilder(80); uint size=(uint)text.Capacity;
-            int hr=associations.GetString(0,16,"{"+PreviewInterface+"}",text,ref size); // ASSOCSTR_SHELLEXTENSION
+            var text=new StringBuilder(512); uint size=(uint)text.Capacity;
+            int hr=associations.GetString(0,field,extra,text,ref size); // ASSOCSTR_SHELLEXTENSION or ASSOCSTR_PROGID
             return hr==0 ? text.ToString() : String.Format("HRESULT 0x{0:X8}",hr);
         } finally {
             if (associations!=null) Marshal.FinalReleaseComObject(associations);
