@@ -685,20 +685,26 @@ try {
     })[0]
     $width = [Math]::Min(810, $area.Width * 0.66)
     Position-EditorWindow $source ($area.Left + 12) ($area.Top + 32) $width $height
+    $sourceHandle = $source.Current.NativeWindowHandle
     Invoke-EditorKeys $source @(0x11, 0x4e)
     $source = @(Wait-DocumentWindows 'Ctrl+N creates a second tab in the original window' {
-        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
-            (Test-RhwpFocus $app 'DirectEditorInput')
+        param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $sourceHandle -and
+            @(Get-DocumentTabs $windows[0]).Count -eq 2
     })[0]
+    $result.focusAfterNewTab = [System.Windows.Automation.AutomationElement]::FocusedElement.Current.AutomationId
+    Focus-TabCanvas $source
     Invoke-EditorKeys $source @(0x32)
-    $source = @(Wait-DocumentWindows 'the first native edit is a separate committed undoable step' {
-        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '2'
+    $source = @(Wait-DocumentWindows 'only the new tab in the exact window has the first undoable native edit' {
+        param($windows)
+        if ($windows.Count -ne 1 -or $windows[0].Current.NativeWindowHandle -ne $sourceHandle) { return $false }
+        $items = @(Get-DocumentTabs $windows[0])
+        $items.Count -eq 2 -and -not $items[0].Current.Name.Contains('*') -and $items[1].Current.Name.Contains('*') -and
+            (Read-RhwpParagraphs $windows[0]) -contains '2'
     })[0]
     Invoke-EditorKeys $source @(0x33)
     $source = @(Wait-DocumentWindows 'the second tab contains unsaved text' {
         param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '23'
     })[0]
-    $sourceHandle = $source.Current.NativeWindowHandle
     $tabs = @(Get-DocumentTabs $source)
     $result.sourceWindow = $sourceHandle
     $result.stage = 'tear the dirty editor out of the original window'
@@ -918,9 +924,10 @@ try {
     Set-EditorForeground $source
     Invoke-EditorKeys $source @(0x11,0x4e)
     $source = @(Wait-DocumentWindows 'one additional blank tab for the second dirty close decision' {
-        param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 5 -and
-            (Test-RhwpFocus $app 'DirectEditorInput')
+        param($windows) $windows.Count -eq 1 -and $windows[0].Current.NativeWindowHandle -eq $sourceHandle -and
+            @(Get-DocumentTabs $windows[0]).Count -eq 5
     })[0]
+    Focus-TabCanvas $source
     Invoke-EditorKeys $source @(0x38)
     $source = @(Wait-DocumentWindows 'the original and temporary eight are the only two dirty documents' {
         param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '8' -and
