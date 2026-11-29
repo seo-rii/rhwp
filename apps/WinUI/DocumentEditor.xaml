@@ -148,10 +148,22 @@
                 </MenuBarItem>
                 <MenuBarItem x:Name="FormattingMenu" Title="서식" Visibility="Collapsed"
                             AutomationProperties.AutomationId="FormattingMenu">
-                    <MenuFlyoutItem x:Name="CharacterMetricsMenuItem" Text="글자 모양…" Click="OnCharacterMetricsClicked"
-                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="CharacterMetrics">
+                    <MenuFlyoutItem x:Name="TextCharacterShapeMenu" Text="글자 모양…" Click="OnTextCharacterShape"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="CharacterShape">
                         <MenuFlyoutItem.KeyboardAccelerators>
                             <KeyboardAccelerator Key="L" Modifiers="Menu" />
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutItem x:Name="TextParagraphShapeMenu" Text="문단 모양…" Click="OnTextParagraphShape"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="ParagraphShape">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="T" Modifiers="Menu" />
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutItem x:Name="CharacterMetricsMenuItem" Text="언어별 장평·자간…" Click="OnCharacterMetricsClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="CharacterMetrics">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator x:Name="LegacyCharacterMetricsShortcut" Key="L" Modifiers="Menu" IsEnabled="False" />
                         </MenuFlyoutItem.KeyboardAccelerators>
                     </MenuFlyoutItem>
                     <MenuFlyoutItem Text="진하게" Icon="Bold" Click="OnMenuToggleBoldClicked"

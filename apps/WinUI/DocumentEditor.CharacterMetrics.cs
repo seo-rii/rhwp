@@ -10,6 +10,11 @@ public sealed partial class DocumentEditor
 
     private async void OnCharacterMetricsClicked(object sender, RoutedEventArgs args)
     {
+        if (textShapeAvailable)
+        {
+            await ShowTextShapeAsync(paragraph: false, languages: true);
+            return;
+        }
         await SettleDirectInputAsync();
         if (!characterMetricsAvailable || !DocumentActionsAvailable ||
             !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection))
@@ -108,7 +113,7 @@ public sealed partial class DocumentEditor
         };
         DisplayDraft();
         var form = new StackPanel { Spacing = 8, Children = { language, ratio, spacing, relativeSize, offset } };
-        var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = "글자 모양",
+        var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = "언어별 장평·자간", RequestedTheme = Root.ActualTheme,
             Content = form,
             PrimaryButtonText = "적용", CloseButtonText = "취소", DefaultButton = ContentDialogButton.Primary };
         dialog.PrimaryButtonClick += (_, args) =>

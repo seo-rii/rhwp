@@ -21,7 +21,7 @@ internal enum NativeCharacterDecoration
 
 internal sealed record NativeFormattingCapabilities(bool Edit, bool Inspect, bool FontAndColor, bool SystemFonts,
     bool ParagraphStyles, bool Decorations, bool Highlight, bool Typing, bool FontLanguageSlots,
-    bool CharacterMetrics);
+    bool CharacterMetrics, bool TextShape = false);
 internal sealed record NativeFormattingValue<T>(string Kind, T Value);
 internal sealed record NativeSelectionFormatting(NativeFormattingValue<bool> Bold,
     NativeFormattingValue<int> FontSize, string? Alignment,
@@ -62,7 +62,8 @@ internal sealed partial class NativeWorkerDispatcher
             HasCapability(report.RootElement, "characterHighlightFormatting"),
             HasCapability(report.RootElement, "characterTypingFormatting"),
             HasCapability(report.RootElement, "characterFontLanguageSlots"),
-            HasCapability(report.RootElement, "characterMetricsFormatting"));
+            HasCapability(report.RootElement, "characterMetricsFormatting"),
+            HasCapability(report.RootElement, "textShapeFormatting"));
         return formattingCapabilities;
     }
 
