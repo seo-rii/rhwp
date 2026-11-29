@@ -170,6 +170,10 @@ try {
             status='notRun'; reason=$manifest.baseline.reason; candidate='gui-key-paint.json'
         })
     }
+    Invoke-Check 'gui-explorer-preview' {
+        $hwp=Join-Path $repo 'samples/hwp-multi-001.hwp'
+        Run-Gui 'gui-explorer-preview' (Join-Path $smokeRoot 'Verify-ExplorerPreview.ps1') $candidate @('-Helpers',$helper,'-HwpFixture',$hwp,'-HwpxFixture',$form,'-DisposableProfile')
+    } @('publish','inputs')
     $failed=@($manifest.checks.Values | Where-Object {$_.status -ne 'passed'})
     $manifest.status=if ($failed.Count) {'failed'} else {'passed'}
 } catch {
