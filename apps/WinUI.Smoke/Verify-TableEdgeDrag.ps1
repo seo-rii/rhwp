@@ -5,27 +5,12 @@ $ErrorActionPreference='Stop'
 . $Helpers
 . (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class TableDragCursor {
-    [StructLayout(LayoutKind.Sequential)] private struct Point { public int X,Y; }
-    [StructLayout(LayoutKind.Sequential)] private struct CursorInfo { public int Size,Flags; public IntPtr Cursor; public Point Position; }
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
-    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CursorInfo info);
-    [DllImport("user32.dll",EntryPoint="LoadCursorW")] private static extern IntPtr LoadCursor(IntPtr instance, IntPtr id);
-    public static bool Resizing(bool column) {
-        var info=new CursorInfo {Size=Marshal.SizeOf(typeof(CursorInfo))};
-        return GetCursorInfo(ref info) && (info.Flags&1)!=0 && info.Cursor==LoadCursor(IntPtr.Zero,new IntPtr(column?32644:32645));
-    }
-}
-'@
+. (Join-Path $PSScriptRoot 'TableEdgePointer.ps1')
 $exe=(Resolve-Path -LiteralPath $AppPath).Path
 $temp=Join-Path ([IO.Path]::GetTempPath()) ('rhwp-cell-edge-'+[guid]::NewGuid().ToString('N')+'.hwpx')
 $receipt=[ordered]@{status='failed'; physicalDrags=@(); executableSha256=(Get-FileHash -LiteralPath $exe).Hash}
 $app=$null
-$dpi=[TableDragCursor]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$dpi=[TableEdgePointer]::SetThreadDpiAwarenessContext([IntPtr](-4))
 function Saved-Grid {
     $archive=[IO.Compression.ZipFile]::OpenRead($temp)
     try {
@@ -52,22 +37,6 @@ function Text-Cell($window,[int]$index) {
         $_.Current.AutomationId -match ":t[0-9]+:c${index}:p0$" -and -not $_.Current.IsOffscreen -and $_.Current.Name
     } | Select-Object -First 1 }
 }
-function Find-ResizeCursor($a,$b,[bool]$column) {
-    $x=[int]($a.Left+$a.Width/2); $y=[int]($a.Top+$a.Height/2)
-    $start=if($column){$x}else{$y}
-    $end=if($column){[int]($b.Left+$b.Width/2)}else{[int]($b.Top+$b.Height/2)}
-    for($coord=$start;$coord -lt $end;$coord+=3) {
-        if($column){$x=$coord}else{$y=$coord}
-        if (-not [RhwpPhysicalProbeWindow]::CanHit($hwnd,$x,$y)) {continue}
-        if (-not [TableDragCursor]::SetCursorPos($x,$y)) {throw 'Cannot position the physical pointer.'}
-        Start-Sleep -Milliseconds 65
-        if ([TableDragCursor]::Resizing($column)) {
-            Start-Sleep -Milliseconds 90
-            if ([TableDragCursor]::Resizing($column)) {return @{x=$x;y=$y}}
-        }
-    }
-    throw "No native resize cursor between the document cell centers ($start, $end)."
-}
 try {
     if ($dpi -eq [IntPtr]::Zero) {throw 'Physical pointer coordinates are unavailable.'}
     Copy-Item -LiteralPath (Resolve-Path $Fixture).Path -Destination $temp
@@ -75,18 +44,52 @@ try {
     if ($baseline.Count -ne 12) {throw 'Use the visible 3 by 4 basic-table-01.hwpx fixture.'}
     $app=Start-RhwpProbe $exe $temp
     $win=Wait-RhwpState $app 'visible cell paragraphs' {param($w) (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4)}
+    $state=$win.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+    if ($state.Current.CanMaximize) {
+        $state.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
+        $win=Wait-RhwpState $app 'maximized table document' {param($w)
+            $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState -eq
+                [System.Windows.Automation.WindowVisualState]::Maximized -and (Text-Cell $w 0)
+        }
+    }
     $hwnd=[IntPtr]$win.Current.NativeWindowHandle
+    $receipt.hwnd=$hwnd.ToInt64()
+    $receipt.displayBounds=$win.Current.BoundingRectangle.ToString()
     Set-RhwpForeground $app $hwnd
+    # Enter a cell before recording coordinates. The contextual toolbar can move
+    # the page vertically as it opens, including while a button is held.
+    $glyph=(Text-Cell $win 0).Current.BoundingRectangle
+    [RhwpAcceptanceInput]::Click([int]($glyph.Left+$glyph.Width/2),[int]($glyph.Top+$glyph.Height/2),$app.Id)
+    $null=Wait-RhwpState $app 'active cell toolbar' {param($w)
+        $bar=Find-RhwpId $w 'TableContextToolbar'
+        $bar -and -not $bar.Current.IsOffscreen -and $bar.Current.BoundingRectangle.Height -gt 0
+    }
     foreach ($column in @($true,$false)) {
-        $neighbor=if($column){1}else{4}
-        $win=Wait-RhwpState $app 'painted adjacent cell text' {param($w) (Text-Cell $w 0) -and (Text-Cell $w $neighbor)}
-        $start=Find-ResizeCursor (Text-Cell $win 0).Current.BoundingRectangle (Text-Cell $win $neighbor).Current.BoundingRectangle $column
+        $win=Wait-RhwpState $app 'painted adjacent cell text' {param($w) (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4)}
+        $a=(Text-Cell $win 0).Current.BoundingRectangle
+        $b=(Text-Cell $win 1).Current.BoundingRectangle
+        $c=(Text-Cell $win 4).Current.BoundingRectangle
+        $entry=[ordered]@{axis=if($column){'column'}else{'row'};cell0=$a.ToString();cell1=$b.ToString();cell4=$c.ToString()}
+        $receipt.physicalDrags+=$entry
+        $start=Find-PaintedEdge $a $b $c $column $hwnd $entry
+        # Enter from the clear interior so WinUI receives a real pointer transition.
+        $interiorX=[int](($a.Left+$b.Left)/2)
+        $interiorY=[int]($a.Top+$a.Height/2)
+        if (-not [RhwpPhysicalProbeWindow]::CanHit($hwnd,$interiorX,$interiorY)) { throw 'The cell interior is covered.' }
+        [TableEdgePointer]::Move($interiorX,$interiorY)
+        Start-Sleep -Milliseconds 150
+        $interior=[TableEdgePointer]::State()
+        $entry.interiorCursor=[ordered]@{x=$interior.Position.X;y=$interior.Position.Y;flags=$interior.Flags;image=Get-CursorSignature $interior.Cursor}
+        $entry.cursorVerified=Test-EdgeCursor $start $column $entry
+        if ($entry.interiorCursor.image -ceq $entry.cursor.referenceImage) { throw 'The resize cursor also appeared away from a table edge.' }
         $dx=if($column){14}else{0};$dy=if($column){0}else{8}
-        [RhwpAcceptanceInput]::Drag($start.x,$start.y,$app.Id,$dx,$dy)
+        $entry.delta=@($dx,$dy)
+        Send-TableDrag $start $dx $dy $hwnd $entry
         $null=Wait-RhwpState $app 'native drag modified the document' {param($w) $w.Current.Name.Contains('*')}
         Send-RhwpKeys $app @(0x11,0x53)
         $changed=@(Read-ActualGrid $original $false)
         $null=Wait-RhwpState $app 'native save acknowledged' {param($w) -not $w.Current.Name.Contains('*')}
+        if ($changed.Count -ne $baseline.Count) { throw 'The drag changed the saved table topology.' }
         foreach ($cell in $changed) {
             $old=$baseline[$cell.row*4+$cell.column]
             if($column){
@@ -94,8 +97,9 @@ try {
                     ($cell.column -eq 1 -and $cell.width -ge $old.width) -or ($cell.column -gt 1 -and $cell.width -ne $old.width)) {throw 'The physical column drag changed the wrong grid sizes.'}
             } elseif($cell.width -ne $old.width -or ($cell.row -eq 0 -and $cell.height -le $old.height) -or ($cell.row -ge 2 -and $cell.height -ne $old.height)) {throw 'The physical row drag changed the wrong grid sizes.'}
         }
-        $entry=[ordered]@{axis=if($column){'column'}else{'row'};pointer=$start;delta=@($dx,$dy);savedCell0=$changed[0];sha256=(Get-FileHash -LiteralPath $temp).Hash}
-        $receipt.physicalDrags+=$entry
+        $entry.savedCell0=$changed[0]
+        $entry.savedDimensions=$changed
+        $entry.sha256=(Get-FileHash -LiteralPath $temp).Hash
         Send-RhwpKeys $app @(0x11,0x5a)
         $null=Wait-RhwpState $app 'undo changed the saved document' {param($w) $w.Current.Name.Contains('*')}
         Send-RhwpKeys $app @(0x11,0x53)
@@ -103,11 +107,15 @@ try {
         $null=Wait-RhwpState $app 'restored document save acknowledged' {param($w) -not $w.Current.Name.Contains('*')}
         $entry.singleUndoRestoredSavedGrid=$true
     }
+    foreach ($drag in $receipt.physicalDrags) {
+        if (!$drag.cursorVerified) { throw "The physical $($drag.axis) drag saved and undid correctly but its on-screen resize cursor was not verified." }
+        if ($drag.guideSamples -lt 5) { throw "The physical $($drag.axis) drag did not show a continuous guide under the held pointer." }
+    }
     $receipt.status='passed'
 } catch { $receipt.error=$_.Exception.Message; throw }
 finally {
     if($app){$receipt.closedNormally=Stop-RhwpProbe $app}
-    if($dpi -ne [IntPtr]::Zero){[void][TableDragCursor]::SetThreadDpiAwarenessContext($dpi)}
+    if($dpi -ne [IntPtr]::Zero){[void][TableEdgePointer]::SetThreadDpiAwarenessContext($dpi)}
     if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp}
     Write-RhwpEvidence $Evidence $receipt
 }
