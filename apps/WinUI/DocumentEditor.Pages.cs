@@ -68,12 +68,13 @@ public sealed partial class DocumentEditor
         DrawTableCellBlock();
     }
 
-    private Task GoToPageAsync(PageInfo current, uint index)
+    private Task GoToPageAsync(PageInfo current, uint index, bool preserveSelection = false)
     {
         if (!PinchOwnsViewport && continuousPages is { } layout && layout.Matches(current) &&
             layout.TryGet(index, out PagePlacement destination))
         {
-            ClearShapeObjectSelection();
+            if (!preserveSelection)
+                ClearShapeObjectSelection();
             PageScroll.UpdateLayout();
             NavigateViewport(new(PageScroll.HorizontalOffset, destination.Top * ViewZoom), keyboard: true);
             QueueRender(priorityPage: index);

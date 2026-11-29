@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--status-navigation-contract-only"])
+{
+    await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--blank-tab-contract-only"])
 {
     await EditorSmoke.CheckBlankTabContractAsync();
@@ -42,6 +48,7 @@ if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
 PinchZoomSmoke.Run();
+await StatusNavigationSmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try
