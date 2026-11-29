@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'NativeGuiProbe.Helpers.ps1')
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 Add-Type -TypeDefinition @'
 using System;
@@ -237,6 +238,89 @@ function Test-PublishedMarkup([string] $path, [bool] $expectsWord) {
     }
 }
 
+function Read-PackageXml($package, [string] $name) {
+    $part = $package.GetEntry($name)
+    if (-not $part) { throw "The Word package is missing $name." }
+    $stream = $part.Open()
+    try {
+        $xml = [Xml.XmlDocument]::new()
+        $xml.XmlResolver = $null
+        $xml.Load($stream)
+        return ,$xml
+    }
+    finally { $stream.Dispose() }
+}
+
+function Test-WordPackage([string] $path, [string] $secondPageText) {
+    $package = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $types = Read-PackageXml $package '[Content_Types].xml'
+        $rels = Read-PackageXml $package '_rels/.rels'
+        $main = Read-PackageXml $package 'word/document.xml'
+        $ns = [Xml.XmlNamespaceManager]::new($main.NameTable)
+        $ns.AddNamespace('ct', 'http://schemas.openxmlformats.org/package/2006/content-types')
+        $ns.AddNamespace('pr', 'http://schemas.openxmlformats.org/package/2006/relationships')
+        $ns.AddNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')
+        $type = $types.SelectSingleNode('/ct:Types/ct:Override[@PartName="/word/document.xml"]', $ns)
+        $office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument'
+        $root = $rels.SelectSingleNode("/pr:Relationships/pr:Relationship[@Type='$office']", $ns)
+        if (-not $type -or $type.GetAttribute('ContentType') -cne 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml' -or
+            -not $root -or $root.GetAttribute('TargetMode') -eq 'External' -or
+            $root.GetAttribute('Target').TrimStart('/') -cne 'word/document.xml') {
+            throw 'The Office package does not declare its main WordprocessingML document.'
+        }
+
+        $body = $main.SelectSingleNode('/w:document/w:body', $ns)
+        if (-not $body -or $body.SelectSingleNode('.//w:altChunk', $ns) -or
+            @($package.Entries | Where-Object { $_.FullName -match '\.html?$' }).Count -gt 0) {
+            throw 'The Word package did not provide a native WordprocessingML body.'
+        }
+        $paragraphs = @($body.SelectNodes('.//w:p', $ns) | ForEach-Object {
+            ($_.SelectNodes('.//w:t', $ns) | ForEach-Object { $_.InnerText }) -join ''
+        })
+        $first = [Array]::IndexOf($paragraphs, 'first page')
+        $second = [Array]::IndexOf($paragraphs, $secondPageText)
+        if ($first -lt 0 -or $second -le $first) {
+            throw 'The Word paragraphs do not contain the first page followed by the live second-page edit.'
+        }
+        $secondParagraph = $body.SelectNodes('.//w:p', $ns).Item($second)
+        if (-not $secondParagraph.SelectSingleNode('./w:pPr/w:pageBreakBefore', $ns)) {
+            throw 'The explicit page break before the edited second page was lost.'
+        }
+        return [ordered]@{ mainPart = 'word/document.xml'; paragraphs = $paragraphs.Count; unsavedParagraph = $secondPageText; pageBreak = $true }
+    }
+    finally { $package.Dispose() }
+}
+
+function Open-RecentDocuments($window, [string] $expectedId) {
+    $window = Open-FileMenu $window 'RecentDocumentsMenu'
+    $recent = Find-RhwpId $window 'RecentDocumentsMenu'
+    $expand = $null
+    if ($recent.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expand)) {
+        $expand.Expand()
+    }
+    else { Click-Control $recent $app.Id }
+    Wait-RhwpState $app "the recent documents submenu to show $expectedId" {
+        param($w) Test-Visible (Find-RhwpId $w $expectedId)
+    } 12
+}
+
+function Wait-BlankDocument($process) {
+    $window = Wait-RhwpState $process 'the default new document and File menu' {
+        param($w)
+        $process.MainWindowTitle.Contains('새 문서') -and (Test-Visible (Find-RhwpId $w 'FileMenu')) -and
+            (Find-RhwpId $w 'PagePosition').Current.Name -match '^1\s*/\s*1쪽$'
+    } 35
+    Set-RhwpForeground $process
+    return $window
+}
+
+function Close-CleanDocument($process) {
+    if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) {
+        throw 'The editor did not exit normally after the recent documents check.'
+    }
+}
+
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $document = (Resolve-Path -LiteralPath $Fixture).Path
 $evidencePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
@@ -244,13 +328,17 @@ $directory = [IO.Path]::GetDirectoryName($evidencePath)
 $null = [IO.Directory]::CreateDirectory($directory)
 $base = [IO.Path]::GetFileNameWithoutExtension($evidencePath)
 $wordPath = Join-Path $directory ($base + '.doc')
+$docxPath = Join-Path $directory ($base + '.docx')
 $htmlPath = Join-Path $directory ($base + '.html')
-foreach ($targetPath in @($wordPath, $htmlPath)) {
+foreach ($targetPath in @($wordPath, $docxPath, $htmlPath)) {
     if ($targetPath -ieq $evidencePath -or (Test-Path -LiteralPath $targetPath)) {
         throw 'Use a new evidence path with separate Word and HTML destinations.'
     }
 }
 
+$recentFile = Join-Path $env:LOCALAPPDATA 'rhwp\WinUI\recent-documents.json'
+$recentBackup = $null
+$recentIsolated = $false
 $app = $null
 $result = [ordered]@{
     status = 'failed'
@@ -262,6 +350,11 @@ $result = [ordered]@{
 }
 
 try {
+    if ([IO.File]::Exists($recentFile)) {
+        $recentBackup = $recentFile + '.' + [Guid]::NewGuid().ToString('N') + '.probe'
+        [IO.File]::Move($recentFile, $recentBackup)
+    }
+    $recentIsolated = $true
     $app = Start-RhwpProbe $exe $document
     $window = Wait-RhwpState $app 'the controlled two-page document and first paragraph' {
         param($w)
@@ -289,7 +382,7 @@ try {
     $result.stage = 'check File commands and invoke Page Setup'
     $window = Open-FileMenu $window 'FilePageSetup'
     $result.fileCommands = [ordered]@{}
-    foreach ($id in @('NewDocumentMenu', 'ExportDocumentPdf', 'ExportWordDocument', 'ExportHtmlDocument',
+    foreach ($id in @('NewDocumentMenu', 'RecentDocumentsMenu', 'ExportDocumentPdf', 'ExportDocxDocument', 'ExportWordDocument', 'ExportHtmlDocument',
         'FilePageSetup', 'PrintPreviewMenu', 'PrintDocumentMenu')) {
         $command = Find-RhwpId $window $id
         if (-not $command -or -not $command.Current.IsEnabled) {
@@ -358,6 +451,11 @@ try {
     $dirtyTitle = $app.MainWindowTitle
     $result.unsavedMarker = "731$marker"
 
+    $result.stage = 'publish the editable WordprocessingML document'
+    $result.docx = Export-ThroughFileMenu $window 'ExportDocxDocument' $docxPath
+    $result.docx.structure = Test-WordPackage $docxPath $result.unsavedMarker
+    if ($app.MainWindowTitle -cne $dirtyTitle) { throw 'DOCX export changed the dirty document title.' }
+
     $result.stage = 'publish the Word-compatible copy'
     $result.word = Export-ThroughFileMenu $window 'ExportWordDocument' $wordPath
     Test-PublishedMarkup $wordPath $true
@@ -389,6 +487,56 @@ try {
     if ((Get-FileHash -LiteralPath $document -Algorithm SHA256).Hash -ine $result.fixtureSha256) {
         throw 'The discarded edit changed the source fixture.'
     }
+    $app.Dispose()
+    $app = $null
+
+    $result.stage = 'reopen the saved fixture from Recent Documents after a restart'
+    $app = Start-RhwpProbe $exe
+    $window = Wait-BlankDocument $app
+    $window = Open-RecentDocuments $window 'RecentDocument1'
+    $firstRecent = Find-RhwpId $window 'RecentDocument1'
+    $recentName = $firstRecent.Current.Name
+    if (-not $recentName.Contains([IO.Path]::GetFileName($document)) -or
+        (Test-Visible (Find-RhwpId $window 'RecentDocument2'))) {
+        throw 'The recent menu must list the opened source once and exclude all three exported copies.'
+    }
+    $firstRecent.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $window = Wait-RhwpState $app 'the reopened recent fixture to display its original first page' {
+        param($w)
+        $app.MainWindowTitle.Contains([IO.Path]::GetFileName($document)) -and
+            -not $app.MainWindowTitle.Contains(' * ') -and
+            (Find-RhwpId $w 'PagePosition').Current.Name -match '^1\s*/\s*2쪽$' -and (Find-BodyParagraph $w 'first page')
+    } 35
+    $result.recentDocuments = [ordered]@{ reopened = $recentName; exportsExcluded = $true }
+    $result.stage = 'clear Recent Documents and verify the empty menu after another restart'
+    $window = Open-RecentDocuments $window 'ClearRecentDocuments'
+    (Find-RhwpId $window 'ClearRecentDocuments').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $window = Wait-RhwpState $app 'the clear-list confirmation button' {
+        param($w) Find-NamedControl $w '지우기' $buttonType
+    } 12
+    Click-Control (Find-NamedControl $window '지우기' $buttonType) $app.Id
+    $null = Wait-RhwpState $app 'the recent list to be cleared on disk' {
+        if (-not [IO.File]::Exists($recentFile)) { return $true }
+        try {
+            $stored = [IO.File]::ReadAllText($recentFile) | ConvertFrom-Json
+            return @($stored | Where-Object { $_ }).Count -eq 0
+        }
+        catch [IO.IOException] { return $false }
+    } 12
+    Close-CleanDocument $app
+    $app.Dispose()
+    $app = $null
+    $app = Start-RhwpProbe $exe
+    $window = Wait-BlankDocument $app
+    $window = Open-FileMenu $window 'NewDocumentMenu'
+    $emptyRecent = Find-RhwpId $window 'RecentDocumentsMenu'
+    if (-not (Test-Visible $emptyRecent) -or $emptyRecent.Current.IsEnabled -or
+        (Test-Visible (Find-RhwpId $window 'RecentDocument1'))) {
+        throw 'The recent list was not empty after clearing it and restarting.'
+    }
+    $result.recentDocuments.emptyAfterRestart = $true
+    Send-RhwpKeys $app @(0x1B)
+    Close-CleanDocument $app
     $result.cleanExit = $true
     $result.status = 'passed'
 }
@@ -403,5 +551,13 @@ finally {
             else { $result.cleanupClosed = Stop-RhwpProbe $app }
         }
     }
-    finally { Write-RhwpEvidence $evidencePath $result }
+    finally {
+        try {
+            if ($recentIsolated) {
+                [IO.File]::Delete($recentFile)
+                if ($recentBackup) { [IO.File]::Move($recentBackup, $recentFile) }
+            }
+        }
+        finally { Write-RhwpEvidence $evidencePath $result }
+    }
 }

@@ -10,20 +10,20 @@ permissions:
   actions: read
 
 env:
-  RHWP_APP_SOURCE: 21a1219aa5fa1f285330c53d163e6728c6e6e261
-  RHWP_APP_TREE: 004e75ab25a5cafa06433fee4c5b069186a71a21
-  RHWP_SKIA_SOURCE: 5df97c4f3aa38c45f155899a56d75540df2219b9
-  RHWP_SKIA_TREE: 031dd8bf8d37b44884c99829ebeb479c17ffd910
-  RHWP_SKIA_RUN: '46176502687'
+  RHWP_APP_SOURCE: 9ea1da4655416e75f48e3c05f96b919976ecda94
+  RHWP_APP_TREE: 8d143d3e17a9a531e13913a0e3b14ab0e17f5a96
+  RHWP_SKIA_SOURCE: dfb96f20a2bcf283f15f6f28663f145f2d36837a
+  RHWP_SKIA_TREE: 74c74640c29fbb807492a023a2bf65eaeabd91cb
+  RHWP_SKIA_RUN: '46201927379'
   RHWP_SKIA_LTO: 'thin'
-  RHWP_SKIA_TEST_SOURCE: 5df97c4f3aa38c45f155899a56d75540df2219b9
-  RHWP_SKIA_TEST_TREE: 031dd8bf8d37b44884c99829ebeb479c17ffd910
-  RHWP_SKIA_SHA256: 36800f2bdb3bda0cfbe2dc91e5b51a2d6880df5a4af3b2c2027b1bf1aa6f8dca
+  RHWP_SKIA_TEST_SOURCE: dfb96f20a2bcf283f15f6f28663f145f2d36837a
+  RHWP_SKIA_TEST_TREE: 74c74640c29fbb807492a023a2bf65eaeabd91cb
+  RHWP_SKIA_SHA256: 7c4124a74b4bf3a3eed31dddd2eeee779d450f7c12db86482923e06ef7355f48
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
-  RHWP_APP_VERIFIED_RUN: '46178466184'
-  RHWP_APP_VERIFIED_SHA256: c29ac342a06fbc631eda0cf885f4d378c58dd409da543c9ce37f23ee97568f8e
+  RHWP_APP_VERIFIED_RUN: ''
+  RHWP_APP_VERIFIED_SHA256: ''
 
 jobs:
   publish:
@@ -98,8 +98,9 @@ jobs:
           & './build-tools/prepare-final-native-dll.ps1' -Repository './source' -NativeArtifact './native'
           $receipt = Get-Content './native/native-build-receipt.json' -Raw | ConvertFrom-Json -AsHashtable
           if ($receipt.contracts['live-document-markup'].status -ne 'passed' -or
+              $receipt.nativeCapabilities.documentDocxExport -ne $true -or
               $receipt.nativeCapabilities.maxDocumentMarkupBytes -ne 33554432) {
-            throw 'Missing verified Native Word and HTML export support.'
+            throw 'Missing verified Native DOCX, Word-compatible HTML, or HTML export support.'
           }
 
       - name: Download the existing exact compiled standalone editor
