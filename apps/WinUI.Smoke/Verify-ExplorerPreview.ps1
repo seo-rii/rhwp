@@ -482,7 +482,8 @@ try {
     $report.stage='real out-of-process preview, resize, switch and unload'
     Write-RhwpEvidence $Evidence $report
     if ($ObserveContext) {$null=& $ObserveContext 'providerEnabled' $null}
-    $report.com=@([RhwpExplorerPreviewProbe]::Run($files['.hwp'],$files['.hwpx']))
+    try {$null=[RhwpExplorerPreviewProbe]::Run($files['.hwp'],$files['.hwpx'])}
+    finally {$report.com=@([RhwpExplorerPreviewProbe]::LastRun); Write-RhwpEvidence $Evidence $report}
     $report.stage='interactive Explorer folder'
     $report.explorer=Try-Explorer
     $report.stage='disable and restore both prior providers'
@@ -512,6 +513,8 @@ try {
     $report.error=$_.Exception.Message
     $report.line=$_.InvocationInfo.ScriptLineNumber
     $report.cause=$_.Exception.GetBaseException().Message
+    $report.exception=$_.Exception.ToString()
+    $report.scriptStackTrace=$_.ScriptStackTrace
     $report.hresult='0x{0:X8}' -f $_.Exception.GetBaseException().HResult
     if ($report.fixtures) {try {$report.failureAssociations=Association-Evidence} catch {$report.failureAssociationError=$_.Exception.Message}}
     if ($app -and !$app.HasExited) {
