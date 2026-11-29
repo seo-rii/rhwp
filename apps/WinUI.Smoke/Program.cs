@@ -77,6 +77,12 @@ if (args is [LocalAgentMcpServer.Command, var sessionId])
     return;
 }
 
+if (args is ["--local-agent-picture-worker"] or ["--local-agent-picture-worker", _])
+{
+    await LocalAgentSmoke.CheckPictureToolAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
 if (args is ["--local-agent-table-worker"] or ["--local-agent-table-worker", _])
 {
     await LocalAgentSmoke.CheckTableToolsAsync(args.Length == 2 ? args[1] : null);

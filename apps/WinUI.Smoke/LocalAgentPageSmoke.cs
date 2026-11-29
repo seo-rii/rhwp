@@ -199,7 +199,12 @@ internal static partial class LocalAgentSmoke
         string sha = doc.RootElement.GetProperty("sha256").GetString()!;
         using var turnInput = editorExe is null ? null : JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
         string? instruction = turnInput?.RootElement.GetProperty("instruction").GetString();
-        string finalText = instruction == "WRITE_BODY" ? await WriteBlankDocument() : await ReviewTableCells();
+        string finalText = instruction switch
+        {
+            "WRITE_BODY" => await WriteBlankDocument(),
+            "CANCEL_PICTURE" => await CancelPicture(),
+            _ => await ReviewTableCells(),
+        };
         child.StandardInput.Close();
         await child.WaitForExitAsync(timeout.Token);
         Assert(child.ExitCode == 0, "MCP child closed cleanly");
@@ -214,6 +219,23 @@ internal static partial class LocalAgentSmoke
             await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = " 답변" } } });
             await Emit(new { type = "assistant", message = new { id = "msg", content = new[] { new { type = "text", text = finalText } } } });
             await Emit(new { type = "result", subtype = "success", result = finalText, is_error = false });
+        }
+
+        async Task<string> CancelPicture()
+        {
+            var picture = await Call("insert_picture", new { expectedSha256 = sha, position = "end", widthMm = 25.4 });
+            Assert(!picture.GetProperty("isError").GetBoolean(), "picture proposal without purpose awaits user review");
+            var pictureDecision = await Call("review_edits", new { wait = true });
+            using var statuses = JsonDocument.Parse(pictureDecision.GetProperty("content")[0].GetProperty("text").GetString()!);
+            Assert(statuses.RootElement.GetArrayLength() == 1 && statuses.RootElement[0].GetProperty("status").GetString() == "rejected",
+                "canceling the approved native file picker rejects the pending picture");
+            var readBack = await Call("get_document_info", new { });
+            Assert(!readBack.GetProperty("isError").GetBoolean(), "the original native document revision is still readable after cancellation");
+            var fresh = await Call("read_context",new { });
+            using var digest = JsonDocument.Parse(fresh.GetProperty("content")[0].GetProperty("text").GetString()!);
+            Assert(digest.RootElement.GetProperty("sha256").GetString() == sha, "the exact document context survives chooser cancellation");
+            await Finish("그림 선택 취소와 문서 원본 확인");
+            return;
         }
 
         async Task<string> WriteBlankDocument()
