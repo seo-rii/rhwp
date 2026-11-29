@@ -104,7 +104,7 @@ impl ImageSampling {
 /// compressed pixels can pass that header check and later disappear at draw.
 /// Decode this image resource, not the destination surface, and accept only a
 /// complete codec success. Skia remains the format/color-profile authority.
-fn full_image_decode_succeeds(encoded: &Data) -> bool {
+fn full_image_decode_succeeds(encoded: &Data, large_pdf_jpeg: bool) -> bool {
     use crate::renderer::image_header::{
         CANVASKIT_MAX_IMAGE_DIMENSION, CANVASKIT_MAX_IMAGE_PIXELS,
     };
@@ -124,7 +124,7 @@ fn full_image_decode_succeeds(encoded: &Data) -> bool {
         || height == 0
         || width > CANVASKIT_MAX_IMAGE_DIMENSION
         || height > CANVASKIT_MAX_IMAGE_DIMENSION
-        || pixels > CANVASKIT_MAX_IMAGE_PIXELS
+        || (pixels > CANVASKIT_MAX_IMAGE_PIXELS && !large_pdf_jpeg)
     {
         return false;
     }
@@ -135,10 +135,36 @@ fn full_image_decode_succeeds(encoded: &Data) -> bool {
         source.color_space(),
     );
     let row_bytes = info.min_row_bytes();
+    let max_decode_memory = (CANVASKIT_MAX_IMAGE_PIXELS * 4) as usize;
+    let options = codec::Options {
+        zero_initialized: codec::ZeroInitialized::Yes,
+        max_decode_memory: Some(max_decode_memory),
+        ..Default::default()
+    };
+    if large_pdf_jpeg {
+        // SkPDF can pass a top-left grayscale or YCbCr JPEG through without
+        // decoding it again. Validate the entropy stream without a full surface.
+        if codec.encoded_format() != skia_safe::EncodedImageFormat::JPEG
+            || codec.origin() != skia_safe::EncodedOrigin::TopLeft
+            || (source.color_type() != ColorType::Gray8
+                && codec
+                    .query_yuva_info(&skia_safe::yuva_pixmap_info::SupportedDataTypes::all())
+                    .is_none())
+            || codec.start_scanline_decode(&info, Some(&options)) != codec::Result::Success
+        {
+            return false;
+        }
+        const BAND_ROWS: usize = 16;
+        let mut band = vec![0; row_bytes * BAND_ROWS];
+        let height = height as usize;
+        return (0..height).step_by(BAND_ROWS).all(|y| {
+            let count = BAND_ROWS.min(height - y);
+            codec.get_scanlines(&mut band, count, row_bytes) == count
+        });
+    }
     let Some(byte_len) = row_bytes.checked_mul(height as usize) else {
         return false;
     };
-    let max_decode_memory = (CANVASKIT_MAX_IMAGE_PIXELS * 4) as usize;
     if byte_len > max_decode_memory {
         return false;
     }
@@ -147,11 +173,6 @@ fn full_image_decode_succeeds(encoded: &Data) -> bool {
         return false;
     }
     decoded.resize(byte_len, 0);
-    let options = codec::Options {
-        zero_initialized: codec::ZeroInitialized::Yes,
-        max_decode_memory: Some(max_decode_memory),
-        ..Default::default()
-    };
     codec.get_pixels_with_options(&info, &mut decoded, row_bytes, Some(&options))
         == codec::Result::Success
 }
@@ -374,6 +395,23 @@ pub(super) fn draw_image_bytes(
                 )
             })
         });
+    let large_pdf_jpeg = pdf_raster_scale.is_some()
+        && sampling.strict_resource_failures
+        && crate::renderer::image_header::is_large_print_jpeg(bytes);
+    if large_pdf_jpeg
+        && (effect != ImageEffect::RealPic
+            || brightness != 0
+            || contrast != 0
+            || !matches!(
+                fill_mode.unwrap_or(ImageFillMode::FitToSize),
+                ImageFillMode::FitToSize
+                    | ImageFillMode::Total
+                    | ImageFillMode::None
+                    | ImageFillMode::Zoom
+            ))
+    {
+        return false;
+    }
     let key = byte_key(
         b"decoded-image",
         bytes,
@@ -383,6 +421,7 @@ pub(super) fn draw_image_bytes(
             binary_effect,
             tone,
             sampling.strict_resource_failures,
+            large_pdf_jpeg,
         ),
     );
     let cached = cache.get(key, binary_effect.is_some());
@@ -400,7 +439,7 @@ pub(super) fn draw_image_bytes(
             None => rasterize_svg_document_to_png(bytes, width, height, scale),
         });
         let bytes = svg_raster.as_deref().unwrap_or(bytes);
-        let normalized_bytes = if detect_image_mime_type(bytes) == "image/jpeg" {
+        let normalized_bytes = if !large_pdf_jpeg && detect_image_mime_type(bytes) == "image/jpeg" {
             grayscale_jpeg_bytes_to_png_bytes(bytes)
         } else {
             None
@@ -448,7 +487,9 @@ pub(super) fn draw_image_bytes(
         let encoded = Data::new_copy(encoded_bytes);
         // Strict cache entries are inserted only after a successful full
         // decode. Their policy key cannot reuse an unvalidated CPU lazy image.
-        if sampling.strict_resource_failures && !full_image_decode_succeeds(&encoded) {
+        if sampling.strict_resource_failures
+            && !full_image_decode_succeeds(&encoded, large_pdf_jpeg)
+        {
             return false;
         }
         let Some(image) = Image::from_encoded(encoded.clone()) else {
@@ -566,6 +607,31 @@ pub(super) fn draw_image_bytes(
     });
 
     let draw_image_rect = |src: Option<Rect>, dst: Rect| {
+        if large_pdf_jpeg {
+            // Clip a transformed full image so a crop, mipmap or temporary
+            // raster cannot replace the original JPEG stream in the PDF.
+            canvas.save();
+            canvas.clip_rect(dst, None, false);
+            let full = src.map_or(dst, |src| {
+                let sx = dst.width() / src.width();
+                let sy = dst.height() / src.height();
+                Rect::from_xywh(
+                    dst.left - src.left * sx,
+                    dst.top - src.top * sy,
+                    decoded_width * sx,
+                    decoded_height * sy,
+                )
+            });
+            canvas.draw_image_rect_with_sampling_options(
+                &image,
+                None,
+                full,
+                SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+                &paint,
+            );
+            canvas.restore();
+            return;
+        }
         if sampling.mipmap_mode == MipmapMode::Linear && src.is_none() && !binary_preprocessed {
             if let Some(frame) = super::super::print_raster::PrintRasterFrame::read(bytes) {
                 if super::anisotropic_image::draw_print_frame(canvas, &image, frame, &paint) {

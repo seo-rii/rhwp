@@ -845,6 +845,27 @@ mod direct_pdf_validation {
         if !decode {
             return Ok(());
         }
+        if format == image::ImageFormat::Jpeg {
+            use crate::renderer::image_header::{
+                canvaskit_encoded_image_header, is_large_print_jpeg,
+            };
+            if canvaskit_encoded_image_header(data).is_some_and(|h| !h.is_within_decode_limits()) {
+                // Strict Skia replay validates all scanlines before embedding the encoded data.
+                return if data.len() <= crate::model::bin_data::MAX_BIN_DATA_BYTES
+                    && is_large_print_jpeg(data)
+                {
+                    Ok(())
+                } else {
+                    Err(failure(
+                        Reason::InvalidImagePayload,
+                        format!(
+                            "direct PDF page {} has a JPEG outside the supported decode limits",
+                            page_index + 1
+                        ),
+                    ))
+                };
+            }
+        }
         image::load_from_memory_with_format(data, format)
             .map(|_| ())
             .map_err(|error| {
