@@ -22,8 +22,8 @@ env:
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
-  RHWP_APP_VERIFIED_RUN: ''
-  RHWP_APP_VERIFIED_SHA256: ''
+  RHWP_APP_VERIFIED_RUN: '46217810022'
+  RHWP_APP_VERIFIED_SHA256: 966133e97371338bae213500dfe76a6ee3b1049ba27b25918737b82198b8c062
 
 jobs:
   publish:
@@ -329,6 +329,7 @@ jobs:
           retention-days: 7
 
   trace-window-lifetime:
+    if: contains(github.event.head_commit.message, '[trace-window-lifetime]')
     name: Diagnose the lifetime of a transferred single-tab window
     runs-on: windows-2025
     timeout-minutes: 16
