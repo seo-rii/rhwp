@@ -101,6 +101,10 @@ python3 bindings/Native/tests/session_contract.py /path/to/librhwp_native_ffi.so
 
 이 프로브의 Linux 통과는 Apple/Windows 패키지 실행이나 한컴 시각 정합 검증을 대신하지 않는다.
 
+## Windows 탐색기 미리 보기
+
+Windows x64의 `native-skia` 빌드는 `rhwp_native_ffi.dll`에서 COM 클래스 `{E9B092C1-CAFB-4F07-8F2E-9058990E8526}`을 제공합니다. Windows의 미리 보기 호스트가 `IInitializeWithStream`으로 HWP/HWPX 읽기 스트림을 전달하고 `IPreviewHandler::DoPreview`를 호출하면 워커가 네이티브 세션으로 첫 쪽을 렌더링합니다. 입력은 기존 문서 열기와 같은 128 MiB까지 받고, 화면용 비트맵은 가로·세로 최대 2,048픽셀입니다. 현재 사용자 등록과 해제는 WinUI의 파일 설정에서 제어합니다. [Windows 미리 보기 핸들러](https://learn.microsoft.com/en-us/windows/win32/shell/preview-handlers)
+
 ## 화면 영역 출력 (P52)
 
 `{"op":"renderRegion","page":0,"x":20.5,"y":40,"width":320,"height":240,"scale":1.5}`는
