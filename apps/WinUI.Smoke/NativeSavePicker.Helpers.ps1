@@ -2,12 +2,37 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Collections.Generic;
 
 public static class RhwpFileExportPicker
 {
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr window, uint command);
 
+    private delegate bool WindowCallback(IntPtr window, IntPtr arg);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr arg);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int length);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    public static IntPtr[] Owned(IntPtr editor) {
+        var windows=new List<IntPtr>();
+        EnumWindows((window, ignored) => {
+            if (!IsWindowVisible(window) || window==editor) return true;
+            IntPtr owner=GetWindow(window,4);
+            for (int n=0; n<16 && owner!=IntPtr.Zero; n++,owner=GetWindow(owner,4)) {
+                if (owner==editor) { windows.Add(window); break; }
+            }
+            return true;
+        },IntPtr.Zero);
+        return windows.ToArray();
+    }
+    public static string Describe(IntPtr window) {
+        var name=new StringBuilder(128); uint pid;
+        GetClassName(window,name,name.Capacity); GetWindowThreadProcessId(window,out pid);
+        return String.Format("HWND=0x{0:X}, PID={1}, class={2}, owner=0x{3:X}, enabled={4}",
+            window.ToInt64(),pid,name,GetWindow(window,4).ToInt64(),IsWindowEnabled(window));
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
     public static extern IntPtr GetEditText(IntPtr window, uint message, IntPtr capacity, StringBuilder text);
 }
@@ -27,26 +52,18 @@ function Click-Control($element, [int] $processId) {
     [RhwpAcceptanceInput]::Click([int]($box.Left + $box.Width / 2), [int]($box.Top + $box.Height / 2), $processId)
 }
 
-function Get-OwnedForeground([IntPtr] $editorWindow) {
-    $handle = [RhwpAcceptanceInput]::GetForegroundWindow()
-    if ($handle -eq [IntPtr]::Zero -or $handle -eq $editorWindow) { return }
-
-    # GW_OWNER restricts input to the dialog opened by the exact editor window.
-    $owner = [RhwpFileExportPicker]::GetWindow($handle, 4)
-    for ($depth = 0; $depth -lt 8 -and $owner -ne [IntPtr]::Zero -and $owner -ne $editorWindow; $depth++) {
-        $owner = [RhwpFileExportPicker]::GetWindow($owner, 4)
-    }
-    if ($owner -eq $editorWindow) {
-        return @{ Handle = $handle; Dialog = [System.Windows.Automation.AutomationElement]::FromHandle($handle) }
+function Get-NativeSavePicker([IntPtr] $editorWindow) {
+    foreach ($handle in [RhwpFileExportPicker]::Owned($editorWindow)) {
+        try {
+            $dialog=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
+            if ($dialog.Current.ClassName -ne '#32770' -or -not (Test-Visible $dialog)) { continue }
+            $picker=Find-PickerControls $dialog $handle
+            if ($picker) { return $picker }
+        } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
     }
 }
 
-function Get-NativeSavePicker([IntPtr] $editorWindow) {
-    $owned = Get-OwnedForeground $editorWindow
-    if (-not $owned) { return }
-    $dialog = $owned.Dialog
-    if ($dialog.Current.ClassName -ne '#32770' -or -not (Test-Visible $dialog)) { return }
-
+function Find-PickerControls($dialog,[IntPtr]$handle) {
     $condition = [System.Windows.Automation.OrCondition]::new(
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -68,7 +85,7 @@ function Get-NativeSavePicker([IntPtr] $editorWindow) {
             Select-Object -First 1
     }
     if ($filename -and $save -and $save.Current.IsEnabled) {
-        return @{ Handle = $owned.Handle; Dialog = $dialog; FileName = $filename }
+        return @{ Handle = $handle; Dialog = $dialog; FileName = $filename }
     }
 }
 

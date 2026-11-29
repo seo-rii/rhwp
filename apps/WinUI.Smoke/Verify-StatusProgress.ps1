@@ -17,7 +17,7 @@ $receipt = [ordered]@{status='failed'; executableSha256=(Get-FileHash -LiteralPa
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $activations = [Collections.Generic.List[Diagnostics.Process]]::new()
 $app = $null
-$pdfFile = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-status-'+[guid]::NewGuid().ToString('N')+'.pdf')
+$pdfFiles=@(1..2 | ForEach-Object {Join-Path ([IO.Path]::GetTempPath()) ('rhwp-status-'+[guid]::NewGuid().ToString('N')+'.pdf')})
 $invalid = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-invalid-'+[guid]::NewGuid().ToString('N')+'.hwpx')
 
 function Find-Visible($window,[string]$id) {
@@ -104,6 +104,27 @@ function Test-PdfExport([int]$expectedPages) {
 
     $hwnd=$app.MainWindowHandle
     Set-RhwpForeground $app $hwnd
+    function Invoke-PdfCommand($item) {
+        $invoke=$null
+        if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+            $invoke.Invoke()
+            return
+        }
+        # The visible menu may still be sliding into position. Only click a point
+        # that UI Automation maps back to this command or one of its visual children.
+        $deadline=[DateTime]::UtcNow.AddSeconds(2)
+        do {
+            $bounds=$item.Current.BoundingRectangle
+            $point=[System.Windows.Point]::new($bounds.Left+$bounds.Width/2,$bounds.Top+$bounds.Height/2)
+            $hit=$ae::FromPoint($point)
+            for ($depth=0; $hit -and $depth -lt 8; $depth++) {
+                if ($item.Equals($hit)) { Click-Control $item $app.Id; return }
+                $hit=[System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($hit)
+            }
+            Start-Sleep -Milliseconds 40
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw 'The enabled PDF menu item did not accept Invoke or a verified screen click.'
+    }
     function Open-PdfPicker {
         $window=$ae::FromHandle($hwnd)
         Click-Control (Find-Visible $window 'FileMenu') $app.Id
@@ -117,64 +138,127 @@ function Test-PdfExport([int]$expectedPages) {
             $item -and $item.Current.IsEnabled -and $item.Current.Name -ceq '문서 전체 PDF…'
         } 15
         $item=Find-Visible $window 'ExportDocumentPdf'
-        Click-Control $item $app.Id
-
-        $deadline=[DateTime]::UtcNow.AddSeconds(25)
+        Invoke-PdfCommand $item
+        $deadline=[DateTime]::UtcNow.AddSeconds(18)
         $picker=$null
+        $retry=$false
+        $watch=[Diagnostics.Stopwatch]::StartNew()
         do {
-            try { $picker=Get-NativeSavePicker $hwnd }
-            catch [System.Windows.Automation.ElementNotAvailableException] { }
-            if (-not $picker) { Start-Sleep -Milliseconds 100 }
+            $app.Refresh()
+            if ($app.HasExited) { throw "Editor exited $($app.ExitCode) while opening the PDF picker." }
+            try {
+                $picker=Get-NativeSavePicker $hwnd
+                if (-not $picker -and -not $retry -and $watch.Elapsed.TotalSeconds -ge 2 -and
+                    [RhwpFileExportPicker]::IsWindowEnabled($hwnd) -and [RhwpFileExportPicker]::Owned($hwnd).Length -eq 0) {
+                    # Retry only when the original enabled command is still in its open menu.
+                    $still=Find-Visible ($ae::FromHandle($hwnd)) 'ExportDocumentPdf'
+                    if ($still -and $still.Current.IsEnabled -and $still.Current.Name -ceq '문서 전체 PDF…') {
+                        $retry=$true
+                        Invoke-PdfCommand $still
+                    }
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] { }
+            if (-not $picker) { Start-Sleep -Milliseconds 80 }
         } while (-not $picker -and [DateTime]::UtcNow -lt $deadline)
-        if (-not $picker) { throw 'The exact editor window did not own a visible native Save dialog.' }
+        if (-not $picker) {
+            $receipt.pickerDiagnostics=[ordered]@{
+                editor=[RhwpFileExportPicker]::Describe($hwnd)
+                foreground=[RhwpFileExportPicker]::Describe([RhwpAcceptanceInput]::GetForegroundWindow())
+                owned=@([RhwpFileExportPicker]::Owned($hwnd) | ForEach-Object {[RhwpFileExportPicker]::Describe($_)})
+                status=(Read-Status).status; repeatedEnabledCommand=$retry
+            }
+            throw 'No editor-owned native Save dialog opened for the enabled PDF command.'
+        }
+        if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $picker.Handle) {
+            [void][RhwpAcceptanceInput]::SetForegroundWindow($picker.Handle)
+            $raised=$false
+            try {
+                if (-not [RhwpPhysicalProbeWindow]::IsTopmost($picker.Handle)) {
+                    $raised=[RhwpPhysicalProbeWindow]::SetTopmost($picker.Handle,$true)
+                }
+                $deadline=[DateTime]::UtcNow.AddSeconds(4)
+                while ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $picker.Handle -and [DateTime]::UtcNow -lt $deadline) {
+                    $box=$picker.FileName.Current.BoundingRectangle
+                    $x=[int]($box.Left+$box.Width/2); $y=[int]($box.Top+$box.Height/2)
+                    if ([RhwpPhysicalProbeWindow]::CanHit($picker.Handle,$x,$y)) {
+                        [RhwpAcceptanceInput]::Click($x,$y,$picker.Dialog.Current.ProcessId)
+                    }
+                    Start-Sleep -Milliseconds 100
+                }
+            } finally {
+                if ($raised -and -not [RhwpPhysicalProbeWindow]::SetTopmost($picker.Handle,$false)) { throw 'Could not restore the Save picker Z-order.' }
+            }
+            if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $picker.Handle) {
+                throw "The owned Save dialog did not receive foreground activation. $([RhwpFileExportPicker]::Describe($picker.Handle))"
+            }
+        }
         return $picker
     }
 
-    $picker=Open-PdfPicker
-    $cancel=Find-Visible $picker.Dialog '2'
-    if (-not $cancel -or $cancel.Current.Name.Replace('&','') -notin @('Cancel','취소')) {
-        throw 'The owned native Save dialog did not have its usual Cancel command.'
-    }
-    Click-Control $cancel $picker.Dialog.Current.ProcessId
-    $null=Wait-Status 'native Save cancellation and idle status' {param($s)
-        $s.status -ceq 'PDF 저장을 취소했습니다.' -and -not ($s.bar -or $s.label)
-    }
-    $receipt.hiddenAfterPickerCancel=$true
-    Set-RhwpForeground $app $hwnd
-    $picker=Open-PdfPicker
-    $receipt.saveDialog=$picker.Dialog.Current.Name
-    $entered=Submit-PickerFileName $picker $pdfFile
-    if ($entered -cne $pdfFile) { throw 'The native Save dialog confirmed a different filename.' }
-    $receipt.pickerFileName=[IO.Path]::GetFileName($entered)
-    $expected='PDF를 저장했습니다. '+[IO.Path]::GetFileName($pdfFile)
-    $receipt.pdfStages=@()
-    $receipt.pdfPageSamples=@()
-    $null=Wait-Status 'published full document PDF and dismissed progress' {param($s)
-        if ($s.bar -and $s.label -and $s.work -and $receipt.pdfStages.Count -lt 24 -and $receipt.pdfStages -notcontains $s.work) {
-            $receipt.pdfStages+=$s.work
+    function Cancel-PdfPicker {
+        Set-RhwpForeground $app $hwnd
+        $picker=Open-PdfPicker
+        $cancel=Find-Visible $picker.Dialog '2'
+        if (-not $cancel -or $cancel.Current.Name.Replace('&','') -notin @('Cancel','취소')) {
+            throw 'The owned native Save dialog did not have its Cancel command.'
         }
-        if ($s.bar -and $s.work -match '(\d+)\s*/\s*(\d+)\s*쪽') {
-            $done=[int]$Matches[1]; $total=[int]$Matches[2]
-            if ($total -ne $expectedPages -or $done -lt 0 -or $done -gt $total) { throw "Invalid PDF page progress: $($s.work)" }
-            if ($receipt.pdfPageSamples -notcontains $done) { $receipt.pdfPageSamples+=$done }
+        $cancel.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null=Wait-Status 'native Save cancellation and idle status' {param($s)
+            $s.status -ceq 'PDF 저장을 취소했습니다.' -and -not ($s.bar -or $s.label)
         }
-        if ($s.status.StartsWith('PDF 작업을 완료할 수 없습니다.') -or $s.status.StartsWith('선택한 경로에 파일이 있습니다.')) { throw $s.status }
-        $s.status -ceq $expected -and -not ($s.bar -or $s.label) -and [IO.File]::Exists($pdfFile)
-    } 150
+        $receipt.hiddenAfterPickerCancel=$true
+    }
 
-    $receipt.pdfProgressObserved=$receipt.pdfStages.Count -gt 0
-    $receipt.pdfPageProgressObserved=$receipt.pdfPageSamples.Count -gt 0
-    $receipt.pdfIntermediatePageObserved=@($receipt.pdfPageSamples | Where-Object { $_ -gt 0 -and $_ -lt $expectedPages }).Count -gt 0
-    if ($RequirePdfProgress -and -not $receipt.pdfPageProgressObserved) { throw 'No real numerical PDF page progress was observed.' }
-    $storage=$asTask.MakeGenericMethod($fileType).Invoke($null,@($fileType::GetFileFromPathAsync($pdfFile)))
-    if (-not $storage.Wait(15000)) { throw 'Windows could not open the published PDF.' }
-    $parse=$asTask.MakeGenericMethod($pdfType).Invoke($null,@($pdfType::LoadFromFileAsync($storage.Result)))
-    if (-not $parse.Wait(20000)) { throw 'Windows PDF reader timed out.' }
-    $receipt.pdfPages=[int]$parse.Result.PageCount
-    if ($receipt.pdfPages -ne $expectedPages) { throw "Windows read $($receipt.pdfPages) PDF pages; expected $expectedPages." }
-    $receipt.pdfBytes=(Get-Item -LiteralPath $pdfFile).Length
-    $receipt.pdfSha256=(Get-FileHash -LiteralPath $pdfFile -Algorithm SHA256).Hash
-    $receipt.hiddenAfterPdf=$true
+    $receipt.pdfExports=@()
+    foreach ($pdfFile in $pdfFiles) {
+        Set-RhwpForeground $app $hwnd
+        $picker=Open-PdfPicker
+        $run=[ordered]@{picker=[RhwpFileExportPicker]::Describe($picker.Handle); destination=[IO.Path]::GetFileName($pdfFile); status='started'}
+        $receipt.pdfExports+=$run
+        $receipt.saveDialog=$picker.Dialog.Current.Name
+        $entered=Submit-PickerFileName $picker $pdfFile
+        if ($entered -cne $pdfFile) { throw 'The native Save dialog confirmed a different filename.' }
+        $receipt.pickerFileName=[IO.Path]::GetFileName($entered)
+        $expected='PDF를 저장했습니다. '+[IO.Path]::GetFileName($pdfFile)
+        $receipt.pdfStages=@()
+        $receipt.pdfPageSamples=@()
+        $null=Wait-Status 'published full document PDF and dismissed progress' {param($s)
+            if ($s.bar -and $s.label -and $s.work -and $receipt.pdfStages.Count -lt 24 -and $receipt.pdfStages -notcontains $s.work) {
+                $receipt.pdfStages+=$s.work
+            }
+            if ($s.bar -and $s.work -match '(\d+)\s*/\s*(\d+)\s*쪽') {
+                $done=[int]$Matches[1]; $total=[int]$Matches[2]
+                if ($total -ne $expectedPages -or $done -lt 0 -or $done -gt $total) { throw "Invalid PDF page progress: $($s.work)" }
+                if ($receipt.pdfPageSamples -notcontains $done) { $receipt.pdfPageSamples+=$done }
+            }
+            if ($s.status.StartsWith('PDF 작업을 완료할 수 없습니다.') -or $s.status.StartsWith('선택한 경로에 파일이 있습니다.')) { throw $s.status }
+            $s.status -ceq $expected -and -not ($s.bar -or $s.label) -and [IO.File]::Exists($pdfFile)
+        } 150
+
+        $receipt.pdfProgressObserved=$receipt.pdfStages.Count -gt 0
+        $receipt.pdfPageProgressObserved=$receipt.pdfPageSamples.Count -gt 0
+        $receipt.pdfIntermediatePageObserved=@($receipt.pdfPageSamples | Where-Object { $_ -gt 0 -and $_ -lt $expectedPages }).Count -gt 0
+        $storage=$asTask.MakeGenericMethod($fileType).Invoke($null,@($fileType::GetFileFromPathAsync($pdfFile)))
+        if (-not $storage.Wait(15000)) { throw 'Windows could not open the published PDF.' }
+        $parse=$asTask.MakeGenericMethod($pdfType).Invoke($null,@($pdfType::LoadFromFileAsync($storage.Result)))
+        if (-not $parse.Wait(20000)) { throw 'Windows PDF reader timed out.' }
+        $receipt.pdfPages=[int]$parse.Result.PageCount
+        if ($receipt.pdfPages -ne $expectedPages) { throw "Windows read $($receipt.pdfPages) PDF pages; expected $expectedPages." }
+        $receipt.pdfBytes=(Get-Item -LiteralPath $pdfFile).Length
+        $receipt.pdfSha256=(Get-FileHash -LiteralPath $pdfFile -Algorithm SHA256).Hash
+        $receipt.hiddenAfterPdf=$true
+        $run.status='verified'
+        $run.pageSamples=$receipt.pdfPageSamples
+        $run.intermediatePageObserved=$receipt.pdfIntermediatePageObserved
+        $run.pages=$receipt.pdfPages
+        $run.bytes=$receipt.pdfBytes
+        $run.sha256=$receipt.pdfSha256
+        $run.progressHidden=$true
+        if ($receipt.pdfExports.Count -eq 1) { Cancel-PdfPicker }
+    }
+    if ($RequirePdfProgress -and -not @($receipt.pdfExports | Where-Object { $_.intermediatePageObserved }).Count) {
+        throw 'Both PDFs were verified, but the native progress control never reported a page between 0 and the expected total.'
+    }
 }
 
 try {
@@ -224,7 +308,8 @@ try {
             finally { $process.Dispose() }
         }
     }
-    if ([IO.File]::Exists($pdfFile)) {
+    foreach ($pdfFile in $pdfFiles) {
+        if (-not [IO.File]::Exists($pdfFile)) { continue }
         try { [IO.File]::Delete($pdfFile) }
         catch [IO.IOException] {
             [GC]::Collect(); [GC]::WaitForPendingFinalizers()
