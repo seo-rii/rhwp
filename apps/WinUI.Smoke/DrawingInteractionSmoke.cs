@@ -42,7 +42,23 @@ internal static class DrawingInteractionSmoke
             catch (InvalidDataException) { continue; }
             throw new InvalidOperationException("An invalid picture extension was accepted.");
         }
-        Console.WriteLine("Drawing selection, text ownership and original-picture format passed.");
+        foreach (int x in new[] { -1, 0, 1 })
+        foreach (int y in new[] { -1, 0, 1 })
+        {
+            var size = PictureResizeGeometry.ResizeGrip(1500, 750, 200_000, 20, 10,
+                4 * x, 2 * y, x, y, independent: false);
+            Assert(size == (x == 0 ? 1500u : 1800u, y == 0 ? 750u : 900u),
+                $"handle ({x},{y}) scales only its requested dimensions");
+        }
+        Assert(PictureResizeGeometry.ResizeGrip(1500, 750, 200_000, 20, 10, -4, 0, -1, -1,
+            independent: true) == (1800u, 750u), "Shift releases the corner aspect lock");
+        Assert(PictureResizeGeometry.ResizeOffset(4000, "Left", -1, 300, 200_000) == 3700 &&
+            PictureResizeGeometry.ResizeOffset(4000, "Right", -1, 300, 200_000) == 4000 &&
+            PictureResizeGeometry.ResizeOffset(4000, "Right", 1, 300, 200_000) == 3700 &&
+            PictureResizeGeometry.ResizeOffset(4000, "Center", -1, 300, 200_000) == 3850 &&
+            PictureResizeGeometry.ResizeOffset(4000, "Bottom", 1, -150, 200_000) == 4150,
+            "resize retains the opposite physical edge with start, middle and end alignment");
+        Console.WriteLine("Drawing selection, text ownership, original-picture format and eight resize directions passed.");
     }
 
     private static void Assert(bool condition, string message)

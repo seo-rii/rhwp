@@ -3,7 +3,8 @@ using System.Text.Json.Serialization;
 
 namespace Rhwp.WinUI;
 
-internal sealed record NativePictureLimits(int InputBytes, int MaxDimension, bool SupportsCellInsertion);
+internal sealed record NativePictureLimits(int InputBytes, int MaxDimension, bool SupportsCellInsertion,
+    bool SupportsMove = false);
 internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint Control,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CellPathEntry[]? CellPath = null)
 {
@@ -29,7 +30,8 @@ internal sealed partial class NativeWorkerDispatcher
         int maxDimension = HasCapability(capabilities, "pictureObjectProperties")
             ? capabilities.GetProperty("maxPictureObjectSize").GetInt32() : 0;
         return maxInput > 0 || maxDimension > 0
-            ? new NativePictureLimits(maxInput, maxDimension, HasCapability(capabilities, "insertPictureInCell"))
+            ? new NativePictureLimits(maxInput, maxDimension, HasCapability(capabilities, "insertPictureInCell"),
+                HasCapability(capabilities, "movePictureObject"))
             : null;
     }
 
@@ -77,6 +79,16 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidDataException("Native 그림 영역을 읽을 수 없습니다.");
         return picture;
     }
+
+    public Task<(EditResult Edit, NativePictureAddress Address)> MovePictureAsync(DocumentTarget expected,
+        NativePictureAddress picture, uint sourcePage, uint page, double x, double y, double left, double top,
+        CancellationToken cancellation) => Dispatch(token =>
+        {
+            JsonElement reply = SubmitEditCommand(expected,
+                new { command = "movePictureObject", picture, sourcePage, page, x, y, left, top }, token);
+            NativePictureAddress address = Read<NativePictureAddress>(reply.GetProperty("movedPicture"));
+            return (AdoptEditOutcome(expected, reply), address);
+        }, cancellation);
 
     public Task<EditResult> ResizePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
         uint width, uint height, CancellationToken cancellation) =>
