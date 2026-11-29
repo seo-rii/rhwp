@@ -138,6 +138,7 @@ public sealed partial class DocumentEditor
         }
         selectedTableCells = new TableCellBlock(current, cells, phase);
         DrawTableCellBlock();
+        RefreshTextShapeActions();
         StatusText.Text = CellBlockStatus(cells);
         RefreshDocumentStatusBar(page);
         PageCanvas.Focus(FocusState.Programmatic);
@@ -187,6 +188,7 @@ public sealed partial class DocumentEditor
         if (selectedTableCells is not { } active)
             return;
         selectedTableCells = null;
+        RefreshTextShapeActions();
         TableCellOverlay.Children.Clear();
         if (StatusText.Text == CellBlockStatus(active.Selection))
             StatusText.Text = "";

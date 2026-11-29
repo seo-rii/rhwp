@@ -38,6 +38,7 @@ public sealed partial class DocumentEditor
             highlightFormattingAvailable = formattingInspectionAvailable && capabilities.Highlight;
             typingFormattingAvailable = capabilities.Typing;
             characterMetricsAvailable = capabilities.CharacterMetrics;
+            textShapeAvailable = capabilities.TextShape;
             if (!closing)
             {
                 FormattingToolbar.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
@@ -49,6 +50,9 @@ public sealed partial class DocumentEditor
                 ParagraphStyleButton.Visibility = basicFormattingAvailable && capabilities.ParagraphStyles
                     ? Visibility.Visible : Visibility.Collapsed;
                 FormattingMenu.Visibility = basicFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
+                TextCharacterShapeMenu.Visibility = TextParagraphShapeMenu.Visibility = textShapeAvailable ? Visibility.Visible : Visibility.Collapsed;
+                LegacyCharacterMetricsShortcut.IsEnabled = characterMetricsAvailable && !textShapeAvailable;
+                CharacterMetricsMenuItem.Text = textShapeAvailable ? "언어별 장평·자간…" : "글자 모양…";
                 CharacterMetricsMenuItem.Visibility = characterMetricsAvailable ? Visibility.Visible : Visibility.Collapsed;
                 Visibility decorations = decorationFormattingAvailable ? Visibility.Visible : Visibility.Collapsed;
                 ApplyItalicButton.Visibility = decorations;
@@ -74,12 +78,13 @@ public sealed partial class DocumentEditor
             return;
 
         RefreshTableToolbar();
+        RefreshTextShapeActions();
         bool canAlign = TryGetFormattingSelection(requireSelectedText: false, out _, out TextSelection? selection) &&
             DocumentActionsAvailable;
         bool canFormatText = canAlign && (typingFormattingAvailable ||
             selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
         ParagraphStyleButton.IsEnabled = canAlign && selection!.Focus.CellPath.Length <= 1;
-        CharacterMetricsMenuItem.IsEnabled = characterMetricsAvailable && canFormatText;
+        CharacterMetricsMenuItem.IsEnabled = textShapeAvailable ? TextCharacterShapeMenu.IsEnabled : characterMetricsAvailable && canFormatText;
         FontLanguageScope.IsEnabled = canFormatText;
         FormattingFontButton.IsEnabled = canFormatText;
         FormattingTextColorButton.IsEnabled = canFormatText;
