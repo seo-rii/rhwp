@@ -105,6 +105,17 @@ function Select-DrawnRectangle($window, $drawing) {
         }
 
         Assert-RhwpForeground $app
+        $center = $drawingProbe.centerPoint
+        [RhwpAcceptanceInput]::Click($center.x, $center.y, $app.Id)
+        $null = Wait-RhwpState $app 'a single click inside an empty shape selects the object without creating a text box' {
+            param($w) (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq '도형 선택됨' -and
+                (Find-RhwpId $w 'DocumentMode').Current.Name -ceq '도형 선택' -and -not $app.MainWindowTitle.Contains(' * ')
+        } 12
+        $result.emptyShapeSingleClick = 'selected without a document change'
+        Send-RhwpKeys $app @(0x1B)
+        $null = Wait-RhwpState $app 'Escape clears the shape selection before checking its outline' {
+            param($w) (Find-RhwpId $w 'DocumentMode').Current.Name -cne '도형 선택'
+        } 10
         [RhwpAcceptanceInput]::Click($x, $y, $app.Id)
         $null = Wait-RhwpState $app 'clicking the rectangle outline selects it without changing the document' {
             param($w)
@@ -359,7 +370,17 @@ try {
             $result.shapeEditedText = '73'
         }
         finally { [System.Windows.Forms.Clipboard]::Clear() }
-        if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after rectangle selection.' }
+        if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after editing shape text with F2.' }
+        $window = Start-Fixture
+        $result.stage = 'double-click the interior of an empty shape to start a separate text editing session'
+        Select-DrawnRectangle $window $geometryData.drawing
+        $center = $result.drawingProbe.centerPoint
+        Send-DoubleClick $center.x $center.y
+        $null = Wait-RhwpState $app 'the empty shape interior explicitly creates its editable text box' {
+            (Test-RhwpFocus $app 'DirectEditorInput') -and $app.MainWindowTitle.Contains(' * ')
+        } 12
+        $result.shapeInteriorDoubleClick = 'native text focus and a new text box'
+        if (-not (Stop-RhwpProbe $app)) { throw 'The editor did not close after entering shape text with the mouse.' }
         $window = Start-Fixture
     }
 

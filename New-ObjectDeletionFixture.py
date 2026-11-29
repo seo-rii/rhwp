@@ -97,6 +97,9 @@ with NativeWorker(args.library) as worker:
                     outline = {"x": bounds["x"] + min(2.5, bounds["width"] / 8), "y": center["y"]}
                     border_hit = call("pictureObjectAt", page=0, includeShapes=True, **outline)["shape"]
                     assert border_hit and border_hit["address"] == shape["address"], (shape, border_hit)
+                    if worker.host.call("capabilities").get("shapeObjectProperties"):
+                        details = call("shapeObject", address=shape["address"])["shape"]
+                        assert details["canEditText"] and details["textStart"] is None, details
                     drawing = {**center, "outline": outline, "bounds": bounds, "address": shape["address"],
                                "pageWidth": page["width"], "pageHeight": page["height"]}
                     break
