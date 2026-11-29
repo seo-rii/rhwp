@@ -7,6 +7,8 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
+    internal bool CanAcceptFileActivation => !managingDocuments && !closingWindow && ActiveEditor is { CanSwitchAway: true };
+
     internal DocumentEditor AddEditor()
     {
         var editor = new DocumentEditor();
