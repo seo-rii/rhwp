@@ -10,7 +10,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [features]
 default = []
-native-skia = ["rhwp_core/native-skia"]
+native-skia = ["rhwp_core/native-skia", "dep:windows", "dep:windows-core"]
 native-skia-gl = ["native-skia", "rhwp_core/native-skia-gl"]
 native-skia-metal = ["native-skia", "rhwp_core/native-skia-metal"]
 native-skia-d3d = ["native-skia", "rhwp_core/native-skia-d3d"]
@@ -20,3 +20,11 @@ rhwp-codec-resource = { path = "../../vendor/rhwp-codec-resource", version = "=0
 rhwp_core = { package = "rhwp", path = "../..", default-features = false, features = ["pdf-import", "pdf-jbig2", "pdf-jpeg2000", "pdf-icc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = { version = "=0.62.2", optional = true, default-features = false }
+windows = { version = "=0.62.2", optional = true, default-features = false, features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_LibraryLoader",
+    "Win32_System_Ole", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
+] }
