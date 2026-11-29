@@ -162,13 +162,26 @@ def run(library):
         surrounding = accepted("imeContext")["context"]
         assert surrounding["anchorScalar"] is None and surrounding["selectedText"] == "👩‍💻\n다"
 
+        assert capabilities["multiParagraphCharacterFormatting"]
+        def bold_in_range():
+            return accepted("selectionFormatting", selection=reverse,
+                            fontGeneration=info["fontGeneration"])["formatting"]["bold"]
+
+        previous_bold = bold_in_range()
+        bold = previous_bold != {"kind": "uniform", "value": True}
+        formatted = command("formatCharacters", bold=bold)["outcome"]
+        assert formatted["revision"] == revision + 1 and formatted["selection"] == reverse, formatted
+        assert bold_in_range() == {"kind": "uniform", "value": bold}
+        assert accepted("undo")["outcome"]["selection"] == reverse
+        assert bold_in_range() == previous_bold
+        revision = target["revision"]
+
         neighbor = point(0)
         neighbor["cellPath"][-1]["cell"] = 4
         rejected = [
             {"op": "setSelection", "selection": {"anchor": point(0), "focus": neighbor}},
             {"op": "beginComposition"},
             {"op": "imeEditContext"},
-            {"op": "executeCommand", "command": {"command": "formatCharacters", "bold": True}},
             {"op": "executeCommand", "command": {"command": "setParagraphAlignment", "alignment": "left"}},
             {"op": "executeCommand", "command": {"command": "splitParagraph"}},
         ]
