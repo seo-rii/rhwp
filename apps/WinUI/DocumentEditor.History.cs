@@ -19,9 +19,9 @@ public sealed partial class DocumentEditor
 
     private async Task ShowHistoryAsync()
     {
-        if (historyWindow is not null) return;
+        if (historyWindow is not null || owner is not { } window) return;
         await SettleDirectInputAsync();
-        if (historyWindow is not null || !DocumentActionsAvailable || page is not { } opened) return;
+        if (owner != window || historyWindow is not null || !DocumentActionsAvailable || page is not { } opened) return;
         using var lifetime = new CancellationTokenSource();
         historyWindow = lifetime;
         CancellationToken token = lifetime.Token;
@@ -224,7 +224,7 @@ public sealed partial class DocumentEditor
         {
             await RunAsync(() => RefreshAsync());
             if (!closing && !token.IsCancellationRequested)
-                await PropertyWindow.ShowAsync(OwnerWindow, "문서 이력 관리", grid, null, height: 650, cancellation: token);
+                await PropertyWindow.ShowAsync(window, "문서 이력 관리", grid, null, height: 650, cancellation: token);
         }
         finally
         {

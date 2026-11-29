@@ -66,6 +66,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal void DetachFromWindow()
     {
+        historyWindow?.Cancel();
         SetWindowActivation(false);
         viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner = null;
