@@ -243,6 +243,20 @@ fn execute(
                 formatting,
             })
         }
+        C::DocumentHistory {
+            target,
+            section,
+            start,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            Ok(O::DocumentHistory {
+                target,
+                history: doc
+                    .session()
+                    .document_history(target.revision, section, start)?,
+            })
+        }
         C::ParagraphStyles { target, selection } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -914,6 +928,7 @@ pub(super) fn worker_loop(
         let grows_output_reservation = matches!(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
+                | NativeRuntimeCommand::DocumentHistory { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
                 | NativeRuntimeCommand::ShapeObject { .. }
@@ -961,6 +976,7 @@ pub(super) fn worker_loop(
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
             }
+            Ok(NativeRuntimeOutput::DocumentHistory { history, .. }) => history.retained_bytes(),
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
             Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
                 appearance.retained_bytes()

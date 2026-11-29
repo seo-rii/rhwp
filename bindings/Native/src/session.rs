@@ -207,6 +207,11 @@ enum Request {
         font_generation: u64,
         selection: NativeTextSelection,
     },
+    DocumentHistory {
+        expected_revision: u64,
+        section: u32,
+        start: u32,
+    },
     ParagraphStyles {
         expected_revision: u64,
         selection: NativeTextSelection,
@@ -685,6 +690,10 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"selectionFormatting","target":target,
                     "fontGeneration":font_generation,"selection":selection,"formatting":formatting})
             }
+            NativeRuntimeOutput::DocumentHistory { target, history } => {
+                json!({"ok":true,"kind":"documentHistory","target":target,
+                "sectionCount":history.section_count,"paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs})
+            }
             NativeRuntimeOutput::ParagraphStyles {
                 target,
                 selection,
@@ -1035,6 +1044,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["documentHistory"] = true.into();
         capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
@@ -1145,6 +1155,11 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let formatting=record.editor_mut()?.selection_formatting(expected_revision,font_generation,&selection)?;
                     Ok(json!({"ok":true,"kind":"selectionFormatting","revision":expected_revision,
                         "fontGeneration":font_generation,"selection":selection,"formatting":formatting}))
+                },
+                Request::DocumentHistory { expected_revision,section,start } => {
+                    let history=session.document_history(expected_revision,section,start)?;
+                    Ok(json!({"ok":true,"kind":"documentHistory","revision":expected_revision,"sectionCount":history.section_count,
+                        "paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs}))
                 },
                 Request::ParagraphStyles { expected_revision, selection } => {
                     let styles = record.editor_mut()?.paragraph_styles(expected_revision, &selection)?;
