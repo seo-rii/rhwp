@@ -732,8 +732,7 @@ impl NativeEditor {
                 });
                 let len = para.char_offsets.len();
                 let apply_char = if let Some(chars) = &characters {
-                    len > 0
-                        && (apply_style || changes_character_runs(para, info, &(0..len), chars)?)
+                    apply_style || changes_character_runs(para, info, &(0..len), chars)?
                 } else {
                     false
                 };
