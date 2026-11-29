@@ -15,6 +15,8 @@ public sealed partial class DocumentEditor
     private bool selectingSidePanel;
     private bool sidePanelResizing;
 
+    partial void ActivateDockedPropertiesPanel() => ShowEditorSidePanel(EditorSidePanel.Properties);
+
     private void ShowEditorSidePanel(EditorSidePanel panel)
     {
         openSidePanels.Add(panel);
