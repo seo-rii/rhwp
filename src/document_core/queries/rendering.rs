@@ -1450,6 +1450,18 @@ impl DocumentCore {
         Ok(tree)
     }
 
+    /// Size and section of a screen page, already resolved by pagination.
+    pub(crate) fn screen_page_metrics(&self, page_num: u32) -> Result<(f64, f64, usize), HwpError> {
+        self.require_portable_metrics()?;
+        let (page, _, _) = self.find_page(page_num)?;
+        self.require_body_page_field_layout()?;
+        Ok((
+            page.layout.page_width,
+            page.layout.page_height,
+            page.section_index,
+        ))
+    }
+
     /// 페이지 레이어 트리를 생성하여 반환한다 (native bridge / backend replay용).
     pub fn build_page_layer_tree(&self, page_num: u32) -> Result<PageLayerTree, HwpError> {
         self.build_page_layer_tree_with_profile(page_num, RenderProfile::Screen)
@@ -8586,15 +8598,20 @@ impl DocumentCore {
         self.build_page_tree_with_header_footer_override(page_num, None, true)
     }
 
+    fn require_body_page_field_layout(&self) -> Result<(), HwpError> {
+        if let Some(error) = &self.body_page_field_error {
+            return Err(HwpError::RenderError(error.clone()));
+        }
+        Ok(())
+    }
+
     fn build_page_tree_with_header_footer_override(
         &self,
         page_num: u32,
         header_footer_override: Option<(usize, bool, u8)>,
         show_editor_visuals: bool,
     ) -> Result<PageRenderTree, HwpError> {
-        if let Some(error) = &self.body_page_field_error {
-            return Err(HwpError::RenderError(error.clone()));
-        }
+        self.require_body_page_field_layout()?;
         use crate::model::style::HeadType;
         use crate::renderer::layout::resolve_numbering_id;
         use crate::renderer::pagination::PageItem;
