@@ -871,7 +871,15 @@ impl NativeEditor {
         }
         let core = self.session().document();
         let doc_info = &core.document().doc_info;
-        let caret = selection.anchor == selection.focus;
+        if selection.anchor == selection.focus {
+            let paragraph = self.formatting_paragraph()?;
+            let id = paragraph
+                .char_shape_id_at(selection.focus.scalar_offset as usize)
+                .unwrap_or(0);
+            let mut result = shape_formatting(doc_info, paragraph, [id])?;
+            self.typing_format.basic.overlay(&mut result);
+            return Ok(result);
+        }
         let (first, _) = selection.ordered();
         let first_paragraph = core.native_text_paragraph(first)?;
         let mut base = None;
@@ -881,7 +889,7 @@ impl NativeEditor {
         for span in self.character_format_spans()? {
             let paragraph = core.native_text_paragraph(&span.position)?;
             if span.range.is_empty() {
-                if !caret && !paragraph.text.is_empty() {
+                if !paragraph.text.is_empty() {
                     continue;
                 }
                 ids.insert(paragraph.char_shape_id_at(span.range.start).unwrap_or(0));
@@ -913,9 +921,6 @@ impl NativeEditor {
             result.paragraph_style_name = None;
         }
         result.mixed_alignment = mixed_alignment;
-        if caret {
-            self.typing_format.basic.overlay(&mut result);
-        }
         Ok(result)
     }
 
@@ -925,15 +930,15 @@ impl NativeEditor {
         mut formatting: NativeCharacterFormatting,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         validate_character_formatting(&mut formatting)?;
-        let spans = self.character_format_spans()?;
         let selection = self.selection().clone();
         if selection.anchor == selection.focus {
+            self.formatting_paragraph()?;
             self.typing_format.merge(formatting);
             return Ok(self.outcome(false, false));
         }
         let core = self.session().document();
         let mut changed = Vec::new();
-        for span in spans {
+        for span in self.character_format_spans()? {
             let paragraph = core.native_text_paragraph(&span.position)?;
             if (!span.range.is_empty() || paragraph.text.is_empty())
                 && changes_character_runs(
