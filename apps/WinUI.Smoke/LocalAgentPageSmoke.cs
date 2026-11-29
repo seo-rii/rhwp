@@ -94,7 +94,7 @@ internal static partial class LocalAgentSmoke
                     try { await exchange; } catch (OperationCanceledException) { }
                 }
             }
-            finally { Directory.Delete(workspace, recursive: true); }
+            finally { await LocalAgentCli.DeleteWorkspaceAsync(workspace); }
         }
         string cancelSession = Guid.NewGuid().ToString("N");
         string cancelPath = Directory.CreateDirectory(Path.Combine(LocalAgentMcpServer.WorkspaceRoot(), cancelSession)).FullName;
@@ -122,6 +122,7 @@ internal static partial class LocalAgentSmoke
                     // Unix child processes can remain visible to GetProcessById while a container init reaps them.
                     if (!old.HasExited && OperatingSystem.IsLinux() &&
                         File.ReadAllText($"/proc/{pid}/stat").Split(") ")[1].StartsWith('Z')) continue;
+                    await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
                     Assert(old.HasExited, "cancel stops both the provider and the document bridge");
                 }
                 catch (ArgumentException) { }
@@ -129,7 +130,7 @@ internal static partial class LocalAgentSmoke
                 catch (DirectoryNotFoundException) { }
             }
         }
-        finally { Directory.Delete(cancelPath, recursive: true); }
+        finally { await LocalAgentCli.DeleteWorkspaceAsync(cancelPath); }
         Console.WriteLine("Streamed Codex and Claude replies, two independent native MCP proposals, wait/review/resume and process-tree cancellation passed.");
     }
 
