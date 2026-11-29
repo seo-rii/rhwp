@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Helpers,
-    [Parameter(Mandatory)][string] $Evidence
+    [Parameter(Mandatory)][string] $Evidence,
+    [ValidateSet('All','Color','Toolbar','Settings','Panels')][string] $Scenario = 'All'
 )
 $ErrorActionPreference = 'Stop'
 . $Helpers
@@ -13,7 +14,7 @@ $app = $null
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-workspace-' + [Guid]::NewGuid().ToString('N') + '.hwpx')
 $settings = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
 $previous = if (Test-Path -LiteralPath $settings) { [IO.File]::ReadAllBytes($settings) }
-$report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash; stage='load fixture'}
+$report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash; stage='load fixture'; scenario=$Scenario}
 $sample = '안녕 Hello 123'
 
 function Control($root, [string]$id) {
@@ -73,96 +74,104 @@ try {
     $state=$w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
     if ($state.Current.CanMaximize) { $state.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized) }
     Set-RhwpForeground $app
-    $report.stage='selected range'
-    $w=Wait-Control 'DocumentCanvas'
-    $paragraph=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
-    Click $paragraph
-    $null=Wait-RhwpState $app 'keyboard input' { Test-RhwpFocus $app 'DirectEditorInput' }
-    Send-RhwpKeys $app @(0x23)
-    1..4 | ForEach-Object { Send-RhwpKeys $app @(0x25) }
-    1..5 | ForEach-Object { Send-RhwpKeys $app @(0x10,0x25) }
-    $w=Wait-Control 'FormattingTextColor'
-    Invoke-Control $w 'FormattingTextColor'
-    $w=Wait-Control 'TextColorSwatchC00000'
-    Invoke-Control $w 'TextColorSwatchC00000'
-    $null=Wait-RhwpState $app 'immediate range color' { param($x) $app.MainWindowTitle.Contains(' * ') -and !(Control $x 'TextColorSwatchC00000') }
-    Save-And-Read 'Hello' '#C00000'
-    $report.selected=(Read-Runs)
-    $report.stage='caret custom color'
-    Send-RhwpKeys $app @(0x23)
-    $w=Wait-Control 'FormattingTextColor'
-    Invoke-Control $w 'FormattingTextColor'
-    $w=Wait-Control 'CustomCharacterColor'
-    $expander=Control $w 'CustomCharacterColor'
-    $expander.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
-    $w=Wait-Control 'HexTextBox'
-    $hex=Control $w 'HexTextBox'
-    $hex.SetFocus()
-    $hex.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('#184A8D')
-    Send-RhwpKeys $app @(0x0D)
-    $null=Wait-RhwpState $app 'caret returned to document' { Test-RhwpFocus $app 'DirectEditorInput' }
-    Send-RhwpDigits $app '7'
-    $null=Wait-RhwpState $app 'typed after setting its color' {param($x) @(Read-RhwpParagraphs $x) -ccontains ($sample+'7')}
-    Save-And-Read '7' '#184A8D'
-    $report.caret=(Read-Runs)
-    $report.stage='fold command, keyboard and persistence'
-    $w=Wait-Control 'ToggleEditorToolbar'
-    Invoke-Control $w 'ToggleEditorToolbar'
-    $w=Wait-RhwpState $app 'both toolbar rows folded' {param($x) !(Control $x 'DocumentCommands') -and !(Control $x 'FormattingToolbar') -and (Control $x 'FileMenu')}
-    Send-RhwpKeys $app @(0x11,0x70)
-    $w=Wait-Control 'DocumentCommands'
-    Select-Menu 'ViewMenu' 'CustomizeQuickActions'
-    $null=Wait-RhwpState $app 'native customization owned by editor' {
-        $h=[RhwpAcceptanceInput]::GetForegroundWindow()
-        if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
-            $window=[System.Windows.Automation.AutomationElement]::FromHandle($h)
-            Control $window 'PinSaveButton'
-        }
-    } 15
-    $dialog=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
-    $pin=Control $dialog 'PinSaveButton'
-    $pin.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
-    $null=Wait-RhwpState $app 'quick actions saved without confirmation' {
-        $data=[IO.File]::ReadAllText($settings) | ConvertFrom-Json
-        $null -ne $data.QuickActions -and $data.QuickActions -notcontains 'SaveButton'
-    } 12
-    Invoke-Control $dialog 'PropertyClose'
-    $null=Wait-RhwpState $app 'unpin reflected on toolbar' {param($x) !(Control $x 'SaveDocument')}
-    $report.quickActions=([IO.File]::ReadAllText($settings) | ConvertFrom-Json).QuickActions
+    if ($Scenario -in @('All','Color')) {
+        $report.stage='selected range'
+        $w=Wait-Control 'DocumentCanvas'
+        $paragraph=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
+        Click $paragraph
+        $null=Wait-RhwpState $app 'keyboard input' { Test-RhwpFocus $app 'DirectEditorInput' }
+        Send-RhwpKeys $app @(0x23)
+        1..4 | ForEach-Object { Send-RhwpKeys $app @(0x25) }
+        1..5 | ForEach-Object { Send-RhwpKeys $app @(0x10,0x25) }
+        $w=Wait-Control 'FormattingTextColor'
+        Invoke-Control $w 'FormattingTextColor'
+        $w=Wait-Control 'TextColorSwatchC00000'
+        Invoke-Control $w 'TextColorSwatchC00000'
+        $null=Wait-RhwpState $app 'immediate range color' { param($x) $app.MainWindowTitle.Contains(' * ') -and !(Control $x 'TextColorSwatchC00000') }
+        Save-And-Read 'Hello' '#C00000'
+        $report.selected=(Read-Runs)
+        $report.stage='caret custom color'
+        Send-RhwpKeys $app @(0x23)
+        $w=Wait-Control 'FormattingTextColor'
+        Invoke-Control $w 'FormattingTextColor'
+        $w=Wait-Control 'CustomCharacterColor'
+        $expander=Control $w 'CustomCharacterColor'
+        $expander.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        $w=Wait-Control 'HexTextBox'
+        $hex=Control $w 'HexTextBox'
+        $hex.SetFocus()
+        $hex.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('#184A8D')
+        Send-RhwpKeys $app @(0x0D)
+        $null=Wait-RhwpState $app 'caret returned to document' { Test-RhwpFocus $app 'DirectEditorInput' }
+        Send-RhwpDigits $app '7'
+        $null=Wait-RhwpState $app 'typed after setting its color' {param($x) @(Read-RhwpParagraphs $x) -ccontains ($sample+'7')}
+        Save-And-Read '7' '#184A8D'
+        $report.caret=(Read-Runs)
+    }
+    if ($Scenario -in @('All','Toolbar')) {
+        $report.stage='fold command, keyboard and persistence'
+        $w=Wait-Control 'ToggleEditorToolbar'
+        Invoke-Control $w 'ToggleEditorToolbar'
+        $w=Wait-RhwpState $app 'both toolbar rows folded' {param($x) !(Control $x 'DocumentCommands') -and !(Control $x 'FormattingToolbar') -and (Control $x 'FileMenu')}
+        Send-RhwpKeys $app @(0x11,0x70)
+        $w=Wait-Control 'DocumentCommands'
+        Select-Menu 'ViewMenu' 'CustomizeQuickActions'
+        $null=Wait-RhwpState $app 'native customization owned by editor' {
+            $h=[RhwpAcceptanceInput]::GetForegroundWindow()
+            if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
+                $window=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+                Control $window 'PinSaveButton'
+            }
+        } 15
+        $dialog=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+        $pin=Control $dialog 'PinSaveButton'
+        $pin.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        $null=Wait-RhwpState $app 'quick actions saved without confirmation' {
+            $data=[IO.File]::ReadAllText($settings) | ConvertFrom-Json
+            $null -ne $data.QuickActions -and $data.QuickActions -notcontains 'SaveButton'
+        } 12
+        Invoke-Control $dialog 'PropertyClose'
+        $null=Wait-RhwpState $app 'unpin reflected on toolbar' {param($x) !(Control $x 'SaveDocument')}
+        $report.quickActions=([IO.File]::ReadAllText($settings) | ConvertFrom-Json).QuickActions
 
-    $report.stage='live application settings'
-    Set-RhwpForeground $app
-    Select-Menu 'FileMenu' 'EditorSettings'
-    $null=Wait-RhwpState $app 'owned settings window' {
-        if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
-            $root=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
-            Control $root 'SmoothKeyboardNavigation'
-        }
-    } 15
-    $dialog=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
-    if (Control $dialog 'PropertyApply') {throw 'Settings still require confirmation.'}
-    (Control $dialog 'SmoothKeyboardNavigation').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
-    $null=Wait-RhwpState $app 'preference persisted before closing settings' {
-        $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
-        $false -eq $data.SmoothKeyboardNavigation -and (Control $dialog 'PropertyClose')
-    } 12
-    $report.settingsImmediate=$true
-    Invoke-Control $dialog 'PropertyClose'
-    $report.stage='panel width'
-    Set-RhwpForeground $app
-    Select-Menu 'LocalAgentMenu' 'OpenLocalAgentChat'
-    $w=Wait-Control 'SidePanelResize'
-    $grip=Control $w 'SidePanelResize'
-    $before=(Control $w 'LocalAgentChat').Current.BoundingRectangle.Width
-    $grip.SetFocus()
-    Send-RhwpKeys $app @(0x25)
-    $w=Wait-RhwpState $app 'chat grew on left-arrow resize' {param($x) (Control $x 'LocalAgentChat').Current.BoundingRectangle.Width -gt ($before+5)}
-    $after=(Control $w 'LocalAgentChat').Current.BoundingRectangle.Width
-    Invoke-Control $w 'CloseLocalAgentChat'
-    Select-Menu 'LocalAgentMenu' 'OpenLocalAgentChat'
-    $w=Wait-Control 'LocalAgentChat'
-    if ([Math]::Abs((Control $w 'LocalAgentChat').Current.BoundingRectangle.Width-$after) -gt 2) { throw 'Panel width was lost on reopen.' }
-    $report.panelWidths=@($before,$after)
+    }
+    if ($Scenario -in @('All','Settings')) {
+        $report.stage='live application settings'
+        Set-RhwpForeground $app
+        Select-Menu 'FileMenu' 'EditorSettings'
+        $null=Wait-RhwpState $app 'owned settings window' {
+            if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
+                $root=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+                Control $root 'OpenDocumentsInTabs'
+            }
+        } 15
+        $dialog=[System.Windows.Automation.AutomationElement]::FromHandle([RhwpAcceptanceInput]::GetForegroundWindow())
+        if (Control $dialog 'PropertyApply') {throw 'Settings still require confirmation.'}
+        (Control $dialog 'OpenDocumentsInTabs').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        $null=Wait-RhwpState $app 'preference persisted before closing settings' {
+            $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+            $false -eq $data.OpenDocumentsInTabs -and (Control $dialog 'PropertyClose')
+        } 12
+        $report.settingsImmediate=$true
+        Invoke-Control $dialog 'PropertyClose'
+    }
+    if ($Scenario -in @('All','Panels')) {
+        $report.stage='panel width'
+        Set-RhwpForeground $app
+        Select-Menu 'LocalAgentMenu' 'OpenLocalAgentChat'
+        $w=Wait-Control 'SidePanelResize'
+        $grip=Control $w 'SidePanelResize'
+        $before=(Control $w 'LocalAgentChat').Current.BoundingRectangle.Width
+        $grip.SetFocus()
+        Send-RhwpKeys $app @(0x25)
+        $w=Wait-RhwpState $app 'chat grew on left-arrow resize' {param($x) (Control $x 'LocalAgentChat').Current.BoundingRectangle.Width -gt ($before+5)}
+        $after=(Control $w 'LocalAgentChat').Current.BoundingRectangle.Width
+        Invoke-Control $w 'CloseLocalAgentChat'
+        Select-Menu 'LocalAgentMenu' 'OpenLocalAgentChat'
+        $w=Wait-Control 'LocalAgentChat'
+        if ([Math]::Abs((Control $w 'LocalAgentChat').Current.BoundingRectangle.Width-$after) -gt 2) { throw 'Panel width was lost on reopen.' }
+        $report.panelWidths=@($before,$after)
+    }
     $report.status='passed'
 }
 catch { $report.error=$_.Exception.ToString(); throw }
