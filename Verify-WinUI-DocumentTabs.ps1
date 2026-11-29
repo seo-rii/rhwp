@@ -272,7 +272,8 @@ function Get-TabWindowState {
             [ordered]@{ hwnd=$candidate.ToInt64(); foreground=($candidate -eq $foreground);
                 owners=@([RhwpTabProbeWindow]::Owners($candidate) | ForEach-Object { $_.ToInt64() });
                 title=$view.Current.Name; className=$view.Current.ClassName; bounds=$view.Current.BoundingRectangle.ToString();
-                historyLabel=[bool](Find-RhwpId $view 'HistoryLabel'); tabs=$names; focusedId=$focused.Current.AutomationId }
+                historyLabel=[bool](Find-RhwpId $view 'HistoryLabel'); tabs=$names;
+                paragraphs=@(Read-RhwpParagraphs $view | Select-Object -First 4); focusedId=$focused.Current.AutomationId }
         } catch { [ordered]@{hwnd=$candidate.ToInt64(); inspection=$_.Exception.Message} }
     }
 }
@@ -454,8 +455,11 @@ try {
         param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2 -and
             (Test-RhwpFocus $app 'DirectEditorInput')
     })[0]
-    Send-RhwpKeys $app @(0x32)
-    Send-RhwpKeys $app @(0x33)
+    Invoke-EditorKeys $source @(0x32)
+    $source = @(Wait-DocumentWindows 'the first native edit is a separate committed undoable step' {
+        param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '2'
+    })[0]
+    Invoke-EditorKeys $source @(0x33)
     $source = @(Wait-DocumentWindows 'the second tab contains unsaved text' {
         param($windows) $windows.Count -eq 1 -and (Read-RhwpParagraphs $windows[0]) -contains '23'
     })[0]
@@ -475,8 +479,8 @@ try {
     $moved = @($windows | Where-Object { $_.Current.NativeWindowHandle -ne $sourceHandle })[0]
     $result.tornOutWindow = $moved.Current.NativeWindowHandle
     $result.stage = 'undo in the moved document and drag it onto the original strip'
-    $canvas = (Find-RhwpId $moved 'DocumentCanvas').Current.BoundingRectangle
-    [RhwpAcceptanceInput]::Click([int]($canvas.Left + 80), [int]($canvas.Top + 110), $app.Id)
+    Focus-TabCanvas $moved
+    if ((Read-RhwpParagraphs $moved) -notcontains '23') { throw 'The target editor is not the 23 document before Undo.' }
     Invoke-EditorKeys $moved @(0x11, 0x5a)
     $windows = @(Wait-DocumentWindows 'undo history remains available in the moved tab' {
         param($windows) @($windows | Where-Object { (Read-RhwpParagraphs $_) -contains '2' }).Count -eq 1
