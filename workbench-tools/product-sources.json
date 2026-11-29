@@ -1,15 +1,15 @@
 {
-  "core": "fe49fe0f33a546facb19c554f6ca93498318a4c0",
-  "app": "a911810b7db748412b03f7b00d7b5a15f01ac2de",
-  "appTree": "b7d13fd41605e60d26897ff6b328867337a23f24",
-  "coreTree": "2857aca7110ef485aa1d6fccafb5af295e5c74f2",
+  "core": "897f54332e8f42cc31bfc0f4b0f05d3c09777204",
+  "app": "408f83e0a4337602abd3e260ca5c1c43b358d3f2",
+  "appTree": "c4cf0e99094d2b01c1e23e333c59f55d252f1cc6",
+  "coreTree": "767e968eee62d43e6d7800d94a1c39fd674d3642",
   "inputs": {
-    "apps/WinUI": "a454c5e9452f6b5d16ad4bb5f24e56f654e4db4f",
-    "apps/WinUI.Smoke": "da0a9d5e8df0f426d93a72aea87d69dafb10bd89",
+    "apps/WinUI": "f82e892285dddb793068aaa8210ccd53a8726800",
+    "apps/WinUI.Smoke": "9631565c8cd01a49dd0eac9b9662972d703e2a95",
     "bindings/csharp": "e0276c347cca57a31d14bc0cf62584e273526a3f",
-    "bindings/Native": "2ec53141bd66ee72e7e25cc9581d7e08dd108b04",
+    "bindings/Native": "4b0eef2bfca8ae543a1c2c0dc818063a1967cba2",
     "crates": "a27f3d1c546a224f394aaf48716ea28b1a574d72",
-    "src": "711246fa596147dd55f142832f630c1d36ee2f18",
+    "src": "820a4f77720c09d7d1361a7ccfc915724178e153",
     "rhwp-desk/icons": "55e491a39c406bb2ec5d62ef64adc6e859a91071",
     "vendor": "e4d530bf15c5ba159e7dc16f35c531566d7f26e7",
     "Cargo.lock": "a8b79029d1bd09f40902e2bf6d7124db1bf3dddc"
