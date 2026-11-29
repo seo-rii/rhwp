@@ -39,6 +39,7 @@ pub mod search;
 pub mod shape_object;
 pub mod table_cell_selection;
 pub mod table_object;
+pub mod table_resize;
 pub mod view;
 
 use std::marker::PhantomData;

@@ -308,6 +308,29 @@ fn execute(
             let page_setup = doc.session().page_setup(target.revision, page, section)?;
             Ok(O::PageSetup { target, page_setup })
         }
+        C::TableResizeEdge {
+            target,
+            font_generation,
+            page,
+            point,
+            tolerance,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let edge = doc.session().table_resize_edge(
+                target.revision,
+                font_generation,
+                page,
+                point,
+                tolerance,
+            )?;
+            Ok(O::TableResizeEdge {
+                target,
+                font_generation,
+                page,
+                edge,
+            })
+        }
         C::TableObject {
             target,
             position,

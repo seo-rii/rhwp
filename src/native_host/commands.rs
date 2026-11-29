@@ -469,6 +469,14 @@ pub enum NativeEditCommand {
     DeleteTableObject {
         position: NativeTextPosition,
     },
+    ResizeTableEdge {
+        page: u32,
+        font_generation: u64,
+        position: NativeTextPosition,
+        axis: super::table_resize::NativeTableAxis,
+        boundary: u16,
+        delta: i32,
+    },
     ResizeTableObject {
         table: NativeTableObjectAddress,
         width: Option<u32>,
@@ -735,6 +743,21 @@ impl NativeEditor {
             NativeEditCommand::DeleteTableObject { position } => {
                 self.delete_table_object(expected_revision, position)?
             }
+            NativeEditCommand::ResizeTableEdge {
+                page,
+                font_generation,
+                position,
+                axis,
+                boundary,
+                delta,
+            } => self.resize_table_edge(
+                expected_revision,
+                (page, font_generation),
+                position,
+                axis,
+                boundary,
+                delta,
+            )?,
             NativeEditCommand::ResizeTableObject {
                 table,
                 width,

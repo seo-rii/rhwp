@@ -240,6 +240,13 @@ pub enum NativeRuntimeCommand {
         page: Option<u32>,
         section: Option<u32>,
     },
+    TableResizeEdge {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        point: NativeTableCellPoint,
+        tolerance: f64,
+    },
     TableObject {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
@@ -656,7 +663,12 @@ impl NativeRuntimeCommand {
             Self::ReplaceRange {
                 selection, text, ..
             } => selection_bytes(selection).and_then(|bytes| bytes.checked_add(text.capacity())),
-            Self::CaretRect { position, .. } | Self::TableObject { position, .. } => position
+            Self::ExecuteCommand {
+                command: NativeEditCommand::ResizeTableEdge { position, .. },
+                ..
+            }
+            | Self::CaretRect { position, .. }
+            | Self::TableObject { position, .. } => position
                 .cell_path
                 .capacity()
                 .checked_mul(std::mem::size_of::<
@@ -854,6 +866,12 @@ pub enum NativeRuntimeOutput {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
     },
+    TableResizeEdge {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        page: u32,
+        edge: Option<super::table_resize::NativeTableResizeEdge>,
+    },
     TableObject {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -985,6 +1003,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::PageBorderFill { .. } => "PageBorderFill",
             Self::HeaderFooter { .. } => "HeaderFooter",
             Self::TableObject { .. } => "TableObject",
+            Self::TableResizeEdge { .. } => "TableResizeEdge",
             Self::TextShape { .. } => "TextShape",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",

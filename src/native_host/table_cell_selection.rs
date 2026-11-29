@@ -167,7 +167,7 @@ impl NativeDocumentSession {
         };
         let bounds = core.with_page_tree_cached(query.page, |tree| {
             let mut bounds = Vec::new();
-            walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip| {
+            walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip, _| {
                 if owner.matches(&anchor)
                     && table
                         .cells
@@ -436,7 +436,7 @@ impl<'a> LayoutTableAddress<'a> {
         })
     }
 
-    fn matches(&self, position: &NativeTextPosition) -> bool {
+    pub(super) fn matches(&self, position: &NativeTextPosition) -> bool {
         let Some((leaf, parents)) = position.cell_path.split_last() else {
             return false;
         };
@@ -501,7 +501,7 @@ pub(super) fn cell_at_point(
     anchor: Option<&NativeTextPosition>,
 ) -> Option<NativeTextPosition> {
     let mut hit: Option<NativeTextPosition> = None;
-    walk_table_cells(root, root.bbox, &mut |owner, index, clip| {
+    walk_table_cells(root, root.bbox, &mut |owner, index, clip, _| {
         if point.x >= clip.x
             && point.y >= clip.y
             && point.x < clip.x + clip.width
@@ -608,10 +608,10 @@ fn table_border_at_point(
         .find_map(|child| table_border_at_point(core, child, clip, point, tolerance))
 }
 
-fn walk_table_cells(
+pub(super) fn walk_table_cells(
     node: &RenderNode,
     clip: BoundingBox,
-    visitor: &mut impl FnMut(&LayoutTableAddress<'_>, usize, BoundingBox) -> bool,
+    visitor: &mut impl FnMut(&LayoutTableAddress<'_>, usize, BoundingBox, &RenderNode) -> bool,
 ) -> bool {
     use RenderNodeType as Node;
     if !node.visible || node.editor_only || node.node_type.is_page_area() {
@@ -636,7 +636,7 @@ fn walk_table_cells(
                     if let (Some(index), Some(bounds)) =
                         (cell.model_cell_index, clip_box(child.bbox, clip))
                     {
-                        if !visitor(&owner, index as usize, bounds) {
+                        if !visitor(&owner, index as usize, bounds, child) {
                             return false;
                         }
                     }

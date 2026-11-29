@@ -234,6 +234,13 @@ enum Request {
         address: NativePictureObjectAddress,
         max_output_bytes: Option<usize>,
     },
+    TableResizeEdge {
+        expected_revision: u64,
+        font_generation: u64,
+        page: u32,
+        point: NativeTableCellPoint,
+        tolerance: f64,
+    },
     TableObject {
         expected_revision: u64,
         position: NativeTextPosition,
@@ -744,6 +751,14 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             } => {
                 json!({"ok":true,"kind":"headerFooter","target":target,"headerFooter":header_footer})
             }
+            NativeRuntimeOutput::TableResizeEdge {
+                target,
+                font_generation,
+                page,
+                edge,
+            } => {
+                json!({"ok":true,"kind":"tableResizeEdge","target":target,"fontGeneration":font_generation,"page":page,"edge":edge})
+            }
             NativeRuntimeOutput::TableObject {
                 target,
                 font_generation,
@@ -1073,6 +1088,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
+        capabilities["tableEdgeResize"] = true.into();
         capabilities["deleteTableAndPictureObjects"] = true.into();
         capabilities["maxDocumentMarkupBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
@@ -1235,6 +1251,10 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let mut value = picture_original_result(&mut host,original)?;
                     value["revision"] = json!(expected_revision);
                     Ok(value)
+                },
+                Request::TableResizeEdge {expected_revision,font_generation,page,point,tolerance}=>{
+                    let edge=session.table_resize_edge(expected_revision,font_generation,page,point,tolerance)?;
+                    Ok(json!({"ok":true,"kind":"tableResizeEdge","revision":expected_revision,"fontGeneration":font_generation,"page":page,"edge":edge}))
                 },
                 Request::TableObject {expected_revision, position, page}=>{
                     let table=session.table_object(expected_revision,&position,page)?;
