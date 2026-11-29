@@ -2,8 +2,10 @@
     x:Class="Rhwp.WinUI.PageSetupDialog"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
     AutomationProperties.AutomationId="PageSetupDialog">
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" HorizontalContentAlignment="Stretch"
+                  VerticalContentAlignment="Top" AutomationProperties.AutomationId="PageSetupScroll">
         <StackPanel Spacing="12">
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
                 <StackPanel Spacing="8">

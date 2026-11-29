@@ -109,7 +109,7 @@ public sealed partial class DocumentEditor
         {
             Title = $"{label} 편집",
             XamlRoot = root,
-            Content = new ScrollViewer { Content = panel, MaxHeight = 360 },
+            Content = panel,
             PrimaryButtonText = "적용",
             CloseButtonText = "취소",
             IsPrimaryButtonEnabled = fields.Count > 0,

@@ -19,11 +19,13 @@ internal sealed class TableObjectDialog : UserControl
 
     public TableObjectDialog(NativeTableObject table, bool resize)
     {
+        HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        VerticalContentAlignment = VerticalAlignment.Top;
         bool editable = CanApply = resize ? table.CanResize : table.Editable;
         AutomationProperties.SetAutomationId(this, resize ? "TableObjectSizeDialog" : "TableObjectPropertiesDialog");
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
 
-        var panel = new StackPanel { Spacing = 12, MinWidth = 300 };
+        var panel = new StackPanel { Spacing = 12 };
         panel.Children.Add(new TextBlock { Text = $"{table.RowCount}행 × {table.ColumnCount}열" });
         NativeTableObjectProperties original = table.Properties;
         if (resize)
@@ -98,12 +100,12 @@ internal sealed class TableObjectDialog : UserControl
             var content = new StackPanel { Spacing = 8 };
             content.Children.Add(readOnly);
             content.Children.Add(panel);
-            Content = new ScrollViewer { Content = content, MaxHeight = 370 };
+            Content = content;
         }
         else
         {
             panel.Children.Add(validation);
-            Content = new ScrollViewer { Content = panel, MaxHeight = resize ? 160 : 370 };
+            Content = panel;
         }
 
         NumberBox Margin(string label, string id, short value) =>

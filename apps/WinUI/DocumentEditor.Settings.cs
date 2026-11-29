@@ -186,7 +186,8 @@ public sealed partial class DocumentEditor
 
     private static void AddSettingsTab(Pivot tabs, string title, string id, FrameworkElement content)
     {
-        var tab = new PivotItem { Header = title, Content = content, Margin = new Thickness(0) };
+        var tab = new PivotItem { Header = title, Content = content, Margin = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         AutomationProperties.SetName(tab, title);
         AutomationProperties.SetAutomationId(tab, id);
         tabs.Items.Add(tab);

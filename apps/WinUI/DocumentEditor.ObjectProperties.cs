@@ -149,6 +149,7 @@ public sealed partial class DocumentEditor
         ObjectPropertiesTitle.Text = title;
         AutomationProperties.SetName(ObjectPropertiesPane, title);
         ObjectPropertiesFields.Content = fields;
+        ObjectPropertiesFields.ChangeView(null, 0, null, disableAnimation: true);
         ApplyObjectPropertiesButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
         CloseObjectPropertiesButton.Content = apply is null ? "닫기" : "취소";
         SetObjectPropertiesPaneWidth(EditorWorkspace.ActualWidth);
