@@ -7,6 +7,12 @@ if (args is ["--local-agent-formatting-contract-only"])
     return;
 }
 
+if (args is ["--local-agent-objects-contract-only"])
+{
+    await LocalAgentObjectSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--status-progress-contract-only"])
 {
     StatusProgressSmoke.Run();
