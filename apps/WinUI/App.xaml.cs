@@ -116,10 +116,15 @@ public partial class App : Application
     {
         lock (launchGate)
         {
-            if (windows.Count != 0 || pendingLaunches != 0 || exiting) return;
+            if (exiting || pendingLaunches != 0 || windows.Any(window => !window.IsEmptyTearOutWindow)) return;
             exiting = true;
         }
         launchRouter?.Dispose();
+        // WinUI may reserve a hidden tear-out window without moving an editor into it.
+        // Once every document window has closed, retire those empty hosts as well.
+        moveSource = null;
+        TabMoveWindow = null;
+        foreach (var preview in windows.ToArray()) preview.FinishWindowMove();
         Exit();
     }
 
