@@ -22,11 +22,12 @@ env:
   RHWP_EXTENDED_NATIVE: 'true'
   RHWP_OBJECT_NATIVE: 'true'
   RHWP_REFINEMENTS_NATIVE: 'true'
-  RHWP_APP_VERIFIED_RUN: ''
-  RHWP_APP_VERIFIED_SHA256: ''
+  RHWP_APP_VERIFIED_RUN: '46221195404'
+  RHWP_APP_VERIFIED_SHA256: 2eeaa41ba1ebe8a2859ac6c668fb81fd6a7759a90b1f0671b59f3055ecdc8b9b
 
 jobs:
   publish:
+    if: ${{ !contains(github.event.head_commit.message, '[tab-guards-only]') && !contains(github.event.head_commit.message, '[tab-trace-only]') }}
     runs-on: windows-2025
     timeout-minutes: 44
     steps:
@@ -349,7 +350,7 @@ jobs:
 
   trace-window-lifetime:
     if: contains(github.event.head_commit.message, '[trace-tab-transfer]')
-    name: Trace how an actual cross-window drop reaches its native TabView
+    name: Trace native release coordinates, window ownership and fallback hit testing
     runs-on: windows-2025
     timeout-minutes: 16
     steps:
@@ -397,9 +398,9 @@ jobs:
           & './build-tools/Select-DotNet10.ps1' -Evidence (Join-Path $evidence 'dotnet-sdk.json')
           $dll = (Get-Item './native/rhwp_native_ffi.dll').FullName
           $patch = Join-Path $env:RUNNER_TEMP 'trace-tab-transfer.patch'
-          [IO.File]::WriteAllBytes($patch, [Convert]::FromBase64String((Get-Content './build-tools/Trace-TabTransfer.patch.base64' -Raw)))
+          [IO.File]::WriteAllBytes($patch, [Convert]::FromBase64String((Get-Content './build-tools/Trace-TabReleaseFallback.patch.base64' -Raw)))
           if ((Get-FileHash $dll).Hash -ne $env:RHWP_SKIA_SHA256 -or
-              (Get-FileHash $patch).Hash -ne '541a9a49ff047517e579acbe2b665e36dda5b32d6f512779f489fc80d02b5b0f' -or
+              (Get-FileHash $patch).Hash -ne 'bee0876eea710d2378c075f1f266952a81012a83b21638f1134bb8cc88c59c08' -or
               (git -C ./source rev-parse HEAD) -ne $env:RHWP_APP_SOURCE -or
               (git -C ./source rev-parse 'HEAD^{tree}') -ne $env:RHWP_APP_TREE) { throw 'Unexpected diagnostic source or DLL.' }
           git -C ./source apply --check $patch
@@ -432,3 +433,56 @@ jobs:
           path: trace-evidence/
           if-no-files-found: error
           retention-days: 3
+
+  verify-rejected-tab-releases:
+    if: contains(github.event.head_commit.message, '[tab-guards-only]')
+    name: Check ordinary window dragging, canceled tab drops and covered targets
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out the native GUI probe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: build-tools
+      - name: Check out the exact document fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RHWP_APP_SOURCE }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /samples/hwpx/ref/ref_text.hwpx
+          path: source
+      - name: Download the exact standalone editor
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: seo-rii/rhwp
+          run-id: ${{ env.RHWP_APP_VERIFIED_RUN }}
+          name: rhwp-winui-native-x64
+          path: published
+      - name: Verify the receipt and exercise the physical release guards
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $exe = (Get-Item './published/Rhwp.WinUI.exe').FullName
+          $receipt = Get-Content './published/build-receipt.json' -Raw | ConvertFrom-Json
+          if ((Get-FileHash $exe).Hash -ne $env:RHWP_APP_VERIFIED_SHA256 -or
+              $receipt.executableSha256 -ne $env:RHWP_APP_VERIFIED_SHA256 -or
+              (Get-Item $exe).Length -ne $receipt.executableBytes -or $receipt.sourceRevision -ne $env:RHWP_APP_SOURCE -or
+              $receipt.sourceTree -ne $env:RHWP_APP_TREE -or $receipt.nativeSha256 -ne $env:RHWP_SKIA_SHA256 -or
+              $receipt.nativeSourceRevision -ne $env:RHWP_SKIA_SOURCE) { throw 'The tab guard executable does not match the release receipt.' }
+          $evidence = [IO.Directory]::CreateDirectory((Join-Path $env:GITHUB_WORKSPACE 'guard-evidence')).FullName
+          powershell.exe -NoLogo -NoProfile -Sta -File './build-tools/Verify-WinUI-DocumentTabs.ps1' `
+            -AppPath $exe -Fixture './source/samples/hwpx/ref/ref_text.hwpx' -Scenario ReleaseGuards `
+            -Evidence (Join-Path $evidence 'gui-tab-release-guards.json')
+          if ($LASTEXITCODE -ne 0) { throw 'An invalid tab drop changed an editor window or remained alive.' }
+      - name: Save the physical release guard evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-tab-release-guards
+          path: guard-evidence/
+          if-no-files-found: error
+          retention-days: 7

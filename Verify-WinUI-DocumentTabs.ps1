@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string] $AppPath,
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Evidence,
-    [ValidateSet('All','IndependentLast','RoundTripHistory')][string] $Scenario = 'All',
+    [ValidateSet('All','IndependentLast','RoundTripHistory','ReleaseGuards')][string] $Scenario = 'All',
     [switch] $SkipOwnedHistory
 )
 
@@ -94,8 +94,32 @@ public static class RhwpTabProbeWindow
             System.Threading.Thread.Sleep(20);
         }
     }
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr CreateWindowExW(uint extendedStyle, string kind, string title, uint style,
+        int x,int y,int width,int height,IntPtr parent,IntPtr menu,IntPtr instance,IntPtr parameter);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageW(IntPtr window,uint message,IntPtr w,IntPtr l);
+
+    public static bool IsCaption(IntPtr window,int x,int y)
+    {
+        return SendMessageW(window,0x84,IntPtr.Zero,new IntPtr((y<<16)|(x&0xffff))).ToInt32()==2;
+    }
+    public static IntPtr CoverLanding(int x,int y)
+    {
+        var window = CreateWindowExW(0x08000088, "BUTTON", "RHWP physical drop boundary",
+            0x90000000, x-42,y-20,84,40,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+        if (window==IntPtr.Zero || !SetWindowPos(window,new IntPtr(-1),x-42,y-20,84,40,0x50))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return window;
+    }
     public static void DragAcrossTabStrips(int x, int y, int endX, int endY)
     {
+        DragAcrossTabStrips(x,y,endX,endY,0,false);
+    }
+    public static string[] DragAcrossTabStrips(int x,int y,int endX,int endY,int process,bool cancel)
+    {
+        var midway = new List<string>();
         // A multi-tab strip first tears out the document. The move-size loop then
         // detects the destination when the still-held pointer enters its tab strip.
         int below = Math.Max(y, endY) + 70;
@@ -105,12 +129,35 @@ public static class RhwpTabProbeWindow
             System.Threading.Thread.Sleep(80);
             MoveBetween(x,y,x,below,10);
             MoveBetween(x,below,endX,below,20);
+            if (process!=0) {
+                // Hold beneath both tab strips until a real, visible preview exists. The first
+                // native tear-out can be delayed while WinUI initializes the new window.
+                for (int attempt=0; attempt<60; attempt++) {
+                    midway.Clear();
+                    int editors=0;
+                    foreach (IntPtr hwnd in VisibleWindows(process)) {
+                        string description=Describe(hwnd);
+                        midway.Add(description);
+                        if (description.Contains("class=WinUIDesktopWin32WindowClass")) editors++;
+                    }
+                    if (editors>=3) break;
+                    MoveTo(endX+(attempt%2==0?2:0),below);
+                    System.Threading.Thread.Sleep(60);
+                }
+            }
+            if (cancel) {
+                keybd_event(0x1b,1,0,UIntPtr.Zero);
+                System.Threading.Thread.Sleep(70);
+                keybd_event(0x1b,1,2,UIntPtr.Zero);
+                System.Threading.Thread.Sleep(90);
+            }
             MoveBetween(endX,below,endX,endY,12);
             for (int i=0; i<6; i++) {
                 MoveTo(endX+(i%2==0?2:0),endY);
                 System.Threading.Thread.Sleep(40);
             }
         } finally { LeftButton(4); }
+        return midway.ToArray();
     }
 
     public static IntPtr RootAt(int x, int y)
@@ -380,6 +427,95 @@ function Focus-TabCanvas($window) {
     }
 }
 
+function Test-TabReleaseGuards($exe, $area, [int]$width, [int]$height) {
+    $file = (Resolve-Path -LiteralPath $Fixture).Path
+    $filename = [IO.Path]::GetFileName($file)
+    $result.releaseGuards = [ordered]@{}
+    foreach ($guard in 'caption','escape','foreignWindow') {
+        $result.stage = "physical release guard $guard"
+        $script:app = Start-RhwpProbe $exe $file
+        $source = @(Wait-DocumentWindows 'the independent control document opens' {
+            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0] | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+        })[0]
+        $sourceHandle=[IntPtr]$source.Current.NativeWindowHandle
+        Position-EditorWindow $source ($area.Left+6) ($area.Top+25) $width $height
+        Invoke-EditorKeys $source @(0x11,0x4e)
+        $source = @(Wait-DocumentWindows 'two source tabs exist for the release control' {
+            param($windows) $windows.Count -eq 1 -and @(Get-DocumentTabs $windows[0]).Count -eq 2
+        })[0]
+        $launcher=Start-Process -FilePath $exe -PassThru
+        $windows=@(Wait-DocumentWindows 'the distinct release-control destination opened' { param($windows) $windows.Count -eq 2 })
+        if (-not $launcher.WaitForExit(10000) -or $launcher.ExitCode -ne 0) { throw 'Release-control independent launcher failed.' }
+        $destination=@($windows | Where-Object {$_.Current.NativeWindowHandle -ne $sourceHandle.ToInt64()})[0]
+        $destHandle=[IntPtr]$destination.Current.NativeWindowHandle
+        Position-EditorWindow $destination ($area.Right-$width-6) ($area.Top+25) $width $height
+        Set-EditorForeground $source
+        $tab=@(Get-DocumentTabs $source | Where-Object {$_.Current.Name.Contains($filename)})[0]
+        $t=$tab.Current.BoundingRectangle
+        $landing=@(Get-DocumentTabs $destination)[0].Current.BoundingRectangle
+        $x=[int]($t.Left+[Math]::Min(35,$t.Width/3))
+        $y=[int]($t.Top+$t.Height/2)
+        $endX=[int]($landing.Left+$landing.Width/2)
+        $endY=[int]($landing.Top+$landing.Height/2)
+        if ([RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $destHandle) { throw 'The uncovered tab is not in its actual destination.' }
+        $record=[ordered]@{source=$sourceHandle.ToInt64();destination=$destHandle.ToInt64();landing=@($endX,$endY)}
+        $result.releaseGuards[$guard]=$record
+        $blocker=[IntPtr]::Zero
+        try {
+            if ($guard -eq 'caption') {
+                $bounds=$source.Current.BoundingRectangle
+                $region=Find-RhwpId $source 'TitleBarMenuDragRegion'
+                if (-not $region -or $region.Current.IsOffscreen) { $region=Find-RhwpId $source 'TitleBarTabDragRegion' }
+                if ($region -and -not $region.Current.IsOffscreen -and -not $region.Current.BoundingRectangle.IsEmpty) {
+                    $caption=$region.Current.BoundingRectangle
+                    $x=[int]($caption.Left+$caption.Width/2); $y=[int]($caption.Top+$caption.Height/2)
+                } else {
+                    $y=[int]($bounds.Top+23)
+                    $x=0
+                    for ($probeX=[int]($bounds.Right-135); $probeX -gt $bounds.Left+30; $probeX-=4) {
+                        if ([RhwpTabProbeWindow]::RootAt($probeX,$y) -eq $sourceHandle -and [RhwpTabProbeWindow]::IsCaption($sourceHandle,$probeX,$y)) { $x=$probeX; break }
+                    }
+                    if ($x -eq 0) { throw 'No native caption strip point was found.' }
+                }
+                if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne $sourceHandle) { throw 'The actual title bar is covered.' }
+                [RhwpAcceptanceInput]::Drag($x,$y,$app.Id,$endX-$x,$endY-$y)
+                $null=Wait-DocumentWindows 'an ordinary title-bar drag moves the whole source window' {
+                    param($windows) $s=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $sourceHandle.ToInt64()})[0]
+                    $windows.Count -eq 2 -and $s -and @(Get-DocumentTabs $s).Count -eq 2 -and [Math]::Abs($s.Current.BoundingRectangle.Left-$bounds.Left) -gt 20
+                }
+                $record.captionMoved=$true
+            } else {
+                if ([RhwpTabProbeWindow]::RootAt($x,$y) -ne $sourceHandle) { throw 'The actual source tab is covered.' }
+                if ($guard -eq 'foreignWindow') {
+                    $blocker=[RhwpTabProbeWindow]::CoverLanding($endX,$endY)
+                    if ([RhwpTabProbeWindow]::RootAt($endX,$endY) -ne $blocker) { throw 'The foreign topmost window does not actually cover the tab.' }
+                    $record.foreignPid=$PID
+                    $record.coveringHwnd=$blocker.ToInt64()
+                }
+                $midway=@([RhwpTabProbeWindow]::DragAcrossTabStrips($x,$y,$endX,$endY,$app.Id,($guard -eq 'escape')))
+                $record.whileHeld=$midway
+                if (@($midway | Where-Object {$_ -match 'class=WinUIDesktopWin32WindowClass'}).Count -lt 3) {
+                    throw 'The negative gesture did not physically tear out the multi-tab document before release.'
+                }
+                $record.escapeBeforeLanding=($guard -eq 'escape')
+            }
+            $null=Wait-DocumentWindows 'the independent destination stays unchanged and the original file remains exactly once' {
+                param($windows) $dest=@($windows | Where-Object {$_.Current.NativeWindowHandle -eq $destHandle.ToInt64()})[0]
+                $all=@($windows | ForEach-Object { Get-DocumentTabs $_ })
+                $dest -and @(Get-DocumentTabs $dest).Count -eq 1 -and -not @(Get-DocumentTabs $dest)[0].Current.Name.Contains($filename) -and
+                    $all.Count -eq 3 -and @($all | Where-Object {$_.Current.Name.Contains($filename)}).Count -eq 1
+            }
+            $record.destinationTabs=1
+        } finally {
+            if ($blocker -ne [IntPtr]::Zero) { [void][RhwpTabProbeWindow]::DestroyWindow($blocker) }
+        }
+        foreach ($window in @(Get-AppWindows)) { Request-TabWindowClose $window }
+        if (-not $app.WaitForExit(15000)) { throw "The clean $guard scenario did not exit." }
+        $record.cleanExit=$true
+        $app.Dispose(); $script:app=$null
+    }
+}
+
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $app = $null
 $settingsPath = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
@@ -399,6 +535,11 @@ try {
     $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $pairWidth = [int]($area.Width * .48)
     $height = [Math]::Min(620, $area.Height * 0.78)
+    if ($Scenario -eq 'ReleaseGuards') {
+        Test-TabReleaseGuards $exe $area $pairWidth $height
+        $result.status='passed'
+        return
+    }
     if ($Scenario -ne 'RoundTripHistory') {
         $result.stage = 'move the last dirty tab from an independently launched single-tab window'
         $app = Start-RhwpProbe $exe
