@@ -102,16 +102,16 @@ public sealed partial class DocumentEditor
     }
 
     private void ShowDocumentPoint(PagePlacement placement, double localX, double localY, double height,
-        bool keyboard = false)
+        bool keyboard = false, bool fromOwnedWindow = false)
     {
-        if (!editorWindowActive || HasActiveComposition || directViewportManipulation || PinchOwnsViewport)
+        if ((!editorWindowActive && !fromOwnedWindow) || HasActiveComposition || directViewportManipulation || PinchOwnsViewport)
             return;
 
         ViewportOffset from = keyboard ? pendingKeyboardOffset ?? CurrentViewportOffset : CurrentViewportOffset;
         ViewportOffset target = from.Reveal((placement.Left + localX) * ViewZoom, (placement.Top + localY) * ViewZoom,
             height * ViewZoom, PageScroll.ViewportWidth, PageScroll.ViewportHeight);
         if (from != target)
-            NavigateViewport(target, keyboard);
+            NavigateViewport(target, keyboard, fromOwnedWindow);
     }
 
     private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)

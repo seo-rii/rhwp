@@ -42,7 +42,8 @@ public sealed partial class DocumentEditor
         Grid.SetColumn(save, 1);
         top.Children.Add(save);
         Add(top, 0);
-        var entries = new ListView { SelectionMode = ListViewSelectionMode.Single, DisplayMemberPath = nameof(HistoryEntry.Description) };
+        var textItem = (DataTemplate)Root.Resources["HistoryTextItemTemplate"];
+        var entries = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemTemplate = textItem };
         AutomationProperties.SetName(entries, "저장한 문서 이력");
         AutomationProperties.SetAutomationId(entries, "HistoryEntries");
         Add(entries, 1);
@@ -52,23 +53,29 @@ public sealed partial class DocumentEditor
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { compare, delete, clear } };
         Add(actions, 2);
         Add(new TextBlock { Text = "변경 내용", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold }, 3);
-        var changes = new ListView { IsItemClickEnabled = true, DisplayMemberPath = nameof(HistoryDifference.Description) };
+        var changes = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemTemplate = textItem };
         AutomationProperties.SetName(changes, "변경 목록");
         AutomationProperties.SetAutomationId(changes, "HistoryDifferences");
         Add(changes, 4);
         var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
         AutomationProperties.SetLiveSetting(status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         Add(status, 5);
-        bool busy = false;
+        bool busy = false, canClear = false;
+        IReadOnlyList<HistoryEntry> saved = [];
+        IReadOnlyList<HistoryDifference> differences = [];
+        int navigation = 0;
+        HistoryEntry? SelectedEntry() => (uint)entries.SelectedIndex < (uint)saved.Count ? saved[entries.SelectedIndex] : null;
         DocumentTarget? comparedTarget = null;
 
         async Task RefreshAsync(Guid? select = null)
         {
-            var saved = await Task.Run(() => store.ListAsync(token), token);
+            var catalog = await Task.Run(() => store.ReadCatalogAsync(token), token);
             token.ThrowIfCancellationRequested();
-            entries.ItemsSource = saved;
-            entries.SelectedItem = saved.FirstOrDefault(e => e.Id == select);
-            clear.IsEnabled = saved.Count > 0;
+            saved = catalog.Entries;
+            canClear = catalog.CanClear;
+            entries.ItemsSource = saved.Select(e => e.Description).ToArray();
+            entries.SelectedIndex = catalog.Entries.FindIndex(e => e.Id == select);
+            clear.IsEnabled = canClear;
             status.Text = saved.Count == 0 ? "기록한 버전이 없습니다." : $"저장한 버전 {saved.Count}개";
         }
 
@@ -85,8 +92,8 @@ public sealed partial class DocumentEditor
             {
                 busy = false;
                 entries.IsEnabled = save.IsEnabled = name.IsEnabled = changes.IsEnabled = true;
-                compare.IsEnabled = delete.IsEnabled = entries.SelectedItem is HistoryEntry;
-                clear.IsEnabled = entries.Items.Count > 0;
+                compare.IsEnabled = delete.IsEnabled = SelectedEntry() is not null;
+                clear.IsEnabled = canClear;
             }
         }
 
@@ -106,25 +113,61 @@ public sealed partial class DocumentEditor
             if (change.Anchor is not { } anchor || comparedTarget is not { } expected) return;
             if (page is not { } current || current.Target != expected)
                 throw new InvalidOperationException("문서가 바뀌었습니다. 현재 문서와 다시 비교해 주세요.");
-            var caret = await worker.CaretAsync(expected, new(anchor.Section, anchor.Paragraph, 0, []), token);
-            if (caret is null) return;
-            var placement = await EnsurePagePlacementAsync(current, caret.Page, token);
-            if (placement is { } sheet && page?.Target == expected)
+            int version = ++navigation;
+            var body = new TextPosition(anchor.Section, anchor.Paragraph, 0, []);
+            PageCaret? caret = null;
+            if (change.CurrentObject is { Kind: "table" } firstCell)
+                caret = await ReadCaretAsync(body with { CellPath = [new(firstCell.Slot, 0, 0)] });
+            caret ??= await ReadCaretAsync(body);
+            if (version != navigation || page?.Target != expected) return;
+            uint targetIndex = caret?.Page ?? current.Page;
+            var placement = await EnsurePagePlacementAsync(current, targetIndex, token);
+            if (placement is not { } sheet) return;
+            var targetPage = current with { Page = targetIndex };
+            CaretBounds? bounds = null;
+            try
             {
-                ShowDocumentPoint(sheet, caret.X, caret.Y, caret.Height);
-                QueueRender();
+                if (change.CurrentObject is { Kind: "image" } image)
+                    bounds = (await worker.GetPictureObjectAsync(targetPage, new(anchor.Section, anchor.Paragraph, image.Slot), token))?.Bounds;
+                else if (change.CurrentObject is { Kind: "table" } table)
+                    bounds = (await worker.GetTableObjectAsync(targetPage,
+                        new(anchor.Section, anchor.Paragraph, 0, [new(table.Slot, 0, 0)]), token)).Bounds;
             }
+            catch (NativeRequestException) when (page?.Target == expected) { }
+            if (version != navigation || page?.Target != expected || token.IsCancellationRequested) return;
+            if (bounds is { } actual)
+                ShowDocumentPoint(sheet, actual.X, actual.Y, Math.Min(actual.Height, 32), fromOwnedWindow: true);
+            else if (caret is not null)
+                ShowDocumentPoint(sheet, caret.X, caret.Y, caret.Height, fromOwnedWindow: true);
+            QueueRender();
+
+            async Task<PageCaret?> ReadCaretAsync(TextPosition position)
+            {
+                try { return await worker.CaretAsync(expected, position, token); }
+                catch (NativeRequestException ex) when (ex.IsUnsupportedTextPosition || ex.IsUnmappedTextPosition) { return null; }
+            }
+        }
+
+        async Task NavigateSelectedAsync()
+        {
+            int index = changes.SelectedIndex;
+            if ((uint)index >= (uint)differences.Count || token.IsCancellationRequested) return;
+            try { await NavigateAsync(differences[index]); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception error) { if (!token.IsCancellationRequested) status.Text = error.Message; }
         }
 
         void ResetDifferences()
         {
-            changes.ItemsSource = null;
+            navigation++;
+            differences = [];
             comparedTarget = null;
+            changes.ItemsSource = null;
         }
 
         entries.SelectionChanged += (_, _) =>
         {
-            compare.IsEnabled = delete.IsEnabled = entries.SelectedItem is HistoryEntry;
+            compare.IsEnabled = delete.IsEnabled = SelectedEntry() is not null;
             ResetDifferences();
         };
         compare.IsEnabled = delete.IsEnabled = false;
@@ -139,24 +182,29 @@ public sealed partial class DocumentEditor
         });
         compare.Click += async (_, _) => await RunAsync(async () =>
         {
-            if (entries.SelectedItem is not HistoryEntry selected) return;
+            if (SelectedEntry() is not { } selected) return;
             status.Text = "현재 문서와 비교하는 중…";
             var previous = await Task.Run(() => store.LoadAsync(selected.Id, token), token);
             var current = await CaptureAsync();
             var diff = await Task.Run(() => DocumentHistoryComparison.Compare(previous, current.Rows), token);
             token.ThrowIfCancellationRequested();
-            changes.ItemsSource = diff;
+            navigation++;
+            differences = diff;
             comparedTarget = current.Target;
+            changes.ItemsSource = diff.Select(d => d.Description).ToArray();
             status.Text = diff.Count == 0 ? "변경 내용이 없습니다." : $"변경 {diff.Count}건 · 항목을 누르면 문서에서 위치를 표시합니다.";
-            if (diff.Count > 0) { changes.SelectedIndex = 0; await NavigateAsync(diff[0]); }
+            if (diff.Count > 0) changes.SelectedIndex = 0;
         });
-        changes.ItemClick += async (_, e) =>
+        changes.SelectionChanged += async (_, _) => await NavigateSelectedAsync();
+        changes.KeyDown += async (_, e) =>
         {
-            if (e.ClickedItem is HistoryDifference change) await RunAsync(() => NavigateAsync(change));
+            if (e.Key != Windows.System.VirtualKey.Enter) return;
+            e.Handled = true;
+            await NavigateSelectedAsync();
         };
         delete.Click += async (_, _) => await RunAsync(async () =>
         {
-            if (entries.SelectedItem is not HistoryEntry selected) return;
+            if (SelectedEntry() is not { } selected) return;
             await Task.Run(() => store.DeleteAsync(selected.Id, token), token);
             await RefreshAsync();
         });
@@ -176,12 +224,12 @@ public sealed partial class DocumentEditor
         {
             await RunAsync(() => RefreshAsync());
             if (!closing && !token.IsCancellationRequested)
-                await PropertyWindow.ShowAsync(OwnerWindow, "문서 이력 관리", grid, null, height: 650);
+                await PropertyWindow.ShowAsync(OwnerWindow, "문서 이력 관리", grid, null, height: 650, cancellation: token);
         }
         finally
         {
             lifetime.Cancel();
-            historyWindow = null;
+            if (ReferenceEquals(historyWindow, lifetime)) historyWindow = null;
         }
 
         void Add(FrameworkElement element, int row) { Grid.SetRow(element, row); grid.Children.Add(element); }

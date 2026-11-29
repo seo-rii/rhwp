@@ -23,11 +23,14 @@ internal static class DocumentHistorySmoke
             var result = DocumentHistoryComparison.Compare(restored, changed);
             Check(result.Count == 5 && result.Any(x => x.Kind == "문단" && x.Change == "추가" && x.Anchor?.Paragraph == 0) &&
                 result.Any(x => x.Kind == "본문" && x.Before == "양식" && x.After == "휴일 양식" && x.Anchor?.Paragraph == 2) &&
-                result.Any(x => x.Kind == "표" && x.Change == "추가") &&
+                result.Any(x => x.Kind == "표" && x.Change == "추가" && x.CurrentObject is { Kind: "table", Slot: 0 }) &&
                 result.Any(x => x.Kind == "문단 서식") && result.Any(x => x.Change == "삭제" && x.Before == "끝"));
             var priorObjects = A(0, "") with { Controls = [new("image", 0, "a", "사진"), new("chart", 1, "b", "차트")] };
             var newObjects = priorObjects with { Controls = [new("image", 0, "c", "새 사진"), new("shape", 1, "d", "글상자")] };
             Check(DocumentHistoryComparison.Compare([priorObjects], [newObjects]).Count == 3);
+            Check(index.Single().Description.Contains("제출 전") && index.Single().Description.Contains("학생 신청서.hwp"));
+            var textChange = result.Single(d => d.Kind == "본문");
+            Check(textChange.Description.Contains("이전  양식") && textChange.Description.Contains("현재  휴일 양식"));
             await reopened.DeleteAsync(entry.Id, default);
             Check((await store.ListAsync(default)).Count == 0);
             for (int i = 0; i <= DocumentHistoryStore.Capacity; i++)
@@ -36,6 +39,14 @@ internal static class DocumentHistorySmoke
             Check(index.Count == 24 && index[0].Label == "24" && index[^1].Label == "1");
             await reopened.DeleteAsync(null, default);
             Check((await store.ListAsync(default)).Count == 0);
+            string damaged = Path.Combine(tmp.FullName, Guid.NewGuid().ToString("N") + ".history");
+            string unrelated = Path.Combine(tmp.FullName, "사용자.history");
+            await File.WriteAllBytesAsync(damaged, [1, 2, 3]);
+            await File.WriteAllTextAsync(unrelated, "사용자가 보관한 파일");
+            var corrupted = await store.ReadCatalogAsync(default);
+            Check(corrupted.Entries.Count == 0 && corrupted.CanClear);
+            await store.DeleteAsync(null, default);
+            Check(!File.Exists(damaged) && File.Exists(unrelated) && !(await store.ReadCatalogAsync(default)).CanClear);
         }
         finally { tmp.Delete(recursive: true); }
     }

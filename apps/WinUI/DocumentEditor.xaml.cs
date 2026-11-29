@@ -329,6 +329,8 @@ public sealed partial class DocumentEditor : UserControl
             PageInfo? result = await action(request.Token);
             if (closing || request.IsCancellationRequested)
                 return false;
+            if (priorPage?.Target.DocumentId != result?.Target.DocumentId)
+                historyWindow?.Cancel();
             ClearPage();
             if (resetZoom)
             {

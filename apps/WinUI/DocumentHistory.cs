@@ -11,7 +11,7 @@ internal sealed record HistoryEntry(Guid Id, string Label, string Source, DateTi
     public long Bytes { get; init; }
     public string Description => $"{Label} · {Source} · {Created.ToLocalTime():g} · {Bytes / 1024.0:N1} KB";
 }
-internal sealed record HistoryDifference(string Kind, string Change, string Before, string After, HistoryParagraph? Anchor)
+internal sealed record HistoryDifference(string Kind, string Change, string Before, string After, HistoryParagraph? Anchor, HistoryControl? CurrentObject = null)
 {
     public string Description => Caption + (Before.Length > 0 ? "\n이전  " + Before : "") + (After.Length > 0 ? "\n현재  " + After : "");
     public string Caption => Anchor is { } p ? $"{Kind} {Change} · {p.Section + 1}구역 {p.Paragraph + 1}문단" : $"{Kind} {Change}";
@@ -37,17 +37,29 @@ internal sealed class DocumentHistoryStore(string directory)
 
     internal async Task<List<HistoryEntry>> ListAsync(CancellationToken token)
     {
-        using var lease = await AcquireAsync(token).ConfigureAwait(false);
-        return ReadIndex(token);
+        var catalog = await ReadCatalogAsync(token).ConfigureAwait(false);
+        return catalog.Entries;
     }
 
-    private List<HistoryEntry> ReadIndex(CancellationToken token)
+    internal async Task<(List<HistoryEntry> Entries, bool CanClear)> ReadCatalogAsync(CancellationToken token)
+    {
+        using var lease = await AcquireAsync(token).ConfigureAwait(false);
+        var entries = ReadIndex(token, out bool canClear);
+        return (entries, canClear);
+    }
+
+    private IEnumerable<string> OwnedFiles() => Directory.EnumerateFiles(directory, "*.history")
+        .Where(path => Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _));
+
+    private List<HistoryEntry> ReadIndex(CancellationToken token, out bool canClear)
     {
         var entries = new List<HistoryEntry>();
-        foreach (string path in Directory.EnumerateFiles(directory, "*.history"))
+        canClear = false;
+        foreach (string path in OwnedFiles())
         {
             token.ThrowIfCancellationRequested();
-            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id)) continue;
+            canClear = true;
+            var id = Guid.ParseExact(Path.GetFileNameWithoutExtension(path), "N");
             using var stream = File.OpenRead(path);
             if (stream.Length is < 6 or > MaxEntryBytes) continue;
             try
@@ -94,7 +106,7 @@ internal sealed class DocumentHistoryStore(string directory)
             }
             token.ThrowIfCancellationRequested();
             File.Move(temp, EntryPath(entry.Id));
-            foreach (HistoryEntry expired in ReadIndex(CancellationToken.None).Skip(Capacity))
+            foreach (HistoryEntry expired in ReadIndex(CancellationToken.None, out _).Skip(Capacity))
                 File.Delete(EntryPath(expired.Id));
             return entry;
         }
@@ -115,7 +127,11 @@ internal sealed class DocumentHistoryStore(string directory)
     {
         using var lease = await AcquireAsync(token).ConfigureAwait(false);
         if (id is { } selected) File.Delete(EntryPath(selected));
-        else foreach (var entry in ReadIndex(token)) File.Delete(EntryPath(entry.Id));
+        else foreach (string path in OwnedFiles())
+        {
+            token.ThrowIfCancellationRequested();
+            File.Delete(path);
+        }
     }
 }
 
@@ -175,7 +191,7 @@ internal static class DocumentHistoryComparison
                 {
                     oldObjects.Remove((control.Kind, control.Slot), out var previous);
                     if (previous?.Hash != control.Hash)
-                        differences.Add(new(Kind(control.Kind), previous is null ? "추가" : "변경", previous?.Preview ?? "", control.Preview, current));
+                        differences.Add(new(Kind(control.Kind), previous is null ? "추가" : "변경", previous?.Preview ?? "", control.Preview, current, control));
                 }
                 foreach (var control in oldObjects.Values)
                     differences.Add(new(Kind(control.Kind), "삭제", control.Preview, "", current));
