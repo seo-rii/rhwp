@@ -22,6 +22,7 @@ public sealed partial class DocumentEditor
         ("편집", "붙여넣기", "Ctrl+V"),
         ("편집", "모두 선택", "Ctrl+A"),
         ("편집", "찾기", "Ctrl+F"),
+        ("편집", "문서 이력 관리", "Ctrl+Shift+H"),
         ("편집", "바꾸기", "Ctrl+H / Ctrl+F2"),
         ("서식", "진하게", "Ctrl+B"),
         ("서식", "기울임", "Ctrl+I"),
