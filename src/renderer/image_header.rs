@@ -181,7 +181,11 @@ fn parse_bmp_header(bytes: &[u8]) -> Option<CanvasKitEncodedImageHeader> {
 }
 
 fn parse_jpeg_header(bytes: &[u8]) -> Option<CanvasKitEncodedImageHeader> {
-    let range = find_jpeg_segment(bytes, |marker, _| {
+    jpeg_frame(bytes).map(|(_, _, header)| header)
+}
+
+fn jpeg_frame(bytes: &[u8]) -> Option<(u8, &[u8], CanvasKitEncodedImageHeader)> {
+    let (marker, range) = find_jpeg_segment(bytes, |marker, _| {
         (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc)
     })?;
     let frame = &bytes[range];
@@ -194,32 +198,33 @@ fn parse_jpeg_header(bytes: &[u8]) -> Option<CanvasKitEncodedImageHeader> {
     if width == 0 || height == 0 {
         return None;
     }
-    Some(CanvasKitEncodedImageHeader {
+    let header = CanvasKitEncodedImageHeader {
         format: CanvasKitEncodedImageFormat::Jpeg,
         width,
         height,
-    })
+    };
+    Some((marker, frame, header))
 }
 
 /// A baseline JPEG can be validated a few scanlines at a time and embedded as its
 /// original compressed PDF image. Keep the raster dimension limit on both axes.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
 pub(crate) fn is_large_print_jpeg(bytes: &[u8]) -> bool {
-    parse_jpeg_header(bytes).is_some_and(|h| {
-        h.width <= CANVASKIT_MAX_IMAGE_DIMENSION
+    jpeg_frame(bytes).is_some_and(|(marker, frame, h)| {
+        marker == 0xc0
+            && frame[0] == 8
+            && matches!(frame[5], 1 | 3)
+            && h.width <= CANVASKIT_MAX_IMAGE_DIMENSION
             && h.height <= CANVASKIT_MAX_IMAGE_DIMENSION
             && u64::from(h.width) * u64::from(h.height) > CANVASKIT_MAX_IMAGE_PIXELS
-    }) && find_jpeg_segment(bytes, |marker, frame| {
-        marker == 0xc0 && frame.first() == Some(&8) && matches!(frame.get(5), Some(1 | 3))
     })
-    .is_some()
 }
 
-/// 압축 영상(SOS) 앞에서 조건에 맞는 첫 JPEG 세그먼트의 payload 범위를 구한다.
+/// 압축 영상(SOS) 앞에서 조건에 맞는 첫 JPEG 세그먼트의 마커와 payload 범위를 구한다.
 pub(super) fn find_jpeg_segment(
     bytes: &[u8],
     matches: impl Fn(u8, &[u8]) -> bool,
-) -> Option<std::ops::Range<usize>> {
+) -> Option<(u8, std::ops::Range<usize>)> {
     if bytes.len() < 4 || !bytes.starts_with(b"\xff\xd8") {
         return None;
     }
@@ -253,7 +258,7 @@ pub(super) fn find_jpeg_segment(
 
         let payload = offset + 2..segment_end;
         if matches(marker, &bytes[payload.clone()]) {
-            return Some(payload);
+            return Some((marker, payload));
         }
         offset = segment_end;
     }
