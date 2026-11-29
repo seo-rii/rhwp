@@ -15,6 +15,7 @@ use crate::{DocumentCore, HwpError};
 use super::commands::MAX_CREATE_TABLE_CELLS;
 use super::editor::{NativeEditOutcome, NativeEditor};
 use super::object_deletion::{object_start, selection_after_delete};
+use super::picture_object::NativePicturePlacement;
 use super::{NativeDocumentSession, NativeHostError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -78,6 +79,10 @@ pub struct NativeTableObjectProperties {
     pub outer_bottom: i16,
     pub page_break: u8,
     pub repeat_header: bool,
+    #[serde(skip_deserializing)]
+    pub placement: Option<NativePicturePlacement>,
+    pub restrict_in_page: bool,
+    pub keep_with_anchor: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -105,6 +110,12 @@ pub struct NativeTableObjectPropertyChanges {
     pub page_break: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_header: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<NativePicturePlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restrict_in_page: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_with_anchor: Option<bool>,
 }
 
 impl NativeTableObjectPropertyChanges {
@@ -137,6 +148,15 @@ impl NativeTableObjectPropertyChanges {
             repeat_header: self
                 .repeat_header
                 .filter(|value| *value != current.repeat_header),
+            placement: self
+                .placement
+                .filter(|value| Some(value) != current.placement.as_ref()),
+            restrict_in_page: self
+                .restrict_in_page
+                .filter(|value| *value != current.restrict_in_page),
+            keep_with_anchor: self
+                .keep_with_anchor
+                .filter(|value| *value != current.keep_with_anchor),
         }
     }
 
@@ -247,12 +267,35 @@ impl NativeEditor {
         properties: NativeTableObjectPropertyChanges,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.editable_table_object(address)?;
-        let properties = properties.changed(&table_properties(self.session().document(), address)?);
+        let current = table_properties(self.session().document(), address)?;
+        let mut properties = properties.changed(&current);
         properties.validate()?;
         if properties == NativeTableObjectPropertyChanges::default() {
             return Ok(self.outcome(false, false));
         }
-        let json = serde_json::to_string(&properties).map_err(table_json_error)?;
+        let placement = properties.placement.take();
+        let mut patch = serde_json::to_value(&properties).map_err(table_json_error)?;
+        if let Some(new) = placement {
+            if !new.valid() {
+                return Err(invalid("invalid table placement"));
+            }
+            let previous = serde_json::to_value(current.placement).map_err(table_json_error)?;
+            let next = serde_json::to_value(new).map_err(table_json_error)?;
+            for (key, value) in next.as_object().expect("placement is an object") {
+                if previous.get(key) != Some(value) {
+                    if key == "textWrap"
+                        && !matches!(
+                            value.as_str(),
+                            Some("Square" | "TopAndBottom" | "BehindText" | "InFrontOfText")
+                        )
+                    {
+                        return Err(invalid("unsupported table wrapping mode"));
+                    }
+                    patch[key] = value.clone();
+                }
+            }
+        }
+        let json = patch.to_string();
         let (section, paragraph, control) = address.indices();
         let selection = self.selection().clone();
         self.edit_explicit_ranges_transaction(revision, |core| {
@@ -387,7 +430,12 @@ fn table_properties(
 ) -> Result<NativeTableObjectProperties, NativeHostError> {
     let (section, paragraph, control) = address.indices();
     let json = core.get_table_properties_native(section, paragraph, control)?;
-    serde_json::from_str(&json).map_err(table_json_error)
+    let mut properties: NativeTableObjectProperties =
+        serde_json::from_str(&json).map_err(table_json_error)?;
+    properties.placement = Some(NativePicturePlacement::from_common(
+        &address.resolve(core)?.common,
+    ));
+    Ok(properties)
 }
 
 pub(super) fn can_edit_table(table: &Table) -> bool {

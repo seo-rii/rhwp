@@ -60,6 +60,7 @@ pub enum NativeSimpleShape {
     Rectangle,
     Ellipse,
     Line,
+    TextBox,
 }
 
 impl NativeSimpleShape {
@@ -68,6 +69,7 @@ impl NativeSimpleShape {
             Self::Rectangle => "rectangle",
             Self::Ellipse => "ellipse",
             Self::Line => "line",
+            Self::TextBox => "textbox",
         }
     }
 }
@@ -439,6 +441,13 @@ pub enum NativeEditCommand {
         width: Option<u32>,
         height: Option<u32>,
     },
+    UpdateShapeObject {
+        shape: NativePictureObjectAddress,
+        properties: serde_json::Map<String, serde_json::Value>,
+    },
+    EditShapeText {
+        shape: NativePictureObjectAddress,
+    },
     UpdatePictureObject {
         picture: NativePictureObjectAddress,
         width: Option<u32>,
@@ -591,6 +600,12 @@ impl NativeEditor {
             } => self.edit_table_grid(expected_revision, selection, all, action)?,
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
+            }
+            NativeEditCommand::UpdateShapeObject { shape, properties } => {
+                self.update_shape_object(expected_revision, shape, properties)?
+            }
+            NativeEditCommand::EditShapeText { shape } => {
+                self.edit_shape_text(expected_revision, shape)?
             }
             NativeEditCommand::UpdatePictureObject {
                 picture,

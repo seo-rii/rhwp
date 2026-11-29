@@ -365,6 +365,27 @@ def cell_insertion(library):
             original = query()
             assert original["address"] == address and original["canResize"], original
             assert (original["properties"]["width"], original["properties"]["height"]) == (300, 150)
+            # A read-only export returns the exact embedded PNG/JPEG in body or nested cells.
+            image_type, extension = ("image/png", "png") if image == PNG else ("image/jpeg", "jpg")
+            before_export = accepted("info")["info"]
+            original_file = accepted("exportPictureOriginal", address=address)
+            assert original_file["kind"] == "pictureOriginal" and original_file["target"] == target
+            assert (original_file["mimeType"], original_file["extension"]) == (image_type, extension)
+            assert worker.copy_buffer(original_file) == image
+            assert call("exportPictureOriginal", address=address, maxOutputBytes=1)["code"] == "limitExceeded"
+            assert call("exportPictureOriginal", target=previous, address=address)["code"] == "staleRevision"
+            assert accepted("info")["info"] == before_export
+            original_placement = original["properties"]["placement"]
+            assert original_placement is not None
+            update = {"command": "updatePictureObject", "picture": address,
+                      "placement": {**original_placement, "allowOverlap": not original_placement["allowOverlap"]},
+                      "captionText": "중첩 그림 설명"}
+            advance(accepted("executeCommand", command=update))
+            updated = query()
+            assert updated["properties"]["placement"] == update["placement"]
+            assert updated["properties"]["caption"] == {"exists": True, "text": "중첩 그림 설명"}
+            advance(accepted("undo"))
+            assert query() == original
             bounds = original["bounds"]
             hit = accepted("pictureObjectAt", page=page, x=bounds["x"] + bounds["width"] / 2,
                            y=bounds["y"] + bounds["height"] / 2)["picture"]
@@ -390,6 +411,10 @@ def cell_insertion(library):
             for file_format in ("hwp", "hwpx"):
                 reopened = worker.host.open_bytes(save(worker, target, file_format))
                 try:
+                    detail = worker.host.request(reopened, op="info")
+                    original_file = worker.host.request(reopened, op="exportPictureOriginal",
+                                                        expectedRevision=detail["revision"], address=address)
+                    assert worker.host.copy_buffer(original_file) == image
                     prepared = worker.host.request(reopened, op="prepareSave", format="hwpx")
                     inspect_cell_contents(worker.host.copy_buffer(prepared), nested, prefix, tail,
                                           image, (900, 450))
@@ -438,6 +463,8 @@ def cell_insertion(library):
                 accepted("beginEdit", selection=after)
                 protected = query()
                 assert protected["properties"]["locked"] and not protected["canResize"], protected
+                assert call("executeCommand", command=update)["code"] == "unsupported"
+                assert worker.copy_buffer(accepted("exportPictureOriginal", address=address)) == image
                 assert resize(width=1_200)["code"] == "unsupported"
                 if capabilities.get("deleteTableAndPictureObjects"):
                     assert call("executeCommand", command={

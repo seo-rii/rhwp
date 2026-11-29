@@ -550,28 +550,7 @@ impl DocumentCore {
             let had_caption = pic.caption.is_some();
             let caption_width_before = picture_caption_text_width(pic);
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
-            let caption_text = crate::document_core::helpers::json_str(props_json, "captionText");
-            if let Some(text) = caption_text.as_deref() {
-                let width = picture_caption_text_width(pic);
-                if let (Some(width), Some(caption)) = (width, pic.caption.as_mut()) {
-                    let (paragraph, start) =
-                        Self::picture_caption_edit_span(caption).ok_or_else(|| {
-                            HwpError::RenderError(
-                                "캡션의 번호와 서식을 보존하며 편집할 수 없습니다.".into(),
-                            )
-                        })?;
-                    let paragraph = &mut caption.paragraphs[paragraph];
-                    let count = paragraph.text.chars().count() - start;
-                    paragraph.replace_text_keeping_slots(start, count, text, None, true);
-                    super::super::text_editing::reflow_caption_to_width(
-                        caption,
-                        width,
-                        &caption_styles,
-                        dpi,
-                        hwp3_layout,
-                    );
-                }
-            }
+            Self::apply_picture_caption_text(pic, props_json, &caption_styles, dpi, hwp3_layout)?;
             reflow_picture_caption_if_width_changed(
                 pic,
                 caption_width_before,
@@ -736,6 +715,42 @@ impl DocumentCore {
             Ok("{\"ok\":true}".to_string())
         }
     }
+    pub(super) fn apply_picture_caption_text(
+        picture: &mut crate::model::image::Picture,
+        props_json: &str,
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+        dpi: f64,
+        hwp3_layout: bool,
+    ) -> Result<(), HwpError> {
+        let Some(text) = crate::document_core::helpers::json_str(props_json, "captionText") else {
+            return Ok(());
+        };
+        if let (Some(width), Some(caption)) = (
+            picture_caption_text_width(picture),
+            picture.caption.as_mut(),
+        ) {
+            let (index, start) = Self::picture_caption_edit_span(caption).ok_or_else(|| {
+                HwpError::RenderError("캡션의 번호와 서식을 보존하며 편집할 수 없습니다.".into())
+            })?;
+            let paragraph = &mut caption.paragraphs[index];
+            paragraph.replace_text_keeping_slots(
+                start,
+                paragraph.text.chars().count() - start,
+                &text,
+                None,
+                true,
+            );
+            super::super::text_editing::reflow_caption_to_width(
+                caption,
+                width,
+                styles,
+                dpi,
+                hwp3_layout,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn picture_caption_edit_span(
         caption: &crate::model::shape::Caption,
     ) -> Option<(usize, usize)> {

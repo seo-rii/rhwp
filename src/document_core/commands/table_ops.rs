@@ -3225,8 +3225,8 @@ impl DocumentCore {
         // HwpUnit은 u32 저장형이지만 위치 오프셋의 JSON 계약은 부호 있는 값이다.
         let vert_offset = common.vertical_offset as i32;
         let horz_offset = common.horizontal_offset as i32;
-        let restrict_in_page = (table.attr >> 13) & 0x01 != 0;
-        let allow_overlap = (table.attr >> 14) & 0x01 != 0;
+        let restrict_in_page = common.flow_with_text;
+        let allow_overlap = common.allow_overlap;
         let keep_with_anchor = common.prevent_page_break != 0;
 
         Ok(format!(
@@ -3467,6 +3467,12 @@ impl DocumentCore {
         if let Some(v) = json_bool(json, "keepWithAnchor") {
             let val: i32 = if v { 1 } else { 0 };
             table.common.prevent_page_break = val;
+            // Legacy headers can end after the instance ID and a short description.
+            // Insert the optional INT32 before that tail, preserving its original bytes.
+            let hold = common_obj_offsets::PREVENT_PAGE_BREAK;
+            if (hold.start..hold.end).contains(&table.raw_ctrl_data.len()) {
+                table.raw_ctrl_data.splice(hold.start..hold.start, val.to_le_bytes());
+            }
             patch_raw_ctrl_field(
                 &mut table.raw_ctrl_data,
                 common_obj_offsets::PREVENT_PAGE_BREAK,

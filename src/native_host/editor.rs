@@ -657,6 +657,21 @@ impl NativeEditor {
         // Resolve through the editable path to check every ancestor cell's
         // protection before any mutation, including a join through the range.
         let paragraph = core.native_editable_text_paragraph(start)?;
+        if first == last && core.native_is_shape_text(start) {
+            // Editing neighboring characters uses the existing slot-aware core.
+            // A range that would consume a semantic control must be addressed
+            // through the explicit object/field editing commands instead.
+            if start.scalar_offset != end.scalar_offset
+                && paragraph.control_text_positions().iter().any(|&pos| {
+                    pos >= start.scalar_offset as usize && pos <= end.scalar_offset as usize
+                })
+            {
+                return Err(NativeHostError::Unsupported(
+                    "shape text replacement crosses an embedded control".into(),
+                ));
+            }
+            return Ok(());
+        }
         if first == last {
             if !paragraph.controls.is_empty() {
                 return Err(NativeHostError::Unsupported(

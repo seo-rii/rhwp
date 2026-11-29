@@ -18,7 +18,9 @@ use rhwp_core::native_host::commands::{
 };
 use rhwp_core::native_host::editor::ime_edit::{NativeImeEdit, NativeImeEditContext};
 use rhwp_core::native_host::editor::{NativeCompositionFocusLoss, NativeEditOutcome, NativeEditor};
-use rhwp_core::native_host::picture_object::{MAX_PICTURE_BYTES, MAX_PICTURE_SIZE};
+use rhwp_core::native_host::picture_object::{
+    NativePictureObjectAddress, NativePictureOriginal, MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
+};
 use rhwp_core::native_host::presentation::{NativePresentationId, NativePresentationStamp};
 use rhwp_core::native_host::runtime::{
     NativeRequestId, NativeRuntime, NativeRuntimeCommand, NativeRuntimeConfig, NativeRuntimeOutput,
@@ -213,6 +215,15 @@ enum Request {
         expected_revision: u64,
         page: Option<u32>,
         section: Option<u32>,
+    },
+    ShapeObject {
+        expected_revision: u64,
+        address: NativePictureObjectAddress,
+    },
+    ExportPictureOriginal {
+        expected_revision: u64,
+        address: NativePictureObjectAddress,
+        max_output_bytes: Option<usize>,
     },
     TableObject {
         expected_revision: u64,
@@ -800,6 +811,14 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::Edited(outcome) => {
                 json!({"ok":true,"kind":"edited","outcome":outcome})
             }
+            NativeRuntimeOutput::ShapeObject { target, shape } => {
+                json!({"ok":true,"kind":"shapeObject","target":target,"shape":shape})
+            }
+            NativeRuntimeOutput::PictureOriginal { target, original } => {
+                let mut value = picture_original_result(host, original)?;
+                value["target"] = json!(target);
+                value
+            }
             NativeRuntimeOutput::ExportedDocumentMarkup {
                 target,
                 format,
@@ -943,6 +962,17 @@ fn retain_buffer(host: &mut Host, bytes: Vec<u8>) -> Result<u64, NativeHostError
     Ok(id)
 }
 
+fn picture_original_result(
+    host: &mut Host,
+    original: NativePictureOriginal,
+) -> Result<Value, NativeHostError> {
+    let byte_length = original.bytes.len();
+    let buffer = retain_buffer(host, original.bytes.into_vec())?;
+    Ok(
+        json!({"ok":true,"kind":"pictureOriginal","buffer":buffer,"byteLength":byte_length,"mimeType":original.mime_type,"extension":original.extension}),
+    )
+}
+
 fn frame_result(
     host: &mut Host,
     frame: rhwp_core::native_host::NativeFrame,
@@ -1001,6 +1031,9 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["documentPdfExport"] = cfg!(feature = "native-skia").into();
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
+        capabilities["shapeObjectProperties"] = true.into();
+        capabilities["shapeTextEditing"] = true.into();
+        capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
         capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
@@ -1121,6 +1154,18 @@ pub unsafe extern "C" fn rhwp_session_request(
                 Request::PageSetup { expected_revision, page, section } => {
                     let page_setup = session.page_setup(expected_revision, page, section)?;
                     Ok(json!({"ok":true,"kind":"pageSetup","revision":expected_revision,"pageSetup":page_setup}))
+                },
+                Request::ShapeObject {expected_revision,address} => {
+                    let shape = session.shape_object(expected_revision,&address)?;
+                    Ok(json!({"ok":true,"kind":"shapeObject","revision":expected_revision,"shape":shape}))
+                },
+                Request::ExportPictureOriginal {expected_revision,address,max_output_bytes} => {
+                    let limit = max_output_bytes.unwrap_or(MAX_BUFFER_BYTES);
+                    if !(1..=MAX_BUFFER_BYTES).contains(&limit) { return Err(NativeHostError::InvalidArgument("invalid original image byte limit".into())); }
+                    let original = session.picture_original(expected_revision,&address,limit,|_|true)?;
+                    let mut value = picture_original_result(&mut host,original)?;
+                    value["revision"] = json!(expected_revision);
+                    Ok(value)
                 },
                 Request::TableObject {expected_revision, position, page}=>{
                     let table=session.table_object(expected_revision,&position,page)?;
