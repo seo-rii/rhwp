@@ -1,0 +1,81 @@
+using System.Text.Json;
+
+namespace Rhwp.WinUI;
+
+internal static partial class LocalAgentDocumentTools
+{
+    private static object ReadIndex(int min, int max = int.MaxValue) => new { type = "integer", minimum = min, maximum = max };
+
+    static partial void AddReadTools(List<LocalAgentMcpTool> tools)
+    {
+        var index = ReadIndex(0);
+        var from = new { from = index };
+        Add("get_document_info", "Get the page count, body boundaries and paragraph count of each section of the open document.", new { }, []);
+        Add("get_outline", "Read numbered outline headings with their text and page. Continue at nextFrom.", from, []);
+        Add("list_fields", "Read form field IDs, names, types, guides and current values. Continue at nextFrom.", from, []);
+        Add("list_charts", "Read charts, series, category labels and values. Chart and series numbers start at 1.", from, []);
+        Add("read_page_text", "Read a rendered page including table cells. The page number starts at 1. Continue with nextOffset.", new { page = ReadIndex(1), offset = index }, ["page"]);
+        Add("read_paragraphs", "Read body paragraphs in document order. Indexes and offsets are zero-based Unicode scalars. Continue with nextFrom and nextOffset.",
+            new { section = index, from = index, count = ReadIndex(1, 50), offset = index }, ["section", "from", "count"]);
+        Add("get_selection", "Read the text and range selected when the user sent the message.", new { }, []);
+        Add("search_text", "Search the open document for text, including table cells. Returns addressed ranges with zero-based Unicode scalar offsets.",
+            new { query = new { type = "string", minLength = 1, maxLength = 256 }, caseSensitive = new { type = "boolean" }, maxResults = ReadIndex(1, 50) }, ["query"]);
+
+        void Add(string name, string description, object properties, string[] required)
+        {
+            string[] allowed = JsonSerializer.SerializeToElement(properties).EnumerateObject().Select(p => p.Name).ToArray();
+            tools.Add(new(name, description, new { type = "object", properties, required, additionalProperties = false },
+                context => context.Source is not null, Read: async (worker, page, context, args, token) =>
+                {
+                    if (args.EnumerateObject().Any(p => !allowed.Contains(p.Name)) || required.Any(k => !args.TryGetProperty(k, out _)))
+                        throw new InvalidDataException("문서 읽기 도구의 인수가 올바르지 않습니다.");
+                    int Number(string key, int fallback, int min = 0, int max = int.MaxValue)
+                    {
+                        if (!args.TryGetProperty(key, out var v)) return fallback;
+                        if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out int value) || value < min || value > max)
+                            throw new InvalidDataException($"{key} 값이 범위를 벗어났습니다.");
+                        return value;
+                    }
+                    if (name == "get_selection")
+                    {
+                        return new { selected = context.Scope == "selection", text = context.Scope == "selection" ? context.Text : "",
+                            range = context.SelectedRange, truncated = context.Scope == "selection" && context.Truncated };
+                    }
+                    if (name == "search_text")
+                    {
+                        var query = args.GetProperty("query");
+                        if (query.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(query.GetString())) throw new InvalidDataException("검색어가 필요합니다.");
+                        bool sensitive = args.TryGetProperty("caseSensitive", out var flag) && flag.ValueKind switch
+                        {
+                            JsonValueKind.True => true, JsonValueKind.False => false, _ => throw new InvalidDataException("caseSensitive는 boolean입니다.")
+                        };
+                        var result = await worker.SearchAsync(page.Target, query.GetString()!, sensitive, token, Number("maxResults", 50, 1, 50));
+                        return new { hits = result.Matches, truncated = result.Truncated, omittedContent = result.OmittedContent };
+                    }
+                    object request = name switch
+                    {
+                        "get_document_info" => new { kind = "info" },
+                        "get_outline" => new { kind = "outline", from = Number("from", 0) },
+                        "list_fields" => new { kind = "fields", from = Number("from", 0) },
+                        "list_charts" => new { kind = "charts", from = Number("from", 0) },
+                        "read_page_text" => new { kind = "page", page = Number("page", 1, 1), offset = Number("offset", 0) },
+                        "read_paragraphs" => new { kind = "paragraphs", section = Number("section", 0), from = Number("from", 0),
+                            count = Number("count", 1, 1, 50), offset = Number("offset", 0) },
+                        _ => throw new InvalidOperationException(),
+                    };
+                    return await worker.AgentInspectAsync(page.Target, request, token);
+                }));
+        }
+    }
+}
+
+internal sealed partial class NativeWorkerDispatcher
+{
+    internal Task<JsonElement> AgentInspectAsync(DocumentTarget expected, object query, CancellationToken cancellation) =>
+        Dispatch(token =>
+        {
+            var response = Submit(EnsureWorker(), new { op = "agentInspect", target = expected, query }, token);
+            RequireSearchTarget(response, "agentInspection", expected);
+            return response.GetProperty("data").Clone();
+        }, cancellation);
+}
