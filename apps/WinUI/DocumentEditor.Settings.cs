@@ -70,7 +70,16 @@ public sealed partial class DocumentEditor
                 IsChecked = preferences.OpenDocumentsInTabs,
             };
             AutomationProperties.SetAutomationId(openDocumentsInTabs, "OpenDocumentsInTabs");
-            var general = new StackPanel { Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs } };
+            var tabPlacement = new ComboBox
+            {
+                Header = "문서 탭 위치", HorizontalAlignment = HorizontalAlignment.Stretch,
+                Items = { "상단 메뉴 옆", "상단 메뉴 아래" }, SelectedIndex = (int)preferences.TabPlacement,
+            };
+            AutomationProperties.SetAutomationId(tabPlacement, "DocumentTabPlacement");
+            var general = new StackPanel
+            {
+                Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs, tabPlacement },
+            };
 
             var showRecent = new CheckBox { Content = "최근에 사용한 글꼴 보이기", IsChecked = preferences.ShowRecentFonts };
             AutomationProperties.SetAutomationId(showRecent, "ShowRecentFonts");
@@ -116,7 +125,7 @@ public sealed partial class DocumentEditor
             bool CaptureSettings()
             {
                 if (theme.SelectedIndex < 0 || provider.SelectedIndex < 0 || objectProperties.SelectedIndex < 0 ||
-                    recentCount.SelectedItem is not int count)
+                    tabPlacement.SelectedIndex < 0 || recentCount.SelectedItem is not int count)
                     return false;
                 proposed = preferences with
                 {
@@ -124,6 +133,7 @@ public sealed partial class DocumentEditor
                     DefaultAgent = (LocalAgentProvider)provider.SelectedIndex,
                     ObjectProperties = (ObjectPropertiesPresentation)objectProperties.SelectedIndex,
                     OpenDocumentsInTabs = openDocumentsInTabs.IsChecked == true,
+                    TabPlacement = (DocumentTabPlacement)tabPlacement.SelectedIndex,
                     ShowRecentFonts = showRecent.IsChecked == true,
                     RecentFontCount = count,
                     FontSets = fontSets.ToArray(),

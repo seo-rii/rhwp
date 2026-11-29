@@ -6,6 +6,7 @@ namespace Rhwp.WinUI;
 
 internal enum EditorTheme { System, Light, Dark }
 internal enum ObjectPropertiesPresentation { Side, Window }
+internal enum DocumentTabPlacement { BesideMenu, BelowMenu }
 
 internal sealed record EditorFontSet(string Name, string[] Families)
 {
@@ -39,6 +40,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
 
     public ObjectPropertiesPresentation ObjectProperties { get; init; } = ObjectPropertiesPresentation.Side;
     public bool OpenDocumentsInTabs { get; init; } = true;
+    public DocumentTabPlacement TabPlacement { get; init; } = DocumentTabPlacement.BesideMenu;
     public bool ShowRecentFonts { get; init; } = true;
     public int RecentFontCount { get; init; } = 3;
     public string[] RecentFonts { get; init; } = [];
@@ -66,6 +68,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
                 Theme = Enum.IsDefined(saved.Theme) ? saved.Theme : Default.Theme,
                 DefaultAgent = Enum.IsDefined(saved.DefaultAgent) ? saved.DefaultAgent : Default.DefaultAgent,
                 ObjectProperties = Enum.IsDefined(saved.ObjectProperties) ? saved.ObjectProperties : Default.ObjectProperties,
+                TabPlacement = Enum.IsDefined(saved.TabPlacement) ? saved.TabPlacement : Default.TabPlacement,
                 RecentFontCount = Math.Clamp(saved.RecentFontCount, 1, MaxRecentFonts),
                 RecentFonts = (saved.RecentFonts ?? []).Where(name => !string.IsNullOrWhiteSpace(name))
                     .Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxRecentFonts).ToArray(),

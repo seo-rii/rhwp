@@ -66,6 +66,7 @@ public sealed partial class DocumentEditor : UserControl
     internal void DetachFromWindow()
     {
         SetWindowActivation(false);
+        viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         owner = null;
     }
 
@@ -89,11 +90,34 @@ public sealed partial class DocumentEditor : UserControl
     internal void SuspendView()
     {
         suspendedView ??= (PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
-        viewLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        foreach (var accelerator in Root.KeyboardAccelerators)
+            accelerator.IsEnabled = false;
         SetWindowActivation(false);
         renderRequest?.Cancel();
         renderTimer.Stop();
         UpdateAutomationDocument(null);
+    }
+
+    internal void ResumeView(bool restoreFocus)
+    {
+        if (suspendedView is not { } view || Visibility != Visibility.Visible ||
+            !Root.IsLoaded || Root.XamlRoot != owner?.Content.XamlRoot)
+            return;
+
+        // A switch within one window keeps the page visuals and scroll offsets in place.
+        // Moving the editor to a different XamlRoot may require restoring the viewport.
+        PageScroll.UpdateLayout();
+        if (Math.Abs(PageScroll.HorizontalOffset - view.Left) > 0.5 ||
+            Math.Abs(PageScroll.VerticalOffset - view.Top) > 0.5)
+            PageScroll.ChangeView(view.Left, view.Top, null, true);
+        suspendedView = null;
+        foreach (var accelerator in Root.KeyboardAccelerators)
+            accelerator.IsEnabled = true;
+        if (restoreFocus)
+            RestorePageEditFocus();
+        UpdateAutomationDocument(page);
+        _ = RefreshRecentDocumentsAsync();
+        QueueRender();
     }
 
     internal void ReportTabTransferFailure() => StatusText.Text = "문서 탭을 다른 창으로 옮길 수 없습니다.";
@@ -395,13 +419,13 @@ public sealed partial class DocumentEditor : UserControl
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
-        _ = RefreshRecentDocumentsAsync();
         observedXamlRoot = Root.XamlRoot;
         if (observedXamlRoot is { } root)
             root.Changed += OnXamlRootChanged;
         if (!capabilitiesStarted)
         {
             capabilitiesStarted = true;
+            _ = RefreshRecentDocumentsAsync();
             _ = LoadTitleBarLogoAsync();
             _ = LoadDocumentExportCapabilitiesAsync();
             _ = LoadInsertCapabilitiesAsync();
@@ -409,14 +433,7 @@ public sealed partial class DocumentEditor : UserControl
             _ = LoadPageSetupCapabilityAsync();
             _ = LoadHeaderFooterCapabilityAsync();
         }
-        if (suspendedView is { } view)
-        {
-            suspendedView = null;
-            PageScroll.UpdateLayout();
-            PageScroll.ChangeView(view.Left, view.Top, null, true);
-            RestorePageEditFocus();
-            UpdateAutomationDocument(page);
-        }
+        ResumeView(restoreFocus: true);
         QueueRender();
         viewLoaded.TrySetResult();
         owner?.UpdateTabDragAvailability();
