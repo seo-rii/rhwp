@@ -157,6 +157,9 @@ internal sealed partial class NativeWorkerDispatcher
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
+        ShapePropertiesAvailable = HasCapability(capabilities, "shapeObjectProperties");
+        ShapeTextAvailable = HasCapability(capabilities, "shapeTextEditing");
+        OriginalPictureAvailable = HasCapability(capabilities, "exportPictureOriginal");
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 

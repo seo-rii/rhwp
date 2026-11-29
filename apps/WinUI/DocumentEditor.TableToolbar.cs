@@ -135,7 +135,7 @@ public sealed partial class DocumentEditor
             context = new(table.Page, new(table.Position, table.Position), false, null, selected);
         }
         else if (directEditing && editorInfo is { Editing: true, Selection.Focus: { CellPath.Length: > 0 } focus } info &&
-            info.Target == current.Target && info.FontGeneration == current.FontGeneration)
+            !InShapeParagraph(focus) && info.Target == current.Target && info.FontGeneration == current.FontGeneration)
         {
             if (directGeometry?.Caret is { } caret && caret.Page < current.PageCount)
                 current = current with { Page = caret.Page };

@@ -7,6 +7,12 @@ if (args is ["--blank-tab-contract-only"])
     return;
 }
 
+if (args is ["--drawing-interaction-contract-only"])
+{
+    DrawingInteractionSmoke.Run();
+    return;
+}
+
 if (args is ["--pinch-zoom-contract-only"])
 {
     PinchZoomSmoke.Run();
@@ -42,6 +48,7 @@ if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
 PinchZoomSmoke.Run();
+DrawingInteractionSmoke.Run();
 
 var dispatcher = new NativeWorkerDispatcher();
 try

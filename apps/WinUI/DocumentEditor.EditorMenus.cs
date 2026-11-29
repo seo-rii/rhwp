@@ -13,7 +13,8 @@ public sealed partial class DocumentEditor
     {
         bool objectSelected = selectedPicture is { } picture && IsCurrentPicture(picture) ||
             selectedTable is { } table && IsSelectedTable(table.Context) && IsCurrentTablePage(table.Context.Page);
-        FormatObjectPropertiesMenuItem.IsEnabled = InsertObjectPropertiesMenuItem.IsEnabled = available && objectSelected;
+        FormatObjectPropertiesMenuItem.IsEnabled = InsertObjectPropertiesMenuItem.IsEnabled = available && (objectSelected ||
+            (worker.ShapePropertiesAvailable && selectedShape is { } shape && IsCurrentShape(shape)));
         DeleteObjectMenuItem.IsEnabled = available && (objectSelected ||
             selectedTableCells is { Phase: CellSelectionPhase.WholeTable } cells && IsCurrentTablePage(cells.Sheet));
         SymbolMenuItem.IsEnabled = available && directEditing && editorInfo?.Selection is not null;
@@ -47,7 +48,9 @@ public sealed partial class DocumentEditor
         if (!DocumentActionsAvailable)
             return;
 
-        if (selectedPicture is { } picture)
+        if (selectedShape is { } shape)
+            await ShowShapePropertiesAsync(shape);
+        else if (selectedPicture is { } picture)
             await ShowPicturePropertiesAsync(picture);
         else if (selectedTable is { } table)
             await ShowTableObjectDialogAsync(table.Context, resize: false);

@@ -1,0 +1,53 @@
+using System.Text.Json;
+using Rhwp.WinUI;
+
+internal static class DrawingInteractionSmoke
+{
+    internal static void Run()
+    {
+        var root = new NativeDrawingShapeAddress(1, 5, 3);
+        var cell = new CellPathEntry(4, 2, 0);
+        var nested = new NativeDrawingShapeAddress(1, 5, 3, [cell]);
+        var first = new CellPathEntry(3, 0, 0);
+        var last = new CellPathEntry(3, 0, 4);
+        Assert(root.OwnsText(new(1, 5, 12, [first])) && nested.OwnsText(new(1, 5, 0, [cell, last])),
+            "existing shape text is editable in every paragraph");
+        var innerTable = new TextPosition(1, 5, 0, [cell, first, new(2, 1, 0)]);
+        Assert(nested.IsTextBoxParagraph(new(1, 5, 0, [cell, last])) && nested.OwnsText(innerTable) &&
+            !nested.IsTextBoxParagraph(innerTable), "table keyboard commands belong only to the nested table");
+        Assert(!root.OwnsText(new(1, 5, 0, [])) && !root.OwnsText(new(1, 6, 0, [first])),
+            "nearby body text is not an interior hit");
+        Assert(!nested.OwnsText(new(1, 5, 0, [cell])) &&
+            !nested.OwnsText(new(1, 5, 0, [cell with { Cell = 1 }, first])),
+            "editing a nested shape cannot target the surrounding or adjacent cell");
+        Assert(nested.Matches(nested with { CellPath = [cell] }) && !root.Matches(nested),
+            "selection identity includes the complete stable address");
+        var json = JsonSerializer.Serialize(root, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert(!json.Contains("cellPath"), "the root address keeps its optional path omitted");
+
+        var rect = new NativeDrawingShapeObject(root, new(10, 20, 100, 60), "rectangle");
+        Assert(rect.IsInsideTextArea(28, 40, 4) && !rect.IsInsideTextArea(12, 40, 4),
+            "interior edits and outline selections have separate hit zones");
+        var ellipse = rect with { ShapeType = "ellipse" };
+        Assert(ellipse.IsInsideTextArea(60, 50, 4) && !ellipse.IsInsideTextArea(16, 26, 4),
+            "the corners of an ellipse bounding box remain object hits");
+        Assert(!(rect with { Bounds = new(10, 20, 100, 1) }).IsInsideTextArea(60, 20.5, 4),
+            "a horizontal line cannot become a text-area click");
+
+        Assert(OriginalPicture.FileExtension("jpeg") == ".jpeg" && OriginalPicture.FileExtension("wmf") == ".wmf",
+            "original raster and vector extensions are retained");
+        foreach (string extension in new[] { "", "..", "a/b", "png:stream" })
+        {
+            try { OriginalPicture.FileExtension(extension); }
+            catch (InvalidDataException) { continue; }
+            throw new InvalidOperationException("An invalid picture extension was accepted.");
+        }
+        Console.WriteLine("Drawing selection, text ownership and original-picture format passed.");
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+}
