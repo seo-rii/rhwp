@@ -138,16 +138,48 @@ function Visible($w,[string]$automationId) {
         [System.Windows.Automation.PropertyCondition]::new($ae::IsOffscreenProperty,$false))
     $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$q)
 }
+function Editor-Windows {
+    $app.Refresh()
+    if ($app.HasExited) {throw "The editor exited with code $($app.ExitCode) while locating an automation control."}
+    $owned=[System.Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,[int]$app.Id)
+    $ae::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,$owned)
+}
+function Editor-Control([string]$id,[switch]$DocumentWindow,[switch]$IncludeOffscreen) {
+    foreach ($window in (Editor-Windows)) {
+        try {
+            if ($window.Current.IsOffscreen) {continue}
+            $control=if ($IncludeOffscreen) {Find-RhwpId $window $id} else {Visible $window $id}
+            if (!$control -or $control.Current.ProcessId -ne $app.Id -or !$control.Current.IsEnabled) {continue}
+            if ($DocumentWindow -and @(Read-RhwpParagraphs $window).Count -eq 0) {continue}
+            return [pscustomobject]@{window=$window;control=$control}
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+}
 function Invoke-Control($control) {
+    if (!$control -or $control.Current.ProcessId -ne $app.Id -or !$control.Current.IsEnabled) {throw 'The target editor control is unavailable.'}
     $pattern=$null
     if ($control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {$pattern.Invoke();return}
-    if (!$control.Current.IsEnabled -or ![RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {throw 'Expected foreground editor control is unavailable.'}
-    $r=$control.Current.BoundingRectangle
-    [RhwpAcceptanceInput]::Click([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2),$app.Id)
+    throw "The editor control $($control.Current.AutomationId) does not expose InvokePattern."
+}
+function Settings-Window {
+    # Prefer the separately owned PropertyWindow when the WinUI provider also
+    # exposes its subtree below the document window.
+    $windows=@(Editor-Windows) | Sort-Object { [int]($_.Current.NativeWindowHandle -eq $report.settingsAutomation.documentWindow) }
+    foreach ($window in $windows) {
+        try {
+            if ($window.Current.IsOffscreen -or !(Visible $window 'PropertyClose')) {continue}
+            foreach ($id in @('ExplorerPreviewEnabled','OpenDocumentsInTabs','SettingsFilesTab','SettingsGeneralTab')) {
+                $marker=Find-RhwpId $window $id
+                if ($marker -and $marker.Current.ProcessId -eq $app.Id) {return $window}
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
 }
 function Get-Toggle {
-    $t=Visible $dialog 'ExplorerPreviewEnabled'
-    if ($t -and $t.Current.IsEnabled) {return $t.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)}
+    $t=Find-RhwpId $dialog 'ExplorerPreviewEnabled'
+    if ($t -and $t.Current.ProcessId -eq $app.Id -and $t.Current.IsEnabled) {
+        return $t.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    }
 }
 function Set-Preview([bool]$on) {
     $pattern=Wait-For 'enabled Explorer preview setting' {Get-Toggle}
@@ -381,32 +413,51 @@ try {
     $app=Start-RhwpProbe $exe $files['.hwpx']
     if ($ObserveContext) {$null=& $ObserveContext 'appStarted' $app.Id}
     $report.appIntegrity=[RhwpExplorerPreviewProbe]::IntegrityLevel($app.Id)
-    $w=Wait-RhwpState $app 'File menu after opening the fixture' {param($v) (Visible $v 'FileMenu') -and @(Read-RhwpParagraphs $v).Count -gt 0} 20
-    Set-RhwpForeground $app
-    $menu=Visible $w 'FileMenu'
+    $report.settingsAutomation=[ordered]@{pid=$app.Id; step='find FileMenu'}
+    $file=Wait-For 'FileMenu in the owned document window' {Editor-Control 'FileMenu' -DocumentWindow} 20
+    $menu=$file.control
+    $report.settingsAutomation.documentWindow=$file.window.Current.NativeWindowHandle
+    $report.settingsAutomation.step='expand FileMenu'
     $expand=$null
-    if ($menu.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$expand)) {$expand.Expand()} else {Invoke-Control $menu}
-    $w=Wait-RhwpState $app 'settings menu item' {param($v) Visible $v 'EditorSettings'} 12
-    Invoke-Control (Visible $w 'EditorSettings')
-    $dialog=Wait-For 'owned settings window with file options' {
-        $handle=[RhwpAcceptanceInput]::GetForegroundWindow()
-        if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
-            $root=$ae::FromHandle($handle)
-            if ((Visible $root 'SettingsFilesTab') -or (Visible $root 'OpenDocumentsInTabs')) {return $root}
+    if ($menu.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$expand)) {
+        if ($expand.Current.ExpandCollapseState.ToString() -ne 'Expanded') {$expand.Expand()}
+        $report.settingsAutomation.menuPattern='ExpandCollapse'
+    } else {
+        Invoke-Control $menu
+        $report.settingsAutomation.menuPattern='Invoke'
+    }
+    $report.settingsAutomation.step='invoke EditorSettings'
+    $entry=Wait-For 'EditorSettings in the owned document or menu flyout' {
+        $visible=Editor-Control 'EditorSettings'
+        if ($visible) {return $visible}
+        Editor-Control 'EditorSettings' -IncludeOffscreen
+    }
+    $report.settingsAutomation.menuWindow=$entry.window.Current.NativeWindowHandle
+    Invoke-Control $entry.control
+    $report.settingsAutomation.step='find settings window'
+    $dialog=Wait-For 'owned settings window with exact settings control IDs' {Settings-Window}
+    $report.settingsAutomation.settingsWindow=$dialog.Current.NativeWindowHandle
+    $report.settingsAutomation.step='find ExplorerPreviewEnabled'
+    if (!(Visible $dialog 'ExplorerPreviewEnabled')) {
+        $tab=Find-RhwpId $dialog 'SettingsFilesTab'
+        $select=$null
+        if (!$tab -or !$tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$select)) {
+            # Some Pivot providers expose the header as a separate selectable peer.
+            $q=[System.Windows.Automation.AndCondition]::new(
+                [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,'파일'),
+                [System.Windows.Automation.PropertyCondition]::new($ae::IsSelectionItemPatternAvailableProperty,$true))
+            $tab=$dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$q)
+            if ($tab) {$select=$tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)}
         }
+        if (!$select -or $tab.Current.ProcessId -ne $app.Id -or !$tab.Current.IsEnabled) {throw 'The owned file preferences tab has no selectable automation peer.'}
+        if (!$select.Current.IsSelected) {$select.Select()}
+        $report.settingsAutomation.fileTab='SelectionItem'
+    } else {
+        $report.settingsAutomation.fileTab='preview control already visible'
     }
-    $tab=Visible $dialog 'SettingsFilesTab'
-    if (!$tab) {
-        $q=[System.Windows.Automation.AndCondition]::new(
-            [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,'파일'),
-            [System.Windows.Automation.PropertyCondition]::new($ae::IsSelectionItemPatternAvailableProperty,$true))
-        $tab=$dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$q)
-    }
-    if (!$tab) {throw 'The file preferences tab was not available.'}
-    $select=$null
-    if ($tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$select)) {$select.Select()} else {Invoke-Control $tab}
     $initial=Wait-For 'ExplorerPreviewEnabled' {Get-Toggle}
     if ($initial.Current.ToggleState.ToString() -ne 'Off') {throw 'A clean profile did not start with opt-in disabled.'}
+    $report.settingsAutomation.step='observed default toggle'
     $report.defaultOff=$true
     $report.stage='enable, resolve both associations and verify registered image'
     Set-Preview $true
@@ -463,6 +514,16 @@ try {
     $report.cause=$_.Exception.GetBaseException().Message
     $report.hresult='0x{0:X8}' -f $_.Exception.GetBaseException().HResult
     if ($report.fixtures) {try {$report.failureAssociations=Association-Evidence} catch {$report.failureAssociationError=$_.Exception.Message}}
+    if ($app -and !$app.HasExited) {
+        try {
+            $report.ownedEditorWindows=@(foreach ($window in (Editor-Windows)) {
+                $ids=@(foreach ($id in @('FileMenu','EditorSettings','PropertyClose','SettingsFilesTab','OpenDocumentsInTabs','ExplorerPreviewEnabled')) {
+                    if (Find-RhwpId $window $id) {$id}
+                })
+                [ordered]@{hwnd=$window.Current.NativeWindowHandle; offscreen=$window.Current.IsOffscreen; automationIds=$ids}
+            })
+        } catch {$report.editorWindowInspectionError=$_.Exception.Message}
+    }
     if ($dialog) {try {$report.settingStatus=(Visible $dialog 'ExplorerPreviewStatus').Current.Name} catch {}}
     throw
 } finally {
