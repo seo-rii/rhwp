@@ -217,7 +217,7 @@ function Test-PdfExport([int]$expectedPages) {
         Set-RhwpForeground $app $hwnd
         $picker=Open-PdfPicker
         $receipt.cancelPicker=[ordered]@{dialog=[RhwpFileExportPicker]::Describe($picker.Handle); command='WM_COMMAND IDCANCEL'}
-        [RhwpFileExportPicker]::CancelOwnedSaveDialog($hwnd,$app.Id,$picker.Handle,$picker.Dialog.Current.ProcessId)
+        [RhwpFileExportPicker]::CancelOwnedFileDialog($hwnd,$app.Id,$picker.Handle,$picker.Dialog.Current.ProcessId)
         $null=Wait-Status 'Save dialog closed, editor re-enabled and PDF cancellation idle' {param($s)
             -not [RhwpFileExportPicker]::IsWindow($picker.Handle) -and
                 [RhwpFileExportPicker]::IsWindowEnabled($hwnd) -and $app.MainWindowHandle -eq $hwnd -and
