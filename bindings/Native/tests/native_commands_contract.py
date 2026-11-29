@@ -1099,12 +1099,12 @@ def addressed_table_edits(library):
         def undo():
             target['revision'] = call(op='undo', target=target)['outcome']['revision']
 
-        def section():
+        def section(name='Contents/section0.xml'):
             out = call(op='prepareSave', target=target, format='hwpx')
             data = worker.copy_buffer(out)
             call(op='cancelSave', documentId=target['documentId'], token=out['token'])
             with ZipFile(BytesIO(data)) as archive:
-                return ET.fromstring(archive.read('Contents/section0.xml'))
+                return ET.fromstring(archive.read(name))
 
         def cells():
             return section().findall('.//{*}tbl/{*}tr/{*}tc')
@@ -1149,7 +1149,16 @@ def addressed_table_edits(library):
         line = dict(type=3, width=7, color='#3366ff')
         at(kind='format', scope='row', properties={side:line for side in ['borderTop','borderLeft','borderRight','borderBottom']})
         ids = [c.get('borderFillIDRef') for c in cells()]
-        assert ids[0] == ids[1] and ids[0] != ids[2] and len(set(ids[2:])) == 1, ids
+        styles = {border.get('id'): border for border in section('Contents/header.xml').findall('.//{*}borderFill')}
+        requested = {'type': 'DASH', 'width': '0.5 mm', 'color': '#3366FF'}  # HWPX spelling of HWP5 style 3.
+        for index, style in enumerate(ids):
+            for side in ['leftBorder','rightBorder','topBorder','bottomBorder']:
+                attrs = styles[style].find('{*}' + side).attrib
+                # The next row shares the edited row's bottom edge.
+                if index < 2 or (index < 4 and side == 'topBorder'):
+                    assert attrs == requested, (index, side, attrs)
+                else:
+                    assert attrs == {'type':'SOLID','width':'0.12 mm','color':'#000000'}, (index, side, attrs)
         undo()
         at(kind='merge', direction='right', span=2)
         assert len(cells()) == 5 and cells()[0].find('{*}cellSpan').get('colSpan') == '2'
