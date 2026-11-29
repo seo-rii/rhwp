@@ -19,6 +19,9 @@ const MAX_REPORT: usize = 128 * 1024;
 )]
 pub enum NativeAgentQuery {
     Info,
+    TextLeaf {
+        position: crate::document_core::native_interaction::NativeTextPosition,
+    },
     TableCell {
         position: crate::document_core::native_interaction::NativeTextPosition,
         row: u16,
@@ -93,6 +96,25 @@ impl NativeDocumentSession {
         let core = &self.core;
         let sections = &core.document().sections;
         let data = match query {
+            NativeAgentQuery::TextLeaf { position } => {
+                let paragraph = core.native_text_paragraph(&position)?;
+                if paragraph.text.encode_utf16().count() > 32_768 {
+                    return Err(NativeHostError::LimitExceeded(
+                        "paragraph exceeds the agent target text limit".into(),
+                    ));
+                }
+                let length = paragraph.text.chars().count();
+                let mut start = position.clone();
+                start.scalar_offset = 0;
+                let mut end = position;
+                end.scalar_offset = length as u32;
+                let selection = NativeTextSelection {
+                    anchor: start,
+                    focus: end,
+                };
+                let editable = NativeEditor::check_editable_text_span(core, &selection).is_ok();
+                json!({"text":paragraph.text,"length":length,"editable":editable})
+            }
             NativeAgentQuery::Info => {
                 let mut body = sections
                     .iter()
