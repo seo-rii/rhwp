@@ -110,7 +110,7 @@ try {
         @{name='typing-paint';args=@('--typing-paint-contract-only')},
         @{name='local-agent';args=@('--local-agent-contract-only')},
         @{name='local-agent-page';args=@('--local-agent-page-worker',$form)},
-        @{name='local-agent-objects';args=@('--local-agent-objects-contract-only')},
+        @{name='local-agent-objects';args=@('--local-agent-objects-contract-only',(Join-Path $repo 'samples/chart/세로막대형/묶은세로막대형.hwpx'))},
         @{name='local-agent-formatting';args=@('--local-agent-formatting-contract-only')},
         @{name='local-agent-tables';args=@('--local-agent-table-worker',$form)},
         @{name='pinch-zoom';args=@('--pinch-zoom-contract-only')}
