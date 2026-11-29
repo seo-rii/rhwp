@@ -146,7 +146,24 @@ public sealed partial class DocumentEditor
                         (context.Scope == "page" ? context.PageNumber != current.Page + 1 : chatSelection?.Matches(editorInfo) != true) ||
                         context.RangeFor(change) is not { } range)
                         throw new InvalidOperationException(StaleChatProposal);
-                    EditResult edit = await operation.ApplyAsync(worker, current, context, range, CancellationToken.None);
+                    if (operation is LocalAgentNewTab document)
+                    {
+                        await OpenAgentDocumentTabAsync(document.Body);
+                        review.Finish(entry, LocalAgentEditStatus.Applied, LocalAgentContext.NoDocument);
+                        return;
+                    }
+                    EditResult edit;
+                    if (operation is LocalAgentPictureChoice picture)
+                    {
+                        EditResult? inserted = await ChooseAgentPictureAsync(review, context, current, range, picture);
+                        if (inserted is null)
+                        {
+                            review.Finish(entry, LocalAgentEditStatus.Rejected, context);
+                            return;
+                        }
+                        edit = inserted;
+                    }
+                    else edit = await operation.ApplyAsync(worker, current, context, range, CancellationToken.None);
                     written = true;
                     directEditing = true;
                     preferredX = null;

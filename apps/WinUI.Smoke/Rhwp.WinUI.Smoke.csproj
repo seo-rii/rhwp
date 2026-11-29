@@ -35,6 +35,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.Table.cs" Link="NativeWorkerDispatcher.Table.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.CellAppearance.cs" Link="NativeWorkerDispatcher.CellAppearance.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableCells.cs" Link="NativeWorkerDispatcher.TableCells.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.HeaderFooter.cs" Link="NativeWorkerDispatcher.HeaderFooter.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Equation.cs" Link="NativeWorkerDispatcher.Equation.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Shape.cs" Link="NativeWorkerDispatcher.Shape.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Picture.cs" Link="NativeWorkerDispatcher.Picture.cs" />
