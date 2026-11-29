@@ -51,6 +51,7 @@ public sealed partial class DocumentEditor
         if (!active)
         {
             lastPageClick = null;
+            CancelPictureResize();
             CancelPageDrag();
         }
     }
@@ -151,6 +152,12 @@ public sealed partial class DocumentEditor
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (pictureResizeDrag is not null && args.Key == VirtualKey.Escape)
+        {
+            CancelPictureResize();
+            args.Handled = true;
+            return;
+        }
         if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
         {
             args.Handled = true;
