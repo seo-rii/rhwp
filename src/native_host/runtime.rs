@@ -220,6 +220,12 @@ pub enum NativeRuntimeCommand {
         position: NativeTextPosition,
         page: u32,
     },
+    TableCellAppearance {
+        target: NativeRuntimeTarget,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+    },
     TableCellSelection {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -518,6 +524,40 @@ impl NativeRuntimeCommand {
                 ..
             }
             | Self::ParagraphStyles { selection, .. } => selection_bytes(selection),
+            Self::TableCellAppearance { selection, .. } => selection_bytes(selection),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTableCells {
+                        selection,
+                        properties,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection).and_then(|bytes| {
+                bytes.checked_add(super::commands::cell_appearance::property_bytes(properties))
+            }),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTableCellText {
+                        selection,
+                        characters,
+                        ..
+                    },
+                ..
+            } => selection_bytes(selection).and_then(|bytes| {
+                bytes.checked_add(characters.as_ref().map_or(0, |format| {
+                    format.font_name.as_ref().map_or(0, String::capacity)
+                        + format
+                            .font_slot_names
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .map(String::capacity)
+                            .sum::<usize>()
+                        + format.text_color.as_ref().map_or(0, String::capacity)
+                        + format.shade_color.as_ref().map_or(0, String::capacity)
+                }))
+            }),
             Self::ReplaceRange {
                 selection, text, ..
             } => selection_bytes(selection).and_then(|bytes| bytes.checked_add(text.capacity())),
@@ -713,6 +753,10 @@ pub enum NativeRuntimeOutput {
         page: u32,
         table: NativeTableObject,
     },
+    TableCellAppearance {
+        target: NativeRuntimeTarget,
+        appearance: super::commands::NativeTableCellAppearance,
+    },
     TableCellSelection {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -818,6 +862,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::PageSetup { .. } => "PageSetup",
             Self::HeaderFooter { .. } => "HeaderFooter",
             Self::TableObject { .. } => "TableObject",
+            Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",
             Self::PictureObject { .. } => "PictureObject",
             Self::SystemFontFamilies { .. } => "SystemFontFamilies",

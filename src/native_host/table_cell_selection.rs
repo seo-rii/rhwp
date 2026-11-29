@@ -348,7 +348,7 @@ impl CellRange {
             .max(cell.col.saturating_add(cell.col_span).min(table.col_count));
     }
 
-    fn intersects(self, cell: &Cell) -> bool {
+    pub(super) fn intersects(self, cell: &Cell) -> bool {
         cell.row < self.bottom
             && cell.col < self.right
             && cell.row.saturating_add(cell.row_span) > self.top

@@ -219,6 +219,12 @@ enum Request {
         position: NativeTextPosition,
         page: u32,
     },
+    TableCellAppearance {
+        expected_revision: u64,
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+    },
     TableCellSelection {
         expected_revision: u64,
         font_generation: u64,
@@ -694,6 +700,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"tableObject","target":target,
                     "fontGeneration":font_generation,"page":page,"table":table})
             }
+            NativeRuntimeOutput::TableCellAppearance { target, appearance } => {
+                json!({"ok":true,"kind":"tableCellAppearance","target":target,"appearance":appearance})
+            }
             NativeRuntimeOutput::TableCellSelection {
                 target,
                 font_generation,
@@ -993,6 +1002,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
@@ -1116,6 +1126,10 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let table=session.table_object(expected_revision,&position,page)?;
                     Ok(json!({"ok":true,"kind":"tableObject","revision":expected_revision,
                         "fontGeneration":session.font_generation(),"page":page,"table":table}))
+                },
+                Request::TableCellAppearance { expected_revision, selection, all } => {
+                    let appearance = session.table_cell_appearance(expected_revision, &selection, all)?;
+                    Ok(json!({"ok":true,"kind":"tableCellAppearance","revision":expected_revision,"appearance":appearance}))
                 },
                 Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all } => {
                     let selection = session.table_cell_selection(expected_revision, NativeTableCellQuery {
