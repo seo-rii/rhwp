@@ -1,5 +1,8 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Documents;
+using Microsoft.UI.Xaml.Media;
 
 namespace Rhwp.WinUI;
 
@@ -9,10 +12,11 @@ public sealed partial class DocumentEditor
     private ulong? chatDocumentId;
     private CancellationTokenSource? chatRequest;
     private Task<LocalAgentReply>? chatAgentRun;
-    private sealed record ReviewedChatProposal(PageInfo Page, LocalAgentSelection? Selection,
-        LocalAgentContext Context, LocalAgentProposal Change);
-    private const string StaleChatProposal = "제안의 대상이 바뀌었습니다. 현재 문서에서 다시 요청하세요.";
-    private ReviewedChatProposal? chatProposal;
+    private const string StaleChatProposal = "문서나 대상 위치가 바뀌었습니다. 현재 위치에서 다시 요청하세요.";
+    private LocalAgentReview? chatReview;
+    private LocalAgentSelection? chatSelection;
+    private bool chatScrollScheduled;
+    private readonly HashSet<LocalAgentEdit> queuedChatApprovals = new(ReferenceEqualityComparer.Instance);
 
     private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
     {
@@ -53,36 +57,32 @@ public sealed partial class DocumentEditor
 
     private void RefreshLocalAgentChat()
     {
-        if (LocalAgentChatPane?.Visibility != Visibility.Visible)
-            return;
-
+        if (ChatSend is null) return;
         bool idle = chatRequest is null;
-        bool hasHistory = chatSession?.History.Count is > 0;
+        var edits = chatReview?.Edits ?? [];
+        if (!edits.Any(e => e.Status == LocalAgentEditStatus.Applying) &&
+            chatReview is { } review && review.Context is { Source: { } source } captured &&
+            (page?.Target != source || page.FontGeneration != captured.FontGeneration ||
+             (captured.Scope == "page" ? page.Page + 1 != captured.PageNumber : chatSelection?.Matches(editorInfo) != true)))
+            review.Invalidate();
+        if (CanQueueDirectEdit && ChatAutoApprove?.IsChecked == true && chatReview is { } autoReview)
+            foreach (var edit in edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
+                QueueChatApproval(autoReview, edit, automatic: true);
+        if (LocalAgentChatPane.Visibility != Visibility.Visible) return;
+
+        bool pending = edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying);
+        bool hasTurns = ChatMessages.Children.Count > 0;
+        bool sameDocument = !hasTurns || chatDocumentId == page?.Target.DocumentId;
+        if (!sameDocument && idle) SetChatStatus("다른 문서에서 이어가려면 새 대화를 시작하세요.");
         if (idle)
-        {
-            string summary = CurrentLocalAgentSelection() is not null ? "문서 MCP · 선택한 텍스트"
-                : page is { } current ? $"문서 MCP · {current.Page + 1}쪽"
-                : "문서 MCP · 열린 문서 없음";
-            if (ChatContextSummary.Text != summary)
-                ChatContextSummary.Text = summary;
-        }
-
-        bool sameDocument = !hasHistory || chatDocumentId == page?.Target.DocumentId;
-        if (!sameDocument && idle)
-            SetChatStatus("다른 문서에서 이어가려면 새 대화를 시작하세요.");
-
-        ChatProvider.IsEnabled = idle && !hasHistory;
+            ChatContextSummary.Text = CurrentLocalAgentSelection() is not null ? "문서 MCP · 선택한 텍스트"
+                : page is { } current ? $"문서 MCP · {current.Page + 1}쪽" : "문서 MCP · 열린 문서 없음";
+        ChatProvider.IsEnabled = idle && !hasTurns;
         ChatInstruction.IsReadOnly = !idle;
-        ChatSend.IsEnabled = idle && sameDocument && DocumentActionsAvailable &&
+        ChatSend.IsEnabled = idle && !pending && sameDocument && DocumentActionsAvailable &&
             !string.IsNullOrWhiteSpace(ChatInstruction.Text);
         ChatStop.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
-        ChatReset.IsEnabled = idle && hasHistory;
-        bool currentProposal = chatProposal is { } proposal && CanApplyChatProposal(proposal);
-        ChatApply.IsEnabled = idle && DocumentActionsAvailable && currentProposal;
-        if (idle && chatProposal is not null && !currentProposal)
-            SetChatStatus(StaleChatProposal);
-        else if (idle && currentProposal && ChatStatus.Text == StaleChatProposal)
-            SetChatStatus("");
+        ChatReset.IsEnabled = idle && hasTurns;
     }
 
     private void SetChatStatus(string message)
@@ -91,155 +91,310 @@ public sealed partial class DocumentEditor
         ChatStatus.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private bool CanApplyChatProposal(ReviewedChatProposal proposal) =>
-        !HasActiveComposition && page is { } current && current.Target == proposal.Page.Target &&
-        (proposal.Selection is { } selected ? selected.Matches(editorInfo) :
-            current.Page == proposal.Page.Page && current.FontGeneration == proposal.Page.FontGeneration);
-
-    private void SetChatProposal(ReviewedChatProposal? proposal)
-    {
-        chatProposal = proposal;
-        ChatProposal.Header = "대체 제안";
-        ChatProposal.Text = proposal?.Change.Replacement ?? "";
-        ChatApply.Content = "선택한 텍스트 바꾸기";
-        if (proposal?.Change.TargetId is { } id && proposal.Context.Targets?.SingleOrDefault(t => t.Id == id) is { } item)
-        {
-            string original = proposal.Context.TextAt(item);
-            string replacement = proposal.Change.Replacement;
-            ChatProposal.Header = $"{proposal.Page.Page + 1}쪽 · {item.Location}";
-            ChatProposal.Text = $"현재\n{(original.Length == 0 ? "(비어 있음)" : original)}\n\n" +
-                $"변경 후\n{(replacement.Length == 0 ? "(비어 있음)" : replacement)}";
-            ChatApply.Content = "이 위치에 적용";
-        }
-        ChatApply.Visibility = ChatProposal.Visibility = chatProposal is null ? Visibility.Collapsed : Visibility.Visible;
-    }
-
     private void OnChatInstructionChanged(object sender, TextChangedEventArgs args) => RefreshLocalAgentChat();
-    private void OnStopChatClicked(object sender, RoutedEventArgs args) => chatRequest?.Cancel();
+    private void OnStopChatClicked(object sender, RoutedEventArgs args)
+    {
+        chatRequest?.Cancel();
+        chatReview?.Invalidate();
+    }
 
     private void OnResetChatClicked(object sender, RoutedEventArgs args)
     {
-        if (chatRequest is not null)
-            return;
+        if (chatRequest is not null) return;
+        chatReview?.Invalidate();
+        chatReview = null;
         chatSession = null;
         chatDocumentId = null;
-        ChatTranscript.Text = "";
+        chatSelection = null;
+        ChatAutoApprove.IsChecked = false;
+        ChatMessages.Children.Clear();
         SetChatStatus("");
-        SetChatProposal(null);
         RefreshLocalAgentChat();
     }
 
-    private async void OnApplyChatProposalClicked(object sender, RoutedEventArgs args)
+    private void OnChatAutoApproveChanged(object sender, RoutedEventArgs args)
     {
-        if (!DocumentActionsAvailable || chatProposal is not { } proposal || !CanApplyChatProposal(proposal))
-            return;
-        await EnqueueDirectEdit(async () =>
+        if (chatReview is not { } review) return;
+        foreach (var edit in review.Edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
+            QueueChatApproval(review, edit, automatic: true);
+    }
+
+    private async void QueueChatApproval(LocalAgentReview review, LocalAgentEdit entry, bool automatic)
+    {
+        if (!CanQueueDirectEdit || closing || !queuedChatApprovals.Add(entry)) return;
+        try { await EnqueueDirectEdit(Apply); }
+        finally { queuedChatApprovals.Remove(entry); }
+
+        async Task Apply()
         {
-            if (!CanApplyChatProposal(proposal) || page is not { } current)
+            if (closing || review != chatReview || (automatic && ChatAutoApprove.IsChecked != true) ||
+                !review.Begin(entry)) return;
+            bool written = false;
+            try
             {
-                SetChatStatus(StaleChatProposal);
-                return;
+                var context = review.Context;
+                if (HasActiveComposition || page is not { } current || current.Target.DocumentId != chatDocumentId ||
+                    !LocalAgentReview.TryResolve(entry, context, out var change))
+                    throw new InvalidOperationException(StaleChatProposal);
+                LocalAgentContext next;
+                if (chatSelection is { } selected)
+                {
+                    if (ReplacementRestriction(selected.Range, change.Replacement) is { } error)
+                        throw new InvalidOperationException(error);
+                    if (!await ApplyLocalAgentTextAsync(selected, change.Replacement))
+                        throw new InvalidOperationException(StaleChatProposal);
+                    written = true;
+                    next = LocalAgentContext.NoDocument;
+                }
+                else
+                {
+                    if (current.Target != context.Source || current.FontGeneration != context.FontGeneration ||
+                        current.Page + 1 != context.PageNumber) throw new InvalidOperationException(StaleChatProposal);
+                    var edit = await worker.ApplyAgentPageEditAsync(current, context, change, CancellationToken.None);
+                    written = true;
+                    directEditing = true;
+                    preferredX = null;
+                    await RefreshEditedPageAsync(current, edit);
+                    await UpdateDirectGeometryAsync(followCaret: false);
+                    if (page is not { } updated || updated.Target != edit.Target || updated.Page != current.Page ||
+                        updated.FontGeneration != current.FontGeneration) throw new InvalidOperationException(StaleChatProposal);
+                    next = LocalAgentContext.FromPage(updated, await worker.GetAgentPageAsync(updated, CancellationToken.None));
+                }
+                review.Finish(entry, LocalAgentEditStatus.Applied, next);
             }
-            if (proposal.Selection is { } selection)
+            catch (Exception error)
             {
-                if (!await ApplyLocalAgentTextAsync(selection, proposal.Change.Replacement))
-                {
-                    SetChatStatus("선택이 바뀌었습니다. 현재 선택에서 다시 요청하세요.");
-                    return;
-                }
+                // If the native write succeeded but a subsequent layout read failed, preserve the applied
+                // decision and invalidate outstanding addresses before the agent can attempt another edit.
+                if (written) review.Invalidate();
+                review.Finish(entry, written ? LocalAgentEditStatus.Applied : LocalAgentEditStatus.Stale);
+                if (!closing) SetChatStatus(error.Message);
             }
-            else
+        }
+    }
+
+    private static TextBlock ChatText(string text, double size = 14, bool selectable = false) => new()
+    {
+        Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = selectable,
+    };
+
+    // Use native selectable runs for agent Markdown; code and emphasis never create active content.
+    private static void FormatChatReply(TextBlock answer, string source)
+    {
+        answer.Text = "";
+        answer.Inlines.Clear();
+        AutomationProperties.SetName(answer, source);
+        var mono = new FontFamily("Consolas");
+        bool fenced = false, first = true;
+        foreach (string rawLine in source.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            if (rawLine.TrimStart().StartsWith("```", StringComparison.Ordinal))
             {
-                EditResult edit;
-                try
-                {
-                    edit = await worker.ApplyAgentPageEditAsync(current, proposal.Context, proposal.Change, CancellationToken.None);
-                }
-                catch (Exception error) when (error is InvalidOperationException or InvalidDataException)
-                {
-                    SetChatStatus("제안을 적용할 수 없습니다. " + error.Message);
-                    return;
-                }
-                directEditing = true;
-                preferredX = null;
-                await RefreshEditedPageAsync(current, edit);
-                await UpdateDirectGeometryAsync(followCaret: true);
-                RestorePageEditFocus();
+                fenced = !fenced;
+                continue;
             }
-            SetChatProposal(null);
-            SetChatStatus("변경을 적용했습니다.");
+            if (!first) answer.Inlines.Add(new LineBreak());
+            first = false;
+            string line = rawLine;
+            if (fenced) { answer.Inlines.Add(new Run { Text = line, FontFamily = mono }); continue; }
+            int heading = 0;
+            while (heading < line.Length && heading < 6 && line[heading] == '#') heading++;
+            if (heading > 0 && line.Length > heading && line[heading] == ' ')
+                line = line[(heading + 1)..];
+            else heading = 0;
+            if (line.StartsWith("- ", StringComparison.Ordinal) || line.StartsWith("* ", StringComparison.Ordinal))
+                line = "• " + line[2..];
+            void Add(string value, bool strong = false, bool code = false)
+            {
+                if (value.Length == 0) return;
+                var run = new Run { Text = value };
+                if (code) run.FontFamily = mono;
+                if (strong || heading != 0) run.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                if (heading != 0) run.FontSize = heading < 3 ? 17 : 15;
+                answer.Inlines.Add(run);
+            }
+            for (int offset = 0; offset < line.Length;)
+            {
+                int bold = line.IndexOf("**", offset, StringComparison.Ordinal);
+                int tick = line.IndexOf('`', offset);
+                int start = bold < 0 ? tick : tick < 0 ? bold : Math.Min(bold, tick);
+                if (start < 0) { Add(line[offset..]); break; }
+                Add(line[offset..start]);
+                string marker = start == tick ? "`" : "**";
+                int end = line.IndexOf(marker, start + marker.Length, StringComparison.Ordinal);
+                if (end < 0) { Add(marker); offset = start + marker.Length; continue; }
+                Add(line[(start + marker.Length)..end], strong: start == bold, code: start == tick);
+                offset = end + marker.Length;
+            }
+        }
+    }
+
+    private Border ChatCard(UIElement child) => new() { Style = (Style)ChatMessages.Resources["ChatCardStyle"], Child = child };
+
+    private void FollowChatEnd()
+    {
+        if (chatScrollScheduled || ChatTranscript.ScrollableHeight - ChatTranscript.VerticalOffset > 40) return;
+        chatScrollScheduled = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            chatScrollScheduled = false;
+            if (!closing && LocalAgentChatPane.Visibility == Visibility.Visible)
+                ChatTranscript.ChangeView(null, ChatTranscript.ScrollableHeight, null, true);
         });
+    }
+
+    private Action<LocalAgentEdit> AddChatChanges(StackPanel thread, LocalAgentReview review)
+    {
+        var cards = new Dictionary<int, Action>();
+        return entry =>
+        {
+            if (!cards.TryGetValue(entry.Id, out var refresh))
+            {
+                var content = new StackPanel { Spacing = 4 };
+                content.Children.Add(ChatText(entry.Location, 13));
+                var diff = new StackPanel { Spacing = 4 };
+                diff.Children.Add(ChatText("현재", 12));
+                diff.Children.Add(ChatText(entry.Before.Length == 0 ? "(비어 있음)" : entry.Before, selectable: true));
+                diff.Children.Add(ChatText("변경 후", 12));
+                diff.Children.Add(ChatText(entry.Proposal.Replacement.Length == 0 ? "(비우기)" : entry.Proposal.Replacement, selectable: true));
+                if (entry.Before.Length + entry.Proposal.Replacement.Length > 480)
+                    content.Children.Add(new Expander { Header = "변경 내용 보기", Content = diff,
+                        HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
+                else content.Children.Add(diff);
+                var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                var approve = new Button { Content = "승인" };
+                var reject = new Button { Content = "거부" };
+                AutomationProperties.SetAutomationId(approve, $"LocalAgentChatApprove{entry.Id}");
+                AutomationProperties.SetAutomationId(reject, $"LocalAgentChatReject{entry.Id}");
+                void Approve(object sender, RoutedEventArgs args) => QueueChatApproval(review, entry, automatic: false);
+                void Reject(object sender, RoutedEventArgs args)
+                {
+                    if (entry.Status == LocalAgentEditStatus.Pending) review.Finish(entry, LocalAgentEditStatus.Rejected);
+                }
+                approve.Click += Approve;
+                reject.Click += Reject;
+                actions.Children.Add(approve);
+                actions.Children.Add(reject);
+                content.Children.Add(actions);
+                var status = ChatText("", 12);
+                content.Children.Add(status);
+                var card = ChatCard(content);
+                AutomationProperties.SetAutomationId(card, $"LocalAgentChatProposal{entry.Id}");
+                AutomationProperties.SetName(card, $"{entry.Location} 변경 제안");
+                FollowChatEnd();
+                thread.Children.Add(card);
+                refresh = () =>
+                {
+                    actions.Visibility = entry.Status == LocalAgentEditStatus.Pending ? Visibility.Visible : Visibility.Collapsed;
+                    if (entry.Status is LocalAgentEditStatus.Applied or LocalAgentEditStatus.Rejected or LocalAgentEditStatus.Stale)
+                    {
+                        approve.Click -= Approve;
+                        reject.Click -= Reject;
+                    }
+                    status.Text = entry.Status switch
+                    {
+                        LocalAgentEditStatus.Applied => "적용됨", LocalAgentEditStatus.Rejected => "거부됨",
+                        LocalAgentEditStatus.Applying => "적용 중…", LocalAgentEditStatus.Stale => "대상이 변경됨", _ => "",
+                    };
+                    status.Visibility = status.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+                };
+                cards[entry.Id] = refresh;
+                if (ChatAutoApprove.IsChecked == true && entry.Status == LocalAgentEditStatus.Pending)
+                    QueueChatApproval(review, entry, automatic: true);
+            }
+            refresh();
+            RefreshLocalAgentChat();
+        };
     }
 
     private async void OnSendChatClicked(object sender, RoutedEventArgs args)
     {
-        if (chatRequest is not null || !DocumentActionsAvailable || !ChatSend.IsEnabled ||
-            string.IsNullOrWhiteSpace(ChatInstruction.Text))
-            return;
-
+        if (chatRequest is not null || !DocumentActionsAvailable || !ChatSend.IsEnabled) return;
         string message = ChatInstruction.Text.Trim();
         using var request = new CancellationTokenSource();
         chatRequest = request;
-        SetChatProposal(null);
-        SetChatStatus("응답을 기다리는 중…");
+        SetChatStatus("문서에 연결하는 중…");
         RefreshLocalAgentChat();
         try
         {
-            PageInfo? current = page;
-            LocalAgentSelection? selection = CurrentLocalAgentSelection();
-            LocalAgentContext context = await CaptureLocalAgentContextAsync(current, selection, request.Token);
+            var current = page;
+            var selection = CurrentLocalAgentSelection();
+            var context = await CaptureLocalAgentContextAsync(current, selection, request.Token);
             request.Token.ThrowIfCancellationRequested();
             if (current?.Target != page?.Target || current?.Page != page?.Page ||
                 (selection is not null && !selection.Matches(editorInfo)))
                 throw new InvalidOperationException("문서가 바뀌었습니다. 메시지를 다시 보내세요.");
 
-            if (chatSession is null)
+            chatSession ??= new LocalAgentChatSession((LocalAgentProvider)ChatProvider.SelectedIndex);
+            chatDocumentId = current?.Target.DocumentId;
+            chatSelection = selection;
+            var review = new LocalAgentReview(context);
+            chatReview = review;
+            var turn = new StackPanel { Spacing = 7 };
+            var question = ChatCard(ChatText(message, selectable: true));
+            question.HorizontalAlignment = HorizontalAlignment.Right;
+            AutomationProperties.SetName(question, "내 메시지");
+            turn.Children.Add(question);
+            var name = ChatText(LocalAgentCli.DisplayName(chatSession.Provider), 12);
+            turn.Children.Add(name);
+            var answer = ChatText("", selectable: true);
+            AutomationProperties.SetAutomationId(answer, "LocalAgentChatAnswer");
+            var toolList = new StackPanel { Spacing = 4 };
+            var tools = new Expander { Content = toolList, Visibility = Visibility.Collapsed,
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            AutomationProperties.SetAutomationId(tools, "LocalAgentToolHistory");
+            turn.Children.Add(tools);
+            turn.Children.Add(answer);
+            FollowChatEnd();
+            while (ChatMessages.Children.Count >= 12) ChatMessages.Children.RemoveAt(0);
+            ChatMessages.Children.Add(turn);
+            var update = AddChatChanges(turn, review);
+            int calls = 0;
+            bool streaming = true;
+            void Post(Action action) => DispatcherQueue.TryEnqueue(() =>
             {
-                chatDocumentId = current?.Target.DocumentId;
-                chatSession = new LocalAgentChatSession((LocalAgentProvider)ChatProvider.SelectedIndex);
-            }
-            chatAgentRun = chatSession.SendAsync(message, context, LocalAgentCli.RunChatAsync, request.Token);
-            LocalAgentReply reply = await chatAgentRun;
-            if (closing)
-                return;
-
-            ChatTranscript.Text = string.Join("\n\n", chatSession.History.Select(turn =>
-                $"나\n{turn.Instruction}\n\n{LocalAgentCli.DisplayName(chatSession.Provider)}\n{turn.Reply}"));
+                if (!closing && chatReview == review) action();
+            });
+            review.EditChanged += entry => Post(() => update(entry));
+            review.ToolCalled += tool => Post(() =>
+            {
+                string label = tool switch
+                {
+                    "read_context" => "문서 읽기", "propose_page_edit" => "문단·표 셀 변경 제안",
+                    "propose_replacement" => "선택 범위 변경 제안", _ => "승인 결과 확인",
+                };
+                if (toolList.Children.Count >= 64) toolList.Children.RemoveAt(0);
+                toolList.Children.Add(ChatText($"{++calls}. {label}", 12));
+                tools.Header = $"문서 도구 {calls}회 · {label}";
+                tools.Visibility = Visibility.Visible;
+                if (tool == "review_edits" && review.Edits.Any(e => e.Status == LocalAgentEditStatus.Pending))
+                    SetChatStatus("수정안을 검토해 주세요.");
+            });
             ChatInstruction.Text = "";
+            SetChatStatus("응답 중…");
+            chatAgentRun = chatSession.SendAsync(message, context, (provider, prompt, _, token) =>
+                LocalAgentCli.RunChatAsync(provider, prompt, review,
+                    text => Post(() => { if (streaming) { FollowChatEnd(); answer.Text = text; } }), token), request.Token);
+            var reply = await chatAgentRun;
+            if (closing) return;
+            streaming = false;
+            FormatChatReply(answer, reply.Text);
             SetChatStatus("");
-
-            if (current is not null && reply.Proposal is { } proposal && context.Accepts(proposal))
-            {
-                var review = new ReviewedChatProposal(current, selection, context, proposal);
-                if (!CanApplyChatProposal(review))
-                    SetChatStatus(StaleChatProposal);
-                else if (selection is not null && ReplacementRestriction(selection.Range, proposal.Replacement) is { } restriction)
-                    SetChatStatus(restriction);
-                else if (selection is null || context.Text != proposal.Replacement)
-                    SetChatProposal(review);
-            }
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
-            if (!closing)
-                SetChatStatus("요청을 중지했습니다.");
+            chatReview?.Invalidate();
+            if (!closing) SetChatStatus("요청을 중지했습니다.");
         }
         catch (Exception error)
         {
-            if (!closing)
-                SetChatStatus(error.Message);
+            chatReview?.Invalidate();
+            if (!closing) SetChatStatus(error.Message);
         }
         finally
         {
             chatRequest = null;
             chatAgentRun = null;
-            if (chatSession?.History.Count == 0)
-            {
-                chatSession = null;
-                chatDocumentId = null;
-            }
-            if (!closing)
-                RefreshLocalAgentChat();
+            if (!closing) RefreshLocalAgentChat();
         }
     }
 
@@ -249,7 +404,8 @@ public sealed partial class DocumentEditor
         if (selected is not null)
         {
             ClipboardSelection captured = await worker.CopySelectionAsync(selected.Target, cancellation);
-            return LocalAgentContext.FromSelection(captured.PlainText);
+            return LocalAgentContext.FromSelection(captured.PlainText) with
+                { Source = selected.Target, FontGeneration = current?.FontGeneration, SelectedRange = selected.Range };
         }
 
         if (current is null)

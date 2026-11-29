@@ -708,45 +708,53 @@
             <Border x:Name="LocalAgentChatPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
                     AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
-                <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <TextBlock Text="AI 채팅" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
-                        <Button Grid.Column="1" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
-                                ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
-                                AutomationProperties.AutomationId="CloseLocalAgentChat">
-                            <SymbolIcon Symbol="Cancel" />
-                        </Button>
-                    </Grid>
-                    <StackPanel Grid.Row="1" Spacing="6">
-                        <ComboBox x:Name="ChatProvider" Header="에이전트" HorizontalAlignment="Stretch"
-                                  AutomationProperties.AutomationId="LocalAgentChatProvider" />
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10">
+                    <StackPanel Spacing="6">
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                            <ComboBox x:Name="ChatProvider" MinWidth="96" HorizontalAlignment="Stretch"
+                                      AutomationProperties.Name="에이전트" AutomationProperties.AutomationId="LocalAgentChatProvider" />
+                            <Button Grid.Column="1" x:Name="ChatReset" Style="{StaticResource ToolbarIconButtonStyle}"
+                                    Click="OnResetChatClicked" AutomationProperties.Name="새 대화" ToolTipService.ToolTip="새 대화"
+                                    AutomationProperties.AutomationId="LocalAgentChatReset"><SymbolIcon Symbol="Add" /></Button>
+                            <Button Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
+                                    ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
+                                    AutomationProperties.AutomationId="CloseLocalAgentChat"><SymbolIcon Symbol="Cancel" /></Button>
+                        </Grid>
                         <TextBlock x:Name="ChatContextSummary" Style="{StaticResource CaptionTextBlockStyle}"
-                                   TextWrapping="Wrap" AutomationProperties.AutomationId="LocalAgentChatContext" />
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                                   AutomationProperties.AutomationId="LocalAgentChatContext" />
                     </StackPanel>
-                    <TextBox x:Name="ChatTranscript" Grid.Row="2" Header="대화" IsReadOnly="True" AcceptsReturn="True"
-                             TextWrapping="Wrap" MinHeight="44" ScrollViewer.VerticalScrollBarVisibility="Auto"
-                             AutomationProperties.AutomationId="LocalAgentChatTranscript" />
-                    <StackPanel Grid.Row="3" Spacing="8">
-                        <TextBlock x:Name="ChatStatus" TextWrapping="Wrap" Visibility="Collapsed"
-                                   AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="LocalAgentChatStatus" />
-                        <TextBox x:Name="ChatProposal" Header="대체 제안" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
-                                 MaxHeight="104" Visibility="Collapsed" ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                 AutomationProperties.AutomationId="LocalAgentChatProposal" />
-                        <Button x:Name="ChatApply" Content="선택한 텍스트 바꾸기" Visibility="Collapsed"
-                                AutomationProperties.AutomationId="LocalAgentChatApply" Click="OnApplyChatProposalClicked" />
-                        <TextBox x:Name="ChatInstruction" Header="메시지" AcceptsReturn="True" TextWrapping="Wrap"
-                                 MinHeight="54" MaxHeight="96" TextChanged="OnChatInstructionChanged"
-                                 AutomationProperties.AutomationId="LocalAgentChatInstruction" />
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <Button x:Name="ChatSend" Content="보내기" Style="{StaticResource AccentButtonStyle}"
-                                    Click="OnSendChatClicked" AutomationProperties.AutomationId="LocalAgentChatSend" />
-                            <Button x:Name="ChatStop" Content="중지" Visibility="Collapsed" Click="OnStopChatClicked"
-                                    AutomationProperties.AutomationId="LocalAgentChatStop" />
-                            <Button x:Name="ChatReset" Content="새 대화" Click="OnResetChatClicked"
-                                    AutomationProperties.AutomationId="LocalAgentChatReset" />
+                    <ScrollViewer x:Name="ChatTranscript" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.Name="대화와 문서 변경" AutomationProperties.AutomationId="LocalAgentChatTranscript">
+                        <StackPanel x:Name="ChatMessages" Spacing="14" Padding="0,2,4,4">
+                            <StackPanel.Resources>
+                                <Style x:Key="ChatCardStyle" TargetType="Border">
+                                    <Setter Property="CornerRadius" Value="8" />
+                                    <Setter Property="Padding" Value="10,8" />
+                                    <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                                    <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                                    <Setter Property="BorderThickness" Value="1" />
+                                </Style>
+                            </StackPanel.Resources>
                         </StackPanel>
-                        <TextBlock Text="에이전트는 설치된 CLI를 통해 선택한 텍스트나 현재 쪽을 MCP로 읽을 수 있습니다."
-                                   Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap" />
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="2" Spacing="8">
+                        <TextBlock x:Name="ChatStatus" TextWrapping="Wrap" Visibility="Collapsed"
+                                   Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite"
+                                   AutomationProperties.AutomationId="LocalAgentChatStatus" />
+                        <CheckBox x:Name="ChatAutoApprove" Content="이 대화의 문서 수정 자동 승인" MinHeight="28"
+                                  Checked="OnChatAutoApproveChanged" AutomationProperties.AutomationId="LocalAgentChatAutoApprove"/>
+                        <TextBox x:Name="ChatInstruction" PlaceholderText="문서에 대해 질문하거나 수정 요청"
+                                 AutomationProperties.Name="메시지" AcceptsReturn="True" TextWrapping="Wrap"
+                                 MinHeight="56" MaxHeight="104" TextChanged="OnChatInstructionChanged"
+                                 AutomationProperties.AutomationId="LocalAgentChatInstruction" />
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                            <Button Grid.Column="1" x:Name="ChatStop" Content="중지" Visibility="Collapsed" Click="OnStopChatClicked"
+                                    AutomationProperties.AutomationId="LocalAgentChatStop" />
+                            <Button Grid.Column="2" x:Name="ChatSend" Content="보내기" Style="{StaticResource AccentButtonStyle}"
+                                    Click="OnSendChatClicked" AutomationProperties.AutomationId="LocalAgentChatSend" />
+                        </Grid>
                     </StackPanel>
                 </Grid>
             </Border>

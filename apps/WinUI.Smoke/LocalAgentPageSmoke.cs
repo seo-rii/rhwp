@@ -47,6 +47,8 @@ internal static partial class LocalAgentSmoke
         [
             new("cell", "", true, [new("table", "cell", 1, 2)], []) { Range = new(cell, cell) },
             new("clipped", "일부", false, [], []),
+            new("neighbor", "", true, [new("table", "cell-next", 1, 3)], [])
+            { Range = new(cell with { CellPath = [new(0, 4, 0)] }, cell with { CellPath = [new(0, 4, 0)] }) },
         ], Truncated: true);
         var page = new PageInfo(new(42, 7), 1, 0, 1, 540, 720);
         LocalAgentContext context = LocalAgentContext.FromPage(page, snapshot);
@@ -65,21 +67,99 @@ internal static partial class LocalAgentSmoke
                 string[] flags = LocalAgentCli.ChatProviderArguments(provider, app, session, context);
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
                 var start = Stub(workspace, ["mcp-provider", provider.ToString(), .. flags]);
-                LocalAgentReply reply = await LocalAgentCli.ExchangeChatAsync(provider, start, "빈 칸을 채워 주세요.",
-                    context, timeout.Token);
-                Assert(reply.Proposal is { TargetId: "cell", Replacement: CellText } p && context.Accepts(p),
-                    $"{provider} child/stdio transport returns its reviewed target through the production exchange");
+                var review = new LocalAgentReview(context);
+                var firstText = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var twoProposals = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                review.EditChanged += e => { if (e.Id == 2) twoProposals.TrySetResult(); };
+                Task<LocalAgentReply> exchange = LocalAgentCli.ExchangeChatAsync(provider, start, "빈 칸을 채워 주세요.", review,
+                    text => { if (text == "첫") firstText.TrySetResult(); }, timeout.Token);
+                try
+                {
+                    await Task.WhenAll(firstText.Task, twoProposals.Task).WaitAsync(timeout.Token);
+                    Assert(!exchange.IsCompleted && review.Edits is [{ Status: LocalAgentEditStatus.Pending }, { Status: LocalAgentEditStatus.Pending }],
+                        "both editable cells and a genuine partial assistant reply are available while the CLI is active");
+                    var first = review.Edits[0];
+                    var second = review.Edits[1];
+                    Assert(first.Proposal is { TargetId: "cell", Replacement: CellText } && second.Proposal.TargetId == "neighbor",
+                        "distinct table targets cross the real stdio and named-pipe bridge");
+                    review.Finish(second, LocalAgentEditStatus.Rejected);
+                    Assert(review.Begin(first), "approving first selects just that edit");
+                    review.Finish(first, LocalAgentEditStatus.Applied);
+                    LocalAgentReply reply = await exchange;
+                    Assert(reply.Text == "첫 답변", "final message and partial chunks are reconciled without duplication");
+                }
+                finally
+                {
+                    timeout.Cancel();
+                    try { await exchange; } catch (OperationCanceledException) { }
+                }
             }
             finally { Directory.Delete(workspace, recursive: true); }
         }
-        Console.WriteLine("Codex and Claude stdio subprocesses discovered, read and proposed an addressed empty cell.");
+        string cancelSession = Guid.NewGuid().ToString("N");
+        string cancelPath = Directory.CreateDirectory(Path.Combine(LocalAgentMcpServer.WorkspaceRoot(), cancelSession)).FullName;
+        try
+        {
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var review = new LocalAgentReview(context);
+            var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            review.EditChanged += e => { if (e.Id == 2) queued.TrySetResult(); };
+            string[] flags = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, cancelSession, context);
+            var exchange = LocalAgentCli.ExchangeChatAsync(LocalAgentProvider.Codex, Stub(cancelPath,
+                ["mcp-provider", "Codex", .. flags]), "중지", review, _ => { }, cancel.Token);
+            await queued.Task.WaitAsync(cancel.Token);
+            int[] pids = (await File.ReadAllLinesAsync(Path.Combine(cancelPath, "provider-pids.txt"), cancel.Token)).Select(int.Parse).ToArray();
+            await cancel.CancelAsync();
+            review.Invalidate();
+            try { await exchange; throw new InvalidOperationException("A canceled streamed turn was accepted."); }
+            catch (OperationCanceledException) { }
+            Assert(review.Edits.All(e => e.Status == LocalAgentEditStatus.Stale), "cancel invalidates every pending edit");
+            foreach (int pid in pids)
+            {
+                try
+                {
+                    using var old = Process.GetProcessById(pid);
+                    // Unix child processes can remain visible to GetProcessById while a container init reaps them.
+                    if (!old.HasExited && OperatingSystem.IsLinux() &&
+                        File.ReadAllText($"/proc/{pid}/stat").Split(") ")[1].StartsWith('Z')) continue;
+                    Assert(old.HasExited, "cancel stops both the provider and the document bridge");
+                }
+                catch (ArgumentException) { }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+            }
+        }
+        finally { Directory.Delete(cancelPath, recursive: true); }
+        Console.WriteLine("Streamed Codex and Claude replies, two independent native MCP proposals, wait/review/resume and process-tree cancellation passed.");
     }
 
-    private static async Task RunPageProviderAsync(LocalAgentProvider provider, string[] flags)
+    internal static async Task RunPageProviderAsync(LocalAgentProvider provider, string[] flags, string? editorExe = null)
     {
         string command;
         string[] args;
         string[] allowed;
+        const string thread = "stream-thread";
+        string prompt;
+        if (provider == LocalAgentProvider.Codex)
+        {
+            JsonElement init = await Input("initialize");
+            await Emit(new { id = init.GetProperty("id").GetInt32(), result = new { } });
+            await Input("initialized");
+            await Input("thread/start");
+            await Emit(new { id = 2, result = new { thread = new { id = thread } } });
+            await Input("mcpServerStatus/list");
+            await Emit(new { id = 3, result = new { data = new[] { new { name = "rhwp" } } } });
+            var turn = await Input("turn/start");
+            prompt = turn.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()!;
+            await Emit(new { id = 4, result = new { turn = new { id = "t" } } });
+            await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "msg", delta = "첫" } });
+        }
+        else
+        {
+            prompt = await Console.In.ReadToEndAsync();
+            await Emit(new { type = "stream_event", @event = new { type = "message_start", message = new { id = "msg" } } });
+            await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = "첫" } } });
+        }
         if (provider == LocalAgentProvider.Codex)
         {
             string config = flags.Single(flag => flag.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal));
@@ -98,13 +178,15 @@ internal static partial class LocalAgentSmoke
             allowed = flags[Array.IndexOf(flags, "--allowedTools") + 1].Split(',')
                 .Select(t => t.Replace("mcp__rhwp__", "", StringComparison.Ordinal)).ToArray();
         }
-        Assert(command == Environment.ProcessPath && args is [LocalAgentMcpServer.Command, _] &&
+        Assert(command == (editorExe ?? Environment.ProcessPath) && args is [LocalAgentMcpServer.Command, _] &&
             args[1] == Path.GetFileName(Environment.CurrentDirectory) &&
-            allowed.SequenceEqual(new[] { "read_context", "propose_page_edit" }), "actual provider command and scoped allowlist");
+            allowed.SequenceEqual(new[] { "read_context", "propose_page_edit", "review_edits" }), "actual provider command and scoped allowlist");
         string[] launch = Path.GetFileNameWithoutExtension(command) == "dotnet" ? [typeof(LocalAgentSmoke).Assembly.Location] : [];
         using var child = Process.Start(LocalAgentCli.CreateStartInfo(command, Environment.CurrentDirectory, [.. launch, .. args]))
             ?? throw new InvalidOperationException("Could not start MCP child.");
-        using var timeout = new CancellationTokenSource(Timeout);
+        if (editorExe is null)
+            await File.WriteAllLinesAsync("provider-pids.txt", [Environment.ProcessId.ToString(), child.Id.ToString()]);
+        using var timeout = new CancellationTokenSource(editorExe is null ? Timeout : TimeSpan.FromSeconds(90));
         int id = 0;
         await Send("initialize", new { protocolVersion = "2025-11-25" });
         JsonElement tools = await Send("tools/list", new { });
@@ -113,20 +195,81 @@ internal static partial class LocalAgentSmoke
         JsonElement read = await Call("read_context", new { });
         using var doc = JsonDocument.Parse(read.GetProperty("content")[0].GetProperty("text").GetString()!);
         string sha = doc.RootElement.GetProperty("sha256").GetString()!;
-        string target = doc.RootElement.GetProperty("targets").EnumerateArray().Single(t =>
-            t.GetProperty("text").GetString() == "" && t.GetProperty("editable").GetBoolean()).GetProperty("id").GetString()!;
-        Assert((await Propose(target, new string('0', 64))).GetProperty("isError").GetBoolean() &&
-            (await Propose("unknown", sha)).GetProperty("isError").GetBoolean() &&
-            (await Propose("clipped", sha)).GetProperty("isError").GetBoolean(), "stale, unknown, incomplete targets rejected");
-        Assert(!(await Propose(target, sha)).GetProperty("isError").GetBoolean() &&
-            (await Propose(target, sha)).GetProperty("isError").GetBoolean(), "one reviewable proposal per turn");
+        var editable = doc.RootElement.GetProperty("targets").EnumerateArray().Where(t =>
+            t.GetProperty("editable").GetBoolean() && t.GetProperty("location").GetString()!.Contains("번 표", StringComparison.Ordinal))
+            .OrderBy(t => t.GetProperty("text").GetString()!.Length).Take(2).ToArray();
+        Assert(editable.Length == 2, "there are two distinct editable table cell paragraphs");
+        string target = editable[0].GetProperty("id").GetString()!;
+        string neighbor = editable[1].GetProperty("id").GetString()!;
+        bool automatic = false;
+        string firstValue = CellText;
+        string secondValue = "이웃 칸 텍스트";
+        if (editorExe is not null)
+        {
+            using var data = JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
+            string instruction = data.RootElement.GetProperty("instruction").GetString()!;
+            automatic = instruction == "AUTO";
+            Assert(automatic || instruction == "REVIEW", "expected the interactive agent fixture instruction");
+            firstValue += instruction;
+            secondValue += instruction;
+        }
+        Assert((await Propose(target, new string('0', 64), firstValue)).GetProperty("isError").GetBoolean() &&
+            (await Propose("unknown", sha, firstValue)).GetProperty("isError").GetBoolean(), "stale and unknown targets rejected");
+        if (editorExe is null)
+            Assert((await Propose("clipped", sha, firstValue)).GetProperty("isError").GetBoolean(), "incomplete targets rejected");
+        Assert(!(await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
+            (await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
+            !(await Propose(neighbor, sha, secondValue)).GetProperty("isError").GetBoolean(), "independent cells queue while a duplicate target is rejected");
+        var check = await Call("review_edits", new { wait = true });
+        using var decisions = JsonDocument.Parse(check.GetProperty("content")[0].GetProperty("text").GetString()!);
+        Assert(decisions.RootElement.EnumerateArray().Select(e => e.GetProperty("status").GetString())
+            .SequenceEqual(new[] { "applied", automatic ? "applied" : "rejected" }), "agent receives both actual decisions before finishing");
+        var freshRead = await Call("read_context", new { });
+        Assert(!freshRead.GetProperty("isError").GetBoolean(), "agent can continue calling tools after review");
+        string finalText = "첫 답변";
+        if (editorExe is not null)
+        {
+            using var fresh = JsonDocument.Parse(freshRead.GetProperty("content")[0].GetProperty("text").GetString()!);
+            string At(int index)
+            {
+                string location = editable[index].GetProperty("location").GetString()!;
+                return fresh.RootElement.GetProperty("targets").EnumerateArray().Single(t =>
+                    t.GetProperty("location").GetString() == location).GetProperty("text").GetString()!;
+            }
+            Assert(At(0) == firstValue && At(1) == (automatic ? secondValue : editable[1].GetProperty("text").GetString()),
+                "subsequent MCP read sees truly applied cells and preserves a rejected cell");
+            finalText = automatic ? "자동 승인 두 칸 확인" : "승인 한 칸과 거부 한 칸 확인";
+        }
         child.StandardInput.Close();
         await child.WaitForExitAsync(timeout.Token);
         Assert(child.ExitCode == 0, "MCP child closed cleanly");
-        await Console.Out.WriteAsync("검토할 변경을 제안했습니다.");
+        if (provider == LocalAgentProvider.Codex)
+        {
+            await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "msg", delta = " 답변" } });
+            await Emit(new { method = "item/completed", @params = new { threadId = thread, item = new { type = "agentMessage", id = "msg", text = finalText } } });
+            await Emit(new { method = "turn/completed", @params = new { threadId = thread, turn = new { status = "completed" } } });
+        }
+        else
+        {
+            await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = " 답변" } } });
+            await Emit(new { type = "assistant", message = new { id = "msg", content = new[] { new { type = "text", text = finalText } } } });
+            await Emit(new { type = "result", subtype = "success", result = finalText, is_error = false });
+        }
 
-        Task<JsonElement> Propose(string targetId, string expectedSha256) =>
-            Call("propose_page_edit", new { expectedSha256, targetId, replacement = CellText });
+        static async Task Emit(object value)
+        {
+            await Console.Out.WriteLineAsync(JsonSerializer.Serialize(value));
+            await Console.Out.FlushAsync();
+        }
+        static async Task<JsonElement> Input(string method)
+        {
+            using var doc = JsonDocument.Parse(await Console.In.ReadLineAsync() ?? throw new EndOfStreamException());
+            Assert(doc.RootElement.GetProperty("method").GetString() == method, $"expected app-server {method}");
+            return doc.RootElement.Clone();
+        }
+
+        Task<JsonElement> Propose(string targetId, string expectedSha256, string replacement) =>
+            Call("propose_page_edit", new { expectedSha256, targetId, replacement });
         Task<JsonElement> Call(string name, object arguments) => Send("tools/call", new { name, arguments });
         async Task<JsonElement> Send(string method, object parameters)
         {
@@ -240,6 +383,7 @@ internal static partial class LocalAgentSmoke
                 new(bodyContext.ComputeHash(), "본문 수정", body.Id), token);
             Assert((await worker.ReadImeEditContextAsync(text.Target, token)).Context.Text == "본문 수정",
                 "addressed body editing also works before the user selects any text");
+            await CheckIndependentCellsAsync(worker, await worker.OpenAsync(fixture, token, discardChanges: true), token);
             Console.WriteLine("Native MCP page edits: empty table cell, body, stale revision, Undo and saved HWPX passed.");
 
             async Task<DocumentAutomationParagraph> ReadCell(PageInfo current)
@@ -255,6 +399,49 @@ internal static partial class LocalAgentSmoke
             File.Delete(copy);
             File.Delete(pagedCopy);
             await worker.CloseAsync();
+        }
+    }
+
+    private static async Task CheckIndependentCellsAsync(NativeWorkerDispatcher worker, PageInfo page, CancellationToken token)
+    {
+        async Task<LocalAgentContext> Read(PageInfo at) =>
+            LocalAgentContext.FromPage(at, await worker.GetAgentPageAsync(at, token));
+        var original = await Read(page);
+        var cells = original.Targets!.Where(t => t.Range?.Anchor.CellPath.Length > 0).OrderBy(t => t.Length).Take(3).ToArray();
+        if (cells.Length < 2) throw new InvalidDataException("The agent table fixture needs at least two editable cells.");
+        var review = new LocalAgentReview(original);
+        var (_, digest) = review.Read();
+        var first = review.Propose(new(digest, "첫 칸 🌱", cells[0].Id));
+        var second = review.Propose(new(digest, "둘째 칸", cells[1].Id));
+        if (cells.Length > 2)
+            review.Finish(review.Propose(new(digest, "거부할 값", cells[2].Id)), LocalAgentEditStatus.Rejected);
+
+        foreach (var pending in new[] { second, first })
+        {
+            Assert(review.Begin(pending), "the reviewer may approve distinct cells in either order");
+            var latest = review.Context;
+            Assert(LocalAgentReview.TryResolve(pending, latest, out var change), "an unrelated accepted cell can be safely rebased");
+            var edit = await worker.ApplyAgentPageEditAsync(page, latest, change, token);
+            page = page with { Target = edit.Target };
+            review.Finish(pending, LocalAgentEditStatus.Applied, await Read(page));
+        }
+        Assert(Value(review.Context, cells[0]) == "첫 칸 🌱" && Value(review.Context, cells[1]) == "둘째 칸" &&
+            (cells.Length < 3 || Value(review.Context, cells[2]) == original.TextAt(cells[2])), "only the individually approved native cells changed");
+        Assert(!LocalAgentReview.TryResolve(first, review.Context, out _), "a changed target cannot replay its previous proposal");
+        var undo = await worker.UndoAsync(page.Target, token);
+        page = page with { Target = undo.Target };
+        var mid = await Read(page);
+        Assert(Value(mid, cells[0]) == original.TextAt(cells[0]) && Value(mid, cells[1]) == "둘째 칸", "each approval is exactly one native undo step");
+        undo = await worker.UndoAsync(page.Target, token);
+        var restored = await Read(page with { Target = undo.Target });
+        Assert(Value(restored, cells[0]) == original.TextAt(cells[0]) && Value(restored, cells[1]) == original.TextAt(cells[1]), "both original cell contents are restored");
+
+        static string Value(LocalAgentContext context, LocalAgentPageTarget key)
+        {
+            var start = key.Range!.Anchor;
+            var match = context.Targets!.Single(t => t.Range?.Anchor is { } a && a.Section == start.Section &&
+                a.Paragraph == start.Paragraph && a.CellPath.SequenceEqual(start.CellPath));
+            return context.TextAt(match);
         }
     }
 }

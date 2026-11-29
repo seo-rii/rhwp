@@ -7,6 +7,16 @@ if (args is ["--typing-paint-contract-only"])
     return;
 }
 
+// The interactive Windows probe copies this test host to a private PATH directory.
+if (Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_FIXTURE_APP") is { Length: > 0 } editorExe &&
+    Path.GetFileNameWithoutExtension(Environment.ProcessPath) is "codex" or "claude")
+{
+    Console.InputEncoding = Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+    var provider = args.Contains("app-server") ? LocalAgentProvider.Codex : LocalAgentProvider.Claude;
+    await LocalAgentSmoke.RunPageProviderAsync(provider, args, editorExe);
+    return;
+}
+
 if (args is ["--document-backup-contract-only"])
 {
     await DocumentBackupSmoke.RunAsync();
