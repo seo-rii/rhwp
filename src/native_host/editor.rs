@@ -403,8 +403,7 @@ impl NativeEditor {
         Ok(self.outcome(false, false))
     }
 
-    /// Preview from the original selection each time. This preserves formatting
-    /// on composition cancellation and never records intermediate Korean jamo.
+    /// The original selection and formatting remain the undo/cancel baseline.
     pub fn update_composition(
         &mut self,
         expected_revision: u64,
@@ -420,31 +419,67 @@ impl NativeEditor {
         let selection_before = composition.replacement_range.clone();
         let selection_after = Self::replacement_end(&selection_before, text)?;
         let before = composition.before;
+        let was_changed = composition.changed;
         let changed = text != composition.original_text;
-        let needs_mutation = changed || composition.changed;
+        let needs_mutation = changed || was_changed;
         let formatting = composition.typing_format.clone();
+        let point = &selection_before.anchor;
+        let single_scalar = |s: &str| {
+            let mut chars = s.chars();
+            let first = chars.next()?;
+            chars.next().is_none().then_some(first)
+        };
+        let live_scalar = if was_changed
+            && changed
+            && point == &selection_before.focus
+            && point.cell_path.is_empty()
+        {
+            composition
+                .preview_text
+                .as_deref()
+                .and_then(single_scalar)
+                .zip(single_scalar(text))
+        } else {
+            None
+        };
         if needs_mutation {
             self.check_mutation_capacity()?;
             self.check_snapshot_slots(1)?;
             let rollback = self.session.core.save_snapshot_native();
-            let result = self
-                .session
-                .core
-                .restore_snapshot_native(before)
-                .map_err(NativeHostError::from)
-                .and_then(|_| {
-                    if changed {
-                        Self::apply_replacement_with_format(
-                            &mut self.session.core,
-                            &selection_before,
-                            text,
-                            &formatting,
-                        )
-                    } else {
-                        Ok(())
+            let result = (|| {
+                let core = &mut self.session.core;
+                if let Some((previous, next)) = live_scalar {
+                    let live = NativeTextSelection {
+                        anchor: point.clone(),
+                        focus: selection_after.focus.clone(),
+                    };
+                    if Self::check_editable_text_span(core, &live).is_ok()
+                        && core.overwrite_body_preedit_scalar(
+                            point.section as usize,
+                            point.paragraph as usize,
+                            point.scalar_offset as usize,
+                            previous,
+                            next,
+                        )?
+                    {
+                        return self.session.did_mutate().map(|_| ());
                     }
-                })
-                .and_then(|_| self.session.did_mutate().map(|_| ()));
+                }
+                // Before the first changed preview the live document already is the baseline.
+                // Restore it for replacements that can affect the original spans or their styles.
+                if was_changed {
+                    core.restore_snapshot_native(before)?;
+                }
+                if changed {
+                    Self::apply_replacement_with_format(
+                        core,
+                        &selection_before,
+                        text,
+                        &formatting,
+                    )?;
+                }
+                self.session.did_mutate().map(|_| ())
+            })();
             if let Err(error) = result {
                 return Err(self.rollback_and_discard(rollback, error));
             }
