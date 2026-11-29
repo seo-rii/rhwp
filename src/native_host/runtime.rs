@@ -598,6 +598,29 @@ impl NativeRuntimeCommand {
                 .checked_add(password.as_ref().map_or(0, Vec::capacity)),
             Self::OpenRecovery { bytes, .. } => Some(bytes.capacity()),
             Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::InsertBodyParagraphs {
+                        anchor,
+                        paragraphs,
+                        style,
+                        ..
+                    },
+                ..
+            } => {
+                if !anchor.cell_path.is_empty() || paragraphs.is_empty() || paragraphs.len() > 128 {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                paragraphs
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<String>())
+                    .and_then(|n| n.checked_add(style.as_ref().map_or(0, String::capacity)))
+                    .and_then(|n| {
+                        paragraphs
+                            .iter()
+                            .try_fold(n, |total, s| total.checked_add(s.capacity()))
+                    })
+            }
+            Self::ExecuteCommand {
                 command: NativeEditCommand::InsertEquation { script, .. },
                 ..
             } => Some(script.capacity()),

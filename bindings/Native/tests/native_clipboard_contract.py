@@ -210,6 +210,26 @@ def nested_cell_contract(library, verify_save=False):
         assert cell["role"] == "tableCellParagraph" and len(start["cellPath"]) == 2
         assert not cell["text"].strip(), cell
         call("beginEdit", selection={"anchor": start, "focus": cell["end"]})
+        # The last body paragraph in this form owns a table. Appending must add a real
+        # body paragraph after that control; writing into the last empty cell is a different edit.
+        body_nodes = [n for n in original if not n["start"]["cellPath"]]
+        assert body_nodes and any(n["start"]["cellPath"] for n in original)
+        first = min((n["start"] for n in body_nodes), key=lambda p: (p["section"], p["paragraph"], p["scalarOffset"]))
+        last = max((n["end"] for n in body_nodes), key=lambda p: (p["section"], p["paragraph"], p["scalarOffset"]))
+        old_cells = [n["text"] for n in original if n["start"]["cellPath"]]
+        for placement, at in (("end", last), ("start", first)):
+            command = {"command": "insertBodyParagraphs", "position": placement, "anchor": at, "paragraphs": ["새 본문🌱", "끝 문단"]}
+            before = target["revision"]
+            rejected("invalidArgument", lambda: call("executeCommand", command={**command, "style": "missing-no-such-style"}))
+            assert target["revision"] == before and nodes(worker, target) == original
+            inserted = edit("executeCommand", command=command)
+            assert inserted["documentChanged"] and not inserted["selection"]["focus"]["cellPath"], inserted
+            with_body = nodes(worker, target)
+            assert [n["text"] for n in with_body if n["start"]["cellPath"]] == old_cells
+            texts = [n["text"] for n in with_body if not n["start"]["cellPath"]]
+            assert (texts[-2:] if placement == "end" else texts[:2]) == ["새 본문🌱", "끝 문단"], texts
+            undone = edit("undo")
+            assert undone["selection"] == {"anchor": start, "focus": cell["end"]} and nodes(worker, target) == original
         pasted = edit("pasteText", text="가😀")
         end = pasted["selection"]["focus"]
         assert end == {**start, "scalarOffset": 2}, pasted

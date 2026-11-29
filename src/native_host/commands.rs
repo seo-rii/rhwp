@@ -32,6 +32,10 @@ use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
+#[path = "body_paragraph_writing.rs"]
+mod body_paragraph_writing;
+pub use body_paragraph_writing::NativeBodyParagraphPlacement;
+
 #[path = "cell_appearance.rs"]
 pub(super) mod cell_appearance;
 #[path = "text_shape.rs"]
@@ -365,6 +369,13 @@ pub enum NativeEditCommand {
     DeleteForward {},
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
+    /// Add real body paragraphs before or after their owning controls in one history entry.
+    InsertBodyParagraphs {
+        position: NativeBodyParagraphPlacement,
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
     /// Remove one complete plain body paragraph. Preserve controls in their owning paragraph.
     DeleteBodyParagraph {
         selection: NativeTextSelection,
@@ -613,6 +624,18 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
+            NativeEditCommand::InsertBodyParagraphs {
+                position,
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_body_paragraphs(
+                expected_revision,
+                &anchor,
+                position,
+                &paragraphs,
+                style.as_deref(),
+            )?,
             NativeEditCommand::DeleteBodyParagraph { selection } => {
                 self.delete_body_paragraph(expected_revision, &selection)?
             }
@@ -1426,7 +1449,11 @@ impl NativeEditor {
         }
         // A section definition, table, footnote or header/footer belongs to its paragraph.
         // The scalar replacement adapter checks inline controls and preserves their structures.
-        if !item.controls.is_empty() {
+        Self::check_editable_text_span(self.session().document(), selection)?;
+        if !item.controls.is_empty()
+            || !item.field_ranges.is_empty()
+            || !item.orphan_field_ends.is_empty()
+        {
             return self.replace_range(revision, selection, "");
         }
         let survivor = p.min(paragraphs.len() - 2);
