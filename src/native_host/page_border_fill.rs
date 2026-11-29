@@ -34,8 +34,15 @@ fn read(core: &DocumentCore, section: u32) -> Result<Properties, NativeHostError
         ));
     }
     let json = core.get_page_border_fill_native(section as usize)?;
-    serde_json::from_str(&json)
-        .map_err(|e| NativeHostError::Core(HwpError::RenderError(e.to_string())))
+    let mut settings: Properties = serde_json::from_str(&json)
+        .map_err(|e| NativeHostError::Core(HwpError::RenderError(e.to_string())))?;
+    let definition = &core.document().sections[section as usize].section_def;
+    settings.insert(
+        "firstPageBorder".into(),
+        definition.first_page_border.into(),
+    );
+    settings.insert("firstPageFill".into(), definition.first_page_fill.into());
+    Ok(settings)
 }
 
 impl NativeDocumentSession {
@@ -73,7 +80,9 @@ impl NativeEditor {
                 } // 25 mm
                 "basis" => matches!(value.as_str(), Some("page" | "paper")),
                 "fillArea" => matches!(value.as_str(), Some("paper" | "page" | "border")),
-                "hideBorder" | "hideFill" => value.is_boolean(),
+                "hideBorder" | "hideFill" | "firstPageBorder" | "firstPageFill" => {
+                    value.is_boolean()
+                }
                 "borderLeft" | "borderRight" | "borderTop" | "borderBottom" => border_edge(value),
                 "fillType" => matches!(value.as_str(), Some("none" | "solid")),
                 "fillColor" | "patternColor" => color(value),
