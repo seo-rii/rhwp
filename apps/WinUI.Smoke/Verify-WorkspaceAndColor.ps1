@@ -59,10 +59,20 @@ function Read-Runs {
             $s=[IO.StreamReader]::new($zip.GetEntry($p).Open())
             try { $xml+=,([xml]$s.ReadToEnd()) } finally { $s.Dispose() }
         }
+        $faces=@{}
+        foreach ($group in $xml[0].SelectNodes("//*[local-name()='fontface']")) {
+            if ($group.GetAttribute('lang') -ine 'LATIN') { continue }
+            foreach ($f in $group.SelectNodes("./*[local-name()='font']")) { $faces[$f.GetAttribute('id')]=$f.GetAttribute('face') }
+        }
+        $families=@{}
+        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) {
+            $ref=$pr.SelectSingleNode("./*[local-name()='fontRef']")
+            if ($ref) { $families[$pr.GetAttribute('id')]=$faces[$ref.GetAttribute('latin')] }
+        }
         $colors=@{}
         foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) { $colors[$pr.GetAttribute('id')]=$pr.GetAttribute('textColor') }
         foreach ($run in $xml[1].SelectNodes("//*[local-name()='run'][*[local-name()='t']]")) {
-            [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join ''); color=$colors[$run.GetAttribute('charPrIDRef')]}
+            [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join ''); color=$colors[$run.GetAttribute('charPrIDRef')]; family=$families[$run.GetAttribute('charPrIDRef')]}
         }
     } finally {
         try { if ($zip) { $zip.Dispose() } } finally { $stream.Dispose() }
@@ -101,6 +111,24 @@ try {
         $null=Wait-RhwpState $app 'immediate range color' { param($x) $app.MainWindowTitle.Contains(' * ') -and !(Control $x 'TextColorSwatchC00000') }
         Save-And-Read 'Hello' '#C00000'
         $report.selected=(Read-Runs)
+        $report.stage='bounded font flyout'
+        Invoke-Control (Wait-Control 'FormattingFont') 'FormattingFont'
+        $w=Wait-Control 'FontFamilySearch'
+        $search=Control $w 'FontFamilySearch'
+        $families=Control $w 'SystemFontFamilies'
+        $rootBounds=$w.Current.BoundingRectangle
+        $width=$search.Current.BoundingRectangle.Width
+        $height=$families.Current.BoundingRectangle.Height
+        if ($width -ge $rootBounds.Width*0.8 -or $height -ge $rootBounds.Height*0.7) { throw "The native font picker is not compact ($width x $height)." }
+        $initial=@(Read-Runs | Where-Object { $_.text.Contains('Hello') })[0].family
+        $chosen=if ($initial -ieq 'Arial') { 'Consolas' } else { 'Arial' }
+        $search.SetFocus()
+        $search.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($chosen)
+        Send-RhwpKeys $app @(0x0D)
+        $null=Wait-RhwpState $app 'font applied and flyout closed' {param($x) !(Control $x 'FontFamilySearch') -and $app.MainWindowTitle.Contains(' * ')}
+        Save-And-Read 'Hello' '#C00000'
+        if (-not @(Read-Runs | Where-Object { $_.text.Contains('Hello') -and $_.family -ieq $chosen }).Count) { throw 'Selected font did not persist on the Latin text.' }
+        $report.fontPopup=[ordered]@{width=$width;listHeight=$height;family=$chosen}
         $report.stage='caret custom color'
         Send-RhwpKeys $app @(0x23)
         $w=Wait-Control 'FormattingTextColor'
@@ -126,7 +154,13 @@ try {
         $w=Wait-RhwpState $app 'both toolbar rows folded' {param($x) !(Control $x 'DocumentCommands') -and !(Control $x 'FormattingToolbar') -and (Control $x 'FileMenu')}
         Send-RhwpKeys $app @(0x11,0x70)
         $w=Wait-Control 'DocumentCommands'
-        Select-Menu 'ViewMenu' 'CustomizeQuickActions'
+        $w=Wait-Control 'ViewMenu'
+        Click (Control $w 'ViewMenu')
+        $w=Wait-Control 'CustomizeQuickActions'
+        $item=Control $w 'CustomizeQuickActions'
+        $report.viewMenuWidthRatio=$item.Current.BoundingRectangle.Width/(Control $w 'ViewMenu').Current.BoundingRectangle.Height
+        if ($report.viewMenuWidthRatio -gt 10) { throw 'View menu is wider than ten menu-header heights.' }
+        Invoke-Control $w 'CustomizeQuickActions'
         $null=Wait-RhwpState $app 'native customization owned by editor' {
             $h=[RhwpAcceptanceInput]::GetForegroundWindow()
             if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {

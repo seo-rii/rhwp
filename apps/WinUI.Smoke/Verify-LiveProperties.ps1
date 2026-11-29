@@ -188,6 +188,16 @@ function Open-SelectedCellBorders {
     $null = Wait-RhwpState $app 'first cell selected' { param($w) (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq '셀 1개 선택됨' } 12
     Send-RhwpKeys $app @(0x10,0x27)
     $w = Wait-RhwpState $app 'two selected cells' { param($w) Visible $w 'TableMergeCells' } 12
+    if (!$result.Contains('verifiedTableOverflow')) {
+        $more = Visible (Find-RhwpId $w 'TableContextToolbar') 'MoreButton'
+        $null = Open-FlyoutButton $more
+        $w = Wait-RhwpState $app 'table properties and size in the overflow' { param($w)
+            (Visible $w 'TableToolbarProperties' -Flyout) -and (Visible $w 'TableToolbarSize' -Flyout)
+        } 12
+        $result.verifiedTableOverflow = $true
+        Send-RhwpKeys $app @(0x1B)
+        $w = Wait-RhwpState $app 'table overflow dismissed' { param($w) !(Visible $w 'TableToolbarProperties' -Flyout) } 12
+    }
     $button = Visible (Find-RhwpId $w 'TableContextToolbar') 'TableCellAppearance'
     $result.tableFormatOverflow = $false
     if (!$button) {
