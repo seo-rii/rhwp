@@ -27,6 +27,8 @@ public sealed partial class DocumentEditor
 
     internal void ApplyPreferences(EditorPreferences updated)
     {
+        bool autoSaveChanged = updated.AutoSaveOriginal != preferences.AutoSaveOriginal ||
+            updated.AutoSaveIntervalMinutes != preferences.AutoSaveIntervalMinutes;
         bool recoveryChanged = updated.RecoveryEnabled != preferences.RecoveryEnabled ||
             updated.RecoveryIntervalMinutes != preferences.RecoveryIntervalMinutes ||
             updated.IdleSaveEnabled != preferences.IdleSaveEnabled ||
@@ -34,6 +36,11 @@ public sealed partial class DocumentEditor
         if (preferences.SmoothKeyboardNavigation && !updated.SmoothKeyboardNavigation)
             CancelKeyboardNavigation();
         ApplyEditorPreferences(updated);
+        if (autoSaveChanged)
+        {
+            StopOriginalAutoSave();
+            ScheduleOriginalAutoSave();
+        }
         if (recoveryChanged && !closing)
             RefreshRecoverySchedule();
     }
@@ -110,6 +117,19 @@ public sealed partial class DocumentEditor
             };
 
             var files = new StackPanel { Spacing = 12 };
+            files.Children.Add(SettingsHeading("문서 저장"));
+            var autoSave = new CheckBox { Content = "편집한 원본 문서 자동 저장", IsChecked = preferences.AutoSaveOriginal };
+            NumberBox autoInterval = AddRecoverySetting(files, autoSave, "AutoSaveOriginal",
+                "자동 저장 간격(분)", "AutoSaveIntervalMinutes", preferences.AutoSaveIntervalMinutes,
+                EditorPreferences.MinRecoveryIntervalMinutes, EditorPreferences.MaxRecoveryIntervalMinutes);
+            files.Children.Add(new TextBlock
+            {
+                Text = "자동 저장할 때 바로 전 버전을 문서와 같은 폴더에 .bak 파일로 보관합니다.",
+                TextWrapping = TextWrapping.Wrap,
+            });
+            var manualBackup = new CheckBox { Content = "수동 저장할 때도 .bak 파일 만들기", IsChecked = preferences.BackupOnManualSave };
+            AutomationProperties.SetAutomationId(manualBackup, "BackupOnManualSave");
+            files.Children.Add(manualBackup);
             files.Children.Add(SettingsHeading("복구용 자동 저장"));
             files.Children.Add(new TextBlock
             {
@@ -147,6 +167,9 @@ public sealed partial class DocumentEditor
                     ShowRecentFonts = showRecent.IsChecked == true,
                     RecentFontCount = count,
                     FontSets = fontSets.ToArray(),
+                    AutoSaveOriginal = autoSave.IsChecked == true,
+                    AutoSaveIntervalMinutes = ReadRecoveryTime(autoInterval, preferences.AutoSaveIntervalMinutes),
+                    BackupOnManualSave = manualBackup.IsChecked == true,
                     RecoveryEnabled = recoveryEnabled.IsChecked == true,
                     RecoveryIntervalMinutes = ReadRecoveryTime(recoveryInterval, preferences.RecoveryIntervalMinutes),
                     SmoothKeyboardNavigation = smoothNavigation.IsChecked == true,

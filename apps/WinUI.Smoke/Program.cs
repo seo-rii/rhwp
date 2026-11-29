@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--document-backup-contract-only"])
+{
+    await DocumentBackupSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--blank-tab-contract-only"])
 {
     await EditorSmoke.CheckBlankTabContractAsync();
