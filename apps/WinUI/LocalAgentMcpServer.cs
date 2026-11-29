@@ -178,6 +178,37 @@ internal static class LocalAgentMcpServer
                 return TextResult(JsonSerializer.Serialize(decisions));
             }
 
+            var extra = LocalAgentDocumentTools.For(review.Initial).FirstOrDefault(t => t.Name == name);
+            if (extra is not null)
+            {
+                try
+                {
+                    var args = parameters.TryGetProperty("arguments", out var supplied) ? supplied : JsonSerializer.SerializeToElement(new { });
+                    if (args.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected an arguments object.");
+                    review.NotifyTool(extra.Name);
+                    if (extra.Read is not null && review.ReadDocument is not null)
+                    {
+                        var context = review.Context;
+                        if (!extra.Available(context)) throw new InvalidOperationException("The captured document is no longer available.");
+                        object result = await review.ReadDocument(review, extra, context, args, token).ConfigureAwait(false);
+                        return TextResult(JsonSerializer.Serialize(result, LocalAgentCli.PromptJson));
+                    }
+                    if (extra.Propose is null || GetString(args, "expectedSha256") is not { } digest)
+                        throw new InvalidDataException("Read the current context and pass its expectedSha256.");
+                    var source = review.Observed(digest);
+                    if (!extra.Available(source)) throw new InvalidOperationException("This tool is unavailable for the target.");
+                    var proposal = extra.Propose(source, args);
+                    if (proposal.Operation is null || proposal.ContextSha256 != digest)
+                        throw new InvalidDataException("The typed proposal did not match the captured document.");
+                    var entry = review.Propose(proposal);
+                    return TextResult(JsonSerializer.Serialize(new { id = entry.Id, status = entry.Status.ToString().ToLowerInvariant() }));
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or ArgumentException or JsonException or OverflowException or FormatException)
+                {
+                    return TextResult(ex.Message, isError: true);
+                }
+            }
+
             if (name is not ("propose_page_edit" or "propose_replacement") ||
                 name != ProposalTool(review.Initial) || !parameters.TryGetProperty("arguments", out var arguments) ||
                 GetString(arguments, "expectedSha256") is not { } expected ||
@@ -200,9 +231,17 @@ internal static class LocalAgentMcpServer
         context.Scope == "page" ? "propose_page_edit" : "propose_replacement";
 
     internal static string[] ToolNames(LocalAgentContext context) =>
-        context.CanPropose ? ["read_context", ProposalTool(context), "review_edits"] : ["read_context"];
+        [.. (context.CanPropose ? new[] { "read_context", ProposalTool(context), "review_edits" } : ["read_context"]),
+         .. LocalAgentDocumentTools.For(context).Select(t => t.Name)];
 
-    private static object[] Tools(LocalAgentContext context)
+    private static object[] Tools(LocalAgentContext context) =>
+        [.. CoreTools(context), .. LocalAgentDocumentTools.For(context).Select(t => (object)new
+        {
+            name = t.Name, description = t.Description, inputSchema = t.InputSchema,
+            annotations = new { readOnlyHint = t.Read is not null, openWorldHint = false },
+        })];
+
+    private static object[] CoreTools(LocalAgentContext context)
     {
         var read = new
         {

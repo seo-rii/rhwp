@@ -27,6 +27,17 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     internal event Action<string>? ToolCalled;
     internal volatile bool Discovered;
     internal LocalAgentContext Initial { get; } = initial;
+    internal Func<LocalAgentReview, LocalAgentMcpTool, LocalAgentContext, System.Text.Json.JsonElement,
+        CancellationToken, Task<object>>? ReadDocument { get; init; }
+
+    internal bool IsCurrent(LocalAgentContext value) { lock (gate) return !invalid && ReferenceEquals(current, value); }
+
+    internal LocalAgentContext Observed(string digest)
+    {
+        lock (gate)
+            return !invalid && observed.TryGetValue(digest, out var snapshot) ? snapshot :
+                throw new InvalidOperationException("Read the current document context and supply its digest.");
+    }
     internal LocalAgentContext Context { get { lock (gate) return current; } }
     internal LocalAgentEdit[] Edits { get { lock (gate) return edits.ToArray(); } }
     internal void NotifyTool(string name) => ToolCalled?.Invoke(name);
@@ -68,6 +79,8 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     internal static bool TryResolve(LocalAgentEdit edit, LocalAgentContext latest, out LocalAgentProposal proposal)
     {
         proposal = edit.Proposal;
+        if (edit.Proposal.Operation is { CanRebase: false } && latest.Source != edit.Original.Source)
+            return false;
         if (edit.Original.Scope == "selection")
             return latest == edit.Original && latest.Accepts(proposal);
         if (edit.Address is not { Range: { } oldRange } || latest.Scope != "page" ||
@@ -78,7 +91,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
             SamePosition(range.Anchor, oldRange.Anchor) && SamePosition(range.Focus, oldRange.Focus));
         if (target is null || latest.TextAt(target) != edit.Before)
             return false;
-        proposal = new(latest.ComputeHash(), edit.Proposal.Replacement, target.Id);
+        proposal = edit.Proposal with { ContextSha256 = latest.ComputeHash(), TargetId = target.Id };
         return latest.Accepts(proposal);
     }
 

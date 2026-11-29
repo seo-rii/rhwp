@@ -140,7 +140,24 @@ public sealed partial class DocumentEditor
                     !LocalAgentReview.TryResolve(entry, context, out var change))
                     throw new InvalidOperationException(StaleChatProposal);
                 LocalAgentContext next;
-                if (chatSelection is { } selected)
+                if (change.Operation is { } operation)
+                {
+                    if (context.Source != current.Target || context.FontGeneration != current.FontGeneration ||
+                        (context.Scope == "page" ? context.PageNumber != current.Page + 1 : chatSelection?.Matches(editorInfo) != true) ||
+                        context.RangeFor(change) is not { } range)
+                        throw new InvalidOperationException(StaleChatProposal);
+                    EditResult edit = await operation.ApplyAsync(worker, current, context, range, CancellationToken.None);
+                    written = true;
+                    directEditing = true;
+                    preferredX = null;
+                    await RefreshEditedPageAsync(current, edit);
+                    await UpdateDirectGeometryAsync(followCaret: false);
+                    if (page is not { } updated || updated.Target != edit.Target || updated.FontGeneration != current.FontGeneration)
+                        throw new InvalidOperationException(StaleChatProposal);
+                    next = context.Scope == "selection" ? LocalAgentContext.NoDocument :
+                        await CaptureLocalAgentContextAsync(updated, null, CancellationToken.None);
+                }
+                else if (chatSelection is { } selected)
                 {
                     if (ReplacementRestriction(selected.Range, change.Replacement) is { } error)
                         throw new InvalidOperationException(error);
@@ -257,7 +274,7 @@ public sealed partial class DocumentEditor
                 var diff = new StackPanel { Spacing = 4 };
                 diff.Children.Add(ChatText("현재", 12));
                 diff.Children.Add(ChatText(entry.Before.Length == 0 ? "(비어 있음)" : entry.Before, selectable: true));
-                var proposed = ChatText("제안 문구", 12);
+                var proposed = ChatText(entry.Proposal.Operation?.Label ?? "제안 문구", 12);
                 proposed.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
                 diff.Children.Add(new Border { Child = proposed, BorderThickness = new(3, 0, 0, 0),
                     Padding = new(6, 0, 0, 0), BorderBrush = (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"] });
@@ -333,7 +350,7 @@ public sealed partial class DocumentEditor
             chatSession ??= new LocalAgentChatSession((LocalAgentProvider)ChatProvider.SelectedIndex);
             chatDocumentId = current?.Target.DocumentId;
             chatSelection = selection;
-            var review = new LocalAgentReview(context);
+            var review = new LocalAgentReview(context) { ReadDocument = ReadLiveChatToolAsync };
             chatReview = review;
             var turn = new StackPanel { Spacing = 7 };
             var question = ChatCard(ChatText(message, selectable: true));
@@ -371,7 +388,7 @@ public sealed partial class DocumentEditor
                 string label = tool switch
                 {
                     "read_context" => "문서 읽기", "propose_page_edit" => "문단·표 셀 변경 제안",
-                    "propose_replacement" => "선택 범위 변경 제안", _ => "승인 결과 확인",
+                    "propose_replacement" => "선택 범위 변경 제안", "review_edits" => "승인 결과 확인", _ => tool,
                 };
                 if (toolList.Children.Count >= 64) toolList.Children.RemoveAt(0);
                 toolList.Children.Add(ChatText($"{++calls}. {label}", 12));

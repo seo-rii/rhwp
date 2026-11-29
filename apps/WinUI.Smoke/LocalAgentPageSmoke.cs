@@ -143,26 +143,6 @@ internal static partial class LocalAgentSmoke
         string prompt;
         if (provider == LocalAgentProvider.Codex)
         {
-            JsonElement init = await Input("initialize");
-            await Emit(new { id = init.GetProperty("id").GetInt32(), result = new { } });
-            await Input("initialized");
-            await Input("thread/start");
-            await Emit(new { id = 2, result = new { thread = new { id = thread } } });
-            await Input("mcpServerStatus/list");
-            await Emit(new { id = 3, result = new { data = new[] { new { name = "rhwp", tools = new { read_context = new { }, propose_page_edit = new { }, review_edits = new { } } } } } });
-            var turn = await Input("turn/start");
-            prompt = turn.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()!;
-            await Emit(new { id = 4, result = new { turn = new { id = "t" } } });
-            await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "msg", delta = "첫" } });
-        }
-        else
-        {
-            prompt = await Console.In.ReadToEndAsync();
-            await Emit(new { type = "stream_event", @event = new { type = "message_start", message = new { id = "msg" } } });
-            await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = "첫" } } });
-        }
-        if (provider == LocalAgentProvider.Codex)
-        {
             string config = flags.Single(flag => flag.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal));
             args = ReadList("args");
             allowed = ReadList("enabled_tools");
@@ -179,9 +159,30 @@ internal static partial class LocalAgentSmoke
             allowed = flags[Array.IndexOf(flags, "--allowedTools") + 1].Split(',')
                 .Select(t => t.Replace("mcp__rhwp__", "", StringComparison.Ordinal)).ToArray();
         }
+        if (provider == LocalAgentProvider.Codex)
+        {
+            JsonElement init = await Input("initialize");
+            await Emit(new { id = init.GetProperty("id").GetInt32(), result = new { } });
+            await Input("initialized");
+            await Input("thread/start");
+            await Emit(new { id = 2, result = new { thread = new { id = thread } } });
+            await Input("mcpServerStatus/list");
+            await Emit(new { id = 3, result = new { data = new[] { new { name = "rhwp", tools = allowed.ToDictionary(n => n, _ => new { }) } } } });
+            var turn = await Input("turn/start");
+            prompt = turn.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()!;
+            await Emit(new { id = 4, result = new { turn = new { id = "t" } } });
+            await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "msg", delta = "첫" } });
+        }
+        else
+        {
+            prompt = await Console.In.ReadToEndAsync();
+            await Emit(new { type = "stream_event", @event = new { type = "message_start", message = new { id = "msg" } } });
+            await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = "첫" } } });
+        }
         Assert(command == (editorExe ?? Environment.ProcessPath) && args is [LocalAgentMcpServer.Command, _] &&
             args[1] == Path.GetFileName(Environment.CurrentDirectory) &&
-            allowed.SequenceEqual(new[] { "read_context", "propose_page_edit", "review_edits" }), "actual provider command and scoped allowlist");
+            new[] { "read_context", "propose_page_edit", "review_edits" }.All(n => allowed.Contains(n)) &&
+            allowed.Distinct().Count() == allowed.Length, "actual provider command and scoped allowlist");
         string[] launch = Path.GetFileNameWithoutExtension(command) == "dotnet" ? [typeof(LocalAgentSmoke).Assembly.Location] : [];
         using var child = Process.Start(LocalAgentCli.CreateStartInfo(command, Environment.CurrentDirectory, [.. launch, .. args]))
             ?? throw new InvalidOperationException("Could not start MCP child.");

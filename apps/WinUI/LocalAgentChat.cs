@@ -89,12 +89,18 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     {
         if (!CanPropose || proposal.ContextSha256 != ComputeHash())
             return false;
+        if (proposal.Operation is not null)
+            return Source is not null && RangeFor(proposal) is not null && proposal.Replacement.Length <= LocalAgentCli.MaxSelectionLength;
         if (Scope == "selection")
             return proposal.TargetId is null && proposal.Replacement != Text && LocalAgentMcpServer.IsValidReplacement(proposal.Replacement);
         return Targets?.FirstOrDefault(t => t.Id == proposal.TargetId) is { Range: not null } item &&
             proposal.Replacement is { Length: <= LocalAgentCli.MaxSelectionLength } text &&
             !text.Any(char.IsControl) && text != TextAt(item);
     }
+
+    internal TextSelection? RangeFor(LocalAgentProposal proposal) => Scope == "selection"
+        ? proposal.TargetId is null ? SelectedRange : null
+        : Targets?.FirstOrDefault(t => t.Id == proposal.TargetId)?.Range;
 
     internal string ComputeHash()
     {
@@ -109,7 +115,10 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
 }
 
 internal sealed record LocalAgentPageTarget(string Id, string Location, int Offset, int Length, TextSelection? Range);
-internal sealed record LocalAgentProposal(string ContextSha256, string Replacement, string? TargetId = null);
+internal sealed record LocalAgentProposal(string ContextSha256, string Replacement, string? TargetId = null)
+{
+    internal LocalAgentOperation? Operation { get; init; }
+}
 internal sealed record LocalAgentReply(string Text, LocalAgentReview? Review = null);
 internal sealed record LocalAgentTurn(string Instruction, string Reply)
 {

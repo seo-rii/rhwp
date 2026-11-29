@@ -18,9 +18,8 @@ internal sealed partial class NativeWorkerDispatcher
             (context.PageNumber is uint sheet && sheet != page.Page + 1) ||
             !LocalAgentReview.TryResolve(edit, context, out var proposal))
             return AgentPreviewGeometry.Empty;
-        TextSelection? range = context.Scope == "selection" ? context.SelectedRange :
-            context.Targets?.FirstOrDefault(item => item.Id == proposal.TargetId)?.Range;
-        if (range is null) return AgentPreviewGeometry.Empty;
+        if (context.RangeFor(proposal) is not { } captured) return AgentPreviewGeometry.Empty;
+        TextSelection range = proposal.Operation?.PreviewRange(captured) ?? captured;
 
         var a = range.Anchor;
         var b = range.Focus;
