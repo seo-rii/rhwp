@@ -105,7 +105,7 @@ internal static partial class LocalAgentDocumentTools
         Add("set_header_footer", "머리말·꼬리말 변경", "Set the first header or footer paragraph for both page sides of the first section.",
             new { kind = new { type = "string", @enum = new[] { "header", "footer" } }, text = bodyText }, ["kind", "text"]);
         Add("select_text", "텍스트 선택", "Select the exact text in the document after review.", new { find, occurrence, targetId }, ["find"]);
-        tools.Add(new("insert_picture", "Ask the user to pick a local image on approval. Insert inline immediately after the exact body text or at the end of the document. Width in mm keeps the original aspect ratio and fits the text width.",
+        tools.Add(new("insert_picture", "Ask the user to pick a local image on approval. Insert inline after exact text or at the document end. With read_context.supportsPictureCellAnchors, after also supports table or nested-table text. For an observed empty cell paragraph use position after with its targetId alone. Width in mm preserves aspect ratio and fits the containing text area.",
             WriteSchema(new { position = new { type = "string", @enum = new[] { "end", "after" } }, after, occurrence, targetId,
                 purpose = Text(200, true), widthMm = new { type = "number", minimum = 5, maximum = 400 } }, "position"),
             c => c.Scope == "page" && c.CanInsertPictureAt, ProposePicture));
@@ -247,18 +247,28 @@ internal static partial class LocalAgentDocumentTools
             id = LocalAgentContext.EndTarget;
             description = "문서 끝";
         }
-        else if (placement == "after" && args.TryGetProperty("after", out var anchor) && anchor.GetString() is { Length: > 0 and <= 500 } text)
+        else if (placement == "after")
         {
-            var found = ResolveTextTarget(c, args, text, args.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
+            bool hasText = args.TryGetProperty("after", out var anchor);
+            string? text = hasText ? anchor.GetString() : null;
+            bool hasOccurrence = args.TryGetProperty("occurrence", out var occurrence);
+            if (hasText && text is not { Length: > 0 and <= 500 } ||
+                !hasText && (hasOccurrence || !args.TryGetProperty("targetId", out var observed) || observed.GetString() is not { Length: > 0 }))
+                throw new InvalidDataException("Supply exact after text, or only the observed targetId of an empty table-cell paragraph.");
+            var found = ResolveTextTarget(c, args, text, hasOccurrence ? occurrence.GetInt32() : null);
             point = found.Match.Focus;
-            if (point.CellPath.Length != 0)
-                throw new InvalidDataException("Select text in a body paragraph for position after.");
+            if (point.CellPath.Length != 0 && !c.CanInsertPictureAtCell)
+                throw new InvalidDataException("This native editor cannot insert an addressed picture into a cell.");
+            if (!hasText && (point.CellPath.Length == 0 || found.Text.Length != 0 || point.ScalarOffset != 0 ||
+                found.Range.Anchor.ScalarOffset != 0 || !SameTextLeaf(found.Range.Anchor, point)))
+                throw new InvalidDataException("A targetId by itself must identify an observed empty table-cell paragraph.");
             id = found.Id;
-            description = $"「{text}」 바로 뒤";
+            description = hasText ? (point.CellPath.Length == 0 ? $"「{text}」 바로 뒤" : $"표 셀의 「{text}」 바로 뒤")
+                : $"빈 표 셀 문단 · {id}";
         }
         else
         {
-            throw new InvalidDataException("Choose document end or specify the body text after which to insert the picture.");
+            throw new InvalidDataException("Choose document end or an observed position after text or in an empty table cell.");
         }
         string sizing = width is double value
             ? $"너비 {value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} mm" : "원본 크기";

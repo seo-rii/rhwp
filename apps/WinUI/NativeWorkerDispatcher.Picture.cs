@@ -41,7 +41,9 @@ internal sealed partial class NativeWorkerDispatcher
     internal Task<EditResult> InsertAddressedPictureAsync(DocumentTarget expected, byte[] bytes, bool atEnd, TextPosition anchor,
         double? widthMm, CancellationToken cancellation)
     {
-        object placement = atEnd ? new { kind = "end" } : new { kind = "after", anchor.Section, anchor.Paragraph, anchor.ScalarOffset };
+        object placement = atEnd ? new { kind = "end" }
+            : anchor.CellPath.Length != 0 ? new { kind = "cell", position = anchor }
+            : new { kind = "after", anchor.Section, anchor.Paragraph, anchor.ScalarOffset };
         return SendPictureAsync(expected, bytes, new { placement, widthMm }, cancellation);
     }
 
