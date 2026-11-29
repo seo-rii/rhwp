@@ -446,7 +446,7 @@ fn edge_mask(cell: &Cell, range: CellRange, scope: NativeCellBorderScope) -> [bo
     }
 }
 
-pub(super) fn with_batch(
+pub(in crate::native_host) fn with_batch(
     core: &mut DocumentCore,
     edit: impl FnOnce(&mut DocumentCore) -> Result<(), NativeHostError>,
 ) -> Result<(), NativeHostError> {

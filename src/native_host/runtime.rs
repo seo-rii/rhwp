@@ -636,6 +636,10 @@ impl NativeRuntimeCommand {
                     n.checked_add(super::commands::cell_appearance::property_bytes(character))
                 }),
             Self::ExecuteCommand {
+                command: NativeEditCommand::SetDocumentPageLayout { change },
+                ..
+            } => Some(change.retained_bytes()),
+            Self::ExecuteCommand {
                 command: NativeEditCommand::SetPageBorderFill { properties, .. },
                 ..
             } => Some(super::commands::cell_appearance::property_bytes(properties)),

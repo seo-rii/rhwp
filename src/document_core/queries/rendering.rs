@@ -3885,7 +3885,12 @@ impl DocumentCore {
         }
 
         section.raw_stream = None;
-        let page_count = self.recompose_and_paginate();
+        let page_count = if self.batch_mode {
+            self.recompose_section(section_idx);
+            self.page_count()
+        } else {
+            self.recompose_and_paginate()
+        };
         Ok(format!("{{\"ok\":true,\"pageCount\":{}}}", page_count))
     }
 
@@ -4028,9 +4033,13 @@ impl DocumentCore {
         }
 
         // 재조판 + 재페이지네이션
-        self.recompose_all_with_horizontal_shaping();
-        self.mark_all_sections_dirty();
-        self.paginate();
+        if self.batch_mode {
+            self.recompose_section(section_idx);
+        } else {
+            self.recompose_all_with_horizontal_shaping();
+            self.mark_all_sections_dirty();
+            self.paginate();
+        }
         // 각주 영역 폭도 본문 폭을 따르므로 이미 있는 각주를 새 폭으로 다시 나눈다.
         if wrap_changed {
             self.reflow_body_footnotes(section_idx);

@@ -462,6 +462,10 @@ pub enum NativeEditCommand {
         section: u32,
         settings: NativePageSetupSettings,
     },
+    /// Apply the same sparse Studio layout change to every document section in one undo step.
+    SetDocumentPageLayout {
+        change: super::page_layout::NativeDocumentPageLayout,
+    },
     SetPageBorderFill {
         section: u32,
         properties: serde_json::Map<String, serde_json::Value>,
@@ -707,6 +711,9 @@ impl NativeEditor {
                 all,
                 action,
             } => self.edit_table_grid(expected_revision, selection, all, action)?,
+            NativeEditCommand::SetDocumentPageLayout { change } => {
+                self.set_document_page_layout(expected_revision, change)?
+            }
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }
