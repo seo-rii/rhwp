@@ -48,7 +48,7 @@ internal static partial class LocalAgentDocumentTools
                     enabled = ctx.CanPropose && (cmd.Break ? target is not null && CommandBodyCaret(target) :
                         cmd.CanRun is null || target is not null && cmd.CanRun(target)) }) });
             }));
-        tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text. Header/footer field commands require headerFooter, paragraph and offset in that header/footer.",
+        tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text. Header/footer field commands require headerFooter; paragraph and offset default to zero.",
             WriteSchema(new {
                 command = new { type = "string", minLength = 1, maxLength = 100, description = "Use an id returned by list_commands for this document." }, targetId = new { type = "string" },
                 find = new { type = "string", minLength = 1, maxLength = 500 }, occurrence = new { type = "integer", minimum = 1 },
