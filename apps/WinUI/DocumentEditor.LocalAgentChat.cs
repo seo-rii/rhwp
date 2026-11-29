@@ -1,4 +1,3 @@
-using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -10,7 +9,10 @@ public sealed partial class DocumentEditor
     private ulong? chatDocumentId;
     private CancellationTokenSource? chatRequest;
     private Task<LocalAgentReply>? chatAgentRun;
-    private (LocalAgentSelection Selection, string Text)? chatProposal;
+    private sealed record ReviewedChatProposal(PageInfo Page, LocalAgentSelection? Selection,
+        LocalAgentContext Context, LocalAgentProposal Change);
+    private const string StaleChatProposal = "제안의 대상이 바뀌었습니다. 현재 문서에서 다시 요청하세요.";
+    private ReviewedChatProposal? chatProposal;
 
     private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
     {
@@ -87,8 +89,12 @@ public sealed partial class DocumentEditor
             !string.IsNullOrWhiteSpace(ChatInstruction.Text);
         ChatStop.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
         ChatReset.IsEnabled = idle && hasHistory;
-        ChatApply.IsEnabled = idle && DocumentActionsAvailable && chatProposal is { } proposal &&
-            proposal.Selection.Matches(editorInfo);
+        bool currentProposal = chatProposal is { } proposal && CanApplyChatProposal(proposal);
+        ChatApply.IsEnabled = idle && DocumentActionsAvailable && currentProposal;
+        if (idle && chatProposal is not null && !currentProposal)
+            SetChatStatus(StaleChatProposal);
+        else if (idle && currentProposal && ChatStatus.Text == StaleChatProposal)
+            SetChatStatus("");
     }
 
     private void SetChatStatus(string message)
@@ -97,10 +103,26 @@ public sealed partial class DocumentEditor
         ChatStatus.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void SetChatProposal(LocalAgentSelection? selection, string? text)
+    private bool CanApplyChatProposal(ReviewedChatProposal proposal) =>
+        !HasActiveComposition && page is { } current && current.Target == proposal.Page.Target &&
+        (proposal.Selection is { } selected ? selected.Matches(editorInfo) :
+            current.Page == proposal.Page.Page && current.FontGeneration == proposal.Page.FontGeneration);
+
+    private void SetChatProposal(ReviewedChatProposal? proposal)
     {
-        chatProposal = selection is not null && text is not null ? (selection, text) : null;
-        ChatProposal.Text = text ?? "";
+        chatProposal = proposal;
+        ChatProposal.Header = "대체 제안";
+        ChatProposal.Text = proposal?.Change.Replacement ?? "";
+        ChatApply.Content = "선택한 텍스트 바꾸기";
+        if (proposal?.Change.TargetId is { } id && proposal.Context.Targets?.SingleOrDefault(t => t.Id == id) is { } item)
+        {
+            string original = proposal.Context.TextAt(item);
+            string replacement = proposal.Change.Replacement;
+            ChatProposal.Header = $"{proposal.Page.Page + 1}쪽 · {item.Location}";
+            ChatProposal.Text = $"현재\n{(original.Length == 0 ? "(비어 있음)" : original)}\n\n" +
+                $"변경 후\n{(replacement.Length == 0 ? "(비어 있음)" : replacement)}";
+            ChatApply.Content = "이 위치에 적용";
+        }
         ChatApply.Visibility = ChatProposal.Visibility = chatProposal is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -115,16 +137,50 @@ public sealed partial class DocumentEditor
         chatDocumentId = null;
         ChatTranscript.Text = "";
         SetChatStatus("");
-        SetChatProposal(null, null);
+        SetChatProposal(null);
         RefreshLocalAgentChat();
     }
 
     private async void OnApplyChatProposalClicked(object sender, RoutedEventArgs args)
     {
-        if (!DocumentActionsAvailable || chatProposal is not { } proposal)
+        if (!DocumentActionsAvailable || chatProposal is not { } proposal || !CanApplyChatProposal(proposal))
             return;
-        SetChatProposal(null, null);
-        await EnqueueDirectEdit(() => ApplyLocalAgentTextAsync(proposal.Selection, proposal.Text));
+        await EnqueueDirectEdit(async () =>
+        {
+            if (!CanApplyChatProposal(proposal) || page is not { } current)
+            {
+                SetChatStatus(StaleChatProposal);
+                return;
+            }
+            if (proposal.Selection is { } selection)
+            {
+                if (!await ApplyLocalAgentTextAsync(selection, proposal.Change.Replacement))
+                {
+                    SetChatStatus("선택이 바뀌었습니다. 현재 선택에서 다시 요청하세요.");
+                    return;
+                }
+            }
+            else
+            {
+                EditResult edit;
+                try
+                {
+                    edit = await worker.ApplyAgentPageEditAsync(current, proposal.Context, proposal.Change, CancellationToken.None);
+                }
+                catch (Exception error) when (error is InvalidOperationException or InvalidDataException)
+                {
+                    SetChatStatus("제안을 적용할 수 없습니다. " + error.Message);
+                    return;
+                }
+                directEditing = true;
+                preferredX = null;
+                await RefreshEditedPageAsync(current, edit);
+                await UpdateDirectGeometryAsync(followCaret: true);
+                RestorePageEditFocus();
+            }
+            SetChatProposal(null);
+            SetChatStatus("변경을 적용했습니다.");
+        });
     }
 
     private async void OnSendChatClicked(object sender, RoutedEventArgs args)
@@ -136,7 +192,7 @@ public sealed partial class DocumentEditor
         string message = ChatInstruction.Text.Trim();
         using var request = new CancellationTokenSource();
         chatRequest = request;
-        SetChatProposal(null, null);
+        SetChatProposal(null);
         SetChatStatus("응답을 기다리는 중…");
         RefreshLocalAgentChat();
         try
@@ -164,14 +220,15 @@ public sealed partial class DocumentEditor
             ChatInstruction.Text = "";
             SetChatStatus("");
 
-            if (selection is not null && reply.Proposal is { } proposal &&
-                context.Text != proposal.Replacement && selection.Matches(editorInfo))
+            if (current is not null && reply.Proposal is { } proposal && context.Accepts(proposal))
             {
-                string? restriction = ReplacementRestriction(selection.Range, proposal.Replacement);
-                if (restriction is null)
-                    SetChatProposal(selection, proposal.Replacement);
-                else
+                var review = new ReviewedChatProposal(current, selection, context, proposal);
+                if (!CanApplyChatProposal(review))
+                    SetChatStatus(StaleChatProposal);
+                else if (selection is not null && ReplacementRestriction(selection.Range, proposal.Replacement) is { } restriction)
                     SetChatStatus(restriction);
+                else if (selection is null || context.Text != proposal.Replacement)
+                    SetChatProposal(review);
             }
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
@@ -210,32 +267,6 @@ public sealed partial class DocumentEditor
         if (current is null)
             return LocalAgentContext.NoDocument;
 
-        DocumentAutomationSnapshot? snapshot = await worker.GetAutomationPageAsync(current, cancellation);
-        if (snapshot is null)
-            return new LocalAgentContext("page", "", Truncated: true, CanPropose: false, current.Page + 1);
-
-        var content = new StringBuilder();
-        bool truncated = snapshot.Truncated;
-        foreach (DocumentAutomationParagraph paragraph in snapshot.Paragraphs)
-        {
-            if (paragraph.Text.Length == 0)
-                continue;
-            int separator = content.Length > 0 ? 1 : 0;
-            int remaining = LocalAgentCli.MaxSelectionLength - content.Length - separator;
-            if (remaining <= 0)
-            {
-                truncated = true;
-                break;
-            }
-            int length = Math.Min(paragraph.Text.Length, remaining);
-            if (length < paragraph.Text.Length && char.IsHighSurrogate(paragraph.Text[length - 1]))
-                length--;
-            if (separator > 0)
-                content.Append('\n');
-            content.Append(paragraph.Text.AsSpan(0, length));
-            truncated |= !paragraph.TextComplete || length != paragraph.Text.Length;
-        }
-
-        return new LocalAgentContext("page", content.ToString(), truncated, CanPropose: false, current.Page + 1);
+        return LocalAgentContext.FromPage(current, await worker.GetAgentPageAsync(current, cancellation));
     }
 }

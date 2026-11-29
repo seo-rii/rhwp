@@ -30,11 +30,7 @@ internal static class LocalAgentMcpServer
         {
             string workspace = Path.Combine(WorkspaceRoot(), session.ToString("N"));
             LocalAgentContext context = ReadBoundedFile<LocalAgentContext>(Path.Combine(workspace, ContextFile));
-            if (context.Text is not { Length: <= LocalAgentCli.MaxSelectionLength } ||
-                context.Scope is not ("none" or "page" or "selection") ||
-                (context.Scope == "none" && context != LocalAgentContext.NoDocument) ||
-                (context.CanPropose && (context.Scope != "selection" || context.Truncated ||
-                    string.IsNullOrWhiteSpace(context.Text))))
+            if (!context.IsValid)
                 return 2;
 
             using var input = new StreamReader(Console.OpenStandardInput(), Utf8);
@@ -55,7 +51,7 @@ internal static class LocalAgentMcpServer
     internal static T ReadBoundedFile<T>(string path) where T : class
     {
         using var file = File.OpenRead(path);
-        if (file.Length > MaxMessageLength)
+        if (file.Length > 2 * MaxMessageLength)
             throw new InvalidDataException("AI 요청 데이터가 허용 크기를 초과했습니다.");
         return JsonSerializer.Deserialize<T>(file) ?? throw new InvalidDataException("AI 요청 데이터를 읽을 수 없습니다.");
     }
@@ -69,6 +65,7 @@ internal static class LocalAgentMcpServer
     {
         bool initialized = false;
         bool proposed = false;
+        bool readContext = false;
         string digest = context.ComputeHash();
         string? line;
         while ((line = ReadMessage(input)) is not null)
@@ -112,7 +109,7 @@ internal static class LocalAgentMcpServer
                         result = new { };
                         break;
                     case "tools/list" when initialized:
-                        result = new { tools = Tools(context.CanPropose) };
+                        result = new { tools = Tools(context) };
                         markReady?.Invoke();
                         markReady = null;
                         break;
@@ -137,6 +134,7 @@ internal static class LocalAgentMcpServer
             string? name = GetString(parameters, "name");
             if (name == "read_context")
             {
+                readContext = true;
                 return TextResult(JsonSerializer.Serialize(new
                 {
                     scope = context.Scope,
@@ -144,21 +142,28 @@ internal static class LocalAgentMcpServer
                     truncated = context.Truncated,
                     page = context.PageNumber,
                     sha256 = digest,
+                    targets = context.Targets?.Select(item => new
+                    {
+                        id = item.Id, location = item.Location, text = context.TextAt(item), editable = item.Range is not null,
+                    }),
                 }, LocalAgentCli.PromptJson));
             }
 
-            if (name != "propose_replacement" || !context.CanPropose)
+            if (!context.CanPropose || name != ProposalTool(context))
                 return TextResult("This tool is unavailable.", isError: true);
             if (proposed)
                 return TextResult("This request already has a proposal.", isError: true);
-            if (!parameters.TryGetProperty("arguments", out JsonElement arguments) ||
-                !string.Equals(GetString(arguments, "expectedSha256"), digest, StringComparison.Ordinal) ||
-                GetString(arguments, "replacement") is not { } replacement || !IsValidReplacement(replacement))
-                return TextResult("Read the selection first and provide its SHA-256 and valid replacement text.", isError: true);
+            if (!readContext || !parameters.TryGetProperty("arguments", out JsonElement arguments) ||
+                GetString(arguments, "expectedSha256") is not { } expected ||
+                GetString(arguments, "replacement") is not { } replacement)
+                return TextResult("Read the current context first and supply its SHA-256 and replacement.", isError: true);
+            var proposal = new LocalAgentProposal(expected, replacement, GetString(arguments, "targetId"));
+            if (!context.Accepts(proposal))
+                return TextResult("The context, target, or replacement is invalid. Page edits must address one complete paragraph.", isError: true);
 
             try
             {
-                saveProposal(new LocalAgentProposal(digest, replacement));
+                saveProposal(proposal);
                 proposed = true;
                 return TextResult("Proposal recorded for review. The document has not changed.");
             }
@@ -169,7 +174,13 @@ internal static class LocalAgentMcpServer
         }
     }
 
-    private static object[] Tools(bool canPropose)
+    private static string ProposalTool(LocalAgentContext context) =>
+        context.Scope == "page" ? "propose_page_edit" : "propose_replacement";
+
+    internal static string[] ToolNames(LocalAgentContext context) =>
+        context.CanPropose ? ["read_context", ProposalTool(context)] : ["read_context"];
+
+    private static object[] Tools(LocalAgentContext context)
     {
         var read = new
         {
@@ -179,22 +190,27 @@ internal static class LocalAgentMcpServer
             inputSchema = new { type = "object", additionalProperties = false },
             annotations = new { readOnlyHint = true },
         };
-        if (!canPropose)
+        if (!context.CanPropose)
             return [read];
 
+        bool page = context.Scope == "page";
+        var properties = new Dictionary<string, object>
+        {
+            ["expectedSha256"] = new { type = "string", pattern = "^[a-f0-9]{64}$" },
+            ["replacement"] = new { type = "string", maxLength = LocalAgentCli.MaxSelectionLength },
+        };
+        if (page)
+            properties["targetId"] = new { type = "string", description = "Editable paragraph id from read_context.targets." };
         return [read, new
         {
-            name = "propose_replacement",
-            description = "Record one suggested replacement for the shared selection. Requires user review.",
+            name = ProposalTool(context),
+            description = page ? "Propose new plain text for one paragraph or empty table cell on this page. Requires user review."
+                : "Record one suggested replacement for the shared selection. Requires user review.",
             inputSchema = new
             {
                 type = "object",
-                properties = new
-                {
-                    expectedSha256 = new { type = "string", pattern = "^[a-f0-9]{64}$" },
-                    replacement = new { type = "string", maxLength = LocalAgentCli.MaxSelectionLength },
-                },
-                required = new[] { "expectedSha256", "replacement" },
+                properties,
+                required = properties.Keys.ToArray(),
                 additionalProperties = false,
             },
             annotations = new { destructiveHint = false, openWorldHint = false },

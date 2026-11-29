@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Rhwp.WinUI;
 
-internal static class LocalAgentSmoke
+internal static partial class LocalAgentSmoke
 {
     private const string Literal = "한글 🌱 \" & | % ^ $(no-shell)";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
@@ -16,6 +16,7 @@ internal static class LocalAgentSmoke
         {
             CheckLauncherResolution(workspace.FullName);
             await CheckChatAndMcpAsync();
+            await CheckPageProvidersAsync();
             string prompt = LocalAgentCli.CreatePrompt(Literal, "새 문단\n" + Literal, rewrite: true);
             ProcessStartInfo echo = Stub(workspace.FullName, "echo", "", Literal);
             string output = await LocalAgentCli.RunProcessAsync(echo, prompt, Timeout, CancellationToken.None);
@@ -118,8 +119,8 @@ internal static class LocalAgentSmoke
 
         const string app = @"C:\문서 도구\Rhwp.WinUI.exe";
         const string id = "12448574312c4a57a70fd6b5a46cff95";
-        string[] codex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, canPropose: true);
-        string[] claude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, canPropose: false);
+        string[] codex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, context);
+        string[] claude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, LocalAgentContext.NoDocument);
         JsonElement claudeConfig = ParseLine(claude[Array.IndexOf(claude, "--mcp-config") + 1]);
         Assert(codex.Any(argument => argument.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal) &&
             argument.Contains(@"C:\\문서 도구\\Rhwp.WinUI.exe", StringComparison.Ordinal)) &&
@@ -178,6 +179,9 @@ internal static class LocalAgentSmoke
         string input = await Console.In.ReadToEndAsync();
         switch (args)
         {
+            case ["mcp-provider", var provider, .. var flags]:
+                await RunPageProviderAsync(Enum.Parse<LocalAgentProvider>(provider), flags);
+                return;
             case ["echo", "", Literal]:
                 Assert(Path.GetFileName(Environment.CurrentDirectory).StartsWith("rhwp-agent-smoke-", StringComparison.Ordinal),
                     "injected scratch working directory");

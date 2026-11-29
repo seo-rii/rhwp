@@ -1,6 +1,18 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is [LocalAgentMcpServer.Command, var sessionId])
+{
+    Environment.ExitCode = LocalAgentMcpServer.RunChild([Environment.ProcessPath!, LocalAgentMcpServer.Command, sessionId]);
+    return;
+}
+
+if (args is ["--local-agent-page-worker", var fixture])
+{
+    await LocalAgentSmoke.CheckPageWorkerAsync(fixture);
+    return;
+}
+
 if (args is ["--pinch-zoom-contract-only"])
 {
     PinchZoomSmoke.Run();
@@ -145,6 +157,7 @@ catch (OperationCanceledException)
 }
 
 await EditorSmoke.RunAsync(args[1]);
+await LocalAgentSmoke.CheckPageWorkerAsync(args[1]);
 await DirectEditSmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
 await SaveCopySmoke.RunAsync(args[1]);
