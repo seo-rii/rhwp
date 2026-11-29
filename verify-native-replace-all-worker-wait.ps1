@@ -99,6 +99,12 @@ try {
     Invoke-NativeContract 'shape-insertion' 'bindings/Native/tests/native_shapes_contract.py' -LibraryOption
     Invoke-NativeContract 'paragraph-styles' 'bindings/Native/tests/native_paragraph_style_contract.py' -LibraryOption
     Invoke-NativeContract 'picture-insertion-and-properties' 'bindings/Native/tests/native_picture_contract.py' -LibraryOption
+    Invoke-NativeContract 'table-cell-appearance' 'bindings/Native/tests/native_cell_appearance_contract.py' -LibraryOption
+    Invoke-NativeContract 'shape-text-and-properties' 'bindings/Native/tests/native_shape_text_contract.py' -LibraryOption
+    Invoke-NativeContract 'picture-body-move' 'bindings/Native/tests/native_picture_move_contract.py' -LibraryOption
+    Invoke-NativeContract 'character-and-paragraph-shapes' 'bindings/Native/tests/native_text_shape_contract.py' -LibraryOption
+    Invoke-NativeContract 'page-border-and-fill' 'bindings/Native/tests/native_page_border_fill_contract.py' -LibraryOption
+    Invoke-NativeContract 'document-history' 'bindings/Native/tests/native_document_history_contract.py' -LibraryOption
 
     $failed = @($receipt.contracts.Keys | Where-Object { $receipt.contracts[$_].status -cne 'passed' })
     if ($failed.Count -ne 0) { throw ('Native contracts failed: ' + ($failed -join ', ')) }
@@ -110,7 +116,9 @@ try {
                         'tableBorderHitTest', 'deleteTableAndPictureObjects', 'equationColor',
                         'tableGridEditing', 'characterFontLanguageSlots', 'characterMetricsFormatting',
                         'drawingObjectSelection', 'picturePlacement', 'pageLayoutCommands', 'headerFooterEdit',
-                        'documentPdfExport', 'documentDocxExport')) {
+                        'documentPdfExport', 'documentDocxExport', 'tableCellAppearance', 'shapeObjectProperties',
+                        'shapeTextEditing', 'exportPictureOriginal', 'movePictureObject', 'textShapeFormatting',
+                        'pageBorderFill', 'documentHistory')) {
         if ($receipt.nativeCapabilities[$name] -ne $true) {
             throw "The validated Native DLL must advertise $name."
         }
@@ -130,6 +138,6 @@ finally {
 }
 Copy-Item -LiteralPath $receiptPath -Destination $Output -Force
 if ($env:GITHUB_STEP_SUMMARY) {
-    'Cell selection, page and table properties, equation, shape and picture insertion, picture properties, paragraph styles, and character styling passed through the exact Windows C ABI.' |
+    'Document history, page borders, full text and cell properties, shape text editing, original pictures and dragging passed through the exact Windows C ABI.' |
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 }
