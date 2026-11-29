@@ -274,6 +274,14 @@ Home/End는 현재 문단 경계, selectAll은 현재 본문 구역이다. 좌�
 `tableCellParagraphCommands`가 활성화되어 있으면 표 셀에서도 `splitParagraph`와
 `joinPreviousParagraph`를 사용할 수 있다. 중첩 표에서는 가장 안쪽 셀 안에서 처리한다.
 
+`insertCellParagraphs` 기능이 있으면 임의의 셀 문단 바로 뒤에 새 문단들을 삽입할 수 있다.
+`executeCommand`의 명령 객체는 `{command:"insertCellParagraphs",anchor,paragraphs:["첫 문단","","끝 문단"],style:"바탕글"}` 형식이다.
+`anchor`는 기존 문단의 유효한 scalar 위치이며, 중첩 표는 바깥에서 안쪽까지의 `cellPath`를 모두 보낸다.
+배열의 빈 문자열도 하나의 새 문단이 된다. 한 요청은 1–128개 문단, 텍스트 합계 128 KiB까지 받으며 제어 문자는 거절한다.
+`style`을 생략하면 앵커의 문단 스타일·문단 모양·마지막 글자 모양을 상속한다. 이름을 지정하면 그 스타일의 문단·글자 모양을 적용한다.
+존재하지 않거나 여러 문단 스타일에 해당하는 이름과 보호된 셀은 편집 전에 거절한다.
+성공하면 선택은 마지막 새 문단의 끝에 놓인다. 한 번의 실행 취소로 새 문단 전체와 작업 전 선택을 복원한다.
+
 문단 split/join과 선택 삭제는 한 revision/한 undo 단위이며 실패하면 문서·선택·history를 복원한다.
 IME 조합 중 일반 명령은 commit/cancel을 먼저 요구한다. vertical 응답의 preferredX를 다음
 vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
@@ -325,9 +333,15 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 `paragraphStyles` 기능은 현재 편집 선택에 적용할 수 있는 문단 스타일을 조회하고 적용한다.
 worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으며 둘 다 현재 `selection`이 필요하다.
 응답은 `currentStyleId`와 `styles: [{id, name}]`를 반환한다. `currentStyleId`는 현재 스타일을
-목록에서 찾을 수 없으면 null이다. `{command:"applyParagraphStyle",styleId:1}`은 본문 또는
-최상위 표 셀의 단일 문단에 스타일을 적용한다. 직접 지정한 글자 및 문단 모양과 선택은 유지하며,
-변경은 한 번의 undo로 되돌릴 수 있다. 현재 스타일을 다시 적용해도 revision은 바뀌지 않는다.
+목록에서 찾을 수 없으면 null이다. `{command:"applyParagraphStyle",styleId:1}`은 본문이나 표 셀의 단일 문단에 적용한다.
+`nestedCellParagraphStyles` 기능이 있으면 조회와 적용 모두 중첩 셀의 전체 경로를 사용한다.
+직접 지정한 글자 및 문단 모양과 선택은 유지하며, 변경은 한 번의 undo로 되돌릴 수 있다.
+현재 스타일을 다시 적용해도 revision은 바뀌지 않는다.
+
+`agentParagraphStyles` 기능이 있는 worker에서는 `{op:"agentInspect",target,query:{kind:"paragraphStyles",position}}`으로
+편집 세션을 열기 전이나 다른 문단을 선택한 상태에서도 해당 주소의 스타일을 읽을 수 있다.
+성공 응답의 `kind`는 `agentInspection`이며 `data`에 `currentStyleId`와 `styles`가 있다.
+동기 session에서는 `target` 자리에 `expectedRevision`을 사용한다.
 
 ### Native clipboard (P61)
 
