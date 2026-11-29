@@ -18,6 +18,7 @@
     <Compile Include="../WinUI/LocalAgentCli.cs" Link="LocalAgentCli.cs" />
     <Compile Include="../WinUI/LocalAgentMcpServer.cs" Link="LocalAgentMcpServer.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.cs" Link="NativeWorkerDispatcher.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.AgentPreview.cs" Link="NativeWorkerDispatcher.AgentPreview.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Accessibility.cs" Link="NativeWorkerDispatcher.Accessibility.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Editor.cs" Link="NativeWorkerDispatcher.Editor.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.DirectEdit.cs" Link="NativeWorkerDispatcher.DirectEdit.cs" />

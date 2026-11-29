@@ -27,6 +27,7 @@ public sealed partial class DocumentEditor
 
     private void ResetContinuousPages()
     {
+        ClearChatPreview();
         continuousPages = null;
         firstPaintDocument = null;
         FinishOpeningProgress();
@@ -65,6 +66,7 @@ public sealed partial class DocumentEditor
     {
         UpdateAutomationDocument(current);
         DrawSearchHighlight(current);
+        DrawChatPreview();
         DrawDirectGeometry();
         DrawPictureObjectSelection();
         DrawShapeObjectSelection();
@@ -135,6 +137,7 @@ public sealed partial class DocumentEditor
             DrawTableObjectSelection();
         if (ReferenceEquals(page, previous) && selectedTableCells is not null)
             DrawTableCellBlock();
+        if (previewReview is not null) DrawChatPreview();
         QueueRender();
     }
 

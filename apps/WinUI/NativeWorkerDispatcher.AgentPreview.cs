@@ -1,0 +1,60 @@
+namespace Rhwp.WinUI;
+
+internal sealed record AgentPreviewGeometry(SelectionRectangle[] Marks, SelectionRectangle? Cell = null)
+{
+    internal static readonly AgentPreviewGeometry Empty = new([]);
+}
+
+internal sealed partial class NativeWorkerDispatcher
+{
+    // These are geometry queries. Reading a proposed change must never start an
+    // edit session, move the current selection, or add an item to undo history.
+    internal async Task<AgentPreviewGeometry> ReadAgentPreviewAsync(PageInfo page, LocalAgentReview review,
+        LocalAgentEdit edit, CancellationToken token)
+    {
+        var context = review.Context;
+        if (edit.Status != LocalAgentEditStatus.Pending || context.Source != page.Target ||
+            context.FontGeneration != page.FontGeneration ||
+            (context.PageNumber is uint sheet && sheet != page.Page + 1) ||
+            !LocalAgentReview.TryResolve(edit, context, out var proposal))
+            return AgentPreviewGeometry.Empty;
+        TextSelection? range = context.Scope == "selection" ? context.SelectedRange :
+            context.Targets?.FirstOrDefault(item => item.Id == proposal.TargetId)?.Range;
+        if (range is null) return AgentPreviewGeometry.Empty;
+
+        var a = range.Anchor;
+        var b = range.Focus;
+        bool sameParagraph = a.Section == b.Section && a.Paragraph == b.Paragraph && a.CellPath.SequenceEqual(b.CellPath);
+        bool empty = sameParagraph && a.ScalarOffset == b.ScalarOffset;
+        SelectionRectangle[] marks = [];
+        if (!empty)
+        {
+            try { marks = await GetSelectionRectanglesAsync(page, range, token).ConfigureAwait(false); }
+            catch (NativeRequestException ex) when (ex.Code is "invalidArgument" or "unsupported" or "featureDisabled") { }
+        }
+        SelectionRectangle? cell = null;
+        if (sameParagraph && a.CellPath.Length > 0)
+        {
+            try
+            {
+                var selected = await SelectTableCellsAsync(page, token, anchor: a, focus: a).ConfigureAwait(false);
+                if (selected is { SelectedCellCount: 1, Bounds.Length: > 0 })
+                    cell = new(page.Page, selected.Bounds[0]);
+            }
+            catch (NativeRequestException ex) when (ex.Code is "invalidArgument" or "unsupported" or "featureDisabled") { }
+        }
+        if (empty && cell is null)
+        {
+            var caret = await CaretAsync(page.Target, a, token).ConfigureAwait(false);
+            if (caret is not null && caret.Page < page.PageCount)
+            {
+                if (a.CellPath.Length > 0 && caret.CellBounds is { } bounds)
+                    cell = new(caret.Page, bounds);
+                else
+                    marks = [new(caret.Page, new(caret.X, caret.Y, 2, caret.Height))];
+            }
+        }
+        if (marks.Length == 0 && cell is not null) marks = [cell];
+        return new(marks, cell);
+    }
+}

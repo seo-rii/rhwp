@@ -12,6 +12,7 @@ public sealed partial class DocumentEditor
 
     private async Task StopLocalAgentAsync()
     {
+        ClearChatPreview();
         selectionAgentRequest?.Cancel();
         chatRequest?.Cancel();
         try

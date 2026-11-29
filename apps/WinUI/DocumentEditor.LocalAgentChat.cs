@@ -67,6 +67,7 @@ public sealed partial class DocumentEditor
         if (CanQueueDirectEdit && ChatAutoApprove?.IsChecked == true && chatReview is { } autoReview)
             foreach (var edit in edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
                 QueueChatApproval(autoReview, edit, automatic: true);
+        RefreshChatPreview();
         if (LocalAgentChatPane.Visibility != Visibility.Visible) return;
 
         bool pending = edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying);
@@ -249,11 +250,17 @@ public sealed partial class DocumentEditor
             if (!cards.TryGetValue(entry.Id, out var refresh))
             {
                 var content = new StackPanel { Spacing = 4 };
-                content.Children.Add(ChatText(entry.Location, 13));
+                content.Children.Add(ChatText($"제안 {entry.Id} · {entry.Location}", 13));
+                var previewHint = ChatText("문서 위치 확인 중…", 12);
+                previewHints[entry] = previewHint;
+                content.Children.Add(previewHint);
                 var diff = new StackPanel { Spacing = 4 };
                 diff.Children.Add(ChatText("현재", 12));
                 diff.Children.Add(ChatText(entry.Before.Length == 0 ? "(비어 있음)" : entry.Before, selectable: true));
-                diff.Children.Add(ChatText("변경 후", 12));
+                var proposed = ChatText("제안 문구", 12);
+                proposed.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                diff.Children.Add(new Border { Child = proposed, BorderThickness = new(3, 0, 0, 0),
+                    Padding = new(6, 0, 0, 0), BorderBrush = (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"] });
                 diff.Children.Add(ChatText(entry.Proposal.Replacement.Length == 0 ? "(비우기)" : entry.Proposal.Replacement, selectable: true));
                 if (entry.Before.Length + entry.Proposal.Replacement.Length > 480)
                     content.Children.Add(new Expander { Header = "변경 내용 보기", Content = diff,

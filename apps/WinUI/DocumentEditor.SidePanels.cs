@@ -54,6 +54,7 @@ public sealed partial class DocumentEditor
                 _ => null,
             };
             UpdateChatPanelVisibility();
+            if (panel != EditorSidePanel.Chat) ClearChatPreview();
             if (panel == EditorSidePanel.Chat)
                 RefreshLocalAgentChat();
         }

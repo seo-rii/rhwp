@@ -389,8 +389,29 @@ internal static partial class LocalAgentSmoke
             PageInfo blank = await worker.NewAsync(token);
             var bodyContext = LocalAgentContext.FromPage(blank, await worker.GetAgentPageAsync(blank, token));
             var body = bodyContext.Targets!.Single(t => t.Range?.Anchor.CellPath.Length == 0);
+            var blankReview = new LocalAgentReview(bodyContext);
+            var (_, blankDigest) = blankReview.Read();
+            var insert = blankReview.Propose(new(blankDigest, "본문 수정", body.Id));
+            var insertion = await worker.ReadAgentPreviewAsync(blank, blankReview, insert, token);
+            Assert(insertion.Marks is [{ Page: 0, Bounds: { Width: > 0, Height: > 0 } }] && insertion.Cell is null,
+                "empty body proposal uses the real insertion caret");
             EditResult text = await worker.ApplyAgentPageEditAsync(blank, bodyContext,
                 new(bodyContext.ComputeHash(), "본문 수정", body.Id), token);
+            var changedPage = blank with { Target = text.Target };
+            var reread = LocalAgentContext.FromPage(changedPage, await worker.GetAgentPageAsync(changedPage, token));
+            var range = reread.Targets!.Single(t => t.Range?.Anchor.CellPath.Length == 0).Range!;
+            var selected = LocalAgentContext.FromSelection("본문 수정") with
+                { Source = text.Target, FontGeneration = blank.FontGeneration, SelectedRange = range };
+            var review = new LocalAgentReview(selected);
+            var (_, digest) = review.Read();
+            var replacement = review.Propose(new(digest, "제안"));
+            var display = await worker.ReadAgentPreviewAsync(changedPage, review, replacement, token);
+            Assert(display.Marks.Length > 0 && display.Marks.All(m => m.Page == 0 && m.Bounds.Width > 0),
+                "a nonempty body selection uses its actual native line rectangles");
+            review.Finish(replacement, LocalAgentEditStatus.Rejected);
+            Assert((await worker.ReadAgentPreviewAsync(changedPage, review, replacement, token)).Marks.Length == 0,
+                "a rejected selection has no preview");
+
             Assert((await worker.ReadImeEditContextAsync(text.Target, token)).Context.Text == "본문 수정",
                 "addressed body editing also works before the user selects any text");
             await CheckIndependentCellsAsync(worker, await worker.OpenAsync(fixture, token, discardChanges: true), token);
@@ -423,6 +444,20 @@ internal static partial class LocalAgentSmoke
         var (_, digest) = review.Read();
         var first = review.Propose(new(digest, "첫 칸 🌱", cells[0].Id));
         var second = review.Propose(new(digest, "둘째 칸", cells[1].Id));
+        var beforePreview = await worker.GetDocumentInfoAsync(page.Target, token);
+        var firstPreview = await worker.ReadAgentPreviewAsync(page, review, first, token);
+        var secondPreview = await worker.ReadAgentPreviewAsync(page, review, second, token);
+        Assert(firstPreview.Cell is { Bounds: { Width: > 0, Height: > 0 } } &&
+            secondPreview.Cell is { Bounds: { Width: > 0, Height: > 0 } } &&
+            firstPreview.Cell != secondPreview.Cell && firstPreview.Marks.Length != 0 && secondPreview.Marks.Length != 0,
+            "pending cell labels have different actual native page bounds, including an empty cell");
+        var afterPreview = await worker.GetDocumentInfoAsync(page.Target, token);
+        Assert(beforePreview.Target == afterPreview.Target && beforePreview.IsDirty == afterPreview.IsDirty &&
+            beforePreview.CanUndo == afterPreview.CanUndo && beforePreview.Editing == afterPreview.Editing &&
+            JsonSerializer.Serialize(beforePreview.Selection) == JsonSerializer.Serialize(afterPreview.Selection),
+            "reading proposal geometry preserves document, revision, selection and undo");
+        Assert((await worker.ReadAgentPreviewAsync(page with { FontGeneration = page.FontGeneration + 1 }, review, first, token)).Marks.Length == 0,
+            "stale font generation never leaves a proposal highlight");
         if (cells.Length > 2)
             review.Finish(review.Propose(new(digest, "거부할 값", cells[2].Id)), LocalAgentEditStatus.Rejected);
 
