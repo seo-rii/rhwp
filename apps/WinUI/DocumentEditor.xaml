@@ -479,7 +479,11 @@
                                         Click="OnFormattingTextColorClicked" Visibility="Collapsed" IsEnabled="False"
                                         ToolTipService.ToolTip="글자색" AutomationProperties.Name="글자색"
                                         AutomationProperties.AutomationId="FormattingTextColor">
-                                    <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8D3;" FontSize="16" />
+                                    <StackPanel Spacing="1" VerticalAlignment="Center">
+                                        <FontIcon FontFamily="{ThemeResource SymbolThemeFontFamily}" Glyph="&#xE8D3;" FontSize="14" />
+                                        <Border x:Name="TextColorSample" Width="16" Height="3" CornerRadius="1"
+                                                Background="{ThemeResource TextFillColorPrimaryBrush}" />
+                                    </StackPanel>
                                 </Button>
                                 <Button x:Name="FormattingHighlightButton" Style="{StaticResource ToolbarIconButtonStyle}"
                                         Click="OnFormattingHighlightClicked" Visibility="Collapsed" IsEnabled="False"
