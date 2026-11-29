@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$AppPath,
     [Parameter(Mandatory)][string]$Evidence,
-    [Parameter(Mandatory)][string]$ProbeTools
+    [Parameter(Mandatory)][string]$ProbeTools,
+    [ValidateSet('Paint','Transfer')][string]$Scenario='Paint'
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $ProbeTools 'NativeGuiProbe.Helpers.ps1')
@@ -10,13 +11,13 @@ $ErrorActionPreference = 'Stop'
 if (-not ('NativeKeyPaintSampler' -as [type])) {
     Add-Type -Path (Join-Path $ProbeTools 'NativeKeyPaintSampler.cs')
 }
-$result = [ordered]@{status='running'; switches=@(); sampleArea='blank paper in the center of the document viewport'; coverage='fraction of previously white pixels darkened in each physical desktop capture'}
+$result = [ordered]@{status='running'; switches=@(); scenario=$Scenario; sampleArea='blank paper in the center of the document viewport'; coverage='fraction of previously white pixels darkened in each physical desktop capture'}
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $result.executableSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
 $coordinates = [NativeKeyPaintSampler]::EnterPhysicalCoordinates()
 if ($coordinates -eq [IntPtr]::Zero) { throw 'Per-monitor desktop capture coordinates unavailable.' }
 $app = $null
-$sampler = $null
+$samplers=@{}
 $ownerWindow = [IntPtr]::Zero
 $desc = [System.Windows.Automation.TreeScope]::Descendants
 $ae = [System.Windows.Automation.AutomationElement]
@@ -61,29 +62,166 @@ function Wait-Tabs([int]$count,[int]$selected) {
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Timed out waiting for $count document tabs and selected index $selected."
 }
+function Wait-DocumentWindows([string]$description,[scriptblock]$condition) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(25)
+    $history=@()
+    do {
+        $app.Refresh()
+        if ($app.HasExited) { throw "The editor exited ($($app.ExitCode)) during $description." }
+        try {
+            $windows=@(foreach ($window in $ae::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,
+                [System.Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$app.Id))) {
+                $hwnd=[IntPtr]$window.Current.NativeWindowHandle
+                if ($hwnd -ne [IntPtr]::Zero -and -not $window.Current.IsOffscreen -and
+                    [RhwpPhysicalProbeWindow]::Cloak($hwnd) -eq 0 -and @(Read-Tabs $window).Count -gt 0) { $window }
+            })
+            $history=@($windows | ForEach-Object { @{hwnd=$_.Current.NativeWindowHandle;tabs=@(Read-Tabs $_).Count} })
+            if (& $condition $windows) { return $windows }
+        } catch [System.Windows.Automation.ElementNotAvailableException] { }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $result.visibleDocuments=$history
+    throw "Timed out waiting for $description."
+}
+function Move-EditorWindow($window,[int]$x,[int]$y,[int]$width,[int]$height) {
+    $hwnd=[IntPtr]$window.Current.NativeWindowHandle
+    $pattern=$null
+    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern,[ref]$pattern) -and
+        $pattern.Current.WindowVisualState -ne [System.Windows.Automation.WindowVisualState]::Normal) {
+        $pattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+    }
+    if (-not [RhwpPhysicalProbeWindow]::Position($hwnd,$x,$y,$width,$height)) { throw "Could not position HWND $hwnd." }
+    Start-Sleep -Milliseconds 250
+}
+function Drag-VisibleTab($tab,[IntPtr]$from,[int]$toX,[int]$toY,[IntPtr]$to=[IntPtr]::Zero) {
+    $r=$tab.Current.BoundingRectangle
+    $x=[int]($r.Left+[Math]::Min(35,$r.Width/3)); $y=[int]($r.Top+$r.Height/2)
+    if (-not [RhwpPhysicalProbeWindow]::CanHit($from,$x,$y)) { throw "The source tab on HWND $from is covered." }
+    if ($to -ne [IntPtr]::Zero -and -not [RhwpPhysicalProbeWindow]::CanHit($to,$toX,$toY)) { throw "The destination tab on HWND $to is covered." }
+    $result.drags+=@{source=$from.ToInt64();target=$to.ToInt64();start=@($x,$y);release=@($toX,$toY)}
+    [RhwpAcceptanceInput]::Drag($x,$y,$app.Id,$toX-$x,$toY-$y)
+}
+function Focus-EditorCanvas($window) {
+    $expectedHandle=[IntPtr]$window.Current.NativeWindowHandle
+    Set-RhwpForeground $app $expectedHandle
+    if (Test-RhwpFocus $app 'DirectEditorInput') { return }
+    $paper=(Find-RhwpId $window 'DocumentCanvas').Current.BoundingRectangle
+    $view=(Find-RhwpId $window 'DocumentViewport').Current.BoundingRectangle
+    $bounds=[System.Windows.Rect]::Intersect($paper,$view)
+    if ($bounds.IsEmpty) { throw "No visible document on HWND $expectedHandle." }
+    $x=[int]($bounds.Left+[Math]::Min(80,$bounds.Width/2)); $y=[int]($bounds.Top+[Math]::Min(110,$bounds.Height/2))
+    if (-not [RhwpPhysicalProbeWindow]::CanHit($expectedHandle,$x,$y)) { throw "The document on HWND $expectedHandle is covered." }
+    [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
+    $null=Wait-DocumentWindows 'native editor input focus' {
+        [RhwpAcceptanceInput]::GetForegroundWindow() -eq $expectedHandle -and (Test-RhwpFocus $app 'DirectEditorInput')
+    }
+}
+function Test-TabTransfer($source) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $area=[System.Windows.Forms.Screen]::FromHandle($ownerWindow).WorkingArea
+    $width=[int][Math]::Min(810,$area.Width*0.66); $height=[int][Math]::Min(760,$area.Height*0.74)
+    $result.drags=@()
+    Move-EditorWindow $source ($area.Left+12) ($area.Top+25) $width $height
+    Focus-EditorCanvas $source
+    Send-RhwpKeys $app @(0x32)
+    $source=@(Wait-DocumentWindows 'unsaved marker in the second tab' { param($w)
+        $w.Count -eq 1 -and @(Read-Tabs $w[0]).Count -eq 2 -and (Read-RhwpParagraphs $w[0]) -contains '2'
+    })[0]
+    $result.stage='tear out'
+    Drag-VisibleTab @(Read-Tabs $source)[1] $ownerWindow ($area.Right-40) ($area.Top+$height*0.75)
+    $windows=@(Wait-DocumentWindows 'two uncloaked windows, each with one live document' { param($w)
+        if ($w.Count -ne 2) { return $false }
+        $other=@($w | Where-Object { [IntPtr]$_.Current.NativeWindowHandle -ne $ownerWindow })
+        $other.Count -eq 1 -and @($w | Where-Object { @(Read-Tabs $_).Count -eq 1 }).Count -eq 2 -and
+            (Read-RhwpParagraphs $other[0]) -contains '2'
+    })
+    $moved=@($windows | Where-Object { [IntPtr]$_.Current.NativeWindowHandle -ne $ownerWindow })[0]
+    $source=@($windows | Where-Object { [IntPtr]$_.Current.NativeWindowHandle -eq $ownerWindow })[0]
+    $movedHandle=[IntPtr]$moved.Current.NativeWindowHandle
+    $result.tornOutHwnd=$movedHandle.ToInt64()
+    $result.detachedWithContent=$true
+    $result.stage='merge'
+    Move-EditorWindow $moved ($area.Left+$area.Width*0.36) ($area.Top+$area.Height*0.36) $width $height
+    Set-RhwpForeground $app $movedHandle
+    $dest=@(Read-Tabs $source)[0].Current.BoundingRectangle
+    Drag-VisibleTab @(Read-Tabs $moved)[0] $movedHandle ($dest.Left+$dest.Width*0.60) ($dest.Top+$dest.Height/2) $ownerWindow
+    $source=@(Wait-DocumentWindows 'both tabs back in the original HWND' { param($w)
+        $w.Count -eq 1 -and [IntPtr]$w[0].Current.NativeWindowHandle -eq $ownerWindow -and @(Read-Tabs $w[0]).Count -eq 2
+    })[0]
+    Set-RhwpForeground $app $ownerWindow
+    $dirty=@(Read-Tabs $source | Where-Object { $_.Current.Name.Contains('*') })
+    if ($dirty.Count -ne 1) { throw 'The merged tabs did not retain exactly one modified document.' }
+    $dirty[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    $null=Wait-DocumentWindows 'transferred content in the merged window' {param($w) (Read-RhwpParagraphs $w[0]) -contains '2'}
+    Focus-EditorCanvas $source
+    Send-RhwpKeys $app @(0x11,0x5a)
+    $null=Wait-DocumentWindows 'undo history survived the round trip' {param($w)
+        (Read-RhwpParagraphs $w[0]) -notcontains '2' -and @(Read-Tabs $w[0] | Where-Object {$_.Current.Name.Contains('*')}).Count -eq 0
+    }
+    $result.mergedWithUndo=$true
+    $result.stage='finished'
+}
+
+function Read-Paper($record) {
+    $retry=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $foreground=[RhwpAcceptanceInput]::GetForegroundWindow()
+        $hit=[RhwpPhysicalProbeWindow]::Hit($paperX+[int]($paperWidth/2),$paperY+[int]($paperHeight/2))
+        $rootHit=[RhwpPhysicalProbeWindow]::Root($hit)
+        $fingerprint="$foreground/$rootHit"
+        if ($record -and $record.lastOwner -ne $fingerprint) {
+            $record.lastOwner=$fingerprint
+            if ($record.owners.Count -lt 18) {
+                $record.owners+=@{foreground=$foreground.ToInt64(); foregroundPid=[RhwpPhysicalProbeWindow]::Owner($foreground);
+                    foregroundCloak=[RhwpPhysicalProbeWindow]::Cloak($foreground); hit=$hit.ToInt64(); hitRoot=$rootHit.ToInt64();
+                    hitPid=[RhwpPhysicalProbeWindow]::Owner($hit); hitCloak=[RhwpPhysicalProbeWindow]::Cloak($rootHit)}
+            }
+        }
+        if ($foreground -ne [IntPtr]::Zero -and [RhwpPhysicalProbeWindow]::Owner($hit) -eq $app.Id) {
+            if (-not $samplers.ContainsKey($foreground)) {
+                $samplers[$foreground]=[NativeKeyPaintSampler]::new($foreground,[uint32]$app.Id,$paperWidth,$paperHeight)
+            }
+            try {
+                # GDI reads the real composited desktop. The established sampler requires all
+                # four corners and the midpoint to belong to the editor PID before AND after.
+                # Its foreground HWND is the one actually observed (including a tear-out host).
+                $pixels=$samplers[$foreground].ReadPixels($paperX,$paperY)
+                return ,$pixels
+            } catch [Management.Automation.MethodInvocationException] {
+                if ($_.Exception.InnerException -isnot [InvalidOperationException]) { throw }
+            }
+        }
+        Start-Sleep -Milliseconds 1
+    } while ($retry.ElapsedMilliseconds -lt 85)
+    throw "No editor-owned physical frame within 85 ms. Origin=$ownerWindow, foreground=$foreground, hit=$hit, hit root=$rootHit."
+}
+
 function Click-And-Sample($target,[bool]$close,[string]$description) {
     $bounds=$target.Current.BoundingRectangle
-    $clickX=if ($close) { [int]($bounds.Left + $bounds.Width/2) } else { [int]($bounds.Left+[Math]::Min(35,$bounds.Width/3)) }
+    $clickX=if ($close) {[int]($bounds.Left+$bounds.Width/2)} else {[int]($bounds.Left+[Math]::Min(35,$bounds.Width/3))}
     $clickY=[int]($bounds.Top+$bounds.Height/2)
-    $baseline=$sampler.ReadPixels($paperX,$paperY)
+    $rec=[ordered]@{action=$description;samples=0;maximumSampleGapMs=0;maximumDarkenedPixels=0;paperPixels=$paperPixels;blackFrames=0;owners=@();lastOwner=''}
+    $result.switches+=$rec
+    $baseline=Read-Paper $rec
     $ink=[NativeKeyPaintSampler]::CompareInk($null,$baseline,$paperWidth)
-    if ($ink.AddedPixels -gt $paperPixels*0.05) { throw 'The reference area is not painted white document paper.' }
+    if ($ink.AddedPixels -gt $paperPixels*0.05) { throw 'Reference area is not white document paper.' }
     $clock=[Diagnostics.Stopwatch]::StartNew()
     [RhwpAcceptanceInput]::Click($clickX,$clickY,$app.Id)
-    $samples=0; $peak=0; $gap=0.0; $last=0.0; $darkFrames=0
+    $last=0.0
     while ($clock.Elapsed.TotalMilliseconds -le 650) {
-        $pixels=$sampler.ReadPixels($paperX,$paperY)
+        $pixels=Read-Paper $rec
         $now=$clock.Elapsed.TotalMilliseconds
-        $gap=[Math]::Max($gap,$now-$last);$last=$now
+        $rec.maximumSampleGapMs=[Math]::Max([double]$rec.maximumSampleGapMs,$now-$last);$last=$now
         $filled=[NativeKeyPaintSampler]::CompareInk($baseline,$pixels,$paperWidth).AddedPixels
-        $peak=[Math]::Max($peak,$filled)
-        if ($filled -ge $paperPixels*0.85) { $darkFrames++ }
-        $samples++
+        $rec.maximumDarkenedPixels=[Math]::Max([int]$rec.maximumDarkenedPixels,[int]$filled)
+        if ($filled -ge $paperPixels*0.85) { $rec.blackFrames++ }
+        $rec.samples++
         Start-Sleep -Milliseconds 4
     }
-    $result.switches+= [ordered]@{action=$description;samples=$samples;maximumSampleGapMs=[Math]::Round($gap,1);maximumDarkenedPixels=$peak;paperPixels=$paperPixels;blackFrames=$darkFrames}
-    if ($samples -lt 8 -or $darkFrames -gt 0) { throw "Insufficient or dark editor frames while testing $description." }
+    $rec.maximumSampleGapMs=[Math]::Round($rec.maximumSampleGapMs,1)
+    if ($rec.samples -lt 8 -or $rec.maximumSampleGapMs -gt 100 -or $rec.blackFrames -gt 0) { throw "Insufficient coverage or black document frames during $description." }
 }
+
 try {
     $app=Start-RhwpProbe $exe
     $win=Wait-Tabs 1 0
@@ -97,13 +235,19 @@ try {
     Set-RhwpForeground $app $ownerWindow
     Send-RhwpKeys $app @(0x11,0x4e)
     $win=Wait-Tabs 2 1
+    $result.originHwnd=$ownerWindow.ToInt64()
+    if ($Scenario -eq 'Transfer') {
+        Test-TabTransfer $win
+        $result.status='passed'
+        return
+    }
     $v=(Find-RhwpId $win 'DocumentViewport').Current.BoundingRectangle
     $paperWidth=40; $paperHeight=14; $paperPixels=$paperWidth*$paperHeight
     $paperX=[int]($v.Left+$v.Width/2-$paperWidth/2); $paperY=[int]($v.Top+$v.Height/2-$paperHeight/2)
-    $sampler=[NativeKeyPaintSampler]::new($ownerWindow,[uint32]$app.Id,$paperWidth,$paperHeight)
+    $result.paper=@{x=$paperX;y=$paperY;width=$paperWidth;height=$paperHeight}
     $deadline=[DateTime]::UtcNow.AddSeconds(8)
     do {
-        $seed=$sampler.ReadPixels($paperX,$paperY)
+        $seed=Read-Paper $null
         if ([NativeKeyPaintSampler]::CompareInk($null,$seed,$paperWidth).AddedPixels -le $paperPixels*0.05) { break }
         Start-Sleep -Milliseconds 35
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -125,8 +269,11 @@ try {
     $result.status='failed'; $result.error=$_.Exception.Message
     throw
 } finally {
-    if ($sampler) { $sampler.Dispose() }
+    foreach ($sampler in $samplers.Values) { $sampler.Dispose() }
     if ($app) { $result.closedNormally=Stop-RhwpProbe $app }
     [NativeKeyPaintSampler]::RestoreCoordinates($coordinates)
+    $badExit=$result.status -eq 'passed' -and -not $result.closedNormally
+    if ($badExit) { $result.status='failed'; $result.error='The editor did not exit after closing its document window.' }
     Write-RhwpEvidence $Evidence $result
+    if ($badExit) { throw $result.error }
 }
