@@ -230,6 +230,7 @@ internal sealed partial class NativeWorkerDispatcher
     internal async Task<EditResult> ApplyDocumentObjectAsync(DocumentTarget expected, TextSelection range, object action, CancellationToken token)
     {
         await EnsureAgentEditorAsync(expected, range, token);
-        return await ApplyEdit(expected, new { op = "executeCommand", target = expected, command = new { command = "documentObjectAction", selection = range, action } }, token);
+        return await Dispatch(t => AdoptEditOutcome(expected, SubmitEditCommand(expected,
+            new { command = "documentObjectAction", selection = range, action }, t)), token);
     }
 }
