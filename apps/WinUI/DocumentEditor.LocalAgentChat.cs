@@ -184,10 +184,16 @@ public sealed partial class DocumentEditor
         answer.Text = "";
         answer.Inlines.Clear();
         AutomationProperties.SetName(answer, source);
+        if (source.Length > 32768)
+        {
+            answer.Text = source;
+            return;
+        }
         var mono = new FontFamily("Consolas");
         bool fenced = false, first = true;
         foreach (string rawLine in source.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
         {
+            if (answer.Inlines.Count >= 512) { answer.Inlines.Clear(); answer.Text = source; return; }
             if (rawLine.TrimStart().StartsWith("```", StringComparison.Ordinal))
             {
                 fenced = !fenced;
@@ -215,15 +221,17 @@ public sealed partial class DocumentEditor
             }
             for (int offset = 0; offset < line.Length;)
             {
-                int bold = line.IndexOf("**", offset, StringComparison.Ordinal);
-                int tick = line.IndexOf('`', offset);
-                int start = bold < 0 ? tick : tick < 0 ? bold : Math.Min(bold, tick);
-                if (start < 0) { Add(line[offset..]); break; }
+                if (answer.Inlines.Count >= 512) { answer.Inlines.Clear(); answer.Text = source; return; }
+                int start = offset;
+                while (start < line.Length && line[start] != '`' &&
+                    !(line[start] == '*' && start + 1 < line.Length && line[start + 1] == '*')) start++;
                 Add(line[offset..start]);
-                string marker = start == tick ? "`" : "**";
+                if (start == line.Length) break;
+                bool code = line[start] == '`';
+                string marker = code ? "`" : "**";
                 int end = line.IndexOf(marker, start + marker.Length, StringComparison.Ordinal);
                 if (end < 0) { Add(marker); offset = start + marker.Length; continue; }
-                Add(line[(start + marker.Length)..end], strong: start == bold, code: start == tick);
+                Add(line[(start + marker.Length)..end], strong: !code, code: code);
                 offset = end + marker.Length;
             }
         }

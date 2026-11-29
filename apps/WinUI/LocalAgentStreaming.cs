@@ -11,7 +11,7 @@ internal static partial class LocalAgentCli
     private static readonly TimeSpan ChatTimeout = TimeSpan.FromMinutes(30);
 
     private static async Task<string> RunStreamingAsync(LocalAgentProvider provider, ProcessStartInfo start, string prompt,
-        Action<string> onText, CancellationToken cancellation)
+        string[] documentTools, Action<string> onText, CancellationToken cancellation)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         using var overflow = new CancellationTokenSource();
@@ -26,7 +26,7 @@ internal static partial class LocalAgentCli
         {
             if (provider == LocalAgentProvider.Codex)
             {
-                await ReadCodexAsync(child, prompt, output, token).ConfigureAwait(false);
+                await ReadCodexAsync(child, prompt, documentTools, output, token).ConfigureAwait(false);
                 child.StandardInput.Close();
                 // turn/completed is authoritative. Give the session's private server time
                 // to flush notifications and exit, even if a CLI version stays alive on EOF.
@@ -126,10 +126,11 @@ internal static partial class LocalAgentCli
         if (!completed) throw new EndOfStreamException("Claude Code의 응답 완료 이벤트를 받지 못했습니다.");
     }
 
-    private static async Task ReadCodexAsync(Process child, string prompt, ChatOutput output, CancellationToken token)
+    private static async Task ReadCodexAsync(Process child, string prompt, string[] documentTools, ChatOutput output, CancellationToken token)
     {
         var writer = child.StandardInput;
         string? thread = null;
+        var discovery = new Stopwatch();
         async Task Send(object message)
         {
             string line = JsonSerializer.Serialize(message, PromptJson);
@@ -164,13 +165,23 @@ internal static partial class LocalAgentCli
                         break;
                     case 2:
                         thread = String(Property(result, "thread"), "id") ?? throw new InvalidDataException("Codex 대화 ID가 없습니다.");
-                        await Send(new { id = 3, method = "mcpServerStatus/list", @params = new { threadId = thread, limit = 100 } }).ConfigureAwait(false);
+                        discovery.Start();
+                        await InspectTools().ConfigureAwait(false);
                         break;
                     case 3:
                         if (Property(result, "data") is not { ValueKind: JsonValueKind.Array } servers ||
                             !servers.EnumerateArray().Select(s => String(s, "name")).SequenceEqual(["rhwp"]) ||
                             String(result, "nextCursor") is not null)
                             throw new InvalidOperationException("이 대화에 연결한 RHWP 문서 MCP 설정을 확인할 수 없습니다.");
+                        var tools = Property(servers[0], "tools");
+                        if (tools.ValueKind != JsonValueKind.Object || !documentTools.All(name => tools.TryGetProperty(name, out _)))
+                        {
+                            if (discovery.Elapsed >= TimeSpan.FromSeconds(30) || String(servers[0], "runtimeStatus") == "failed")
+                                throw new InvalidOperationException("Codex가 문서 MCP 도구에 연결하지 못했습니다. CLI 버전과 설치 경로를 확인하세요.");
+                            await Task.Delay(250, token).ConfigureAwait(false);
+                            await InspectTools().ConfigureAwait(false);
+                            break;
+                        }
                         await Send(new { id = 4, method = "turn/start", @params = new { threadId = thread,
                             input = new[] { new { type = "text", text = prompt, text_elements = Array.Empty<object>() } } } }).ConfigureAwait(false);
                         break;
@@ -192,6 +203,8 @@ internal static partial class LocalAgentCli
             }
         }
         throw new EndOfStreamException("Codex의 응답 완료 이벤트를 받지 못했습니다.");
+
+        Task InspectTools() => Send(new { id = 3, method = "mcpServerStatus/list", @params = new { threadId = thread, limit = 100 } });
     }
 
     private sealed class ChatOutput(Action<string> progress)

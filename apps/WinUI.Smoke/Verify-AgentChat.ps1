@@ -32,6 +32,12 @@ function Find-ChatElement($window, [string]$id) {
     $query = [System.Windows.Automation.PropertyCondition]::new($uia::AutomationIdProperty, $id)
     return $window.FindFirst($scope, $query)
 }
+function Read-LatestChatAnswer($window) {
+    $query = [System.Windows.Automation.PropertyCondition]::new($uia::AutomationIdProperty, 'LocalAgentChatAnswer')
+    $answers = $window.FindAll($scope, $query)
+    if ($answers.Count) { return $answers[$answers.Count-1].Current.Name }
+    return ''
+}
 function Wait-Chat([string]$description, [scriptblock]$predicate) {
     $deadline = [DateTime]::UtcNow.AddSeconds(40)
     do {
@@ -109,14 +115,14 @@ try {
     Send-Turn $window 'REVIEW'
     $window = Wait-Chat 'a real partial reply and both live proposals' {
         param($w)
-        (Find-ChatElement $w 'LocalAgentChatAnswer').Current.Name -ceq '첫' -and
+        (Read-LatestChatAnswer $w) -ceq '첫' -and
         (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled -and
         (Find-ChatElement $w 'LocalAgentChatReject2').Current.IsEnabled
     }
     Invoke-Chat $window 'LocalAgentChatReject2'
     Invoke-Chat $window 'LocalAgentChatApprove1'
     $window = Wait-Chat 'read-back of the accepted cell and preserved rejected cell' {
-        param($w) (Find-ChatElement $w 'LocalAgentChatAnswer').Current.Name -ceq '승인 한 칸과 거부 한 칸 확인' -and
+        param($w) (Read-LatestChatAnswer $w) -ceq '승인 한 칸과 거부 한 칸 확인' -and
             (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
     }
     $proof.manualCodex = 'partial, two pending, second rejected, first applied, fresh native cell read'
@@ -124,13 +130,24 @@ try {
     $window = Wait-Chat 'new conversation' { param($w) (Find-ChatElement $w 'LocalAgentChatProvider').Current.IsEnabled }
     Select-Provider $window 'Claude Code'
     $toggle = (Find-ChatElement $window 'LocalAgentChatAutoApprove').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-    $toggle.Toggle()
     Send-Turn $window 'AUTO'
+    $window = Wait-Chat 'two pending Claude proposals before switching review mode' {
+        param($w)
+        (Read-LatestChatAnswer $w) -ceq '첫' -and (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled -and
+            (Find-ChatElement $w 'LocalAgentChatApprove2').Current.IsEnabled
+    }
+    $toggle.Toggle()
     $window = Wait-Chat 'two auto-approved changes verified by rereading the native table' {
-        param($w) (Find-ChatElement $w 'LocalAgentChatAnswer').Current.Name -ceq '자동 승인 두 칸 확인' -and
+        param($w) (Read-LatestChatAnswer $w) -ceq '자동 승인 두 칸 확인' -and
             (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
     }
-    $proof.automaticClaude = 'two separate MCP edits applied, fresh native cell read confirms both'
+    $proof.automaticClaude = 'TogglePattern enabled with two pending proposals, fresh native cell read confirms both'
+    Send-Turn $window 'AUTO_NEXT'
+    $window = Wait-Chat 'the next batch uses the current conversation approval setting' {
+        param($w) (Read-LatestChatAnswer $w) -ceq '다음 요청 자동 승인 두 칸 확인' -and
+            (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
+    }
+    $proof.automaticNextTurn = 'both new proposals applied with the same conversation option'
     Invoke-Chat $window 'LocalAgentChatReset'
     $null = Wait-Chat 'automatic approval cleared for a new conversation' {
         param($w)

@@ -52,7 +52,7 @@ internal static partial class LocalAgentCli
         Task server = LocalAgentMcpServer.ServeAsync(session, review, bridge.Token);
         try
         {
-            string response = await RunStreamingAsync(provider, start, prompt, onText, cancellation).ConfigureAwait(false);
+            string response = await RunStreamingAsync(provider, start, prompt, LocalAgentMcpServer.ToolNames(review.Initial), onText, cancellation).ConfigureAwait(false);
             if (!review.Discovered)
                 throw new InvalidOperationException($"{DisplayName(provider)}에서 RHWP MCP 연결을 확인할 수 없습니다.");
             return new(response, review);
@@ -99,7 +99,7 @@ internal static partial class LocalAgentCli
         {
             string[] isolated = ProviderArguments(provider);
             string[] arguments = [.. isolated.TakeWhile(a => a != "exec"), "--disable", "apps",
-                "--disable", "code_mode", "--disable", "code_mode_host", "app-server", "--listen", "stdio://"];
+                "--disable", "code_mode", "--disable", "code_mode_host", "--disable", "goals", "app-server", "--listen", "stdio://"];
             string executable = app.Replace("\\", "\\\\").Replace("\"", "\\\"");
             arguments[Array.IndexOf(arguments, "mcp_servers={}")] =
                 $"mcp_servers={{rhwp={{command=\"{executable}\",args=[\"{LocalAgentMcpServer.Command}\",\"{session}\"]," +

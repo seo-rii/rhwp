@@ -148,7 +148,7 @@ internal static partial class LocalAgentSmoke
             await Input("thread/start");
             await Emit(new { id = 2, result = new { thread = new { id = thread } } });
             await Input("mcpServerStatus/list");
-            await Emit(new { id = 3, result = new { data = new[] { new { name = "rhwp" } } } });
+            await Emit(new { id = 3, result = new { data = new[] { new { name = "rhwp", tools = new { read_context = new { }, propose_page_edit = new { }, review_edits = new { } } } } } });
             var turn = await Input("turn/start");
             prompt = turn.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()!;
             await Emit(new { id = 4, result = new { turn = new { id = "t" } } });
@@ -202,13 +202,22 @@ internal static partial class LocalAgentSmoke
         string target = editable[0].GetProperty("id").GetString()!;
         string neighbor = editable[1].GetProperty("id").GetString()!;
         bool automatic = false;
+        bool nextTurn = false;
         string firstValue = CellText;
         string secondValue = "이웃 칸 텍스트";
         if (editorExe is not null)
         {
             using var data = JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
             string instruction = data.RootElement.GetProperty("instruction").GetString()!;
-            automatic = instruction == "AUTO";
+            nextTurn = instruction == "AUTO_NEXT";
+            automatic = nextTurn || instruction == "AUTO";
+            if (nextTurn)
+            {
+                var history = data.RootElement.GetProperty("history");
+                Assert(history.GetArrayLength() == 1 && history[0].GetProperty("Decisions")
+                    .EnumerateArray().All(d => d.GetProperty("Status").GetString() == "applied"),
+                    "the next model turn remembers the actual decisions for the previous batch");
+            }
             Assert(automatic || instruction == "REVIEW", "expected the interactive agent fixture instruction");
             firstValue += instruction;
             secondValue += instruction;
@@ -238,7 +247,7 @@ internal static partial class LocalAgentSmoke
             }
             Assert(At(0) == firstValue && At(1) == (automatic ? secondValue : editable[1].GetProperty("text").GetString()),
                 "subsequent MCP read sees truly applied cells and preserves a rejected cell");
-            finalText = automatic ? "자동 승인 두 칸 확인" : "승인 한 칸과 거부 한 칸 확인";
+            finalText = nextTurn ? "다음 요청 자동 승인 두 칸 확인" : automatic ? "자동 승인 두 칸 확인" : "승인 한 칸과 거부 한 칸 확인";
         }
         child.StandardInput.Close();
         await child.WaitForExitAsync(timeout.Token);
