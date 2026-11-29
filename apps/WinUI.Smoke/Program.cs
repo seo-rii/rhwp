@@ -7,9 +7,9 @@ if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-format
     return;
 }
 
-if (args is ["--local-agent-objects-contract-only"])
+if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-contract-only", _])
 {
-    await LocalAgentObjectSmoke.RunAsync();
+    await LocalAgentObjectSmoke.RunAsync(args.Length > 1 ? args[1] : null);
     return;
 }
 

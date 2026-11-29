@@ -5,7 +5,7 @@ using Rhwp.WinUI;
 
 internal static class LocalAgentObjectSmoke
 {
-    internal static async Task RunAsync()
+    internal static async Task RunAsync(string? chartFile)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var token = timeout.Token;
@@ -85,9 +85,45 @@ internal static class LocalAgentObjectSmoke
                     finally { await worker.CancelSaveAsync(prepared); }
                 }
             }
+            if (chartFile is not null) await CheckChartAsync(worker, chartFile, token);
         }
         finally { await worker.CloseAsync(); }
     }
+    private static async Task CheckChartAsync(NativeWorkerDispatcher worker, string fixture, CancellationToken token)
+    {
+        var page = await worker.OpenAsync(fixture, token, discardChanges: true);
+        var context = await worker.ReadAgentWritingContextAsync(page, null, token);
+        var tools = LocalAgentDocumentTools.For(context).ToDictionary(t => t.Name);
+        var chart = (await worker.AgentInspectAsync(page.Target, new { kind = "charts" }, token)).GetProperty("charts")[0];
+        string Values(JsonElement item) => item.GetProperty("series")[1].GetProperty("values").GetRawText();
+        string original = Values(chart);
+        string[] values = ["5", "8", "13", "21"];
+        Require(tools.ContainsKey("set_chart_data"), "a chart-only document advertises chart editing");
+        var proposal = tools["set_chart_data"].Propose!(context, JsonSerializer.SerializeToElement(new { chart = 1, series = 2, values }));
+        var review = new LocalAgentReview(context);
+        review.Read();
+        var entry = review.Propose(proposal);
+        Require(review.Begin(entry) && context.Accepts(proposal), "chart proposal is bound to the source document");
+        var result = await proposal.Operation!.ApplyAsync(worker, page, context, context.RangeFor(proposal)!, token);
+        var changed = (await worker.AgentInspectAsync(result.Target, new { kind = "charts" }, token)).GetProperty("charts")[0];
+        Require(Values(changed) == JsonSerializer.Serialize(values) &&
+            chart.GetProperty("series")[0].GetRawText() == changed.GetProperty("series")[0].GetRawText(), "only the selected chart series changed");
+        var saved = await worker.PrepareSaveAsync(result.Target, DocumentFormat.Hwpx, token);
+        await worker.CancelSaveAsync(saved);
+        var undo = await worker.UndoAsync(result.Target, token);
+        Require(Values((await worker.AgentInspectAsync(undo.Target, new { kind = "charts" }, token)).GetProperty("charts")[0]) == original, "undo restores chart data");
+        string temp = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.hwpx");
+        try
+        {
+            await File.WriteAllBytesAsync(temp, saved.Bytes, token);
+            var reopened = await worker.OpenAsync(temp, token, discardChanges: true);
+            var restored = (await worker.AgentInspectAsync(reopened.Target, new { kind = "charts" }, token)).GetProperty("charts")[0];
+            Require(Values(restored) == JsonSerializer.Serialize(values), "saved and reopened chart retains the new series");
+        }
+        finally { File.Delete(temp); }
+        Console.WriteLine("chart-only HWPX, one series, save/reopen and undo passed");
+    }
+
     private static void Require(bool condition, string detail)
     {
         if (!condition) throw new InvalidOperationException(detail);
