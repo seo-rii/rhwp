@@ -134,7 +134,7 @@ try {
         $test=Join-Path $repo 'bindings/Native/tests/native_worker_pdf_contract.py'
         $reportPdf=Join-Path $work 'large-report.pdf'
         Run-Tool 'large-report-pdf' $python @($test,'--library',$dll,'--native-skia','enabled','--large-jpeg-report',$largeFixture,'--document-proof',$reportPdf) 900
-        Run-Tool 'large-report-pdf-reader' $desktopPowerShell @('-NoProfile','-File',(Join-Path $PSScriptRoot 'Read-ReportPdf.ps1'),'-Path',$reportPdf,'-ExpectedPages','140') 60
+        Run-Tool 'large-report-pdf-reader' $desktopPowerShell @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-Sta','-File',(Join-Path $PSScriptRoot 'Read-ReportPdf.ps1'),'-Path',$reportPdf,'-ExpectedPages','140') 60
     } @('inputs')
     Invoke-Check 'native-cell-paragraph-styles' {
         $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
