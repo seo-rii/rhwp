@@ -50,6 +50,12 @@ function Quote-Argument([string]$Value) {
 function Run-Tool([string]$Label,[string]$Exe,[string[]]$Arguments,[int]$Seconds=180) {
     $process=[Diagnostics.Process]::new()
     $process.StartInfo.FileName=$Exe
+    if ($Exe -eq $desktopPowerShell) {
+        # PS7 and Windows PowerShell ship incompatible module directories.
+        $modules=Join-Path (Split-Path -Parent $desktopPowerShell) 'Modules'
+        $shared=Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'
+        $process.StartInfo.EnvironmentVariables['PSModulePath']=$modules+';'+$shared
+    }
     $process.StartInfo.Arguments=(($Arguments | ForEach-Object {Quote-Argument $_}) -join ' ')
     $process.StartInfo.WorkingDirectory=$work
     $process.StartInfo.UseShellExecute=$false
@@ -81,6 +87,23 @@ function Run-Tool([string]$Label,[string]$Exe,[string[]]$Arguments,[int]$Seconds
         $stdout.Dispose()
         $stderr.Dispose()
         $process.Dispose()
+    }
+}
+function Trim-EvidenceLogs {
+    foreach ($file in @(Get-ChildItem -LiteralPath $evidence -Filter '*.log' -File | Where-Object Length -gt 163840)) {
+        $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($file.FullName))
+        try {
+            $head=$reader.ReadBytes(16384)
+            $reader.BaseStream.Position=$file.Length-131072
+            $tail=$reader.ReadBytes(131072)
+        } finally { $reader.Dispose() }
+        $marker=[Text.Encoding]::ASCII.GetBytes("`r`n--- middle omitted from $($file.Length)-byte log ---`r`n")
+        $dest=[IO.File]::Create($file.FullName)
+        try {
+            $dest.Write($head,0,$head.Length)
+            $dest.Write($marker,0,$marker.Length)
+            $dest.Write($tail,0,$tail.Length)
+        } finally { $dest.Dispose() }
     }
 }
 function Confirm-Receipt([string]$Label,[string]$Exe) {

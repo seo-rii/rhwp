@@ -52,6 +52,17 @@ try {
     Invoke-Check 'inputs' {
         Read-PE $dll
         if ([IO.Path]::GetFileName($dll) -ne 'rhwp_native_ffi.dll') { throw 'Expected the explicit Cargo native DLL.' }
+        if ($manifest.source -notmatch '^[0-9a-f]{40}$' -or $manifest.tree -notmatch '^[0-9a-f]{40}$') {
+            throw 'Source commit or source tree is unavailable.'
+        }
+        $stockManifest=Join-Path (Split-Path -Parent $client) 'manifest.json'
+        if (Test-Path -LiteralPath $stockManifest -PathType Leaf) {
+            $stock=Get-Content -LiteralPath $stockManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($stock.declaredSourceRevision -ne $manifest.source -or $stock.platform -ne 'Windows' -or
+                $stock.architecture -ne 'x86_64' -or $stock.artifact.path -ne 'lib/rhwp_native_ffi.dll' -or
+                $stock.artifact.sha256 -ne $manifest.nativeSha256) { throw 'Stock package and WinUI source, platform or DLL differ.' }
+            $manifest.hostPackageMatched=$true
+        }
         $descriptor=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'helper-receipt.json') -Raw | ConvertFrom-Json
         foreach ($item in $descriptor.helpers) {
             if ((Helper-Sha (Join-Path $helpersDir $item.file)) -ne $item.sha256) { throw "Probe helper checksum mismatch: $($item.file)" }
@@ -86,6 +97,11 @@ try {
         if ((File-Sha (Join-Path $smokeDir 'rhwp_native_ffi.dll')) -ne $manifest.nativeSha256) { throw 'Smoke native DLL differs from the published input.' }
     } @('inputs','toolchain')
     Invoke-Check 'standalone-runtime' { With-ProbeProfile { Check-Standalone $textFixture } } @('publish')
+    if ($manifest.checks['standalone-runtime'].status -eq 'failed' -and $manifest.checks['publish'].status -eq 'passed') {
+        With-ProbeProfile {
+            & (Join-Path $PSScriptRoot 'Collect-StartupFailure.ps1') -AppPath $candidate -DotnetPath $dotnet -Fixture $textFixture -Evidence (Join-Path $evidence 'startup-failure.json')
+        }
+    }
     foreach ($spec in @(
         @{name='live-property';args=@('--live-property-contract-only')},
         @{name='typing-paint';args=@('--typing-paint-contract-only')},
@@ -97,7 +113,10 @@ try {
     }
     Invoke-Check 'gui-live-properties' { Run-Gui 'gui-live-properties' (Join-Path $smokeRoot 'Verify-LiveProperties.ps1') $candidate @('-Helpers',$helper,'-Fixture',$table) } @('publish','inputs')
     Invoke-Check 'gui-agent-chat' { Run-Gui 'gui-agent-chat' (Join-Path $smokeRoot 'Verify-AgentChat.ps1') $candidate @('-SmokePath',$smokeExe,'-Fixture',$form) } @('publish','smoke-build')
-    Invoke-Check 'gui-workspace-color' { Run-Gui 'gui-workspace-color' $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture) } @('publish','inputs')
+    foreach ($scenario in @('Color','Toolbar','Settings','Panels')) {
+        $label='gui-workspace-'+$scenario.ToLowerInvariant()
+        Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario) } @('publish','inputs')
+    }
     Invoke-Check 'gui-tab-paint' { Run-Gui 'gui-tab-paint' (Join-Path $PSScriptRoot 'Verify-TabPaint.ps1') $candidate @('-ProbeTools',$helpersDir) } @('publish','inputs')
     Invoke-Check 'gui-key-paint' { Run-Gui 'gui-key-paint' (Join-Path $helpersDir 'Verify-NativeKeyPaint.ps1') $candidate @('-Trials','3') } @('publish','inputs')
     Invoke-Check 'baseline-lookup' { Find-Baseline }
@@ -128,6 +147,7 @@ try {
 } catch {
     $manifest.status='failed';$manifest.error=$_.Exception.Message
 } finally {
+    try { Trim-EvidenceLogs } catch { $manifest.logCleanup=$_.Exception.Message }
     Save-Manifest
     foreach ($key in $envKeys) { [Environment]::SetEnvironmentVariable($key,$before[$key]) }
     # Generated tools and extracted runtimes are not release payloads.
