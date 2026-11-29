@@ -132,7 +132,7 @@ public static class RhwpExplorerPreviewProbe {
         public long Window;
         public double? SimilarityToFirstSize, SimilarityToPreviousDocument;
         public double? SimilarityToRegisteredPage, SimilarityToOtherRegisteredPage;
-        internal int[] InkMap=new int[8*12];
+        internal double[] InkMap=new double[8*12];
         public bool ShowsPage { get { return SentinelPixels==0 && DarkSamples>=12 && LightSamples>=40 && InkRows>=4 && InkColumns>=6; } }
         internal double Similarity(Frame other) {
             double product=0,a=0,b=0;
@@ -221,8 +221,19 @@ public static class RhwpExplorerPreviewProbe {
     }
     static Frame MeasurePixels(byte[] bytes,int w,int h,IntPtr window,string source,bool sentinel) {
         var f=new Frame{Width=w,Height=h,Source=source,Window=window.ToInt64()};
-        if(sentinel) for(int i=0;i<bytes.Length;i+=4) {
-            if(bytes[i]==Sentinel.B && bytes[i+1]==Sentinel.G && bytes[i+2]==Sentinel.R)f.SentinelPixels++;
+        // A fine stroke can fall between sample points after GDI fits the page to
+        // the new client size. Sum every pixel's ink within each normalized cell.
+        int[] columns=new int[w];
+        for(int x=0;x<w;x++)columns[x]=(2*x+1)*8/w-4;
+        for(int y=0;y<h;y++) {
+            int row=(2*y+1)*8/h-2;
+            for(int x=0,i=y*w*4;x<w;x++,i+=4) {
+                if(sentinel && bytes[i]==Sentinel.B && bytes[i+1]==Sentinel.G && bytes[i+2]==Sentinel.R)f.SentinelPixels++;
+                int column=columns[x];
+                if(row<0 || row>=12 || column<0 || column>=8)continue;
+                int light=(77*bytes[i+2]+150*bytes[i+1]+29*bytes[i])>>8;
+                f.InkMap[row*8+column]+=Math.Max(0,240-light);
+            }
         }
         var cols=new HashSet<int>();var rows=new HashSet<int>();var values=new byte[128*128];
         for(int y=0;y<128;y++) for(int x=0;x<128;x++) {
@@ -235,7 +246,6 @@ public static class RhwpExplorerPreviewProbe {
                 if(x>=32 && x<96 && y>=10 && y<118) {rows.Add(y/8);cols.Add(x/4);}
             }
             if(light>=245)f.LightSamples++;
-            if(x>=32 && x<96 && y>=16 && y<112)f.InkMap[((y-16)/8)*8+(x-32)/8]+=Math.Max(0,240-light);
         }
         f.InkColumns=cols.Count;f.InkRows=rows.Count;
         using(var sha=SHA256.Create())f.Signature=BitConverter.ToString(sha.ComputeHash(values)).Replace("-","");
