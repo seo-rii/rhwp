@@ -15,9 +15,9 @@ public sealed partial class DocumentEditor
     private FormattingContext? lastFormattingContext;
     private CancellationTokenSource? formattingRead;
 
-    private sealed record FormattingContext(DocumentTarget Target, ulong FontGeneration, TextSelection Selection)
+    private sealed record FormattingContext(DocumentTarget Target, ulong FontGeneration, TextSelection Selection, TableCellBlock? Block)
     {
-        public bool Matches(PageInfo page, TextSelection selection) => Target == page.Target &&
+        public bool Matches(PageInfo page, TextSelection selection, TableCellBlock? block) => Target == page.Target && ReferenceEquals(Block, block) &&
             FontGeneration == page.FontGeneration && SamePosition(Selection.Anchor, selection.Anchor) &&
             SamePosition(Selection.Focus, selection.Focus);
     }
@@ -36,11 +36,11 @@ public sealed partial class DocumentEditor
             return;
         }
 
-        if (lastFormattingContext?.Matches(current, selection) == true)
+        if (lastFormattingContext?.Matches(current, selection, selectedTableCells) == true)
             return;
 
         formattingRead?.Cancel();
-        var context = new FormattingContext(current.Target, current.FontGeneration, selection);
+        var context = new FormattingContext(current.Target, current.FontGeneration, selection, selectedTableCells);
         lastFormattingContext = context;
         _ = ReadSelectionFormattingAsync(context);
     }
@@ -56,14 +56,14 @@ public sealed partial class DocumentEditor
             await Task.Delay(FormattingReadDelay, request.Token);
             if (directQueueRunning || dragPointer is not null ||
                 !TryGetFormattingSelection(false, out PageInfo? current, out TextSelection? selection) ||
-                !context.Matches(current, selection))
+                !context.Matches(current, selection, selectedTableCells))
                 return;
 
             NativeSelectionFormatting? value = await worker.GetSelectionFormattingAsync(context.Target,
-                context.FontGeneration, context.Selection, request.Token);
+                context.FontGeneration, context.Selection, request.Token, CurrentCellFormatTarget);
             if (!request.IsCancellationRequested && !directQueueRunning && dragPointer is null &&
                 ReferenceEquals(lastFormattingContext, context) &&
-                TryGetFormattingSelection(false, out current, out selection) && context.Matches(current, selection))
+                TryGetFormattingSelection(false, out current, out selection) && context.Matches(current, selection, selectedTableCells))
             {
                 DisplaySelectionFormatting(value);
                 displayed = true;

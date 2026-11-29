@@ -54,7 +54,29 @@ internal static class TableObjectSmoke
             current = await dispatcher.GetPageAsync(current with { Target = undone.Target }, 0, token);
             NativeTableObject restored = await dispatcher.GetTableObjectAsync(current, cell, token);
             Assert(restored.Properties == styledTable.Properties, "undo restores table properties");
-            Console.WriteLine("PASS: WinUI managed table object, stale stamp, properties, geometry and undo");
+            if (await dispatcher.SupportsCellAppearanceAsync(token))
+            {
+                var second = cell with { CellPath = [cell.CellPath[0] with { Cell = 1 }] };
+                var block = new CellFormatTarget(new(cell, second), false);
+                var appearance = await dispatcher.ReadCellAppearanceAsync(current.Target, block, token);
+                Assert(appearance.Editable && appearance.SelectedCellCount == 2 && appearance.StyleCatalog.Styles.Length > 0,
+                    "selected cell range and available paragraph styles");
+                var painted = await dispatcher.SetCellAppearanceAsync(current.Target, block, "outer",
+                    new() { ["fillColor"] = "#871463", ["borderLeft"] = new { type = 3, width = 2 } }, token);
+                current = await dispatcher.GetPageAsync(current with { Target = painted.Target }, 0, token);
+                var colored = await dispatcher.FormatCharacterAppearanceAsync(current.Target, null, "#125436", token, cells: block);
+                current = await dispatcher.GetPageAsync(current with { Target = colored.Target }, 0, token);
+                var resultBlock = await dispatcher.ReadCellAppearanceAsync(current.Target, block, token);
+                Assert(resultBlock.Values.GetProperty("fillColor").GetString() == "#871463" &&
+                    resultBlock.Formatting?.TextColor is { Kind: "uniform", Value: "#125436" },
+                    "background and character color applied to both cells, including empty paragraphs");
+                var undoColor = await dispatcher.UndoAsync(current.Target, token);
+                current = await dispatcher.GetPageAsync(current with { Target = undoColor.Target }, 0, token);
+                var afterUndo = await dispatcher.ReadCellAppearanceAsync(current.Target, block, token);
+                Assert(afterUndo.Values.GetProperty("fillColor").GetString() == "#871463" &&
+                    afterUndo.Formatting?.TextColor?.Value != "#125436", "one undo reverts the whole cell text command");
+            }
+            Console.WriteLine("PASS: table properties, geometry, cell range formatting and undo");
         }
         finally
         {

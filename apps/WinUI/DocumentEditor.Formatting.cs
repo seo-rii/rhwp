@@ -76,9 +76,9 @@ public sealed partial class DocumentEditor
         RefreshTableToolbar();
         bool canAlign = TryGetFormattingSelection(requireSelectedText: false, out _, out TextSelection? selection) &&
             DocumentActionsAvailable;
-        bool canFormatText = canAlign && (typingFormattingAvailable ||
+        bool canFormatText = canAlign && (CurrentCellFormatTarget is not null || typingFormattingAvailable ||
             selection!.Anchor.ScalarOffset != selection.Focus.ScalarOffset);
-        ParagraphStyleButton.IsEnabled = canAlign && selection!.Focus.CellPath.Length <= 1;
+        ParagraphStyleButton.IsEnabled = canAlign && (CurrentCellFormatTarget is not null || selection!.Focus.CellPath.Length <= 1);
         CharacterMetricsMenuItem.IsEnabled = characterMetricsAvailable && canFormatText;
         FontLanguageScope.IsEnabled = canFormatText;
         FormattingFontButton.IsEnabled = canFormatText;
@@ -133,10 +133,10 @@ public sealed partial class DocumentEditor
     }
 
     private Task ToggleCharacterDecorationAsync(NativeCharacterDecoration decoration) =>
-        QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable, async (current, selection) =>
+        QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable, async (current, selection, cells) =>
         {
             NativeSelectionFormatting formatting = await worker.GetSelectionFormattingAsync(current.Target,
-                current.FontGeneration, selection, CancellationToken.None) ??
+                current.FontGeneration, selection, CancellationToken.None, cells) ??
                 throw new InvalidOperationException("선택한 글자의 서식을 읽을 수 없습니다.");
             NativeFormattingValue<bool>? value = decoration switch
             {
@@ -146,16 +146,16 @@ public sealed partial class DocumentEditor
                 _ => throw new ArgumentOutOfRangeException(nameof(decoration)),
             };
             bool enabled = value is not { Kind: "uniform", Value: true };
-            return await worker.FormatCharacterDecorationAsync(current.Target, decoration, enabled, CancellationToken.None);
+            return await worker.FormatCharacterDecorationAsync(current.Target, decoration, enabled, CancellationToken.None, cells);
         });
 
     private Task ToggleBoldAsync() => QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
-            async (current, selection) =>
+            async (current, selection, cells) =>
             {
                 NativeSelectionFormatting? formatting = await worker.GetSelectionFormattingAsync(current.Target,
-                    current.FontGeneration, selection, CancellationToken.None);
+                    current.FontGeneration, selection, CancellationToken.None, cells);
                 bool bold = formatting?.Bold is not { Kind: "uniform", Value: true };
-                return await worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None);
+                return await worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None, cells);
             });
 
     private async void OnSetBoldClicked(object sender, RoutedEventArgs args) =>
@@ -166,14 +166,14 @@ public sealed partial class DocumentEditor
 
     private async Task ChangeBoldAsync(bool bold) =>
         await QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
-            (current, _) => worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None));
+            (current, _, cells) => worker.FormatCharactersAsync(current.Target, bold, fontSize: null, CancellationToken.None, cells));
 
     private void OnFormattingSizeGotFocus(object sender, RoutedEventArgs args)
     {
         if (!FormattingFontSize.IsReadOnly &&
             TryGetFormattingSelection(!typingFormattingAvailable, out PageInfo? current, out TextSelection? selection))
         {
-            fontSizeDraft = new FontSizeDraft(new FormattingContext(current.Target, current.FontGeneration, selection),
+            fontSizeDraft = new FontSizeDraft(new FormattingContext(current.Target, current.FontGeneration, selection, selectedTableCells),
                 FormattingFontSize.Text);
         }
     }
@@ -218,7 +218,7 @@ public sealed partial class DocumentEditor
         // Clear before queuing so the focus change after Enter cannot apply the value twice.
         fontSizeDraft = null;
         return QueueFormattingAsync(requireSelectedText: !typingFormattingAvailable,
-            (current, _) => worker.FormatCharactersAsync(current.Target, bold: null, fontSize: size, CancellationToken.None),
+            (current, _, cells) => worker.FormatCharactersAsync(current.Target, bold: null, fontSize: size, CancellationToken.None, cells),
             draft.Context, restoreEditorFocus);
     }
 
@@ -243,33 +243,40 @@ public sealed partial class DocumentEditor
             Enum.TryParse(value, out NativeParagraphAlignment alignment))
         {
             await QueueFormattingAsync(requireSelectedText: false,
-                (current, _) => worker.SetParagraphAlignmentAsync(current.Target, alignment, CancellationToken.None));
+                (current, _, cells) => worker.SetParagraphAlignmentAsync(current.Target, alignment, CancellationToken.None, cells));
         }
     }
 
-    private async Task QueueFormattingAsync(bool requireSelectedText, Func<PageInfo, TextSelection, Task<EditResult>> execute,
+    private async Task QueueFormattingAsync(bool requireSelectedText, Func<PageInfo, TextSelection, CellFormatTarget?, Task<EditResult>> execute,
         FormattingContext? expected = null, bool restoreEditorFocus = true)
     {
         if (!DocumentActionsAvailable || dragPointer is not null ||
             !TryGetFormattingSelection(requireSelectedText, out PageInfo? initialPage, out TextSelection? requested) ||
-            expected?.Matches(initialPage, requested) == false)
+            expected?.Matches(initialPage, requested, selectedTableCells) == false)
             return;
 
         ulong documentId = initialPage.Target.DocumentId;
+        TableCellBlock? block = selectedTableCells;
         await EnqueueDirectEdit(async () =>
         {
             if (!TryGetFormattingSelection(requireSelectedText, out PageInfo? currentPage, out TextSelection? current) ||
-                currentPage.Target.DocumentId != documentId || !SamePosition(requested.Anchor, current.Anchor) ||
-                !SamePosition(requested.Focus, current.Focus) || expected?.Matches(currentPage, current) == false)
+                !ReferenceEquals(block, selectedTableCells) || currentPage.Target.DocumentId != documentId || !SamePosition(requested.Anchor, current.Anchor) ||
+                !SamePosition(requested.Focus, current.Focus) || expected?.Matches(currentPage, current, selectedTableCells) == false)
                 return;
 
-            EditResult edit = await execute(currentPage, current);
+            var cells = CurrentCellFormatTarget;
+            if (cells is not null)
+                await EnsureCellFormattingEditorAsync(currentPage, cells);
+            EditResult edit = await execute(currentPage, current, cells);
             if (restoreEditorFocus && DocumentCommandBar.IsOpen)
                 DocumentCommandBar.IsOpen = false;
             if (edit.Outcome.DocumentChanged)
             {
                 await RefreshEditedPageAsync(currentPage, edit);
-                await UpdateDirectGeometryAsync(followCaret: restoreEditorFocus, focus: restoreEditorFocus);
+                if (block is not null)
+                    await RestoreFormattedCellBlockAsync(block, edit.Target);
+                else
+                    await UpdateDirectGeometryAsync(followCaret: restoreEditorFocus, focus: restoreEditorFocus);
             }
             else
             {
@@ -287,6 +294,12 @@ public sealed partial class DocumentEditor
         [NotNullWhen(true)] out TextSelection? selection)
     {
         currentPage = page;
+        if (!closing && basicFormattingAvailable && !HasActiveComposition && currentPage is not null &&
+            CurrentCellFormatTarget is { } cells)
+        {
+            selection = cells.Selection;
+            return true;
+        }
         selection = editorInfo?.Selection;
         return !closing && basicFormattingAvailable && directEditing && !HasActiveComposition &&
             currentPage is not null && selection is not null &&

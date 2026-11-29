@@ -19,15 +19,16 @@ public sealed partial class DocumentEditor
             await SettleDirectInputAsync();
             if (!DocumentActionsAvailable || dragPointer is not null ||
                 !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
-                selection.Focus.CellPath.Length > 1)
+                (CurrentCellFormatTarget is null && selection.Focus.CellPath.Length > 1))
                 return;
 
-            var context = new FormattingContext(requested.Target, requested.FontGeneration, selection);
-            NativeParagraphStyleCatalog catalog = await worker.GetParagraphStylesAsync(requested.Target, selection,
-                CancellationToken.None);
+            var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
+            NativeParagraphStyleCatalog catalog = CurrentCellFormatTarget is { } cells
+                ? (await worker.ReadCellAppearanceAsync(requested.Target, cells, CancellationToken.None)).StyleCatalog
+                : await worker.GetParagraphStylesAsync(requested.Target, selection, CancellationToken.None);
             if (!flyout.IsOpen || !flyout.Items.Contains(placeholder) ||
                 !TryGetFormattingSelection(false, out PageInfo? current, out TextSelection? active) ||
-                !context.Matches(current, active))
+                !context.Matches(current, active, selectedTableCells))
                 return;
 
             if (catalog.Styles.Length == 0)
@@ -43,8 +44,8 @@ public sealed partial class DocumentEditor
                     IsChecked = style.Id == catalog.CurrentStyleId,
                 };
                 AutomationProperties.SetAutomationId(item, $"ParagraphStyleOption-{style.Id}");
-                item.Click += async (_, _) => await QueueFormattingAsync(false, (page, _) =>
-                    worker.ApplyParagraphStyleAsync(page.Target, style.Id, CancellationToken.None), context);
+                item.Click += async (_, _) => await QueueFormattingAsync(false, (page, _, blockCells) =>
+                    worker.ApplyParagraphStyleAsync(page.Target, style.Id, CancellationToken.None, blockCells), context);
                 flyout.Items.Add(item);
             }
             flyout.Items.Remove(placeholder);
@@ -62,16 +63,18 @@ public sealed partial class DocumentEditor
         if (ParagraphStyleButton.Visibility != Visibility.Visible || !DocumentActionsAvailable ||
             dragPointer is not null ||
             !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
-            selection.Focus.CellPath.Length > 1)
+            (CurrentCellFormatTarget is null && selection.Focus.CellPath.Length > 1))
             return;
 
+        var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
         byte? styleId;
         editorBusy = true;
         RefreshButtons();
         try
         {
-            NativeParagraphStyleCatalog catalog = await worker.GetParagraphStylesAsync(requested.Target, selection,
-                CancellationToken.None);
+            NativeParagraphStyleCatalog catalog = CurrentCellFormatTarget is { } cells
+                ? (await worker.ReadCellAppearanceAsync(requested.Target, cells, CancellationToken.None)).StyleCatalog
+                : await worker.GetParagraphStylesAsync(requested.Target, selection, CancellationToken.None);
             if (catalog.Styles.Length == 0)
             {
                 StatusText.Text = "이 문서에서 적용할 수 있는 문단 양식이 없습니다.";
@@ -92,8 +95,8 @@ public sealed partial class DocumentEditor
 
         if (styleId is byte chosen)
         {
-            await QueueFormattingAsync(false, (current, _) => worker.ApplyParagraphStyleAsync(current.Target,
-                chosen, CancellationToken.None), new FormattingContext(requested.Target, requested.FontGeneration, selection));
+            await QueueFormattingAsync(false, (current, _, cells) => worker.ApplyParagraphStyleAsync(current.Target,
+                chosen, CancellationToken.None, cells), context);
         }
     }
 

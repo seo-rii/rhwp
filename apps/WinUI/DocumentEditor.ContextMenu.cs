@@ -33,6 +33,11 @@ public sealed partial class DocumentEditor
         PictureContext? pictureContext = null;
         await EnqueueDirectEdit(async () =>
         {
+            if (selectedTableCells is { } block && IsCurrentTablePage(block.Sheet) &&
+                block.Fragments.TryGetValue(current.Page, out var fragments) && fragments.Any(bounds =>
+                    location.X >= bounds.X && location.X <= bounds.X + bounds.Width &&
+                    location.Y >= bounds.Y && location.Y <= bounds.Y + bounds.Height))
+                return;
             pictureContext = await FindPictureContextAsync(current, location);
             if (pictureContext is { } hitPicture)
             {
@@ -75,6 +80,10 @@ public sealed partial class DocumentEditor
                 async (_, _) => await ShowTableObjectDialogAsync(table, resize: false), true));
             menu.Items.Add(new MenuFlyoutSeparator());
         }
+
+        if (cellAppearanceAvailable && TryGetTableToolbarContext(out _))
+            menu.Items.Add(ContextAction("셀 서식…", "ContextCellAppearance",
+                async (_, _) => await ShowCellAppearanceAsync("cell"), true));
 
         if (pictureContext is { } picture && IsCurrentPicture(picture))
         {
