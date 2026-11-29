@@ -49,21 +49,6 @@ public sealed partial class DocumentEditor
         if (closing || !ReferenceEquals(chatReview, review) || !review.IsCurrent(context) ||
             page is not { } current || current.Target != requested.Target || current.FontGeneration != requested.FontGeneration)
             throw new InvalidOperationException(StaleChatProposal);
-        var insert = picture.Anchor.Focus;
-        if (picture.AtEnd)
-        {
-            var info = await worker.AgentInspectAsync(current.Target, new { kind = "info" }, CancellationToken.None);
-            insert = System.Text.Json.JsonSerializer.Deserialize<TextPosition>(info.GetProperty("lastBody"), LocalAgentCli.PromptJson)
-                ?? throw new InvalidDataException("본문 끝을 찾을 수 없습니다.");
-        }
-        await worker.EnsureAgentEditorAsync(current.Target, original, CancellationToken.None);
-        var before = await worker.GetDocumentInfoAsync(current.Target, CancellationToken.None);
-        await worker.SetSelectionAsync(current.Target, new(insert,insert), CancellationToken.None);
-        try { return await worker.InsertPictureAsync(current.Target, data, CancellationToken.None); }
-        catch
-        {
-            if (before.Selection is { } selection) await worker.SetSelectionAsync(current.Target, selection, CancellationToken.None);
-            throw;
-        }
+        return await picture.InsertChosenAsync(worker, current, context, original, data, CancellationToken.None);
     }
 }

@@ -13,10 +13,11 @@ internal sealed partial class NativeWorkerDispatcher
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             bool Has(string name) => HasCapability(report.RootElement, name);
             return (Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
-                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"), Delete: Has("deleteBodyParagraph"),
+                BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"), Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
+                Pictures: Has("insertPictureAt"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
-        context = context with { AddressedTableEdits = features.Tables, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
+        context = context with { AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
             CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
             CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
         if (features.Inspect)

@@ -13,6 +13,7 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     public TextPosition? Caret { get; init; }
     public uint? DocumentPageCount { get; init; }
     public bool AddressedTableEdits { get; init; }
+    public bool CanInsertPictureAt { get; init; }
     public bool CanDeleteBodyParagraph { get; init; }
     public bool CanReplaceAll { get; init; }
     public bool CanSearchDocumentLeaf { get; init; }
@@ -132,7 +133,7 @@ internal sealed record LocalAgentContext(string Scope, string Text, bool Truncat
     {
         byte[] bytes = Scope switch
         {
-            "page" => JsonSerializer.SerializeToUtf8Bytes(new { Source, FontGeneration, PageNumber, DocumentPageCount, Caret, FirstBody, LastBody, AddressedTableEdits, CanDeleteBodyParagraph, CanReplaceAll, CanSearchDocumentLeaf, CanWriteCellParagraphs, CanInsertBodyParagraphs, CharacterReliefFormatting, Text, Targets }, LocalAgentCli.PromptJson),
+            "page" => JsonSerializer.SerializeToUtf8Bytes(new { Source, FontGeneration, PageNumber, DocumentPageCount, Caret, FirstBody, LastBody, AddressedTableEdits, CanInsertPictureAt, CanDeleteBodyParagraph, CanReplaceAll, CanSearchDocumentLeaf, CanWriteCellParagraphs, CanInsertBodyParagraphs, CharacterReliefFormatting, Text, Targets }, LocalAgentCli.PromptJson),
             "selection" when Source is not null => JsonSerializer.SerializeToUtf8Bytes(new { Source, SelectedRange, CanWriteCellParagraphs, CharacterReliefFormatting, Text }, LocalAgentCli.PromptJson),
             _ => Encoding.UTF8.GetBytes(Text),
         };

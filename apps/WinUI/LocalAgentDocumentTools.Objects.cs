@@ -58,11 +58,19 @@ internal sealed record LocalAgentSelectEdit(TextSelection Match) : LocalAgentOpe
 }
 
 // The editor owns the file picker and new tabs. Neither capability accepts a path from the model.
-internal sealed record LocalAgentPictureChoice(TextSelection Anchor, bool AtEnd, string Purpose) : LocalAgentOperation("그림 선택 후 삽입")
+internal sealed record LocalAgentPictureChoice(TextPosition Anchor, bool AtEnd, double? WidthMm) : LocalAgentOperation("그림 선택 후 삽입")
 {
-    internal override TextSelection PreviewRange(TextSelection target) => new(Anchor.Focus, Anchor.Focus);
+    internal override TextSelection PreviewRange(TextSelection target) => new(Anchor, Anchor);
     internal override Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
         TextSelection range, CancellationToken token) => throw new InvalidOperationException("그림은 문서 창에서 선택해야 합니다.");
+
+    internal async Task<EditResult> InsertChosenAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext source,
+        TextSelection original, byte[] data, CancellationToken token)
+    {
+        var initial = AtEnd ? source.Targets?.FirstOrDefault(t => t.Range is not null)?.Range ?? original : original;
+        await worker.EnsureAgentEditorAsync(page, initial, token);
+        return await worker.InsertAddressedPictureAsync(page.Target, data, AtEnd, Anchor, WidthMm, token);
+    }
 }
 internal sealed record LocalAgentNewTab(string Body) : LocalAgentOperation("새 문서 열기")
 {
@@ -97,8 +105,10 @@ internal static partial class LocalAgentDocumentTools
         Add("set_header_footer", "머리말·꼬리말 변경", "Set the first header or footer paragraph for both page sides of the first section.",
             new { kind = new { type = "string", @enum = new[] { "header", "footer" } }, text = bodyText }, ["kind", "text"]);
         Add("select_text", "텍스트 선택", "Select the exact text in the document after review.", new { find, occurrence, targetId }, ["find"]);
-        Add("insert_picture", "그림 삽입", "Ask the user to pick a local picture on approval. Insert at the end of the document or after a text match.",
-            new { position = new { type = "string", @enum = new[] { "end", "after" } }, after, occurrence, targetId, purpose = Text(500) }, ["position", "purpose"]);
+        tools.Add(new("insert_picture", "Ask the user to pick a local image on approval. Insert inline immediately after the exact body text or at the end of the document. Width in mm keeps the original aspect ratio and fits the text width.",
+            WriteSchema(new { position = new { type = "string", @enum = new[] { "end", "after" } }, after, occurrence, targetId,
+                purpose = Text(200, true), widthMm = new { type = "number", minimum = 5, maximum = 400 } }, "position"),
+            c => c.Scope == "page" && c.CanInsertPictureAt, ProposePicture));
         Add("create_document", "새 문서 열기", "Open a new document in its own tab, optionally with up to 50 initial paragraphs. The current document stays open. Further edits belong to the new tab.",
             new { paragraphs = new { type = "array", items = bodyText, maxItems = 50 } }, []);
 
@@ -180,10 +190,6 @@ internal static partial class LocalAgentDocumentTools
                     case "set_header_footer":
                         var header = Str("kind") switch { "header" => true, "footer" => false, _ => throw new InvalidDataException("Invalid header/footer kind.") };
                         preview = Str("text", empty: true); operation = new LocalAgentHeaderEdit(header, preview); break;
-                    case "insert_picture":
-                        string pos = Str("position");
-                        if (pos is not ("end" or "after") || pos == "after" && needle is null) throw new InvalidDataException("Specify end or the text after which to insert.");
-                        preview = Str("purpose",500); operation = new LocalAgentPictureChoice(range, pos == "end", preview); break;
                     default:
                         switch (id)
                         {
@@ -217,6 +223,49 @@ internal static partial class LocalAgentDocumentTools
             }));
         }
     }
+    private static LocalAgentProposal ProposePicture(LocalAgentContext c, JsonElement args)
+    {
+        if (args.EnumerateObject().Any(p => p.Name is not ("position" or "after" or "occurrence" or "targetId" or "widthMm" or "purpose" or "expectedSha256")))
+            throw new InvalidDataException("Unknown picture option. The user selects a local file on approval.");
+        string? purpose = args.TryGetProperty("purpose", out var suppliedPurpose)
+            ? suppliedPurpose.GetString() ?? throw new InvalidDataException("purpose must be text.") : null;
+        if (purpose?.Length > 200 || purpose?.Any(char.IsControl) == true)
+            throw new InvalidDataException("Use up to 200 characters for purpose.");
+        double? width = args.TryGetProperty("widthMm", out var suppliedWidth) ? suppliedWidth.GetDouble() : null;
+        if (width is double mm && (!double.IsFinite(mm) || mm < 5 || mm > 400))
+            throw new InvalidDataException("widthMm must be 5..400.");
+
+        string? id;
+        TextPosition point;
+        string description;
+        string? placement = args.GetProperty("position").GetString();
+        if (placement == "end")
+        {
+            if (args.TryGetProperty("after", out _) || args.TryGetProperty("occurrence", out _) || args.TryGetProperty("targetId", out _))
+                throw new InvalidDataException("after, occurrence, and targetId apply only to position after.");
+            point = c.LastBody ?? throw new InvalidDataException("The document end could not be verified.");
+            id = LocalAgentContext.EndTarget;
+            description = "문서 끝";
+        }
+        else if (placement == "after" && args.TryGetProperty("after", out var anchor) && anchor.GetString() is { Length: > 0 and <= 500 } text)
+        {
+            var found = ResolveTextTarget(c, args, text, args.TryGetProperty("occurrence", out var n) ? n.GetInt32() : null);
+            point = found.Match.Focus;
+            if (point.CellPath.Length != 0)
+                throw new InvalidDataException("Select text in a body paragraph for position after.");
+            id = found.Id;
+            description = $"「{text}」 바로 뒤";
+        }
+        else
+        {
+            throw new InvalidDataException("Choose document end or specify the body text after which to insert the picture.");
+        }
+        string sizing = width is double value
+            ? $"너비 {value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)} mm" : "원본 크기";
+        string preview = $"{description} · {sizing}" + (string.IsNullOrWhiteSpace(purpose) ? "" : $" · {purpose}");
+        return new(c.ComputeHash(), preview, id) { Operation = new LocalAgentPictureChoice(point, placement == "end", width) };
+    }
+
 }
 
 internal sealed partial class NativeWorkerDispatcher
