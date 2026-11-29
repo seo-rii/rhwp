@@ -39,6 +39,7 @@ pub(crate) mod text_shape;
 pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
+pub(super) use cell_paragraph_commands::check_structural_cell_paragraph;
 #[path = "table_grid.rs"]
 mod table_grid;
 #[path = "table_navigation.rs"]

@@ -154,7 +154,7 @@ impl NativeEditor {
                     "inserting cell paragraphs requires a range in one table-cell paragraph".into(),
                 ));
             }
-            super::cell_paragraph_commands::check_structural_cell_paragraph(
+            super::commands::check_structural_cell_paragraph(
                 self.session().document(),
                 start,
             )?;
