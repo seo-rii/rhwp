@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 namespace Rhwp.WinUI;
 
 internal sealed record LocalAgentEditorCommand(string Id, string Label, string? Character = null, string? Alignment = null,
-    bool Break = false, Func<TextSelection, bool>? CanRun = null,
+    bool Break = false, Func<LocalAgentContext, TextSelection, bool>? CanRun = null,
     Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, TextSelection, CancellationToken, Task<EditResult>>? Apply = null,
     string? Requires = null, Func<LocalAgentContext, bool>? Available = null,
     Func<JsonElement, LocalAgentOperation>? PrepareArguments = null);
@@ -46,7 +46,7 @@ internal static partial class LocalAgentDocumentTools
                 var target = ctx.SelectedRange ?? (ctx.Caret is { } caret ? new TextSelection(caret, caret) : null);
                 return Task.FromResult<object>(new { commands = commands.Where(cmd => cmd.Available?.Invoke(ctx) != false).Select(cmd => new { id = cmd.Id, label = cmd.Label,
                     enabled = ctx.CanPropose && (cmd.Break ? target is not null && CommandBodyCaret(target) :
-                        cmd.CanRun is null || target is not null && cmd.CanRun(target)) }) });
+                        cmd.CanRun is null || target is not null && cmd.CanRun(ctx, target)) }) });
             }));
         tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text. Header/footer field commands require headerFooter; paragraph and offset default to zero.",
             WriteSchema(new {
@@ -90,7 +90,7 @@ internal static partial class LocalAgentDocumentTools
                 else if (place != "select") throw new InvalidDataException("Unknown command placement.");
                 if (command.Break && !CommandBodyCaret(match))
                     throw new InvalidDataException("A break requires a body caret. Use place before or after the text.");
-                if (command.CanRun is not null && !command.CanRun(match))
+                if (command.CanRun is not null && !command.CanRun(context, match))
                     throw new InvalidDataException(command.Requires ?? "This command is unavailable at the captured target.");
                 return new(context.ComputeHash(), command.Label, target.Id) { Operation = new EditorCommandOperation(command, target.Range, match) };
             }));

@@ -27,10 +27,10 @@ internal static partial class LocalAgentDocumentTools
                 after = new { type = "string", minLength = 1, maxLength = 500, description = "Exact text from the anchor paragraph. Optional with its targetId." }, targetId, occurrence,
                 columns = new { type = "integer", minimum = 1, maximum = 20 },
                 cells = new { type = "array", minItems = 1, maxItems = 400, items = text } }, "position", "columns", "cells"), Available, ProposeTableInsertion));
-        tools.Add(new("edit_table", "Insert or delete a row or column, or merge cells rightward or downward in the observed top-level table. Span includes the reference cell.",
+        tools.Add(new("edit_table", "Insert or delete a row or column, or merge cells rightward or downward in the observed table. Use find or an editable cell targetId. For nested tables check read_context.supportsNestedTableGrid. Span includes the reference cell.",
             WriteSchema(new { find, targetId, occurrence, action = new { type = "string", @enum = TableGridActions },
-                span = new { type = "integer", minimum = 2, maximum = 20 } }, "find", "action"),
-            c => Available(c) && (OtherTargets(c) || c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length == 1) == true), ProposeGridEdit));
+                span = new { type = "integer", minimum = 2, maximum = 20 } }, "action"),
+            c => Available(c) && (OtherTargets(c) || c.Targets?.Any(t => t.Range?.Anchor.CellPath.Length is int depth && (depth == 1 || depth > 1 && c.CanEditNestedTableGrid)) == true), ProposeGridEdit));
         tools.Add(new("set_cell_text", "Replace the whole first paragraph at a one-based row and column in the table containing find. For a merged cell, use its top-left grid coordinate.",
             WriteSchema(new { find, targetId, occurrence, row = coordinate, column = coordinate, text }, "find", "row", "column", "text"), InTable, ProposeCellText));
         tools.Add(new("format_cell", "Set the fill and vertical text alignment of the reference cell, its row or column, or the table. Use 'none' to clear the fill.",
@@ -144,8 +144,13 @@ internal static partial class LocalAgentDocumentTools
 
     private static LocalAgentProposal ProposeGridEdit(LocalAgentContext c, JsonElement args)
     {
-        var r = TableReference(c, args);
-        if (r.Match.Anchor.CellPath.Length != 1) throw new InvalidDataException("Grid operations require a top-level table.");
+        string? find = OptionalTableString(args, "find");
+        if (find is null && (string.IsNullOrWhiteSpace(OptionalTableString(args, "targetId")) || args.TryGetProperty("occurrence", out _)))
+            throw new InvalidDataException("Supply text in a cell or an observed editable cell targetId.");
+        var r = find is null ? ResolveTextTarget(c, args) : TableReference(c, args);
+        int depth = r.Match.Anchor.CellPath.Length;
+        if (depth == 0 || depth > 1 && !c.CanEditNestedTableGrid)
+            throw new InvalidDataException("Choose a cell supported by this version of the native table editor.");
         string action = TableString(args, "action");
         string label = action switch {
             "insert_row_above" => "위에 행 삽입", "insert_row_below" => "아래에 행 삽입", "insert_column_left" => "왼쪽에 열 삽입",
@@ -168,7 +173,7 @@ internal static partial class LocalAgentDocumentTools
                 "insert_column_left" => "insertColumnLeft", "insert_column_right" => "insertColumnRight", "delete_row" => "deleteRow", _ => "deleteColumn" };
             cmd = new { command = "editTableGrid", selection = new TextSelection(r.Match.Anchor,r.Match.Anchor), all = false, action = new { kind } };
         }
-        return TableProposal(c, r.Id, label, cmd, r.Match, TableString(args, "find"), label);
+        return TableProposal(c, r.Id, label, cmd, r.Match, find ?? r.Text, label);
     }
 
     private sealed record CellTextOperation(string? ReferenceId, TextPosition Reference, int Row, int Column, string Text,

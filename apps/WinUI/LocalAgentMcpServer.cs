@@ -161,6 +161,9 @@ internal static class LocalAgentMcpServer
                     truncated = context.Truncated,
                     page = context.PageNumber, pageCount = context.DocumentPageCount,
                     supportsStyledCellParagraphs = context.CanInsertCellParagraphs,
+                    supportsPictureCellAnchors = context.CanInsertPictureAtCell,
+                    supportsInsertTableAtCell = context.CanInsertTableAtCell,
+                    supportsNestedTableGrid = context.CanEditNestedTableGrid,
                     supportsNestedCellParagraphStyles = context.NestedCellParagraphStyles,
                     caret = context.Caret is { } cursor && context.Targets?.FirstOrDefault(t => t.Range is { } r &&
                         LocalAgentDocumentTools.ContainsCaret(r, cursor)) is { Range: { } range } active
