@@ -3,6 +3,7 @@ using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Windows.System;
 using Microsoft.UI.Xaml.Media;
@@ -62,12 +63,6 @@ public sealed partial class DocumentEditor
         string? color = null;
         FontChoice? font = null;
         appearancePickerOpen = true;
-        bool modal = appearance == CharacterAppearance.Font;
-        if (modal)
-        {
-            editorBusy = true;
-            RefreshButtons();
-        }
         try
         {
             // The picker edits the captured range. Reading a sample for its initial color
@@ -97,11 +92,6 @@ public sealed partial class DocumentEditor
         finally
         {
             appearancePickerOpen = false;
-            if (modal)
-            {
-                editorBusy = false;
-                RefreshButtons();
-            }
         }
 
         if (font is null && color is null)
@@ -155,6 +145,7 @@ public sealed partial class DocumentEditor
         int? language)
     {
         string[] installed = await worker.GetSystemFontFamiliesAsync(document, CancellationToken.None);
+        if (closing || Visibility != Visibility.Visible || Root.XamlRoot is null || page?.Target != document) return null;
         bool showFontSets = language is null && FontLanguageScope.Visibility == Visibility.Visible;
         EditorFontSet[] fontSets = showFontSets ? EditorFontSet.BuiltIn.Concat(preferences.FontSets).ToArray() : [];
         if (installed.Length == 0 && fontSets.Length == 0)
@@ -168,31 +159,46 @@ public sealed partial class DocumentEditor
             ? preferences.RecentFonts.Where(family => installed.Contains(family, StringComparer.OrdinalIgnoreCase))
                 .Take(preferences.RecentFontCount).ToArray()
             : [];
-        var recent = new ComboBox { PlaceholderText = "최근 사용 글꼴", MaxWidth = 180, ItemsSource = recentFonts };
-        var sets = new ComboBox { PlaceholderText = "대표 글꼴", MaxWidth = 180, ItemsSource = fontSets.Select(set => set.Name).ToArray() };
+        var recent = new ComboBox { PlaceholderText = "최근 사용 글꼴", HorizontalAlignment = HorizontalAlignment.Stretch, ItemsSource = recentFonts };
+        var sets = new ComboBox { PlaceholderText = "대표 글꼴", HorizontalAlignment = HorizontalAlignment.Stretch, ItemsSource = fontSets.Select(set => set.Name).ToArray() };
         AutomationProperties.SetName(recent, "최근 사용 글꼴");
         AutomationProperties.SetAutomationId(recent, "RecentFontFamilies");
         AutomationProperties.SetName(sets, "대표 글꼴");
         AutomationProperties.SetAutomationId(sets, "ApplyFontSet");
-        var shortcuts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        if (recentFonts.Length > 0)
-            shortcuts.Children.Add(recent);
-        if (fontSets.Length > 0)
-            shortcuts.Children.Add(sets);
-
-        var panel = new StackPanel { Spacing = 10, Children = { search, families } };
-        if (shortcuts.Children.Count > 0)
-            panel.Children.Insert(0, shortcuts);
-        var dialog = new ContentDialog
+        var shortcuts = new Grid { ColumnSpacing = 6 };
+        foreach (var shortcut in new[] { recent, sets })
         {
-            Title = "글꼴", XamlRoot = Root.XamlRoot, Content = panel, CloseButtonText = "닫기",
+            if (shortcut.Items.Count == 0) continue;
+            Grid.SetColumn(shortcut, shortcuts.ColumnDefinitions.Count);
+            shortcuts.ColumnDefinitions.Add(new ColumnDefinition());
+            shortcuts.Children.Add(shortcut);
+        }
+
+        var panel = new StackPanel
+        {
+            Spacing = 8, Width = Math.Clamp(Root.XamlRoot.Size.Width - 48, 100, 292),
+            Children = { search, families },
         };
+        if (shortcuts.Children.Count > 0) panel.Children.Insert(0, shortcuts);
+        families.MaxHeight = Math.Clamp(Root.XamlRoot.Size.Height - 175, 56, 192);
+        AutomationProperties.SetName(panel, "글꼴");
+        AutomationProperties.SetAutomationId(panel, "FontChooserPopup");
+        var flyout = new Flyout { Content = panel, Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        var result = new TaskCompletionSource<FontChoice?>(TaskCreationOptions.RunContinuationsAsynchronously);
         FontChoice? choice = null;
         void Choose(FontChoice value)
         {
             choice = value;
-            dialog.Hide();
+            flyout.Hide();
         }
+        search.KeyDown += (_, args) =>
+        {
+            if (args.Key is not (VirtualKey.Enter or VirtualKey.Down) || families.Items.Count == 0) return;
+            args.Handled = true;
+            if (families.SelectedItem is not string) families.SelectedIndex = 0;
+            if (args.Key == VirtualKey.Enter) Choose(new FontChoice(Family: (string)families.SelectedItem));
+            else families.Focus(FocusState.Keyboard);
+        };
         families.SelectedItem = installed.FirstOrDefault(name => string.Equals(name, current, StringComparison.OrdinalIgnoreCase));
         families.IsItemClickEnabled = true;
         families.ItemClick += (_, args) => Choose(new FontChoice(Family: (string)args.ClickedItem));
@@ -210,8 +216,10 @@ public sealed partial class DocumentEditor
         {
             if (sets.SelectedIndex >= 0) Choose(new FontChoice(Set: fontSets[sets.SelectedIndex]));
         };
-        await dialog.ShowAsync();
-        return choice;
+        flyout.Closed += (_, _) => result.TrySetResult(choice);
+        flyout.ShowAt(ToolbarRows.Visibility == Visibility.Visible && FormattingFontButton.Visibility == Visibility.Visible
+            ? FormattingFontButton : ToolbarFoldButton);
+        return await result.Task;
     }
 
     private async Task<string?> ShowCharacterColorAsync(NativeFormattingValue<string?>? formatting, bool highlight)
