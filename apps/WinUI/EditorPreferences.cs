@@ -47,6 +47,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public EditorFontSet[] FontSets { get; init; } = [];
     public bool RecoveryEnabled { get; init; } = true;
     public int RecoveryIntervalMinutes { get; init; } = 10;
+    public bool SmoothKeyboardNavigation { get; init; } = true;
     public bool IdleSaveEnabled { get; init; } = true;
     public int IdleDelaySeconds { get; init; } = 10;
 

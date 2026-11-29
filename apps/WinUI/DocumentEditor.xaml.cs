@@ -32,7 +32,7 @@ public sealed partial class DocumentEditor : UserControl
     private bool closing;
     private MainWindow? owner;
     private XamlRoot? observedXamlRoot;
-    private (double Left, double Top)? suspendedView;
+    private (double Left, double Top, float Scale)? suspendedView;
     private bool capabilitiesStarted;
     private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
@@ -45,6 +45,7 @@ public sealed partial class DocumentEditor : UserControl
         ApplyEditorPreferences(EditorPreferences.Default);
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
+        InitializeViewportNavigation();
         searchUiReady = true;
         renderTimer = DispatcherQueue.CreateTimer();
         renderTimer.Interval = TimeSpan.FromMilliseconds(32);
@@ -89,7 +90,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal void SuspendView()
     {
-        suspendedView ??= (PageScroll.HorizontalOffset, PageScroll.VerticalOffset);
+        suspendedView ??= (PageScroll.HorizontalOffset, PageScroll.VerticalOffset, PageScroll.ZoomFactor);
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = false;
         SetWindowActivation(false);
@@ -107,9 +108,16 @@ public sealed partial class DocumentEditor : UserControl
         // A switch within one window keeps the page visuals and scroll offsets in place.
         // Moving the editor to a different XamlRoot may require restoring the viewport.
         PageScroll.UpdateLayout();
-        if (Math.Abs(PageScroll.HorizontalOffset - view.Left) > 0.5 ||
+        directViewportManipulation = false;
+        pinchZoom.Settle(PageScroll.ZoomFactor);
+        float? restoreScale = view.Scale == pinchZoom.Scale ? null : view.Scale;
+        if (restoreScale is not null || Math.Abs(PageScroll.HorizontalOffset - view.Left) > 0.5 ||
             Math.Abs(PageScroll.VerticalOffset - view.Top) > 0.5)
-            PageScroll.ChangeView(view.Left, view.Top, null, true);
+        {
+            requestedNativeZoom = restoreScale;
+            if (!PageScroll.ChangeView(view.Left, view.Top, restoreScale, disableAnimation: true))
+                requestedNativeZoom = null;
+        }
         suspendedView = null;
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = true;
@@ -309,7 +317,7 @@ public sealed partial class DocumentEditor : UserControl
 
         var priorPage = page;
         var priorFile = fileName;
-        double priorZoom = zoom;
+        double priorZoom = ViewZoom;
         ZoomFitMode? priorFitMode = zoomFitMode;
         documentError = null;
         using var request = new CancellationTokenSource();
@@ -324,10 +332,8 @@ public sealed partial class DocumentEditor : UserControl
             ClearPage();
             if (resetZoom)
             {
-                zoom = 1;
                 zoomFitMode = null;
-                if (!PinchOwnsViewport)
-                    UpdateNativeZoomLimits();
+                ResetDocumentZoom(1);
                 editorInfo = null;
                 InvalidateSearchResults();
             }
@@ -388,10 +394,8 @@ public sealed partial class DocumentEditor : UserControl
 
             page = restored;
             fileName = name;
-            zoom = priorZoom;
             zoomFitMode = priorFitMode;
-            if (!PinchOwnsViewport)
-                UpdateNativeZoomLimits();
+            ResetDocumentZoom(priorZoom);
             SetPageSize(restored);
             UpdateTitle();
             QueueRender();
@@ -405,7 +409,8 @@ public sealed partial class DocumentEditor : UserControl
 
     private void ClearPage()
     {
-        DiscardPendingPinchZoom();
+        InvalidateKeyboardViewport();
+        requestedNativeZoom = null;
         DismissDirectEditor();
         page = null;
         UpdateAutomationDocument(null);
@@ -470,13 +475,13 @@ public sealed partial class DocumentEditor : UserControl
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
         NextPageMenuItem.IsEnabled = available && page is PageInfo current && current.Page + 1 < current.PageCount;
-        ZoomOutButton.IsEnabled = available && page is not null && zoom > MinZoom;
-        ZoomInButton.IsEnabled = available && page is not null && zoom < MaxZoom;
+        ZoomOutButton.IsEnabled = available && page is not null && ViewZoom > MinZoom;
+        ZoomInButton.IsEnabled = available && page is not null && ViewZoom < MaxZoom;
         RefreshFitZoomActions(available && page is not null);
         UndoButton.IsEnabled = available && page is not null && editorInfo?.CanUndo == true;
         RedoButton.IsEnabled = available && page is not null && editorInfo?.CanRedo == true;
         RefreshDocumentStatusBar(page);
-        ZoomValueText.Text = page is null ? "" : $"{(int)Math.Round(zoom * 100)}%";
+        ZoomValueText.Text = page is null ? "" : $"{(int)Math.Round(ViewZoom * 100)}%";
         RefreshSearchActions();
         RefreshClipboardActions(available);
         RefreshLocalAgentActions(available);

@@ -65,7 +65,8 @@ public sealed partial class DocumentEditor
             return false;
 
         bool extend = IsKeyPressed(VirtualKey.Shift);
-        EnqueueDirectEdit(() => MoveTableCellBlockAsync(movement, extend));
+        ulong? viewport = CaptureCaretViewport();
+        EnqueueDirectEdit(() => MoveTableCellBlockAsync(movement, extend, viewport));
         return true;
     }
 
@@ -90,7 +91,7 @@ public sealed partial class DocumentEditor
             SetTableCellBlock(current, cell, CellSelectionPhase.Cell);
     }
 
-    private async Task MoveTableCellBlockAsync(string movement, bool shift)
+    private async Task MoveTableCellBlockAsync(string movement, bool shift, ulong? viewport)
     {
         if (selectedTableCells is not { } active || active.Phase == CellSelectionPhase.WholeTable ||
             page is not { } current || !IsCurrentTablePage(active.Sheet))
@@ -103,8 +104,9 @@ public sealed partial class DocumentEditor
         SetTableCellBlock(current, cells, extend ? CellSelectionPhase.Range : CellSelectionPhase.Cell);
 
         if (await TryGetCellCaretAsync(current, cells.Focus, CancellationToken.None) is { } caret &&
-            await EnsurePagePlacementAsync(current, caret.Page, CancellationToken.None) is { } placement)
-            ShowDocumentPoint(placement, caret.X, caret.Y, caret.Height);
+            await EnsurePagePlacementAsync(current, caret.Page, CancellationToken.None) is { } placement &&
+            viewport == viewportCaretVersion)
+            ShowDocumentPoint(placement, caret.X, caret.Y, caret.Height, keyboard: true);
     }
 
     private async Task<bool> ExtendTableCellBlockAsync(PageInfo current, Point location)

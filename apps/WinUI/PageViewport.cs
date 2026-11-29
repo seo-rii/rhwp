@@ -72,3 +72,28 @@ internal readonly record struct PageTile(int Column, int Row)
         left.X < right.X + right.Width && left.X + left.Width > right.X &&
         left.Y < right.Y + right.Height && left.Y + left.Height > right.Y;
 }
+
+internal readonly record struct ViewportOffset(double Left, double Top)
+{
+    internal ViewportOffset Reveal(double x, double y, double caretHeight, double width, double height) =>
+        new(RevealAxis(Left, x, 2, width, 16), RevealAxis(Top, y, caretHeight, height, 24));
+
+    private static double RevealAxis(double offset, double start, double size, double viewport, double padding)
+    {
+        if (viewport <= 0)
+            return offset;
+        if (size >= viewport && start >= offset && start < offset + viewport)
+            return offset;
+        if (start < offset || size >= viewport)
+            return Math.Max(0, start - Math.Min(padding, viewport / 4));
+        if (start + size > offset + viewport)
+            return Math.Max(0, start + size + Math.Min(padding, viewport / 4) - viewport);
+        return offset;
+    }
+
+    internal ViewportOffset Clamp(double width, double height) =>
+        new(Math.Clamp(Left, 0, Math.Max(0, width)), Math.Clamp(Top, 0, Math.Max(0, height)));
+
+    internal bool IsNear(ViewportOffset other) =>
+        Math.Abs(Left - other.Left) < 0.5 && Math.Abs(Top - other.Top) < 0.5;
+}

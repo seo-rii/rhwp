@@ -94,8 +94,11 @@ public sealed partial class DocumentEditor
             rectangle.Page == current.Page && location.X >= rectangle.Bounds.X && location.Y >= rectangle.Bounds.Y &&
             location.X <= rectangle.Bounds.X + rectangle.Bounds.Width && location.Y <= rectangle.Bounds.Y + rectangle.Bounds.Height);
 
-    private async void OnContextSelectAll(object sender, RoutedEventArgs args) =>
-        await EnqueueDirectEdit(() => ApplyDirectKeyAsync(NativeEditKey.SelectAll, extendSelection: false));
+    private async void OnContextSelectAll(object sender, RoutedEventArgs args)
+    {
+        ulong? viewport = CaptureCaretViewport();
+        await EnqueueDirectEdit(() => ApplyDirectKeyAsync(NativeEditKey.SelectAll, extendSelection: false, viewport: viewport));
+    }
 
     private static MenuFlyoutItem ContextAction(string text, string id, RoutedEventHandler click, bool enabled,
         string? shortcut = null)

@@ -31,6 +31,8 @@ public sealed partial class DocumentEditor
             updated.RecoveryIntervalMinutes != preferences.RecoveryIntervalMinutes ||
             updated.IdleSaveEnabled != preferences.IdleSaveEnabled ||
             updated.IdleDelaySeconds != preferences.IdleDelaySeconds;
+        if (preferences.SmoothKeyboardNavigation && !updated.SmoothKeyboardNavigation)
+            CancelKeyboardNavigation();
         ApplyEditorPreferences(updated);
         if (recoveryChanged && !closing)
             RefreshRecoverySchedule();
@@ -80,6 +82,14 @@ public sealed partial class DocumentEditor
             {
                 Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs, tabPlacement },
             };
+
+            var smoothNavigation = new CheckBox
+            {
+                Content = "커서와 키보드로 화면을 부드럽게 이동",
+                IsChecked = preferences.SmoothKeyboardNavigation,
+            };
+            AutomationProperties.SetAutomationId(smoothNavigation, "SmoothKeyboardNavigation");
+            general.Children.Add(smoothNavigation);
 
             var showRecent = new CheckBox { Content = "최근에 사용한 글꼴 보이기", IsChecked = preferences.ShowRecentFonts };
             AutomationProperties.SetAutomationId(showRecent, "ShowRecentFonts");
@@ -139,6 +149,7 @@ public sealed partial class DocumentEditor
                     FontSets = fontSets.ToArray(),
                     RecoveryEnabled = recoveryEnabled.IsChecked == true,
                     RecoveryIntervalMinutes = ReadRecoveryTime(recoveryInterval, preferences.RecoveryIntervalMinutes),
+                    SmoothKeyboardNavigation = smoothNavigation.IsChecked == true,
                     IdleSaveEnabled = idleEnabled.IsChecked == true,
                     IdleDelaySeconds = ReadRecoveryTime(idleDelay, preferences.IdleDelaySeconds),
                 };

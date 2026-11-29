@@ -70,16 +70,13 @@ public sealed partial class DocumentEditor
 
     private Task GoToPageAsync(PageInfo current, uint index)
     {
-        if (!PinchOwnsViewport && continuousPages is { } layout &&
+        if (!PinchOwnsViewport && continuousPages is { } layout && layout.Matches(current) &&
             layout.TryGet(index, out PagePlacement destination))
         {
             ClearShapeObjectSelection();
-            page = layout.Describe(current, destination);
             PageScroll.UpdateLayout();
-            PageScroll.ChangeView(null, destination.Top * zoom, null, true);
-            RefreshViewportOverlays(page);
-            RefreshButtons();
-            QueueRender();
+            NavigateViewport(new(PageScroll.HorizontalOffset, destination.Top * ViewZoom), keyboard: true);
+            QueueRender(priorityPage: index);
         }
         return Task.CompletedTask;
     }
@@ -103,30 +100,25 @@ public sealed partial class DocumentEditor
         return layout.TryGet(index, out PagePlacement placement) ? placement : null;
     }
 
-    private void ShowDocumentPoint(PagePlacement placement, double localX, double localY, double height)
+    private void ShowDocumentPoint(PagePlacement placement, double localX, double localY, double height,
+        bool keyboard = false)
     {
-        if (PinchOwnsViewport)
+        if (!editorWindowActive || HasActiveComposition || directViewportManipulation || PinchOwnsViewport)
             return;
 
-        double x = (placement.Left + localX) * zoom;
-        double y = (placement.Top + localY) * zoom;
-        double left = PageScroll.HorizontalOffset;
-        double top = PageScroll.VerticalOffset;
-        double? horizontal = x < left || x + 2 > left + PageScroll.ViewportWidth
-            ? Math.Max(0, x - 16) : null;
-        double? vertical = y < top || y + height * zoom > top + PageScroll.ViewportHeight
-            ? Math.Max(0, y - 24) : null;
-        if (horizontal is not null || vertical is not null)
-        {
-            PageScroll.UpdateLayout();
-            PageScroll.ChangeView(horizontal, vertical, null, true);
-        }
+        ViewportOffset from = keyboard ? pendingKeyboardOffset ?? CurrentViewportOffset : CurrentViewportOffset;
+        ViewportOffset target = from.Reveal((placement.Left + localX) * ViewZoom, (placement.Top + localY) * ViewZoom,
+            height * ViewZoom, PageScroll.ViewportWidth, PageScroll.ViewportHeight);
+        if (from != target)
+            NavigateViewport(target, keyboard);
     }
 
     private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
         if (suspendedView is not null || HandleGestureZoom(args.IsIntermediate))
             return;
+        if (!args.IsIntermediate && pendingKeyboardOffset is { } pending && CurrentViewportOffset.IsNear(pending))
+            pendingKeyboardOffset = null;
         double top = PageScroll.VerticalOffset;
         if (top != scrollTop)
             scrollDirection = top > scrollTop ? 1 : -1;
@@ -146,7 +138,7 @@ public sealed partial class DocumentEditor
         if (page is not PageInfo current || continuousPages is not { } layout || !layout.Matches(current))
             return;
 
-        double top = PageScroll.VerticalOffset / zoom;
+        double top = PageScroll.VerticalOffset / ViewZoom;
         PagePlacement visible = top > 0 && PageScroll.VerticalOffset >= PageScroll.ScrollableHeight - 0.5
             ? layout.AtOffset(layout.Height)
             : layout.AtOffset(top);
@@ -209,7 +201,7 @@ public sealed partial class DocumentEditor
         pendingPriorityRenderPage = null;
         ulong version = viewVersion;
         ulong placementVersion = layout.PlacementVersion;
-        double renderZoom = zoom;
+        double renderZoom = ViewZoom;
         double deviceScale = Root.XamlRoot?.RasterizationScale ?? 1;
         double scale = CurrentTileScale(layout, deviceScale);
         using var request = new CancellationTokenSource();
@@ -275,8 +267,8 @@ public sealed partial class DocumentEditor
     }
 
     private double CurrentTileScale(ContinuousPageLayout layout, double deviceScale) =>
-        PageTile.RasterScale(Math.Min(PageScroll.ViewportWidth, layout.Width * zoom),
-            PageScroll.ViewportHeight, zoom, deviceScale);
+        PageTile.RasterScale(Math.Min(PageScroll.ViewportWidth, layout.Width * ViewZoom),
+            PageScroll.ViewportHeight, ViewZoom, deviceScale);
 
     private double PrefetchMargin() => Math.Clamp(PageScroll.ViewportHeight * 0.75, 192, 640);
 
@@ -285,18 +277,18 @@ public sealed partial class DocumentEditor
         var visible = new List<TileWork>();
         var ahead = new List<TileWork>();
         double margin = PrefetchMargin();
-        double top = PageScroll.VerticalOffset / zoom;
-        double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / zoom;
+        double top = PageScroll.VerticalOffset / ViewZoom;
+        double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / ViewZoom;
         double centerY = (top + bottom) / 2;
-        double centerX = (PageScroll.HorizontalOffset + PageScroll.ViewportWidth / 2) / zoom;
-        foreach (PagePlacement placement in layout.Intersecting(top - margin / zoom, bottom + margin / zoom))
+        double centerX = (PageScroll.HorizontalOffset + PageScroll.ViewportWidth / 2) / ViewZoom;
+        foreach (PagePlacement placement in layout.Intersecting(top - margin / ViewZoom, bottom + margin / ViewZoom))
         {
             if (GetPageRegion(placement, margin) is not { } near)
                 continue;
             RenderRegion? shown = GetPageRegion(placement, 0);
             foreach (PageTile tile in PageTile.Intersecting(near, scale))
             {
-                PageViewport viewport = tile.Viewport(placement.Width, placement.Height, scale, zoom);
+                PageViewport viewport = tile.Viewport(placement.Width, placement.Height, scale, ViewZoom);
                 RenderRegion area = viewport.Region;
                 if (area.Width <= 0 || area.Height <= 0)
                     continue;
@@ -316,7 +308,9 @@ public sealed partial class DocumentEditor
     private void RetainTileSurfaces(PageInfo current, List<TileWork> plan, double scale)
     {
         var keep = plan.ToLookup(item => item.Placement.Index);
-        int fallbackBudget = ScaleFallbackTiles;
+        // Preserve at least one viewport of old rasters while high-DPI tiles arrive.
+        // A second viewport allows another gesture to begin during that refinement.
+        int fallbackBudget = Math.Max(ScaleFallbackTiles, 2 * plan.Count(item => item.Visible));
         foreach (uint index in pageSurfaces.Keys.ToArray())
         {
             PageSurface surface = pageSurfaces[index];
@@ -331,7 +325,7 @@ public sealed partial class DocumentEditor
             if (tileScale != scale)
             {
                 RenderRegion? visible = GetPageRegion(tiles.First().Placement, 0);
-                fallbackBudget -= surface.HoldVisibleFallback(visible, fallbackBudget);
+                fallbackBudget -= surface.HoldVisibleFallback(current, visible, fallbackBudget);
             }
             surface.Retain(tiles.Where(item => item.Visible || surface.Covers(current, item.Tile, scale))
                 .Select(item => item.Tile).ToHashSet());
@@ -370,13 +364,13 @@ public sealed partial class DocumentEditor
 
         // Preserve the top visible sheet and the offset inside it when different paper sizes reflow the document.
         double before = PageScroll.VerticalOffset;
-        PagePlacement anchor = layout.AtOffset(before / zoom);
-        double localOffset = before / zoom - anchor.Top;
+        PagePlacement anchor = layout.AtOffset(before / ViewZoom);
+        double localOffset = before / ViewZoom - anchor.Top;
         layout.Rebuild();
         UpdatePageExtent(layout);
         if (layout.TryGet(anchor.Index, out PagePlacement updated))
         {
-            double offset = (updated.Top + Math.Min(localOffset, updated.Height)) * zoom;
+            double offset = (updated.Top + Math.Min(localOffset, updated.Height)) * ViewZoom;
             if (Math.Abs(before - offset) > 0.5)
             {
                 PageScroll.UpdateLayout();
@@ -393,30 +387,30 @@ public sealed partial class DocumentEditor
         !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
         layout.PlacementVersion == placementVersion && page is { } active &&
         active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
-        zoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
+        ViewZoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
 
     private IEnumerable<PagePlacement> VisiblePages(ContinuousPageLayout layout)
     {
-        double top = PageScroll.VerticalOffset / zoom;
-        double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / zoom;
-        double margin = PageOverscan / zoom;
+        double top = PageScroll.VerticalOffset / ViewZoom;
+        double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / ViewZoom;
+        double margin = PageOverscan / ViewZoom;
         return layout.Intersecting(top - margin, bottom + margin)
             .OrderByDescending(placement => Math.Min(placement.Bottom, bottom) - Math.Max(placement.Top, top));
     }
 
     private RenderRegion? GetPageRegion(PagePlacement placement, double margin)
     {
-        double pageX = placement.Left * zoom;
-        double pageY = placement.Top * zoom;
+        double pageX = placement.Left * ViewZoom;
+        double pageY = placement.Top * ViewZoom;
         double horizontal = Math.Min(margin, 192);
         double left = Math.Max(PageScroll.HorizontalOffset - horizontal, pageX);
         double top = Math.Max(PageScroll.VerticalOffset - margin, pageY);
         double right = Math.Min(PageScroll.HorizontalOffset + PageScroll.ViewportWidth + horizontal,
-            pageX + placement.Width * zoom);
+            pageX + placement.Width * ViewZoom);
         double bottom = Math.Min(PageScroll.VerticalOffset + PageScroll.ViewportHeight + margin,
-            pageY + placement.Height * zoom);
+            pageY + placement.Height * ViewZoom);
         return right > left && bottom > top
-            ? new RenderRegion((left - pageX) / zoom, (top - pageY) / zoom, (right - left) / zoom, (bottom - top) / zoom)
+            ? new RenderRegion((left - pageX) / ViewZoom, (top - pageY) / ViewZoom, (right - left) / ViewZoom, (bottom - top) / ViewZoom)
             : null;
     }
 
@@ -467,26 +461,26 @@ public sealed partial class DocumentEditor
             }
         }
 
-        public int HoldVisibleFallback(RenderRegion? visible, int limit)
+        public int HoldVisibleFallback(PageInfo page, RenderRegion? visible, int limit)
         {
-            foreach (Raster raster in rasters.Values)
-            {
-                if (visible is not null && fallback.Count < limit && PageTile.Overlaps(visible, raster.Bounds))
-                    fallback.Add(raster);
-                else
-                    Layer.Children.Remove(raster.Image);
-            }
+            // The new rasters are already painted above any older fallback.
+            // Keep the newest visible surfaces first if two gestures overlap.
+            fallback.AddRange(rasters.Values);
             rasters.Clear();
+            int kept = 0;
             for (int index = fallback.Count - 1; index >= 0; index--)
             {
                 Raster raster = fallback[index];
-                if (index >= limit || visible is null || !PageTile.Overlaps(visible, raster.Bounds))
+                if (kept < limit && visible is not null && raster.Target == page.Target &&
+                    raster.FontGeneration == page.FontGeneration && PageTile.Overlaps(visible, raster.Bounds))
                 {
-                    Layer.Children.Remove(raster.Image);
-                    fallback.RemoveAt(index);
+                    kept++;
+                    continue;
                 }
+                Layer.Children.Remove(raster.Image);
+                fallback.RemoveAt(index);
             }
-            return fallback.Count;
+            return kept;
         }
 
         public void ClearFallback()

@@ -47,7 +47,7 @@ public sealed partial class DocumentEditor
             return;
 
         editorWindowActive = active;
-        viewportCaretVersion++;
+        CancelKeyboardNavigation();
         if (!active)
         {
             lastPageClick = null;
@@ -71,6 +71,7 @@ public sealed partial class DocumentEditor
         if (!point.Properties.IsLeftButtonPressed)
             return;
 
+        CancelKeyboardNavigation();
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
         ClearShapeObjectSelection();
@@ -163,6 +164,12 @@ public sealed partial class DocumentEditor
             return;
         }
 
+        if (TryScrollDocumentKey(args.Key, editingText: ReferenceEquals(FocusManager.GetFocusedElement(Root.XamlRoot), DirectInput)))
+        {
+            args.Handled = true;
+            return;
+        }
+
         bool exitObject = args.Key == VirtualKey.Escape &&
             (selectedTable is not null || selectedPicture is not null || selectedShape is not null);
         if ((!exitObject && (args.Key != VirtualKey.F2 || IsKeyPressed(VirtualKey.Control))) ||
@@ -186,8 +193,8 @@ public sealed partial class DocumentEditor
                 return;
 
             var location = new Point(
-                Math.Clamp((PageScroll.HorizontalOffset + 4) / zoom - placement.Left, 0, Math.Max(0, placement.Width - 1)),
-                Math.Clamp((PageScroll.VerticalOffset + 4) / zoom - placement.Top, 0, Math.Max(0, placement.Height - 1)));
+                Math.Clamp((PageScroll.HorizontalOffset + 4) / ViewZoom - placement.Left, 0, Math.Max(0, placement.Width - 1)),
+                Math.Clamp((PageScroll.VerticalOffset + 4) / ViewZoom - placement.Top, 0, Math.Max(0, placement.Height - 1)));
             await MovePointerSelectionAsync(current, location, extend: false);
         });
     }
@@ -521,7 +528,8 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private ulong? CaptureCaretViewport() => editorWindowActive ? viewportCaretVersion : null;
+    private ulong? CaptureCaretViewport() => editorWindowActive && !directViewportManipulation && !PinchOwnsViewport
+        ? viewportCaretVersion : null;
 
     private void DeferDirectGeometry(ulong? caretViewport)
     {
@@ -575,6 +583,7 @@ public sealed partial class DocumentEditor
         if (!directEditing || changingInput || platformComposing || !CanQueueDirectEdit)
             return;
 
+        CancelKeyboardNavigation();
         compositionInputPrefix = capturedInputText;
         compositionCaretViewport = CaptureCaretViewport();
         platformComposing = true;
@@ -726,8 +735,14 @@ public sealed partial class DocumentEditor
             RestorePageEditFocus();
             return;
         }
-        if (platformComposing)
+        if (HasActiveComposition)
             return;
+
+        if (TryScrollDocumentKey(args.Key, editingText: true))
+        {
+            args.Handled = true;
+            return;
+        }
 
         if (control && !shift && args.Key is VirtualKey.F or VirtualKey.H or VirtualKey.F2)
         {
@@ -778,7 +793,8 @@ public sealed partial class DocumentEditor
         {
             args.Handled = true;
             EmptyInputControl();
-            EnqueueDirectEdit(() => NavigateDirectTableCellAsync(shift));
+            ulong? viewport = CaptureCaretViewport();
+            _ = EnqueueDirectEdit(() => NavigateDirectTableCellAsync(shift, viewport));
             return;
         }
 
@@ -801,14 +817,15 @@ public sealed partial class DocumentEditor
         {
             args.Handled = true;
             EmptyInputControl();
-            EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift));
+            ulong? viewport = CaptureCaretViewport();
+            _ = EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift, viewport));
         }
     }
 
     private static bool IsKeyPressed(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
 
-    private async Task NavigateDirectTableCellAsync(bool previous)
+    private async Task NavigateDirectTableCellAsync(bool previous, ulong? viewport)
     {
         if (page is not PageInfo current || editorInfo?.Selection is not { Focus.CellPath.Length: > 0 })
             return;
@@ -816,10 +833,10 @@ public sealed partial class DocumentEditor
         EditResult edit = await worker.NavigateTableCellAsync(current.Target, previous, CancellationToken.None);
         preferredX = null;
         await RefreshEditedPageAsync(current, edit);
-        await UpdateDirectGeometryAsync(followCaret: true);
+        await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion, keyboard: true);
     }
 
-    private async Task ApplyDirectKeyAsync(NativeEditKey key, bool extendSelection)
+    private async Task ApplyDirectKeyAsync(NativeEditKey key, bool extendSelection, ulong? viewport)
     {
         if (page is not PageInfo current || editorInfo?.Selection is not { } selection)
             return;
@@ -833,7 +850,7 @@ public sealed partial class DocumentEditor
             {
                 EditResult removed = await worker.ReplaceAsync(current.Target, "", token);
                 await RefreshEditedPageAsync(current, removed);
-                await UpdateDirectGeometryAsync(followCaret: true);
+                await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion);
                 return;
             }
             StatusText.Text = "이 Native 라이브러리는 표 셀 방향키와 삭제 명령을 지원하지 않습니다.";
@@ -844,10 +861,12 @@ public sealed partial class DocumentEditor
             preferredX);
         preferredX = result.PreferredX;
         await RefreshEditedPageAsync(current, result.Edit);
-        await UpdateDirectGeometryAsync(followCaret: true);
+        bool movement = key is NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.MoveUp or
+            NativeEditKey.MoveDown or NativeEditKey.Home or NativeEditKey.End;
+        await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion, keyboard: movement);
     }
 
-    private async Task UpdateDirectGeometryAsync(bool followCaret, bool focus = false)
+    private async Task UpdateDirectGeometryAsync(bool followCaret, bool focus = false, bool keyboard = false)
     {
         directCaretUpdatesPending = 0;
         pendingCaretViewport = null;
@@ -866,8 +885,8 @@ public sealed partial class DocumentEditor
         if (followCaret && caret is not null && caretViewport == viewportCaretVersion &&
             await EnsurePagePlacementAsync(current, caret.Page, token) is { } placement &&
             caretViewport == viewportCaretVersion)
-            ShowDocumentPoint(placement, caret.X, caret.Y, caret.Height);
-        DrawDirectGeometry();
+            ShowDocumentPoint(placement, caret.X, caret.Y, caret.Height, keyboard);
+        DrawDirectGeometry(keyboard && followCaret && caretViewport == viewportCaretVersion);
         if (focus && caret is not null && editorWindowActive)
         {
             PageCanvas.UpdateLayout();
@@ -875,28 +894,38 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private void DrawDirectGeometry()
+    private void DrawDirectGeometry(bool keyboard = false)
     {
-        DirectEditOverlay.Children.Clear();
+        if (selectionMarks.Parent is null)
+            DirectEditOverlay.Children.Add(selectionMarks);
+        selectionMarks.Children.Clear();
         if (page is not PageInfo current || directGeometry is not { } geometry ||
             geometry.Target != current.Target || geometry.FontGeneration != current.FontGeneration ||
             continuousPages is not { } layout)
+        {
+            HideNavigationCaret();
             return;
+        }
 
         foreach (SelectionRectangle rectangle in geometry.Selection)
             if (layout.TryGet(rectangle.Page, out PagePlacement placement) &&
                 rectangle.Bounds.Width > 0 && rectangle.Bounds.Height > 0)
                 DrawMark(placement.Left + rectangle.Bounds.X, placement.Top + rectangle.Bounds.Y,
                     rectangle.Bounds.Width * zoom, rectangle.Bounds.Height * zoom,
-                    (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"], 0.32);
+                    (Brush)DirectEditOverlay.Resources["DirectSelectionBrush"], 0.32, selectionMarks);
 
         if (geometry.Caret is not { Height: > 0 } caret || !layout.TryGet(caret.Page, out PagePlacement caretPage))
+        {
+            HideNavigationCaret();
             return;
+        }
 
         double x = caretPage.Left + caret.X;
         double y = caretPage.Top + caret.Y;
         if (geometry.Selection.Length == 0)
-            DrawMark(x, y, 1.5, caret.Height * zoom, (Brush)DirectEditOverlay.Resources["DirectCaretBrush"], 1);
+            PositionNavigationCaret(caret.Page, x * zoom, y * zoom, caret.Height * zoom, keyboard);
+        else
+            HideNavigationCaret();
 
         // Keep the input service's native candidate window anchored while it composes.
         if (platformComposing)
@@ -924,7 +953,8 @@ public sealed partial class DocumentEditor
     private void ClearDirectGeometry()
     {
         directGeometry = null;
-        DirectEditOverlay.Children.Clear();
+        selectionMarks.Children.Clear();
+        HideNavigationCaret();
         ClearTableObjectSelection();
         ClearShapeObjectSelection();
     }
