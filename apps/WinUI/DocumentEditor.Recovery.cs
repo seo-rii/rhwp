@@ -66,7 +66,7 @@ public sealed partial class DocumentEditor
                     recoverySavedAt = Environment.TickCount64;
                 }
                 return Task.CompletedTask;
-            });
+            }, workLabel: "복구 문서 여는 중…");
         }
         catch (Exception error)
         {

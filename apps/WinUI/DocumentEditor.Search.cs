@@ -119,6 +119,7 @@ public sealed partial class DocumentEditor
                 if (!await worker.CanSearchAsync(CancellationToken.None))
                     throw new InvalidOperationException("사용 중인 Native 라이브러리는 문서 검색을 지원하지 않습니다.");
 
+                using var progress = BeginStatusProgress("문서에서 찾는 중…");
                 DocumentSearchResult found = await worker.SearchAsync(current.Target, query, caseSensitive,
                     CancellationToken.None);
                 if (SearchQuery.Text != query || (SearchCaseSensitive.IsChecked == true) != caseSensitive)
@@ -203,6 +204,7 @@ public sealed partial class DocumentEditor
         bool caseSensitive = SearchCaseSensitive.IsChecked == true;
         await RunSearchActionAsync(async current =>
         {
+            using var progress = BeginStatusProgress("문서 전체에서 바꾸는 중…");
             CancellationToken token = CancellationToken.None;
             NativeDocumentInfo info = editorInfo is { } known && known.Target == current.Target
                 ? known : await worker.GetDocumentInfoAsync(current.Target, token);

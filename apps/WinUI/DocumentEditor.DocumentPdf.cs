@@ -40,20 +40,21 @@ public sealed partial class DocumentEditor
             token.ThrowIfCancellationRequested();
             string suggestedName = Path.GetFileNameWithoutExtension(fileName) ?? UntitledDocumentName;
             string? destination = await PickExportPathAsync(suggestedName, "PDF 문서", ".pdf");
+            token.ThrowIfCancellationRequested();
             if (destination is null)
             {
                 StatusText.Text = "PDF 저장을 취소했습니다.";
                 return;
             }
 
-            StatusText.Text = "전체 문서 PDF를 만드는 중…";
-            byte[] pdf = await worker.ExportDocumentPdfAsync(current, maxOutputBytes, token);
+            using var progress = BeginStatusProgress("문서 전체 PDF 변환");
+            byte[] pdf = await worker.ExportDocumentPdfAsync(current, maxOutputBytes, token, progress.ReportPages);
             token.ThrowIfCancellationRequested();
             if (page is not { } active || active.Target != current.Target ||
                 active.FontGeneration != current.FontGeneration || active.PageCount != current.PageCount)
                 throw new InvalidOperationException("PDF로 저장할 문서가 바뀌었습니다.");
 
-            StatusText.Text = "PDF 저장 중…";
+            progress.SetStage("PDF 저장");
             DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination, pdf,
                 expectedDestination: null, cancellationToken: token);
             StatusText.Text = "PDF를 저장했습니다. " + Path.GetFileName(saved.Path);

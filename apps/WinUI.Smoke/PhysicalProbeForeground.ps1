@@ -1,0 +1,81 @@
+# Used after the probe's existing UI Automation and PID-scoped SendInput helpers have loaded.
+if (-not ('RhwpPhysicalProbeWindow' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class RhwpPhysicalProbeWindow
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
+
+    public static uint Owner(IntPtr window) {
+        uint pid;
+        return GetWindowThreadProcessId(window, out pid) == 0 ? 0 : pid;
+    }
+    public static bool CanHit(IntPtr window, int x, int y) {
+        return GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2) == window;
+    }
+    public static bool IsTopmost(IntPtr window) { return (GetWindowLong(window, -20) & 8) != 0; }
+    public static bool SetTopmost(IntPtr window, bool value) {
+        // Preserve bounds and activation. A physical click may activate this window.
+        return SetWindowPos(window, new IntPtr(value ? -1 : -2), 0, 0, 0, 0, 0x13);
+    }
+}
+'@
+}
+
+function Set-RhwpForeground($app, [IntPtr]$windowHandle=[IntPtr]::Zero) {
+    $app.Refresh()
+    if ($windowHandle -eq [IntPtr]::Zero) { $windowHandle=$app.MainWindowHandle }
+    if ($app.HasExited -or $windowHandle -eq [IntPtr]::Zero -or [RhwpPhysicalProbeWindow]::Owner($windowHandle) -ne $app.Id) {
+        throw 'The physical probe has no editor-owned top-level HWND.'
+    }
+    if ([RhwpAcceptanceInput]::GetForegroundWindow() -eq $windowHandle) { return }
+    [void][RhwpAcceptanceInput]::SetForegroundWindow($windowHandle)
+    Start-Sleep -Milliseconds 100
+    if ([RhwpAcceptanceInput]::GetForegroundWindow() -eq $windowHandle) { return }
+
+    $window=[System.Windows.Automation.AutomationElement]::FromHandle($windowHandle)
+    $windowPattern=$null
+    if ($window.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern,[ref]$windowPattern) -and
+        $windowPattern.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized) {
+        $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+    }
+    $raised=$false
+    try {
+        # Windows may forbid a background test process from transferring the foreground.
+        # Expose only the editor for one real activation click, then restore its Z-band before sampling.
+        if (-not [RhwpPhysicalProbeWindow]::IsTopmost($windowHandle)) {
+            $raised=[RhwpPhysicalProbeWindow]::SetTopmost($windowHandle,$true)
+        }
+        $deadline=[DateTime]::UtcNow.AddSeconds(4)
+        do {
+            if ([RhwpAcceptanceInput]::GetForegroundWindow() -eq $windowHandle) { break }
+            foreach ($id in @('TitleBarTabDragRegion','TitleBarMenuDragRegion','DocumentViewport')) {
+                $location=Find-RhwpId $window $id
+                if (-not $location -or $location.Current.IsOffscreen) { continue }
+                $bounds=$location.Current.BoundingRectangle
+                if ($bounds.IsEmpty -or $bounds.Width -lt 8 -or $bounds.Height -lt 8) { continue }
+                $x=[int]($bounds.Left+$bounds.Width/2); $y=[int]($bounds.Top+$bounds.Height/2)
+                if (-not [RhwpPhysicalProbeWindow]::CanHit($windowHandle,$x,$y)) { continue }
+                # The sender verifies WindowFromPoint's process again immediately before sending.
+                [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
+                Start-Sleep -Milliseconds 180
+                if ([RhwpAcceptanceInput]::GetForegroundWindow() -eq $windowHandle) { break }
+            }
+            if ([RhwpAcceptanceInput]::GetForegroundWindow() -ne $windowHandle) { Start-Sleep -Milliseconds 100 }
+        } while ([DateTime]::UtcNow -lt $deadline)
+    } finally {
+        if ($raised -and -not [RhwpPhysicalProbeWindow]::SetTopmost($windowHandle,$false)) { throw 'Could not restore the original editor window Z-band.' }
+    }
+    Start-Sleep -Milliseconds 160
+    $actual=[RhwpAcceptanceInput]::GetForegroundWindow()
+    if ($actual -ne $windowHandle) { throw "Target HWND $windowHandle (PID $($app.Id)) is not foreground; observed HWND $actual (PID $([RhwpPhysicalProbeWindow]::Owner($actual)))." }
+    Assert-RhwpForeground $app
+}

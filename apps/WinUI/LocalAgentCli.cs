@@ -77,9 +77,25 @@ internal static partial class LocalAgentCli
         }
         finally
         {
-            try { Directory.Delete(workspace, recursive: true); }
+            try { await DeleteWorkspaceAsync(workspace).ConfigureAwait(false); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static async Task DeleteWorkspaceAsync(string workspace)
+    {
+        // Kill(entireProcessTree: true) does not join descendants. Windows can briefly
+        // retain their working-directory handles after the provider itself has exited.
+        for (int delay = 25; ; delay *= 2)
+        {
+            try { Directory.Delete(workspace, recursive: true); return; }
+            catch (DirectoryNotFoundException) { return; }
+            catch (IOException error) when (OperatingSystem.IsWindows() && delay <= 800 &&
+                (error.HResult & 0xffff) is 32 or 33 or 145)
+            {
+                await Task.Delay(delay).ConfigureAwait(false);
+            }
         }
     }
 

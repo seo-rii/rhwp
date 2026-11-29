@@ -29,6 +29,7 @@ public sealed partial class DocumentEditor
     {
         continuousPages = null;
         firstPaintDocument = null;
+        FinishOpeningProgress();
         pendingPriorityRenderPage = null;
         pendingEditPaint = null;
         tileScale = null;
@@ -386,6 +387,7 @@ public sealed partial class DocumentEditor
             return;
 
         firstPaintDocument = null;
+        FinishOpeningProgress();
         UpdateAutomationDocument(active);
     }
 

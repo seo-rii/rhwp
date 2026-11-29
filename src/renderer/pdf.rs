@@ -2523,7 +2523,14 @@ pub(crate) fn write_layer_trees_pdf_with_annotations(
                 destinations.get(index).map_or(&[][..], Vec::as_slice),
             ))
         });
-    write_pdf_pages(pages, options, output, create_renderer, |error| error)
+    write_pdf_pages(
+        pages,
+        options,
+        output,
+        create_renderer,
+        |error| error,
+        || {},
+    )
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
@@ -2533,6 +2540,7 @@ pub(crate) fn write_pdf_pages<Tree, Links, Destinations, Error>(
     output: &mut impl std::io::Write,
     create_renderer: impl FnOnce() -> crate::renderer::skia::SkiaLayerRenderer,
     render_error: impl Fn(String) -> Error,
+    mut page_completed: impl FnMut(),
 ) -> Result<(), Error>
 where
     Tree: std::borrow::Borrow<crate::paint::PageLayerTree>,
@@ -2617,6 +2625,7 @@ where
                 }
             }
             document = page.end_page();
+            page_completed();
         }
         document.close();
     }

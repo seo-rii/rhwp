@@ -169,9 +169,11 @@ internal sealed class WindowsPrintJob : IDisposable
     }
 
     public void Print(NativeWorkerDispatcher worker, PageInfo current, PageRange[] ranges,
-        string title, CancellationToken token)
+        string title, CancellationToken token, Action<uint, uint> reportPages)
     {
         token.ThrowIfCancellationRequested();
+        uint totalPages = checked((uint)ranges.Sum(range => (long)range.To - range.From + 1));
+        uint completedPages = 0;
         var doc = new DocInfo { Size = Marshal.SizeOf<DocInfo>(), Name = title };
         AbortProcedure shouldContinue = (_, _) => token.IsCancellationRequested ? 0 : 1;
         bool started = false;
@@ -180,6 +182,7 @@ internal sealed class WindowsPrintJob : IDisposable
             Check(SetAbortProc(device, shouldContinue), "인쇄 취소 처리 설정", token);
             Check(StartDocW(device, ref doc), "인쇄 시작", token);
             started = true;
+            reportPages(completedPages, totalPages);
             foreach (PageRange range in ranges)
             {
                 for (ulong number = range.From; number <= range.To; number++)
@@ -188,6 +191,7 @@ internal sealed class WindowsPrintJob : IDisposable
                     RenderedPage page = RenderPageAsync(worker, current, (uint)number, Paper, token)
                         .GetAwaiter().GetResult();
                     SpoolPage(page, token);
+                    reportPages(++completedPages, totalPages);
                 }
             }
 

@@ -156,7 +156,13 @@ try {
     $expand = $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $expand.Collapse() }
     $dashed = Save-Live 'dashed edges on two cells'
-    foreach ($index in 0,1) { if (@($dashed.cells[$index] | Where-Object { $_ -ine 'DASH' }).Length) { throw 'The edited cell did not have four dashed edges.' } }
+    # HWPX LineType2 serializes the model's HWP5 dash (code 2) as DOT.
+    foreach ($index in 0,1) {
+        $edges = @($dashed.cells[$index])
+        if ($edges.Length -ne 4 -or @($edges | Where-Object { $_ -ine 'DOT' }).Length) {
+            throw "Cell $index expected four dashed edges (HWPX DOT), saw [$($edges -join ', ')]."
+        }
+    }
     if (($dashed.cells[2] -join '|') -cne ($before.cells[2] -join '|')) { throw 'Formatting changed an untouched cell.' }
     $w = Wait-RhwpState $app 'clear border preset' { param($w) Visible $w 'CellAppearance-preset-none' } 12
     Invoke-Property $w 'CellAppearance-preset-none'

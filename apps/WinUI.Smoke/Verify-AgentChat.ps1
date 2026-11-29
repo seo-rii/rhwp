@@ -9,15 +9,6 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName WindowsBase
-Add-Type @'
-using System.Runtime.InteropServices;
-public static class RhwpChatInput {
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hwnd);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, System.UIntPtr extra);
-}
-'@
-
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $hostExe = (Resolve-Path -LiteralPath $SmokePath).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ("rhwp-agent-review-" + [Guid]::NewGuid().ToString('N'))
@@ -59,12 +50,18 @@ function Invoke-Chat($window, [string]$id) {
     $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 function Open-Chat {
-    $window = Wait-Chat 'enabled chat menu' { param($w) (Find-ChatElement $w 'LocalAgentMenu').Current.IsEnabled }
-    $null = [RhwpChatInput]::SetForegroundWindow($process.MainWindowHandle)
-    $rect = (Find-ChatElement $window 'LocalAgentMenu').Current.BoundingRectangle
-    $null = [RhwpChatInput]::SetCursorPos([int]($rect.Left+$rect.Width/2),[int]($rect.Top+$rect.Height/2))
-    [RhwpChatInput]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
-    [RhwpChatInput]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    $window = Wait-Chat 'loaded document and visible AI menu' {
+        param($w)
+        $menu = Find-ChatElement $w 'LocalAgentMenu'
+        $canvas = Find-ChatElement $w 'DocumentCanvas'
+        if (!$menu -or $menu.Current.IsOffscreen -or $menu.Current.BoundingRectangle.IsEmpty -or !$canvas) { return $false }
+        $paragraph = [System.Windows.Automation.PropertyCondition]::new($uia::ClassNameProperty, 'DocumentParagraph')
+        return $null -ne $canvas.FindFirst($scope,$paragraph)
+    }
+    $menu = Find-ChatElement $window 'LocalAgentMenu'
+    if ($menu.Current.IsKeyboardFocusable) { $menu.SetFocus() }
+    $expand = $menu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if ($expand.Current.ExpandCollapseState -ne 'Expanded') { $expand.Expand() }
     $window = Wait-Chat 'Open chat' { param($w) (Find-ChatElement $w 'OpenLocalAgentChat').Current.IsEnabled }
     Invoke-Chat $window 'OpenLocalAgentChat'
     return Wait-Chat 'agent selection' { param($w) (Find-ChatElement $w 'LocalAgentChatProvider').Current.IsEnabled }

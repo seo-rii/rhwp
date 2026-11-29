@@ -324,13 +324,14 @@ internal sealed partial class NativeWorkerDispatcher
         return bgra;
     }
 
-    private JsonElement Submit(ulong handle, object command, CancellationToken cancellation, bool interactive = false)
+    private JsonElement Submit(ulong handle, object command, CancellationToken cancellation, bool interactive = false,
+        PdfPageProgress? pageProgress = null)
     {
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         using var submitted = Send(new { op = "workerSubmit", worker = handle, command });
         return GetCompleted(Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation,
-            interactive));
+            interactive, pageProgress));
     }
 
     private static JsonElement GetCompleted(JsonElement completion)
@@ -341,7 +342,8 @@ internal sealed partial class NativeWorkerDispatcher
         return completion;
     }
 
-    private JsonElement Poll(ulong handle, ulong requestId, CancellationToken cancellation, bool interactive = false)
+    private JsonElement Poll(ulong handle, ulong requestId, CancellationToken cancellation, bool interactive = false,
+        PdfPageProgress? pageProgress = null)
     {
         bool cancelSent = false;
         // The first replies for caret and input usually arrive before the regular polling interval.
@@ -357,9 +359,11 @@ internal sealed partial class NativeWorkerDispatcher
                 cancelSent = true;
             }
 
-            using var polled = workerWaitAvailable
-                ? Send(new { op = "workerPoll", worker = handle, waitMs = PollIntervalMs })
-                : Send(new { op = "workerPoll", worker = handle });
+            using var polled = pageProgress is null
+                ? PollWorker(handle)
+                : ReadSuccess(RhwpNative.WorkerPollWithPageProgress(handle, requestId, workerWaitAvailable ? PollIntervalMs : 0u));
+            if (!cancelSent)
+                pageProgress?.Read(polled.RootElement, requestId);
             JsonElement completion = polled.RootElement.GetProperty("completion");
             if (completion.ValueKind == JsonValueKind.Null)
             {
@@ -387,6 +391,10 @@ internal sealed partial class NativeWorkerDispatcher
             return completion.Clone();
         }
     }
+
+    private JsonDocument PollWorker(ulong handle) => workerWaitAvailable
+        ? Send(new { op = "workerPoll", worker = handle, waitMs = PollIntervalMs })
+        : Send(new { op = "workerPoll", worker = handle });
 
     private void CheckClosing()
     {
