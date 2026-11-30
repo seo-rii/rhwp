@@ -31,7 +31,14 @@ internal static class ExplorerPreviewWindows
         }
     }
 
-    internal static void SetEnabled(bool enabled)
+    internal static void UpgradeIfEnabled()
+    {
+        using var registry = new ExplorerRegistry();
+        if (ExplorerPreviewRegistration.NeedsThumbnailUpgrade(registry, DirectoryPath))
+            SetEnabled(true, upgradeOnly: true);
+    }
+
+    internal static void SetEnabled(bool enabled, bool upgradeOnly = false)
     {
         // Serialize cache cleanup and registration across portable copies and login sessions.
         using var identity = WindowsIdentity.GetCurrent();
@@ -45,6 +52,11 @@ internal static class ExplorerPreviewWindows
         catch (AbandonedMutexException) { }
         try
         {
+            if (upgradeOnly)
+            {
+                using var registry = new ExplorerRegistry();
+                if (!ExplorerPreviewRegistration.NeedsThumbnailUpgrade(registry, DirectoryPath)) return;
+            }
             string? server = enabled ? Payload.Value.Install(DirectoryPath) : null;
             using (var registry = new ExplorerRegistry(writable: true))
             {
@@ -155,7 +167,7 @@ internal static class ExplorerPreviewWindows
         // Ask for the actual file-system item's ordered association array. A lookup on just
         // ".hwp" can see a different slot from Explorer when the default application has a ProgID.
         using var classes = RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64);
-        var result = new List<PreviewAssociation>(2);
+        var result = new List<PreviewAssociation>(4);
         var directory = Directory.CreateTempSubdirectory("rhwp-preview-associations-");
         try
         {
@@ -164,7 +176,7 @@ internal static class ExplorerPreviewWindows
                 string file = Path.Combine(directory.FullName, "document" + extension);
                 using (File.Create(file)) { }
                 SHCreateItemFromParsingName(file, 0, typeof(IShellItem).GUID, out var item);
-                string? handler, progId;
+                string? handler, thumbnail, progId;
                 try
                 {
                     item.BindToHandler(0, new Guid("BEA9EF17-82F1-4F60-9284-4F8DB75C3BE9"), typeof(IQueryAssociations).GUID, out var array);
@@ -177,6 +189,7 @@ internal static class ExplorerPreviewWindows
                             return array.GetString(0, field, extra, output, ref length) == 0 ? output.ToString() : null;
                         }
                         handler = Get(16 /* ASSOCSTR_SHELLEXTENSION */, ExplorerPreviewRegistration.InterfaceId);
+                        thumbnail = Get(16, ExplorerPreviewRegistration.ThumbnailInterfaceId);
                         progId = Get(20 /* ASSOCSTR_PROGID */) ?? EffectiveProgId(extension);
                         if (string.IsNullOrEmpty(progId))
                         {
@@ -189,26 +202,33 @@ internal static class ExplorerPreviewWindows
                     finally { Marshal.ReleaseComObject(array); }
                 }
                 finally { Marshal.ReleaseComObject(item); }
-                bool safe = ExplorerPreviewRegistration.SafeProgId(progId);
-                // A version-independent ProgID can refer to the provider through CurVer. Generic
-                // application classes may also be read to explain a limit, but are never modified.
-                string? preview = null;
-                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (string? id = progId; id is { Length: > 0 and <= 255 } && !id.StartsWith('\\') &&
-                    !id.Contains("..", StringComparison.Ordinal) && visited.Add(id);)
+                AddAssociation(handler, ExplorerPreviewRegistration.InterfaceId, false);
+                AddAssociation(thumbnail, ExplorerPreviewRegistration.ThumbnailInterfaceId, true);
+
+                void AddAssociation(string? chosen, string interfaceId, bool isThumbnail)
                 {
-                    using var slot = classes.OpenSubKey(id + @"\shellex\" + ExplorerPreviewRegistration.InterfaceId);
-                    if (slot?.GetValue("") is string provider && string.Equals(provider, handler, StringComparison.OrdinalIgnoreCase))
+                    string? resolvedProgId = progId;
+                    bool safe = ExplorerPreviewRegistration.SafeProgId(resolvedProgId);
+                    // A version-independent ProgID can refer to the provider through CurVer. Generic
+                    // application classes may also be read to explain a limit, but are never modified.
+                    string? preview = null;
+                    var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (string? id = resolvedProgId; id is { Length: > 0 and <= 255 } && !id.StartsWith('\\') &&
+                        !id.Contains("..", StringComparison.Ordinal) && visited.Add(id);)
                     {
-                        progId = id;
-                        safe &= ExplorerPreviewRegistration.SafeProgId(id);
-                        preview = provider;
-                        break;
+                        using var slot = classes.OpenSubKey(id + @"\shellex\" + interfaceId);
+                        if (slot?.GetValue("") is string provider && string.Equals(provider, chosen, StringComparison.OrdinalIgnoreCase))
+                        {
+                            resolvedProgId = id;
+                            safe &= ExplorerPreviewRegistration.SafeProgId(id);
+                            preview = provider;
+                            break;
+                        }
+                        using var version = classes.OpenSubKey(id + @"\CurVer");
+                        id = ReadString(version);
                     }
-                    using var version = classes.OpenSubKey(id + @"\CurVer");
-                    id = ReadString(version);
+                    result.Add(new(extension, chosen, resolvedProgId, preview, safe, isThumbnail));
                 }
-                result.Add(new(extension, handler, progId, preview, safe));
             }
         }
         finally { directory.Delete(recursive: true); }
@@ -217,8 +237,8 @@ internal static class ExplorerPreviewWindows
         // ProgID that actually supplies the current preview and that we might need to override.
         var candidates = result.Where(a => a.Dedicated && a.ProgIdHandler is not null &&
             string.Equals(a.ProgIdHandler, a.Handler, StringComparison.OrdinalIgnoreCase) &&
-            (!string.Equals(a.Handler, ExplorerPreviewRegistration.ClassId, StringComparison.OrdinalIgnoreCase) ||
-                ExplorerPreviewRegistration.HasProgIdBackup(registry, a.ProgId!)))
+            (!string.Equals(a.Handler, a.ClassId, StringComparison.OrdinalIgnoreCase) ||
+                ExplorerPreviewRegistration.HasProgIdBackup(registry, a.ProgId!, a.Thumbnail)))
             .Select(a => a.ProgId!).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (candidates.Count != 0)
         {

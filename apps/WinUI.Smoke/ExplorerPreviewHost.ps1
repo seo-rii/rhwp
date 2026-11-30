@@ -126,6 +126,48 @@ public static class RhwpExplorerPreviewProbe {
             if (item!=null) Marshal.FinalReleaseComObject(item);
         }
     }
+    [ComImport, Guid("F676C15D-596A-4CE2-8234-33996F445DB1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IThumbnailCache {
+        [PreserveSig] int GetThumbnail(IShellItem item, uint edge, uint flags, out ISharedBitmap bitmap, out uint cacheFlags, out Guid id);
+    }
+    [ComImport, Guid("091162A4-BC96-411F-AAE8-C5122CD03363"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISharedBitmap { [PreserveSig] int GetSharedBitmap(out IntPtr bitmap); }
+    [ComImport, Guid("BCC18B79-BA16-442F-80C4-8A59C30C463B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItemImageFactory { [PreserveSig] int GetImage(Size size,uint flags,out IntPtr bitmap); }
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr handle);
+
+    public sealed class ThumbnailProof {
+        public string Provider, Extension;
+        public Frame Extracted, ShellImage;
+    }
+
+    public static ThumbnailProof Thumbnail(string file) {
+        const int edge=256;
+        var result=new ThumbnailProof {Extension=System.IO.Path.GetExtension(file),
+            Provider=AssociationString(file,16,"{E357FCCD-A995-4576-B01F-234630154E96}")};
+        if(!String.Equals(result.Provider,"{6B75C145-6A40-41F3-9E0A-17FB3A2B25B5}",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The selected file resolves to another thumbnail provider: "+result.Provider);
+        IShellItem item=null; ISharedBitmap shared=null; IThumbnailCache cache=null; IntPtr image=IntPtr.Zero;
+        try {
+            Guid iid=typeof(IShellItem).GUID;
+            Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(file,IntPtr.Zero,ref iid,out item));
+            cache=(IThumbnailCache)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("50EF4544-AC9F-4A8E-B21B-8A26180DB13F"),true));
+            uint flags; Guid id; IntPtr bits;
+            Marshal.ThrowExceptionForHR(cache.GetThumbnail(item,edge,4|32,out shared,out flags,out id));
+            Marshal.ThrowExceptionForHR(shared.GetSharedBitmap(out bits));
+            using(var bitmap=Image.FromHbitmap(bits)) result.Extracted=Measure(bitmap,IntPtr.Zero,"IThumbnailCache forced extraction",false);
+            Marshal.ThrowExceptionForHR(((IShellItemImageFactory)item).GetImage(new Size(edge,edge),8,out image));
+            using(var bitmap=Image.FromHbitmap(image)) result.ShellImage=Measure(bitmap,IntPtr.Zero,"IShellItemImageFactory thumbnail only",false);
+            if(!result.Extracted.ShowsPage || !result.ShellImage.ShowsPage)
+                throw new InvalidOperationException("Windows returned a thumbnail without document ink for "+result.Extension);
+            return result;
+        } finally {
+            if(image!=IntPtr.Zero) DeleteObject(image);
+            if(shared!=null) Marshal.FinalReleaseComObject(shared);
+            if(cache!=null) Marshal.FinalReleaseComObject(cache);
+            if(item!=null) Marshal.FinalReleaseComObject(item);
+        }
+    }
     public sealed class Frame {
         public int Width, Height, DarkSamples, LightSamples, InkRows, InkColumns, SentinelPixels;
         public string Signature, Source;

@@ -10,7 +10,7 @@ public sealed partial class DocumentEditor
     private static FrameworkElement CreateExplorerPreviewSettings()
     {
         const string title = "파일 탐색기에서 한글 문서 미리 보기";
-        const string help = "파일 탐색기에서 HWP 또는 HWPX를 선택하면 미리 보기 창(Alt+P)에 첫 쪽이 표시됩니다.";
+        const string help = "HWP 또는 HWPX의 첫 쪽을 세부 정보 창과 파일 축소판에 표시합니다. 미리 보기 창(Alt+P)에서는 첫 쪽을 크게 볼 수 있습니다.";
         var toggle = new ToggleSwitch { Header = title, OffContent = "끔", OnContent = "켬", IsEnabled = false };
         AutomationProperties.SetName(toggle, title);
         AutomationProperties.SetAutomationId(toggle, "ExplorerPreviewEnabled");

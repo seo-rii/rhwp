@@ -83,6 +83,10 @@ public partial class App : Application
         }
         try { await OpenStartupWindowAsync(path, recover: launchRouter is not null); }
         finally { launchOrder.Release(); }
+        // A portable upgrade keeps an existing opt-in and installs the Details pane provider.
+        // Registry reads and copying the versioned payload must not block the first document.
+        try { await Task.Run(ExplorerPreviewWindows.UpgradeIfEnabled); }
+        catch (Exception ex) { Debug.WriteLine(ex); }
     }
 
     private async void OpenRedirectedWindowAsync(string? path, Semaphore permit)
