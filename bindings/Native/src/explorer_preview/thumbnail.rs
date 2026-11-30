@@ -4,6 +4,7 @@ use super::{initialize_stream, worker, ModuleLease};
 use crate::explorer_render::render_first_page;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::panic::catch_unwind;
 use std::ptr;
 use windows::core::{implement, Error, Ref, Result};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_POINTER, E_UNEXPECTED};
@@ -62,8 +63,10 @@ impl IThumbnailProvider_Impl for Thumbnail_Impl {
             .clone()
             .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
         let bytes = worker::read_document(source, &worker::Job::default())?;
-        let page =
-            render_first_page(&bytes, edge, edge).map_err(|_| Error::from_hresult(E_FAIL))?;
+        let page = catch_unwind(|| render_first_page(&bytes, edge, edge))
+            .ok()
+            .and_then(std::result::Result::ok)
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let pixel_bytes = (page.width as usize)
             .checked_mul(page.height as usize)
             .and_then(|pixels| pixels.checked_mul(4));
