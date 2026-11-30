@@ -210,6 +210,7 @@ pub(crate) fn recompose_stored_lines_in_frame_with_known_square_band_with_storag
                 styles,
                 dpi,
                 justified_kopub_picture,
+                refreshes_marker_metrics,
                 storage,
             )?;
         let stale = stored_geometry_policy.requires_realign
