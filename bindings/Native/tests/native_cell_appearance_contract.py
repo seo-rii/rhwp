@@ -84,7 +84,12 @@ def run(library):
         assert chosen["cellIndices"] == [0, 3] and chosen["selectedCellCount"] == 2
         assert chosen["anchor"] == a and chosen["focus"] == d
         assert not chosen["rectangular"] and not chosen["gridEditable"]
-        assert chosen["bounds"] == select(a, a, [0])["bounds"] + select(d, d, [3])["bounds"]
+        first = select(a, a, [0])["bounds"]
+        last = select(d, d, [3])["bounds"]
+        assert len(first) == len(last) == 1 and first != last
+        def rectangles(bounds):
+            return sorted((r["x"], r["y"], r["width"], r["height"]) for r in bounds)
+        assert rectangles(chosen["bounds"]) == rectangles(first + last)
         assert select(a, b, [0, 1])["rectangular"]
         props = {"fillColor": "#873bac", "borderLeft": {"color": "#6a15a3"}}
         apply(whole, props, cells=diagonal, borderScope="outer")

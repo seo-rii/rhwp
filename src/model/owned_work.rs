@@ -93,13 +93,15 @@ pub(crate) fn document_retained_bytes(
         depth: 0,
     };
     meter.add(std::mem::size_of::<Document>())?;
-    meter.value(&(
-        &header.raw_data,
-        doc_properties,
-        extra_streams,
-        hwpx_aux_entries,
-        memo_parents,
-    ))?;
+    // Serde can pass each byte of Vec<u8> as a reference. Charging pointer
+    // width per byte would evict an 8 MiB source as if it were 64 MiB.
+    meter.add(header.raw_data.as_ref().map_or(0, Vec::capacity))?;
+    meter.value(&(doc_properties, memo_parents))?;
+    for stream in extra_streams.iter().chain(hwpx_aux_entries) {
+        meter.add(std::mem::size_of_val(stream))?;
+        meter.add(stream.0.capacity())?;
+        meter.add(stream.1.capacity())?;
+    }
     let DocInfo {
         bin_data_list,
         font_faces,
@@ -133,12 +135,15 @@ pub(crate) fn document_retained_bytes(
         bullets,
         para_shapes,
         styles,
-        extra_records,
-        raw_stream,
         memo_properties_xml,
         hwpx_head_tail,
         hwpml_version,
     ))?;
+    meter.add(raw_stream.as_ref().map_or(0, Vec::capacity))?;
+    for record in extra_records {
+        meter.add(std::mem::size_of_val(record))?;
+        meter.add(record.data.capacity())?;
+    }
     if let Some(seal) = raw_provenance {
         let crate::model::raw_provenance::DocInfoRecordSeals {
             props: _,
@@ -174,7 +179,8 @@ pub(crate) fn document_retained_bytes(
             raw_provenance,
         } = section;
         meter.add(std::mem::size_of::<Section>())?;
-        meter.value(&(section_def, paragraphs, trailing_lists, raw_stream))?;
+        meter.value(&(section_def, paragraphs, trailing_lists))?;
+        meter.add(raw_stream.as_ref().map_or(0, Vec::capacity))?;
         if let Some(seal) = raw_provenance {
             meter.add(std::mem::size_of_val(seal))?;
         }
@@ -193,7 +199,7 @@ pub(crate) fn document_retained_bytes(
         meter.add(std::mem::size_of_val(preview))?;
         meter.value(&preview.text)?;
         if let Some(image) = &preview.image {
-            meter.value(&image.data)?;
+            meter.add(image.data.capacity())?;
         }
     }
     for content in bin_data_content {

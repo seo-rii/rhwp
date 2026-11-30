@@ -1516,7 +1516,7 @@ fn replace_paragraph_at_logical_boundary(
         .controls
         .iter()
         .zip(paragraph.logical_control_positions())
-        .zip(paragraph.control_text_positions())
+        .zip(paragraph.control_scalar_positions())
         .enumerate()
         .filter_map(|(index, ((control, logical), scalar))| {
             (control.is_logical_inline() && scalar == start).then_some((logical, index))
