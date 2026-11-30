@@ -4519,14 +4519,23 @@ impl LayoutEngine {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn native_font_inputs(&self) -> (
+    pub(crate) fn native_font_inputs(
+        &self,
+    ) -> (
         crate::renderer::kerning::ExactFontSourceRegistry,
         crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
         f64,
-    ) { (self.exact_font_sources.clone(), self.horizontal_shaping_instance_requests.clone(), self.dpi) }
+    ) {
+        (
+            self.exact_font_sources.clone(),
+            self.horizontal_shaping_instance_requests.clone(),
+            self.dpi,
+        )
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn restore_native_font_inputs(&mut self,
+    pub(crate) fn restore_native_font_inputs(
+        &mut self,
         sources: crate::renderer::kerning::ExactFontSourceRegistry,
         requests: crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
     ) {

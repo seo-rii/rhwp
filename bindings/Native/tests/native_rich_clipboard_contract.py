@@ -119,10 +119,15 @@ def check_adjacent_pictures(library, baseline, first_cell):
         doc = Document(worker, rewrite_section(baseline, add_neighbor))
         boundaries = [dict(first_cell, scalarOffset=len("셀 안쪽"), inlineAffinity=i) for i in range(3)]
         before = doc.saved()
+        frames = []
         for index, expected in enumerate((PNG, JPEG)):
             source = {"kind": "text", "selection": span(boundaries[index + 1], boundaries[index])}
             _, section, assets, _ = inspect(doc.copy(source))
             assert len(section.findall(".//{*}pic")) == 1 and assets == [expected]
+            rects = doc.call("selectionRects", selection=source["selection"])["rects"]
+            assert rects and all(r["bounds"]["width"] > 0 and r["bounds"]["height"] > 0 for r in rects), rects
+            frames.append(rects)
+        assert frames[0] != frames[1], frames
         # Capture the right-hand picture, then move the live caret before cutting.
         selected = {"kind": "text", "selection": span(boundaries[2], boundaries[1])}
         doc.call("setSelection", selection=span(boundaries[0]))
@@ -193,6 +198,12 @@ def consume(library, path):
         state = command(worker, "info")["info"]
         bad = doc.binary("workerPasteFragment", b"invalid")
         assert not bad["ok"] and bad["code"] == "invalidArgument" and doc.saved() == before
+        too_many = io.BytesIO()
+        with ZipFile(too_many, "w") as package:
+            for index in range(2049):
+                package.writestr(f"entry{index}", b"")
+        denied = doc.binary("workerPasteFragment", too_many.getvalue())
+        assert denied["code"] == "limitExceeded" and doc.saved() == before, denied
         assert command(worker, "info")["info"] == state
         doc.edit(doc.binary("workerPasteFragment", fragment))
         after = doc.saved()

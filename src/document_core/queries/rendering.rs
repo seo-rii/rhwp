@@ -5974,33 +5974,53 @@ impl DocumentCore {
                 // retains full typesetting. Dirty text with stable paragraph IDs
                 // may stop only at an exact physical-page continuation checkpoint.
                 let parameters = serde_json::to_vec(&(
-                    &section.section_def.page_def, &column_def,
-                    &section.section_def.footnote_shape, &section.section_def.endnote_shape,
-                    section.section_def.hide_empty_line, section.section_def.default_tab_spacing,
+                    &section.section_def.page_def,
+                    &column_def,
+                    &section.section_def.footnote_shape,
+                    &section.section_def.endnote_shape,
+                    section.section_def.hide_empty_line,
+                    section.section_def.default_tab_spacing,
                     section.section_def.column_spacing,
-                )).ok();
+                ))
+                .ok();
                 let old_cache = &self.reflow_cache[idx];
                 let dirty = self.dirty_paragraphs[idx].as_deref();
                 let last_dirty = dirty.and_then(|bits| bits.iter().rposition(|dirty| *dirty));
-                let stable_text_edit = dirty.is_some_and(|bits| {
-                    bits.len() == para_src.len() && bits.iter().enumerate().filter(|(_, dirty)| **dirty)
-                        .all(|(pi, _)| {
-                            let para = &para_src[pi];
-                            old_cache.paragraph_styles.get(pi) == Some(&(para.para_shape_id, para.style_id))
-                                && para.controls.iter().all(|control| matches!(control,
-                                    crate::model::control::Control::SectionDef(_)
-                                    | crate::model::control::Control::ColumnDef(_)))
-                        })
-                });
-                let previous = last_dirty.filter(|_| {
-                    norm.is_none() && stable_text_edit && !profile.hwp3_layout() && !profile.hwp3_native_layout()
-                        && self.para_offset.get(idx).copied().unwrap_or(0) == 0
-                        && old_cache.paragraphs == para_src.len()
-                        && old_cache.epoch == self.render_normalization.document_epoch
-                        && parameters.as_ref().is_some_and(|p| *p == old_cache.section_parameters)
-                        && force_breaks.get(idx).is_none_or(|breaks| breaks.is_empty())
-                        && std::env::var("RHWP_REFLOW_CONVERGENCE").map_or(true, |value| value != "0")
-                }).map(|last| (old_cache, &self.pagination[idx], last));
+                let stable_text_edit =
+                    dirty.is_some_and(|bits| {
+                        bits.len() == para_src.len()
+                            && bits.iter().enumerate().filter(|(_, dirty)| **dirty).all(
+                                |(pi, _)| {
+                                    let para = &para_src[pi];
+                                    old_cache.paragraph_styles.get(pi)
+                                        == Some(&(para.para_shape_id, para.style_id))
+                                        && para.controls.iter().all(|control| {
+                                            matches!(
+                                                control,
+                                                crate::model::control::Control::SectionDef(_)
+                                                    | crate::model::control::Control::ColumnDef(_)
+                                            )
+                                        })
+                                },
+                            )
+                    });
+                let previous = last_dirty
+                    .filter(|_| {
+                        norm.is_none()
+                            && stable_text_edit
+                            && !profile.hwp3_layout()
+                            && !profile.hwp3_native_layout()
+                            && self.para_offset.get(idx).copied().unwrap_or(0) == 0
+                            && old_cache.paragraphs == para_src.len()
+                            && old_cache.epoch == self.render_normalization.document_epoch
+                            && parameters
+                                .as_ref()
+                                .is_some_and(|p| *p == old_cache.section_parameters)
+                            && force_breaks.get(idx).is_none_or(|breaks| breaks.is_empty())
+                            && std::env::var("RHWP_REFLOW_CONVERGENCE")
+                                .map_or(true, |value| value != "0")
+                    })
+                    .map(|last| (old_cache, &self.pagination[idx], last));
                 #[cfg(not(target_arch = "wasm32"))]
                 if issue2424_profile_enabled {
                     eprintln!("RHWP_REFLOW_GATE sec={} previous={} normalized={} stable={} dirty={:?} old_paras={} new_paras={} epoch={} parameters={} checkpoints={}",
@@ -6025,21 +6045,28 @@ impl DocumentCore {
                     force_breaks.get(idx).unwrap_or(&empty_breaks),
                     endnote_deferral,
                     (norm.is_none() && !profile.hwp3_layout() && !profile.hwp3_native_layout())
-                        .then_some(crate::renderer::typeset::reflow::Run { previous, output: &mut next_reflow_cache }),
+                        .then_some(crate::renderer::typeset::reflow::Run {
+                            previous,
+                            output: &mut next_reflow_cache,
+                        }),
                     storage,
                 )?;
                 if let Some(parameters) = parameters {
                     next_reflow_cache.section_parameters = parameters;
                 }
-                next_reflow_cache.paragraph_styles = storage.collect(para_src.iter()
-                    .map(|p| (p.para_shape_id, p.style_id)))?;
+                next_reflow_cache.paragraph_styles =
+                    storage.collect(para_src.iter().map(|p| (p.para_shape_id, p.style_id)))?;
                 next_reflow_cache.epoch = self.render_normalization.document_epoch;
                 result
             };
             self.reflow_cache[idx] = next_reflow_cache;
             // The per-section fit trace is bounded; also cap the document-wide
             // derived cache when a document contains many short sections.
-            let mut reflow_bytes: usize = self.reflow_cache.iter().map(|cache| cache.retained_bytes()).sum();
+            let mut reflow_bytes: usize = self
+                .reflow_cache
+                .iter()
+                .map(|cache| cache.retained_bytes())
+                .sum();
             if reflow_bytes > 4 * 1024 * 1024 {
                 for (section, cache) in self.reflow_cache.iter_mut().enumerate() {
                     if section != idx && reflow_bytes > 4 * 1024 * 1024 {
@@ -6047,7 +6074,9 @@ impl DocumentCore {
                         *cache = Default::default();
                     }
                 }
-                if reflow_bytes > 4 * 1024 * 1024 { self.reflow_cache[idx] = Default::default(); }
+                if reflow_bytes > 4 * 1024 * 1024 {
+                    self.reflow_cache[idx] = Default::default();
+                }
             }
             if let Some(started) = issue2424_typeset_started {
                 issue2424_typeset_elapsed += started.elapsed();

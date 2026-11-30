@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use rhwp_core::DocumentCore;
 
+mod document_snapshot;
 #[cfg(all(windows, feature = "native-skia"))]
 mod explorer_preview;
 #[cfg(all(feature = "native-skia", any(windows, test)))]
@@ -19,7 +20,6 @@ mod gpu_d3d;
 mod gpu_gl;
 mod gpu_metal;
 mod presentation;
-mod document_snapshot;
 mod session;
 
 const ALL_PAGES: i32 = -1;

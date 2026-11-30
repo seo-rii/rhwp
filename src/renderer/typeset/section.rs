@@ -165,23 +165,33 @@ impl TypesetEngine {
         if let Some(run) = reflow.as_mut() {
             run.output.paragraphs = paragraphs.len();
             run.output.uniform_ladder = self.uniform_filler_ladder.get();
-            run.output.float_evidence = storage.collect(self.float_carve_evidence.borrow().iter().cloned())?;
+            run.output.float_evidence =
+                storage.collect(self.float_carve_evidence.borrow().iter().cloned())?;
             if matches!(endnote_deferral, EndnoteDeferral::RenderAll(_))
-                || run.previous.is_some_and(|(cache, _, _)|
+                || run.previous.is_some_and(|(cache, _, _)| {
                     cache.paragraphs != paragraphs.len()
                         || cache.uniform_ladder != run.output.uniform_ladder
-                        || cache.float_evidence != run.output.float_evidence)
-            { run.previous = None; }
+                        || cache.float_evidence != run.output.float_evidence
+                })
+            {
+                run.previous = None;
+            }
             st.enable_reflow(issue2424_ts_enabled);
         }
         let mut checked_reflow = 0;
         let mut placed_through = None;
         for (para_idx, para) in paragraphs.iter().enumerate() {
             if let Some(run) = reflow.as_mut() {
-                if let Some((page, source)) = st.matching_reflow_boundary(run, &mut checked_reflow) {
+                if let Some((page, source)) = st.matching_reflow_boundary(run, &mut checked_reflow)
+                {
                     let mut result = super::reflow::reuse(st, run, page, source, storage)?;
                     super::state::finalize::finalize_pages_with_storage(
-                        &mut result.pages, &hf_entries, &page_number_pos, paragraphs, storage)?;
+                        &mut result.pages,
+                        &hf_entries,
+                        &page_number_pos,
+                        paragraphs,
+                        storage,
+                    )?;
                     return Ok(result);
                 }
             }
