@@ -38,7 +38,7 @@ public sealed partial class DocumentEditor
     private long pointerGesture;
     private long dragVersion;
     private double? preferredX;
-    private (DocumentTarget Target, ulong FontGeneration, PageCaret? Caret, SelectionRectangle[] Selection)? directGeometry;
+    private (DocumentTarget Target, ulong FontGeneration, TextSelection Range, PageCaret? Caret, SelectionRectangle[] Selection)? directGeometry;
 
     private bool HasActiveComposition => platformComposing || editorInfo?.CompositionId is not null;
 
@@ -54,6 +54,7 @@ public sealed partial class DocumentEditor
             lastPageClick = null;
             CancelPictureResize();
             CancelPageDrag();
+            ClearPageHover();
         }
     }
 
@@ -99,7 +100,7 @@ public sealed partial class DocumentEditor
     {
         if (dragPointer is null && args.Pointer.PointerDeviceType == PointerDeviceType.Mouse)
         {
-            HoverTableEdge(args.GetCurrentPoint(PageCanvas).Position);
+            UpdateMouseHover(args);
             return;
         }
         if (dragPointer != args.Pointer.PointerId || !ContinueTextDrag(args.GetCurrentPoint(Root).Position))
@@ -109,7 +110,7 @@ public sealed partial class DocumentEditor
         if (!pointer.Properties.IsLeftButtonPressed)
             return;
 
-        if (UpdateTableDrag(args.GetCurrentPoint(PageCanvas).Position))
+        if (UpdateTableDrag(args.GetCurrentPoint(Root).Position))
         {
             args.Handled = true;
             return;
@@ -136,12 +137,13 @@ public sealed partial class DocumentEditor
         bool dragged = ContinueTextDrag(args.GetCurrentPoint(Root).Position);
         if (dragged && AcceptPageInput(point, out PageInfo current, out Point location, extend: true))
         {
-            if (!FinishTablePress(args.GetCurrentPoint(PageCanvas).Position, current, location))
+            if (!FinishTablePress(args.GetCurrentPoint(Root).Position, current, location))
                 QueuePointerSelection(current, location, extend: true, final: true);
         }
         else ClearTablePress();
         dragPointer = null;
         PageCanvas.ReleasePointerCapture(args.Pointer);
+        UpdateMouseHover(args);
         RefreshFormattingActions();
         if (!dragged && lastPageClick is { Previous: not null } click)
             _ = ShowDoubleClickedObjectPropertiesAsync(click);
@@ -169,6 +171,7 @@ public sealed partial class DocumentEditor
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (HandlePageContextKey(args)) return;
         if (tablePress?.Moved is not null && args.Key == VirtualKey.Escape)
         {
             CancelPageDrag();
@@ -810,6 +813,7 @@ public sealed partial class DocumentEditor
 
     private async void OnDirectPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (HandlePageContextKey(args)) return;
         if (tablePress?.Moved is not null && args.Key == VirtualKey.Escape)
         {
             CancelPageDrag();
@@ -982,7 +986,7 @@ public sealed partial class DocumentEditor
         if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
             return;
 
-        directGeometry = (current.Target, current.FontGeneration, caret, rectangles);
+        directGeometry = (current.Target, current.FontGeneration, selection, caret, rectangles);
         if (caret is not null && pendingEditPaint?.Target == current.Target)
             pendingEditPaint = (current.Target, caret);
         if (followCaret && caret is not null && caretViewport == viewportCaretVersion &&

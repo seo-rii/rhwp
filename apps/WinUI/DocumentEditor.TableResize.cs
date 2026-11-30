@@ -10,69 +10,30 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
-    private sealed record EdgePoint(PageInfo Sheet, Point Location);
-    private sealed class TablePress(EdgePoint start, PageClick click, Task<NativeTableResizeEdge?> lookup, double scale)
+    private sealed record EdgePoint(PageInfo Sheet, Point Location, double Scale);
+    private sealed class TablePress(EdgePoint start, PageClick click, Task<NativeTableResizeEdge?> lookup, double scale, Size threshold)
     {
         public EdgePoint Start { get; } = start;
         public PageClick Click { get; } = click;
         public Task<NativeTableResizeEdge?> Lookup { get; } = lookup;
         public double Scale { get; } = scale;
+        public Size Threshold { get; } = threshold;
         public Point? Moved { get; set; }
+        public bool MeasuringCell { get; set; }
+        public (double Units, int Direction)? OriginalSize { get; set; }
         public bool Drawing => Click.Shape is not null || Click.Picture is not null;
     }
 
     private TablePress? tablePress;
-    private EdgePoint? pendingEdgeHover;
-    private (EdgePoint At, NativeTableResizeEdge? Edge)? edgeHover;
-    private bool edgeHoverRunning;
     private Line? edgeGuide;
+    private Border? edgeFeedback;
 
     private bool SameEdgePage(PageInfo a, PageInfo b) => a.Target == b.Target && a.FontGeneration == b.FontGeneration && a.Page == b.Page;
 
     private async Task<NativeTableResizeEdge?> ReadEdgeAsync(EdgePoint at)
     {
-        try { return await worker.HitTableResizeEdgeAsync(at.Sheet, new(at.Location.X, at.Location.Y), Math.Min(32, 4 / ViewZoom), CancellationToken.None); }
+        try { return await worker.HitTableResizeEdgeAsync(at.Sheet, new(at.Location.X, at.Location.Y), Math.Min(32, 4 / at.Scale), CancellationToken.None); }
         catch (Exception error) { Debug.WriteLine(error); return null; }
-    }
-
-    private void HoverTableEdge(Point canvas)
-    {
-        if (dragPointer is not null || !AcceptPageInput(canvas, out var sheet, out var location))
-        {
-            pendingEdgeHover = null;
-            PageCanvas.SetTableResizeCursor(null);
-            return;
-        }
-        var next = new EdgePoint(sheet, location);
-        if (edgeHover is { } previous && SameEdgePage(previous.At.Sheet,sheet) &&
-            Math.Abs(previous.At.Location.X-location.X)*ViewZoom<1 && Math.Abs(previous.At.Location.Y-location.Y)*ViewZoom<1)
-        {
-            pendingEdgeHover = null;
-            PageCanvas.SetTableResizeCursor(previous.Edge?.Axis);
-            return;
-        }
-        pendingEdgeHover = next;
-        if (!edgeHoverRunning) _ = RefreshEdgeHoverAsync();
-    }
-
-    private async Task RefreshEdgeHoverAsync()
-    {
-        edgeHoverRunning = true;
-        try
-        {
-            while (pendingEdgeHover is not null && dragPointer is null)
-            {
-                await Task.Delay(30);
-                if (pendingEdgeHover is not { } at || dragPointer is not null) break;
-                var hit = await ReadEdgeAsync(at);
-                if (pendingEdgeHover != at || dragPointer is not null) continue;
-                pendingEdgeHover = null;
-                if (!IsCurrentTablePage(at.Sheet)) continue;
-                edgeHover = (at,hit);
-                PageCanvas.SetTableResizeCursor(hit?.Axis);
-            }
-        }
-        finally { edgeHoverRunning = false; }
     }
 
     private void BeginTablePress(PageInfo sheet, Point location, PageClick click)
@@ -80,10 +41,14 @@ public sealed partial class DocumentEditor
         ClearTablePress();
         if (IsKeyPressed(Windows.System.VirtualKey.Shift) || IsKeyPressed(Windows.System.VirtualKey.Control) ||
             IsKeyPressed(Windows.System.VirtualKey.Menu)) return;
-        var at = new EdgePoint(sheet, location);
-        var lookup = edgeHover is { } cached && SameEdgePage(cached.At.Sheet,sheet) && cached.At.Location == location
+        var at = new EdgePoint(sheet, location, ViewZoom);
+        var lookup = lastPageHover is { } cached && cached.At == at
             ? Task.FromResult(cached.Edge) : ReadEdgeAsync(at);
-        var press = new TablePress(at,click,lookup,ViewZoom);
+        double dpiScale = Root.XamlRoot?.RasterizationScale ?? 1;
+        uint dpi = (uint)Math.Round(96 * dpiScale);
+        var threshold = new Size(Math.Max(1, GetSystemMetricsForDpi(DragWidthMetric, dpi)) / dpiScale,
+            Math.Max(1, GetSystemMetricsForDpi(DragHeightMetric, dpi)) / dpiScale);
+        var press = new TablePress(at, click, lookup, ViewZoom, threshold);
         tablePress = press;
         _ = ResolveTablePressAsync(press);
     }
@@ -94,27 +59,27 @@ public sealed partial class DocumentEditor
         if (!ReferenceEquals(tablePress,press)) return;
         if (edge is not null && !press.Drawing)
         {
-            PageCanvas.SetTableResizeCursor(edge.Axis);
+            PageCanvas.SetPageCursor(DocumentCanvas.TableCursorShape(edge.Axis));
             if (press.Moved is Point moved) UpdateTableDrag(moved);
         }
         else
         {
             ClearTablePress();
             if (!press.Drawing && press.Moved is Point point &&
-                AcceptPageInput(point, out var pageAt, out var location, extend: true))
+                AcceptPageInput(Root.TransformToVisual(PageCanvas).TransformPoint(point), out var pageAt,
+                    out var location, extend: true))
                 QueuePointerSelection(pageAt, location, extend: true);
         }
     }
 
-    private int EdgeDelta(TablePress press, NativeTableResizeEdge edge, Point point)
+    private static int EdgeDelta(TablePress press, NativeTableResizeEdge edge, Point rootPoint)
     {
-        if (continuousPages is not { } layout || !layout.TryGet(press.Start.Sheet.Page, out var placement)) return 0;
-        double change = edge.Column ? point.X/press.Scale-placement.Left-press.Start.Location.X :
-            point.Y/press.Scale-placement.Top-press.Start.Location.Y;
-        return (int)Math.Round(Math.Clamp(change*75,edge.MinDelta,edge.MaxDelta));
+        double travel = edge.Column ? rootPoint.X - press.Click.Origin.X : rootPoint.Y - press.Click.Origin.Y;
+        return TableResizeMotion.Delta(travel, edge.Column ? press.Threshold.Width : press.Threshold.Height,
+            press.Scale, edge.MinDelta, edge.MaxDelta);
     }
 
-    private bool UpdateTableDrag(Point canvas)
+    private bool UpdateTableDrag(Point rootPoint)
     {
         if (tablePress is not { } press) return false;
         if (press.Drawing || PinchOwnsViewport || ViewZoom != press.Scale || !IsCurrentTablePage(press.Start.Sheet))
@@ -122,11 +87,13 @@ public sealed partial class DocumentEditor
             ClearTablePress();
             return false;
         }
-        press.Moved = canvas;
+        press.Moved = rootPoint;
         if (!press.Lookup.IsCompletedSuccessfully) return true;
         if (press.Lookup.Result is not { } edge) return false;
+        int delta = EdgeDelta(press, edge, rootPoint);
+        if (delta == 0 && edgeGuide is null) return true;
         StopPageDragScroll();
-        PageCanvas.SetTableResizeCursor(edge.Axis);
+        PageCanvas.SetPageCursor(DocumentCanvas.TableCursorShape(edge.Axis));
         if (continuousPages is not { } layout || !layout.TryGet(press.Start.Sheet.Page, out var placement)) return true;
         if (edgeGuide is null)
         {
@@ -135,15 +102,82 @@ public sealed partial class DocumentEditor
             AutomationProperties.SetAutomationId(edgeGuide,"TableResizeGuide");
             PageCanvas.Children.Add(edgeGuide);
         }
-        double coordinate=edge.Coordinate+EdgeDelta(press,edge,canvas)/75.0;
-        edgeGuide.X1=(placement.Left+(edge.Column ? coordinate : edge.Start))*press.Scale;
-        edgeGuide.X2=(placement.Left+(edge.Column ? coordinate : edge.End))*press.Scale;
-        edgeGuide.Y1=(placement.Top+(edge.Column ? edge.Start : coordinate))*press.Scale;
-        edgeGuide.Y2=(placement.Top+(edge.Column ? edge.End : coordinate))*press.Scale;
+        // GetCurrentPoint(PageCanvas) and its children use untransformed canvas
+        // coordinates. ScrollViewer applies native pinch zoom exactly once.
+        Point canvas = Root.TransformToVisual(PageCanvas).TransformPoint(rootPoint);
+        double coordinate = edge.Coordinate + delta / 75.0;
+        edgeGuide.X1 = (placement.Left + (edge.Column ? coordinate : edge.Start)) * zoom;
+        edgeGuide.X2 = (placement.Left + (edge.Column ? coordinate : edge.End)) * zoom;
+        edgeGuide.Y1 = (placement.Top + (edge.Column ? edge.Start : coordinate)) * zoom;
+        edgeGuide.Y2 = (placement.Top + (edge.Column ? edge.End : coordinate)) * zoom;
+        ShowTableResizeFeedback(press, edge, delta, canvas);
+        if (!press.MeasuringCell)
+        {
+            press.MeasuringCell = true;
+            _ = ReadResizeCellSizeAsync(press, edge);
+        }
         return true;
     }
 
-    private bool FinishTablePress(Point canvas, PageInfo sheet, Point location)
+    private async Task ReadResizeCellSizeAsync(TablePress press, NativeTableResizeEdge edge)
+    {
+        try
+        {
+            var token = CancellationToken.None;
+            var cells = await worker.SelectTableCellsAsync(press.Start.Sheet, token, edge.Position, edge.Position);
+            if (!ReferenceEquals(tablePress, press) || cells is null) return;
+            var box = cells.Bounds.FirstOrDefault(b => edge.Column
+                ? b.Y <= press.Start.Location.Y && press.Start.Location.Y <= b.Y + b.Height
+                : b.X <= press.Start.Location.X && press.Start.Location.X <= b.X + b.Width);
+            if (box is null || !cellAppearanceAvailable) return;
+            var appearance = await worker.ReadCellAppearanceAsync(press.Start.Sheet.Target,
+                new(new(edge.Position, edge.Position), false), token);
+            if (!ReferenceEquals(tablePress, press) || !appearance.Values.TryGetProperty(edge.Column ? "width" : "height",
+                out var value) || !value.TryGetDouble(out double units)) return;
+            double start = edge.Column ? box.X : box.Y;
+            double extent = edge.Column ? box.Width : box.Height;
+            // Native starts a row resize at its painted height when text expanded the stored minimum.
+            double painted = Math.Round(extent * 75);
+            if (!edge.Column && painted > units + 1) units = painted;
+            int direction = Math.Abs(edge.Coordinate - start) < Math.Abs(edge.Coordinate - start - extent) ? -1 : 1;
+            press.OriginalSize = (units, direction);
+            if (press.Moved is Point last) UpdateTableDrag(last);
+        }
+        catch (Exception error) { Debug.WriteLine(error); } // The exact clamped delta remains visible.
+    }
+
+    private void ShowTableResizeFeedback(TablePress press, NativeTableResizeEdge edge, int delta, Point canvas)
+    {
+        if (edgeFeedback is null)
+        {
+            var label = new TextBlock { Foreground = (Brush)DirectEditOverlay.Resources["ResizeFeedbackForeground"],
+                FontSize = 12 };
+            edgeFeedback = new Border { Child = label, IsHitTestVisible = false, CornerRadius = new(4),
+                Padding = new Thickness(7, 3, 7, 3), Background = (Brush)DirectEditOverlay.Resources["ResizeFeedbackBackground"] };
+            AutomationProperties.SetAutomationId(label, "TableResizeMeasurement");
+            PageCanvas.Children.Add(edgeFeedback);
+        }
+        var text = (TextBlock)edgeFeedback.Child;
+        string axis = edge.Column ? "열 너비" : "행 높이";
+        const double mmPerUnit = 25.4 / 7200;
+        string value = press.OriginalSize is { } size
+            ? $"{axis} {(size.Units + size.Direction * delta) * mmPerUnit:F1} mm"
+            : $"{(edge.Column ? "세로 경계" : "가로 경계")} {delta * mmPerUnit:+0.0;-0.0;0.0} mm";
+        if (text.Text != value) text.Text = value;
+
+        // Keep the readout away from the edge and inside the visible editor at any DPI.
+        var screen = PageCanvas.TransformToVisual(PageScroll).TransformPoint(canvas);
+        double factor = PageScroll.ZoomFactor;
+        edgeFeedback.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double width = edgeFeedback.DesiredSize.Width * factor, height = edgeFeedback.DesiredSize.Height * factor;
+        double x = screen.X + 14 + width <= PageScroll.ViewportWidth ? screen.X + 14 : screen.X - width - 14;
+        double y = screen.Y + 14 + height <= PageScroll.ViewportHeight ? screen.Y + 14 : screen.Y - height - 14;
+        var local = PageScroll.TransformToVisual(PageCanvas).TransformPoint(new Point(Math.Max(0, x), Math.Max(0, y)));
+        Canvas.SetLeft(edgeFeedback, local.X);
+        Canvas.SetTop(edgeFeedback, local.Y);
+    }
+
+    private bool FinishTablePress(Point rootPoint, PageInfo sheet, Point location)
     {
         var press = tablePress;
         ClearTablePress();
@@ -157,7 +191,10 @@ public sealed partial class DocumentEditor
                 return;
             }
             if (!IsCurrentTablePage(press.Start.Sheet) || PinchOwnsViewport || ViewZoom != press.Scale) return;
-            int delta = EdgeDelta(press,edge,canvas);
+            // A release can route after the toolbar appeared or the page scrolled.
+            // Require an actual held move and a nonzero final size on this axis.
+            if (press.Moved is not Point moved || EdgeDelta(press, edge, moved) == 0) return;
+            int delta = EdgeDelta(press, edge, rootPoint);
             if (delta == 0) return;
             var token = CancellationToken.None;
             if (editorInfo is not { Editing:true } editing || editing.Target != press.Start.Sheet.Target)
@@ -174,8 +211,8 @@ public sealed partial class DocumentEditor
     private void ClearTablePress()
     {
         tablePress = null;
-        pendingEdgeHover = null;
-        if (edgeGuide is not null) { PageCanvas.Children.Remove(edgeGuide); edgeGuide=null; }
-        PageCanvas.SetTableResizeCursor(null);
+        pendingPageHover = null;
+        if (edgeGuide is not null) { PageCanvas.Children.Remove(edgeGuide); edgeGuide = null; }
+        if (edgeFeedback is not null) { PageCanvas.Children.Remove(edgeFeedback); edgeFeedback = null; }
     }
 }

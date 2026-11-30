@@ -368,7 +368,7 @@
                                       AutomationProperties.AutomationId="OpenDocument" />
                         <AppBarButton x:Name="SaveButton" Label="저장" Icon="Save" Click="OnSaveClicked" IsEnabled="False"
                                       AutomationProperties.AutomationId="SaveDocument" />
-                        <AppBarButton x:Name="UndoButton" Label="실행 취소" Icon="Undo" DynamicOverflowOrder="3"
+                        <AppBarButton x:Name="UndoButton" AutomationProperties.AutomationId="UndoButton" Label="실행 취소" Icon="Undo" DynamicOverflowOrder="3"
                                       Click="OnUndoClicked" IsEnabled="False" />
                         <AppBarButton x:Name="RedoButton" Label="다시 실행" Icon="Redo" DynamicOverflowOrder="3"
                                       Click="OnRedoClicked" IsEnabled="False" />
@@ -551,6 +551,7 @@
                                       BringIntoViewRequested="OnPageBringIntoViewRequested"
                                       Background="Transparent" Tapped="OnPageTapped" RightTapped="OnPageRightTapped"
                                       PointerPressed="OnPagePointerPressed" PointerMoved="OnPagePointerMoved"
+                                      PointerEntered="OnPagePointerMoved" PointerExited="OnPagePointerExited"
                                       PointerReleased="OnPagePointerReleased" PointerCaptureLost="OnPagePointerCaptureLost"
                                       AutomationProperties.AutomationId="DocumentCanvas">
                     <Canvas x:Name="PageLayers" IsHitTestVisible="False"
@@ -568,6 +569,8 @@
                     <Canvas x:Name="DirectEditOverlay" IsHitTestVisible="False"
                             AutomationProperties.AccessibilityView="Raw">
                         <Canvas.Resources>
+                            <SolidColorBrush x:Key="ResizeFeedbackBackground" Color="{ThemeResource SystemColorWindowTextColor}" />
+                            <SolidColorBrush x:Key="ResizeFeedbackForeground" Color="{ThemeResource SystemColorWindowColor}" />
                             <SolidColorBrush x:Key="DirectCaretBrush"
                                              Color="{ThemeResource SystemColorWindowTextColor}" />
                             <SolidColorBrush x:Key="DirectSelectionBrush"

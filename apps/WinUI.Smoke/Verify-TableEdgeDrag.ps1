@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([Parameter(Mandatory)][string]$AppPath,[Parameter(Mandatory)][string]$Fixture,
       [Parameter(Mandatory)][string]$Helpers,[Parameter(Mandatory)][string]$Evidence)
 $ErrorActionPreference='Stop'
@@ -37,6 +37,23 @@ function Text-Cell($window,[int]$index) {
         $_.Current.AutomationId -match ":t[0-9]+:c${index}:p0$" -and -not $_.Current.IsOffscreen -and $_.Current.Name
     } | Select-Object -First 1 }
 }
+function Assert-NeutralEdge($root,$edge,$undoBefore,[string]$name,$moves) {
+    $before=(Get-FileHash -LiteralPath $temp).Hash
+    [TableEdgePointer]::Move($edge.x,$edge.y)
+    [TableEdgePointer]::Button($true)
+    try {
+        foreach ($move in $moves) {
+            Start-Sleep -Milliseconds 65
+            [TableEdgePointer]::Move(($edge.x+$move.dx),($edge.y+$move.dy))
+        }
+    } finally { [TableEdgePointer]::Button($false) }
+    # Wait for input/interactive work to drain before checking both history and the saved document.
+    Start-Sleep -Milliseconds ([int][TableEdgePointer]::GetDoubleClickTime()+75)
+    $undo=Find-RhwpId $root 'UndoButton'
+    if (!$undo -or $undo.Current.IsEnabled -ne $undoBefore -or $root.Current.Name.Contains('*') -or
+        (Get-FileHash -LiteralPath $temp).Hash -cne $before) { throw "Neutral $name gesture changed the file, dirty state, or undo history." }
+    $receipt.neutralGestures+=@([ordered]@{gesture=$name;sha256=$before;undo=$undo.Current.IsEnabled;dirty=$false})
+}
 try {
     if ($dpi -eq [IntPtr]::Zero) {throw 'Physical pointer coordinates are unavailable.'}
     Copy-Item -LiteralPath (Resolve-Path $Fixture).Path -Destination $temp
@@ -64,6 +81,7 @@ try {
         $bar=Find-RhwpId $w 'TableContextToolbar'
         $bar -and -not $bar.Current.IsOffscreen -and $bar.Current.BoundingRectangle.Height -gt 0
     }
+    $receipt.neutralGestures=@()
     foreach ($column in @($true,$false)) {
         $win=Wait-RhwpState $app 'painted adjacent cell text' {param($w) (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4)}
         $a=(Text-Cell $win 0).Current.BoundingRectangle
@@ -73,18 +91,34 @@ try {
         $receipt.physicalDrags+=$entry
         $start=Find-PaintedEdge $a $b $c $column $hwnd $entry
         # Enter from the clear interior so WinUI receives a real pointer transition.
-        $interiorX=[int](($a.Left+$b.Left)/2)
-        $interiorY=[int]($a.Top+$a.Height/2)
-        if (-not [RhwpPhysicalProbeWindow]::CanHit($hwnd,$interiorX,$interiorY)) { throw 'The cell interior is covered.' }
-        [TableEdgePointer]::Move($interiorX,$interiorY)
-        Start-Sleep -Milliseconds 150
-        $interior=[TableEdgePointer]::State()
-        $entry.interiorCursor=[ordered]@{x=$interior.Position.X;y=$interior.Position.Y;flags=$interior.Flags;image=Get-CursorSignature $interior.Cursor}
-        $entry.cursorVerified=Test-EdgeCursor $start $column $entry
-        if ($entry.interiorCursor.image -ceq $entry.cursor.referenceImage) { throw 'The resize cursor also appeared away from a table edge.' }
+        $inside=@{x=[int]($a.Left+$a.Width/2);y=[int]($a.Top+$a.Height/2)}
+        if (-not [RhwpPhysicalProbeWindow]::CanHit($hwnd,$inside.x,$inside.y)) { throw 'The cell text is covered.' }
+        if (!(Test-SystemCursor $inside 32513 $entry 'interiorCursor')) { throw 'Editable cell text did not show the system I-beam.' }
+        $id=if ($column) {32644} else {32645}
+        $entry.cursorVerified=Test-SystemCursor $start $id $entry 'cursor'
         $dx=if($column){14}else{0};$dy=if($column){0}else{8}
         $entry.delta=@($dx,$dy)
-        Send-TableDrag $start $dx $dy $hwnd $entry
+        $undo=Find-RhwpId $win 'UndoButton'
+        if (!$undo) { throw 'Cannot inspect the real undo command before the drag.' }
+        $available=$undo.Current.IsEnabled
+        $axis=$entry.axis
+        $jitter=if ($column) { @{dx=1;dy=0} } else { @{dx=0;dy=1} }
+        $parallel=if ($column) { @{dx=0;dy=9} } else { @{dx=9;dy=0} }
+        $outward=if ($column) { @{dx=12;dy=0} } else { @{dx=0;dy=12} }
+        Assert-NeutralEdge $win $start $available "$axis click" @()
+        Assert-NeutralEdge $win $start $available "$axis subthreshold-jitter" @($jitter)
+        Assert-NeutralEdge $win $start $available "$axis parallel-to-edge" @($parallel)
+        Assert-NeutralEdge $win $start $available "$axis back-to-start" @($outward,@{dx=0;dy=0})
+        [TableEdgePointer]::Move($start.x,$start.y)
+        if ($column) {
+            $cancel=[ordered]@{}
+            Send-TableDrag $start $dx $dy $hwnd $cancel $win $app -Cancel
+            $null=Wait-RhwpState $app 'Escape dismissed the drag with no edit' {param($w)
+                !(Find-RhwpId $w 'TableResizeMeasurement') -and !$w.Current.Name.Contains('*')}
+            if (!(Test-SystemCursor $start $id $entry 'cursorAfterEscape')) { throw 'Escape did not restore edge hover.' }
+            $entry.cancelledPreview=$cancel
+        }
+        Send-TableDrag $start $dx $dy $hwnd $entry $win $app
         $null=Wait-RhwpState $app 'native drag modified the document' {param($w) $w.Current.Name.Contains('*')}
         Send-RhwpKeys $app @(0x11,0x53)
         $changed=@(Read-ActualGrid $original $false)
@@ -96,6 +130,12 @@ try {
                 if ($cell.height -ne $old.height -or ($cell.column -eq 0 -and $cell.width -le $old.width) -or
                     ($cell.column -eq 1 -and $cell.width -ge $old.width) -or ($cell.column -gt 1 -and $cell.width -ne $old.width)) {throw 'The physical column drag changed the wrong grid sizes.'}
             } elseif($cell.width -ne $old.width -or ($cell.row -eq 0 -and $cell.height -le $old.height) -or ($cell.row -ge 2 -and $cell.height -ne $old.height)) {throw 'The physical row drag changed the wrong grid sizes.'}
+        }
+        # Either cell adjoining an inner edge can own its hit. Its live final
+        # dimension must match a touched cell saved by this exact single drag.
+        $relevant=if ($column) { @($changed[0].width,$changed[1].width) } else { @($changed[0].height,$changed[4].height) }
+        if (!(@($relevant | Where-Object { [Math]::Abs($_*25.4/7200-$entry.displayedMillimeters) -le 0.051 }).Count)) {
+            throw "The displayed size $($entry.displayedMeasurement) disagrees with the saved cells ($relevant)."
         }
         $entry.savedCell0=$changed[0]
         $entry.savedDimensions=$changed
@@ -111,6 +151,41 @@ try {
         if (!$drag.cursorVerified) { throw "The physical $($drag.axis) drag saved and undid correctly but its on-screen resize cursor was not verified." }
         if ($drag.guideSamples -lt 5) { throw "The physical $($drag.axis) drag did not show a continuous guide under the held pointer." }
     }
+    # Cell blocks and whole objects keep their original scope even above nested text.
+    $cell=(Text-Cell $win 0).Current.BoundingRectangle
+    $inside=@{x=[int]($cell.Left+$cell.Width/2);y=[int]($cell.Top+$cell.Height/2)}
+    [RhwpAcceptanceInput]::Click($inside.x,$inside.y,$app.Id)
+    $null=Wait-RhwpState $app 'cell input focused' { Test-RhwpFocus $app 'DirectEditorInput' }
+    Send-RhwpKeys $app @(0x74)
+    Send-RhwpKeys $app @(0x10,0x27)
+    $win=Wait-RhwpState $app 'two cells selected before context menu' {param($w)
+        (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq '셀 2개 선택됨' }
+    $cell=(Text-Cell $win 0).Current.BoundingRectangle
+    $inside=@{x=[int]($cell.Left+$cell.Width/2);y=[int]($cell.Top+$cell.Height/2)}
+    [RhwpAcceptanceInput]::RightClick($inside.x,$inside.y,$app.Id)
+    $win=Wait-RhwpState $app 'two-cell format menu' {param($w)
+        (Find-RhwpId $w 'ContextCellAppearance') -and (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq '셀 2개 선택됨' }
+    $receipt.rightClickCellBlock=(Find-RhwpId $win 'DocumentStatus').Current.Name
+    Send-RhwpKeys $app @(0x1b)
+    $null=Wait-RhwpState $app 'cell menu closed' {param($w) !(Find-RhwpId $w 'ContextCellAppearance')}
+    [RhwpAcceptanceInput]::Click($inside.x,$inside.y,$app.Id)
+    $null=Wait-RhwpState $app 'returned to cell text' { Test-RhwpFocus $app 'DirectEditorInput' }
+    [RhwpAcceptanceInput]::RightClick($inside.x,$inside.y,$app.Id)
+    $win=Wait-RhwpState $app 'select whole table menu' {param($w) Find-RhwpId $w 'ContextSelectTableObject'}
+    (Find-RhwpId $win 'ContextSelectTableObject').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $win=Wait-RhwpState $app 'whole table selected' {param($w) (Find-RhwpId $w 'DocumentStatus').Current.Name -like '표 전체 선택됨*' }
+    [RhwpAcceptanceInput]::RightClick($inside.x,$inside.y,$app.Id)
+    $win=Wait-RhwpState $app 'retained whole table menu' {param($w)
+        (Find-RhwpId $w 'ContextTableObjectProperties') -and
+        (Find-RhwpId $w 'DocumentStatus').Current.Name -like '표 전체 선택됨*' -and !(Find-RhwpId $w 'ContextCopy') }
+    $receipt.rightClickWholeTable=(Find-RhwpId $win 'DocumentStatus').Current.Name
+    Send-RhwpKeys $app @(0x1b)
+    $null=Wait-RhwpState $app 'object menu closed' {param($w) !(Find-RhwpId $w 'ContextTableObjectProperties')}
+    $status=Find-RhwpId $win 'DocumentStatus'
+    $r=$status.Current.BoundingRectangle
+    $outside=@{x=[int]($r.Left+$r.Width/2);y=[int]($r.Top+$r.Height/2)}
+    if ($r.IsEmpty -or ![RhwpPhysicalProbeWindow]::CanHit($hwnd,$outside.x,$outside.y) -or
+        !(Test-SystemCursor $outside 32512 $receipt 'outsideCursor')) { throw 'The window did not restore its arrow outside the document.' }
     $receipt.status='passed'
 } catch { $receipt.error=$_.Exception.Message; throw }
 finally {
