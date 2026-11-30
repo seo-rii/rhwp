@@ -1,4 +1,9 @@
-//! Body/cell object boundaries use the same coordinates for keys, IME and undo.
+//! 관계형 검사. 글자처럼 취급한 표의 앞·뒤, 연속한 두 표 사이의 입력 위치를 키 이동 및 IME와 대조한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-11-30T19:16:48+09:00 (b71997ae8108a0d9ab7f07adcbb1d2faf4d58e9e).
+//! 본문과 바깥 표 셀에 만든 표에서 ㅎ→하→한 조합·취소와 Undo 후의 본문 및 위치를 비교한다.
+//! 같은 스칼라 오프셋에서 객체를 하나씩 지나갈 때 inline affinity만 바뀌어야 한다.
+//! 근거는 `src/document_core/native_interaction.rs`의 위치 표현 및 `bindings/README.md`의 IME 문맥이다.
+//! 문자열과 논리 위치의 대응을 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::document_core::native_interaction::{

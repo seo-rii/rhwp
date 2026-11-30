@@ -1,4 +1,9 @@
-//! The real direct PDF exporter checks oversized JPEG frame/scan admission before invoking Skia.
+//! 관계형·고정형 검사. 합성 JPEG의 스캔 구성에 따른 대형 출력 허용 경로와 4961×7015 헤더 크기를 확인한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:49:24+09:00 (f51ebb85ba58dcc5f0f7cfb6b46b7eb0cbefdaf9).
+//! SOF0·SOS·EOI 세그먼트를 조립해 단일 순차 스캔과 다중·불완전 스캔을 직접 PDF exporter에 넣는다.
+//! 양자화·허프먼 테이블은 생략한다. 완전한 단일 스캔만 Skia 디코더 단계에 도달해야 한다.
+//! 근거는 `src/renderer/image_header.rs`와 독립 `image::ImageReader::into_dimensions` 판독이다.
+//! 이 입력은 JPEG 구조·디코딩 분기를 검사하므로 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 #![cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
 
 use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
