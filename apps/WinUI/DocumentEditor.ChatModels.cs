@@ -15,12 +15,12 @@ public sealed partial class DocumentEditor
     private static Dictionary<string, string[]> ReadCodexModels()
     {
         var choices = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        string? home = Environment.GetEnvironmentVariable("CODEX_HOME");
-        string cache = Path.Combine(string.IsNullOrWhiteSpace(home) ?
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex") : home,
-            "models_cache.json");
         try
         {
+            string? home = Environment.GetEnvironmentVariable("CODEX_HOME");
+            string cache = Path.Combine(string.IsNullOrWhiteSpace(home) ?
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex") : home,
+                "models_cache.json");
             using var file = File.OpenRead(cache);
             if (file.Length > 4 * 1024 * 1024) return choices;
             using var document = JsonDocument.Parse(file);
@@ -36,7 +36,7 @@ public sealed partial class DocumentEditor
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-            JsonException or KeyNotFoundException or InvalidOperationException) { }
+            JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException) { }
         return choices;
     }
 
@@ -75,8 +75,10 @@ public sealed partial class DocumentEditor
     {
         var levels = provider == LocalAgentProvider.Claude ? LocalAgentModelOptions.ClaudeEfforts
             : codexModels?.GetValueOrDefault(displayedModel.Model) ?? LocalAgentModelOptions.CodexEfforts;
+        if (!levels.Contains(displayedModel.Effort))
+            displayedModel = displayedModel with { Effort = "" };
         ChatEffort.ItemsSource = new[] { CliDefaultChoice }.Concat(levels).ToArray();
-        ChatEffort.SelectedItem = levels.Contains(displayedModel.Effort) ? displayedModel.Effort : CliDefaultChoice;
+        ChatEffort.SelectedItem = displayedModel.Effort.Length == 0 ? CliDefaultChoice : displayedModel.Effort;
     }
 
     private void OnChatModelChanged(object sender, SelectionChangedEventArgs args)
@@ -117,8 +119,21 @@ public sealed partial class DocumentEditor
     {
         try
         {
+            var previous = displayedModel;
             displayedModel = options.Validated(provider);
-            ShowChatModels(provider);
+            if (previous.Model != displayedModel.Model)
+            {
+                string choice = displayedModel.Model.Length == 0 ? CliDefaultChoice : displayedModel.Model;
+                if (ChatModel.SelectedItem as string != choice)
+                    ShowChatModels(provider);
+                else
+                {
+                    changingChatModels = true;
+                    try { ShowChatEfforts(provider); }
+                    finally { changingChatModels = false; }
+                }
+            }
+            options = displayedModel;
             await OwnerWindow.SavePreferencesAsync(p => provider == LocalAgentProvider.Codex
                 ? p with { CodexModel = options } : p with { ClaudeModel = options });
         }
