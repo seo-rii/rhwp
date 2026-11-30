@@ -452,6 +452,20 @@ enum HostRequest {
         worker: u64,
         replace: Option<NativeRuntimeTarget>,
     },
+    WorkerOpenSnapshot {
+        worker: u64,
+        snapshot: u64,
+        replace: Option<NativeRuntimeTarget>,
+    },
+    WorkerCommitSnapshot {
+        worker: u64,
+        target: NativeRuntimeTarget,
+        snapshot: u64,
+        selection: NativeTextSelection,
+    },
+    ReleaseDocumentSnapshot {
+        snapshot: u64,
+    },
     WorkerInsertPicture {
         worker: u64,
         target: NativeRuntimeTarget,
@@ -581,6 +595,22 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
                 Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::OpenRecovery {replace,bytes:data.to_vec()})))
             }),
+            HostRequest::WorkerOpenSnapshot { worker, snapshot, replace } => HOST.with(|host| {
+                let snapshot = crate::document_snapshot::get(snapshot)?;
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::OpenDocumentSnapshot { replace, snapshot })))
+            }),
+            HostRequest::WorkerCommitSnapshot { worker, target, snapshot, selection } => HOST.with(|host| {
+                let snapshot = crate::document_snapshot::get(snapshot)?;
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::CommitDocumentSnapshot { target, snapshot, selection })))
+            }),
+            HostRequest::ReleaseDocumentSnapshot { snapshot } => {
+                crate::document_snapshot::release(snapshot)?;
+                Ok(json!({"ok":true}))
+            },
             HostRequest::WorkerInsertPicture { worker, target } => HOST.with(|host| {
                 let mut host = host.borrow_mut();
                 let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
@@ -935,6 +965,19 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 value["documentId"] = json!(document_id);
                 value
             }
+            NativeRuntimeOutput::DocumentSnapshot { target, font_generation, snapshot } => {
+                let byte_length = snapshot.retained_bytes();
+                let handle = crate::document_snapshot::retain(snapshot)?;
+                json!({"ok":true,"kind":"documentSnapshot","target":target,"fontGeneration":font_generation,
+                    "snapshot":handle,"logicalBytes":byte_length})
+            }
+            NativeRuntimeOutput::RecoverySnapshot { target, format, bytes, content_loss } => {
+                let byte_length = bytes.len();
+                let report: Value = serde_json::from_str(&content_loss.to_json()).expect("valid content-loss JSON");
+                let buffer = retain_buffer(host, bytes.into_vec())?;
+                json!({"ok":true,"kind":"recoverySnapshot","target":target,"format":format,
+                    "buffer":buffer,"byteLength":byte_length,"report":report})
+            }
             NativeRuntimeOutput::PreparedSave {
                 document_id,
                 prepared,
@@ -1103,7 +1146,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "workerWait":true,
         "replaceAllMatches":true,
         "accessibilityCellLayout":true,
-        "accessibilityPageSnapshots":true,
+        "accessibilityPageSnapshots":true,"exportRecoverySnapshot":true,"documentSnapshots":true,
+        "maxDocumentSnapshots":4,"maxDocumentSnapshotBytes":134217728,
         "worker":true,"maxWorkers":4,"hostRequests":true,"viewState":true,"accessibilitySnapshots":true,"threadAffine":true,"maxSessions":MAX_SESSIONS,"maxDocumentBytes":MAX_DOCUMENT_BYTES,
         "maxRequestBytes":MAX_REQUEST_BYTES,"maxBufferBytes":MAX_BUFFER_BYTES,
         "livePdfExport":cfg!(feature="native-skia"),
