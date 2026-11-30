@@ -15,6 +15,7 @@ impl TypesetState {
         column_type: ColumnType,
     ) -> Self {
         Self {
+            reflow: None,
             data: Revised::new(StateView {
                 pages: Vec::new(),
                 current_items: Vec::new(),
@@ -1348,6 +1349,7 @@ impl TypesetState {
             self.data.current_start_height = self.data.current_height;
         }
         self.drain_deferred_body_footnotes_with_storage(storage)?;
+        self.record_reflow_boundary(storage)?;
         Ok(())
     }
 
