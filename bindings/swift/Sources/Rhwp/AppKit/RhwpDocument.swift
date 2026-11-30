@@ -38,13 +38,19 @@ public final class RhwpDocument: NSDocument {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do { try await load() }
-            catch { presentError(error); close() }
+            catch {
+                guard !closed else { return }
+                presentError(error)
+                close()
+            }
         }
     }
 
     public func load() async throws {
+        guard !closed else { throw CancellationError() }
         if let loading { return try await loading.value }
         let task = Task { @MainActor [self] in
+            try Task.checkCancellation()
             let session = try NativeDocumentSession()
             self.session = session
             session.didChange = { [weak self] in self?.documentChanged() }
@@ -118,7 +124,9 @@ public final class RhwpDocument: NSDocument {
     }
 
     public override func close() {
+        guard !closed else { return }
         closed = true
+        loading?.cancel()
         for controller in windowControllers {
             (controller as? RhwpDocumentWindowController)?.invalidate()
         }

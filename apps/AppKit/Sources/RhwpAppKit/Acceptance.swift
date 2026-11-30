@@ -104,6 +104,17 @@ private func require(_ value: Bool, _ reason: String) throws {
 @MainActor private func exerciseAppKitWindow(_ directory: URL) async throws {
     _ = NSApplication.shared
     let controller = RhwpDocumentController()
+    let closedBeforeLoad = RhwpDocument()
+    controller.addDocument(closedBeforeLoad)
+    closedBeforeLoad.makeWindowControllers()
+    closedBeforeLoad.close()
+    await Task.yield()
+    do {
+        try await closedBeforeLoad.load()
+        throw AcceptanceFailure("a closed window started a document worker")
+    } catch is CancellationError {}
+    try require(closedBeforeLoad.session == nil, "closing during startup releases the worker")
+
     guard let document = try controller.makeUntitledDocument(ofType: RhwpDocument.hwpxType) as? RhwpDocument else {
         throw AcceptanceFailure("AppKit document type")
     }
