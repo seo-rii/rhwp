@@ -143,6 +143,7 @@ public static class RhwpExplorerPreviewProbe {
 
     public static ThumbnailProof Thumbnail(string file) {
         const int edge=256;
+        const uint forceExtraction=4, thumbnailOnly=8;
         var result=new ThumbnailProof {Extension=System.IO.Path.GetExtension(file),
             Provider=AssociationString(file,16,"{E357FCCD-A995-4576-B01F-234630154E96}")};
         if(!String.Equals(result.Provider,"{6B75C145-6A40-41F3-9E0A-17FB3A2B25B5}",StringComparison.OrdinalIgnoreCase))
@@ -153,10 +154,10 @@ public static class RhwpExplorerPreviewProbe {
             Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(file,IntPtr.Zero,ref iid,out item));
             cache=(IThumbnailCache)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("50EF4544-AC9F-4A8E-B21B-8A26180DB13F"),true));
             uint flags; Guid id; IntPtr bits;
-            Marshal.ThrowExceptionForHR(cache.GetThumbnail(item,edge,4|32,out shared,out flags,out id));
+            Marshal.ThrowExceptionForHR(cache.GetThumbnail(item,edge,forceExtraction,out shared,out flags,out id));
             Marshal.ThrowExceptionForHR(shared.GetSharedBitmap(out bits));
             using(var bitmap=Image.FromHbitmap(bits)) result.Extracted=Measure(bitmap,IntPtr.Zero,"IThumbnailCache forced extraction",false);
-            Marshal.ThrowExceptionForHR(((IShellItemImageFactory)item).GetImage(new Size(edge,edge),8,out image));
+            Marshal.ThrowExceptionForHR(((IShellItemImageFactory)item).GetImage(new Size(edge,edge),thumbnailOnly,out image));
             using(var bitmap=Image.FromHbitmap(image)) result.ShellImage=Measure(bitmap,IntPtr.Zero,"IShellItemImageFactory thumbnail only",false);
             if(!result.Extracted.ShowsPage || !result.ShellImage.ShowsPage)
                 throw new InvalidOperationException("Windows returned a thumbnail without document ink for "+result.Extension);
