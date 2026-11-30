@@ -165,6 +165,13 @@ function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch
     if (-not [RhwpPhysicalProbeWindow]::CanHit($owner,$at.x,$at.y) -or -not [RhwpPhysicalProbeWindow]::CanHit($owner,$endX,$endY)) {
         throw 'The editor no longer owns the physical drag.'
     }
+    Assert-RhwpForeground $app
+    [TableEdgePointer]::Move($at.x,$at.y)
+    $start=[TableEdgePointer]::State()
+    if ($start.Position.X -ne $at.x -or $start.Position.Y -ne $at.y) {
+        throw 'The pointer did not reach the painted edge.'
+    }
+    $entry.physicalStart=@($start.Position.X,$start.Position.Y)
     $before=Read-DesktopPatch ($endX-7) ($endY-7) 15 15
     try {
         [TableEdgePointer]::Button($true)
@@ -173,7 +180,12 @@ function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch
                 Start-Sleep -Milliseconds 35
                 [TableEdgePointer]::Move(($at.x+[int]($dx*$i/8)),($at.y+[int]($dy*$i/8)))
             }
-            $deadline=[DateTime]::UtcNow.AddSeconds(3)
+            $end=[TableEdgePointer]::State()
+            if ($end.Position.X -ne $endX -or $end.Position.Y -ne $endY) {
+                throw 'The pointer did not reach the intended resize position.'
+            }
+            $entry.physicalEnd=@($end.Position.X,$end.Position.Y)
+            $deadline=[DateTime]::UtcNow.AddSeconds(4)
             $measurement=$null
             do {
                 $label=Find-RhwpId $window 'TableResizeMeasurement'
@@ -192,7 +204,13 @@ function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch
                 Start-Sleep -Milliseconds 50
             } while ([DateTime]::UtcNow -lt $deadline)
             if (!$entry.displayedMeasurement) { throw "No live absolute size for the held table edge ($measurement)." }
-            if ($Cancel) { Send-RhwpKeys $app @(0x1b) }
+            if ($entry.guideSamples -lt 5) { throw 'No continuous guide at the released position.' }
+            if ($Cancel) {
+                Send-RhwpKeys $app @(0x1b)
+                $null=Wait-RhwpState $app 'Escape removed the held drag guide and measurement' {param($w)
+                    !(Find-RhwpId $w 'TableResizeMeasurement') -and !$w.Current.Name.Contains(' * ')
+                }
+            }
         } finally { [TableEdgePointer]::Button($false) }
     } finally { $before.Dispose() }
 }
