@@ -160,6 +160,16 @@ function Read-GuideContrast($before,$during,[bool]$column) {
     return $strongest
 }
 
+function Wait-PhysicalPointer([int]$x,[int]$y) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(1)
+    do {
+        $state=[TableEdgePointer]::State()
+        if ($state.Position.X -eq $x -and $state.Position.Y -eq $y) { return $state }
+        Start-Sleep -Milliseconds 15
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The physical pointer stopped at $($state.Position.X),$($state.Position.Y) instead of $x,$y."
+}
+
 function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch]$Cancel) {
     $endX=$at.x+$dx; $endY=$at.y+$dy
     if (-not [RhwpPhysicalProbeWindow]::CanHit($owner,$at.x,$at.y) -or -not [RhwpPhysicalProbeWindow]::CanHit($owner,$endX,$endY)) {
@@ -167,10 +177,7 @@ function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch
     }
     Assert-RhwpForeground $app
     [TableEdgePointer]::Move($at.x,$at.y)
-    $start=[TableEdgePointer]::State()
-    if ($start.Position.X -ne $at.x -or $start.Position.Y -ne $at.y) {
-        throw 'The pointer did not reach the painted edge.'
-    }
+    $start=Wait-PhysicalPointer $at.x $at.y
     $entry.physicalStart=@($start.Position.X,$start.Position.Y)
     $before=Read-DesktopPatch ($endX-7) ($endY-7) 15 15
     try {
@@ -180,10 +187,7 @@ function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch
                 Start-Sleep -Milliseconds 35
                 [TableEdgePointer]::Move(($at.x+[int]($dx*$i/8)),($at.y+[int]($dy*$i/8)))
             }
-            $end=[TableEdgePointer]::State()
-            if ($end.Position.X -ne $endX -or $end.Position.Y -ne $endY) {
-                throw 'The pointer did not reach the intended resize position.'
-            }
+            $end=Wait-PhysicalPointer $endX $endY
             $entry.physicalEnd=@($end.Position.X,$end.Position.Y)
             $deadline=[DateTime]::UtcNow.AddSeconds(4)
             $measurement=$null
