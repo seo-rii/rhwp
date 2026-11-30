@@ -112,11 +112,12 @@ impl NativeDocumentSession {
                 let paragraphs = core.selected_fragment_paragraphs(selection)?;
                 let mut text = String::new();
                 for (index, paragraph) in paragraphs.iter().enumerate() {
+                    let additional = paragraph.text.len() + usize::from(index != 0);
+                    if additional > MAX_CLIPBOARD_BYTES - text.len() {
+                        return Err(limit());
+                    }
                     if index != 0 {
                         text.push('\n');
-                    }
-                    if paragraph.text.len() > MAX_CLIPBOARD_BYTES.saturating_sub(text.len()) {
-                        return Err(limit());
                     }
                     text.push_str(&paragraph.text);
                 }
