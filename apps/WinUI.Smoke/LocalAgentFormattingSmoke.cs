@@ -171,7 +171,7 @@ internal static class LocalAgentFormattingSmoke
             Console.WriteLine("Native MCP formatting, section settings, list definitions, editor commands and atomic undo passed.");
 
             LocalAgentContext Context(PageInfo current) => LocalAgentContext.FromSelection(text) with
-                { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all, AddressedTableEdits = true, CharacterReliefFormatting = true };
+                { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all, AddressedTableEdits = true, CanDeleteTableObject = true, CharacterReliefFormatting = true };
             (LocalAgentContext Context, LocalAgentProposal Proposal) Submit(string name, object arguments)
             {
                 var context = Context(page);

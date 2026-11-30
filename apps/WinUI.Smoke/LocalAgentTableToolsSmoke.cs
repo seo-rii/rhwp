@@ -13,13 +13,10 @@ internal static partial class LocalAgentSmoke
         try
         {
             PageInfo page = await worker.NewAsync(token);
-            async Task<LocalAgentReview> Observe()
-            {
-                var context = await worker.ReadAgentWritingContextAsync(page, null, token);
-                return new LocalAgentReview(context) { ReadDocument = (_, tool, source, args, ct) =>
-                    tool.Read!(worker, page, source, args, ct) };
-            }
-            async Task<LocalAgentEdit> Submit(LocalAgentReview review, string name, object arguments)
+            LocalAgentReview Review(LocalAgentContext context) => new(context) { ReadDocument = (_, tool, source, args, ct) =>
+                tool.Read!(worker, page, source, args, ct) };
+            async Task<LocalAgentReview> Observe() => Review(await worker.ReadAgentWritingContextAsync(page, null, token));
+            async Task<JsonElement> Request(LocalAgentReview review, string name, object arguments)
             {
                 var context = review.Context;
                 var args = JsonSerializer.SerializeToElement(arguments).EnumerateObject()
@@ -31,16 +28,21 @@ internal static partial class LocalAgentSmoke
                     Rpc(3,"tools/call",new { name = "read_context", arguments = new { } }),
                     Rpc(4,"tools/call",new { name, arguments = args }));
                 using var output = new StringWriter();
-                int count = review.Edits.Length;
                 await LocalAgentMcpServer.RunAsync(new StringReader(requests + "\n"), output, review, token);
                 var replies = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
                     .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
                 Assert(replies[1].GetProperty("result").GetProperty("tools").EnumerateArray()
                     .Any(t => t.GetProperty("name").GetString() == name), "MCP advertises the table tool");
+                return replies.Last().GetProperty("result");
+            }
+            async Task<LocalAgentEdit> Submit(LocalAgentReview review, string name, object arguments)
+            {
+                int count = review.Edits.Length;
+                var reply = await Request(review, name, arguments);
                 if (review.Edits.Length != count + 1)
-                    throw new InvalidDataException("Table MCP did not queue the proposal: " + replies.Last());
+                    throw new InvalidDataException("Table MCP did not queue the proposal: " + reply);
                 var entry = review.Edits.Last();
-                Assert(entry.Status == LocalAgentEditStatus.Pending && entry.Proposal.ContextSha256 == context.ComputeHash(),
+                Assert(entry.Status == LocalAgentEditStatus.Pending && entry.Proposal.ContextSha256 == review.Context.ComputeHash(),
                     "observed table proposal is pending approval");
                 return entry;
             }
@@ -64,16 +66,20 @@ internal static partial class LocalAgentSmoke
             {
                 page = page with { Target = (await worker.UndoAsync(page.Target, token)).Target };
             }
-            async Task<XElement[]> Cells()
+            static bool SamePosition(TextPosition a, TextPosition b) => LocalAgentDocumentTools.SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset;
+            static bool AtCaret(NativeDocumentInfo info, TextPosition caret) => info.Selection is { } selection &&
+                SamePosition(selection.Anchor, caret) && SamePosition(selection.Focus, caret);
+            async Task<byte[]> SaveHwpx()
             {
                 var saved = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
-                try
-                {
-                    using var zip = new ZipArchive(new MemoryStream(saved.Bytes));
-                    using var xml = zip.GetEntry("Contents/section0.xml")!.Open();
-                    return XDocument.Load(xml).Descendants().Where(n => n.Name.LocalName == "tc").ToArray();
-                }
+                try { return saved.Bytes; }
                 finally { await worker.CancelSaveAsync(saved); }
+            }
+            async Task<XElement[]> Cells()
+            {
+                using var zip = new ZipArchive(new MemoryStream(await SaveHwpx()));
+                using var xml = zip.GetEntry("Contents/section0.xml")!.Open();
+                return XDocument.Load(xml).Descendants().Where(n => n.Name.LocalName == "tc").ToArray();
             }
             static string[] Texts(XElement[] grid) => grid.Select(cell => string.Concat(
                 cell.Descendants().Where(n => n.Name.LocalName == "t").Select(n => n.Value))).ToArray();
@@ -113,6 +119,14 @@ internal static partial class LocalAgentSmoke
             var nestedReview = await Observe();
             var empty = nestedReview.Context.Targets!.Single(t => t.Range?.Anchor is { CellPath.Length: 2 } p &&
                 p.CellPath[0].Cell == 1 && p.CellPath[1].Cell == 1 && nestedReview.Context.TextAt(t) == "");
+            if (!nestedReview.Context.CanDeleteNestedTableObject)
+            {
+                var unchanged = await worker.GetDocumentInfoAsync(page.Target, token);
+                var reply = await Request(nestedReview, "run_command", new { command = "table:delete", targetId = empty.Id });
+                var current = await worker.GetDocumentInfoAsync(page.Target, token);
+                Assert(reply.GetProperty("isError").GetBoolean() && nestedReview.Edits.Length == 0 && current.Target == unchanged.Target &&
+                    AtCaret(current, unchanged.Selection!.Focus), "a legacy DLL rejects nested deletion without moving the existing caret or accepting a proposal");
+            }
             string[] inside = ["깊은 셀🐙", "둘째", "", "넷째"];
             var nested = await Submit(nestedReview, "insert_table", new { position = "after", targetId = empty.Id, columns = 2, cells = inside });
             Assert(nested.Proposal.TargetId == empty.Id &&
@@ -193,6 +207,10 @@ internal static partial class LocalAgentSmoke
             }
             Assert((await EnabledTableCommands(ctx, at)).SequenceEqual(expectedCounts.Keys.Order()), "the selected table cell enables all seven Studio table commands");
             Assert((await EnabledTableCommands(ctx, ctx.FirstBody!)).Length == 0, "body text does not enable table commands");
+            var noObjects = ctx with { CanDeleteTableObject = false, CanDeleteNestedTableObject = false, Caret = at };
+            var legacyCommands = await list.Read!(worker, page, noObjects, JsonSerializer.SerializeToElement(new { }), token);
+            Assert(!JsonSerializer.SerializeToElement(legacyCommands).GetProperty("commands").EnumerateArray().Any(v => v.GetProperty("id").GetString() == "table:delete"),
+                "libraries without object deletion omit the command even when row and column commands are available");
             foreach (var (command, count) in expectedCounts)
             {
                 await Apply("run_command", new { command, find = "기준" });
@@ -239,14 +257,19 @@ internal static partial class LocalAgentSmoke
                     Assert(index > 0 && grids.Length == 4, "the form contains the applicant grid and two other nested tables");
                     var initial = grids.Select(OwnGrid).ToArray();
                     var inspected = (await Observe()).Context;
-                    Assert(inspected.CanEditNestedTableGrid && inspected.TextAt(Field(inspected, 5)) == "", "the empty applicant cell has a verified targetId");
-                    var older = inspected with { CanEditNestedTableGrid = false };
+                    Assert(inspected.CanEditNestedTableGrid && inspected.CanDeleteNestedTableObject && inspected.TextAt(Field(inspected, 5)) == "",
+                        "the current library supports grid editing and object deletion at the blank applicant cell");
+                    var older = inspected with { CanEditNestedTableGrid = false, CanDeleteNestedTableObject = false };
                     var blank = Field(inspected, 5);
-                    Assert((await EnabledTableCommands(inspected, blank.Range!.Anchor)).SequenceEqual(expectedCounts.Keys.Where(k => k != "table:delete").Order()) &&
-                        (await EnabledTableCommands(older, blank.Range.Anchor)).Length == 0, "the current DLL enables six nested grid commands and an older DLL enables none");
+                    Assert((await EnabledTableCommands(inspected, blank.Range!.Anchor)).SequenceEqual(expectedCounts.Keys.Order()) &&
+                        (await EnabledTableCommands(inspected with { CanDeleteNestedTableObject = false }, blank.Range.Anchor)).SequenceEqual(expectedCounts.Keys.Where(k => k != "table:delete").Order()) &&
+                        (await EnabledTableCommands(inspected with { CanEditNestedTableGrid = false }, blank.Range.Anchor)).SequenceEqual(["table:delete"]) &&
+                        (await EnabledTableCommands(older, blank.Range.Anchor)).Length == 0,
+                        "the independent native capabilities enable exactly the supported commands for an inner cell");
                     var deniedRequests = new (string Tool, object Args)[] {
                         ("edit_table", new { targetId = blank.Id, action = "insert_row_below" }),
                         ("run_command", new { command = "table:insert-col-right", targetId = blank.Id }),
+                        ("run_command", new { command = "table:delete", targetId = blank.Id }),
                     };
                     foreach (var (toolName, input) in deniedRequests)
                     {
@@ -282,6 +305,87 @@ internal static partial class LocalAgentSmoke
                     // This form contains content outside the search surface. Match the exact
                     // name text within the editable target that read_context returned.
                     await VerifyGrid("edit_table", c => new { targetId = Field(c, 2).Id, find = c.TextAt(Field(c, 2)), action = "merge_right" }, 2, 4, merged: true);
+
+                    // Keep the live caret in the outer title while proposals address two different inner tables.
+                    var removeReview = await Observe();
+                    var target = Field(removeReview.Context, 5);
+                    var title = removeReview.Context.Targets!.First(t => t.Range?.Anchor is { CellPath.Length: 1 } p && p.CellPath[0].Cell == 0).Range!.Anchor;
+                    var nameRange = Field(removeReview.Context, 2).Range!;
+                    await worker.SetSelectionAsync(page.Target, nameRange, token);
+                    var selectedText = await worker.CopySelectionAsync(page.Target, token);
+                    var selectedReview = Review(await worker.ReadAgentSelectionFeaturesAsync(LocalAgentContext.FromSelection(selectedText.PlainText) with
+                        { Source = page.Target, FontGeneration = page.FontGeneration, SelectedRange = nameRange }, token));
+                    var selectedProposal = await Submit(selectedReview, "run_command", new { command = "table:delete" });
+                    Assert(selectedProposal.Proposal.TargetId is null && selectedProposal.Before == selectedText.PlainText,
+                        "selected text inside a nested cell identifies its table without a targetId");
+                    selectedReview.Finish(selectedProposal, LocalAgentEditStatus.Rejected);
+                    await worker.SetSelectionAsync(page.Target, new(title, title), token);
+                    var sibling = removeReview.Context.Targets!.First(t => t.Range?.Anchor is { CellPath.Length: 2 } p &&
+                        p.CellPath[0] != target.Range!.Anchor.CellPath[0]);
+                    var leaveSibling = await Submit(removeReview, "run_command", new { command = "table:delete", targetId = sibling.Id });
+                    var remove = await Submit(removeReview, "run_command", new { command = "table:delete", targetId = target.Id });
+                    var beforeDelete = page.Target;
+                    removeReview.Finish(leaveSibling, LocalAgentEditStatus.Rejected);
+                    Assert(leaveSibling.Status == LocalAgentEditStatus.Rejected && remove.Status == LocalAgentEditStatus.Pending &&
+                        remove.Location.Contains(target.Location, StringComparison.Ordinal) && remove.After == "표 전체 삭제" &&
+                        AtCaret(await worker.GetDocumentInfoAsync(beforeDelete, token), title) && Grids(await Cells()).Select(OwnGrid).SequenceEqual(initial),
+                        "rejecting a sibling proposal leaves the named applicant deletion pending and the document and live caret untouched");
+                    await Approve(removeReview, remove);
+                    static string OuterCell(XElement cell) => new XElement(cell.Name, cell.Attributes(), OwnText(cell),
+                        cell.Elements().Where(e => e.Name.LocalName is "cellAddr" or "cellSpan" or "cellMargin")).ToString(SaveOptions.DisableFormatting);
+                    void VerifyDeletion(XElement[] remaining)
+                    {
+                        Assert(remaining.Length == grids.Length - 1 && remaining[0].Attribute("rowCnt")!.Value == grids[0].Attribute("rowCnt")!.Value &&
+                            remaining[0].Attribute("colCnt")!.Value == grids[0].Attribute("colCnt")!.Value &&
+                            GridCells(remaining[0]).Select(OuterCell).SequenceEqual(GridCells(grids[0]).Select(OuterCell)) &&
+                            remaining.Skip(1).Select(OwnGrid).SequenceEqual(initial.Where((_, i) => i != 0 && i != index)),
+                            "the saved outer cell text, grid and attributes survive with both original sibling tables intact");
+                    }
+                    Assert(remove.Status == LocalAgentEditStatus.Applied && page.Target.Revision == beforeDelete.Revision + 1,
+                        "one approval deletes exactly one table");
+                    VerifyDeletion(Grids(await Cells()));
+                    var deleted = await SaveHwpx();
+                    await Undo();
+                    Assert(AtCaret(await worker.GetDocumentInfoAsync(page.Target, token), title) && Grids(await Cells()).Select(OwnGrid).SequenceEqual(initial),
+                        "one undo restores the original table and the editor's unrelated caret");
+                    string copy = Path.Combine(Path.GetTempPath(), $"rhwp-nested-table-{Guid.NewGuid():N}.hwpx");
+                    try
+                    {
+                        await File.WriteAllBytesAsync(copy, deleted, token);
+                        page = await worker.OpenAsync(copy, token, discardChanges: true);
+                        VerifyDeletion(Grids(await Cells()));
+                        File.Copy(fixture, copy, overwrite: true);
+                        using (var archive = ZipFile.Open(copy, ZipArchiveMode.Update))
+                        using (var section = archive.GetEntry("Contents/section0.xml")!.Open())
+                        {
+                            var xml = XDocument.Load(section, LoadOptions.PreserveWhitespace);
+                            var applicant = xml.Descendants().Where(e => e.Name.LocalName == "tbl").Single(t => GridCells(t).Any(c => OwnText(c).Replace(" ", "") == "성명"));
+                            GridCells(applicant)[0].SetAttributeValue("protect", "1");
+                            section.SetLength(0);
+                            xml.Save(section, SaveOptions.DisableFormatting);
+                        }
+                        page = await worker.OpenAsync(copy, token, discardChanges: true);
+                        var protectedGrids = Grids(await Cells()).Select(OwnGrid).ToArray();
+                        async Task VerifyProtected()
+                        {
+                            var protectedReview = await Observe();
+                            var editableCell = Field(protectedReview.Context, 5);
+                            var reply = await Request(protectedReview, "run_command", new { command = "table:delete", targetId = editableCell.Id });
+                            Assert(reply.GetProperty("isError").GetBoolean() && protectedReview.Edits.Length == 0 &&
+                                !(await EnabledTableCommands(protectedReview.Context, editableCell.Range!.Anchor)).Contains("table:delete"),
+                                "a protected sibling cell disables the command and its proposal before the editor is touched");
+                        }
+                        await VerifyProtected();
+                        var viewer = await worker.GetDocumentInfoAsync(page.Target, token);
+                        Assert(!viewer.Editing && viewer.Selection is null && !viewer.CanUndo && !viewer.IsDirty,
+                            "refused deletion preserves a newly opened document's absent caret and empty history");
+                        await worker.BeginEditAsync(page.Target, new(title, title), token);
+                        await VerifyProtected();
+                        var editor = await worker.GetDocumentInfoAsync(page.Target, token);
+                        Assert(AtCaret(editor, title) && !editor.CanUndo && !editor.IsDirty && Grids(await Cells()).Select(OwnGrid).SequenceEqual(protectedGrids),
+                            "a protected cell prevents whole-table deletion without moving the live caret or changing the document");
+                    }
+                    finally { File.Delete(copy); }
                 }
             }
         }

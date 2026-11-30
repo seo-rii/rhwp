@@ -25,6 +25,9 @@ pub enum NativeAgentQuery {
     ParagraphStyles {
         position: crate::document_core::native_interaction::NativeTextPosition,
     },
+    TableObjectDeletion {
+        position: crate::document_core::native_interaction::NativeTextPosition,
+    },
     TableCell {
         position: crate::document_core::native_interaction::NativeTextPosition,
         row: u16,
@@ -139,6 +142,10 @@ impl NativeDocumentSession {
                     json!({"section":s,"paragraph":section.paragraphs.len()-1,"scalarOffset":p.text.chars().count(),"cellPath":[]})));
                 json!({"pageCount":core.page_count(), "sectionCount":sections.len(),"firstBody":first,"lastBody":last,
                     "paragraphCounts":sections.iter().map(|s|s.paragraphs.len()).collect::<Vec<_>>() })
+            }
+            NativeAgentQuery::TableObjectDeletion { position } => {
+                super::table_object::table_deletion_target(core, position)?;
+                json!({"canDelete": true})
             }
             NativeAgentQuery::TableCell {
                 position,

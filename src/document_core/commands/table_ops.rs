@@ -4,6 +4,7 @@ use super::super::helpers::{
     border_line_type_to_u8_val, color_ref_to_css, fill_json_values, json_bool, json_u32,
     navigate_path_to_table,
 };
+use super::border_paint_structure::TopologyChange;
 use crate::document_core::{DocumentCore, TableTransposeClipboard};
 use crate::error::HwpError;
 use crate::model::control::Control;
@@ -150,10 +151,10 @@ impl DocumentCore {
         let (rows, columns) = if parents.is_empty() {
             self.mutate_table_structure(section, para, control, edit)?
         } else {
-            self.ensure_table_topology_at(section, para, path)?;
-            let table = self.resolve_table_mut_by_cell_path(section, para, path)?;
-            edit.apply(table, |_, _| {})
-                .map_err(HwpError::RenderError)?;
+            let table =
+                self.edit_table_topology_at(section, para, path, TopologyChange::Grid, |table| {
+                    edit.apply(table, |_, _| {})
+                })?;
             (table.row_count, table.col_count)
         };
         let ctrl = path[0].0;
@@ -621,11 +622,16 @@ impl DocumentCore {
         end_row: u16,
         end_col: u16,
     ) -> Result<String, HwpError> {
-        self.ensure_table_topology_at(section_idx, parent_para_idx, path)?;
-        let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
-        table
-            .merge_cells(start_row, start_col, end_row, end_col)
-            .map_err(|e| HwpError::RenderError(e))?;
+        let table = self.edit_table_topology_at(
+            section_idx,
+            parent_para_idx,
+            path,
+            TopologyChange::Merge {
+                first: (start_row, start_col),
+                last: (end_row, end_col),
+            },
+            |table| table.merge_cells(start_row, start_col, end_row, end_col),
+        )?;
         let cell_count = table.cells.len();
 
         // Merged paragraphs came from separate line coordinate systems. Rewrap at the new width,
@@ -698,11 +704,13 @@ impl DocumentCore {
         row: u16,
         col: u16,
     ) -> Result<String, HwpError> {
-        self.ensure_table_topology_at(section_idx, parent_para_idx, path)?;
-        let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
-        table
-            .split_cell(row, col)
-            .map_err(|e| HwpError::RenderError(e))?;
+        let table = self.edit_table_topology_at(
+            section_idx,
+            parent_para_idx,
+            path,
+            TopologyChange::Grid,
+            |table| table.split_cell(row, col),
+        )?;
         let cell_count = table.cells.len();
 
         self.reflow_stale_cells_after_split(section_idx, parent_para_idx, path)?;
@@ -761,13 +769,15 @@ impl DocumentCore {
         equal_row_height: bool,
         merge_first: bool,
     ) -> Result<String, HwpError> {
-        if n_rows != 1 || m_cols != 1 {
-            self.ensure_table_topology_at(section_idx, parent_para_idx, path)?;
-        }
-        let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
-        table
-            .split_cell_into(row, col, n_rows, m_cols, equal_row_height, merge_first)
-            .map_err(|e| HwpError::RenderError(e))?;
+        let change = if n_rows == 1 && m_cols == 1 {
+            TopologyChange::Unchanged
+        } else {
+            TopologyChange::Grid
+        };
+        let table =
+            self.edit_table_topology_at(section_idx, parent_para_idx, path, change, |table| {
+                table.split_cell_into(row, col, n_rows, m_cols, equal_row_height, merge_first)
+            })?;
         let cell_count = table.cells.len();
 
         self.reflow_stale_cells_after_split(section_idx, parent_para_idx, path)?;
@@ -910,21 +920,23 @@ impl DocumentCore {
         m_cols: u16,
         equal_row_height: bool,
     ) -> Result<String, HwpError> {
-        if n_rows != 1 || m_cols != 1 {
-            self.ensure_table_topology_at(section_idx, parent_para_idx, path)?;
-        }
-        let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
-        table
-            .split_cells_in_range(
-                start_row,
-                start_col,
-                end_row,
-                end_col,
-                n_rows,
-                m_cols,
-                equal_row_height,
-            )
-            .map_err(|e| HwpError::RenderError(e))?;
+        let change = if n_rows == 1 && m_cols == 1 {
+            TopologyChange::Unchanged
+        } else {
+            TopologyChange::Grid
+        };
+        let table =
+            self.edit_table_topology_at(section_idx, parent_para_idx, path, change, |table| {
+                table.split_cells_in_range(
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                    n_rows,
+                    m_cols,
+                    equal_row_height,
+                )
+            })?;
         let cell_count = table.cells.len();
 
         self.reflow_stale_cells_after_split(section_idx, parent_para_idx, path)?;
@@ -2932,7 +2944,7 @@ impl DocumentCore {
         axis: crate::model::table::CellSizeAxis,
     ) -> Result<String, HwpError> {
         use crate::model::table::CellSizeAxis;
-        self.ensure_table_topology_at(section_idx, parent_para_idx, &[(control_idx, 0, 0)])?;
+        self.ensure_no_direct_border_paint(section_idx, parent_para_idx, control_idx)?;
         let bounds = match axis {
             CellSizeAxis::Width => self
                 .get_table_mut(section_idx, parent_para_idx, control_idx)?
@@ -3589,7 +3601,9 @@ impl DocumentCore {
             // Insert the optional INT32 before that tail, preserving its original bytes.
             let hold = common_obj_offsets::PREVENT_PAGE_BREAK;
             if (hold.start..hold.end).contains(&table.raw_ctrl_data.len()) {
-                table.raw_ctrl_data.splice(hold.start..hold.start, val.to_le_bytes());
+                table
+                    .raw_ctrl_data
+                    .splice(hold.start..hold.start, val.to_le_bytes());
             }
             patch_raw_ctrl_field(
                 &mut table.raw_ctrl_data,

@@ -7,7 +7,8 @@ internal sealed record LocalAgentEditorCommand(string Id, string Label, string? 
     bool Break = false, Func<LocalAgentContext, TextSelection, bool>? CanRun = null,
     Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, TextSelection, CancellationToken, Task<EditResult>>? Apply = null,
     string? Requires = null, Func<LocalAgentContext, bool>? Available = null,
-    Func<JsonElement, LocalAgentOperation>? PrepareArguments = null);
+    Func<JsonElement, LocalAgentOperation>? PrepareArguments = null, bool SelectTargetBeforeApply = true,
+    Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, TextSelection, CancellationToken, Task<bool>>? CanRunAt = null);
 
 internal static partial class LocalAgentDocumentTools
 {
@@ -41,14 +42,21 @@ internal static partial class LocalAgentDocumentTools
         var commands = SupportedEditorCommands();
         tools.Add(new("list_commands", "List the native document commands offered by run_command. Breaks require a body-text caret.",
             new { type = "object", properties = new { }, additionalProperties = false }, _ => true,
-            Read: (_, _, ctx, _, _) =>
+            Read: async (worker, page, ctx, _, token) =>
             {
                 var target = ctx.SelectedRange ?? (ctx.Caret is { } caret ? new TextSelection(caret, caret) : null);
-                return Task.FromResult<object>(new { commands = commands.Where(cmd => cmd.Available?.Invoke(ctx) != false).Select(cmd => new { id = cmd.Id, label = cmd.Label,
-                    enabled = ctx.CanPropose && (cmd.Break ? target is not null && CommandBodyCaret(target) :
-                        cmd.CanRun is null || target is not null && cmd.CanRun(ctx, target)) }) });
+                var offered = new List<object>();
+                foreach (var command in commands.Where(c => c.Available?.Invoke(ctx) != false))
+                {
+                    bool enabled = ctx.CanPropose && (command.Break ? target is not null && CommandBodyCaret(target) :
+                        command.CanRun is null || target is not null && command.CanRun(ctx, target));
+                    if (enabled && command.CanRunAt is { } check)
+                        enabled = target is not null && await check(worker, page, ctx, target, token);
+                    offered.Add(new { id = command.Id, label = command.Label, enabled });
+                }
+                return new { commands = offered };
             }));
-        tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. For page breaks, set place to before or after the matched body text. Header/footer field commands require headerFooter; paragraph and offset default to zero.",
+        tools.Add(new("run_command", "Propose one listed editor command at the current selection, targetId or exact find. table:delete removes the table directly containing the addressed cell, including when the cell is empty. For page breaks, set place to before or after the matched body text. Header/footer field commands require headerFooter; paragraph and offset default to zero.",
             WriteSchema(new {
                 command = new { type = "string", minLength = 1, maxLength = 100, description = "Use an id returned by list_commands for this document." }, targetId = new { type = "string" },
                 find = new { type = "string", minLength = 1, maxLength = 500 }, occurrence = new { type = "integer", minimum = 1 },
@@ -92,18 +100,31 @@ internal static partial class LocalAgentDocumentTools
                     throw new InvalidDataException("A break requires a body caret. Use place before or after the text.");
                 if (command.CanRun is not null && !command.CanRun(context, match))
                     throw new InvalidDataException(command.Requires ?? "This command is unavailable at the captured target.");
-                return new(context.ComputeHash(), command.Label, target.Id) { Operation = new EditorCommandOperation(command, target.Range, match) };
+                return new(context.ComputeHash(), command.Label, target.Id) { Operation = new EditorCommandOperation(command, target.Id, target.Range, match) };
             }));
     }
 
-    private sealed record EditorCommandOperation(LocalAgentEditorCommand Command, TextSelection Original, TextSelection Match) : LocalAgentOperation(Command.Label)
+    private sealed record EditorCommandOperation(LocalAgentEditorCommand Command, string? TargetId, TextSelection Original,
+        TextSelection Match, bool TargetChecked = false) : LocalAgentOperation(Command.Label)
     {
         internal override TextSelection PreviewRange(TextSelection target) => Match;
+        internal override Func<NativeWorkerDispatcher, PageInfo, LocalAgentContext, JsonElement, CancellationToken, Task<object>>? Prepare =>
+            Command.CanRunAt is not null && !TargetChecked ? CheckTarget : null;
+
+        private async Task<object> CheckTarget(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+            JsonElement args, CancellationToken token)
+        {
+            if (!await Command.CanRunAt!(worker, page, context, Match, token))
+                throw new InvalidOperationException($"{Label} 명령을 이 위치에 적용할 수 없습니다. 보호 설정을 확인하세요.");
+            return new LocalAgentProposal(context.ComputeHash(), Label, TargetId) { Operation = this with { TargetChecked = true } };
+        }
+
         internal override async Task<EditResult> ApplyAsync(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
             TextSelection range, CancellationToken token)
         {
             VerifyFormatTarget(Original, range);
-            await ActivateFormatRange(worker, page, context, Match, true, token);
+            if (Command.CanRunAt is not null && !TargetChecked) throw new InvalidOperationException("명령의 대상 위치를 다시 확인하세요.");
+            await ActivateFormatRange(worker, page, context, Match, Command.SelectTargetBeforeApply, token);
             if (Command.Apply is not null) return await Command.Apply(worker, page, context, Match, token);
             if (Command.Break) return await worker.InsertLayoutBreakAsync(page.Target, Command.Id == "page:column-break", token);
             if (Command.Alignment is { } align)
