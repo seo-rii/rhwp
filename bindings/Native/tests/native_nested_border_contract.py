@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Exercise a cell-owned PDF rule through nested Native grid commands and both file formats.
 
-The fixture uses the four authentic PNG crops of the 0.15 mm #336699 center
-rule from pdf/issue7998/structure-borders/native-pen-blue.pdf. Its other rules
-were separated into independent PDF strokes and the center vertical was drawn
-as two collinear segments of one path. The imported four cell-owned crops,
-resource and ownership records were retained inside an ordinary containing
-table with a sibling. The other drawing controls were omitted from this fixture.
+Both fixtures derive from pdf/issue7998/structure-borders/native-pen-blue.pdf.
+The center #336699 vertical was drawn as two collinear segments in one path,
+the other rules as individual strokes. The positive PDF uses the actual HWP
+0.15 mm print width (0.480 pt). The negative retains the original nominal PDF
+0.15 mm (0.4251968503937008 pt). Both fixtures retain the four imported PNG
+crops, their resource and ownership records inside a table with a sibling.
+The other source drawing controls were omitted.
 """
 
 import argparse
@@ -20,6 +21,11 @@ from native_cell_paragraph_commands_contract import NativeWorker, call, contents
 
 FIXTURE = Path(__file__).with_name("fixtures") / "nested-cell-retained-rule.hwpx"
 METADATA = "META-INF/rhwp-cell-border-paint.bin"
+# Eight red-channel rounding steps shared by two antialiased edges at 8x.
+# Each step equals 1/(255-51) of one device pixel of this blue rule.
+INK_TOLERANCE = 8 / ((255 - 51) * 8)
+# The serialized crop endpoints are integral HWPUNITs (96/7200 CSS px).
+CENTER_TOLERANCE = 96 / 7200 + INK_TOLERANCE
 
 
 def save(worker, target, fmt):
@@ -84,13 +90,13 @@ def edit(worker, target, a, b, kind, **args):
     )
 
 
-def paint_sample(library, data, label="cell A"):
+def paint_sample(library, data, expected_width=0.64):
     """Measure on an unoccupied scanline across the selected cell's right edge."""
     with NativeWorker(library) as w:
         if not w.host.call("capabilities")["renderTiledRegion"]:
             return None
         t = open_target(w, data)
-        pos = landmarks(w, t)[label]
+        pos = landmarks(w, t)["cell A"]
         sel = call(
             w, {"op": "tableCellSelection", "target": t, "page": 0, "fontGeneration": 0, "anchor": pos}
         )["selection"]
@@ -116,8 +122,8 @@ def paint_sample(library, data, label="cell A"):
         weights = [(255 - r) / (255 - 51) for r, _, _, _ in colors]
         width = sum(weights) / scale
         center = (tile["originX"] + sum((i + 0.5) * v for i, v in enumerate(weights)) / sum(weights)) / scale
-        assert abs(center - x) < 0.15, (center, x)
-        assert abs(width - 0.15 * 96 / 25.4) < 0.13, width
+        assert abs(center - x) <= CENTER_TOLERANCE, (center, x)
+        assert abs(width - expected_width) <= INK_TOLERANCE, (width, expected_width)
         return width, center
 
 
@@ -156,15 +162,20 @@ def negative_fixture(data, variant):
     return out.getvalue()
 
 
+def both_formats(library, data):
+    with NativeWorker(library) as worker:
+        target = open_target(worker, data)
+        return (data, save(worker, target, "hwp"))
+
+
 def verify(library, renderer=None):
     source = FIXTURE.read_bytes()
     renderer = renderer or library
     original_ink = paint_sample(renderer, source)
-    with NativeWorker(library) as w:
-        t = open_target(w, source)
-        seeds = [source, save(w, t, "hwp")]
+    off_grid = FIXTURE.with_name("nested-cell-nonmatching-pen.hwpx").read_bytes()
+    original_off_grid = paint_sample(renderer, off_grid, 0.15 * 96 / 25.4)
     blue = ("SOLID", "#336699", "0.15 mm")
-    for seed in seeds:
+    for seed in both_formats(library, source):
         for kind, focus, shape, options in (
             ("insertRowBelow", "cell A", (3, 2), {}),
             ("deleteRow", "cell A", (1, 2), {}),
@@ -200,17 +211,17 @@ def verify(library, renderer=None):
                     assert (outer.get("rowCnt"), outer.get("colCnt")) == ("1", "2")
                     sibling = outer.findall("./{*}tr/{*}tc")[1]
                     assert "".join(p.text or "" for p in sibling.findall(".//{*}t")) == "sibling"
-                    assert all(pen in (None, blue) for value in styles.values() for pen in value)
-                    if kind == "merge":
-                        assert styles[(0, 0)] == [None] * 4
-                        assert styles[(1, 0)][1] == styles[(1, 1)][0] == blue
+                    for (row, col), pens in styles.items():
+                        expected = [None] * 4
+                        if kind != "merge" or row != 0:
+                            expected[1 if col == 0 else 0] = blue
+                        assert pens == expected, (kind, row, col, pens)
                     if kind == "insertRowBelow":
-                        assert all(styles[(r, 0)][1] == styles[(r, 1)][0] == blue for r in range(3))
                         projected = paint_sample(renderer, captured)
                         if original_ink is not None:
                             assert (
-                                abs(projected[0] - original_ink[0]) < 0.13
-                                and abs(projected[1] - original_ink[1]) < 0.15
+                                abs(projected[0] - original_ink[0]) <= INK_TOLERANCE
+                                and abs(projected[1] - original_ink[1]) <= CENTER_TOLERANCE
                             )
                 t["revision"] = call(w, {"op": "undo", "target": t})["outcome"]["revision"]
                 restored = snapshot(save(w, t, "hwpx"))
@@ -221,20 +232,22 @@ def verify(library, renderer=None):
                 }
                 t["revision"] = call(w, {"op": "redo", "target": t})["outcome"]["revision"]
                 assert METADATA not in snapshot(save(w, t, "hwpx"))
-    for variant in ("incomplete", "scaled", "mixed-perimeter"):
-        with NativeWorker(library) as w:
-            t = open_target(w, negative_fixture(source, variant))
-            pos = landmarks(w, t)
-            a = pos["cell A"]
-            b = pos["cell B"] if variant == "mixed-perimeter" else a
-            call(w, {"op": "beginEdit", "target": t, "selection": {"anchor": a, "focus": a}})
-            info = call(w, {"op": "info"})["info"]
-            baseline = snapshot(save(w, t, "hwpx"))
-            rejected = edit(w, t, a, b, "merge" if variant == "mixed-perimeter" else "insertRowBelow")
-            assert not rejected["ok"], (variant, rejected)
-            assert call(w, {"op": "info"})["info"] == info
-            assert snapshot(save(w, t, "hwpx")) == baseline, variant
-    return original_ink
+    for variant in ("incomplete", "scaled", "mixed-perimeter", "off-grid-pen"):
+        variant_data = off_grid if variant == "off-grid-pen" else negative_fixture(source, variant)
+        for seed in both_formats(library, variant_data):
+            with NativeWorker(library) as w:
+                t = open_target(w, seed)
+                pos = landmarks(w, t)
+                a = pos["cell A"]
+                b = pos["cell B"] if variant == "mixed-perimeter" else a
+                call(w, {"op": "beginEdit", "target": t, "selection": {"anchor": a, "focus": a}})
+                info = call(w, {"op": "info"})["info"]
+                baseline = snapshot(save(w, t, "hwpx"))
+                rejected = edit(w, t, a, b, "merge" if variant == "mixed-perimeter" else "insertRowBelow")
+                assert not rejected["ok"], (variant, rejected)
+                assert call(w, {"op": "info"})["info"] == info
+                assert snapshot(save(w, t, "hwpx")) == baseline, variant
+    return {"source": original_ink, "nonmatching": original_off_grid, "promoted": projected}
 
 
 if __name__ == "__main__":
