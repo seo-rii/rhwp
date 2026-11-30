@@ -158,6 +158,7 @@ internal static class LocalAgentMcpServer
                 {
                     scope = context.Scope,
                     text = context.Text,
+                    supportsPageAuthoring = context.CanAuthorPages,
                     truncated = context.Truncated,
                     page = context.PageNumber, pageCount = context.DocumentPageCount,
                     supportsStyledCellParagraphs = context.CanInsertCellParagraphs,
