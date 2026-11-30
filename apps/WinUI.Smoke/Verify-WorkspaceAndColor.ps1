@@ -18,6 +18,58 @@ $previous = if (Test-Path -LiteralPath $settings) { [IO.File]::ReadAllBytes($set
 $report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash; stage='load fixture'; scenario=$Scenario}
 $sample = '안녕 Hello 123'
 
+function Test-PublishedDocumentFragment([string]$expected) {
+    # Read the real registered Win32 format from this separate process after Flush.
+    # Other applications can still consume the plain-text and HTML representations.
+    if (!('RhwpClipboardProbe' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RhwpClipboardProbe {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string name);
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")] private static extern UIntPtr GlobalSize(IntPtr memory);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr memory);
+    public static byte[] Read() {
+        uint format = RegisterClipboardFormat("application/vnd.rhwp.fragment.v1+hwpx");
+        if (!OpenClipboard(IntPtr.Zero)) return null;
+        try {
+            IntPtr handle = GetClipboardData(format);
+            if (handle == IntPtr.Zero) return null;
+            ulong size = GlobalSize(handle).ToUInt64();
+            if (size == 0 || size > 16777216) return null;
+            IntPtr data = GlobalLock(handle);
+            if (data == IntPtr.Zero) return null;
+            try {
+                var bytes = new byte[(int)size];
+                Marshal.Copy(data, bytes, 0, bytes.Length);
+                return bytes;
+            } finally { GlobalUnlock(handle); }
+        } finally { CloseClipboard(); }
+    }
+}
+'@
+    }
+    $bytes=[RhwpClipboardProbe]::Read()
+    if (!$bytes) { return $false }
+    $stream=[IO.MemoryStream]::new($bytes,$false)
+    $zip=$null
+    $reader=$null
+    try {
+        $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
+        $reader=[IO.StreamReader]::new($zip.GetEntry('Contents/section0.xml').Open())
+        $section=[xml]$reader.ReadToEnd()
+        return (@($section.SelectNodes("//*[local-name()='t']") | ForEach-Object InnerText) -join '') -ceq $expected
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($zip) { $zip.Dispose() }
+        $stream.Dispose()
+    }
+}
+
 function Control($root, [string]$id) {
     $ae=[System.Windows.Automation.AutomationElement]
     $condition=[System.Windows.Automation.AndCondition]::new(
@@ -122,7 +174,9 @@ try {
             $w=Wait-Control 'ContextCopy'
             Invoke-Control $w 'ContextCopy'
             $null=Wait-RhwpState $app 'original selection reached the Windows clipboard' {param($x) (Get-Clipboard -Raw) -ceq 'Hello' }
+            $null=Wait-RhwpState $app 'selected HWPX fragment reached a separate Windows process' { param($x) Test-PublishedDocumentFragment 'Hello' }
             $report[($trigger+'ContextCopy')]=(Get-Clipboard -Raw)
+            $report[($trigger+'PortableFragment')]='Hello'
         }
         $w=Wait-Control 'FormattingTextColor'
         Invoke-Control $w 'FormattingTextColor'
