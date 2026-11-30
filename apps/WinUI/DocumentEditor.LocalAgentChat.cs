@@ -17,7 +17,9 @@ public sealed partial class DocumentEditor
     private LocalAgentSelection? chatSelection;
     private readonly HashSet<LocalAgentEdit> queuedChatApprovals = new(ReferenceEqualityComparer.Instance);
 
-    private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
+    private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args) => ShowLocalAgentChat(focusInstruction: true);
+
+    private void ShowLocalAgentChat(bool focusInstruction)
     {
         if (!DocumentActionsAvailable)
             return;
@@ -30,6 +32,7 @@ public sealed partial class DocumentEditor
         }
         ShowEditorSidePanel(EditorSidePanel.Chat);
         RefreshLocalAgentChat();
+        if (!focusInstruction) return;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!closing && LocalAgentChatPane.Visibility == Visibility.Visible)

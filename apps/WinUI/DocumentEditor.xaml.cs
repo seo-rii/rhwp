@@ -46,6 +46,10 @@ public sealed partial class DocumentEditor : UserControl
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
         InitializeViewportNavigation();
+        Root.AddHandler(UIElement.KeyDownEvent, new Microsoft.UI.Xaml.Input.KeyEventHandler((_, _) =>
+            lastWorkspaceInput = Environment.TickCount64), handledEventsToo: true);
+        Root.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
+            lastWorkspaceInput = Environment.TickCount64), handledEventsToo: true);
         PageCanvas.AutomationStarted += () =>
         {
             if (!closing && suspendedView is null)
@@ -79,8 +83,9 @@ public sealed partial class DocumentEditor : UserControl
     }
 
     internal MainWindow? WindowOwner => owner;
-    internal bool HasDocument => fileName is not null;
-    internal string DocumentTitle => (fileName ?? UntitledDocumentName) + (editorInfo?.IsDirty == true ? " *" : "");
+    internal bool HasDocument => fileName is not null || HasPendingWorkspace;
+    internal string DocumentTitle => (fileName ?? pendingWorkspaceTab?.Title ?? UntitledDocumentName) +
+        (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
     internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
         documentRequest is null && (!editorBusy || directQueueRunning);
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
@@ -335,6 +340,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshButtons();
         try
         {
+            await PersistAgentConversationAsync();
             PageInfo? result = await action(request.Token, progress);
             if (closing || request.IsCancellationRequested)
                 return false;
@@ -349,6 +355,10 @@ public sealed partial class DocumentEditor : UserControl
                 InvalidateSearchResults();
             }
 
+            if (!restoringWorkspaceTab) WorkspaceId = Guid.NewGuid();
+            lastWorkspaceTab = null;
+            workspaceSnapshotTarget = null;
+            discardedOnClose = false;
             fileName = name;
             page = result;
             Task? bookkeeping = onCommitted?.Invoke(result);
@@ -368,6 +378,8 @@ public sealed partial class DocumentEditor : UserControl
             }
             if (bookkeeping is not null)
                 await bookkeeping;
+            SetAgentWorkspaceIdentity(WorkspaceId.ToString("N"));
+            await RestoreAgentConversationAsync();
             awaitingFirstPaint = progress is not null && ReferenceEquals(openingPaintProgress, progress);
             return true;
         }
@@ -544,7 +556,7 @@ public sealed partial class DocumentEditor : UserControl
             control.Visibility = visibility;
     }
 
-    internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true;
+    internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true || PendingWorkspaceDirty;
 
     internal async Task<bool> CanCloseAsync()
     {
@@ -561,6 +573,8 @@ public sealed partial class DocumentEditor : UserControl
             return false;
         }
 
+        await RestorePendingWorkspaceAsync();
+        discardedOnClose = false;
         confirmingClose = true;
         try
         {
@@ -570,6 +584,7 @@ public sealed partial class DocumentEditor : UserControl
             UnsavedDecision decision = await ResolveUnsavedChangesAsync(closingWindow: true);
             if (decision == UnsavedDecision.Cancel)
                 return false;
+            discardedOnClose = decision == UnsavedDecision.Discard;
         }
         finally
         {
@@ -581,6 +596,9 @@ public sealed partial class DocumentEditor : UserControl
 
     internal async Task FinishCloseAsync()
     {
+        updateRequest?.Cancel();
+        ForgetDownloadedUpdate();
+        await PersistAgentConversationAsync();
         closing = true;
         FinishOpeningProgress();
         currentWork?.Dispose();

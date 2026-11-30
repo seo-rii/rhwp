@@ -77,6 +77,30 @@ if (args is ["--status-navigation-contract-only"])
     return;
 }
 
+if (args is ["--document-recovery-contract-only"])
+{
+    await RecoverySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--app-update-contract-only"])
+{
+    await AppUpdateSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--shortcut-settings-contract-only"])
+{
+    EditorShortcutSmoke.Run();
+    return;
+}
+
+if (args is ["--workspace-contract-only"])
+{
+    await WorkspaceSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--document-history-contract-only"])
 {
     await DocumentHistorySmoke.RunAsync();

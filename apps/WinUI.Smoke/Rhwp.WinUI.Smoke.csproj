@@ -15,6 +15,8 @@
     <Compile Include="../WinUI/FileActivation.cs" Link="FileActivation.cs" />
     <Compile Include="../WinUI/EditorLaunchRequest.cs" Link="EditorLaunchRequest.cs" />
     <Compile Include="../WinUI/DocumentWorkProgress.cs" Link="DocumentWorkProgress.cs" />
+    <Compile Include="../WinUI/AppUpdateService.cs" Link="AppUpdateService.cs" />
+    <Compile Include="../WinUI/EditorShortcuts.cs" Link="EditorShortcuts.cs" />
     <Compile Include="../WinUI/EditorPreferences.cs" Link="EditorPreferences.cs" />
     <Compile Include="../WinUI/LocalAgentReview.cs" Link="LocalAgentReview.cs" />
     <Compile Include="../WinUI/LocalAgentTranscript.cs" Link="LocalAgentTranscript.cs" />
@@ -51,6 +53,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableObject.cs" Link="NativeWorkerDispatcher.TableObject.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.ObjectDeletion.cs" Link="NativeWorkerDispatcher.ObjectDeletion.cs" />
     <Compile Include="../WinUI/LivePdfContract.cs" Link="LivePdfContract.cs" />
+    <Compile Include="../WinUI/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
     <Compile Include="../WinUI/DocumentHistory.cs" Link="DocumentHistory.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.History.cs" Link="NativeWorkerDispatcher.History.cs" />
     <Compile Include="../WinUI/DocumentFileStore.cs" Link="DocumentFileStore.cs" />

@@ -47,6 +47,33 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 & (Join-Path $out "Rhwp.WinUI.exe") (Resolve-Path ".\문서.hwpx").Path
 ```
 
+## MSIX 설치와 업데이트
+
+Windows SDK의 MakeAppx와 SignTool을 사용해 서명된 x64 설치 패키지를 만들 수 있습니다.
+위에서 빌드한 네이티브 DLL과 RHWP 아이콘을 포함합니다. 서명에는 현재 사용자의 개인 인증서
+저장소에 있는 코드 서명 인증서와 그 인증서의 게시자 이름을 사용합니다.
+
+```powershell
+$publish = Join-Path $PWD "output\winui-publish"
+dotnet publish apps/WinUI/Rhwp.WinUI.csproj -c Release -r win-x64 --self-contained true `
+    -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:PublishSingleFile=false `
+    "-p:RhwpNativeDll=$dll" -o $publish
+$package = & .\apps\WinUI\Packaging\Build-Msix.ps1 -PublishDirectory $publish `
+    -OutputDirectory .\output\packages -Publisher $certificate.Subject -Version 1.0.0.1 `
+    -CertificateThumbprint $certificate.Thumbprint
+& (Join-Path (Split-Path $package.Package) "Install-Rhwp.ps1") -Launch
+```
+
+`$certificate`에는 `Cert:\CurrentUser\My`에 있는 발급된 인증서를 지정합니다.
+설치기는 SHA-256, Windows 서명 신뢰, 게시자, 앱 식별자와 버전을 검사합니다.
+인증서가 없는 빌드 환경에서는 `-Unsigned`로 패키지 구성을 검사할 수 있습니다.
+그 결과에는 `.unsigned.msix` 확장자가 붙습니다.
+
+공식 GitHub 릴리스에 서명된 `.msix`와 같은 이름의 `.msix.sha256` 파일을 함께 게시하면
+설치판의 **설정 → 업데이트**에서 확인하고 받을 수 있습니다. **다시 시작하여 설치**를
+누르면 열린 창마다 문서를 저장할지 확인합니다. 설치가 실패하면 Windows가 유지한 버전으로
+다시 열리며, 설정에서 결과를 확인할 수 있습니다.
+
 ## 파일 탐색기 미리 보기
 
 **설정 → 파일 → 파일 탐색기에서 한글 문서 미리 보기**를 켭니다. 탐색기에서 HWP 또는 HWPX를 선택하면 세부 정보 창에 첫 쪽 축소판이 표시됩니다. **Alt+P**로 미리 보기 창을 열면 같은 쪽을 크게 볼 수 있습니다. 이전 버전에서 켜 둔 경우 앱이 시작될 때 축소판을 함께 등록합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
