@@ -238,6 +238,9 @@ pub(super) struct NativeTypingFormat {
 }
 
 impl NativeTypingFormat {
+    pub(super) fn is_empty(&self) -> bool {
+        self.basic.is_empty() && self.effects.is_empty()
+    }
     fn merge(&mut self, changes: NativeCharacterFormatting) {
         if changes.underline.is_some() {
             self.effects.remove("underlineType");

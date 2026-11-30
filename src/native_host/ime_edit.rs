@@ -454,8 +454,10 @@ impl NativeEditor {
         let old = self.composition.take();
         if history_changed {
             self.record(HistoryEntry {
-                before: old_before.or(rollback).expect("changing action baseline"),
-                after: after.expect("changing action snapshot"),
+                state: self.snapshot_history_state(
+                    old_before.or(rollback).expect("changing action baseline"),
+                    after.expect("changing action snapshot"),
+                ),
                 selection_before: undo_selection,
                 selection_after: committed_selection.clone(),
             });

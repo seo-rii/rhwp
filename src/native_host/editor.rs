@@ -12,7 +12,9 @@ use crate::model::control::Control;
 use crate::DocumentCore;
 
 use super::commands::{format_inserted_text, NativeTypingFormat};
+mod history_budget;
 use super::{NativeDocumentSession, NativeHostError};
+use history_budget::HistoryState;
 
 #[path = "ime_edit.rs"]
 pub mod ime_edit;
@@ -42,8 +44,7 @@ pub struct NativeEditOutcome {
 }
 
 struct HistoryEntry {
-    before: u32,
-    after: u32,
+    state: HistoryState,
     selection_before: NativeTextSelection,
     selection_after: NativeTextSelection,
 }
@@ -76,6 +77,7 @@ pub struct NativeEditor {
     undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     history_capacity: usize,
+    history_byte_budget: usize,
     composition: Option<Composition>,
     next_composition_id: u64,
 }
@@ -145,6 +147,7 @@ impl NativeEditor {
             undo: VecDeque::new(),
             redo: Vec::new(),
             history_capacity,
+            history_byte_budget: history_budget::DEFAULT_HISTORY_BYTES,
             composition: None,
             next_composition_id: 1,
         })
@@ -281,6 +284,14 @@ impl NativeEditor {
         } else {
             NativeTypingFormat::default()
         };
+        if formatting.is_empty()
+            && start.cell_path.is_empty()
+            && start.paragraph == end.paragraph
+            && end.scalar_offset - start.scalar_offset <= 8
+            && text.chars().count() <= 8
+        {
+            return self.edit_body_paragraph(expected_revision, selection, selection_after, text);
+        }
         let edit = |core: &mut DocumentCore| {
             Self::apply_replacement_with_format(core, selection, text, &formatting)?;
             Ok(selection_after)
@@ -360,8 +371,7 @@ impl NativeEditor {
         let after = self.session.core.save_snapshot_native();
         self.adopt_non_typing_selection(selection_after.clone());
         self.record(HistoryEntry {
-            before,
-            after,
+            state: self.snapshot_history_state(before, after),
             selection_before,
             selection_after,
         });
@@ -516,8 +526,7 @@ impl NativeEditor {
         if changed {
             let after = self.session.core.save_snapshot_native();
             self.record(HistoryEntry {
-                before: composition.before,
-                after,
+                state: self.snapshot_history_state(composition.before, after),
                 selection_before: composition.selection_before,
                 selection_after: self.selection.clone(),
             });
@@ -573,7 +582,8 @@ impl NativeEditor {
             return Ok(self.outcome(false, false));
         };
         self.check_mutation_capacity()?;
-        self.session.core.restore_snapshot_native(entry.before)?;
+        let state = entry.state.clone();
+        state.restore(&mut self.session.core, false)?;
         self.session.did_mutate()?;
         let entry = self.undo.pop_back().expect("checked history entry");
         self.selection = entry.selection_before.clone();
@@ -589,7 +599,8 @@ impl NativeEditor {
             return Ok(self.outcome(false, false));
         };
         self.check_mutation_capacity()?;
-        self.session.core.restore_snapshot_native(entry.after)?;
+        let state = entry.state.clone();
+        state.restore(&mut self.session.core, true)?;
         self.session.did_mutate()?;
         let entry = self.redo.pop().expect("checked history entry");
         self.selection = entry.selection_after.clone();
@@ -920,15 +931,16 @@ impl NativeEditor {
             self.discard_entry(entry);
         }
         self.undo.push_back(entry);
-        while self.undo.len() > self.history_capacity {
+        while self.undo.len() > self.history_capacity
+            || self.history_payload_bytes() > self.history_byte_budget
+        {
             let entry = self.undo.pop_front().expect("history over capacity");
             self.discard_entry(entry);
         }
     }
 
     fn discard_entry(&mut self, entry: HistoryEntry) {
-        self.session.core.discard_snapshot_native(entry.before);
-        self.session.core.discard_snapshot_native(entry.after);
+        entry.state.discard(&mut self.session.core);
     }
 
     fn discard_history(&mut self) {
