@@ -130,6 +130,7 @@ public sealed partial class DocumentEditor
                             using (var pixels = bitmap.PixelBuffer.AsStream()) await pixels.WriteAsync(frame.Bgra, comparisonToken);
                             bitmap.Invalidate();
                             var image = new Image { Source = bitmap, Stretch = Stretch.Uniform };
+                            AutomationProperties.SetAutomationId(image, column == 0 ? "LocalAgentCompareBefore" : "LocalAgentCompareAfter");
                             AutomationProperties.SetName(image, $"{label} {number + 1}쪽");
                             side.Children.Add(image);
                         }

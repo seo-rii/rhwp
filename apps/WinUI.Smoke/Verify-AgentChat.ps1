@@ -195,6 +195,17 @@ try {
     if (($visible -join '|') -cne ($expected -join '|')) { throw "Unexpected transcript order: $($order -join '|')" }
     $proof.manualTranscript = $order
     Invoke-Chat 'LocalAgentChatReject2'
+    Invoke-Chat 'LocalAgentPageComparison1'
+    $compared = Wait-Chat 'the original and proposed page pixels before approval' {
+        param($w)
+        $left = Find-ChatElement $w 'LocalAgentCompareBefore'
+        $right = Find-ChatElement $w 'LocalAgentCompareAfter'
+        $left -and $right -and $left.Current.BoundingRectangle.Width -gt 0 -and
+            $right.Current.BoundingRectangle.Width -gt 0 -and
+            (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled
+    }
+    $proof.renderedComparison = @((Find-ChatElement $compared 'LocalAgentCompareBefore').Current.Name,
+        (Find-ChatElement $compared 'LocalAgentCompareAfter').Current.Name)
     Invoke-Chat 'LocalAgentChatApprove1'
     $window = Wait-Chat 'read-back of the accepted cell and preserved rejected cell' {
         param($w) (Read-LatestChatAnswer $w) -ceq '승인 한 칸과 거부 한 칸 확인' -and
