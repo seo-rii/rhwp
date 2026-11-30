@@ -140,6 +140,42 @@ def run(worker, document, rounds):
     assert edit("cancelComposition", compositionId=composition)["selection"] == tab_selection
     assert paragraph() == toc_text
 
+    # Change the leading run's font size, then exercise short edits until the
+    # tail crosses a line. Undo/redo reconstructs layout from the source model.
+    prefix = {"anchor": {**point, "scalarOffset": 0}, "focus": {**point, "scalarOffset": 3}}
+    edit("setSelection", selection=prefix)
+    assert edit("executeCommand", command={
+        "command": "formatCharacters", "fontSize": 3600, "italic": True,
+    })["documentChanged"]
+    end = {**point, "scalarOffset": len(original)}
+    edit("setSelection", selection={"anchor": end, "focus": end})
+
+    def layout_checkpoint(length):
+        offsets = sorted({0, 3, length // 2, length})
+        carets = [call("caretRect", position={**point, "scalarOffset": offset})["caret"] for offset in offsets]
+        tail = carets[-1]
+        pages = wait(worker, worker.submit({"op": "info"}))["info"]["pageCount"]
+        return {"carets": carets, "tailTile": tile(tail["page"], tail["x"], tail["y"]),
+                "nextPageTile": adjacent_ink(), "lastPageTile": tile(pages - 1, 160, 180), "pages": pages}
+
+    original_tail = call("caretRect", position=end)["caret"]
+    text = original
+    for _ in range(7):
+        before = layout_checkpoint(len(text))
+        edit("replace", text="가나다라WXYZ")
+        text += "가나다라WXYZ"
+        after = layout_checkpoint(len(text))
+        tail = after["carets"][-1]
+        if (tail["page"], tail["y"]) != (original_tail["page"], original_tail["y"]):
+            break
+    else:
+        raise AssertionError("Expected short, mixed-script edits to wrap to a new line")
+    assert paragraph() == text
+    edit("undo")
+    assert paragraph() == text[:-8] and layout_checkpoint(len(text) - 8) == before
+    edit("redo")
+    assert paragraph() == text and layout_checkpoint(len(text)) == after
+
     summary = {}
     for key_name in dict.fromkeys(row["key"] for row in samples):
         rows = [row for row in samples if row["key"] == key_name]
@@ -147,7 +183,7 @@ def run(worker, document, rounds):
         summary[key_name] = {"n": len(values), "firstMs": rows[0]["editToTileMs"],
                              "p50Ms": median(values), "p95Ms": values[math.ceil(.95 * len(values)) - 1]}
     return {"fixtureSha256": hashlib.sha256(document).hexdigest(), "pageCount": info["pageCount"],
-            "openMs": open_ms, "summary": summary, "samples": samples}
+            "openMs": open_ms, "summary": summary, "samples": samples, "wrappedLayout": after}
 
 
 if __name__ == "__main__":

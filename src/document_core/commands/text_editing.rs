@@ -1472,6 +1472,12 @@ pub(super) fn insert_body_text_with_field_affinity(
     para.inherit_inserted_text_controls(source, char_offset);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyEditPagination {
+    Deferred,
+    Immediate,
+}
+
 impl DocumentCore {
     pub fn replace_body_text_local_native(
         &mut self,
@@ -1481,7 +1487,35 @@ impl DocumentCore {
         delete_count: usize,
         text: &str,
     ) -> Result<String, HwpError> {
-        self.replace_body_text_local(section_idx, para_idx, char_offset, delete_count, text, None)
+        self.replace_body_text_local(
+            section_idx,
+            para_idx,
+            char_offset,
+            delete_count,
+            text,
+            None,
+            BodyEditPagination::Deferred,
+        )
+    }
+
+    /// Native geometry, save and accessibility queries can run immediately after an edit.
+    pub(crate) fn replace_native_editor_body_text(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        delete_count: usize,
+        text: &str,
+    ) -> Result<String, HwpError> {
+        self.replace_body_text_local(
+            section_idx,
+            para_idx,
+            char_offset,
+            delete_count,
+            text,
+            None,
+            BodyEditPagination::Immediate,
+        )
     }
 
     /// An IME owns the single provisional scalar it previously inserted. Replacing one
@@ -1521,11 +1555,12 @@ impl DocumentCore {
             1,
             next.encode_utf8(&mut utf8),
             Some(byte..byte + previous.len_utf8()),
+            BodyEditPagination::Immediate,
         )?;
-        self.paginate_if_needed();
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace_body_text_local(
         &mut self,
         section_idx: usize,
@@ -1534,6 +1569,7 @@ impl DocumentCore {
         delete_count: usize,
         text: &str,
         preedit_bytes: Option<std::ops::Range<usize>>,
+        pagination: BodyEditPagination,
     ) -> Result<String, HwpError> {
         if section_idx >= self.document.sections.len() {
             return Err(HwpError::RenderError(format!(
@@ -1560,6 +1596,11 @@ impl DocumentCore {
             ));
         }
 
+        if pagination == BodyEditPagination::Immediate && !self.batch_mode {
+            self.styles
+                .composed_run_widths
+                .get_or_insert_with(Default::default);
+        }
         let flow_before = body_paragraph_flow_signature(
             &self.document.sections[section_idx].paragraphs[para_idx],
         );
@@ -1639,6 +1680,8 @@ impl DocumentCore {
                 self.recompose_paragraph(section_idx, para_idx);
                 self.paginate();
             }
+        } else if pagination == BodyEditPagination::Immediate {
+            self.paginate();
         } else {
             self.refresh_render_normalized_body_paragraph_after_edit(section_idx, para_idx);
         }
@@ -1679,7 +1722,7 @@ impl DocumentCore {
         Ok(super::super::helpers::json_ok_with(&format!(
             "\"charOffset\":{},\"documentPaginationPending\":{},\"flowChanged\":{}",
             new_offset,
-            self.batch_mode || !flow_changed,
+            self.batch_mode || (pagination == BodyEditPagination::Deferred && !flow_changed),
             flow_changed
         )))
     }

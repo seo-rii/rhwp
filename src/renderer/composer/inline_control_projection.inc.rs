@@ -386,19 +386,89 @@ pub fn estimate_composed_line_width(line: &ComposedLine, styles: &ResolvedStyleS
     }
 }
 
+/// Stored-row validation repeatedly measures the same runs in untouched paragraphs.
+/// Slots only select a candidate. Both the displayed text and its resolved style
+/// must match before a measurement can be reused.
+#[derive(Debug, Default)]
+pub(crate) struct ComposedRunWidths {
+    styles: std::collections::HashMap<usize, StyleRunWidths>,
+}
+
+#[derive(Debug)]
+struct StyleRunWidths {
+    style: TextStyle,
+    widths: Vec<Option<(Box<str>, f64)>>,
+}
+
+impl ComposedRunWidths {
+    fn measure(&mut self, run: &ComposedTextRun, text: &str, style: TextStyle) -> f64 {
+        use std::hash::{Hash, Hasher};
+
+        const STYLE_SLOTS: usize = 64;
+        const TEXT_SLOTS: usize = 128;
+        const MAX_TEXT_BYTES: usize = 256;
+
+        // Supplemental snapshots may be deactivated in place. Their advances
+        // must follow the live snapshot even if the rest of TextStyle is equal.
+        if text.len() > MAX_TEXT_BYTES || style.supplemental_metrics.is_some() {
+            return estimate_text_width(text, &style);
+        }
+        let style_slot = (run.char_style_id as usize)
+            .wrapping_mul(crate::renderer::style_resolver::LANG_COUNT)
+            .wrapping_add(run.lang_index)
+            % STYLE_SLOTS;
+        let widths = match self.styles.entry(style_slot) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let current = entry.into_mut();
+                if current.style != style {
+                    current.style = style;
+                    current.widths.fill_with(|| None);
+                }
+                current
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(StyleRunWidths {
+                style,
+                widths: (0..TEXT_SLOTS).map(|_| None).collect(),
+            }),
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let slot = &mut widths.widths[hasher.finish() as usize % TEXT_SLOTS];
+        if let Some((cached_text, width)) = slot {
+            if cached_text.as_ref() == text {
+                return *width;
+            }
+        }
+        let width = estimate_text_width(text, &widths.style);
+        *slot = Some((text.into(), width));
+        width
+    }
+}
+
 pub(crate) fn estimate_composed_line_width_with_storage<S: crate::storage::Storage>(
     line: &ComposedLine,
     styles: &ResolvedStyleSet,
     storage: &S,
 ) -> Result<f64, S::Error> {
-    // Retain the original sum, stopping immediately at the first storage error.
+    // Audited imports use their original storage accounting on every run.
+    let mut cache = styles
+        .composed_run_widths
+        .as_deref()
+        .filter(|_| S::UNBOUNDED)
+        .map(|cache| cache.lock().unwrap_or_else(|error| error.into_inner()));
     let mut error = None;
     let width = line
         .runs
         .iter()
         .scan(&mut error, |error, run| {
             match run.try_text_style(styles, storage) {
-                Ok(ts) => Some(estimate_text_width(effective_text_for_metrics(run), &ts)),
+                Ok(ts) => {
+                    let text = effective_text_for_metrics(run);
+                    Some(match cache.as_deref_mut() {
+                        Some(widths) => widths.measure(run, text, ts),
+                        None => estimate_text_width(text, &ts),
+                    })
+                }
                 Err(e) => {
                     **error = Some(e);
                     None
@@ -409,5 +479,124 @@ pub(crate) fn estimate_composed_line_width_with_storage<S: crate::storage::Stora
     match error {
         Some(error) => Err(error),
         None => Ok(width),
+    }
+}
+
+#[cfg(test)]
+mod stored_run_width_tests {
+    use super::*;
+    use crate::renderer::supplemental_metrics::{
+        MetricBackend, MetricContext, SupplementalMetric, SupplementalMetricStore,
+    };
+
+    #[test]
+    fn same_run_slot_tracks_resolved_font_and_tab_geometry() {
+        let run = ComposedTextRun::default();
+        let base = TextStyle {
+            font_family: "HCR Batang".into(),
+            font_size: 20.0,
+            default_tab_width: 36.0,
+            ..Default::default()
+        };
+        let larger = TextStyle {
+            font_family: "Arial".into(),
+            font_size: 35.0,
+            ratio: 1.25,
+            ..base.clone()
+        };
+        let new_tab = TextStyle {
+            default_tab_width: 149.0,
+            ..base.clone()
+        };
+        let mut cache = ComposedRunWidths::default();
+        let text = "한 A\tW";
+        let ordinary = estimate_text_width(text, &base);
+        assert_ne!(ordinary, estimate_text_width(text, &larger));
+        assert_ne!(ordinary, estimate_text_width(text, &new_tab));
+        for style in [&base, &base, &larger, &new_tab, &base] {
+            assert_eq!(
+                cache.measure(&run, text, style.clone()),
+                estimate_text_width(text, style)
+            );
+        }
+    }
+
+    #[test]
+    fn independent_documents_resolve_the_same_run_against_their_own_styles() {
+        let styles = |size| ResolvedStyleSet {
+            char_styles: vec![crate::renderer::style_resolver::ResolvedCharStyle {
+                font_family: "HCR Batang".into(),
+                font_size: size,
+                ..Default::default()
+            }],
+            composed_run_widths: Some(Default::default()),
+            ..Default::default()
+        };
+        let first = styles(12.0);
+        let second = styles(33.0);
+        assert!(!std::sync::Arc::ptr_eq(
+            first.composed_run_widths.as_ref().unwrap(),
+            second.composed_run_widths.as_ref().unwrap(),
+        ));
+        let line = ComposedLine {
+            runs: vec![ComposedTextRun {
+                text: "ABC한글".into(),
+                ..Default::default()
+            }],
+            line_height: 0,
+            baseline_distance: 0,
+            segment_width: 0,
+            column_start: 0,
+            line_spacing: 0,
+            has_line_break: false,
+            char_start: 0,
+        };
+        let expected = |styles: &ResolvedStyleSet| {
+            let run = &line.runs[0];
+            estimate_text_width(&run.text, &run.text_style(styles))
+        };
+        assert_ne!(expected(&first), expected(&second));
+        for document in [&first, &second, &first, &second] {
+            assert_eq!(
+                estimate_composed_line_width(&line, document),
+                expected(document)
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_glyph_width_follows_snapshot_deactivation() {
+        let context = MetricContext {
+            document_generation: 1,
+            font_generation: 2,
+            backend: MetricBackend::Canvas2d,
+        };
+        let mut style = TextStyle {
+            font_family: "HCR Batang".into(),
+            font_size: 20.0,
+            ..Default::default()
+        };
+        let text = "😀";
+        let fallback = estimate_text_width(text, &style);
+        let measurement = SupplementalMetric::backend_measured(
+            &style,
+            text,
+            "20px test-provider".into(),
+            fallback + 11.0,
+        )
+        .unwrap();
+        let mut store = SupplementalMetricStore::new(context);
+        store.replace(context, vec![measurement]).unwrap();
+        store.bind_style(context, &mut style).unwrap();
+        let run = ComposedTextRun::default();
+        let mut cache = ComposedRunWidths::default();
+        let prepared = cache.measure(&run, text, style.clone());
+        assert_ne!(fallback, prepared);
+        assert_eq!(prepared, estimate_text_width(text, &style));
+        store.reset_context(MetricContext {
+            font_generation: 3,
+            ..context
+        });
+        assert_eq!(cache.measure(&run, text, style), fallback);
     }
 }
