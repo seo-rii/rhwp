@@ -232,6 +232,24 @@ impl CfbReader {
         self.read_stream_raw(&path)
     }
 
+    /// Identify an actual stream in its own CFB storage without loading a full picture.
+    pub(super) fn embedded_image_format(
+        &mut self,
+        path: &str,
+        compressed: bool,
+    ) -> Option<image::ImageFormat> {
+        let mut prefix = Vec::new();
+        let stream = self.compound.open_stream(path).ok()?;
+        stream
+            .take(if compressed { 4096 } else { 32 })
+            .read_to_end(&mut prefix)
+            .ok()?;
+        if compressed {
+            prefix = decompress_stream_prefix(&prefix, 32).ok()?;
+        }
+        image::guess_format(&prefix).ok()
+    }
+
     /// BinData 스트림을 `max_bytes` 바이트까지만 읽는다.
     pub fn read_bin_data_limited(
         &mut self,

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # 관계형 검사. 생산 프로세스 종료 후 별도 소비 프로세스에서 서식·표·셀 안 그림을 함께 붙여넣는다.
-# 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:34:55+09:00 (05cb1c6690166a41ada1def838ab6bb4258a8035).
+# 주석 갱신 2026-12-01T05:38:28+09:00. 직전 파일 변경 2026-12-01T03:33:42+09:00 (66d99747015257bbcfcba96dda52f04eb6e2cf51).
 # 공개 C ABI로 HWPX 조각을 생성하고 ZIP의 XML·이미지 바이트를 원본 선택과 대조한다.
 # 선택 밖 JPEG·텍스트 제외, 중첩 붙여넣기의 객체 ID, 실패 시 원본 보존과 한 번의 Undo를 검사한다.
+# 원래 JPEG가 있는 HWP에 혼합 조각을 붙이고 두 번 저장·재열기하여, 원본 그림 바이트와 신규 셀 안 PNG의 소유권·서식을 확인한다.
 # 근거는 bindings/README.md의 문서 사이의 클립보드 계약과 아래 produce/consume 실행 절차다.
 # 객체·파일 소유 및 구조 보존을 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 """Transfer an actual rich clipboard stream after the producing process exits."""
@@ -194,6 +195,48 @@ def produce(library, path):
         path.write_bytes(fragment)
 
 
+def resave_into_hwp(library, fragment):
+    def save_owned(doc):
+        pending = doc.call("prepareSave", format="hwp")
+        data = doc.worker.copy_buffer(pending)
+        assert data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")) and pending["report"]["count"] == 0
+        saved = command(doc.worker, "acknowledgeSave", documentId=doc.target["documentId"], token=pending["token"])
+        assert not saved["isDirty"]
+        return data
+
+    # Start with an actual binary HWP which already owns a different picture.
+    with NativeWorker(library) as worker:
+        source = Document(worker)
+        source.edit(source.binary("workerInsertPictureAt", JPEG, options={"placement": {"kind": "end"}}))
+        data = save_owned(source)
+    with NativeWorker(library) as worker:
+        destination = Document(worker, data)
+        destination.edit(destination.binary("workerPasteFragment", fragment))
+        data = save_owned(destination)
+
+    for reopen in range(2):
+        with NativeWorker(library) as worker:
+            doc = Document(worker, data)
+            snapshot = doc.saved()
+            labels, assets = rich_content(snapshot)
+            assert labels[0] == "선택😀" and labels[-1] == "끝🌱"
+            assert sorted(assets) == sorted([JPEG, PNG])
+            with ZipFile(io.BytesIO(snapshot)) as package:
+                section = ET.fromstring(package.read("Contents/section0.xml"))
+                body_picture, = section.findall("{*}p/{*}run/{*}pic")
+                image_id = body_picture.find(".//{*}img").get("binaryItemIDRef")
+                manifest = ET.fromstring(package.read("Contents/content.hpf"))
+                entry, = (item for item in manifest.findall(".//{*}item") if item.get("id") == image_id)
+                assert entry.get("media-type") == "image/jpeg" and package.read(entry.get("href")) == JPEG
+            nodes = doc.call("accessibility", request={})["snapshot"]["nodes"]
+            start, = (n["start"] for n in nodes if n["text"] == "셀 안쪽")
+            address = {k: start[k] for k in ("section", "paragraph", "cellPath")}
+            image = doc.call("exportPictureOriginal", address={**address, "control": 0})
+            assert worker.copy_buffer(image) == PNG
+            if reopen == 0:
+                data = save_owned(doc)
+
+
 def consume(library, path):
     fragment = path.read_bytes()
     with NativeWorker(library) as worker:
@@ -230,6 +273,8 @@ def consume(library, path):
         assert nested.find(".//{*}tc//{*}tbl") is not None and assets == [PNG]
         ids = [node.get("id") for node in nested.findall(".//{*}tbl")]
         assert len(ids) == 3 and len(ids) == len(set(ids)), ids
+
+    resave_into_hwp(library, fragment)
 
 
 if __name__ == "__main__":
