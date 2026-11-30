@@ -137,7 +137,8 @@ function Get-ChatDiagnostics {
     $window = $uia::FromHandle($editorHandle)
     $state = [ordered]@{}
     foreach ($id in @('LocalAgentChatProvider', 'LocalAgentChatInstruction', 'LocalAgentChatAutoApprove',
-        'LocalAgentChatSend', 'LocalAgentChatReset', 'LocalAgentChatStatus')) {
+        'LocalAgentChatSend', 'LocalAgentChatReset', 'LocalAgentChatStatus', 'LocalAgentComparisonStatus',
+        'LocalAgentCompareBefore', 'LocalAgentCompareAfter')) {
         $element = Find-ChatElement $window $id
         if (!$element) { $state[$id] = 'absent'; continue }
         $state[$id] = "enabled=$($element.Current.IsEnabled), offscreen=$($element.Current.IsOffscreen)"
@@ -147,6 +148,11 @@ function Get-ChatDiagnostics {
             $state.popup = $element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Current.ExpandCollapseState.ToString()
         }
         if ($id -eq 'LocalAgentChatStatus') { $state.status = $element.Current.Name }
+        if ($id -eq 'LocalAgentComparisonStatus') { $state.comparison = $element.Current.Name }
+        if ($id -in @('LocalAgentCompareBefore', 'LocalAgentCompareAfter')) {
+            $r = $element.Current.BoundingRectangle
+            $state[$id] = "$($element.Current.Name) $($r.Width)x$($r.Height), offscreen=$($element.Current.IsOffscreen)"
+        }
     }
     return $state
 }
@@ -200,8 +206,10 @@ try {
         param($w)
         $left = Find-ChatElement $w 'LocalAgentCompareBefore'
         $right = Find-ChatElement $w 'LocalAgentCompareAfter'
-        $left -and $right -and $left.Current.BoundingRectangle.Width -gt 0 -and
-            $right.Current.BoundingRectangle.Width -gt 0 -and
+        $left -and $right -and $left.Current.Name -ceq '원본 1쪽' -and $right.Current.Name -ceq '수정안 1쪽' -and
+            !$left.Current.IsOffscreen -and !$right.Current.IsOffscreen -and
+            $left.Current.BoundingRectangle.Width -gt 0 -and $left.Current.BoundingRectangle.Height -gt 0 -and
+            $right.Current.BoundingRectangle.Width -gt 0 -and $right.Current.BoundingRectangle.Height -gt 0 -and
             (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled
     }
     $proof.renderedComparison = @((Find-ChatElement $compared 'LocalAgentCompareBefore').Current.Name,
