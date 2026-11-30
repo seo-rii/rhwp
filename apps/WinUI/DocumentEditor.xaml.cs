@@ -340,6 +340,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshButtons();
         try
         {
+            await PersistAgentConversationAsync();
             PageInfo? result = await action(request.Token, progress);
             if (closing || request.IsCancellationRequested)
                 return false;
@@ -354,6 +355,7 @@ public sealed partial class DocumentEditor : UserControl
                 InvalidateSearchResults();
             }
 
+            if (!restoringWorkspaceTab) WorkspaceId = Guid.NewGuid();
             lastWorkspaceTab = null;
             workspaceSnapshotTarget = null;
             discardedOnClose = false;
@@ -376,6 +378,8 @@ public sealed partial class DocumentEditor : UserControl
             }
             if (bookkeeping is not null)
                 await bookkeeping;
+            SetAgentWorkspaceIdentity(WorkspaceId.ToString("N"));
+            await RestoreAgentConversationAsync();
             awaitingFirstPaint = progress is not null && ReferenceEquals(openingPaintProgress, progress);
             return true;
         }
@@ -592,6 +596,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal async Task FinishCloseAsync()
     {
+        await PersistAgentConversationAsync();
         closing = true;
         FinishOpeningProgress();
         currentWork?.Dispose();

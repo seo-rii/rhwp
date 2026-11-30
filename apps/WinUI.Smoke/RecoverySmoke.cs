@@ -18,7 +18,21 @@ internal static class RecoverySmoke
                 await source.BeginEditAsync(page.Target, new(start, start), token);
                 EditResult edit = await source.ReplaceAsync(page.Target, editedText, token);
                 NativeDocumentInfo beforeSnapshot = await source.GetDocumentInfoAsync(edit.Target, token);
-                DocumentSnapshot snapshot = await source.CaptureSnapshotAsync(edit.Target, token);
+                PreparedDocumentSave pendingSave = await source.PrepareSaveAsync(edit.Target, DocumentFormat.Hwpx, token);
+                DocumentSnapshot snapshot;
+                try
+                {
+                    snapshot = await source.CaptureSnapshotAsync(edit.Target, token);
+                    DocumentRecoverySnapshot independent = await source.ExportRecoverySnapshotAsync(edit.Target, DocumentFormat.Hwpx, token);
+                    Assert(independent.Target == edit.Target && independent.Report.Count == 0,
+                        "a read-only recovery export preserves the source target");
+                }
+                finally
+                {
+                    DocumentSaveStatus preserved = await source.CancelSaveAsync(pendingSave);
+                    Assert(preserved.Dirty && preserved.Revision == edit.Target.Revision,
+                        "history and recovery leave the already pending user save token valid");
+                }
                 NativeDocumentInfo afterSnapshot = await source.GetDocumentInfoAsync(edit.Target, token);
                 Assert(beforeSnapshot.Target == afterSnapshot.Target && beforeSnapshot.IsDirty == afterSnapshot.IsDirty,
                     "recording a version preserves the live revision and dirty state");

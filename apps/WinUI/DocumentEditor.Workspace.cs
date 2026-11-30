@@ -92,8 +92,7 @@ public sealed partial class DocumentEditor
             if (tab.Snapshot is { } snapshot)
             {
                 DocumentSnapshot bytes = await OwnerWindow.LoadWorkspaceSnapshotAsync(snapshot);
-                opened = await OpenSnapshotInEditorAsync(bytes, tab.Title);
-                if (opened) AdoptSaveLocation(page, tab.Location);
+                opened = await OpenSnapshotInEditorAsync(bytes, tab.Title, tab.Location);
             }
             else if (tab.Location is { } file)
             {
