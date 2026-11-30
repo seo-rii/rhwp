@@ -136,37 +136,86 @@ public static class RhwpExplorerPreviewProbe {
     interface IShellItemImageFactory { [PreserveSig] int GetImage(Size size,uint flags,out IntPtr bitmap); }
     [DllImport("gdi32")] static extern bool DeleteObject(IntPtr handle);
 
-    public sealed class ThumbnailProof {
-        public string Provider, Extension;
-        public Frame Extracted, ShellImage;
-    }
+    [ComImport, Guid("E357FCCD-A995-4576-B01F-234630154E96"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IThumbnailProvider { [PreserveSig] int GetThumbnail(uint edge,out IntPtr bitmap,out uint alpha); }
 
+    public sealed class ThumbnailProof {
+        public string Provider, Extension, RegisteredServer, CacheServer;
+        public Frame RegisteredProvider, Extracted, ShellImage;
+        public List<Operation> Operations=new List<Operation>();
+    }
+    public static ThumbnailProof LastThumbnail { get; private set; }
+
+    static void ThumbnailCheck(ThumbnailProof proof,string name,Func<int> call) {
+        var op=new Operation {Name=name,Status="running"};proof.Operations.Add(op);
+        try {
+            int hr=call();op.HResult=String.Format("0x{0:X8}",hr);
+            if(hr<0)throw new COMException(name+" failed ("+op.HResult+").",hr);
+            op.Status="passed";
+        } catch(Exception ex) {
+            op.Status="failed";op.HResult=String.Format("0x{0:X8}",ex.HResult);op.Exception=ex.ToString();throw;
+        }
+    }
+    static object ThumbnailActivate(ThumbnailProof proof,Guid clsid,Guid iid,string name) {
+        IntPtr raw=IntPtr.Zero;
+        try {
+            ThumbnailCheck(proof,name,delegate {return CoCreateInstance(ref clsid,IntPtr.Zero,1,ref iid,out raw);});
+            return Marshal.GetObjectForIUnknown(raw);
+        } finally {if(raw!=IntPtr.Zero)Marshal.Release(raw);}
+    }
+    static string RegisteredInprocServer(Guid clsid) {
+        using(var key=Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"CLSID\"+clsid.ToString("B")+@"\InprocServer32"))
+            return key==null ? null : key.GetValue("") as string;
+    }
     public static ThumbnailProof Thumbnail(string file) {
         const int edge=256;
         const uint forceExtraction=4, thumbnailOnly=8;
+        Guid providerClass=new Guid("6B75C145-6A40-41F3-9E0A-17FB3A2B25B5");
+        Guid cacheClass=new Guid("50EF4544-AC9F-4A8E-B21B-8A26180DB13F");
         var result=new ThumbnailProof {Extension=System.IO.Path.GetExtension(file),
-            Provider=AssociationString(file,16,"{E357FCCD-A995-4576-B01F-234630154E96}")};
-        if(!String.Equals(result.Provider,"{6B75C145-6A40-41F3-9E0A-17FB3A2B25B5}",StringComparison.OrdinalIgnoreCase))
+            Provider=AssociationString(file,16,"{E357FCCD-A995-4576-B01F-234630154E96}"),
+            RegisteredServer=RegisteredInprocServer(providerClass),CacheServer=RegisteredInprocServer(cacheClass)};
+        LastThumbnail=result;
+        if(!String.Equals(result.Provider,providerClass.ToString("B"),StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The selected file resolves to another thumbnail provider: "+result.Provider);
-        IShellItem item=null; ISharedBitmap shared=null; IThumbnailCache cache=null; IntPtr image=IntPtr.Zero;
+        IShellItem item=null; ISharedBitmap shared=null; IThumbnailCache cache=null; IThumbnailProvider provider=null;
+        IStream stream=null; IntPtr registeredImage=IntPtr.Zero,image=IntPtr.Zero;
         try {
             Guid iid=typeof(IShellItem).GUID;
-            Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(file,IntPtr.Zero,ref iid,out item));
-            cache=(IThumbnailCache)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("50EF4544-AC9F-4A8E-B21B-8A26180DB13F"),true));
-            uint flags; Guid id; IntPtr bits;
-            Marshal.ThrowExceptionForHR(cache.GetThumbnail(item,edge,forceExtraction,out shared,out flags,out id));
-            Marshal.ThrowExceptionForHR(shared.GetSharedBitmap(out bits));
-            using(var bitmap=Image.FromHbitmap(bits)) result.Extracted=Measure(bitmap,IntPtr.Zero,"IThumbnailCache forced extraction",false);
-            Marshal.ThrowExceptionForHR(((IShellItemImageFactory)item).GetImage(new Size(edge,edge),thumbnailOnly,out image));
-            using(var bitmap=Image.FromHbitmap(image)) result.ShellImage=Measure(bitmap,IntPtr.Zero,"IShellItemImageFactory thumbnail only",false);
-            if(!result.Extracted.ShowsPage || !result.ShellImage.ShowsPage)
+            ThumbnailCheck(result,"SHCreateItemFromParsingName",delegate {return SHCreateItemFromParsingName(file,IntPtr.Zero,ref iid,out item);});
+            provider=(IThumbnailProvider)ThumbnailActivate(result,providerClass,typeof(IThumbnailProvider).GUID,
+                "registered IThumbnailProvider CoCreateInstance CLSCTX_INPROC_SERVER");
+            ThumbnailCheck(result,"SHCreateStreamOnFileEx",delegate {return SHCreateStreamOnFileEx(file,0x20,0,false,IntPtr.Zero,out stream);});
+            ThumbnailCheck(result,"IInitializeWithStream.Initialize",delegate {return ((IInitializeWithStream)provider).Initialize(stream,0);});
+            uint alpha=0;
+            ThumbnailCheck(result,"registered IThumbnailProvider.GetThumbnail",delegate {return provider.GetThumbnail(edge,out registeredImage,out alpha);});
+            using(var bitmap=Image.FromHbitmap(registeredImage))
+                result.RegisteredProvider=Measure(bitmap,IntPtr.Zero,"registered IThumbnailProvider",false);
+            ThumbnailCheck(result,"IShellItemImageFactory.GetImage thumbnail only",delegate {
+                return ((IShellItemImageFactory)item).GetImage(new Size(edge,edge),thumbnailOnly,out image);
+            });
+            using(var bitmap=Image.FromHbitmap(image))
+                result.ShellImage=Measure(bitmap,IntPtr.Zero,"IShellItemImageFactory thumbnail only",false);
+            cache=(IThumbnailCache)ThumbnailActivate(result,cacheClass,typeof(IThumbnailCache).GUID,
+                "LocalThumbnailCache CoCreateInstance CLSCTX_INPROC_SERVER");
+            uint flags=0; Guid id=Guid.Empty; IntPtr bits=IntPtr.Zero;
+            ThumbnailCheck(result,"IThumbnailCache.GetThumbnail forced extraction",delegate {
+                return cache.GetThumbnail(item,edge,forceExtraction,out shared,out flags,out id);
+            });
+            ThumbnailCheck(result,"ISharedBitmap.GetSharedBitmap",delegate {return shared.GetSharedBitmap(out bits);});
+            using(var bitmap=Image.FromHbitmap(bits))
+                result.Extracted=Measure(bitmap,IntPtr.Zero,"IThumbnailCache forced extraction",false);
+            if(!result.RegisteredProvider.ShowsPage || !result.Extracted.ShowsPage || !result.ShellImage.ShowsPage)
                 throw new InvalidOperationException("Windows returned a thumbnail without document ink for "+result.Extension);
             return result;
         } finally {
-            if(image!=IntPtr.Zero) DeleteObject(image);
-            if(shared!=null) Marshal.FinalReleaseComObject(shared);
-            if(cache!=null) Marshal.FinalReleaseComObject(cache);
-            if(item!=null) Marshal.FinalReleaseComObject(item);
+            if(registeredImage!=IntPtr.Zero)DeleteObject(registeredImage);
+            if(image!=IntPtr.Zero)DeleteObject(image);
+            if(shared!=null)Marshal.FinalReleaseComObject(shared);
+            if(cache!=null)Marshal.FinalReleaseComObject(cache);
+            if(provider!=null)Marshal.FinalReleaseComObject(provider);
+            if(stream!=null)Marshal.FinalReleaseComObject(stream);
+            if(item!=null)Marshal.FinalReleaseComObject(item);
         }
     }
     public sealed class Frame {
