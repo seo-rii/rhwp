@@ -9,7 +9,7 @@ use crate::model::{
     control::Control,
     document::{Document, Section},
     identity::walk::{walk_ref, RefNode},
-    paragraph::Paragraph,
+    paragraph::{ColumnBreakType, Paragraph},
     shape::ShapeObject,
 };
 use crate::{DocumentCore, HwpError};
@@ -38,6 +38,22 @@ impl DocumentCore {
         Self::check_fragment_clone_size(paragraphs)?;
         for paragraph in paragraphs.iter_mut() {
             strip_structural_controls_for_text_clipboard(paragraph);
+            // A standalone HWPX puts secPr/colPr in the first paragraph. Its
+            // reader also records those controls in the section-break flags.
+            // The destination owns its section, while page/column breaks travel.
+            paragraph.raw_break_type &= !0x03;
+            if matches!(
+                paragraph.column_type,
+                ColumnBreakType::Section | ColumnBreakType::MultiColumn
+            ) {
+                paragraph.column_type = if paragraph.raw_break_type & 0x04 != 0 {
+                    ColumnBreakType::Page
+                } else if paragraph.raw_break_type & 0x08 != 0 {
+                    ColumnBreakType::Column
+                } else {
+                    ColumnBreakType::None
+                };
+            }
         }
         // Fields and connectors can refer outside a clipped range. Publishing them
         // would require checking ownership against the original, unclipped tree.
