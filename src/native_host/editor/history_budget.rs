@@ -96,9 +96,9 @@ impl BodyParagraphCheckpoint {
         )
         .unwrap_or(usize::MAX);
         let bytes = crate::model::owned_work::measure(
-            &(&value, &tail_line_segs, &raw_stream, &doc_properties),
+            &(&value, &tail_line_segs, &doc_properties),
             usize::MAX,
-            skipped,
+            skipped.saturating_add(raw_stream.as_ref().map_or(0, Vec::capacity)),
         )
         .unwrap_or(usize::MAX)
         .saturating_add(
