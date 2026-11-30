@@ -1146,14 +1146,17 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "workerWait":true,
         "replaceAllMatches":true,
         "accessibilityCellLayout":true,
-        "accessibilityPageSnapshots":true,"exportRecoverySnapshot":true,"documentSnapshots":true,
-        "maxDocumentSnapshots":4,"maxDocumentSnapshotBytes":134217728,
+        "accessibilityPageSnapshots":true,
         "worker":true,"maxWorkers":4,"hostRequests":true,"viewState":true,"accessibilitySnapshots":true,"threadAffine":true,"maxSessions":MAX_SESSIONS,"maxDocumentBytes":MAX_DOCUMENT_BYTES,
         "maxRequestBytes":MAX_REQUEST_BYTES,"maxBufferBytes":MAX_BUFFER_BYTES,
         "livePdfExport":cfg!(feature="native-skia"),
         "maxLivePdfPages":rhwp_core::native_host::runtime::MAX_LIVE_PDF_PAGES,
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
+        capabilities["exportRecoverySnapshot"] = true.into();
+        capabilities["documentSnapshots"] = true.into();
+        capabilities["maxDocumentSnapshots"] = 4.into();
+        capabilities["maxDocumentSnapshotBytes"] = 134_217_728.into();
         capabilities["insertBodyParagraphs"] = true.into();
         capabilities["agentPageAuthoring"] = true.into();
         capabilities["insertCellParagraphs"] = true.into();
