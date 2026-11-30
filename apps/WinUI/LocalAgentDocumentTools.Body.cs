@@ -146,7 +146,7 @@ internal static partial class LocalAgentDocumentTools
             if (!SameTextLeaf(target.Range.Anchor, target.Range.Focus)) throw new InvalidDataException("Offset requires a single paragraph.");
             uint offset = relative.GetUInt32();
             if (offset > target.Text.EnumerateRunes().Count()) throw new InvalidDataException("Offset exceeds the observed paragraph.");
-            var p = target.Range.Anchor with { ScalarOffset = checked(Math.Min(target.Range.Anchor.ScalarOffset, target.Range.Focus.ScalarOffset) + offset) };
+            var p = target.Range.Anchor with { ScalarOffset = checked(Math.Min(target.Range.Anchor.ScalarOffset, target.Range.Focus.ScalarOffset) + offset), InlineAffinity = 0 };
             range = new(p, p);
         }
         else if (context.Scope == "selection")

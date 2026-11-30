@@ -7,7 +7,7 @@ internal static partial class LocalAgentDocumentTools
     static partial void AddInsertionCommands(List<LocalAgentEditorCommand> commands)
     {
         commands.Add(new("edit:delete", "선택 영역 삭제",
-            CanRun: (_, range) => !SameTextLeaf(range.Anchor, range.Focus) || range.Anchor.ScalarOffset != range.Focus.ScalarOffset,
+            CanRun: (_, range) => !SameTextLeaf(range.Anchor, range.Focus) || range.Anchor.ScalarOffset != range.Focus.ScalarOffset || range.Anchor.InlineAffinity != range.Focus.InlineAffinity,
             Apply: (worker, page, _, range, token) => worker.WriteAgentTextAsync(page, range, "", token),
             Requires: "삭제할 텍스트 범위를 지정하세요."));
         commands.Add(new("insert:endnote", "미주 삽입", CanRun: (_, range) => CommandBodyCaret(range),

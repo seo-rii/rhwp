@@ -21,14 +21,17 @@ public sealed partial class DocumentEditor
         private readonly Queue<int> completedReads = [];
         private readonly Queue<Action> events = [];
         private readonly Action<LocalAgentEdit> showEdit;
+        private readonly string instruction;
+        private readonly Dictionary<int, string> toolNames = [];
         private bool posted, finished, writing;
         private string? notice;
 
-        internal ChatTurn(DocumentEditor editor, StackPanel thread, LocalAgentReview review)
+        internal ChatTurn(DocumentEditor editor, StackPanel thread, LocalAgentReview review, string instruction)
         {
             this.editor = editor;
             this.thread = thread;
             this.review = review;
+            this.instruction = instruction;
             showEdit = editor.AddChatChanges(edit => edit.ToolCall is { } call ? ToolRow(call) : thread, review);
             review.TextChanged += part => Post(() =>
             {
@@ -95,6 +98,7 @@ public sealed partial class DocumentEditor
             RenderText();
             UpdateActivity();
             editor.FollowChatEnd();
+            editor.ScheduleAgentConversationSave();
         }
 
         private static string ToolName(string name) => name switch
@@ -129,6 +133,7 @@ public sealed partial class DocumentEditor
         {
             if (started)
             {
+                if (toolNames.Count < 192) toolNames[call.Id] = call.Name;
                 transcript.StartTool();
                 writing = false;
                 active[call.Id] = call;
@@ -154,7 +159,16 @@ public sealed partial class DocumentEditor
             changedText.UnionWith(text.Keys);
             RenderText();
             UpdateActivity();
+            editor.ScheduleAgentConversationSave();
         }
+
+        internal LocalAgentArchivedTurn Capture() => new(instruction,
+            string.Concat(text.Keys.Select(span => span.Content.ToString())), notice,
+            review.Edits.Select(e => new LocalAgentArchivedEdit(e.Id, e.Location,
+                LocalAgentConversationStore.ArchiveText(e.Before), LocalAgentConversationStore.ArchiveText(e.After),
+                e.Status.ToString().ToLowerInvariant(), e.Failure)).ToArray(), toolNames.Values.ToArray());
+
+        internal bool Owns(UIElement item) => ReferenceEquals(thread, item);
 
         internal void UpdateActivity()
         {
