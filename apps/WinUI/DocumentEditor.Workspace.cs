@@ -86,8 +86,9 @@ public sealed partial class DocumentEditor
     private async Task RestoreWorkspaceTabAsync()
     {
         if (pendingWorkspaceTab is not { } tab || restoringWorkspaceTab || owner is null) return;
+        // Closing a sibling tab can save the workspace while this document is still opening.
+        // Keep its saved record (and therefore its snapshot file) until the handoff finishes.
         restoringWorkspaceTab = true;
-        pendingWorkspaceTab = null;
         try
         {
             await WaitForLoadedAsync();
@@ -120,6 +121,7 @@ public sealed partial class DocumentEditor
         }
         finally
         {
+            pendingWorkspaceTab = null;
             restoringWorkspaceTab = false;
             UpdateTitle();
         }

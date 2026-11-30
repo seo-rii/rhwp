@@ -18,6 +18,8 @@ $manifest=Join-Path $profilePath 'workspace\workspace.json'
 $sample=Join-Path ([IO.Path]::GetTempPath()) ('rhwp-restart-'+[Guid]::NewGuid().ToString('N')+[IO.Path]::GetExtension($Fixture))
 $label='복원 '+[Guid]::NewGuid().ToString('N').Substring(0,8)
 $marker=(Get-Random -Minimum 10000000 -Maximum 99999999).ToString()
+$copyMarker=(Get-Random -Minimum 100000000 -Maximum 999999999).ToString()
+$sourceName=[IO.Path]::GetFileName($sample)
 $app=$null
 $report=[ordered]@{status='failed';stage='open';executableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash}
 
@@ -86,6 +88,22 @@ function Visible-TabNames($window) {
         if (!$item.Current.IsOffscreen -and $item.Current.BoundingRectangle.Width -gt 0) { $item.Current.Name }
     }
 }
+function Test-HistoryTabPair($state) {
+    if (!$state -or @($state.Windows).Count -ne 1) { return $false }
+    $window=$state.Windows[0]
+    if ($window.Id -ne $state.ActiveWindow -or @($window.Tabs).Count -ne 2) { return $false }
+    $source,$copy=$window.Tabs
+    return $source.Id -and $copy.Id -and $source.Id -ne $copy.Id -and $window.ActiveTab -eq $copy.Id -and
+        $source.Title -ceq $sourceName -and [IO.Path]::GetFileName($source.Location.Path) -ceq $sourceName -and
+        $source.Dirty -and $source.Snapshot.ByteLength -gt 0 -and $copy.Dirty -and $copy.Snapshot.ByteLength -gt 0 -and
+        $null -eq $copy.Location -and $copy.Title.Contains($label)
+}
+function Test-VisibleDocument($window,[string]$title,[string]$text) {
+    if (!$app.MainWindowTitle.Contains($title)) { return $false }
+    $tab=@(Visible-TabNames $window | Where-Object { $_ -and $_.Contains($title) })
+    $ink=@(Read-VisibleParagraphs $window | Where-Object { $_ -and $_.Contains($text) })
+    return $tab.Count -gt 0 -and $ink.Count -gt 0
+}
 try {
     Copy-Item -LiteralPath $Fixture -Destination $sample
     $originalHash=(Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash
@@ -111,15 +129,21 @@ try {
     Activate-Control (Visible $history 'HistorySave')
     $null=Wait-RhwpState $app 'captured history revision available' { (Visible $history 'HistoryRestore').Current.IsEnabled }
     Activate-Control (Visible $history 'HistoryRestore')
+    # A narrow tab strip scrolls inactive headers out of view. The journal records every document.
     $null=Wait-RhwpState $app 'independently restored history tab' { param($w)
-        $report.historyTabs=@(Visible-TabNames $w)
-        $report.historyMarkerVisible=@(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count -gt 0
-        $report.historyTabs.Count -eq 2 -and $report.historyTabs[0].Contains([IO.Path]::GetFileName($sample)) -and
-            $report.historyTabs[1].Contains($label) -and $app.MainWindowTitle.Contains($label) -and $report.historyMarkerVisible
-    }
+        $state=Journal
+        $report.historyTabs=@($state.Windows | ForEach-Object { $_.Tabs | ForEach-Object { $_.Title } })
+        $report.visibleHeaders=@(Visible-TabNames $w)
+        $report.historyMarkerVisible=Test-VisibleDocument $w $label $marker
+        (Test-HistoryTabPair $state) -and $report.historyMarkerVisible
+    } 45
     Set-RhwpForeground $app
     Focus-Paragraph $marker
     Send-RhwpKeys $app @(0x23)
+    Send-RhwpDigits $app $copyMarker
+    $null=Wait-RhwpState $app 'independent edit in the history copy' { param($w)
+        Test-VisibleDocument $w $label $copyMarker
+    }
     Send-RhwpKeys $app @(0x25)
     $window=Wait-RhwpState $app 'zoom control' { param($w) Visible $w 'ZoomValue' }
     Activate-Control (Visible $window 'ZoomValue')
@@ -130,14 +154,13 @@ try {
     $report.stage='capture active tabs, caret and panel before interruption'
     $null=Wait-RhwpState $app 'published dirty workspace with active chat' { param($w)
         $state=Journal; $tab=Active-Tab $state
-        $tab -and @($state.Windows[0].Tabs).Count -eq 2 -and $tab.Dirty -and $tab.Title.Contains($label) -and
-            $tab.Snapshot.ByteLength -gt 0 -and $tab.View.Selection.Focus.ScalarOffset -gt 0 -and
+        (Test-HistoryTabPair $state) -and $state.Windows[0].Tabs[0].Snapshot.Sha256 -ne $tab.Snapshot.Sha256 -and
+            $tab.View.Selection.Focus.ScalarOffset -gt 0 -and
             [math]::Abs($tab.View.Zoom-1.25) -lt .001 -and $tab.View.ActivePanel -eq 'Chat' -and (Visible $w 'LocalAgentChat')
     } 45
     $before=Journal; $focus=(Active-Tab $before).View.Selection.Focus
     $tabIds=@($before.Windows[0].Tabs | ForEach-Object { $_.Id })
-    $names=@(Visible-TabNames ([System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)))
-    if ($names.Count -ne 2) { throw 'The two history/source tabs are not visible.' }
+    $names=@($before.Windows[0].Tabs | ForEach-Object { $_.Title })
     $published=(Get-Item -LiteralPath $manifest).LastWriteTimeUtc
     $app.Kill()
     if (!$app.WaitForExit(10000)) { throw 'The exact probe process did not exit.' }
@@ -145,16 +168,15 @@ try {
     $report.stage='restart without document arguments'
     $app=Start-RhwpProbe $exe
     $null=Wait-RhwpState $app 'visible restored tab, contents, zoom and chat' { param($w)
-        $restoredNames=@(Visible-TabNames $w)
-        $app.MainWindowTitle.Contains($label) -and $restoredNames.Count -eq 2 -and
-            $restoredNames[0] -ceq $names[0] -and $restoredNames[1] -ceq $names[1] -and
+        (Test-VisibleDocument $w $label $copyMarker) -and
             @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count -gt 0 -and
             (Visible $w 'ZoomValue').Current.Name -match '125' -and (Visible $w 'LocalAgentChat')
     } 45
     $null=Wait-RhwpState $app 'restored process published the same active selection' {
         if ((Get-Item -LiteralPath $manifest).LastWriteTimeUtc -le $published) { return $false }
         $after=Journal; $tab=Active-Tab $after; $position=$tab.View.Selection.Focus
-        $tab -and $after.ActiveWindow -eq $before.ActiveWindow -and $after.Windows[0].ActiveTab -eq $before.Windows[0].ActiveTab -and
+        (Test-HistoryTabPair $after) -and $after.ActiveWindow -eq $before.ActiveWindow -and
+            $after.Windows[0].Tabs[0].Title -ceq $names[0] -and $tab.Title -ceq $names[1] -and
             $after.Windows[0].Tabs[0].Id -eq $tabIds[0] -and $after.Windows[0].Tabs[1].Id -eq $tabIds[1] -and
             $position.Section -eq $focus.Section -and $position.Paragraph -eq $focus.Paragraph -and
             $position.ScalarOffset -eq $focus.ScalarOffset -and $position.InlineAffinity -eq $focus.InlineAffinity
@@ -169,11 +191,30 @@ try {
     }
     Activate-Control ($window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$byName))
     $null=Wait-RhwpState $app 'original unsaved tab retained' { param($w)
-        @(Visible-TabNames $w).Count -eq 1 -and $app.MainWindowTitle.Contains([IO.Path]::GetFileName($sample)) -and
-            @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count
+        $state=Journal
+        @($state.Windows).Count -eq 1 -and @($state.Windows[0].Tabs).Count -eq 1 -and
+            $state.Windows[0].ActiveTab -eq $tabIds[0] -and $state.Windows[0].Tabs[0].Id -eq $tabIds[0] -and
+            (Test-VisibleDocument $w $sourceName $marker) -and
+            @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($copyMarker) }).Count -eq 0
     }
+    $remaining=(Journal).Windows[0].Tabs[0]
+    $snapshotPath=Join-Path (Split-Path -Parent $manifest) $remaining.Snapshot.File
+    $sourceSnapshot=Get-Item -LiteralPath $snapshotPath
+    if ($sourceSnapshot.Length -ne $remaining.Snapshot.ByteLength -or
+        (Get-FileHash -LiteralPath $snapshotPath -Algorithm SHA256).Hash -ne $remaining.Snapshot.Sha256) {
+        throw 'The last source tab has no matching recovery bytes.'
+    }
+    $report.ctrlWRetainedOriginal=$true
+    $report.stage='restart the original tab after closing the history copy'
+    $app.Kill()
+    if (!$app.WaitForExit(10000)) { throw 'The second probe process did not exit.' }
+    $app.Dispose(); $app=Start-RhwpProbe $exe
+    $null=Wait-RhwpState $app 'original edit recovered from its surviving snapshot' { param($w)
+        (Test-VisibleDocument $w $sourceName $marker) -and
+            @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($copyMarker) }).Count -eq 0
+    } 45
     if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -ne $originalHash) { throw 'The sample file changed without a save.' }
-    $report.ctrlWRetainedOriginal=$true; $report.sourceFilePreserved=$true; $report.status='passed'; $report.stage='complete'
+    $report.sourceSnapshotReopened=$true; $report.sourceFilePreserved=$true; $report.status='passed'; $report.stage='complete'
 }
 catch { $report.error=$_.Exception.Message; throw }
 finally {
