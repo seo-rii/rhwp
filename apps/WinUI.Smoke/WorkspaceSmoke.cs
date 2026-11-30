@@ -17,9 +17,12 @@ internal static class WorkspaceSmoke
             var selected = new TextPosition(0, 1, 3, []);
             var view = new WorkspaceView(1.25, 4, 12, 108, new(selected, selected), ["Chat", "Properties"],
                 "Chat", "표 속성", new("table", 4, selected, null, 0, 0));
+            var cell1 = selected with { CellPath = [new CellPathEntry(0, 1, 0)] };
+            var cell3 = selected with { CellPath = [new CellPathEntry(0, 3, 0)] };
+            var cells = new WorkspaceCells(4, "Set", new(cell1, cell3), [1, 3]);
             WorkspaceTab tab = new(active, "미저장.hwpx", null, payload, true, view);
             WorkspaceState state = new(1, window, [new(window, -900, 10, 1200, 800, "maximized", active,
-                [tab, new(lazy, "빈 문서.hwpx", null, null, false, view with { Panels = [], ActivePanel = null })])]);
+                [tab, new(lazy, "빈 문서.hwpx", null, null, false, view with { Panels = [], ActivePanel = null, Object = null, Cells = cells })])]);
             string unrelated = Path.Combine(directory.FullName, "사용자.workspace-document");
             await File.WriteAllTextAsync(unrelated, "do not delete");
             await store.SaveAsync(state);
@@ -30,6 +33,17 @@ internal static class WorkspaceSmoke
             WorkspaceView back = restored.Windows[0].Tabs[0].View;
             Check(back.Zoom == 1.25 && back.Page == 4 && back.Top == 108 && back.Selection!.Focus.ScalarOffset == 3 &&
                 back.Panels.SequenceEqual(["Chat", "Properties"]) && back.ActivePanel == "Chat", "viewport, selection, panel state");
+            WorkspaceCells set = restored.Windows[0].Tabs[1].View.Cells!;
+            Check(set.Page == 4 && set.Phase == "Set" && set.Indices!.SequenceEqual([1u, 3u]) &&
+                set.Selection.Anchor.CellPath[^1].Cell == 1 && set.Selection.Focus.CellPath[^1].Cell == 3,
+                "noncontiguous cell selection round trip");
+            foreach (var invalid in new[] { cells with { Indices = [] }, cells with { Indices = [1, 1, 3] },
+                cells with { Indices = [1, 2] }, cells with { Phase = "WholeTable" }, cells with { Phase = "unknown" } })
+            {
+                var brokenView = view with { Object = null, Cells = invalid };
+                try { WorkspaceStore.Validate(state with { Windows = [state.Windows[0] with { Tabs = [tab with { View = brokenView }] }] }); throw new Exception("invalid cell selection accepted"); }
+                catch (InvalidDataException) { }
+            }
             Check((await store.LoadSnapshotAsync(restored.Windows[0].Tabs[0].Snapshot!)).Bytes.SequenceEqual(original), "unsaved payload");
             await RejectAsync(() => store.LoadSnapshotAsync(payload with { File = "../outside.workspace-document" }));
             await File.WriteAllBytesAsync(Path.Combine(directory.FullName, payload.File), new byte[original.Length]);

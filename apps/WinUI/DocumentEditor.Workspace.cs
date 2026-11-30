@@ -50,10 +50,13 @@ public sealed partial class DocumentEditor
         double top = PageScroll.VerticalOffset / ViewZoom;
         PagePlacement? placement = continuousPages?.AtOffset(top);
         uint index = placement?.Index ?? current.Page;
+        WorkspaceCells? cells = selectedTableCells is { } block && IsCurrentTablePage(block.Sheet)
+            ? new(block.Sheet.Page, block.Phase.ToString(), new(block.Selection.Anchor, block.Selection.Focus), ExplicitCells(block))
+            : null;
         var view = new WorkspaceView(ViewZoom, index, Math.Max(0, PageScroll.HorizontalOffset / ViewZoom),
             Math.Max(0, top - (placement?.Top ?? 0)), editorInfo?.Selection,
             openSidePanels.Select(panel => panel.ToString()).ToArray(), activeSidePanel?.ToString(),
-            propertyPresentation?.Title, CaptureWorkspaceObject());
+            propertyPresentation?.Title, cells is null ? CaptureWorkspaceObject() : null, cells);
         return lastWorkspaceTab = new(WorkspaceId, fileName ?? UntitledDocumentName, location, snapshot, dirty, view);
     }
 
@@ -140,20 +143,32 @@ public sealed partial class DocumentEditor
             }
             catch (NativeRequestException error) { Debug.WriteLine(error); }
         }
+        if (view.Cells is { } cells) await RestoreWorkspaceCellsAsync(current, cells);
+        else if (view.Object is { } selectedObject) await RestoreWorkspaceObjectAsync(current, selectedObject);
         if (placement is { } target)
         {
             double top = (target.Top + Math.Min(view.Top, target.Height)) * ViewZoom;
             double left = Math.Min(view.Left * ViewZoom, PageScroll.ScrollableWidth);
             PageScroll.ChangeView(left, Math.Min(top, PageScroll.ScrollableHeight), null, disableAnimation: true);
         }
-        if (view.Object is { } selectedObject)
-            await RestoreWorkspaceObjectAsync(current, selectedObject);
-        foreach (string panel in view.Panels)
-            if (panel == nameof(EditorSidePanel.Chat)) ShowEditorSidePanel(EditorSidePanel.Chat);
+        if (view.Panels.Contains(nameof(EditorSidePanel.Chat))) ShowLocalAgentChat(focusInstruction: false);
         if (view.PropertyTitle is { } title && view.Panels.Contains(nameof(EditorSidePanel.Properties)))
-            _ = RestoreWorkspacePropertiesAsync(title, view.ActivePanel);
+            _ = RestoreWorkspacePropertiesAsync(title, view.ActivePanel, current with { Page = index });
         if (view.ActivePanel == nameof(EditorSidePanel.Chat)) SelectEditorSidePanel(EditorSidePanel.Chat);
         QueueRender(priorityPage: index);
+    }
+
+    private async Task RestoreWorkspaceCellsAsync(PageInfo current, WorkspaceCells saved)
+    {
+        if (!Enum.TryParse<CellSelectionPhase>(saved.Phase, out var phase)) return;
+        try
+        {
+            var sheet = current with { Page = Math.Min(saved.Page, current.PageCount - 1) };
+            var cells = await worker.SelectTableCellsAsync(sheet, CancellationToken.None, anchor: saved.Selection.Anchor,
+                focus: saved.Selection.Focus, all: phase == CellSelectionPhase.WholeTable, cells: saved.Indices);
+            if (cells is not null) SetTableCellBlock(sheet, cells, phase);
+        }
+        catch (NativeRequestException error) { Debug.WriteLine(error); }
     }
 
     private async Task RestoreWorkspaceObjectAsync(PageInfo current, WorkspaceObject value)
@@ -180,27 +195,29 @@ public sealed partial class DocumentEditor
         catch (NativeRequestException error) { Debug.WriteLine(error); }
     }
 
-    private async Task RestoreWorkspacePropertiesAsync(string title, string? activePanel)
+    private string? workspaceBackgroundProperty;
+
+    private async Task RestoreWorkspacePropertiesAsync(string title, string? activePanel, PageInfo sheet)
     {
+        workspaceBackgroundProperty = activePanel == nameof(EditorSidePanel.Chat) ? title : null;
         try
         {
-            Task? form = null;
-            if ((title is "표 속성" or "표 크기") && selectedTable is { Context: var table })
-                form = ShowTableObjectDialogAsync(table, title == "표 크기");
-            else if (title == "그림 속성" && selectedPicture is { } image)
-                form = ShowPicturePropertiesAsync(image);
-            else if (title == "도형 속성" && selectedShape is { } shape)
-                form = ShowShapePropertiesAsync(shape);
-            if (form is null) return;
-            if (activePanel == nameof(EditorSidePanel.Chat))
+            await (title switch
             {
-                for (int attempt = 0; propertyPresentation is null && !form.IsCompleted && attempt < 100; attempt++)
-                    await Task.Delay(10);
-                if (propertyPresentation is not null && openSidePanels.Contains(EditorSidePanel.Chat))
-                    SelectEditorSidePanel(EditorSidePanel.Chat);
-            }
-            await form;
+                "표 속성" or "표 크기" when selectedTable is { Context: var table } => ShowTableObjectDialogAsync(table, title == "표 크기"),
+                "그림 속성" when selectedPicture is { } image => ShowPicturePropertiesAsync(image),
+                "도형 속성" when selectedShape is { } shape => ShowShapePropertiesAsync(shape),
+                "셀 속성" or "표 전체 속성" => ShowCellAppearanceAsync("cell", title.StartsWith("표 전체", StringComparison.Ordinal)),
+                "셀 테두리" or "표 전체 테두리" => ShowCellAppearanceAsync("borders", title.StartsWith("표 전체", StringComparison.Ordinal)),
+                "셀 배경" or "표 전체 배경" => ShowCellAppearanceAsync("fill", title.StartsWith("표 전체", StringComparison.Ordinal)),
+                "쪽 설정" => ShowPageSetupAsync(sheet),
+                "쪽 테두리/배경" => ShowPageBorderFillAsync(sheet),
+                "다단 설정" => ShowPageColumnsAsync(null, sheet),
+                "언어별 장평·자간" => ShowCharacterMetricsAsync(),
+                _ => Task.CompletedTask,
+            });
         }
         catch (Exception error) { Debug.WriteLine(error); }
+        finally { if (workspaceBackgroundProperty == title) workspaceBackgroundProperty = null; }
     }
 }

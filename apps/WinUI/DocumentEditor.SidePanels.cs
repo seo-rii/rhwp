@@ -20,7 +20,13 @@ public sealed partial class DocumentEditor
     private void ShowEditorSidePanel(EditorSidePanel panel)
     {
         openSidePanels.Add(panel);
-        SelectEditorSidePanel(panel);
+        if (panel == EditorSidePanel.Properties && activeSidePanel == EditorSidePanel.Chat &&
+            workspaceBackgroundProperty is { } background && propertyPresentation?.Title == background)
+        {
+            workspaceBackgroundProperty = null;
+            SelectEditorSidePanel(EditorSidePanel.Chat);
+        }
+        else SelectEditorSidePanel(panel);
     }
 
     private void CloseEditorSidePanel(EditorSidePanel panel)

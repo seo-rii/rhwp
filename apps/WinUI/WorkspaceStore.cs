@@ -5,8 +5,9 @@ namespace Rhwp.WinUI;
 
 internal sealed record WorkspaceSnapshot(string File, DocumentFormat Format, int ByteLength, string Sha256);
 internal sealed record WorkspaceObject(string Kind, uint Page, TextPosition? Table, NativePictureAddress? Drawing, double X, double Y);
+internal sealed record WorkspaceCells(uint Page, string Phase, TextSelection Selection, uint[]? Indices);
 internal sealed record WorkspaceView(double Zoom, uint Page, double Left, double Top, TextSelection? Selection,
-    string[] Panels, string? ActivePanel, string? PropertyTitle, WorkspaceObject? Object);
+    string[] Panels, string? ActivePanel, string? PropertyTitle, WorkspaceObject? Object, WorkspaceCells? Cells = null);
 internal sealed record WorkspaceTab(Guid Id, string Title, DocumentFileLocation? Location, WorkspaceSnapshot? Snapshot,
     bool Dirty, WorkspaceView View);
 internal sealed record WorkspaceWindow(Guid Id, int X, int Y, int Width, int Height, string Presentation,
@@ -144,6 +145,7 @@ internal sealed class WorkspaceStore : IDisposable
                     !double.IsFinite(view.Zoom) || view.Zoom is < 0.1 or > 8 ||
                     !double.IsFinite(view.Left) || !double.IsFinite(view.Top) || view.Left < 0 || view.Top < 0 ||
                     view.Selection is { } selection && (!ValidPosition(selection.Anchor) || !ValidPosition(selection.Focus)) ||
+                    view.Cells is { } cells && (view.Object is not null || !ValidCells(cells)) ||
                     tab.Location is { } location && (!Path.IsPathFullyQualified(location.Path) ||
                         location.Fingerprint is null || location.Fingerprint.ByteLength < 0))
                     throw new InvalidDataException("작업공간 탭 정보를 확인할 수 없습니다.");
@@ -163,7 +165,18 @@ internal sealed class WorkspaceStore : IDisposable
     }
 
     private static bool ValidPosition(TextPosition? position) =>
-        position is { CellPath: not null } && position.CellPath.Length <= 8;
+        position is { CellPath.Length: <= 8 } && Array.TrueForAll(position.CellPath, step => step is not null);
+
+    private static bool ValidCells(WorkspaceCells cells)
+    {
+        if (cells.Selection is not { } selected || !ValidPosition(selected.Anchor) || !ValidPosition(selected.Focus) ||
+            selected.Anchor.CellPath.Length == 0 || selected.Focus.CellPath.Length == 0) return false;
+        if (cells.Phase != "Set")
+            return cells.Phase is "Cell" or "Range" or "WholeTable" && cells.Indices is null;
+        return cells.Indices is { Length: > 0 and <= 16_384 } indices &&
+            indices.Distinct().Count() == indices.Length &&
+            indices.Contains(selected.Anchor.CellPath[^1].Cell) && indices.Contains(selected.Focus.CellPath[^1].Cell);
+    }
 
     private static bool IsSnapshotName(string value) =>
         value is not null && value.Length == 64 + SnapshotSuffix.Length && value.EndsWith(SnapshotSuffix, StringComparison.Ordinal) &&
