@@ -646,6 +646,7 @@ pub(super) fn can_rejoin_stored_word_tail(
     styles: &ResolvedStyleSet,
     dpi: f64,
     supported_inline_picture: bool,
+    refreshes_marker_metrics: bool,
 ) -> bool {
     match can_rejoin_stored_word_tail_with_storage(
         para,
@@ -653,6 +654,7 @@ pub(super) fn can_rejoin_stored_word_tail(
         styles,
         dpi,
         supported_inline_picture,
+        refreshes_marker_metrics,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -666,6 +668,7 @@ pub(crate) fn can_rejoin_stored_word_tail_with_storage<S: crate::storage::Storag
     styles: &ResolvedStyleSet,
     dpi: f64,
     supported_inline_picture: bool,
+    refreshes_marker_metrics: bool,
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
@@ -680,12 +683,22 @@ pub(crate) fn can_rejoin_stored_word_tail_with_storage<S: crate::storage::Storag
             chars.len(),
         );
         // 어절을 자른 경계인지는 앞줄 끝과 마지막 줄 첫 글자로 판단한다.
-        // 같은 줄 뒤의 다른 어절·문장부호는 이 경계의 소속을 바꾸지 않는다.
-        // 실제 줄 수 감소는 그 뒤 내용까지 포함한 동일 프레임 조판으로 확인한다.
         if start == 0
             || start >= chars.len()
             || !chars[start - 1].is_alphanumeric()
             || !chars[start].is_alphanumeric()
+        {
+            return Ok(false);
+        }
+        // 글자처럼 그림의 공백만 재측정할 때는 홀로 밀린 낱말 꼬리를 복원한다.
+        // 뒤에 다른 낱말까지 있는 정상 저장 줄을 다시 짤 근거는 되지 않는다.
+        if supported_inline_picture
+            && !refreshes_marker_metrics
+            && chars[start..]
+                .split(|ch| ch.is_whitespace())
+                .filter(|word| !word.is_empty())
+                .nth(1)
+                .is_some()
         {
             return Ok(false);
         }
