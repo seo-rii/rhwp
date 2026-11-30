@@ -11,16 +11,15 @@ namespace Rhwp.WinUI;
 public sealed partial class DocumentEditor
 {
     private sealed record EdgePoint(PageInfo Sheet, Point Location, double Scale);
-    private sealed class TablePress(EdgePoint start, PageClick click, Task<NativeTableResizeEdge?> lookup, double scale, Size threshold)
+    private sealed class TablePress(EdgePoint start, PageClick click, Task<NativeTableResizeEdge?> lookup,
+        Point origin, Size threshold)
     {
         public EdgePoint Start { get; } = start;
         public PageClick Click { get; } = click;
         public Task<NativeTableResizeEdge?> Lookup { get; } = lookup;
-        public double Scale { get; } = scale;
+        public Point Origin { get; } = origin;
         public Size Threshold { get; } = threshold;
         public Point? Moved { get; set; }
-        public bool MeasuringCell { get; set; }
-        public (double Units, int Direction)? OriginalSize { get; set; }
         public bool Drawing => Click.Shape is not null || Click.Picture is not null;
     }
 
@@ -48,7 +47,7 @@ public sealed partial class DocumentEditor
         uint dpi = (uint)Math.Round(96 * dpiScale);
         var threshold = new Size(Math.Max(1, GetSystemMetricsForDpi(DragWidthMetric, dpi)) / dpiScale,
             Math.Max(1, GetSystemMetricsForDpi(DragHeightMetric, dpi)) / dpiScale);
-        var press = new TablePress(at, click, lookup, ViewZoom, threshold);
+        var press = new TablePress(at, click, lookup, mouseDownPosition, threshold);
         tablePress = press;
         _ = ResolveTablePressAsync(press);
     }
@@ -74,15 +73,15 @@ public sealed partial class DocumentEditor
 
     private static int EdgeDelta(TablePress press, NativeTableResizeEdge edge, Point rootPoint)
     {
-        double travel = edge.Column ? rootPoint.X - press.Click.Origin.X : rootPoint.Y - press.Click.Origin.Y;
+        double travel = edge.Column ? rootPoint.X - press.Origin.X : rootPoint.Y - press.Origin.Y;
         return TableResizeMotion.Delta(travel, edge.Column ? press.Threshold.Width : press.Threshold.Height,
-            press.Scale, edge.MinDelta, edge.MaxDelta);
+            press.Start.Scale, edge.MinDelta, edge.MaxDelta);
     }
 
     private bool UpdateTableDrag(Point rootPoint)
     {
         if (tablePress is not { } press) return false;
-        if (press.Drawing || PinchOwnsViewport || ViewZoom != press.Scale || !IsCurrentTablePage(press.Start.Sheet))
+        if (press.Drawing || PinchOwnsViewport || ViewZoom != press.Start.Scale || !IsCurrentTablePage(press.Start.Sheet))
         {
             ClearTablePress();
             return false;
@@ -110,43 +109,11 @@ public sealed partial class DocumentEditor
         edgeGuide.X2 = (placement.Left + (edge.Column ? coordinate : edge.End)) * zoom;
         edgeGuide.Y1 = (placement.Top + (edge.Column ? edge.Start : coordinate)) * zoom;
         edgeGuide.Y2 = (placement.Top + (edge.Column ? edge.End : coordinate)) * zoom;
-        ShowTableResizeFeedback(press, edge, delta, canvas);
-        if (!press.MeasuringCell)
-        {
-            press.MeasuringCell = true;
-            _ = ReadResizeCellSizeAsync(press, edge);
-        }
+        ShowTableResizeFeedback(edge, delta, canvas);
         return true;
     }
 
-    private async Task ReadResizeCellSizeAsync(TablePress press, NativeTableResizeEdge edge)
-    {
-        try
-        {
-            var token = CancellationToken.None;
-            var cells = await worker.SelectTableCellsAsync(press.Start.Sheet, token, edge.Position, edge.Position);
-            if (!ReferenceEquals(tablePress, press) || cells is null) return;
-            var box = cells.Bounds.FirstOrDefault(b => edge.Column
-                ? b.Y <= press.Start.Location.Y && press.Start.Location.Y <= b.Y + b.Height
-                : b.X <= press.Start.Location.X && press.Start.Location.X <= b.X + b.Width);
-            if (box is null || !cellAppearanceAvailable) return;
-            var appearance = await worker.ReadCellAppearanceAsync(press.Start.Sheet.Target,
-                new(new(edge.Position, edge.Position), false), token);
-            if (!ReferenceEquals(tablePress, press) || !appearance.Values.TryGetProperty(edge.Column ? "width" : "height",
-                out var value) || !value.TryGetDouble(out double units)) return;
-            double start = edge.Column ? box.X : box.Y;
-            double extent = edge.Column ? box.Width : box.Height;
-            // Native starts a row resize at its painted height when text expanded the stored minimum.
-            double painted = Math.Round(extent * 75);
-            if (!edge.Column && painted > units + 1) units = painted;
-            int direction = Math.Abs(edge.Coordinate - start) < Math.Abs(edge.Coordinate - start - extent) ? -1 : 1;
-            press.OriginalSize = (units, direction);
-            if (press.Moved is Point last) UpdateTableDrag(last);
-        }
-        catch (Exception error) { Debug.WriteLine(error); } // The exact clamped delta remains visible.
-    }
-
-    private void ShowTableResizeFeedback(TablePress press, NativeTableResizeEdge edge, int delta, Point canvas)
+    private void ShowTableResizeFeedback(NativeTableResizeEdge edge, int delta, Point canvas)
     {
         if (edgeFeedback is null)
         {
@@ -160,8 +127,8 @@ public sealed partial class DocumentEditor
         var text = (TextBlock)edgeFeedback.Child;
         string axis = edge.Column ? "열 너비" : "행 높이";
         const double mmPerUnit = 25.4 / 7200;
-        string value = press.OriginalSize is { } size
-            ? $"{axis} {(size.Units + size.Direction * delta) * mmPerUnit:F1} mm"
+        string value = edge.CellExtent is uint original && edge.TrailingEdge is bool trailing
+            ? $"{axis} {((long)original + (trailing ? delta : -(long)delta)) * mmPerUnit:F1} mm"
             : $"{(edge.Column ? "세로 경계" : "가로 경계")} {delta * mmPerUnit:+0.0;-0.0;0.0} mm";
         if (text.Text != value) text.Text = value;
 
@@ -190,7 +157,7 @@ public sealed partial class DocumentEditor
                 await MovePointerSelectionAsync(sheet,location,extend:true);
                 return;
             }
-            if (!IsCurrentTablePage(press.Start.Sheet) || PinchOwnsViewport || ViewZoom != press.Scale) return;
+            if (!IsCurrentTablePage(press.Start.Sheet) || PinchOwnsViewport || ViewZoom != press.Start.Scale) return;
             // A release can route after the toolbar appeared or the page scrolled.
             // Require an actual held move and a nonzero final size on this axis.
             if (press.Moved is not Point moved || EdgeDelta(press, edge, moved) == 0) return;
