@@ -27,6 +27,7 @@ public sealed partial class DocumentEditor
 
     private void ResetContinuousPages()
     {
+        ClearPageHover();
         ClearChatPreview();
         continuousPages = null;
         firstPaintDocument = null;
@@ -122,6 +123,7 @@ public sealed partial class DocumentEditor
 
     private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
+        pendingPageHover = null;
         if (suspendedView is not null || HandleGestureZoom(args.IsIntermediate))
             return;
         if (!args.IsIntermediate && pendingKeyboardOffset is { } pending && CurrentViewportOffset.IsNear(pending))
@@ -132,6 +134,8 @@ public sealed partial class DocumentEditor
         scrollTop = top;
         PageInfo? previous = page;
         UpdateViewportPage();
+        if (!args.IsIntermediate && hoverViewportPoint is not null && dragPointer is null && pictureResizeDrag is null)
+            RefreshHoverAtViewportPoint();
         UpdateScrolledDragSelection();
         if (ReferenceEquals(page, previous) && selectedTable is not null)
             DrawTableObjectSelection();

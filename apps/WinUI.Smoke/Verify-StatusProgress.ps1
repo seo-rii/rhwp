@@ -205,7 +205,7 @@ function Test-PdfExport([int]$expectedPages) {
         else { Click-Control $group $app.Id }
         $window=Wait-RhwpState $app 'enabled full-document PDF command' {param($w)
             $item=Find-Visible $w 'ExportDocumentPdf'
-            $item -and $item.Current.IsEnabled -and $item.Current.Name -ceq '문서 전체 PDF…'
+            $item -and $item.Current.IsEnabled -and $item.Current.Name -ceq 'PDF…'
         } 15
         $item=Find-Visible $window 'ExportDocumentPdf'
         Invoke-PdfCommand $item
@@ -222,7 +222,7 @@ function Test-PdfExport([int]$expectedPages) {
                     [RhwpFileExportPicker]::IsWindowEnabled($hwnd) -and [RhwpFileExportPicker]::Owned($hwnd).Length -eq 0) {
                     # Retry only when the original enabled command is still in its open menu.
                     $still=Find-Visible ($ae::FromHandle($hwnd)) 'ExportDocumentPdf'
-                    if ($still -and $still.Current.IsEnabled -and $still.Current.Name -ceq '문서 전체 PDF…') {
+                    if ($still -and $still.Current.IsEnabled -and $still.Current.Name -ceq 'PDF…') {
                         $retry=$true
                         Invoke-PdfCommand $still
                     }
@@ -279,15 +279,37 @@ function Test-PdfExport([int]$expectedPages) {
         $receipt.hiddenAfterPickerCancel=$true
     }
 
+    function Answer-Overwrite([string]$buttonName) {
+        $window=Wait-RhwpState $app 'RHWP overwrite confirmation' {param($w) Find-Visible $w 'ConfirmExportOverwrite'} 15
+        $dialog=Find-Visible $window 'ConfirmExportOverwrite'
+        $button=$dialog.FindFirst($scope,[System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,$buttonName),
+            [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)))
+        if (!$button -or !$button.Current.IsEnabled) {throw "Overwrite decision is unavailable: $buttonName"}
+        $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+
     $receipt.pdfExports=@()
     foreach ($pdfFile in $pdfFiles) {
         Set-RhwpForeground $app $hwnd
+        $replace=$receipt.pdfExports.Count -eq 1
+        if ($replace) {
+            $sentinel='Original PDF destination'
+            [IO.File]::WriteAllText($pdfFile,$sentinel)
+            $picker=Open-PdfPicker
+            $null=Submit-PickerFileName $picker $pdfFile
+            Answer-Overwrite '취소'
+            $null=Wait-Status 'overwrite cancelled' {param($s) $s.status -ceq 'PDF 저장을 취소했습니다.' -and !$s.bar}
+            if ([IO.File]::ReadAllText($pdfFile) -cne $sentinel) {throw 'Cancelling replacement modified the original.'}
+            $receipt.overwriteCancelPreservedOriginal=$true
+        }
         $picker=Open-PdfPicker
         $run=[ordered]@{picker=[RhwpFileExportPicker]::Describe($picker.Handle); destination=[IO.Path]::GetFileName($pdfFile); status='started'}
         $receipt.pdfExports+=$run
         $receipt.saveDialog=$picker.Dialog.Current.Name
         $entered=Submit-PickerFileName $picker $pdfFile
         if ($entered -cne $pdfFile) { throw 'The native Save dialog confirmed a different filename.' }
+        if ($replace) { Answer-Overwrite '덮어쓰기'; $run.replacementConfirmed=$true }
         $receipt.pickerFileName=[IO.Path]::GetFileName($entered)
         $expected='PDF를 저장했습니다. '+[IO.Path]::GetFileName($pdfFile)
         $receipt.pdfStages=@()

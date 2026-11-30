@@ -12,7 +12,7 @@ internal sealed partial class NativeWorkerDispatcher
         {
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             bool Has(string name) => HasCapability(report.RootElement, name);
-            return (Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
+            return (PageAuthoring: Has("agentPageAuthoring"), Inspect: Has("agentDocumentInspection"), Leaf: Has("agentTextLeaf") && Has("workerTextSearch"),
                 BodyParagraphs: Has("insertBodyParagraphs"), CellParagraphs: Has("pasteCellParagraphRange"),
                 InsertCellParagraphs: Has("insertCellParagraphs"), NestedStyles: Has("nestedCellParagraphStyles"),
                 Styles: Has("agentParagraphStyles"),
@@ -22,7 +22,7 @@ internal sealed partial class NativeWorkerDispatcher
                 CellTables: Has("insertTableAtCell"), NestedGrid: Has("nestedTableGridEditing"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
-        context = context with { AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
+        context = context with { CanAuthorPages = features.PageAuthoring, AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
             CanInsertPictureAtCell = features.CellPictures, CanInsertTableAtCell = features.CellTables, CanEditNestedTableGrid = features.NestedGrid,
             CanDeleteTableObject = features.DeleteTable, CanDeleteNestedTableObject = features.DeleteTable && features.DeleteNestedTable,
             CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
@@ -47,7 +47,8 @@ internal sealed partial class NativeWorkerDispatcher
     {
         using var report = ReadSuccess(RhwpNative.SessionCapabilities());
         bool deleteTable = HasCapability(report.RootElement, "deleteTableAndPictureObjects");
-        return context with { CanWriteCellParagraphs = HasCapability(report.RootElement, "pasteCellParagraphRange"),
+        return context with { CanAuthorPages = HasCapability(report.RootElement, "agentPageAuthoring"),
+            CanWriteCellParagraphs = HasCapability(report.RootElement, "pasteCellParagraphRange"),
             CanInsertCellParagraphs = HasCapability(report.RootElement, "insertCellParagraphs"),
             CanDeleteTableObject = deleteTable, CanDeleteNestedTableObject = deleteTable && HasCapability(report.RootElement, "nestedTableObjectDeletion"),
             CanReadParagraphStyles = HasCapability(report.RootElement, "agentParagraphStyles"),

@@ -1,4 +1,4 @@
-# Real desktop pixels and mouse packets for the native table-edge acceptance probe.
+﻿# Real desktop pixels and mouse packets for the native table-edge acceptance probe.
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
 using System;
@@ -15,6 +15,7 @@ public static class TableEdgePointer {
     [DllImport("user32.dll", EntryPoint="LoadCursorW", ExactSpelling=true)] public static extern IntPtr SystemCursor(IntPtr instance, IntPtr id);
     [DllImport("user32.dll", SetLastError=true)] public static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int w, int h, int frame, IntPtr brush, uint flags);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
     [DllImport("user32.dll", SetLastError=true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
 
     public static CursorState State() {
@@ -59,11 +60,10 @@ function Get-CursorSignature([IntPtr]$cursor) {
     } finally { $sha.Dispose(); $stream.Dispose(); $graphics.Dispose(); $bitmap.Dispose() }
 }
 
-function Test-EdgeCursor($at,[bool]$column,$entry) {
-    $id=if ($column) {32644} else {32645}
+function Test-SystemCursor($at,[int]$id,$entry,[string]$field) {
     $expected=[TableEdgePointer]::SystemCursor([IntPtr]::Zero,[IntPtr]$id)
     $signature=Get-CursorSignature $expected
-    if (!$signature) { throw 'The desktop did not supply the expected system resize cursor.' }
+    if (!$signature) { throw 'The desktop did not supply the expected system cursor.' }
     $handles=@{}
     $deadline=[DateTime]::UtcNow.AddSeconds(2)
     [TableEdgePointer]::Move($at.x,$at.y)
@@ -73,7 +73,7 @@ function Test-EdgeCursor($at,[bool]$column,$entry) {
         $handle=$state.Cursor.ToInt64()
         if (!$handles.ContainsKey($handle)) { $handles[$handle]=Get-CursorSignature $state.Cursor }
         $same=$handle -ne 0 -and ($state.Cursor -eq $expected -or $handles[$handle] -ceq $signature)
-        $entry.cursor=[ordered]@{x=$state.Position.X;y=$state.Position.Y;flags=$state.Flags;handle=$handle;
+        $entry[$field]=[ordered]@{resource=$id;x=$state.Position.X;y=$state.Position.Y;flags=$state.Flags;handle=$handle;
             reference=$expected.ToInt64();image=$handles[$handle];referenceImage=$signature;matched=$same}
         if ($same -and ($state.Flags -band 1) -and $state.Position.X -eq $at.x -and $state.Position.Y -eq $at.y) { return $true }
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -160,11 +160,25 @@ function Read-GuideContrast($before,$during,[bool]$column) {
     return $strongest
 }
 
-function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry) {
+function Wait-PhysicalPointer([int]$x,[int]$y) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(1)
+    do {
+        $state=[TableEdgePointer]::State()
+        if ($state.Position.X -eq $x -and $state.Position.Y -eq $y) { return $state }
+        Start-Sleep -Milliseconds 15
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The physical pointer stopped at $($state.Position.X),$($state.Position.Y) instead of $x,$y."
+}
+
+function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry,$window,$app,[switch]$Cancel) {
     $endX=$at.x+$dx; $endY=$at.y+$dy
     if (-not [RhwpPhysicalProbeWindow]::CanHit($owner,$at.x,$at.y) -or -not [RhwpPhysicalProbeWindow]::CanHit($owner,$endX,$endY)) {
         throw 'The editor no longer owns the physical drag.'
     }
+    Assert-RhwpForeground $app
+    [TableEdgePointer]::Move($at.x,$at.y)
+    $start=Wait-PhysicalPointer $at.x $at.y
+    $entry.physicalStart=@($start.Position.X,$start.Position.Y)
     $before=Read-DesktopPatch ($endX-7) ($endY-7) 15 15
     try {
         [TableEdgePointer]::Button($true)
@@ -173,14 +187,34 @@ function Send-TableDrag($at,[int]$dx,[int]$dy,$owner,$entry) {
                 Start-Sleep -Milliseconds 35
                 [TableEdgePointer]::Move(($at.x+[int]($dx*$i/8)),($at.y+[int]($dy*$i/8)))
             }
-            $deadline=[DateTime]::UtcNow.AddSeconds(2)
+            $end=Wait-PhysicalPointer $endX $endY
+            $entry.physicalEnd=@($end.Position.X,$end.Position.Y)
+            $deadline=[DateTime]::UtcNow.AddSeconds(4)
+            $measurement=$null
             do {
+                $label=Find-RhwpId $window 'TableResizeMeasurement'
+                if ($label -and !$label.Current.IsOffscreen) {
+                    $measurement=$label.Current.Name
+                    $prefix=if ($dx -ne 0) {'열 너비'} else {'행 높이'}
+                    if ($measurement -match ('^'+$prefix+' ([0-9]+[.,][0-9]+) mm$')) {
+                        $entry.displayedMillimeters=[double]::Parse(($matches[1] -replace ',','.'),[Globalization.CultureInfo]::InvariantCulture)
+                        $entry.displayedMeasurement=$measurement
+                    }
+                }
                 $during=Read-DesktopPatch ($endX-7) ($endY-7) 15 15
                 try { $entry.guideSamples=Read-GuideContrast $before $during ($dx -ne 0) }
                 finally { $during.Dispose() }
-                if ($entry.guideSamples -ge 5) { break }
+                if ($entry.guideSamples -ge 5 -and $entry.displayedMeasurement) { break }
                 Start-Sleep -Milliseconds 50
             } while ([DateTime]::UtcNow -lt $deadline)
+            if (!$entry.displayedMeasurement) { throw "No live absolute size for the held table edge ($measurement)." }
+            if ($entry.guideSamples -lt 5) { throw 'No continuous guide at the released position.' }
+            if ($Cancel) {
+                Send-RhwpKeys $app @(0x1b)
+                $null=Wait-RhwpState $app 'Escape removed the held drag guide and measurement' {param($w)
+                    !(Find-RhwpId $w 'TableResizeMeasurement') -and !$w.Current.Name.Contains(' * ')
+                }
+            }
         } finally { [TableEdgePointer]::Button($false) }
     } finally { $before.Dispose() }
 }

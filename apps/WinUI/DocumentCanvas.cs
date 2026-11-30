@@ -7,21 +7,25 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentCanvas : Canvas
 {
-    private InputSystemCursor? columnResizeCursor;
-    private InputSystemCursor? rowResizeCursor;
-
-    private string? tableCursorAxis;
+    private readonly Dictionary<InputSystemCursorShape, InputSystemCursor> pageCursors = new();
+    private InputSystemCursorShape? currentCursor;
     private InputCursor? normalPageCursor;
 
-    internal void SetTableResizeCursor(string? axis)
+    internal static InputSystemCursorShape TableCursorShape(string axis) => axis == "column"
+        ? InputSystemCursorShape.SizeWestEast : InputSystemCursorShape.SizeNorthSouth;
+
+    internal void SetPageCursor(InputSystemCursorShape? shape)
     {
-        if (axis == tableCursorAxis) return;
-        if (tableCursorAxis is null) normalPageCursor ??= ProtectedCursor ?? InputSystemCursor.Create(InputSystemCursorShape.Arrow);
-        tableCursorAxis = axis;
-        if (axis is null) ProtectedCursor = normalPageCursor;
-        else ProtectedCursor = axis == "column"
-            ? columnResizeCursor ??= InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast)
-            : rowResizeCursor ??= InputSystemCursor.Create(InputSystemCursorShape.SizeNorthSouth);
+        if (shape == currentCursor) return;
+        normalPageCursor ??= ProtectedCursor ?? InputSystemCursor.Create(InputSystemCursorShape.Arrow);
+        if (shape is { } system)
+        {
+            if (!pageCursors.TryGetValue(system, out var cursor))
+                pageCursors[system] = cursor = InputSystemCursor.Create(system);
+            ProtectedCursor = cursor;
+        }
+        else ProtectedCursor = normalPageCursor;
+        currentCursor = shape;
     }
 
     internal DocumentAutomationSnapshot? AutomationDocument { get; private set; }

@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record NativeTableResizeEdge(TextPosition Position, string Axis, ushort Boundary,
-    double Coordinate, double Start, double End, int MinDelta, int MaxDelta)
+    double Coordinate, double Start, double End, int MinDelta, int MaxDelta,
+    uint? CellExtent = null, bool? TrailingEdge = null)
 {
     internal bool Column => Axis == "column";
 }

@@ -5,6 +5,14 @@ internal static class DrawingInteractionSmoke
 {
     internal static void Run()
     {
+        Assert(TableResizeMotion.Delta(0, 4, 1, -100, 200) == 0 &&
+            TableResizeMotion.Delta(3.99, 4, 1, -100, 200) == 0 &&
+            TableResizeMotion.Delta(-1, 4, 2, -100, 200) == 0, "click and pointer jitter preserve cell size");
+        Assert(TableResizeMotion.Delta(8, 4, 2, -900, 900) == 300 &&
+            TableResizeMotion.Delta(-8, 4, 0.5, -500, 900) == -500, "zoomed drag uses its constrained document delta");
+        Assert(TableResizeMotion.Delta(-20, 4, 1, 0, 900) == 0 &&
+            TableResizeMotion.Delta(20, 4, 1, -900, 0) == 0, "a minimum-size edge remains unchanged");
+
         var root = new NativeDrawingShapeAddress(1, 5, 3);
         var cell = new CellPathEntry(4, 2, 0);
         var nested = new NativeDrawingShapeAddress(1, 5, 3, [cell]);

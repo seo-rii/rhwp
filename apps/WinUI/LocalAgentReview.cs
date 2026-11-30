@@ -1,10 +1,15 @@
 namespace Rhwp.WinUI;
 
+internal sealed record LocalAgentToolCall(int Id, string Name);
+internal readonly record struct LocalAgentTextPart(string Message, int Block, string Text, bool Append);
+
 internal enum LocalAgentEditStatus { Pending, Applying, Applied, Rejected, Stale }
 
 internal sealed record LocalAgentEdit(int Id, LocalAgentContext Original, LocalAgentProposal Proposal)
 {
+    internal LocalAgentToolCall? ToolCall { get; init; }
     internal LocalAgentEditStatus Status { get; set; }
+    internal string? Failure { get; set; }
     internal LocalAgentPageTarget? Address => Original.TargetFor(Proposal.TargetId);
     internal string After => Proposal.Operation?.DisplayAfter(Proposal.Replacement) ?? (Proposal.Replacement.Length == 0 ? "(비우기)" : Proposal.Replacement);
     internal string Before => Proposal.Remote is { } remote ? remote.Text : Address is { } target ? Original.TextAt(target) : Original.Text;
@@ -26,7 +31,9 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     private const int MaxReplacementChars = 256 * 1024;
 
     internal event Action<LocalAgentEdit>? EditChanged;
-    internal event Action<string>? ToolCalled;
+    private int nextTool;
+    internal event Action<LocalAgentToolCall, bool>? ToolActivity;
+    internal event Action<LocalAgentTextPart>? TextChanged;
     internal volatile bool Discovered;
     internal LocalAgentContext Initial { get; } = initial;
     internal Func<LocalAgentReview, LocalAgentMcpTool, LocalAgentContext, System.Text.Json.JsonElement,
@@ -47,7 +54,15 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
         get { lock (gate) return edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying &&
             (e.Proposal.Remote is not null || e.Proposal.TargetId is LocalAgentContext.StartTarget or LocalAgentContext.EndTarget)); }
     }
-    internal void NotifyTool(string name) => ToolCalled?.Invoke(name);
+    internal LocalAgentToolCall StartTool(string name)
+    {
+        var call = new LocalAgentToolCall(Interlocked.Increment(ref nextTool), name);
+        ToolActivity?.Invoke(call, true);
+        return call;
+    }
+
+    internal void FinishTool(LocalAgentToolCall call) => ToolActivity?.Invoke(call, false);
+    internal void NotifyText(LocalAgentTextPart part) => TextChanged?.Invoke(part);
 
     internal (LocalAgentContext Context, string Digest) Read()
     {
@@ -60,7 +75,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
         }
     }
 
-    internal LocalAgentEdit Propose(LocalAgentProposal proposal)
+    internal LocalAgentEdit Propose(LocalAgentProposal proposal, LocalAgentToolCall? toolCall = null)
     {
         LocalAgentEdit entry;
         lock (gate)
@@ -69,7 +84,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
                 throw new InvalidOperationException("Read the current context and use an editable target and its digest.");
             if (edits.Count >= LocalAgentContext.MaxTargets || proposal.Replacement.Length > MaxReplacementChars - replacementBytes)
                 throw new InvalidOperationException("This turn has reached its edit limit. Start another turn.");
-            entry = new(edits.Count + 1, source, proposal);
+            entry = new(edits.Count + 1, source, proposal) { ToolCall = toolCall };
             if (!TryResolve(entry, current, out _) || edits.Any(e => e.Proposal.TargetId == proposal.TargetId &&
                 (e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying ||
                  e.Status == LocalAgentEditStatus.Rejected && e.Proposal.Replacement == proposal.Replacement)))
@@ -120,7 +135,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     {
         lock (gate)
         {
-            if (invalid || edit.Status != LocalAgentEditStatus.Pending || !edits.Contains(edit))
+            if (invalid || edit.Status != LocalAgentEditStatus.Pending || !edits.Exists(e => ReferenceEquals(e, edit)))
                 return false;
             edit.Status = LocalAgentEditStatus.Applying;
         }
@@ -133,7 +148,8 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
         LocalAgentEdit[] stale = [];
         lock (gate)
         {
-            if (edit.Status is not (LocalAgentEditStatus.Applying or LocalAgentEditStatus.Pending))
+            if (!edits.Exists(e => ReferenceEquals(e, edit)) ||
+                edit.Status is not (LocalAgentEditStatus.Applying or LocalAgentEditStatus.Pending))
                 return;
             edit.Status = status;
             if (updated is not null)

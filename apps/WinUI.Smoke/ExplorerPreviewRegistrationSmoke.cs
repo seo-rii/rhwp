@@ -36,8 +36,12 @@ internal static class ExplorerPreviewRegistrationSmoke
     }
 
     private static IReadOnlyList<PreviewAssociation> Resolved(Func<string, bool> ours) =>
-        ExplorerPreviewRegistration.Extensions.Select(ext =>
-            new PreviewAssociation(ext, ours(ext) ? ExplorerPreviewRegistration.ClassId : null, null, null, false)).ToArray();
+        WithThumbnails(ExplorerPreviewRegistration.Extensions.Select(ext =>
+            new PreviewAssociation(ext, ours(ext) ? ExplorerPreviewRegistration.ClassId : null, null, null, false)));
+
+    private static IReadOnlyList<PreviewAssociation> WithThumbnails(IEnumerable<PreviewAssociation> previews) =>
+        previews.Concat(ExplorerPreviewRegistration.Extensions.Select(ext =>
+            new PreviewAssociation(ext, ExplorerPreviewRegistration.ThumbnailClassId, null, null, false, true))).ToArray();
 
     internal static void Run()
     {
@@ -57,6 +61,9 @@ internal static class ExplorerPreviewRegistrationSmoke
             registry.Write(progId, otherProgram);
             registry.Write(userChoice, otherProgram);
             registry.Write(hwp, otherProvider);
+            var thumb = ExplorerPreviewRegistration.Association(".hwp", true);
+            var thumbnailOwner = new PreviewValue("Previous.Thumbnail");
+            registry.Write(thumb, thumbnailOwner);
 
             var state = ExplorerPreviewRegistration.Inspect(registry, root,
                 _ => throw new Exception("default-off hashed a DLL"), () => throw new Exception("default-off queried Shell"));
@@ -65,7 +72,15 @@ internal static class ExplorerPreviewRegistrationSmoke
             string server = first.Install(root);
             Check(ExplorerPreviewPayload.IsManagedPath(root, server) && first.IsCurrent(root, server), "hashed native copy");
             ExplorerPreviewRegistration.Configure(registry, root, server);
+            var legacy = JsonNode.Parse(registry.Read(ExplorerPreviewRegistration.ReceiptSlot)!.Text!)!.AsObject();
+            legacy["Version"] = 2;
+            registry.Write(ExplorerPreviewRegistration.ReceiptSlot, new(legacy.ToJsonString()));
+            registry.Write(thumb, thumbnailOwner);
+            Check(ExplorerPreviewRegistration.NeedsThumbnailUpgrade(registry, root), "prior preview opt-in is eligible for migration");
             ExplorerPreviewRegistration.Configure(registry, root, server);
+            Check(!ExplorerPreviewRegistration.NeedsThumbnailUpgrade(registry, root) &&
+                registry.Read(thumb)?.Text == ExplorerPreviewRegistration.ThumbnailClassId &&
+                registry.Read(ExplorerPreviewRegistration.ThumbnailServer)?.Text == server, "first-page thumbnail installed beside preview");
             state = ExplorerPreviewRegistration.Inspect(registry, root, path => first.IsCurrent(root, path), () => Resolved(_ => true));
             Check(state.Registered && !state.NeedsRepair &&
                 registry.Read(hwp)?.Text == ExplorerPreviewRegistration.ClassId && registry.Read(hwpx)?.Text == ExplorerPreviewRegistration.ClassId,
@@ -101,7 +116,7 @@ internal static class ExplorerPreviewRegistrationSmoke
             var laterProvider = new PreviewValue("{2A01F047-AD92-46EA-A69D-1FB52575EAF9}");
             registry.Write(hwpx, laterProvider);
             ExplorerPreviewRegistration.Configure(registry, root, null);
-            Check(registry.Read(hwp) == otherProvider && registry.Read(hwpx) == laterProvider &&
+            Check(registry.Read(thumb) == thumbnailOwner && registry.Read(hwp) == otherProvider && registry.Read(hwpx) == laterProvider &&
                 registry.Read(progId) == otherProgram && registry.Read(userChoice) == otherProgram,
                 "original provider restored with its type, later choice and default program preserved");
             Check(registry.Read(ExplorerPreviewRegistration.Server) is null &&
@@ -159,7 +174,7 @@ internal static class ExplorerPreviewRegistrationSmoke
         ExplorerPreviewRegistration.ConfigureEffective(registry, Shared(true));
         ExplorerPreviewRegistration.ConfigureEffective(registry, Shared(true));
         Check(registry.Read(prog)?.Text == ours && registry.Read(sfa) is null, "one shared HWP/HWPX ProgID, v1 receipt and idempotent repair");
-        var state = ExplorerPreviewRegistration.Inspect(registry, root, _ => true, () => Shared(true));
+        var state = ExplorerPreviewRegistration.Inspect(registry, root, _ => true, () => WithThumbnails(Shared(true)));
         Check(state.Registered && !state.NeedsRepair, "the actual file resolves the dedicated ProgID");
         registry.Write(prog, new(later));
         ExplorerPreviewRegistration.ConfigureEffective(registry, Shared(true));
@@ -170,7 +185,7 @@ internal static class ExplorerPreviewRegistrationSmoke
         ExplorerPreviewRegistration.Configure(registry, root, server);
         ExplorerPreviewRegistration.ConfigureEffective(registry, Shared(true));
         ExplorerPreviewRegistration.ConfigureEffective(registry, Shared(false)); // A third file type now uses the same class.
-        state = ExplorerPreviewRegistration.Inspect(registry, root, _ => true, () => Shared(false));
+        state = ExplorerPreviewRegistration.Inspect(registry, root, _ => true, () => WithThumbnails(Shared(false)));
         Check(registry.Read(prog) == old && state.Registered && !state.NeedsRepair && state.Description.Contains("공유"),
             "a shared non-HWP class is restored, with an actionable limit instead of endless repair");
         ExplorerPreviewRegistration.Configure(registry, root, null);
@@ -198,7 +213,7 @@ internal static class ExplorerPreviewRegistrationSmoke
             ExplorerPreviewRegistration.Configure(mixed, root, server);
             var queries = new PreviewAssociation[] { new(".hwp", original, broad, original, true), new(".hwpx", ours, null, null, false) };
             ExplorerPreviewRegistration.ConfigureEffective(mixed, queries);
-            state = ExplorerPreviewRegistration.Inspect(mixed, root, _ => true, () => queries);
+            state = ExplorerPreviewRegistration.Inspect(mixed, root, _ => true, () => WithThumbnails(queries));
             Check(mixed.Read(ExplorerPreviewRegistration.Association(broad)) is null && state.Description.Contains("전용"), "protected class " + broad);
             ExplorerPreviewRegistration.Configure(mixed, root, null);
         }

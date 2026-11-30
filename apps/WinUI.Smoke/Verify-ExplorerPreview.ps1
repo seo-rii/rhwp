@@ -506,6 +506,14 @@ try {
             $report.comCaptureMode=[RhwpExplorerPreviewProbe]::CaptureMode
         }
     }
+    Invoke-PreviewCheck 'Details pane thumbnails through the Windows Shell' {
+        $binary=[RhwpExplorerPreviewProbe]::Thumbnail($files['.hwp'])
+        $xml=[RhwpExplorerPreviewProbe]::Thumbnail($files['.hwpx'])
+        $report.thumbnails=@($binary,$xml)
+        if ($binary.Extracted.Signature -ceq $xml.Extracted.Signature -or $binary.ShellImage.Signature -ceq $xml.ShellImage.Signature) {
+            throw 'HWP and HWPX Shell thumbnails displayed the same pixels for two different first pages.'
+        }
+    }
     Invoke-PreviewCheck 'interactive Explorer folder' {$report.explorer=Try-Explorer}
     $folderCheck=$report.previewChecks[$report.previewChecks.Count-1]
     if ($folderCheck.status -eq 'completed' -and !$report.explorer.previewPixelsObserved) {

@@ -96,6 +96,7 @@ try {
     if ($state.Current.CanMaximize) { $state.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized) }
     Set-RhwpForeground $app
     if ($Scenario -in @('All','Color')) {
+        . (Join-Path $PSScriptRoot 'TableEdgePointer.ps1')
         $report.stage='selected range'
         $w=Wait-Control 'DocumentCanvas'
         $paragraph=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object { $_.Current.Name -ceq $sample } | Select-Object -First 1
@@ -104,6 +105,24 @@ try {
         Send-RhwpKeys $app @(0x23)
         1..4 | ForEach-Object { Send-RhwpKeys $app @(0x25) }
         1..5 | ForEach-Object { Send-RhwpKeys $app @(0x10,0x25) }
+        # Right-click the selected "Hello" and copy through the real menu,
+        # then open it from the keyboard with the pointer outside the canvas.
+        $bounds=$paragraph.Current.BoundingRectangle
+        $pointer=[ordered]@{x=[int]($bounds.Left+$bounds.Width/2);y=[int]($bounds.Top+$bounds.Height/2)}
+        if (!(Test-SystemCursor $pointer 32513 $report 'bodyCursor')) { throw 'The editable paragraph did not show an I-beam.' }
+        foreach ($trigger in @('mouse','keyboard')) {
+            Set-Clipboard -Value ('rhwp-context-'+[guid]::NewGuid().ToString('N'))
+            if ($trigger -eq 'mouse') { [RhwpAcceptanceInput]::RightClick($pointer.x,$pointer.y,$app.Id) }
+            else {
+                $outside=(Control $w 'FormattingTextColor').Current.BoundingRectangle
+                [TableEdgePointer]::Move([int]($outside.Left+$outside.Width/2),[int]($outside.Top+$outside.Height/2))
+                Send-RhwpKeys $app @(0x10,0x79)
+            }
+            $w=Wait-Control 'ContextCopy'
+            Invoke-Control $w 'ContextCopy'
+            $null=Wait-RhwpState $app 'original selection reached the Windows clipboard' {param($x) (Get-Clipboard -Raw) -ceq 'Hello' }
+            $report[($trigger+'ContextCopy')]=(Get-Clipboard -Raw)
+        }
         $w=Wait-Control 'FormattingTextColor'
         Invoke-Control $w 'FormattingTextColor'
         $w=Wait-Control 'TextColorSwatchC00000'
@@ -145,6 +164,29 @@ try {
         Send-RhwpDigits $app '7'
         $null=Wait-RhwpState $app 'typed after setting its color' {param($x) @(Read-RhwpParagraphs $x) -ccontains ($sample+'7')}
         Save-And-Read '7' '#184A8D'
+        Send-RhwpKeys $app @(0x23)
+        Send-RhwpKeys $app @(0x10,0x25)
+        $w=Wait-Control 'DocumentCanvas'
+        $fresh=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
+            $_.Current.Name -ceq ($sample+'7') } | Select-Object -First 1
+        $r=$fresh.Current.BoundingRectangle
+        [RhwpAcceptanceInput]::RightClick([int]($r.Left+1),[int]($r.Top+$r.Height/2),$app.Id)
+        $w=Wait-Control 'ContextCopy'
+        if ((Control $w 'ContextCopy').Current.IsEnabled) { throw 'Right-clicking outside the selected digit did not move the caret.' }
+        $report.outsideRightClickCollapsed=$true
+        Send-RhwpKeys $app @(0x1b)
+        $null=Wait-RhwpState $app 'outside context menu closed' {param($x) !(Control $x 'ContextCopy')}
+        Send-RhwpKeys $app @(0x23)
+        # The new paragraph contains no glyph. Its transparent input host is anchored to the real caret.
+        Send-RhwpKeys $app @(0x0D)
+        $w=Wait-RhwpState $app 'new blank paragraph' { param($x) $x.Current.Name.Contains('*') -and (Test-RhwpFocus $app 'DirectEditorInput') }
+        $blank=(Find-RhwpId $w 'DirectEditorInput').Current.BoundingRectangle
+        if ($blank.IsEmpty -or !(Test-SystemCursor @{x=[int]($blank.Left+3);y=[int]($blank.Top+$blank.Height/2)} 32513 $report 'blankLineCursor')) {
+            throw 'The blank editable line did not show the system I-beam.'
+        }
+        Send-RhwpKeys $app @(0x11,0x5a)
+        $null=Wait-RhwpState $app 'blank paragraph undone' {param($x) @(Read-RhwpParagraphs $x) -ccontains ($sample+'7')}
+
         $report.caret=(Read-Runs)
     }
     if ($Scenario -in @('All','Toolbar')) {

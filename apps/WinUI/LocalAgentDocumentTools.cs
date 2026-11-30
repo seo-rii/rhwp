@@ -35,6 +35,7 @@ internal static partial class LocalAgentDocumentTools
     {
         var tools = new List<LocalAgentMcpTool>();
         AddBodyTools(tools);
+        AddPageAuthoringTools(tools);
         AddReadTools(tools);
         AddFormattingTools(tools);
         AddTableTools(tools);

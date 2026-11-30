@@ -170,6 +170,10 @@ fn read_stream(cookie: u32, job: &Job) -> Result<Vec<u8>> {
         return Err(E_FAIL.into());
     }
     let stream = unsafe { IStream::from_raw(raw) };
+    read_document(stream, job)
+}
+
+pub(super) fn read_document(stream: IStream, job: &Job) -> Result<Vec<u8>> {
     if job.cancelled() {
         return Err(E_ABORT.into());
     }

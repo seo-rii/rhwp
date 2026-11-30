@@ -231,6 +231,34 @@ internal static partial class LocalAgentSmoke
                 }
                 Assert((await Capture()).Text == fallback.Text, "older libraries reject unsupported named styles before approval");
             }
+            if (global.CanAuthorPages)
+            {
+                page = await worker.NewAsync(token, discardChanges: true);
+                await Write("insert_paragraphs", new { position = "end", paragraphs = new[] { "원본 양식" } });
+                await Write("insert_table", new { position = "end", columns = 2, cells = new[] { "학교", "성명", "", "" } });
+                var observed = await Capture();
+                var source = await worker.AgentInspectAsync(page.Target, new { kind = "tableStructure", table = 1, from = 0 }, token);
+                object[] blocks = [new { kind = "paragraph", text = "새 양식" }, new { kind = "cloneTable", table = 1, changes = new[] { new { row = 1, column = 1, text = "학년" } } }, new { kind = "paragraph", text = "서명" }];
+                var reject = await Propose(observed, "append_page", new { expectedSha256 = observed.ComputeHash(), blocks });
+                reject.Review.Finish(reject.Entry, LocalAgentEditStatus.Rejected);
+                Assert((await worker.GetDocumentInfoAsync(page.Target, token)).PageCount == 1, "rejecting the appended page preserves the original");
+                await MustRefuse(observed, "append_page", new { expectedSha256 = observed.ComputeHash(), blocks = new[] { new { kind = "cloneTable", table = 1, changes = new[] { new { row = 99, column = 1, text = "범위 밖" } } } } });
+                await Write("append_page", new { blocks });
+                var editInfo = await worker.GetDocumentInfoAsync(page.Target, token);
+                var copy = await worker.AgentInspectAsync(page.Target, new { kind = "tableStructure", table = 2, from = 0 }, token);
+                Assert(editInfo.PageCount == 2 && copy.GetProperty("cells")[0].GetProperty("firstParagraphText").GetString() == "학년" &&
+                    JsonElement.DeepEquals(source, await worker.AgentInspectAsync(page.Target, new { kind = "tableStructure", table = 1, from = 0 }, token)), "appending a page copies editable cells and preserves the original grid");
+                var markup = await SavedSection();
+                Assert(markup.Root!.Elements(paragraphName).Any(p => (string?)p.Attribute("pageBreak") == "1" && TextOf(p) == "새 양식"), "HWPX stores an explicit page break at the first new paragraph");
+                var saved = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, token);
+                await File.WriteAllBytesAsync(temp, saved.Bytes, token);
+                await worker.CancelSaveAsync(saved);
+                var undo = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = undo.Target };
+                Assert((await worker.GetDocumentInfoAsync(page.Target, token)).PageCount == 1 && (await SavedSection()).Descendants(hp + "tbl").Count() == 1, "one undo removes the entire appended page");
+                page = await worker.OpenAsync(temp, token, discardChanges: true);
+                Assert(page.PageCount == 2 && JsonElement.DeepEquals(copy, await worker.AgentInspectAsync(page.Target, new { kind = "tableStructure", table = 2, from = 0 }, token)), "reopening restores the editable grid on page two");
+            }
             Console.WriteLine($"Native MCP blank typing, Unicode offsets, split/multiline paragraphs, rejection, stale protection and HWPX reopen passed (explicit paste={explicitPaste}, boundaries={global.LastBody is not null}, delete={global.CanDeleteBodyParagraph}, documentMatch={global.CanSearchDocumentLeaf}, cellParagraphs={global.CanWriteCellParagraphs}, bodyInsertion={global.CanInsertBodyParagraphs}, cellInsertion={global.CanInsertCellParagraphs}, nestedStyles={global.NestedCellParagraphStyles}).");
         }
         finally { File.Delete(temp); }

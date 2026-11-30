@@ -152,7 +152,7 @@ pub(in crate::native_host) fn addressed_text<'a>(
     Ok((range, &paragraph.text))
 }
 
-fn populate_table(
+pub(super) fn populate_table(
     core: &mut crate::DocumentCore,
     first: NativeTextPosition,
     cells: &[String],

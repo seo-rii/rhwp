@@ -58,7 +58,7 @@ public sealed partial class DocumentEditor
         try
         {
             CancellationToken token = operation.Token;
-            string? destination = await PickExportPathAsync(suggestedName, label, extension);
+            ExportDestination? destination = await PickExportPathAsync(suggestedName, label, extension, token);
             token.ThrowIfCancellationRequested();
             if (destination is null)
             {
@@ -73,17 +73,12 @@ public sealed partial class DocumentEditor
                 throw new InvalidOperationException("내보낼 문서가 바뀌었습니다.");
 
             progress.SetStage($"{label} 저장");
-            DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination, bytes,
-                expectedDestination: null, cancellationToken: token);
-            StatusText.Text = "문서를 내보냈습니다. " + Path.GetFileName(saved.Path);
+            DocumentFileReceipt? saved = await PublishExportAsync(destination, bytes, token);
+            StatusText.Text = saved is null ? "내보내기를 취소했습니다." : "문서를 내보냈습니다. " + Path.GetFileName(saved.Path);
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         {
             StatusText.Text = "내보내기를 취소했습니다.";
-        }
-        catch (DocumentFileConflictException)
-        {
-            StatusText.Text = "선택한 경로에 파일이 있습니다. 새 이름으로 저장하세요.";
         }
         catch (Exception error)
         {

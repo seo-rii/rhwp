@@ -68,7 +68,7 @@ public sealed partial class DocumentEditor
                 XamlRoot = Root.XamlRoot,
                 Title = $"{current.Page + 1}쪽 PDF 미리보기",
                 Content = previewImage,
-                PrimaryButtonText = "새 PDF 저장",
+                PrimaryButtonText = "PDF 저장…",
                 CloseButtonText = "닫기",
                 DefaultButton = ContentDialogButton.Close,
             };
@@ -80,7 +80,7 @@ public sealed partial class DocumentEditor
             }
 
             token.ThrowIfCancellationRequested();
-            string? destination = await PickExportPathAsync($"{Path.GetFileNameWithoutExtension(fileName)} - {current.Page + 1}쪽", "PDF 문서", ".pdf");
+            ExportDestination? destination = await PickExportPathAsync($"{Path.GetFileNameWithoutExtension(fileName)} - {current.Page + 1}쪽", "PDF 문서", ".pdf", token);
             if (destination is null)
             {
                 StatusText.Text = "PDF 저장을 취소했습니다.";
@@ -91,17 +91,12 @@ public sealed partial class DocumentEditor
             if (page != current)
                 throw new InvalidOperationException("저장할 문서 또는 쪽이 바뀌었습니다.");
             StatusText.Text = "PDF 저장 중…";
-            DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination, prepared,
-                expectedDestination: null, cancellationToken: token);
-            StatusText.Text = "PDF를 저장했습니다. " + Path.GetFileName(saved.Path);
+            DocumentFileReceipt? saved = await PublishExportAsync(destination, prepared, token);
+            StatusText.Text = saved is null ? "PDF 저장을 취소했습니다." : "PDF를 저장했습니다. " + Path.GetFileName(saved.Path);
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         {
             StatusText.Text = "PDF 작업을 취소했습니다.";
-        }
-        catch (DocumentFileConflictException)
-        {
-            StatusText.Text = "선택한 경로에 파일이 있습니다. 새 이름으로 저장하세요.";
         }
         catch (Exception error)
         {
@@ -115,7 +110,10 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private async Task<string?> PickExportPathAsync(string suggestedName, string fileType, string extension)
+    private sealed record ExportDestination(string Path, DocumentFileFingerprint? ApprovedVersion);
+
+    private async Task<ExportDestination?> PickExportPathAsync(string suggestedName, string fileType,
+        string extension, CancellationToken token)
     {
         var picker = new FileSavePicker(AppWindow.Id)
         {
@@ -129,9 +127,50 @@ public sealed partial class DocumentEditor
             return null;
         if (!string.Equals(Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase))
             throw new IOException($"파일 이름에 {extension} 확장자를 지정하세요.");
-        if (File.Exists(path))
-            throw new DocumentFileConflictException(path);
-        return path;
+        return await ConfirmExportDestinationAsync(path, token);
+    }
+
+    private async Task<ExportDestination?> ConfirmExportDestinationAsync(string path, CancellationToken token)
+    {
+        DocumentFileFingerprint? version = await DocumentFileStore.ReadFingerprintAsync(path, token);
+        if (version is not null)
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot,
+                RequestedTheme = Root.ActualTheme,
+                Title = "기존 파일을 덮어쓸까요?",
+                Content = path,
+                PrimaryButtonText = "덮어쓰기",
+                CloseButtonText = "취소",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            AutomationProperties.SetAutomationId(dialog, "ConfirmExportOverwrite");
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+                return null;
+        }
+        token.ThrowIfCancellationRequested();
+        return new(path, version);
+    }
+
+    private async Task<DocumentFileReceipt?> PublishExportAsync(ExportDestination destination,
+        ReadOnlyMemory<byte> bytes, CancellationToken token)
+    {
+        while (true)
+        {
+            try
+            {
+                return await DocumentFileStore.PublishAsync(destination.Path, bytes, destination.ApprovedVersion, token);
+            }
+            catch (DocumentFileConflictException)
+            {
+                // A file may appear or be replaced while the document is rendering.
+                var current = await ConfirmExportDestinationAsync(destination.Path, token);
+                if (current is null)
+                    return null;
+                destination = current;
+            }
+        }
     }
 
     private bool CancelPdfOperation()

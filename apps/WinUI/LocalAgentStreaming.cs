@@ -11,7 +11,7 @@ internal static partial class LocalAgentCli
     private static readonly TimeSpan ChatTimeout = TimeSpan.FromMinutes(30);
 
     private static async Task<string> RunStreamingAsync(LocalAgentProvider provider, ProcessStartInfo start, string prompt,
-        string[] documentTools, Action<string> onText, CancellationToken cancellation)
+        string[] documentTools, Action<string>? onText, LocalAgentReview review, CancellationToken cancellation)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         using var overflow = new CancellationTokenSource();
@@ -21,7 +21,7 @@ internal static partial class LocalAgentCli
         token.ThrowIfCancellationRequested();
         using var child = Process.Start(start) ?? throw new InvalidOperationException("AI를 시작할 수 없습니다.");
         var stderr = ReadBoundedAsync(child.StandardError, MaxErrorLength, false, overflow, token);
-        var output = new ChatOutput(onText);
+        var output = new ChatOutput(onText, review.NotifyText);
         try
         {
             if (provider == LocalAgentProvider.Codex)
@@ -104,15 +104,19 @@ internal static partial class LocalAgentCli
                         messageId = String(Property(item, "message"), "id") ?? Guid.NewGuid().ToString("N");
                     else if (String(item, "type") == "content_block_delta" && Property(item, "delta") is var delta &&
                         String(delta, "type") == "text_delta" && String(delta, "text") is { } text)
-                        output.Delta(messageId, text);
+                        output.Delta(messageId, text, Property(item, "index") is { ValueKind: JsonValueKind.Number } indexValue && indexValue.TryGetInt32(out int index) ? index : 0);
                     break;
                 case "assistant":
                     var assistant = Property(message, "message");
                     if (Property(assistant, "content") is { ValueKind: JsonValueKind.Array } content)
                     {
-                        string canonical = string.Concat(content.EnumerateArray().Where(b => String(b, "type") == "text")
-                            .Select(b => String(b, "text")));
-                        if (canonical.Length != 0) output.Complete(String(assistant, "id") ?? messageId, canonical);
+                        int blockIndex = 0;
+                        foreach (var block in content.EnumerateArray())
+                        {
+                            if (String(block, "type") == "text" && String(block, "text") is { } canonical)
+                                output.Complete(String(assistant, "id") ?? messageId, canonical, blockIndex);
+                            blockIndex++;
+                        }
                     }
                     break;
                 case "result":
@@ -207,42 +211,44 @@ internal static partial class LocalAgentCli
         Task InspectTools() => Send(new { id = 3, method = "mcpServerStatus/list", @params = new { threadId = thread, limit = 100 } });
     }
 
-    private sealed class ChatOutput(Action<string> progress)
+    private sealed class ChatOutput(Action<string>? progress, Action<LocalAgentTextPart> partChanged)
     {
-        private readonly Dictionary<string, StringBuilder> messages = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string Message, int Block), StringBuilder> messages = [];
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private int length;
         public bool Empty => length == 0;
-        public void Delta(string id, string text) => Update(id, text, append: true);
-        public void Complete(string id, string text) => Update(id, text, append: false);
-        private void Update(string id, string text, bool append)
+        public void Delta(string id, string text, int index = 0) => Update(id, index, text, append: true);
+        public void Complete(string id, string text, int index = 0) => Update(id, index, text, append: false);
+        private void Update(string id, int index, string text, bool append)
         {
-            if (text.Length == 0) return;
-            bool first = Empty;
-            if (!messages.TryGetValue(id, out var block))
+            bool first = !messages.TryGetValue((id, index), out var block);
+            if (text.Length == 0 && (append || first)) return;
+            if (first)
             {
                 if (messages.Count >= 256) throw new InvalidDataException("AI 응답 항목 수가 허용 범위를 벗어났습니다.");
-                messages.Add(id, block = new());
-                if (!first) length += 2;
+                if (messages.Count > 0 && !messages.Keys.Any(k => k.Message == id)) length += 2;
+                messages.Add((id, index), block = new());
             }
-            if (!append) { length -= block.Length; block.Clear(); }
+            if (!append) { length -= block!.Length; block.Clear(); }
             if (text.Length > MaxResponseLength - length || text.Any(ch => char.IsControl(ch) && ch is not ('\n' or '\r' or '\t')))
                 throw new InvalidDataException("AI 응답의 텍스트가 허용 범위를 벗어났습니다.");
-            block.Append(text);
+            block!.Append(text);
             length += text.Length;
-            if (first || clock.ElapsedMilliseconds >= 32 || !append)
+            partChanged(new(id, index, text, append));
+            if (progress is not null && (first || clock.ElapsedMilliseconds >= 32 || !append))
             {
                 progress(ToString());
                 clock.Restart();
             }
         }
 
-        public override string ToString() => string.Join("\n\n", messages.Values);
+        public override string ToString() => string.Join("\n\n", messages.GroupBy(entry => entry.Key.Message)
+            .Select(group => string.Concat(group.OrderBy(entry => entry.Key.Block).Select(entry => entry.Value))));
         public string Finish()
         {
             string response = ToString();
             if (string.IsNullOrWhiteSpace(response)) throw new InvalidDataException("AI가 빈 응답을 보냈습니다.");
-            progress(response);
+            progress?.Invoke(response);
             return response;
         }
     }

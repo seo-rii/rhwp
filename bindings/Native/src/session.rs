@@ -1111,6 +1111,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["insertBodyParagraphs"] = true.into();
+        capabilities["agentPageAuthoring"] = true.into();
         capabilities["insertCellParagraphs"] = true.into();
         capabilities["nestedCellParagraphStyles"] = true.into();
         capabilities["agentParagraphStyles"] = true.into();
