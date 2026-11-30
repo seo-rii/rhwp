@@ -130,7 +130,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
         return latest.Accepts(proposal);
     }
 
-    private static bool SamePosition(TextPosition a, TextPosition b) => a.Section == b.Section &&
+    internal static bool SamePosition(TextPosition a, TextPosition b) => a.Section == b.Section &&
         a.Paragraph == b.Paragraph && a.ScalarOffset == b.ScalarOffset && a.InlineAffinity == b.InlineAffinity && a.CellPath.SequenceEqual(b.CellPath);
 
     internal bool Begin(LocalAgentEdit edit)

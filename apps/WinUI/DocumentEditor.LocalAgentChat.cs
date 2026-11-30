@@ -494,8 +494,8 @@ public sealed partial class DocumentEditor
     {
         if (selected is not null)
         {
-            ClipboardSelection captured = await worker.CopySelectionAsync(selected.Target, cancellation);
-            var context = LocalAgentContext.FromSelection(captured.PlainText) with
+            string captured = await worker.ReadAgentSelectionTextAsync(selected.Target, selected.Range, cancellation);
+            var context = LocalAgentContext.FromSelection(captured) with
                 { Source = selected.Target, FontGeneration = current?.FontGeneration, SelectedRange = selected.Range };
             return await worker.ReadAgentSelectionFeaturesAsync(context, cancellation);
         }
