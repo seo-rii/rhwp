@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use skia_safe::{Data, FontMgr, FontStyle, Typeface};
 
@@ -83,12 +84,73 @@ pub(super) fn typeface_from_data(
     bytes: &[u8],
     face_index: u32,
 ) -> Option<Typeface> {
+    open_font_data(font_mgr, Data::new_copy(bytes), face_index, |standalone| {
+        Data::new_with_owner(standalone.into_boxed_slice())
+    })
+}
+
+fn open_font_data(
+    font_mgr: &FontMgr,
+    data: Data,
+    face_index: u32,
+    standalone_data: impl FnOnce(Vec<u8>) -> Data,
+) -> Option<Typeface> {
     font_mgr
-        .new_from_data(Data::new_copy(bytes), Some(face_index))
+        .new_from_data(data.clone(), Some(face_index))
         .or_else(|| {
-            let standalone = standalone_collection_face(bytes, face_index)?;
-            font_mgr.new_from_data(Data::new_copy(&standalone), Some(0))
+            let standalone = standalone_collection_face(data.as_bytes(), face_index)?;
+            font_mgr.new_from_data(standalone_data(standalone), Some(0))
         })
+}
+
+struct SystemFontBytes(Arc<Box<[u8]>>);
+
+impl AsRef<[u8]> for SystemFontBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+static LIVE_SYSTEM_PROGRAMS: LazyLock<Mutex<HashMap<blake3::Hash, Weak<Box<[u8]>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Skia's glyph cache can retain a typeface after its document worker has exited.
+/// Multiple workers may then reopen the same font. Share only the immutable
+/// program bytes, leaving face indices, variation coordinates and OS matching local.
+fn shared_system_font_data(bytes: Vec<u8>) -> Data {
+    let digest = blake3::hash(&bytes);
+    let program = {
+        let mut programs = LIVE_SYSTEM_PROGRAMS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match programs.get(&digest).and_then(Weak::upgrade) {
+            Some(program) if program.as_ref().as_ref() == bytes.as_slice() => program,
+            _ => {
+                if programs.len() >= MAX_FONT_FILES {
+                    programs.retain(|_, entry| entry.strong_count() != 0);
+                }
+                let program = Arc::new(bytes.into_boxed_slice());
+                if programs.len() < MAX_FONT_FILES {
+                    programs.insert(digest, Arc::downgrade(&program));
+                }
+                program
+            }
+        }
+    };
+    Data::new_with_owner(SystemFontBytes(program))
+}
+
+pub(super) fn typeface_from_system_program(
+    font_mgr: &FontMgr,
+    bytes: Vec<u8>,
+    face_index: u32,
+) -> Option<Typeface> {
+    open_font_data(
+        font_mgr,
+        shared_system_font_data(bytes),
+        face_index,
+        shared_system_font_data,
+    )
 }
 
 #[derive(Clone, Default)]
@@ -378,4 +440,73 @@ pub(super) fn supplied_style_rank(
         (1, rw - cw)
     };
     (width, slant, weight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn live_system_font_bytes_are_shared_across_workers_and_released() {
+        let bytes = b"two live copies of a system font program";
+        let data = shared_system_font_data(bytes.to_vec());
+        let original_address = data.as_bytes().as_ptr() as usize;
+        let weak = LIVE_SYSTEM_PROGRAMS.lock().unwrap()[&blake3::hash(bytes)].clone();
+        let other = std::thread::spawn(move || {
+            let same = shared_system_font_data(bytes.to_vec());
+            assert_eq!(same.as_bytes().as_ptr() as usize, original_address);
+            let different =
+                shared_system_font_data(b"two live copies of a system font progran".to_vec());
+            assert_ne!(different.as_bytes().as_ptr(), same.as_bytes().as_ptr());
+            same
+        })
+        .join()
+        .unwrap();
+        drop(data);
+        assert_eq!(other.as_bytes(), bytes);
+        drop(other);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn shared_program_bytes_preserve_exact_font_version_and_collection_face() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts");
+        let mgr = FontMgr::default();
+        let tag = u32::from_be_bytes(*b"CFF ");
+        let mut outlines = Vec::new();
+        for version in ["3.028", "3.052"] {
+            let bytes =
+                std::fs::read(dir.join(format!("source-sans-3/SourceSans3-{version}-Regular.otf")))
+                    .unwrap();
+            let source = ttf_parser::Face::parse(&bytes, 0).unwrap();
+            let expected = source
+                .raw_face()
+                .table(ttf_parser::Tag(tag))
+                .unwrap()
+                .to_vec();
+            let face = typeface_from_system_program(&mgr, bytes, 0).unwrap();
+            assert_eq!(face.family_name(), "Source Sans 3");
+            let actual = face.copy_table_data(tag).unwrap();
+            assert_eq!(actual.as_bytes(), expected);
+            outlines.push(actual);
+        }
+        assert_ne!(outlines[0].as_bytes(), outlines[1].as_bytes());
+
+        let collection = std::fs::read(dir.join("RHWPHostFixture.ttc")).unwrap();
+        let regular = typeface_from_system_program(&mgr, collection.clone(), 0).unwrap();
+        let italic = typeface_from_system_program(&mgr, collection, 1).unwrap();
+        assert_eq!(regular.family_name(), italic.family_name());
+        assert_ne!(regular.font_style().slant(), italic.font_style().slant());
+        assert_ne!(
+            regular
+                .copy_table_data(u32::from_be_bytes(*b"glyf"))
+                .unwrap()
+                .as_bytes(),
+            italic
+                .copy_table_data(u32::from_be_bytes(*b"glyf"))
+                .unwrap()
+                .as_bytes()
+        );
+    }
 }
