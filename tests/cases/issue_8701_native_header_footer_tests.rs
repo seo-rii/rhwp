@@ -1,4 +1,9 @@
-//! Public native editing commands must preserve the body selection and apply an entire header/footer change atomically.
+//! 관계형 검사. 꼬리말 문단의 CRLF·LF 분리, 본문 선택 유지, 일괄 실행 취소를 확인한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:49:24+09:00 (f51ebb85ba58dcc5f0f7cfb6b46b7eb0cbefdaf9).
+//! 빈 문서에서 꼬리말 두 문단을 세 문단으로 편집하고 Undo 후 처음의 두 문단과 대조한다.
+//! 쪽 번호 필드가 있는 머리말에서 여러 문단 변경을 거절하면 원본과 실행 취소 기록이 그대로여야 한다.
+//! 근거는 `src/native_host/header_footer_edit.rs`의 공개 편집·조회 결과다. 문단 내용과 소유권을 검사하므로
+//! 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::document_core::native_interaction::NativeTextSelection;

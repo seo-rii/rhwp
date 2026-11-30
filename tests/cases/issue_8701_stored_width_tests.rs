@@ -1,4 +1,9 @@
-//! The composer and this harness share the same measurement cache implementation.
+//! 관계형·고정형 검사. 스타일별 캐시 결과를 직접 너비 측정값과 대조하고 캐시의 항목 수 상한을 확인한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:49:24+09:00 (f51ebb85ba58dcc5f0f7cfb6b46b7eb0cbefdaf9).
+//! 한글·라틴·탭을 포함한 합성 문자열에서 서체·크기·탭 폭 및 글꼴 세대가 바뀔 때마다 캐시를 우회한
+//! `EmbeddedTextMeasurer` 결과와 비교한다. 서로 다른 두 문서는 단독 편집과 교차 편집 후 커서 간격을 비교한다.
+//! 8192개 너비 항목에서 적중은 기록을 보존하고 새 키는 캐시를 교체해야 한다. 근거는
+//! `src/renderer/composer/composed_run_widths.inc.rs`다. 합성 폭·캐시 계약의 한컴 PDF 페이지 일치율은 비해당이다.
 use rhwp::renderer::composer::ComposedTextRun;
 use rhwp::renderer::layout::{EmbeddedTextMeasurer, TextMeasurer};
 use rhwp::renderer::supplemental_metrics::{

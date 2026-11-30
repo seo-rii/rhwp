@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# 관계형 검사. 생산 프로세스 종료 후 별도 소비 프로세스에서 서식·표·셀 안 그림을 함께 붙여넣는다.
+# 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:34:55+09:00 (05cb1c6690166a41ada1def838ab6bb4258a8035).
+# 공개 C ABI로 HWPX 조각을 생성하고 ZIP의 XML·이미지 바이트를 원본 선택과 대조한다.
+# 선택 밖 JPEG·텍스트 제외, 중첩 붙여넣기의 객체 ID, 실패 시 원본 보존과 한 번의 Undo를 검사한다.
+# 근거는 bindings/README.md의 문서 사이의 클립보드 계약과 아래 produce/consume 실행 절차다.
+# 객체·파일 소유 및 구조 보존을 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 """Transfer an actual rich clipboard stream after the producing process exits."""
 import argparse
 from copy import deepcopy

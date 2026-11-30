@@ -1,4 +1,9 @@
-//! Native history retention is measured through edits, undo, redo and saves.
+//! 관계형·고정형 검사. 바이트 상한과 실행 취소 가능 여부를 대조하고 한글·이모지 편집을 왕복한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-11-30T18:48:39+09:00 (57472ecf9734625a1d9a7f312bb0753a11e43fdf).
+//! 합성 문서의 별도 8 MiB 스트림을 유지하면서 한 글자를 입력하면 이력이 512 KiB 미만이어야 한다.
+//! Undo·Redo의 문단, 원시 스트림과 선택을 편집 전후 상태와 비교하고 HWP·HWPX로 두 번 저장해 다시 연다.
+//! 근거는 `src/native_host/history.rs`와 `bindings/README.md`의 본문 편집·Undo 계약이다.
+//! 바이트 예산과 문서 상태를 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
