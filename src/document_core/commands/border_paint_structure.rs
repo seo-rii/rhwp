@@ -311,17 +311,22 @@ impl Proof<'_> {
                     (self.x[k.1], self.y[k.2], self.y[k.2 + 1])
                 };
                 let pen = s.width * scale[if k.0 { 1 } else { 0 }];
+                // HWP prints native rules on a 600 dpi grid. A nested PDF
+                // drawing has no authored HWP style: compare the actual ink,
+                // not just the nominal millimetres in the style dialog.
                 let width = border_width_index(pen * 25.4 / 7200.);
-                // One source HWPUNIT of quantization, never a nearest-bucket visual approximation.
-                let width = ((BORDER_WIDTHS[width as usize].0 * 7200. / 25.4 - pen).abs()
-                    <= 1.00001)
-                    .then_some(width);
+                let native_pen = if self.nested {
+                    crate::renderer::layout::border_width_to_px(width) * 7200. / 96.
+                } else {
+                    BORDER_WIDTHS[usize::from(width)].0 * 7200. / 25.4
+                };
+                let width = ((native_pen - pen).abs() <= 1.00001).then_some(width);
                 // PdfStroke already carries the model's ColorRef, like BorderFill.
                 let color = s.color;
                 let edge = self.edges.entry(k).or_insert_with(|| Edge {
                     color,
                     width,
-                    pen: width.map_or(pen, |w| BORDER_WIDTHS[w as usize].0 * 7200. / 25.4),
+                    pen: if width.is_some() { native_pen } else { pen },
                     source_pen: pen,
                     rectangle: false,
                     rects: vec![],
