@@ -5,6 +5,11 @@
 //! 한컴 2024 엔진으로 변환). 물리 69쪽은 `<표 27>` 캡션 뒤에 표가 시작하고,
 //! 물리 70쪽에서 마지막 행들을 이어 그린다. 수정 전에는 38행 전체가 69쪽
 //! 본문 상단 y=94.5px에 놓여 앞 글·캡션을 덮고 70쪽 후속 조각은 없다.
+//!
+//! #8701은 같은 인쇄본의 물리 14쪽도 비교한다. #7406의 #7437 보정과
+//! 2026-11-19 통합본 `b68e334c2e` 이후에도 그림으로 시작한 문단의
+//! 마지막 줄에서 완전한 낱말까지 앞줄로 이동했다. 한컴 2024의 여덟 줄과
+//! 마지막 줄 양쪽의 단어 경계를 조판 트리에서 직접 확인한다.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -219,6 +224,22 @@ fn footnote_text(node: &RenderNode) -> Option<String> {
         return Some(text);
     }
     node.children.iter().find_map(footnote_text)
+}
+
+#[test]
+fn prep_page_14_keeps_words_following_a_split_word_on_the_last_line() {
+    let bytes =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLE)).expect("PrEP 정식 원본");
+    let core = DocumentCore::from_bytes(&bytes).expect("PrEP 로드");
+    let page = core.build_page_render_tree(13).expect("물리 14쪽");
+    let mut lines = Vec::new();
+    paragraph_lines(&page.root, 150, &mut lines);
+
+    // 원본의 글머리 그림 뒤 여덟 줄과 한컴 2024 Print의 본문 경계.
+    assert_eq!(lines.len(), 8, "글머리 그림이 있는 본문: {lines:?}");
+    assert!(lines[0].trim_end().ends_with("감염되 수 있는"));
+    assert!(lines[1].trim_start().starts_with("병원체는"));
+    assert_eq!(lines[7].trim(), "감시로 변경되어 추이 확인이 어려움.)");
 }
 
 #[test]
