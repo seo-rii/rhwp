@@ -29,9 +29,14 @@ def command(worker, op, **args):
 
 
 class Document:
-    def __init__(self, worker):
+    def __init__(self, worker, content=None):
         self.worker = worker
-        opened = command(worker, "new", replace=None)["info"]
+        if content is None:
+            opened = command(worker, "new", replace=None)["info"]
+        else:
+            response = worker.wait(worker.open_bytes(content))
+            assert response["ok"], response
+            opened = response["info"]
         self.target = {key: opened[key] for key in ("documentId", "revision")}
         self.call("beginEdit", selection=span(position()))
 
@@ -77,6 +82,21 @@ def rich_content(raw):
     return labels, assets
 
 
+def protected_cell_fixture(raw):
+    result = io.BytesIO()
+    with ZipFile(io.BytesIO(raw)) as source, ZipFile(result, "w") as output:
+        for entry in source.infolist():
+            contents = source.read(entry)
+            if entry.filename == "Contents/section0.xml":
+                root = ET.fromstring(contents)
+                cell = root.find(".//{*}tc")
+                assert cell is not None
+                cell.set("protect", "1")
+                contents = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            output.writestr(entry, contents)
+    return result.getvalue()
+
+
 def produce(library, path):
     with NativeWorker(library) as worker:
         doc = Document(worker)
@@ -105,7 +125,19 @@ def produce(library, path):
         # Object copy works independently of the active body range.
         table, = inspect(doc.copy({"kind": "table", "position": first_cell}))[1].findall(".//{*}tbl")
         assert table.find(".//{*}pic") is not None
-        doc.edit(doc.call("removeFragment", source={"kind": "text", "selection": selection}))
+        captured = {"kind": "text", "selection": selection}
+        stale = dict(doc.target, revision=doc.target["revision"] - 1)
+        rejected = worker.wait(worker.submit({"op": "removeFragment", "target": stale, "source": captured}))
+        assert rejected["code"] == "staleRevision" and doc.saved() == baseline
+        with NativeWorker(library) as other:
+            protected = Document(other, protected_cell_fixture(baseline))
+            protected.call("setSelection", selection=span(first_cell))
+            state = command(other, "info")["info"]
+            protected_before = protected.saved()
+            denied = protected.binary("workerPasteFragment", fragment)
+            assert denied["code"] == "unsupported" and protected.saved() == protected_before, denied
+            assert command(other, "info")["info"] == state
+        doc.edit(doc.call("removeFragment", source=captured))
         labels, root, _, _ = inspect(doc.saved())
         assert "비공개 처음" in labels and "비공개 끝" in labels and root.find(".//{*}tbl") is None
         doc.edit(doc.call("undo"))
