@@ -10,7 +10,15 @@ struct InputProjection {
     init(_ ime: NativeImeSnapshot) { text = ime.text; selection = ime.selection; marked = ime.preedit }
 }
 
-extension RhwpDocumentCanvas: NSTextInputClient {
+// AppKit delivers text-system callbacks on the UI thread. Newer compilers
+// enforce that actor contract when importing the legacy Objective-C protocol.
+#if compiler(>=6.0)
+extension RhwpDocumentCanvas: @preconcurrency NSTextInputClient {}
+#else
+extension RhwpDocumentCanvas: NSTextInputClient {}
+#endif
+
+extension RhwpDocumentCanvas {
     private var input: InputProjection? { projectedInput ?? session?.ime.map(InputProjection.init) }
     private var unavailableRange: NSRange { NSRange(location: NSNotFound, length: 0) }
     func hasMarkedText() -> Bool { input?.marked != nil }
