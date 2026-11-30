@@ -5777,6 +5777,9 @@ export class InputHandler {
   /** 셀 선택 범위 반환 (셀 선택 모드가 아니면 null) */
   getSelectedCellRange() { return this.cursor.getSelectedCellRange(); }
 
+  /** 실행 취소 시 셀 블록을 복원할 수 있도록 선택 경로와 범위를 복사한다. */
+  captureCellBlockSelection() { return this.cursor.captureCellSelection(); }
+
   /** 셀 선택 중인 표의 컨텍스트 반환 */
   getCellTableContext() { return this.cursor.getCellTableContext(); }
 
