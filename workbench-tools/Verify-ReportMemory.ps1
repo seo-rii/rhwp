@@ -84,24 +84,37 @@ function Measure-PaintedText($paragraph) {
     } finally { $sampler.Dispose() }
 }
 
-function Edit-Paragraph($win,[string]$text,[string]$digits) {
+function Paragraph-Address([string]$automationId) {
+    if ($automationId -cmatch '^paragraph:r[0-9]+:(s[0-9]+:p[0-9]+)$') { return $Matches[1] }
+    throw "Unexpected automation identity for a body paragraph: $automationId"
+}
+
+function Edit-Paragraph($win,[string]$text,[string]$digits,$record) {
     $paragraph=Find-Text $win $text
     if (-not $paragraph) { throw 'The expected editable paragraph is not visible.' }
     $id=$paragraph.Current.AutomationId
+    $address=Paragraph-Address $id
     $box=$paragraph.Current.BoundingRectangle
     $x=[int]($box.Left+[Math]::Min(8,$box.Width/2))
     $y=[int]($box.Top+[Math]::Min(10,$box.Height/2))
+    $record.edit=[ordered]@{address=$address; originalId=$id; click=@($x,$y); confirmed=''; finalId=$null}
     [RhwpAcceptanceInput]::Click($x,$y,$app.Id)
     $null=Wait-RhwpState $app 'physical keyboard focus in the document' { Test-RhwpFocus $app 'DirectEditorInput' }
-    Send-RhwpDigits $app $digits
-    $null=Wait-RhwpState $app 'all typed digits in the selected paragraph' {
-        param($w)
-        $canvas=Find-Visible $w ($ae::AutomationIdProperty) 'DocumentCanvas'
-        $node=Find-Visible $canvas ($ae::AutomationIdProperty) $id
-        if (-not $node) { return $false }
-        $edited=$node.Current.Name
-        $at=$edited.IndexOf($digits,[StringComparison]::Ordinal)
-        $at -ge 0 -and $edited.Remove($at,$digits.Length) -ceq $text
+    Send-RhwpKeys $app @(0x24)  # Home puts the caret at the beginning of the first visual line.
+    $prefix=''
+    foreach ($digit in $digits.ToCharArray()) {
+        $prefix+=$digit
+        Send-RhwpKeys $app @([uint16]$digit)
+        $expected=$prefix+$text
+        $null=Wait-RhwpState $app "typed prefix '$prefix' in body paragraph $address" {
+            param($w)
+            $node=Find-Text $w $expected
+            if (-not $node -or (Paragraph-Address $node.Current.AutomationId) -cne $address) { return $false }
+            # Each edit creates a new revision and a new automation node for this same paragraph.
+            $record.edit.finalId=$node.Current.AutomationId
+            $record.edit.confirmed=$prefix
+            return $true
+        }
     }
 }
 
@@ -137,7 +150,7 @@ function Invoke-ReportCycle([int]$cycle) {
     Set-RhwpForeground $app
     $row.headingInkPixels=Measure-PaintedText (Find-Text $win $reportText)
     $row.opened=Measure-Editor
-    Edit-Paragraph $win $reportText '37281465'
+    Edit-Paragraph $win $reportText '37281465' $row
     $row.edited=Measure-Editor
 
     $win=Wait-RhwpState $app 'changed report tab close button' { param($w) Find-ReportClose $w }
@@ -181,7 +194,8 @@ try {
         private=$last.privateBytes-$result.beforeReports.privateBytes}
     $win=Wait-Anchor
     Set-RhwpForeground $app
-    Edit-Paragraph $win $anchorText '9'
+    $result.companionEdit=[ordered]@{}
+    Edit-Paragraph $win $anchorText '9' $result.companionEdit
     Send-RhwpKeys $app @(0x11,0x5a)
     $null=Wait-Anchor -AfterUndo
     if ((Get-FileHash -LiteralPath $report).Hash -ne $result.fixtureSha256) { throw 'A discarded report edit reached disk.' }
