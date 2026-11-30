@@ -1,3 +1,12 @@
+// 관계형·고정형. 중첩 표 편집 후 부모 표·선택·Undo의 보존을 비교하고, 명령별 행·열·셀 수를 고정한다.
+// 주석 갱신 2026-12-01 03:35:38 KST (UTC+09:00). 직전 파일 변경 432f3dc41e5469e56a122a2304cc34dc5707ca9a, 2026-11-30 11:08:06 KST.
+// 2026-12-01 03:34:18~03:34:37 KST, 0c9fec516dae의 fresh WASM과 Chromium 156.0.8078.114에서 통과했다.
+// 이 실행의 rhwp_bg.wasm SHA-256은 0473e4d25bc68f60267e60d9415c4440a1c0e6b1906543d9d55069b5c1b439d8이다.
+// 근거 입력은 bindings/Native/tests/fixtures/의 nested-cell-retained-rule.hwpx와 nested-cell-nonmatching-pen.hwpx이다.
+// 파일 입력으로 각각 열고 렌더된 캐럿 좌표를 읽어 셀을 클릭한다. 표 메뉴·대화상자와 F5/방향키로 9개 편집을 시도한다.
+// 첫 입력은 안쪽 2×2 표에 행 2개를 넣으면 4×2·8셀이 되고, 둘째 입력은 거부 후 모델·커서·선택·이력이 보존된다.
+// HWP/HWPX 재열기와 키보드 Undo/Redo로 모델을 다시 읽는다. 화면 좌표는 포인터 입력을 만드는 데만 쓰며 픽셀·DPI·raw 일치율은 측정 대상 밖이다.
+// 재현 명령은 rhwp-studio에서 node e2e/run-with-vite.mjs -- node e2e/nested-table-grid-commands.test.mjs --mode=headless 이다.
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { runTest } from './helpers.mjs';
