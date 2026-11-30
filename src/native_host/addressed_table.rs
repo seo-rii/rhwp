@@ -378,6 +378,7 @@ impl NativeEditor {
                     },
                     false,
                     NativeTableGridAction::Merge {},
+                    &[],
                 )
             }
             A::SetSize {

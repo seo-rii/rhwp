@@ -417,10 +417,14 @@ fn spans(
     core: &DocumentCore,
     selection: &NativeTextSelection,
     cell_block: bool,
+    cells: &[u32],
 ) -> Result<(Vec<Span>, bool), NativeHostError> {
+    if !cell_block && !cells.is_empty() {
+        return Err(invalid("explicit cells require a cell text-shape request"));
+    }
     let mut spans = Vec::new();
     if cell_block {
-        let block = CellBlock::resolve(core, selection, false)?;
+        let block = CellBlock::resolve_cells(core, selection, false, cells)?;
         let mut editable = block.editable;
         for (index, cell) in block.cells() {
             editable &= !cell.cell_protect();
@@ -433,6 +437,7 @@ fn spans(
                 leaf.cell = index.try_into().map_err(|_| invalid("too many cells"))?;
                 leaf.paragraph = i.try_into().map_err(|_| invalid("too many paragraphs"))?;
                 position.scalar_offset = 0;
+                position.inline_affinity = 0;
                 spans.push(Span {
                     position,
                     range: 0..para.char_offsets.len(),
@@ -542,12 +547,22 @@ impl NativeEditor {
         selection: &NativeTextSelection,
         cell_block: bool,
     ) -> Result<(NativeTextShape, bool), NativeHostError> {
+        self.text_shape_for_cells(revision, selection, cell_block, &[])
+    }
+
+    pub fn text_shape_for_cells(
+        &self,
+        revision: u64,
+        selection: &NativeTextSelection,
+        cell_block: bool,
+        cells: &[u32],
+    ) -> Result<(NativeTextShape, bool), NativeHostError> {
         self.check_edit_ready(revision)?;
         if !cell_block && selection != self.selection() {
             return Err(invalid("stale text selection"));
         }
         let core = self.session().document();
-        let (spans, editable) = spans(core, selection, cell_block)?;
+        let (spans, editable) = spans(core, selection, cell_block, cells)?;
         let (mut para_seen, mut char_seen) = (BTreeSet::new(), BTreeSet::new());
         let (mut paragraphs, mut characters) = (None, None);
         for span in spans {
@@ -623,6 +638,7 @@ impl NativeEditor {
         cell_block: bool,
         mut paragraph: Props,
         mut character: Props,
+        cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
         if !cell_block && selection != *self.selection() {
@@ -635,7 +651,7 @@ impl NativeEditor {
         }
         normalized_character(&mut character);
         let core = self.session().document();
-        let (spans, editable) = spans(core, &selection, cell_block)?;
+        let (spans, editable) = spans(core, &selection, cell_block, cells)?;
         if !editable {
             return Err(NativeHostError::Unsupported(
                 "the selected text is protected".into(),
