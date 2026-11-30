@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 . $Helpers
+. (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
 $exe=(Resolve-Path -LiteralPath $AppPath).Path
 $profilePath=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)) 'rhwp\WinUI'
 if (@(Get-Process -Name 'Rhwp.WinUI' -ErrorAction SilentlyContinue).Count -or
