@@ -198,6 +198,12 @@ def consume(library, path):
         state = command(worker, "info")["info"]
         bad = doc.binary("workerPasteFragment", b"invalid")
         assert not bad["ok"] and bad["code"] == "invalidArgument" and doc.saved() == before
+        too_many = io.BytesIO()
+        with ZipFile(too_many, "w") as package:
+            for index in range(2049):
+                package.writestr(f"entry{index}", b"")
+        denied = doc.binary("workerPasteFragment", too_many.getvalue())
+        assert denied["code"] == "limitExceeded" and doc.saved() == before, denied
         assert command(worker, "info")["info"] == state
         doc.edit(doc.binary("workerPasteFragment", fragment))
         after = doc.saved()
