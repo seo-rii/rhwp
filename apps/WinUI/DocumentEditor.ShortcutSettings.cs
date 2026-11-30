@@ -93,7 +93,9 @@ public sealed partial class DocumentEditor
             case "edit.undo" or "edit.redo" when CanQueueDirectEdit && page is not null:
                 EmptyInputControl();
                 _ = EnqueueDirectEdit(() => EditHistoryAsync(command == "edit.redo")); return true;
-            case "edit.cut" or "edit.copy" or "edit.paste" when CanQueueDirectEdit && directEditing:
+            case "edit.cut" or "edit.copy" when CanQueueDirectEdit && (directEditing || selectedPicture is not null ||
+                selectedTable is not null || selectedTableCells is { Phase: CellSelectionPhase.WholeTable }):
+            case "edit.paste" when CanQueueDirectEdit && directEditing:
                 if (command != "edit.copy") EmptyInputControl();
                 EnqueueClipboardAction(command == "edit.cut" ? VirtualKey.X : command == "edit.copy" ? VirtualKey.C : VirtualKey.V);
                 return true;
