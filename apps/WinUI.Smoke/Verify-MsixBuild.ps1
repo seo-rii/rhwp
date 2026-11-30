@@ -2,13 +2,22 @@
 param(
     [Parameter(Mandatory)][string]$NativeDll,
     [Parameter(Mandatory)][string]$Evidence,
-    [string]$Dotnet = 'dotnet'
+    [string]$Dotnet = 'dotnet',
+    [string]$VerifiedPackageDirectory
 )
 $ErrorActionPreference='Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'Run the package check with the Windows SDK installed.' }
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $dll=(Resolve-Path -LiteralPath $NativeDll).Path
-$work=Join-Path ([IO.Path]::GetTempPath()) ('rhwp-msix-check-'+[guid]::NewGuid().ToString('N'))
+$workingParent=[IO.Path]::GetTempPath()
+if ($VerifiedPackageDirectory) {
+    $destination=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VerifiedPackageDirectory)
+    $workingParent=[IO.Path]::GetDirectoryName($destination)
+    if (!$workingParent -or ![IO.Directory]::Exists($workingParent) -or (Test-Path -LiteralPath $destination)) {
+        throw 'Choose a new package directory under an existing parent.'
+    }
+}
+$work=Join-Path $workingParent ('rhwp-msix-check-'+[guid]::NewGuid().ToString('N'))
 $publish=Join-Path $work 'publish'
 $report=[ordered]@{status='failed';stage='publish';nativeSha256=(Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash}
 $null=[IO.Directory]::CreateDirectory($work)
@@ -62,7 +71,12 @@ try {
     catch { if (!$_.Exception.Message.Contains('서명된 RHWP 설치 정보')) { throw }; $refused=$true }
     if (!$refused) { throw 'The first-install helper accepted an unsigned validation package.' }
     $report.packageSha256=$digest; $report.packageBytes=(Get-Item -LiteralPath $package).Length
-    $report.fileTypes=$types; $report.unsignedRejected=$true; $report.status='passed'; $report.stage='complete'
+    $report.packageFile=[IO.Path]::GetFileName($package); $report.fileTypes=$types; $report.unsignedRejected=$true
+    if ($VerifiedPackageDirectory) {
+        $report.stage='retain verified package'
+        [IO.Directory]::Move($directory,$destination)
+    }
+    $report.status='passed'; $report.stage='complete'
 }
 catch { $report.error=$_.Exception.Message; throw }
 finally {
