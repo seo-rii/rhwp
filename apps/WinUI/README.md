@@ -49,43 +49,9 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 
 ## 로컬 맞춤법 검사 엔진 연결
 
-호출 코드에서 `Proofreader`에 `IProofreadingEngine` 구현을 넘깁니다. 앱 안에서 로드한
-라이브러리를 연결하거나, `ProcessProofreadingEngine`으로 별도 실행 파일을 연결할 수 있습니다.
-두 방식 모두 같은 요청과 결과를 사용합니다.
-
-```csharp
-var checker = new Proofreader(new ProcessProofreadingEngine(engineExecutablePath));
-var result = await checker.CheckAsync(paragraphText, "ko-KR", cancellationToken);
-```
-
-외부 엔진은 호출자가 지정한 절대 경로의 실행 파일입니다. 검사 한 번마다 새 프로세스가
-표준 입력의 UTF-8 JSON 요청 하나를 EOF까지 읽고, 표준 출력에 UTF-8 JSON 응답 하나를 쓴 뒤
-종료 코드 0으로 끝냅니다. 표준 출력은 1 MiB, 표준 오류는 64 KiB로 제한되며 기본 제한 시간은
-30초입니다. 실행 파일에는 검사할 텍스트가 전달되므로 신뢰하는 로컬 엔진을 지정합니다.
-
-요청은 문단의 원문과 언어를 담습니다. 아래의 `schemaVersion`은 요청과 응답 모두 1입니다.
-
-```json
-{"schemaVersion":1,"language":"ko-KR","text":"🙂 확인할수 있읍니다."}
-```
-
-응답 범위는 요청 원문의 유니코드 스칼라 기준 `[start, end)`입니다. 이모지 `🙂`는 한 칸이며
-`start == end`는 삽입 위치입니다. `original`에는 해당 범위의 원문을, `replacements`에는
-우선순위대로 교정 후보를 넣습니다. `ruleId`와 `message`는 생략할 수 있습니다.
-
-```json
-{
-  "schemaVersion": 1,
-  "diagnostics": [
-    {"start":5,"end":5,"original":"","replacements":[" "]},
-    {"start":7,"end":11,"original":"있읍니다","replacements":["있습니다"]}
-  ]
-}
-```
-
-문제가 없으면 `diagnostics`에 빈 배열을 반환합니다. `Proofreader`는 버전과 범위, 해당
-범위의 원문을 검증합니다. 편집기에서 후보를 적용할 때는 현재 문서의 리비전과 문단을 다시
-확인한 뒤 기존 범위 치환으로 반영합니다. 웹 호출에서도 같은 JSON 규약을 사용할 수 있습니다.
+WinUI는 다른 .NET 앱과 같은 `Rhwp.Proofreading` 라이브러리를 참조합니다. 앱 호출 코드에서
+`Proofreader`에 로컬 라이브러리 구현이나 `ProcessProofreadingEngine`을 넘깁니다.
+[공용 API와 로컬 실행 파일 규약](../../bindings/proofreading.md)
 
 ## 파일 탐색기 미리 보기
 

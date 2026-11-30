@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
-namespace Rhwp.WinUI;
+namespace Rhwp.Proofreading;
 
 /// <summary>Calls a configured local executable using one UTF-8 JSON request and response.</summary>
 public sealed class ProcessProofreadingEngine : IProofreadingEngine

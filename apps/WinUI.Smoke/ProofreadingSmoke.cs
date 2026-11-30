@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using Rhwp.WinUI;
+using Rhwp.Proofreading;
 
 internal static class ProofreadingSmoke
 {
@@ -23,6 +23,9 @@ internal static class ProofreadingSmoke
         Require(direct.Diagnostics.Count == 1 && direct.Diagnostics[0].Original == spelling.Original &&
             direct.Diagnostics[0].Replacements.SequenceEqual(spelling.Replacements),
             "the in-process engine returns a Korean replacement");
+        var versioned = await inProcess.CheckAsync(new ProofreadingRequest(1, "ko", Source));
+        Require(versioned.Diagnostics.Count == 1, "the same API accepts a versioned request");
+        await RejectAsync<ArgumentException>(inProcess.CheckAsync(new ProofreadingRequest(2, "ko", Source)));
 
         var process = new Proofreader(LocalEngine("success"));
         ProofreadingResponse response = await process.CheckAsync(Source);

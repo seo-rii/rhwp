@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace Rhwp.WinUI;
+namespace Rhwp.Proofreading;
 
 public sealed record ProofreadingRequest(
     [property: JsonRequired] int SchemaVersion,
@@ -36,14 +36,21 @@ public sealed class Proofreader
     public Proofreader(IProofreadingEngine engine) =>
         this.engine = engine ?? throw new ArgumentNullException(nameof(engine));
 
+    public Task<ProofreadingResponse> CheckAsync(
+        string text, string language = "ko-KR", CancellationToken cancellationToken = default) =>
+        CheckAsync(new ProofreadingRequest(ProofreadingProtocol.Version, language, text), cancellationToken);
+
     public async Task<ProofreadingResponse> CheckAsync(
-        string text, string language = "ko-KR", CancellationToken cancellationToken = default)
+        ProofreadingRequest request, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(text);
-        ArgumentException.ThrowIfNullOrWhiteSpace(language);
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.SchemaVersion != ProofreadingProtocol.Version)
+            throw new ArgumentException("Unsupported proofreading request version.", nameof(request));
+
+        ArgumentNullException.ThrowIfNull(request.Text);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Language);
         cancellationToken.ThrowIfCancellationRequested();
-        var offsets = GetScalarOffsets(text);
-        var request = new ProofreadingRequest(ProofreadingProtocol.Version, language, text);
+        var offsets = GetScalarOffsets(request.Text);
         var reply = await engine.CheckAsync(request, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -51,7 +58,7 @@ public sealed class Proofreader
             throw new InvalidDataException("Invalid proofreading response version or diagnostics.");
 
         return reply with { Diagnostics = Array.AsReadOnly(reply.Diagnostics
-            .Select(diagnostic => ValidateDiagnostic(text, offsets, diagnostic)).ToArray()) };
+            .Select(diagnostic => ValidateDiagnostic(request.Text, offsets, diagnostic)).ToArray()) };
     }
 
     private static List<int> GetScalarOffsets(string text)
