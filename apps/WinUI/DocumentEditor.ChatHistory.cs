@@ -13,9 +13,13 @@ public sealed partial class DocumentEditor
     private string chatArchiveSession = Guid.NewGuid().ToString("N");
     private CancellationTokenSource? chatArchiveDelay;
     private bool restoringChatArchive;
+    private string? agentWorkspaceIdentity;
+
+    internal void SetAgentWorkspaceIdentity(string identity) => agentWorkspaceIdentity = identity;
 
     private string? AgentConversationKey() => saveLocation is { } location && location.DocumentId == page?.Target.DocumentId
         ? LocalAgentConversationStore.DocumentKey(location.Location.Path)
+        : agentWorkspaceIdentity is { Length: > 0 } identity ? LocalAgentConversationStore.RecoveryKey("workspace:" + identity)
         : recoveryLease is { } lease ? LocalAgentConversationStore.RecoveryKey(lease.Id) : null;
 
     private void ScheduleAgentConversationSave()
