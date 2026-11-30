@@ -1,6 +1,18 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
+{
+    await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-contract-only", _])
+{
+    await LocalAgentObjectSmoke.RunAsync(args.Length > 1 ? args[1] : null);
+    return;
+}
+
 if (args is ["--local-agent-review-worker"] or ["--local-agent-review-worker", _])
 {
     await LocalAgentBatchSmoke.RunWorkerAsync(args.Length == 2 ? args[1] : null);
@@ -16,18 +28,6 @@ if (args is ["--local-agent-batch-contract-only"])
 if (args is ["--local-agent-conversation-contract-only"])
 {
     await LocalAgentConversationSmoke.RunAsync();
-    return;
-}
-
-if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
-{
-    await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
-    return;
-}
-
-if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-contract-only", _])
-{
-    await LocalAgentObjectSmoke.RunAsync(args.Length > 1 ? args[1] : null);
     return;
 }
 
