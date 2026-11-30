@@ -13,7 +13,7 @@ public sealed partial class DocumentEditor
     private CancellationTokenSource? agentComparisonRequest;
     private PreparedAgentBatch? agentComparison;
     private LocalAgentReview? agentComparisonReview;
-    private StackPanel? agentComparisonHost;
+    private Button? comparisonOpener;
     private Task agentComparisonCleanup = Task.CompletedTask;
 
     private void ClearAgentPageComparison()
@@ -22,9 +22,14 @@ public sealed partial class DocumentEditor
         agentComparisonRequest?.Dispose();
         agentComparisonRequest = null;
         agentComparisonReview = null;
-        agentComparisonHost?.Children.Clear();
-        if (agentComparisonHost?.Parent == ChatMessages) ChatMessages.Children.Remove(agentComparisonHost);
-        agentComparisonHost = null;
+        comparisonOpener = null;
+        if (ChatComparisonPane?.Visibility == Visibility.Visible)
+        {
+            ChatComparisonPane.Visibility = Visibility.Collapsed;
+            ChatConversationLayout.Visibility = Visibility.Visible;
+            ChatComparisonControls.Children.Clear();
+            ChatComparisonPages.Child = null;
+        }
         if (agentComparison is { } previous)
         {
             agentComparison = null;
@@ -50,42 +55,60 @@ public sealed partial class DocumentEditor
 
     private UIElement AgentPageComparisonControl(LocalAgentReview review, LocalAgentEdit entry)
     {
-        var content = new StackPanel { Spacing = 6 };
         var open = new Button { Content = "실제 쪽 전후 비교", HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetAutomationId(open, $"LocalAgentPageComparison{entry.Id}");
-        var host = new StackPanel { Spacing = 8 };
         open.Click += async (_, _) =>
         {
             if (entry.Status != LocalAgentEditStatus.Pending || page is not { } current || chatReview != review) return;
             open.IsEnabled = false;
-            await ShowAgentPageComparisonAsync(review, [entry], current, host);
+            await ShowAgentPageComparisonAsync(review, [entry], current, open);
             open.IsEnabled = entry.Status == LocalAgentEditStatus.Pending;
         };
-        content.Children.Add(open);
-        content.Children.Add(host);
-        return content;
+        return open;
+    }
+
+    private void OnCloseChatComparisonClicked(object sender, RoutedEventArgs args)
+    {
+        var opener = comparisonOpener;
+        ClearAgentPageComparison();
+        if (opener is { IsLoaded: true, IsEnabled: true }) opener.Focus(FocusState.Programmatic);
+    }
+
+    private void OnApproveChatComparisonClicked(object sender, RoutedEventArgs args)
+    {
+        if (agentComparisonReview is { } review && agentComparison is { } prepared)
+            QueueChatBatchApproval(review, prepared.Edits);
     }
 
     private async Task ShowAgentPageComparisonAsync(LocalAgentReview review, LocalAgentEdit[] entries,
-        PageInfo source, StackPanel host)
+        PageInfo source, Button opener)
     {
         ClearAgentPageComparison();
         var request = new CancellationTokenSource();
         CancellationToken comparisonToken = request.Token;
         agentComparisonRequest = request;
         agentComparisonReview = review;
-        agentComparisonHost = host;
+        comparisonOpener = opener;
         chatScroll.PauseFollowing();
+        ChatConversationLayout.Visibility = Visibility.Collapsed;
+        ChatComparisonApprove.Content = entries.Length == 1 ? "승인" : $"{entries.Length}개 함께 승인";
+        ChatComparisonApprove.IsEnabled = false;
+        ChatComparisonPane.Visibility = Visibility.Visible;
+        ChatComparisonBack.Focus(FocusState.Programmatic);
         var status = ChatText("수정안을 쪽에 배치하는 중…", 12);
         AutomationProperties.SetAutomationId(status, "LocalAgentComparisonStatus");
-        host.Children.Add(status);
+        ChatComparisonControls.Children.Add(status);
         PreparedAgentBatch? prepared = null;
         try
         {
             await agentComparisonCleanup;
             prepared = await worker.PrepareAgentBatchAsync(source, review.Context, entries, comparisonToken);
             if (closing || request.IsCancellationRequested || page?.Target != source.Target || page.FontGeneration != source.FontGeneration ||
-                chatReview != review || entries.Any(e => e.Status != LocalAgentEditStatus.Pending)) return;
+                chatReview != review || entries.Any(e => e.Status != LocalAgentEditStatus.Pending))
+            {
+                if (ReferenceEquals(agentComparisonRequest, request)) ClearAgentPageComparison();
+                return;
+            }
             agentComparison = prepared;
             prepared = null;
             var ready = agentComparison;
@@ -100,17 +123,18 @@ public sealed partial class DocumentEditor
             AutomationProperties.SetAutomationId(pages, "LocalAgentComparePage");
             var render = new Button { Content = "쪽 보기", VerticalAlignment = VerticalAlignment.Bottom };
             Grid.SetColumn(render, 1); controls.Children.Add(pages); controls.Children.Add(render);
-            host.Children.Add(controls);
+            if (pages.Maximum > 1) ChatComparisonControls.Children.Add(controls);
             var imageHost = new Grid { ColumnSpacing = 8 };
             imageHost.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
             imageHost.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
-            host.Children.Add(imageHost);
+            ChatComparisonPages.Child = imageHost;
             async Task Render()
             {
                 if (!double.IsFinite(pages.Value) || pages.Value < 1 || pages.Value > pages.Maximum ||
                     agentComparison != ready || request.IsCancellationRequested) return;
                 render.IsEnabled = false;
                 pages.IsEnabled = false;
+                ChatComparisonApprove.IsEnabled = false;
                 try
                 {
                     uint number = checked((uint)pages.Value - 1);
@@ -118,18 +142,16 @@ public sealed partial class DocumentEditor
                     await AddSide("원본", worker, ready.Before, 0);
                     await AddSide("수정안", ready.Worker, ready.After, 1);
                     if (agentComparison == ready && !request.IsCancellationRequested)
-                    {
-                        // Expanding a previous proposal grows the transcript above newer messages.
-                        // Keep the two pages in view while the user is reviewing this proposal.
-                        chatScroll.PauseFollowing();
-                        imageHost.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.5 });
-                    }
+                        ChatComparisonApprove.IsEnabled = true;
 
                     async Task AddSide(string label, NativeWorkerDispatcher owner, PageInfo document, int column)
                     {
-                        var side = new StackPanel { Spacing = 4 };
+                        var side = new Grid { RowSpacing = 4 };
+                        side.RowDefinitions.Add(new() { Height = GridLength.Auto });
+                        side.RowDefinitions.Add(new() { Height = new(1, GridUnitType.Star) });
                         side.Children.Add(ChatText(label, 12));
-                        if (number >= document.PageCount) side.Children.Add(ChatText(label == "원본" ? "새로 추가되는 쪽" : "삭제되는 쪽", 12));
+                        FrameworkElement pageContent;
+                        if (number >= document.PageCount) pageContent = ChatText(label == "원본" ? "새로 추가되는 쪽" : "삭제되는 쪽", 12);
                         else
                         {
                             var frame = await owner.RenderAgentComparisonPageAsync(document, number, comparisonToken);
@@ -141,8 +163,10 @@ public sealed partial class DocumentEditor
                             AutomationProperties.SetAutomationId(image, column == 0 ? "LocalAgentCompareBefore" : "LocalAgentCompareAfter");
                             AutomationProperties.SetName(image, $"{label} {number + 1}쪽");
                             AutomationProperties.SetAccessibilityView(image, AccessibilityView.Content);
-                            side.Children.Add(image);
+                            pageContent = image;
                         }
+                        Grid.SetRow(pageContent, 1);
+                        side.Children.Add(pageContent);
                         Grid.SetColumn(side, column); imageHost.Children.Add(side);
                     }
                 }
@@ -165,7 +189,7 @@ public sealed partial class DocumentEditor
                     try { await Render(); }
                     finally { jump.IsEnabled = true; }
                 };
-                host.Children.Insert(host.Children.IndexOf(controls), jump);
+                ChatComparisonControls.Children.Insert(ChatComparisonControls.Children.IndexOf(controls), jump);
             }
             await Render();
         }

@@ -28,10 +28,7 @@ public sealed partial class DocumentEditor
         var entries = review.Edits.Where(e => e.Status == LocalAgentEditStatus.Pending && LocalAgentBatchPlan.CanCombine(e)).ToArray();
         if (entries.Length < 2) return;
         ChatPreviewBatch.IsEnabled = false;
-        var host = new StackPanel { Spacing = 8 };
-        ChatMessages.Children.Add(host);
-        await ShowAgentPageComparisonAsync(review, entries, current, host);
-        FollowChatEnd();
+        await ShowAgentPageComparisonAsync(review, entries, current, ChatPreviewBatch);
         RefreshChatBatchActions();
     }
 

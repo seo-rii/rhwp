@@ -77,6 +77,20 @@ function Invoke-Chat([string]$id) {
     $invoke = Get-ChatPattern $id ([System.Windows.Automation.InvokePattern]::Pattern)
     $invoke.Invoke()
 }
+function Wait-ComparisonPages {
+    Wait-Chat 'the original and proposed page pixels before approval' {
+        param($w)
+        $left = Find-ChatElement $w 'LocalAgentCompareBefore'
+        $right = Find-ChatElement $w 'LocalAgentCompareAfter'
+        $approve = Find-ChatElement $w 'LocalAgentComparisonApprove'
+        $back = Find-ChatElement $w 'LocalAgentComparisonBack'
+        $left -and $right -and $left.Current.Name -ceq '원본 1쪽' -and $right.Current.Name -ceq '수정안 1쪽' -and
+            !$left.Current.IsOffscreen -and !$right.Current.IsOffscreen -and
+            $left.Current.BoundingRectangle.Width -gt 16 -and $left.Current.BoundingRectangle.Height -gt 16 -and
+            $right.Current.BoundingRectangle.Width -gt 16 -and $right.Current.BoundingRectangle.Height -gt 16 -and
+            $approve.Current.IsEnabled -and !$approve.Current.IsOffscreen -and $back.Current.IsEnabled -and !$back.Current.IsOffscreen
+    }
+}
 function Open-Chat([switch]$Blank) {
     $window = Wait-Chat 'loaded document and visible AI menu' {
         param($w)
@@ -138,7 +152,7 @@ function Get-ChatDiagnostics {
     $state = [ordered]@{}
     foreach ($id in @('LocalAgentChatProvider', 'LocalAgentChatInstruction', 'LocalAgentChatAutoApprove',
         'LocalAgentChatSend', 'LocalAgentChatReset', 'LocalAgentChatStatus', 'LocalAgentComparisonStatus',
-        'LocalAgentCompareBefore', 'LocalAgentCompareAfter')) {
+        'LocalAgentCompareBefore', 'LocalAgentCompareAfter', 'LocalAgentComparisonBack', 'LocalAgentComparisonApprove')) {
         $element = Find-ChatElement $window $id
         if (!$element) { $state[$id] = 'absent'; continue }
         $state[$id] = "enabled=$($element.Current.IsEnabled), offscreen=$($element.Current.IsOffscreen)"
@@ -202,19 +216,23 @@ try {
     $proof.manualTranscript = $order
     Invoke-Chat 'LocalAgentChatReject2'
     Invoke-Chat 'LocalAgentPageComparison1'
-    $compared = Wait-Chat 'the original and proposed page pixels before approval' {
-        param($w)
-        $left = Find-ChatElement $w 'LocalAgentCompareBefore'
-        $right = Find-ChatElement $w 'LocalAgentCompareAfter'
-        $left -and $right -and $left.Current.Name -ceq '원본 1쪽' -and $right.Current.Name -ceq '수정안 1쪽' -and
-            !$left.Current.IsOffscreen -and !$right.Current.IsOffscreen -and
-            $left.Current.BoundingRectangle.Width -gt 0 -and $left.Current.BoundingRectangle.Height -gt 0 -and
-            $right.Current.BoundingRectangle.Width -gt 0 -and $right.Current.BoundingRectangle.Height -gt 0 -and
-            (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled
-    }
+    $compared = Wait-ComparisonPages
     $proof.renderedComparison = @((Find-ChatElement $compared 'LocalAgentCompareBefore').Current.Name,
         (Find-ChatElement $compared 'LocalAgentCompareAfter').Current.Name)
-    Invoke-Chat 'LocalAgentChatApprove1'
+    $proof.comparisonBounds = @(foreach ($id in @('LocalAgentCompareBefore', 'LocalAgentCompareAfter')) {
+        $bounds = (Find-ChatElement $compared $id).Current.BoundingRectangle
+        @{ id = $id; width = $bounds.Width; height = $bounds.Height }
+    })
+    Invoke-Chat 'LocalAgentComparisonBack'
+    $null = Wait-Chat 'the pending proposal after returning from comparison' {
+        param($w)
+        (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled -and
+            (Find-ChatElement $w 'LocalAgentChatDecision2').Current.Name -ceq '거부됨' -and
+            !(Find-ChatElement $w 'LocalAgentCompareBefore')
+    }
+    Invoke-Chat 'LocalAgentPageComparison1'
+    $null = Wait-ComparisonPages
+    Invoke-Chat 'LocalAgentComparisonApprove'
     $window = Wait-Chat 'read-back of the accepted cell and preserved rejected cell' {
         param($w) (Read-LatestChatAnswer $w) -ceq '승인 한 칸과 거부 한 칸 확인' -and
             (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
