@@ -26,7 +26,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::accessibility::{NativeAccessibilityRequest, NativeAccessibilitySnapshot};
-use super::clipboard::{NativeClipboardPayload, MAX_CLIPBOARD_BYTES};
+use super::clipboard::{
+    NativeClipboardPayload, NativeClipboardSource, MAX_CLIPBOARD_BYTES, MAX_FRAGMENT_BYTES,
+};
 use super::commands::{
     NativeCommandOutcome, NativeEditCommand, NativeImeContext, NativeSelectionFormatting,
 };
@@ -311,6 +313,19 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         expected: Box<NativeImeEditContext>,
         edit: NativeImeEdit,
+    },
+    CopyFragment {
+        target: NativeRuntimeTarget,
+        source: NativeClipboardSource,
+    },
+    RemoveFragment {
+        target: NativeRuntimeTarget,
+        source: NativeClipboardSource,
+    },
+    #[serde(skip_deserializing)]
+    PasteFragment {
+        target: NativeRuntimeTarget,
+        bytes: Vec<u8>,
     },
     CopySelection {
         target: NativeRuntimeTarget,
@@ -693,6 +708,16 @@ impl NativeRuntimeCommand {
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),
             Self::PasteHtml { html, .. } => Some(html.capacity()),
+            Self::CopyFragment { source, .. } => source
+                .retained_bytes()
+                .checked_add(MAX_FRAGMENT_BYTES + MAX_CLIPBOARD_BYTES),
+            Self::RemoveFragment { source, .. } => Some(source.retained_bytes()),
+            Self::PasteFragment { bytes, .. } => {
+                if bytes.len() > MAX_FRAGMENT_BYTES {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                Some(bytes.capacity())
+            }
             Self::CopySelection { .. } | Self::CutSelection { .. } => Some(MAX_CLIPBOARD_BYTES),
             Self::BeginEdit { selection, .. }
             | Self::SetSelection { selection, .. }
@@ -1067,6 +1092,11 @@ pub enum NativeRuntimeOutput {
     },
     ImeContext(NativeImeContext),
     ImeEditContext(Box<NativeImeEditContext>),
+    ClipboardFragment {
+        target: NativeRuntimeTarget,
+        payload: NativeClipboardPayload,
+        bytes: Box<[u8]>,
+    },
     Clipboard {
         payload: NativeClipboardPayload,
         outcome: Option<NativeEditOutcome>,
@@ -1180,6 +1210,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::SystemFontFamilies { .. } => "SystemFontFamilies",
             Self::ImeContext(_) => "ImeContext",
             Self::ImeEditContext(_) => "ImeEditContext",
+            Self::ClipboardFragment { .. } => "ClipboardFragment",
             Self::Clipboard { .. } => "Clipboard",
             Self::Accessibility { .. } => "Accessibility",
             Self::SearchText { .. } => "SearchText",

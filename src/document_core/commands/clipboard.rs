@@ -1,5 +1,8 @@
 //! 내부 클립보드 + HTML 내보내기 관련 native 메서드
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_fragment;
+
 use super::super::helpers::{
     clipboard_color_to_css, clipboard_escape_html, detect_clipboard_image_mime,
     logical_paragraph_length, logical_to_text_offset, utf16_pos_to_char_idx,
@@ -859,7 +862,7 @@ impl DocumentCore {
         Ok(result)
     }
 
-    fn copy_control_data(
+    pub(crate) fn copy_control_data(
         &self,
         section_idx: usize,
         para_idx: usize,
