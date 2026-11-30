@@ -535,7 +535,7 @@ public sealed partial class DocumentEditor
         public void Commit(PageInfo page, PageTile tile, PageViewport viewport, double zoom, PageFrame frame)
         {
             bool cached = rasters.TryGetValue(tile, out Raster? previous);
-            Image image = previous?.Image ?? new Image { Stretch = Stretch.Fill };
+            Image image = previous?.Image ?? new Image { Stretch = Stretch.Fill, UseLayoutRounding = false };
             var bitmap = image.Source as WriteableBitmap;
             if (bitmap is null || bitmap.PixelWidth != frame.PixelWidth || bitmap.PixelHeight != frame.PixelHeight)
                 bitmap = new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);

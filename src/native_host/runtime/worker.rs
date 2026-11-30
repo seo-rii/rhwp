@@ -732,6 +732,7 @@ fn execute(
             page,
             region,
             scale,
+            sampling_border,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -740,10 +741,11 @@ fn execute(
             }
             #[cfg(feature = "native-skia")]
             {
-                let frame = doc.session().render_tiled_region_cancellable(
+                let frame = doc.session().render_display_tile_cancellable(
                     page,
                     region.into(),
                     scale,
+                    sampling_border,
                     || {
                         phase.load(Ordering::Acquire) != CANCELLED
                             && shared.lifecycle.load(Ordering::Acquire) == RUNNING
@@ -761,7 +763,7 @@ fn execute(
             }
             #[cfg(not(feature = "native-skia"))]
             {
-                let _ = (region, scale, shared, phase);
+                let _ = (region, scale, sampling_border, shared, phase);
                 Err(NativeHostError::FeatureDisabled)
             }
         }

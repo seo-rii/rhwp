@@ -393,6 +393,8 @@ pub enum NativeRuntimeCommand {
         page: u32,
         region: NativeRuntimeRegion,
         scale: f64,
+        #[serde(default)]
+        sampling_border: u8,
     },
     /// Combined full-page and tile raster retention, separate from renderer resources.
     SetRasterCacheLimit {
@@ -569,6 +571,14 @@ impl NativeRuntimeCommand {
             } else {
                 0
             });
+        }
+        if let Self::RenderTiledRegion {
+            sampling_border, ..
+        } = self
+        {
+            if !matches!(sampling_border, 0 | 2) {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
         }
         if let Self::RenderRegion { region, scale, .. }
         | Self::RenderTiledRegion { region, scale, .. } = self

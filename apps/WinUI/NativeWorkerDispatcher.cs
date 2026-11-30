@@ -29,6 +29,7 @@ internal sealed partial class NativeWorkerDispatcher
     private readonly object gate = new();
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closing;
+    private bool tileSamplingAvailable;
 
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
@@ -156,6 +157,7 @@ internal sealed partial class NativeWorkerDispatcher
 
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
+        tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
         ShapePropertiesAvailable = HasCapability(capabilities, "shapeObjectProperties");
         ShapeTextAvailable = HasCapability(capabilities, "shapeTextEditing");
@@ -240,14 +242,15 @@ internal sealed partial class NativeWorkerDispatcher
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation)
     {
-        RasterWindow window = viewport.Pixels;
+        RasterWindow window = tileSamplingAvailable ? viewport.Pixels : viewport.UnpaddedPixels;
         RenderRegion region = viewport.Region.Width > 0 && viewport.Region.Height > 0 && viewport.Scale > 0
             ? window.ToNativeRegion(viewport.Scale) : viewport.Region;
-        JsonElement frame = Submit(handle, new
-        {
-            op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
-            region, viewport.Scale,
-        }, cancellation);
+        object request = tileSamplingAvailable && viewport.TilePixels is not null
+            ? new { op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
+                region, viewport.Scale, samplingBorder = PageTile.SamplingBorder }
+            : new { op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
+                region, viewport.Scale };
+        JsonElement frame = Submit(handle, request, cancellation);
         ulong buffer = frame.GetProperty("buffer").GetUInt64();
         try
         {

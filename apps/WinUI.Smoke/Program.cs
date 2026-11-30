@@ -25,6 +25,12 @@ if (args is ["--status-progress-contract-only"])
     return;
 }
 
+if (args is ["--image-tile-seam-fixture", var imageFixture])
+{
+    await ResponsivePaintSmoke.WritePictureFixtureAsync(imageFixture);
+    return;
+}
+
 if (args is ["--typing-paint-contract-only"])
 {
     await ResponsivePaintSmoke.RunAsync();

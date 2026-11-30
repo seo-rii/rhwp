@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string] $Fixture,
     [Parameter(Mandatory)][string] $Helpers,
     [Parameter(Mandatory)][string] $Evidence,
-    [ValidateSet('All','Color','Toolbar','Settings','Panels')][string] $Scenario = 'All'
+    [ValidateSet('All','Color','Toolbar','Settings','Panels')][string] $Scenario = 'All',
+    [string] $SmokePath
 )
 $ErrorActionPreference = 'Stop'
 . $Helpers
@@ -188,6 +189,10 @@ try {
         $null=Wait-RhwpState $app 'blank paragraph undone' {param($x) @(Read-RhwpParagraphs $x) -ccontains ($sample+'7')}
 
         $report.caret=(Read-Runs)
+        if ($SmokePath) {
+            . (Join-Path $PSScriptRoot 'ImageTileSeams.ps1')
+            $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence
+        }
     }
     if ($Scenario -in @('All','Toolbar')) {
         $report.stage='fold command, keyboard and persistence'

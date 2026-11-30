@@ -507,9 +507,11 @@ try {
         }
     }
     Invoke-PreviewCheck 'Details pane thumbnails through the Windows Shell' {
-        $binary=[RhwpExplorerPreviewProbe]::Thumbnail($files['.hwp'])
-        $xml=[RhwpExplorerPreviewProbe]::Thumbnail($files['.hwpx'])
-        $report.thumbnails=@($binary,$xml)
+        $report.thumbnails=@()
+        try { $binary=[RhwpExplorerPreviewProbe]::Thumbnail($files['.hwp']) }
+        finally { $report.thumbnails+=@([RhwpExplorerPreviewProbe]::LastThumbnail) }
+        try { $xml=[RhwpExplorerPreviewProbe]::Thumbnail($files['.hwpx']) }
+        finally { $report.thumbnails+=@([RhwpExplorerPreviewProbe]::LastThumbnail) }
         if ($binary.Extracted.Signature -ceq $xml.Extracted.Signature -or $binary.ShellImage.Signature -ceq $xml.ShellImage.Signature) {
             throw 'HWP and HWPX Shell thumbnails displayed the same pixels for two different first pages.'
         }
