@@ -106,7 +106,8 @@ function Run-TrialProcess([string]$mode,$sid,$credential,$capture) {
          $receipt.error -in @('The disposable profile must start without an RHWP preview CLSID.','The disposable profile contains a prior RHWP preview registration.')))
     $alternate=($mode -eq 'sameSidSafer' -and
         ($attempt.exitCode -eq 78 -or $attempt.token.environmentBlock -eq 'editor-token' -or $existingProfile -or ($attempt.token.clrActivation -eq '0x80040154') -or
-            ($receipt.stage -in @('real out-of-process preview, resize, switch and unload','real preview, resize, switch and unload') -and $receipt.hresult -eq '0x80040154')))
+            ($receipt.stage -in @('real out-of-process preview, resize, switch and unload','real preview, resize, switch and unload',
+                'Details pane thumbnails through the Windows Shell') -and $receipt.hresult -eq '0x80040154')))
     return [pscustomobject]@{allowAlternate=$alternate;original=$receipt;passed=($attempt.exitCode -eq 0 -and $attempt.token.phase -eq 'passed' -and $receipt.status -eq 'passed')}
 }
 try {
