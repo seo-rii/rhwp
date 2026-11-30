@@ -92,6 +92,19 @@ try {
             executableBytes=$manifest.executableBytes;executableSha256=$manifest.executableSha256;acceptance='evidence/acceptance.json'
         })
     } @('inputs','toolchain')
+    Invoke-Check 'unsigned-msix' {
+        $script=Join-Path $smokeRoot 'Verify-MsixBuild.ps1'
+        $receipt=Join-Path $evidence 'unsigned-msix.json'
+        $options=@('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$script,
+            '-NativeDll',$dll,'-Dotnet',$dotnet,'-Evidence',$receipt,'-VerifiedPackageDirectory',(Join-Path $client 'msix'))
+        Run-Tool 'unsigned-msix' $desktopPowerShell $options 600
+        Confirm-Receipt 'unsigned-msix' $candidate
+        $package=Get-Content -Raw -LiteralPath $receipt -Encoding UTF8 | ConvertFrom-Json
+        if (!$package.unsignedRejected -or $package.nativeSha256 -ne $manifest.nativeSha256 -or
+            $package.packageSha256 -ne (File-Sha (Join-Path (Join-Path $client 'msix') $package.packageFile))) {
+            throw 'The retained MSIX does not match the package acceptance record.'
+        }
+    } @('inputs','toolchain')
     Invoke-Check 'smoke-build' {
         Run-Tool 'smoke-build' $dotnet @('build',(Join-Path $smokeRoot 'Rhwp.WinUI.Smoke.csproj'),'-c','Release','-r','win-x64','--self-contained','false','-p:UseAppHost=true','-o',$smokeDir) 300
         Copy-Item -LiteralPath $dll -Destination $smokeDir
@@ -110,7 +123,16 @@ try {
         @{name='live-property';args=@('--live-property-contract-only')},
         @{name='explorer-preview-registration';args=@('--explorer-preview-registration-contract-only')},
         @{name='typing-paint';args=@('--typing-paint-contract-only')},
+        @{name='document-backup';args=@('--document-backup-contract-only')},
+        @{name='document-history';args=@('--document-history-contract-only')},
+        @{name='document-recovery';args=@('--document-recovery-contract-only')},
+        @{name='workspace';args=@('--workspace-contract-only')},
+        @{name='shortcut-settings';args=@('--shortcut-settings-contract-only')},
+        @{name='app-update';args=@('--app-update-contract-only')},
         @{name='local-agent';args=@('--local-agent-contract-only')},
+        @{name='local-agent-batch';args=@('--local-agent-batch-contract-only')},
+        @{name='local-agent-conversation';args=@('--local-agent-conversation-contract-only')},
+        @{name='local-agent-review';args=@('--local-agent-review-worker',$form)},
         @{name='local-agent-page';args=@('--local-agent-page-worker',$form)},
         @{name='local-agent-objects';args=@('--local-agent-objects-contract-only',(Join-Path $repo 'samples/chart/세로막대형/묶은세로막대형.hwpx'))},
         @{name='local-agent-formatting';args=@('--local-agent-formatting-contract-only',(Join-Path $repo 'tests/fixtures/page_number_position/hancom-page-number-sections.hwpx'))},
@@ -120,12 +142,18 @@ try {
     )) {
         Invoke-Check $spec.name { With-ProbeProfile { Run-Tool $spec.name $smokeExe $spec.args 240 } } @('smoke-build')
     }
+    Invoke-Check 'windows-update-helper' {
+        Run-Tool 'windows-update-helper' $desktopPowerShell @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $smokeRoot 'Verify-AppUpdateContract.ps1')) 120
+    } @('inputs')
     Invoke-Check 'gui-live-properties' { Run-Gui 'gui-live-properties' (Join-Path $smokeRoot 'Verify-LiveProperties.ps1') $candidate @('-Helpers',$helper,'-Fixture',$table) } @('publish','inputs')
     Invoke-Check 'gui-agent-chat' { Run-Gui 'gui-agent-chat' (Join-Path $smokeRoot 'Verify-AgentChat.ps1') $candidate @('-SmokePath',$smokeExe,'-Fixture',$form,'-PicturePicker') } @('publish','smoke-build')
     foreach ($scenario in @('Color','Toolbar','Settings','Panels')) {
         $label='gui-workspace-'+$scenario.ToLowerInvariant()
         Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario,'-SmokePath',$smokeExe) } @('publish','inputs')
     }
+    Invoke-Check 'gui-workspace-restart' {
+        Run-Gui 'gui-workspace-restart' (Join-Path $smokeRoot 'Verify-WorkspaceRestart.ps1') $candidate @('-Helpers',$helper,'-Fixture',$textFixture)
+    } @('publish','inputs')
     $pdfFixture=Join-Path $work 'export-progress-160.hwpx'
     Invoke-Check 'make-pdf-fixture' {
         $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
@@ -147,7 +175,8 @@ try {
         @{name='nested-table-grid'; script='native_table_cell_selection_contract.py'},
         @{name='nested-cell-retained-borders'; script='native_nested_border_contract.py'},
         @{name='nested-picture-insertion'; script='native_picture_contract.py'},
-        @{name='native-ime-editing'; script='native_ime_edit_contract.py'}
+        @{name='native-ime-editing'; script='native_ime_edit_contract.py'},
+        @{name='native-rich-clipboard'; script='native_rich_clipboard_contract.py'}
     )) {
         Invoke-Check $nativeCheck.name {
             $python=(Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
