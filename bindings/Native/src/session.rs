@@ -449,7 +449,7 @@ enum HostRequest {
     },
     WorkerSubmit {
         worker: u64,
-        command: NativeRuntimeCommand,
+        command: Box<NativeRuntimeCommand>,
     },
     WorkerOpen {
         worker: u64,
@@ -598,7 +598,7 @@ pub unsafe extern "C" fn rhwp_native_host_request(
             HostRequest::WorkerSubmit { worker, command } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
-                Ok(worker_submit_result(runtime.try_submit(command)))
+                Ok(worker_submit_result(runtime.try_submit(*command)))
             }),
             HostRequest::WorkerOpen { worker,replace,password } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
