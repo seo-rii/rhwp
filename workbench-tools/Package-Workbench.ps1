@@ -124,7 +124,7 @@ try {
     Invoke-Check 'gui-agent-chat' { Run-Gui 'gui-agent-chat' (Join-Path $smokeRoot 'Verify-AgentChat.ps1') $candidate @('-SmokePath',$smokeExe,'-Fixture',$form,'-PicturePicker') } @('publish','smoke-build')
     foreach ($scenario in @('Color','Toolbar','Settings','Panels')) {
         $label='gui-workspace-'+$scenario.ToLowerInvariant()
-        Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario) } @('publish','inputs')
+        Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario,'-SmokePath',$smokeExe) } @('publish','inputs')
     }
     $pdfFixture=Join-Path $work 'export-progress-160.hwpx'
     Invoke-Check 'make-pdf-fixture' {
