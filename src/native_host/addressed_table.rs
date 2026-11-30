@@ -290,6 +290,7 @@ impl NativeEditor {
                 paragraph: paragraph as u32,
                 scalar_offset: 0,
                 cell_path: vec![],
+                inline_affinity: 0,
             };
             let first = Self::create_table_at(core, at, rows, columns)?;
             populate_table(core, first, &cells)

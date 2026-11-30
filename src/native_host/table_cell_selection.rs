@@ -449,6 +449,7 @@ impl<'a> LayoutTableAddress<'a> {
             paragraph: self.paragraph.try_into().ok()?,
             scalar_offset: 0,
             cell_path: path,
+            inline_affinity: 0,
         })
     }
 }

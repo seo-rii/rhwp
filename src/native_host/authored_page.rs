@@ -175,6 +175,7 @@ fn visit_tables<'a>(
                 paragraph: i as u32,
                 scalar_offset: 0,
                 cell_path: vec![],
+                inline_affinity: 0,
             };
             if !paragraph(p, &mut pos, &mut n, &mut visit) {
                 return;
@@ -293,6 +294,7 @@ impl NativeEditor {
                 paragraph: start as u32,
                 scalar_offset: 0,
                 cell_path: vec![],
+                inline_affinity: 0,
             };
             with_batch(core, |core| {
                 for block in blocks {

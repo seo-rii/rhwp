@@ -24,6 +24,7 @@ fn editor() -> NativeEditor {
         paragraph: 0,
         scalar_offset: 1,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     };
     NativeEditor::new(
         NativeDocumentSession::from_core(core),
