@@ -1094,7 +1094,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxCreateTableRows":MAX_CREATE_TABLE_ROWS,
         "maxCreateTableColumns":MAX_CREATE_TABLE_COLUMNS,
         "maxCreateTableCells":MAX_CREATE_TABLE_CELLS,
-        "renderTiledRegion":cfg!(feature="native-skia"),"rasterCacheControls":cfg!(feature="native-skia"),
+        "renderTiledRegion":cfg!(feature="native-skia"),"workerTileSampling":cfg!(feature="native-skia"),"rasterCacheControls":cfg!(feature="native-skia"),
         "cooperativeTiledCancellation":cfg!(feature="native-skia"),"presentation":crate::presentation::capabilities(),"gpuGl":crate::gpu_gl::capabilities(),
         "recoveryOpen":true,
         "tableCellTextClipboard":true,
