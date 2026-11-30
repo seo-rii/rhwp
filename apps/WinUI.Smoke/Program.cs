@@ -65,6 +65,12 @@ if (args is ["--document-recovery-contract-only"])
     return;
 }
 
+if (args is ["--workspace-contract-only"])
+{
+    await WorkspaceSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--document-history-contract-only"])
 {
     await DocumentHistorySmoke.RunAsync();

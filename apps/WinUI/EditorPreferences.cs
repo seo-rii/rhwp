@@ -51,6 +51,7 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public bool ToolbarCollapsed { get; init; }
     public string[] QuickActions { get; init; } = DefaultQuickActions;
     public bool OpenDocumentsInTabs { get; init; } = true;
+    public bool RestoreWorkspaceOnStartup { get; init; } = true;
     public DocumentTabPlacement TabPlacement { get; init; } = DocumentTabPlacement.BesideMenu;
     public bool ShowRecentFonts { get; init; } = true;
     public int RecentFontCount { get; init; } = 3;

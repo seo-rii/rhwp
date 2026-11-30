@@ -88,9 +88,15 @@ public sealed partial class DocumentEditor
                 Items = { "상단 메뉴 옆", "상단 메뉴 아래" }, SelectedIndex = (int)preferences.TabPlacement,
             };
             AutomationProperties.SetAutomationId(tabPlacement, "DocumentTabPlacement");
+            var restoreWorkspace = new CheckBox
+            {
+                Content = "다시 시작할 때 창과 문서 탭 복원",
+                IsChecked = preferences.RestoreWorkspaceOnStartup,
+            };
+            AutomationProperties.SetAutomationId(restoreWorkspace, "RestoreWorkspaceOnStartup");
             var general = new StackPanel
             {
-                Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs, tabPlacement },
+                Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs, tabPlacement, restoreWorkspace },
             };
 
             var smoothNavigation = new CheckBox
@@ -194,6 +200,7 @@ public sealed partial class DocumentEditor
             ObserveChoice(tabPlacement, (s, v) => s with { TabPlacement = (DocumentTabPlacement)v });
             ObserveChoice(recentCount, (s, v) => s with { RecentFontCount = v + 1 });
             ObserveToggle(openDocumentsInTabs, (s, v) => s with { OpenDocumentsInTabs = v });
+            ObserveToggle(restoreWorkspace, (s, v) => s with { RestoreWorkspaceOnStartup = v });
             ObserveToggle(smoothNavigation, (s, v) => s with { SmoothKeyboardNavigation = v });
             ObserveToggle(showRecent, (s, v) => s with { ShowRecentFonts = v });
             ObserveToggle(autoSave, (s, v) => s with { AutoSaveOriginal = v });

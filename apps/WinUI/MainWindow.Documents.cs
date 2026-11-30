@@ -9,9 +9,10 @@ public sealed partial class MainWindow
 {
     internal bool CanAcceptFileActivation => !managingDocuments && !closingWindow && ActiveEditor is { CanSwitchAway: true };
 
-    internal DocumentEditor AddEditor()
+    internal DocumentEditor AddEditor(WorkspaceTab? workspace = null)
     {
         var editor = new DocumentEditor();
+        if (workspace is not null) editor.SetPendingWorkspace(workspace);
         var tab = new TabViewItem
         {
             Header = editor.DocumentTitle,
@@ -34,6 +35,7 @@ public sealed partial class MainWindow
         managingDocuments = true;
         try
         {
+            await editor.RestorePendingWorkspaceAsync();
             await editor.SettleForTabSwitchAsync();
             if (!editor.CanTransferView)
                 return;
@@ -147,6 +149,7 @@ public sealed partial class MainWindow
             }
             await selected.FinishCloseAsync();
             RemoveTab(tab);
+            await app.SaveWorkspaceAsync();
             if (tabs.TabItems.Count == 0)
                 CloseWindow();
         }
@@ -190,6 +193,8 @@ public sealed partial class MainWindow
                 }
             }
 
+            ShowTab(original);
+            await app.SaveWorkspaceAsync(closing: this);
             await Task.WhenAll(tabsToClose.Select(tab => ((DocumentEditor)tab.Tag).FinishCloseAsync()));
             foreach (TabViewItem tab in tabsToClose)
                 ((DocumentEditor)tab.Tag).DetachFromWindow();
@@ -286,6 +291,7 @@ public sealed partial class MainWindow
         if (previous is not null)
             previous.Visibility = Visibility.Collapsed;
         UpdateTitle(editor);
+        if (!restoringWorkspaceWindow) _ = editor.RestorePendingWorkspaceAsync();
     }
 
     private void InsertTab(TabViewItem tab, int index)
