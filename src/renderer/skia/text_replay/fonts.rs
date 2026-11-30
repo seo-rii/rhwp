@@ -55,7 +55,10 @@ fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<System
             return None;
         }
         let index = u32::try_from(index).ok()?;
-        let mut face = super::super::font_catalog::typeface_from_data(font_mgr, &bytes, index)?;
+        let retained = bytes.len();
+        let collection = bytes.starts_with(b"ttcf");
+        let mut face =
+            super::super::font_catalog::typeface_from_system_program(font_mgr, bytes, index)?;
         let coordinates = original.variation_design_position().unwrap_or_default();
         if !coordinates.is_empty() {
             let mut arguments =
@@ -71,7 +74,7 @@ fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<System
             face = face.clone_with_arguments(&arguments)?;
         }
         let static_truetype = index == 0
-            && bytes.get(..4) != Some(b"ttcf")
+            && !collection
             && original.font_style() == face.font_style()
             && original.read_table_tags().is_some_and(|tags| {
                 tags.contains(&u32::from_be_bytes(*b"glyf"))
@@ -87,7 +90,7 @@ fn system_program_face(font_mgr: &FontMgr, original: &Typeface) -> Option<System
                 face,
                 static_truetype,
             },
-            bytes.len(),
+            retained,
         ))
     })();
     let retained = prepared.as_ref().map_or(0, |(_, bytes)| *bytes);
@@ -360,4 +363,50 @@ pub(super) fn draw_positioned_cluster(
         }
     }
     canvas.draw_str(text, origin, font, paint);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skia_safe::{font_arguments::variation_position::Coordinate, Data, FourByteTag};
+    use std::path::Path;
+
+    #[test]
+    fn reopened_system_program_preserves_each_variation_axis() {
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("ttfs/redistributable/happiness-sans/HappinessSansVF.ttf"),
+        )
+        .unwrap();
+        let mgr = FontMgr::default();
+        let source = mgr
+            .new_from_data(Data::new_with_owner(bytes), None)
+            .unwrap();
+        let weight = FourByteTag::from_chars('w', 'g', 'h', 't');
+        let optical_size = FourByteTag::from_chars('o', 'p', 's', 'z');
+        for (wght, opsz) in [(400.0, 900.0), (900.0, 400.0)] {
+            let coordinates = [
+                Coordinate {
+                    axis: weight,
+                    value: wght,
+                },
+                Coordinate {
+                    axis: optical_size,
+                    value: opsz,
+                },
+            ];
+            let mut args = FontArguments::new().set_variation_design_position(VariationPosition {
+                coordinates: &coordinates,
+            });
+            args.set_collection_index(0);
+            let original = source.clone_with_arguments(&args).unwrap();
+            let prepared = system_program_face(&mgr, &original).unwrap().face;
+            let actual = prepared.variation_design_position().unwrap();
+            for item in &coordinates {
+                assert!(actual
+                    .iter()
+                    .any(|axis| axis.axis == item.axis && (axis.value - item.value).abs() < 0.001));
+            }
+        }
+    }
 }

@@ -104,10 +104,12 @@ fn try_inject_char_overlap_text<S: crate::storage::Storage>(
     storage: &S,
 ) -> Result<(), S::Error> {
     // CharOverlap·Ruby 컨트롤과 인덱스 수집. 덧말도 제어 문자 한 칸에 본말을 그린다.
-    let char_overlap_indices: Vec<(usize, &Control)> =
-        storage.collect(para.controls.iter().enumerate().filter(|(_, c)| {
-            matches!(c, Control::CharOverlap(_) | Control::Ruby(_))
-        }))?;
+    let char_overlap_indices: Vec<(usize, &Control)> = storage.collect(
+        para.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Control::CharOverlap(_) | Control::Ruby(_))),
+    )?;
 
     if char_overlap_indices.is_empty() {
         return Ok(());
@@ -386,61 +388,60 @@ pub fn estimate_composed_line_width(line: &ComposedLine, styles: &ResolvedStyleS
     }
 }
 
-/// Stored-row validation repeatedly measures the same runs in untouched paragraphs.
-/// Slots only select a candidate. Both the displayed text and its resolved style
-/// must match before a measurement can be reused.
+/// Stored rows in a section revisit many runs from the same style and language.
+/// Runs can resolve to different metrics in that slot (e.g. literal vs. regenerated
+/// spaces). Compare the complete style before sharing any text measurement.
 #[derive(Debug, Default)]
 pub(crate) struct ComposedRunWidths {
-    styles: std::collections::HashMap<usize, StyleRunWidths>,
+    styles: std::collections::HashMap<(u32, usize), Vec<StyleRunWidths>>,
+    style_count: usize,
+    width_count: usize,
 }
 
 #[derive(Debug)]
 struct StyleRunWidths {
     style: TextStyle,
-    widths: Vec<Option<(Box<str>, f64)>>,
+    widths: std::collections::HashMap<Box<str>, f64>,
 }
 
 impl ComposedRunWidths {
     fn measure(&mut self, run: &ComposedTextRun, text: &str, style: TextStyle) -> f64 {
-        use std::hash::{Hash, Hasher};
-
-        const STYLE_SLOTS: usize = 64;
-        const TEXT_SLOTS: usize = 128;
+        const MAX_STYLES: usize = 256;
+        const MAX_WIDTHS: usize = 8192;
         const MAX_TEXT_BYTES: usize = 256;
 
-        // Supplemental snapshots may be deactivated in place. Their advances
-        // must follow the live snapshot even if the rest of TextStyle is equal.
+        // Supplemental snapshots may be deactivated in place.
         if text.len() > MAX_TEXT_BYTES || style.supplemental_metrics.is_some() {
             return estimate_text_width(text, &style);
         }
-        let style_slot = (run.char_style_id as usize)
-            .wrapping_mul(crate::renderer::style_resolver::LANG_COUNT)
-            .wrapping_add(run.lang_index)
-            % STYLE_SLOTS;
-        let widths = match self.styles.entry(style_slot) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let current = entry.into_mut();
-                if current.style != style {
-                    current.style = style;
-                    current.widths.fill_with(|| None);
-                }
-                current
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(StyleRunWidths {
-                style,
-                widths: (0..TEXT_SLOTS).map(|_| None).collect(),
-            }),
-        };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
-        let slot = &mut widths.widths[hasher.finish() as usize % TEXT_SLOTS];
-        if let Some((cached_text, width)) = slot {
-            if cached_text.as_ref() == text {
-                return *width;
-            }
+        let key = (run.char_style_id, run.lang_index);
+        let variants = self.styles.get(&key);
+        let mut index = variants.and_then(|v| v.iter().position(|entry| entry.style == style));
+        if let Some(width) = variants.zip(index).and_then(|(v, i)| v[i].widths.get(text)) {
+            return *width;
         }
-        let width = estimate_text_width(text, &widths.style);
-        *slot = Some((text.into(), width));
+
+        let width = estimate_text_width(text, &style);
+        // Bound aggregate storage across all source slots, including documents
+        // that introduce a different character shape for every run. A full
+        // generation remains available for hits until a miss needs space.
+        if self.width_count == MAX_WIDTHS || (index.is_none() && self.style_count == MAX_STYLES) {
+            self.styles.clear();
+            self.style_count = 0;
+            self.width_count = 0;
+            index = None;
+        }
+        let variants = self.styles.entry(key).or_default();
+        let i = index.unwrap_or_else(|| {
+            self.style_count += 1;
+            variants.push(StyleRunWidths {
+                style,
+                widths: Default::default(),
+            });
+            variants.len() - 1
+        });
+        variants[i].widths.insert(text.into(), width);
+        self.width_count += 1;
         width
     }
 }
@@ -519,6 +520,67 @@ mod stored_run_width_tests {
                 estimate_text_width(text, style)
             );
         }
+    }
+
+    #[test]
+    fn alternating_styles_and_source_slots_keep_distinct_widths() {
+        let run = ComposedTextRun::default();
+        // These two source IDs collided in the old fixed set of style slots.
+        let other = ComposedTextRun {
+            char_style_id: 64,
+            ..Default::default()
+        };
+        let plain = TextStyle {
+            font_size: 13.0,
+            ..Default::default()
+        };
+        let larger = TextStyle {
+            font_size: 23.0,
+            ..plain.clone()
+        };
+        let mut cache = ComposedRunWidths::default();
+        for _ in 0..2 {
+            for (run, style) in [(&run, &plain), (&run, &larger), (&other, &plain)] {
+                for text in ["한 글", "한글"] {
+                    assert_eq!(
+                        cache.measure(run, text, style.clone()),
+                        estimate_text_width(text, style)
+                    );
+                }
+            }
+        }
+        assert_eq!(cache.style_count, 3);
+        assert_eq!(cache.width_count, 6);
+    }
+
+    #[test]
+    fn full_cache_keeps_hits_and_rotates_before_storing_a_miss() {
+        let style = TextStyle {
+            font_size: 14.0,
+            ..Default::default()
+        };
+        let mut cache = ComposedRunWidths::default();
+        let run = ComposedTextRun::default();
+        for i in 0..8192 {
+            cache.measure(&run, &i.to_string(), style.clone());
+        }
+        assert_eq!(cache.width_count, 8192);
+        assert_eq!(
+            cache.measure(&run, "0", style.clone()),
+            estimate_text_width("0", &style)
+        );
+        assert_eq!(cache.width_count, 8192);
+        cache.measure(&run, "다음", style.clone());
+        assert_eq!(cache.width_count, 1);
+        for id in 1..=256 {
+            let distinct = ComposedTextRun {
+                char_style_id: id,
+                ..Default::default()
+            };
+            cache.measure(&distinct, "다음", style.clone());
+        }
+        assert_eq!(cache.style_count, 1);
+        assert_eq!(cache.width_count, 1);
     }
 
     #[test]
