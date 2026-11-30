@@ -125,6 +125,11 @@ internal static class LocalAgentBatchSmoke
         var context = new LocalAgentContext("page", "a\nb\nc", false, true, 1)
         { Source = new(1, 0), FontGeneration = 0, Targets = [new("a", "첫 문단", 0, 1, Range(0)),
             new("b", "둘째 문단", 2, 1, Range(1)), new("c", "셋째 문단", 4, 1, Range(2))] };
+        var adjacent = new TextSelection(new(0, 0, 3, [], 2), new(0, 0, 3, [], 1));
+        Expect(LocalAgentDocumentTools.AtRangeScalar(adjacent, 3).InlineAffinity == 1 &&
+            LocalAgentDocumentTools.AtRangeScalar(adjacent, 3, trailing: true).InlineAffinity == 2 &&
+            LocalAgentDocumentTools.AtRangeScalar(adjacent, 4).InlineAffinity == 0 &&
+            !LocalAgentDocumentTools.ContainsCaret(adjacent, new(0, 0, 3, [])), "agent ranges preserve adjacent inline slots");
         var review = new LocalAgentReview(context);
         var (_, digest) = review.Read();
         var a = review.Propose(new(digest, "A", "a"));

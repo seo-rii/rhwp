@@ -64,7 +64,7 @@ internal sealed partial class NativeWorkerDispatcher
                     if (context.Scope == "selection")
                     {
                         var leaf = await AgentInspectAsync(page.Target, new { kind = "textLeaf", position = a }, token).ConfigureAwait(false);
-                        edge = a with { ScalarOffset = leaf.GetProperty("length").GetUInt32(), InlineAffinity = 0 };
+                        edge = LocalAgentDocumentTools.AtScalar(a, leaf.GetProperty("length").GetUInt32());
                     }
                     if (await CaretAsync(page.Target, edge, token).ConfigureAwait(false) is { } at && at.Page < page.PageCount)
                     {
