@@ -25,6 +25,11 @@ internal static partial class LocalAgentSmoke
             Assert(!scroll.FollowsEnd && scroll.LastOffset == 800, "history remains detached through streaming and partial return");
             scroll.Observe(950, 950);
             Assert(scroll.FollowsEnd, "only returning to the end restarts following");
+            scroll.PauseFollowing();
+            scroll.Observe(950, 1210);
+            Assert(!scroll.FollowsEnd, "opening an earlier proposal holds the review location while the comparison expands");
+            scroll.Observe(1210, 1210);
+            Assert(scroll.FollowsEnd, "returning to the newest message resumes streaming follow after a comparison");
             CheckTranscriptOrder();
             CheckLauncherResolution(workspace.FullName);
             await CheckChatAndMcpAsync();

@@ -383,11 +383,25 @@ internal static partial class LocalAgentSmoke
             {
                 var owner = tree.Paragraphs.Single(p => p.Address is { Section: 0, Paragraph: 1 } a &&
                     a.CellPath.SequenceEqual(ownerPath));
-                var readOnly = context.Targets!.Single(t => t.Id == owner.Key);
-                Assert(owner.Text.Length == 0 && readOnly.Range is null &&
-                    !context.Accepts(new(context.ComputeHash(), CellText, readOnly.Id)),
-                    "the nested-table host stays readable but cannot authorize a scalar edit");
-                Assert(nested.Range is not null, "the nested leaf with two complete carets remains editable");
+                var host = context.Targets!.Single(t => t.Id == owner.Key);
+                Assert(owner.Text.Length == 0 && host.Range is not null && nested.Range is not null,
+                    "the inline table's leading text boundary and its nested cell each have complete carets");
+                var hostReview = new LocalAgentReview(context);
+                var (_, hostDigest) = hostReview.Read();
+                var prefix = hostReview.Propose(new(hostDigest, "표 앞 🌱", host.Id));
+                await using var preview = await worker.PrepareAgentBatchAsync(page, context, [prefix], token);
+                var changed = await preview.Worker.GetAgentPageAsync(preview.After, token);
+                Assert(changed!.Paragraphs.Single(p => SameAddress(p, owner)).Text == prefix.Proposal.Replacement &&
+                    changed.Paragraphs.Single(p => SameAddress(p, nested)).Text == nested.Text,
+                    "writing at the inline table's leading boundary preserves the addressed nested cell");
+                var original = await worker.GetAgentPageAsync(page, token);
+                Assert(original!.Paragraphs.Single(p => SameAddress(p, owner)).Text.Length == 0,
+                    "previewing the host paragraph leaves the open form untouched");
+                uint comparedPage = preview.AffectedPages.First();
+                PageFrame originalPixels = await worker.RenderAgentComparisonPageAsync(preview.Before, comparedPage, token);
+                PageFrame proposedPixels = await preview.Worker.RenderAgentComparisonPageAsync(preview.After, comparedPage, token);
+                Assert(originalPixels.PixelWidth == proposedPixels.PixelWidth && originalPixels.PixelHeight == proposedPixels.PixelHeight &&
+                    !originalPixels.Bgra.AsSpan().SequenceEqual(proposedPixels.Bgra), "the chat compares two different rendered pages before approval");
             }
             LocalAgentPageTarget cell = nested is null ?
                 context.Targets!.First(t => t.Length == 0 && t.Range?.Anchor.CellPath.Length > 0) :
@@ -444,8 +458,8 @@ internal static partial class LocalAgentSmoke
                 var leaf = laterTree!.Paragraphs.Single(p => p.Address?.CellPath.SequenceEqual(leafPath) == true);
                 var laterContext = LocalAgentContext.FromPage(later, laterTree);
                 Assert(leaf.Text == CellText && leaf.Range is not null &&
-                    laterTree.Paragraphs.Where(p => p.Address?.CellPath.SequenceEqual(ownerPath) == true).All(p => p.Range is null),
-                    "the later page includes the editable nested leaf and keeps any visible host read-only");
+                    laterTree.Paragraphs.Where(p => p.Address?.CellPath.SequenceEqual(ownerPath) == true).All(p => p.Text.Length == 0),
+                    "writing the later-page leaf keeps its parent paragraph and its nested table distinct");
                 var second = await worker.ApplyAgentPageEditAsync(later, laterContext,
                     new(laterContext.ComputeHash(), "둘째 쪽 🌱", leaf.Key), token);
                 var restored = await worker.UndoAsync(second.Target, token);
@@ -453,7 +467,7 @@ internal static partial class LocalAgentSmoke
                 Assert(recovered!.Paragraphs.Single(p => p.Address?.CellPath.SequenceEqual(leafPath) == true).Text == CellText,
                     "Undo restores the same leaf on page two");
                 await worker.OpenAsync(copy, token, discardChanges: true);
-                Console.WriteLine("Nested-only host stayed read-only; Hangul, emoji and Undo reached its editable leaf on pages one and two.");
+                Console.WriteLine("Inline table host and nested leaf remained independent; Hangul, emoji and Undo reached the leaf on both pages.");
             }
 
             PageInfo blank = await worker.NewAsync(token);
@@ -495,6 +509,8 @@ internal static partial class LocalAgentSmoke
                 return tree!.Paragraphs.Single(p => p.Range?.Anchor is { } a && a.Section == anchor.Section &&
                     a.Paragraph == anchor.Paragraph && a.CellPath.SequenceEqual(anchor.CellPath));
             }
+            static bool SameAddress(DocumentAutomationParagraph a, DocumentAutomationParagraph b) =>
+                a.Address is { } left && b.Address is { } right && LocalAgentDocumentTools.SameTextLeaf(left, right);
         }
         finally
         {

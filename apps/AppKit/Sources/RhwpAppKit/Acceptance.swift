@@ -151,5 +151,25 @@ private func require(_ value: Bool, _ reason: String) throws {
     try await reopened?.load()
     try require(reopened?.session?.ime?.text == "😀한", "NSDocument reopen")
     reopened?.close()
+
+    let coordinatedRead = RhwpDocument()
+    defer { coordinatedRead.close() }
+    let read = CoordinatedFileRead(document: coordinatedRead, data: try Data(contentsOf: destination),
+                                   type: RhwpDocument.hwpxType)
+    try await Task.detached {
+        try read.perform()
+    }.value
+    try await coordinatedRead.load()
+    try require(coordinatedRead.session?.ime?.text == "😀한", "NSDocument background read handoff")
+}
+
+// The file coordinator can call this one nonisolated NSDocument method on a
+// worker thread. The rest of the document stays on the AppKit main actor.
+private struct CoordinatedFileRead: @unchecked Sendable {
+    let document: RhwpDocument
+    let data: Data
+    let type: String
+
+    func perform() throws { try document.read(from: data, ofType: type) }
 }
 #endif

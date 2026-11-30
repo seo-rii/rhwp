@@ -1,7 +1,8 @@
 ﻿# Installs only a trusted signed package. No certificate is imported or trusted by this script.
 [CmdletBinding()]
-param([string]$Manifest = (Join-Path $PSScriptRoot 'install-manifest.json'), [switch]$Launch)
+param([string]$Manifest, [switch]$Launch)
 $ErrorActionPreference = 'Stop'
+if (!$Manifest) { $Manifest = Join-Path $PSScriptRoot 'install-manifest.json' }
 $metadata = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($metadata.schema -ne 1 -or !$metadata.signed -or $metadata.name -cne 'Rhwp.WinUI' -or $metadata.file -notmatch '^rhwp-winui-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-x64\.msix$' -or $metadata.sha256 -notmatch '^[0-9A-Fa-f]{64}$' -or [IO.Path]::GetFileName($metadata.file) -cne $metadata.file) { throw '서명된 RHWP 설치 정보가 필요합니다.' }
 $package = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $Manifest).Path) $metadata.file

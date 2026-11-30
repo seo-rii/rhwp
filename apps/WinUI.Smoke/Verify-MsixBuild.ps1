@@ -48,9 +48,19 @@ try {
     $archive=[IO.Compression.ZipFile]::OpenRead($package)
     try {
         foreach ($name in @('AppxManifest.xml','AppxBlockMap.xml','[Content_Types].xml','Assets/Logo44.png','Assets/Logo50.png','Assets/Logo150.png',
-            'Rhwp.WinUI.exe','rhwp_native_ffi.dll','Rhwp.WinUI.runtimeconfig.json','Microsoft.UI.Xaml.dll')) {
+            'Rhwp.WinUI.exe','rhwp_native_ffi.dll','Rhwp.WinUI.runtimeconfig.json')) {
             $entry=$archive.GetEntry($name)
             if (!$entry -or !$entry.Length) { throw ('Required package entry is missing: '+$name) }
+        }
+        $publishedXaml=@(Get-ChildItem -LiteralPath $publish -File | Where-Object { $_.Name -ieq 'Microsoft.UI.Xaml.dll' })
+        $packagedXaml=@($archive.Entries | Where-Object { $_.FullName -ieq 'Microsoft.UI.Xaml.dll' })
+        if ($publishedXaml.Count -ne 1 -or $packagedXaml.Count -ne 1 -or !$packagedXaml[0].Length) {
+            throw 'Expected one XAML runtime in the publish output and the MSIX root.'
+        }
+        $report.xamlRuntime=$packagedXaml[0].FullName
+        $report.xamlSha256=Entry-Hash $packagedXaml[0]
+        if ($report.xamlSha256 -cne (Get-FileHash -LiteralPath $publishedXaml[0].FullName -Algorithm SHA256).Hash) {
+            throw 'The package changed the published XAML runtime.'
         }
         if ($archive.GetEntry('AppxSignature.p7x')) { throw 'The packaging fixture unexpectedly contains a signature.' }
         if ((Entry-Hash ($archive.GetEntry('rhwp_native_ffi.dll'))) -cne $report.nativeSha256 -or

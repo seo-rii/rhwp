@@ -42,6 +42,9 @@ public sealed partial class DocumentEditor : UserControl
     public DocumentEditor()
     {
         InitializeComponent();
+        // Bound the shared checkmark, icon and accelerator columns in the native View flyout.
+        foreach (var item in ViewMenu.Items)
+            item.MaxWidth = 288;
         ApplyEditorPreferences(EditorPreferences.Default);
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);

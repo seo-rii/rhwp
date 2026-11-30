@@ -1,7 +1,8 @@
 ﻿# Isolated deployment simulation: never invokes real Add-AppxPackage, trust-store operations, or Explorer.
 [CmdletBinding()]
-param([string]$Helper = (Join-Path $PSScriptRoot '../WinUI/Packaging/Apply-Update.ps1'))
+param([string]$Helper)
 $ErrorActionPreference = 'Stop'
+if (!$Helper) { $Helper = Join-Path $PSScriptRoot '../WinUI/Packaging/Apply-Update.ps1' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-update-contract-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($root) | Out-Null
 try {

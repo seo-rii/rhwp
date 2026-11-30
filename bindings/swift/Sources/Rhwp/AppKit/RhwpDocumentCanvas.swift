@@ -194,7 +194,7 @@ import AppKit
                 }
                 let visible = keys(in: viewport), nearby = keys(in: overscan)
                 guard let key = (visible + nearby).first(where: {
-                    tiles[$0]?.revision != current.revision && !failedTiles.contains($0) && sizes[$0.page] != nil
+                    self.tiles[$0]?.revision != current.revision && !self.failedTiles.contains($0) && self.sizes[$0.page] != nil
                 }) else { return }
                 let source = sourceRegion(key)
                 do {

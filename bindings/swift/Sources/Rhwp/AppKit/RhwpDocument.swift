@@ -10,9 +10,9 @@ public final class RhwpDocument: NSDocument {
     public static let hwpxType = "org.rhwp.hwpx"
     public static let hwpType = "org.rhwp.hwp"
     public private(set) var session: NativeDocumentSession?
-    private var initialData: Data?
+    private nonisolated let pendingRead = DocumentDataBuffer()
     private var loading: Task<Void, Error>?
-    private let saveBuffer = SaveBuffer()
+    private nonisolated let saveBuffer = DocumentDataBuffer()
     private var lastDirty = false
     private var closed = false
 
@@ -25,11 +25,11 @@ public final class RhwpDocument: NSDocument {
     public override class var writableTypes: [String] { [hwpxType, hwpType] }
     public override var isDocumentEdited: Bool { session?.isDirty ?? false }
 
-    public override func read(from data: Data, ofType typeName: String) throws {
+    public nonisolated override func read(from data: Data, ofType typeName: String) throws {
         guard !data.isEmpty, data.count <= 128 * 1024 * 1024 else {
             throw RhwpNativeHostError.failed(code: "limitExceeded", message: "열 수 있는 파일 크기를 초과했습니다.")
         }
-        initialData = data
+        pendingRead.store(data)
     }
 
     public override func makeWindowControllers() {
@@ -54,8 +54,7 @@ public final class RhwpDocument: NSDocument {
             let session = try NativeDocumentSession()
             self.session = session
             session.didChange = { [weak self] in self?.documentChanged() }
-            try await session.open(initialData)
-            initialData = nil
+            try await session.open(pendingRead.take())
             if !closed { documentChanged() }
         }
         loading = task
@@ -127,6 +126,7 @@ public final class RhwpDocument: NSDocument {
         guard !closed else { return }
         closed = true
         loading?.cancel()
+        pendingRead.store(nil)
         for controller in windowControllers {
             (controller as? RhwpDocumentWindowController)?.invalidate()
         }
@@ -138,14 +138,20 @@ public final class RhwpDocument: NSDocument {
     }
 }
 
-/// NSDocument's safe writer can consume data outside the main callback. Keep
-/// the prepared immutable bytes under a lock, rather than touching a native
-/// owner-thread handle from its filesystem writer.
-private final class SaveBuffer: @unchecked Sendable {
+/// NSDocument can read or write on a file coordination thread. Only immutable
+/// document bytes cross into the main-actor session through these buffers.
+private final class DocumentDataBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Data?
     func store(_ data: Data?) { lock.lock(); defer { lock.unlock() }; value = data }
     func read() -> Data? { lock.lock(); defer { lock.unlock() }; return value }
+    func take() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        let data = value
+        value = nil
+        return data
+    }
 }
 
 @MainActor

@@ -97,11 +97,13 @@ function Assert-DiagonalCellSelection($owner) {
     # with its own unselected state, including the two intervening neighbours.
     $indices=@(0,1,4,5)
     $baseline=@{}
+    $paperOffset=@{}
     $steps=@(
         @{click=0;selected=@(0)}, @{click=5;selected=@(0,5)},
         @{click=0;selected=@(5)}, @{click=5;selected=@()}
     )
     $receipt.diagonalCellSelection=@()
+    $receipt.diagonalPaperPoints=[ordered]@{}
     try {
         $win=Wait-RhwpState $app 'visible two-by-two cell block in the active table' {param($w)
             (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4) -and (Text-Cell $w 5)
@@ -110,7 +112,17 @@ function Assert-DiagonalCellSelection($owner) {
         foreach ($index in $indices) {
             $p=Cell-Point $win $index
             if (![RhwpPhysicalProbeWindow]::CanHit($owner,$p.x,$p.y)) { throw "Cell $index is covered." }
-            $baseline[$index]=Read-DesktopPatch ($p.x-4) ($p.y-3) 9 7
+            # Click the glyph, but inspect the paper between its right side and
+            # the cell's painted border. The caret moves when the last cell is
+            # released and can change the glyph patch even after deselection.
+            $glyph=(Text-Cell $win $index).Current.BoundingRectangle
+            $right=(Text-Cell $win ($index+1)).Current.BoundingRectangle
+            $below=(Text-Cell $win ($index+4)).Current.BoundingRectangle
+            $edge=Find-PaintedEdge $glyph $right $below $true $owner @{}
+            if ($edge.x-$glyph.Right -lt 14) { throw "No clear paper to the right of cell $index text." }
+            $paperOffset[$index]=[int](($glyph.Right+$edge.x)/2)-$p.x
+            $receipt.diagonalPaperPoints[[string]$index]=@{x=$p.x+$paperOffset[$index];y=$p.y;border=$edge.x}
+            $baseline[$index]=Read-DesktopPatch ($p.x+$paperOffset[$index]-4) ($p.y-3) 9 7
         }
         foreach ($step in $steps) {
             $p=Cell-Point $win $step.click
@@ -134,13 +146,12 @@ function Assert-DiagonalCellSelection($owner) {
                 $e.changedPixels=[ordered]@{}
                 foreach ($index in $indices) {
                     $p=Cell-Point $w $index
-                    $patch=Read-DesktopPatch ($p.x-4) ($p.y-3) 9 7
+                    $patch=Read-DesktopPatch ($p.x+$paperOffset[$index]-4) ($p.y-3) 9 7
                     try { $count=Count-ChangedCellPixels $baseline[$index] $patch }
                     finally { $patch.Dispose() }
                     $e.changedPixels[[string]$index]=$count
-                    # A text caret can change one narrow column of the patch.
                     if ($index -in $step.selected) { if ($count -lt 40) { $paintMatches=$false } }
-                    elseif ($count -gt 14) { $paintMatches=$false }
+                    elseif ($count -ne 0) { $paintMatches=$false }
                 }
                 $paintMatches
             }

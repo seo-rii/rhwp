@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -74,7 +75,9 @@ public sealed partial class DocumentEditor
         agentComparisonRequest = request;
         agentComparisonReview = review;
         agentComparisonHost = host;
+        chatScroll.PauseFollowing();
         var status = ChatText("수정안을 쪽에 배치하는 중…", 12);
+        AutomationProperties.SetAutomationId(status, "LocalAgentComparisonStatus");
         host.Children.Add(status);
         PreparedAgentBatch? prepared = null;
         try
@@ -114,6 +117,13 @@ public sealed partial class DocumentEditor
                     imageHost.Children.Clear();
                     await AddSide("원본", worker, ready.Before, 0);
                     await AddSide("수정안", ready.Worker, ready.After, 1);
+                    if (agentComparison == ready && !request.IsCancellationRequested)
+                    {
+                        // Expanding a previous proposal grows the transcript above newer messages.
+                        // Keep the two pages in view while the user is reviewing this proposal.
+                        chatScroll.PauseFollowing();
+                        imageHost.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.5 });
+                    }
 
                     async Task AddSide(string label, NativeWorkerDispatcher owner, PageInfo document, int column)
                     {
@@ -122,16 +132,15 @@ public sealed partial class DocumentEditor
                         if (number >= document.PageCount) side.Children.Add(ChatText(label == "원본" ? "새로 추가되는 쪽" : "삭제되는 쪽", 12));
                         else
                         {
-                            var sheet = await owner.GetPageAsync(document, number, comparisonToken);
-                            double scale = Math.Min(1, 960 / Math.Max(sheet.Width, sheet.Height));
-                            var frame = await owner.RenderAsync(sheet, new(new(0, 0, sheet.Width, sheet.Height), scale, scale), comparisonToken);
+                            var frame = await owner.RenderAgentComparisonPageAsync(document, number, comparisonToken);
                             if (agentComparison != ready || request.IsCancellationRequested) return;
                             var bitmap = new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);
-                            using (var pixels = bitmap.PixelBuffer.AsStream()) await pixels.WriteAsync(frame.Bgra, comparisonToken);
+                            using (var pixels = bitmap.PixelBuffer.AsStream()) pixels.Write(frame.Bgra, 0, frame.Bgra.Length);
                             bitmap.Invalidate();
                             var image = new Image { Source = bitmap, Stretch = Stretch.Uniform };
                             AutomationProperties.SetAutomationId(image, column == 0 ? "LocalAgentCompareBefore" : "LocalAgentCompareAfter");
                             AutomationProperties.SetName(image, $"{label} {number + 1}쪽");
+                            AutomationProperties.SetAccessibilityView(image, AccessibilityView.Content);
                             side.Children.Add(image);
                         }
                         Grid.SetColumn(side, column); imageHost.Children.Add(side);

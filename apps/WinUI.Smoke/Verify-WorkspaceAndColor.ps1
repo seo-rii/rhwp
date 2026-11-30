@@ -9,6 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . $Helpers
+. (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $exe = (Resolve-Path $AppPath).Path
 $app = $null
@@ -17,6 +18,17 @@ $settings = Join-Path $env:LOCALAPPDATA 'rhwp/WinUI/settings.json'
 $previous = if (Test-Path -LiteralPath $settings) { [IO.File]::ReadAllBytes($settings) }
 $report = [ordered]@{status='failed'; executableSha256=(Get-FileHash $exe).Hash; stage='load fixture'; scenario=$Scenario}
 $sample = '안녕 Hello 123'
+
+function Read-ClipboardText {
+    try { return Get-Clipboard -Raw -ErrorAction Stop }
+    catch {
+        for ($cause=$_.Exception; $null -ne $cause; $cause=$cause.InnerException) {
+            # CLIPBRD_E_CANT_OPEN can occur while the editor is flushing its clipboard formats.
+            if ($cause.HResult -eq -2147221040) { return $null }
+        }
+        throw
+    }
+}
 
 function Test-PublishedDocumentFragment([string]$expected) {
     # Read the real registered Win32 format from this separate process after Flush.
@@ -186,9 +198,13 @@ try {
             }
             $w=Wait-Control 'ContextCopy'
             Invoke-Control $w 'ContextCopy'
-            $null=Wait-RhwpState $app 'original selection reached the Windows clipboard' {param($x) (Get-Clipboard -Raw) -ceq 'Hello' }
+            $copied=@{text=$null}
+            $null=Wait-RhwpState $app 'original selection reached the Windows clipboard' { param($x)
+                $copied.text=Read-ClipboardText
+                $copied.text -ceq 'Hello'
+            }
             $null=Wait-RhwpState $app 'selected HWPX fragment reached a separate Windows process' { param($x) Test-PublishedDocumentFragment 'Hello' }
-            $report[($trigger+'ContextCopy')]=(Get-Clipboard -Raw)
+            $report[($trigger+'ContextCopy')]=$copied.text
             $report[($trigger+'PortableFragment')]='Hello'
         }
         $w=Wait-Control 'FormattingTextColor'

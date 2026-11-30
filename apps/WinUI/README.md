@@ -47,6 +47,12 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 & (Join-Path $out "Rhwp.WinUI.exe") (Resolve-Path ".\문서.hwpx").Path
 ```
 
+## 파일 탐색기 미리 보기
+
+**설정 → 파일 → 파일 탐색기에서 한글 문서 미리 보기**를 켭니다. 탐색기에서 HWP 또는 HWPX를 선택하면 세부 정보 창에 첫 쪽 축소판이 표시됩니다. **Alt+P**로 미리 보기 창을 열면 같은 쪽을 크게 볼 수 있습니다. 이전 버전에서 켜 둔 경우 앱이 시작될 때 축소판을 함께 등록합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
+
+이 옵션은 기본으로 꺼져 있고 현재 Windows 사용자에게 적용됩니다. 해제하면 RHWP가 맡았던 연결을 이전 미리 보기 제공자로 복원합니다. 실행 파일을 교체한 뒤 설정에 **현재 버전으로 미리 보기 복구**가 표시되면 눌러서 새 버전의 Skia 렌더러를 사용할 수 있습니다.
+
 ## MSIX 설치와 업데이트
 
 Windows SDK의 MakeAppx와 SignTool을 사용해 서명된 x64 설치 패키지를 만들 수 있습니다.
@@ -73,12 +79,6 @@ $package = & .\apps\WinUI\Packaging\Build-Msix.ps1 -PublishDirectory $publish `
 설치판의 **설정 → 업데이트**에서 확인하고 받을 수 있습니다. **다시 시작하여 설치**를
 누르면 열린 창마다 문서를 저장할지 확인합니다. 설치가 실패하면 Windows가 유지한 버전으로
 다시 열리며, 설정에서 결과를 확인할 수 있습니다.
-
-## 파일 탐색기 미리 보기
-
-**설정 → 파일 → 파일 탐색기에서 한글 문서 미리 보기**를 켭니다. 탐색기에서 HWP 또는 HWPX를 선택하면 세부 정보 창에 첫 쪽 축소판이 표시됩니다. **Alt+P**로 미리 보기 창을 열면 같은 쪽을 크게 볼 수 있습니다. 이전 버전에서 켜 둔 경우 앱이 시작될 때 축소판을 함께 등록합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
-
-이 옵션은 기본으로 꺼져 있고 현재 Windows 사용자에게 적용됩니다. 해제하면 RHWP가 맡았던 연결을 이전 미리 보기 제공자로 복원합니다. 실행 파일을 교체한 뒤 설정에 **현재 버전으로 미리 보기 복구**가 표시되면 눌러서 새 버전의 Skia 렌더러를 사용할 수 있습니다.
 
 ## 문서 위에서 편집하기
 
