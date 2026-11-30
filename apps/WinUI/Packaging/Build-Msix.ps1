@@ -47,7 +47,9 @@ if (!$Unsigned) {
     $SignTool = Find-SdkTool 'signtool.exe' $SignTool
     $certificate = Get-Item -LiteralPath ('Cert:\CurrentUser\My\' + $CertificateThumbprint)
     if (!$certificate.HasPrivateKey -or $certificate.NotBefore -gt (Get-Date) -or $certificate.NotAfter -le (Get-Date) -or $certificate.Subject -cne $Publisher) { throw '인증서의 개인키, 유효 기간 또는 Publisher가 올바르지 않습니다.' }
-    if (@($certificate.EnhancedKeyUsageList | Where-Object { $_.ObjectId.Value -eq '1.3.6.1.5.5.7.3.3' }).Count -eq 0) { throw '코드 서명 인증서가 필요합니다.' }
+    $codeSigning = @($certificate.Extensions | Where-Object { $_ -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } |
+        ForEach-Object { $_.EnhancedKeyUsages } | Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.3' })
+    if (!$codeSigning.Count) { throw '코드 서명 인증서가 필요합니다.' }
 }
 if ($TimestampUrl -and ($TimestampUrl.Scheme -ne 'https' -or !$TimestampUrl.IsDefaultPort -or $TimestampUrl.UserInfo)) { throw '타임스탬프 주소는 HTTPS 주소로 지정하세요.' }
 $publish = (Resolve-Path -LiteralPath $PublishDirectory).Path

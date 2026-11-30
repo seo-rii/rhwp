@@ -56,7 +56,7 @@ Windows SDK의 MakeAppx와 SignTool을 사용해 서명된 x64 설치 패키지�
 ```powershell
 $publish = Join-Path $PWD "output\winui-publish"
 dotnet publish apps/WinUI/Rhwp.WinUI.csproj -c Release -r win-x64 --self-contained true `
-    -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:PublishSingleFile=false `
+    -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true -p:PublishSingleFile=false `
     "-p:RhwpNativeDll=$dll" -o $publish
 $package = & .\apps\WinUI\Packaging\Build-Msix.ps1 -PublishDirectory $publish `
     -OutputDirectory .\output\packages -Publisher $certificate.Subject -Version 1.0.0.1 `

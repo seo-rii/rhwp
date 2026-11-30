@@ -102,6 +102,19 @@ function Select-Menu([string]$menu, [string]$item) {
     $w=Wait-Control $item
     Invoke-Control $w $item
 }
+function Select-SettingsPage($dialog, [string]$id, [string]$caption, [string]$expected) {
+    $tab=Find-RhwpId $dialog $id
+    $selection=$null
+    if ($tab -and $tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)) {
+        $selection.Select()
+    } else {
+        $name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$caption)
+        $header=$dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,$name) |
+            Where-Object { !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
+        Click $header
+    }
+    $null=Wait-RhwpState $app $expected { Control $dialog $expected }
+}
 function Read-Runs {
     $stream=[IO.File]::Open($temp,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     $zip=$null
@@ -299,6 +312,33 @@ try {
             $false -eq $data.OpenDocumentsInTabs -and (Control $dialog 'PropertyClose')
         } 12
         $report.settingsImmediate=$true
+        Select-SettingsPage $dialog 'SettingsShortcutsTab' '단축키' 'ShortcutSearch'
+        (Control $dialog 'ShortcutSearch').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('문서 닫기')
+        $null=Wait-RhwpState $app 'editable close-document shortcut' { Control $dialog 'ShortcutBinding_file.close' }
+        $binding=Control $dialog 'ShortcutBinding_file.close'
+        if ($binding.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -cne 'Ctrl+W') {
+            throw 'Close document did not expose its default keyboard binding.'
+        }
+        $binding.SetFocus()
+        $binding.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('Ctrl+Alt+W')
+        Send-RhwpKeys $app @(0x0D)
+        $null=Wait-RhwpState $app 'close shortcut persisted' {
+            $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+            $data.ShortcutOverrides.'file.close' -ceq 'Ctrl+Alt+W'
+        }
+        Invoke-Control $dialog 'ShortcutReset_file.close'
+        $null=Wait-RhwpState $app 'default close shortcut restored' {
+            $data=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+            !$data.ShortcutOverrides.'file.close'
+        }
+        $report.shortcutDefault='Ctrl+W'
+        $report.shortcutRebindAndReset=$true
+        Select-SettingsPage $dialog 'SettingsUpdatesTab' '업데이트' 'CheckForUpdates'
+        if (!(Control $dialog 'CheckForUpdates').Current.IsEnabled -or
+            (Control $dialog 'DownloadUpdate').Current.IsEnabled -or (Control $dialog 'RestartForUpdate').Current.IsEnabled) {
+            throw 'The standalone EXE should check releases and reserve installation for a signed MSIX.'
+        }
+        $report.portableUpdateControls=$true
         Invoke-Control $dialog 'PropertyClose'
     }
     if ($Scenario -in @('All','Panels')) {
