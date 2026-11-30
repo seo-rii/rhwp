@@ -11,6 +11,7 @@ use rhwp_core::document_core::native_interaction::{
     NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
 };
 use rhwp_core::native_host::accessibility::NativeAccessibilityRequest;
+use rhwp_core::native_host::clipboard::MAX_FRAGMENT_BYTES;
 use rhwp_core::native_host::commands::{
     MAX_CREATE_TABLE_CELLS, MAX_CREATE_TABLE_COLUMNS, MAX_CREATE_TABLE_ROWS,
     MAX_EQUATION_FONT_SIZE, MAX_EQUATION_SCRIPT_BYTES, MAX_SHAPE_SIZE, MIN_EQUATION_FONT_SIZE,
@@ -473,6 +474,10 @@ enum HostRequest {
     ReleaseDocumentSnapshot {
         snapshot: u64,
     },
+    WorkerPasteFragment {
+        worker: u64,
+        target: NativeRuntimeTarget,
+    },
     WorkerInsertPicture {
         worker: u64,
         target: NativeRuntimeTarget,
@@ -569,6 +574,7 @@ pub unsafe extern "C" fn rhwp_native_host_request(
             HostRequest::WorkerOpen { .. } | HostRequest::WorkerOpenRecovery { .. } => {
                 MAX_DOCUMENT_BYTES
             }
+            HostRequest::WorkerPasteFragment { .. } => MAX_FRAGMENT_BYTES,
             HostRequest::WorkerInsertPicture { .. } | HostRequest::WorkerInsertPictureAt { .. } => {
                 MAX_PICTURE_BYTES
             }
@@ -620,6 +626,11 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 crate::document_snapshot::release(snapshot)?;
                 Ok(json!({"ok":true}))
             },
+            HostRequest::WorkerPasteFragment { worker, target } => HOST.with(|host| {
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::PasteFragment { target, bytes: data.to_vec() })))
+            }),
             HostRequest::WorkerInsertPicture { worker, target } => HOST.with(|host| {
                 let mut host = host.borrow_mut();
                 let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
@@ -868,6 +879,11 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             }
             NativeRuntimeOutput::ImeEditContext(context) => {
                 json!({"ok":true,"kind":"imeEditContext","context":context})
+            }
+            NativeRuntimeOutput::ClipboardFragment { target, payload, bytes } => {
+                let byte_length = bytes.len();
+                let buffer = retain_buffer(host, bytes.into_vec())?;
+                json!({"ok":true,"kind":"clipboardFragment","target":target,"payload":payload,"buffer":buffer,"byteLength":byte_length})
             }
             NativeRuntimeOutput::Clipboard { payload, outcome } => {
                 json!({"ok":true,"kind":"clipboard","payload":payload,"outcome":outcome})
@@ -1173,6 +1189,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["exportRecoverySnapshot"] = true.into();
+        capabilities["richClipboardFragments"] = true.into();
+        capabilities["maxClipboardFragmentBytes"] = MAX_FRAGMENT_BYTES.into();
         capabilities["documentSnapshots"] = true.into();
         capabilities["maxDocumentSnapshots"] = 4.into();
         capabilities["maxDocumentSnapshotBytes"] = 134_217_728.into();

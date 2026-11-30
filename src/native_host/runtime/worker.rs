@@ -572,6 +572,33 @@ fn execute(
                 .apply_ime_edit(target.revision, &expected, edit)
                 .map(O::Edited)
         }
+        C::CopyFragment { target, source } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if let DocumentOwner::Editor(editor) = &doc.owner {
+                editor.check_edit_ready(target.revision)?;
+            }
+            let (payload, bytes) = doc.session().copy_fragment(target.revision, &source)?;
+            Ok(O::ClipboardFragment {
+                target,
+                payload: compact_clipboard_payload(payload),
+                bytes: bytes.into_boxed_slice(),
+            })
+        }
+        C::RemoveFragment { target, source } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .remove_fragment(target.revision, source)
+                .map(O::Edited)
+        }
+        C::PasteFragment { target, bytes } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_fragment(target.revision, &bytes)
+                .map(O::Edited)
+        }
         C::CopySelection { target } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -1197,6 +1224,10 @@ pub(super) fn worker_loop(
                 .capacity()
                 .saturating_add(context.context.selected_text.capacity()),
             Ok(NativeRuntimeOutput::ShapeObject { shape, .. }) => shape.retained_bytes(),
+            Ok(NativeRuntimeOutput::ClipboardFragment { bytes, payload, .. }) => bytes
+                .len()
+                .saturating_add(payload.plain_text.capacity())
+                .saturating_add(payload.html.as_ref().map_or(0, String::capacity)),
             Ok(NativeRuntimeOutput::PictureOriginal { original, .. }) => original.bytes.len(),
             Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
             Ok(

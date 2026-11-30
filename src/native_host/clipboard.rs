@@ -6,6 +6,9 @@
 //! paragraphs, and paste accepts a single line.
 //! Empty body HTML and empty text preserve selection/history.
 
+mod fragment;
+pub use fragment::{NativeClipboardSource, MAX_FRAGMENT_BYTES};
+
 use std::borrow::Cow;
 
 use quick_xml::events::Event;
