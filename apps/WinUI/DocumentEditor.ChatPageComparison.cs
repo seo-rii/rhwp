@@ -142,6 +142,22 @@ public sealed partial class DocumentEditor
                 finally { render.IsEnabled = true; pages.IsEnabled = true; }
             }
             render.Click += async (_, _) => await Render();
+            var targetPages = ready.AffectedPages.Where(n => n < pages.Maximum).ToArray();
+            if (targetPages.Length > 1)
+            {
+                var jump = new ComboBox { Header = "수정 위치로 이동", HorizontalAlignment = HorizontalAlignment.Stretch,
+                    ItemsSource = targetPages.Select(n => $"{n + 1}쪽").ToArray(), SelectedIndex = 0 };
+                AutomationProperties.SetAutomationId(jump, "LocalAgentAffectedPages");
+                jump.SelectionChanged += async (_, _) =>
+                {
+                    if (jump.SelectedIndex < 0 || !render.IsEnabled) return;
+                    pages.Value = targetPages[jump.SelectedIndex] + 1;
+                    jump.IsEnabled = false;
+                    try { await Render(); }
+                    finally { jump.IsEnabled = true; }
+                };
+                host.Children.Insert(host.Children.IndexOf(controls), jump);
+            }
             await Render();
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested || closing) { }

@@ -96,15 +96,12 @@ internal sealed partial class NativeWorkerDispatcher
             {
                 token.ThrowIfCancellationRequested();
                 var sourcePage = step.Proposal.Remote?.Page.Page ?? source.Page;
-                var position = (step.Proposal.Operation?.PreviewRange(step.Range) ?? step.Range).Anchor;
-                try
-                {
-                    if (await scratch.CaretAsync(current.Target, position, token).ConfigureAwait(false) is { } at)
-                        sourcePage = at.Page;
-                }
-                catch (NativeRequestException error) when (error.Code is "invalidArgument" or "unsupported") { }
+                var range = step.Proposal.Operation?.PreviewRange(step.Range) ?? step.Range;
+                sourcePage = await LocateAsync(current.Target, range.Anchor).ConfigureAwait(false) ?? sourcePage;
                 sourcePage = Math.Min(sourcePage, current.PageCount - 1);
                 affectedPages.Add(sourcePage);
+                if (range.Focus != range.Anchor && await LocateAsync(current.Target, range.Focus).ConfigureAwait(false) is { } end)
+                    affectedPages.Add(end);
                 current = await scratch.GetPageAsync(current, sourcePage, token).ConfigureAwait(false);
                 var remapped = step.Context with { Source = current.Target, FontGeneration = current.FontGeneration,
                     DocumentPageCount = current.PageCount,
@@ -113,11 +110,16 @@ internal sealed partial class NativeWorkerDispatcher
                 EditResult result = step.Proposal.Operation is { } operation
                     ? await operation.ApplyAsync(scratch, current, remapped, step.Range, token).ConfigureAwait(false)
                     : await scratch.WriteAgentTextAsync(current, step.Range, step.Proposal.Replacement, token).ConfigureAwait(false);
-                if (await scratch.CaretAsync(result.Target, result.Outcome.Selection.Focus, token).ConfigureAwait(false) is { } changed)
-                    affectedPages.Add(changed.Page);
+                if (await LocateAsync(result.Target, result.Outcome.Selection.Focus).ConfigureAwait(false) is { } changed)
+                    affectedPages.Add(changed);
                 var info = await scratch.GetDocumentInfoAsync(result.Target, token).ConfigureAwait(false);
                 current = await scratch.GetPageAsync(current with { Target = info.Target, FontGeneration = info.FontGeneration,
                     PageCount = info.PageCount }, Math.Min(sourcePage, info.PageCount - 1), token).ConfigureAwait(false);
+            }
+            async Task<uint?> LocateAsync(DocumentTarget target, TextPosition position)
+            {
+                try { return (await scratch.CaretAsync(target, position, token).ConfigureAwait(false))?.Page; }
+                catch (NativeRequestException error) when (error.Code is "invalidArgument" or "unsupported") { return null; }
             }
             completed = await scratch.CaptureDocumentSnapshotAsync(current, token).ConfigureAwait(false);
             return new(scratch, source, current, completed, plan.Seed, edits.ToArray(), affectedPages.ToArray());
