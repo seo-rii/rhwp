@@ -235,6 +235,8 @@ pub enum NativeRuntimeCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         cell_block: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     SelectionFormatting {
         target: NativeRuntimeTarget,
@@ -285,6 +287,8 @@ pub enum NativeRuntimeCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     TableCellSelection {
         target: NativeRuntimeTarget,
@@ -299,6 +303,8 @@ pub enum NativeRuntimeCommand {
         extend: bool,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     SystemFontFamilies {
         target: NativeRuntimeTarget,
@@ -633,6 +639,26 @@ impl NativeRuntimeCommand {
                 .checked_add(selection.focus.cell_path.capacity())?
                 .checked_mul(std::mem::size_of::<NativeCellPathEntry>())
         };
+        let selection_cells = match self {
+            Self::TextShape { cells, .. }
+            | Self::TableCellAppearance { cells, .. }
+            | Self::TableCellSelection { cells, .. }
+            | Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTextShape { cells, .. }
+                    | NativeEditCommand::FormatTableCells { cells, .. }
+                    | NativeEditCommand::FormatTableCellText { cells, .. }
+                    | NativeEditCommand::EditTableGrid { cells, .. },
+                ..
+            } => Some(cells),
+            _ => None,
+        };
+        if selection_cells.is_some_and(|cells| cells.len() > 16_384) {
+            return Err(NativeRuntimeError::InvalidArgument);
+        }
+        let selection_cell_bytes = selection_cells.map_or(0, |cells| {
+            cells.capacity().saturating_mul(std::mem::size_of::<u32>())
+        });
         let bytes = match self {
             Self::InsertPicture { bytes, .. } | Self::InsertPictureAt { bytes, .. } => {
                 if bytes.len() > MAX_PICTURE_BYTES {
@@ -924,7 +950,9 @@ impl NativeRuntimeCommand {
             }
             _ => Some(0),
         };
-        bytes.ok_or(NativeRuntimeError::ByteCapacity)
+        bytes
+            .and_then(|bytes| bytes.checked_add(selection_cell_bytes))
+            .ok_or(NativeRuntimeError::ByteCapacity)
     }
 }
 

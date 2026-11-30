@@ -20,7 +20,8 @@ use rhwp_core::native_host::commands::{
 use rhwp_core::native_host::editor::ime_edit::{NativeImeEdit, NativeImeEditContext};
 use rhwp_core::native_host::editor::{NativeCompositionFocusLoss, NativeEditOutcome, NativeEditor};
 use rhwp_core::native_host::picture_object::{
-    NativePictureInsertOptions, NativePictureObjectAddress, NativePictureOriginal, MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
+    NativePictureInsertOptions, NativePictureObjectAddress, NativePictureOriginal,
+    MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
 };
 use rhwp_core::native_host::presentation::{NativePresentationId, NativePresentationStamp};
 use rhwp_core::native_host::runtime::{
@@ -256,12 +257,16 @@ enum Request {
         selection: NativeTextSelection,
         #[serde(default)]
         cell_block: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     TableCellAppearance {
         expected_revision: u64,
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     TableCellSelection {
         expected_revision: u64,
@@ -276,6 +281,8 @@ enum Request {
         extend: bool,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     SystemFontFamilies {
         expected_revision: u64,
@@ -568,7 +575,9 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 MAX_DOCUMENT_BYTES
             }
             HostRequest::WorkerPasteFragment { .. } => MAX_FRAGMENT_BYTES,
-            HostRequest::WorkerInsertPicture { .. } | HostRequest::WorkerInsertPictureAt { .. } => MAX_PICTURE_BYTES,
+            HostRequest::WorkerInsertPicture { .. } | HostRequest::WorkerInsertPictureAt { .. } => {
+                MAX_PICTURE_BYTES
+            }
             _ if data_len != 0 => {
                 return Err(NativeHostError::InvalidArgument(
                     "this request does not accept binary data".into(),
@@ -981,15 +990,25 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 value["documentId"] = json!(document_id);
                 value
             }
-            NativeRuntimeOutput::DocumentSnapshot { target, font_generation, snapshot } => {
+            NativeRuntimeOutput::DocumentSnapshot {
+                target,
+                font_generation,
+                snapshot,
+            } => {
                 let byte_length = snapshot.retained_bytes();
                 let handle = crate::document_snapshot::retain(snapshot)?;
                 json!({"ok":true,"kind":"documentSnapshot","target":target,"fontGeneration":font_generation,
                     "snapshot":handle,"logicalBytes":byte_length})
             }
-            NativeRuntimeOutput::RecoverySnapshot { target, format, bytes, content_loss } => {
+            NativeRuntimeOutput::RecoverySnapshot {
+                target,
+                format,
+                bytes,
+                content_loss,
+            } => {
                 let byte_length = bytes.len();
-                let report: Value = serde_json::from_str(&content_loss.to_json()).expect("valid content-loss JSON");
+                let report: Value =
+                    serde_json::from_str(&content_loss.to_json()).expect("valid content-loss JSON");
                 let buffer = retain_buffer(host, bytes.into_vec())?;
                 json!({"ok":true,"kind":"recoverySnapshot","target":target,"format":format,
                     "buffer":buffer,"byteLength":byte_length,"report":report})
@@ -1201,6 +1220,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["nonContiguousTableCells"] = true.into();
         capabilities["textShapeFormatting"] = true.into();
         capabilities["characterReliefFormatting"] = true.into();
         capabilities["documentHistory"] = true.into();
@@ -1373,17 +1393,17 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"kind":"tableObject","revision":expected_revision,
                         "fontGeneration":session.font_generation(),"page":page,"table":table}))
                 },
-                Request::TextShape { expected_revision, selection, cell_block } => {
-                    let (values, editable) = record.editor_mut()?.text_shape(expected_revision, &selection, cell_block)?;
+                Request::TextShape { expected_revision, selection, cell_block, cells } => {
+                    let (values, editable) = record.editor_mut()?.text_shape_for_cells(expected_revision, &selection, cell_block, &cells)?;
                     Ok(json!({"ok":true,"kind":"textShape","revision":expected_revision,"values":values,"editable":editable}))
                 },
-                Request::TableCellAppearance { expected_revision, selection, all } => {
-                    let appearance = session.table_cell_appearance(expected_revision, &selection, all)?;
+                Request::TableCellAppearance { expected_revision, selection, all, cells } => {
+                    let appearance = session.table_cell_appearance_for_cells(expected_revision, &selection, all, &cells)?;
                     Ok(json!({"ok":true,"kind":"tableCellAppearance","revision":expected_revision,"appearance":appearance}))
                 },
-                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all } => {
+                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all, cells } => {
                     let selection = session.table_cell_selection(expected_revision, NativeTableCellQuery {
-                        font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all,
+                        font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all, cells,
                     })?;
                     Ok(json!({"ok":true,"kind":"tableCellSelection","revision":expected_revision,
                         "fontGeneration":font_generation,"page":page,"selection":selection}))

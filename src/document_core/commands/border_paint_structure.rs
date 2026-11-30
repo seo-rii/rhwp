@@ -20,6 +20,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod parent_frame;
+
 const UNSUPPORTED: &str = "PDF 경계의 행·열 편집에는 완전한 연속 불투명 실선의 동등성이 필요합니다";
 fn error() -> HwpError {
     HwpError::RenderError(UNSUPPORTED.into())
@@ -1078,8 +1081,7 @@ impl DocumentCore {
         path: &[(usize, usize, usize)],
         table: &Table,
     ) -> Result<(), HwpError> {
-        use crate::renderer::render_tree::RenderNodeType as Node;
-        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
+        let (_, parents) = path.split_last().ok_or_else(error)?;
         for (depth, &(_, ci, _)) in parents.iter().enumerate() {
             let ancestor = self.resolve_table_by_path(si, pi, &parents[..=depth])?;
             let host = ancestor.cells.get(ci).ok_or_else(error)?;
@@ -1100,6 +1102,18 @@ impl DocumentCore {
                 return Err(error());
             }
         }
+        self.ensure_nested_grid_geometry(si, pi, path, table)
+    }
+
+    fn ensure_nested_grid_geometry(
+        &self,
+        si: usize,
+        pi: usize,
+        path: &[(usize, usize, usize)],
+        table: &Table,
+    ) -> Result<(), HwpError> {
+        use crate::renderer::render_tree::RenderNodeType as Node;
+        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
         if self
             .document
             .sections

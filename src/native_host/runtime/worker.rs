@@ -470,12 +470,16 @@ fn execute(
             target,
             selection,
             cell_block,
+            cells,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            let (values, editable) =
-                doc.editor()?
-                    .text_shape(target.revision, &selection, cell_block)?;
+            let (values, editable) = doc.editor()?.text_shape_for_cells(
+                target.revision,
+                &selection,
+                cell_block,
+                &cells,
+            )?;
             Ok(O::TextShape {
                 target,
                 values,
@@ -486,15 +490,17 @@ fn execute(
             target,
             selection,
             all,
+            cells,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
             Ok(O::TableCellAppearance {
                 target,
-                appearance: doc.session().table_cell_appearance(
+                appearance: doc.session().table_cell_appearance_for_cells(
                     target.revision,
                     &selection,
                     all,
+                    &cells,
                 )?,
             })
         }
@@ -509,6 +515,7 @@ fn execute(
             movement,
             extend,
             all,
+            cells,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -524,6 +531,7 @@ fn execute(
                     movement,
                     extend,
                     all,
+                    cells,
                 },
             )?;
             Ok(O::TableCellSelection {

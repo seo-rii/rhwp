@@ -436,6 +436,8 @@ pub enum NativeEditCommand {
         #[serde(default)]
         cell_block: bool,
         #[serde(default)]
+        cells: Vec<u32>,
+        #[serde(default)]
         paragraph: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         character: serde_json::Map<String, serde_json::Value>,
@@ -468,6 +470,8 @@ pub enum NativeEditCommand {
         #[serde(default)]
         all: bool,
         #[serde(default)]
+        cells: Vec<u32>,
+        #[serde(default)]
         border_scope: NativeCellBorderScope,
         properties: serde_json::Map<String, serde_json::Value>,
     },
@@ -475,6 +479,8 @@ pub enum NativeEditCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
         characters: Option<NativeCharacterFormatting>,
         alignment: Option<NativeParagraphAlignment>,
         style_id: Option<u8>,
@@ -483,6 +489,8 @@ pub enum NativeEditCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
         action: NativeTableGridAction,
     },
     /// Apply full paper settings to one explicit, zero-based section.
@@ -704,6 +712,7 @@ impl NativeEditor {
             NativeEditCommand::FormatTextShape {
                 selection,
                 cell_block,
+                cells,
                 paragraph,
                 character,
             } => self.format_text_shape(
@@ -712,6 +721,7 @@ impl NativeEditor {
                 cell_block,
                 paragraph,
                 character,
+                &cells,
             )?,
             NativeEditCommand::FormatCharacters(formatting) => {
                 self.format_characters(expected_revision, formatting)?
@@ -739,6 +749,7 @@ impl NativeEditor {
             NativeEditCommand::FormatTableCells {
                 selection,
                 all,
+                cells,
                 border_scope,
                 properties,
             } => self.format_table_cells(
@@ -747,10 +758,12 @@ impl NativeEditor {
                 all,
                 border_scope,
                 properties,
+                &cells,
             )?,
             NativeEditCommand::FormatTableCellText {
                 selection,
                 all,
+                cells,
                 characters,
                 alignment,
                 style_id,
@@ -761,12 +774,14 @@ impl NativeEditor {
                 characters,
                 alignment,
                 style_id,
+                &cells,
             )?,
             NativeEditCommand::EditTableGrid {
                 selection,
                 all,
+                cells,
                 action,
-            } => self.edit_table_grid(expected_revision, selection, all, action)?,
+            } => self.edit_table_grid(expected_revision, selection, all, action, &cells)?,
             NativeEditCommand::SetDocumentPageLayout { change } => {
                 self.set_document_page_layout(expected_revision, change)?
             }
