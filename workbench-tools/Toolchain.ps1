@@ -31,10 +31,10 @@ function Select-Toolchain {
     $script:manifest.dotnetSdk=$version
 }
 function Find-Baseline {
-    $expectedExe='7832b236b10d92a809829160c11aef4c8a690cc796b2c7ecce7e375f53fa0818'
-    $expectedZip='cab97eaa0f4a5db07457a56ddd8b122dcdd08fa4674ae3eac27f6aee103c3b39'
-    $artifactId='15294765033'
-    $receipt=[ordered]@{source='ed88933d010957df58c8c6996f1ce2793d3ddc1b'; artifactId=$artifactId; executableSha256=$expectedExe; archiveSha256=$expectedZip; status='unavailable'}
+    $expectedExe='405691dae32aca7a05eb10f8c53c5c741908c1218a5a41862f44832ef9848d58'
+    $expectedZip='fbc91ceac3d2d189c347d5c08a902d8ebdd73531443aecd0793e043baa800990'
+    $artifactId='15327045983'
+    $receipt=[ordered]@{source='e8d7996f408f7914da0b0912d5653daed79943d6'; artifactId=$artifactId; executableSha256=$expectedExe; archiveSha256=$expectedZip; status='unavailable'}
     $script:manifest.baseline=$receipt
     if ($BaselineExe) {
         $path=(Resolve-Path -LiteralPath $BaselineExe).Path
@@ -46,7 +46,7 @@ function Find-Baseline {
             $handler=[Net.Http.HttpClientHandler]::new()
             $handler.AllowAutoRedirect=$false
             $api=[Net.Http.HttpClient]::new($handler)
-            $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,'https://api.github.com/repos/seo-rii/rhwp/actions/artifacts/15294765033/zip')
+            $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,"https://api.github.com/repos/seo-rii/rhwp/actions/artifacts/$artifactId/zip")
             $request.Headers.UserAgent.ParseAdd('rhwp-windows-acceptance/1')
             $request.Headers.Accept.ParseAdd('application/vnd.github+json')
             $token=if ($env:GH_TOKEN) { $env:GH_TOKEN } else { $env:GITHUB_TOKEN }
@@ -86,8 +86,8 @@ function Find-Baseline {
         if ((File-Sha $zip) -ne $expectedZip) { throw 'Prior build ZIP failed its pinned SHA-256.' }
         $archive=[IO.Compression.ZipFile]::OpenRead($zip)
         try {
-            $entry=$archive.GetEntry('Rhwp.WinUI.exe')
-            if (-not $entry -or $entry.Length -ne 246021019) { throw 'The verified prior package has no expected editor entry.' }
+            $entry=$archive.GetEntry('client/Rhwp.WinUI.exe')
+            if (-not $entry -or $entry.Length -ne 247678411) { throw 'The verified prior package has no expected editor entry.' }
             $folder=Join-Path $work 'prior'
             $null=[IO.Directory]::CreateDirectory($folder)
             $path=Join-Path $folder 'Rhwp.WinUI.exe'

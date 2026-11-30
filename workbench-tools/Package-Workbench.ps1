@@ -144,6 +144,7 @@ try {
     } @('inputs')
     foreach ($nativeCheck in @(
         @{name='nested-table-grid'; script='native_table_cell_selection_contract.py'},
+        @{name='nested-cell-retained-borders'; script='native_nested_border_contract.py'},
         @{name='nested-picture-insertion'; script='native_picture_contract.py'},
         @{name='native-ime-editing'; script='native_ime_edit_contract.py'}
     )) {
