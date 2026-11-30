@@ -74,6 +74,81 @@ function Text-Cell($window,[int]$index) {
         $_.Current.AutomationId -match ":t[0-9]+:c${index}:p0$" -and -not $_.Current.IsOffscreen -and $_.Current.Name
     } | Select-Object -First 1 }
 }
+function Cell-Point($window,[int]$index) {
+    $peer=Text-Cell $window $index
+    if (!$peer) { throw "The paragraph for cell $index is not on screen." }
+    $b=$peer.Current.BoundingRectangle
+    @{x=[int]($b.Left+$b.Width/2);y=[int]($b.Top+$b.Height/2)}
+}
+function Count-ChangedCellPixels($before,$after) {
+    $changed=0
+    for ($y=0;$y -lt $before.Height;$y++) {
+        for ($x=0;$x -lt $before.Width;$x++) {
+            $a=$before.GetPixel($x,$y);$b=$after.GetPixel($x,$y)
+            if ([Math]::Abs([int]$a.R-$b.R) -ge 20 -or [Math]::Abs([int]$a.G-$b.G) -ge 20 -or
+                [Math]::Abs([int]$a.B-$b.B) -ge 20) { $changed++ }
+        }
+    }
+    $changed
+}
+function Assert-DiagonalCellSelection($owner) {
+    $receipt.stage='physical Ctrl+click diagonal cell selection'
+    # The top-left 2x2 of the original 3x4 table. Compare each paper patch
+    # with its own unselected state, including the two intervening neighbours.
+    $indices=@(0,1,4,5)
+    $baseline=@{}
+    $steps=@(
+        @{click=0;selected=@(0)}, @{click=5;selected=@(0,5)},
+        @{click=0;selected=@(5)}, @{click=5;selected=@()}
+    )
+    $receipt.diagonalCellSelection=@()
+    try {
+        $win=Wait-RhwpState $app 'visible two-by-two cell block in the active table' {param($w)
+            (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4) -and (Text-Cell $w 5)
+        }
+        $before=Editor-Snapshot $win
+        foreach ($index in $indices) {
+            $p=Cell-Point $win $index
+            if (![RhwpPhysicalProbeWindow]::CanHit($owner,$p.x,$p.y)) { throw "Cell $index is covered." }
+            $baseline[$index]=Read-DesktopPatch ($p.x-4) ($p.y-3) 9 7
+        }
+        foreach ($step in $steps) {
+            $p=Cell-Point $win $step.click
+            $e=[ordered]@{clicked=$step.click;point=$p;selected=$step.selected}
+            $receipt.diagonalCellSelection+=$e
+            Assert-RhwpForeground $app
+            if (![RhwpPhysicalProbeWindow]::CanHit($owner,$p.x,$p.y)) { throw "Cell $($step.click) is covered." }
+            [TableEdgePointer]::Control($true)
+            try {
+                [RhwpAcceptanceInput]::Click($p.x,$p.y,$app.Id)
+                # Keep Ctrl held until the editor actually handles PointerPressed.
+                $win=Wait-RhwpState $app 'Ctrl+click updated the native cell selection' {param($w)
+                    $status=(Find-RhwpId $w 'DocumentStatus').Current.Name
+                    if ($step.selected.Count) { return $status -ceq "셀 $($step.selected.Count)개 선택됨" }
+                    (Test-RhwpFocus $app 'DirectEditorInput') -and $status -notmatch '^셀 [0-9]+개 선택됨$'
+                }
+            } finally { [TableEdgePointer]::Control($false) }
+            $e.notice=(Find-RhwpId $win 'DocumentStatus').Current.Name
+            $win=Wait-RhwpState $app 'only the expected cells have a painted selection' {param($w)
+                $paintMatches=$true
+                $e.changedPixels=[ordered]@{}
+                foreach ($index in $indices) {
+                    $p=Cell-Point $w $index
+                    $patch=Read-DesktopPatch ($p.x-4) ($p.y-3) 9 7
+                    try { $count=Count-ChangedCellPixels $baseline[$index] $patch }
+                    finally { $patch.Dispose() }
+                    $e.changedPixels[[string]$index]=$count
+                    # A text caret can change one narrow column of the patch.
+                    if ($index -in $step.selected) { if ($count -lt 40) { $paintMatches=$false } }
+                    elseif ($count -gt 14) { $paintMatches=$false }
+                }
+                $paintMatches
+            }
+        }
+        $after=Editor-Snapshot $win
+        if ($after.dirty -or $after.undoEnabled -ne $before.undoEnabled) { throw 'Ctrl+click changed document history.' }
+    } finally { foreach ($bitmap in $baseline.Values) { $bitmap.Dispose() } }
+}
 function Assert-NeutralEdge($edge,[bool]$undoBefore,[string]$name,$moves) {
     $receipt.stage=$name
     $before=(Get-FileHash -LiteralPath $temp).Hash
@@ -126,6 +201,7 @@ try {
         $bar=Find-RhwpId $w 'TableContextToolbar'
         $bar -and -not $bar.Current.IsOffscreen -and $bar.Current.BoundingRectangle.Height -gt 0
     }
+    Assert-DiagonalCellSelection $hwnd
     $receipt.neutralGestures=@()
     foreach ($column in @($true,$false)) {
         $win=Wait-RhwpState $app 'painted adjacent cell text' {param($w) (Text-Cell $w 0) -and (Text-Cell $w 1) -and (Text-Cell $w 4)}
