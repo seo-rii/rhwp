@@ -17,6 +17,26 @@ internal static class RecoverySmoke
                 var start = new TextPosition(0, 0, 0, []);
                 await source.BeginEditAsync(page.Target, new(start, start), token);
                 EditResult edit = await source.ReplaceAsync(page.Target, editedText, token);
+                NativeDocumentInfo beforeSnapshot = await source.GetDocumentInfoAsync(edit.Target, token);
+                DocumentSnapshot snapshot = await source.CaptureSnapshotAsync(edit.Target, token);
+                NativeDocumentInfo afterSnapshot = await source.GetDocumentInfoAsync(edit.Target, token);
+                Assert(beforeSnapshot.Target == afterSnapshot.Target && beforeSnapshot.IsDirty == afterSnapshot.IsDirty,
+                    "recording a version preserves the live revision and dirty state");
+                var history = new DocumentHistoryStore(Path.Combine(directory, "history"));
+                var entry = await history.SaveAsync("새 탭", "원본.hwpx", [], token, snapshot);
+                DocumentSnapshot historySnapshot = await history.LoadSnapshotAsync(entry.Id, token);
+                var historyWorker = new NativeWorkerDispatcher();
+                try
+                {
+                    RecoveredDocument version = await historyWorker.OpenRecoveryAsync(historySnapshot.Bytes, token);
+                    Assert(version.Info.IsDirty && version.Page.Target.DocumentId != edit.Target.DocumentId,
+                        "an independent history version opens as a separate unsaved document");
+                    var origin = new TextPosition(0, 0, 0, []);
+                    await historyWorker.BeginEditAsync(version.Page.Target, new(origin, origin), token);
+                    Assert((await historyWorker.ReadImeEditContextAsync(version.Page.Target, token)).Context.Text == editedText,
+                        "the independent restored document keeps the recorded Unicode contents");
+                }
+                finally { await historyWorker.CloseAsync(); }
                 PreparedDocumentSave prepared = await source.PrepareSaveAsync(edit.Target, DocumentFormat.Hwpx, token);
                 try
                 {

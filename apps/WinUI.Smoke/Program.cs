@@ -59,6 +59,12 @@ if (args is ["--status-navigation-contract-only"])
     return;
 }
 
+if (args is ["--document-recovery-contract-only"])
+{
+    await RecoverySmoke.RunAsync();
+    return;
+}
+
 if (args is ["--document-history-contract-only"])
 {
     await DocumentHistorySmoke.RunAsync();

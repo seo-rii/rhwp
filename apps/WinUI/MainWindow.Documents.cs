@@ -64,6 +64,32 @@ public sealed partial class MainWindow
         }
     }
 
+    internal async Task<bool> OpenSnapshotInNewTabAsync(DocumentSnapshot snapshot, string title)
+    {
+        if (managingDocuments || closingWindow || ActiveEditor is { CanSwitchAway: false })
+            return false;
+        managingDocuments = true;
+        DocumentEditor? previous = ActiveEditor;
+        DocumentEditor? restored = null;
+        try
+        {
+            if (previous is not null) await previous.SettleForTabSwitchAsync();
+            if (previous is { CanTransferView: false }) return false;
+            restored = AddEditor();
+            await restored.WaitForLoadedAsync();
+            if (await restored.OpenSnapshotInEditorAsync(snapshot, title)) return true;
+            if (FindTab(restored) is { } failed) RemoveTab(failed);
+            await restored.FinishCloseAsync();
+            ShowTab(previous is null ? null : FindTab(previous));
+            return false;
+        }
+        finally
+        {
+            managingDocuments = false;
+            UpdateTabDragAvailability();
+        }
+    }
+
     internal Task CloseDocumentAsync(DocumentEditor editor)
     {
         if (managingDocuments || closingWindow || FindTab(editor) is not { } tab)
