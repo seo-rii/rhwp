@@ -104,6 +104,26 @@ function Test-VisibleDocument($window,[string]$title,[string]$text) {
     $ink=@(Read-VisibleParagraphs $window | Where-Object { $_ -and $_.Contains($text) })
     return $tab.Count -gt 0 -and $ink.Count -gt 0
 }
+function Read-RestartView($window) {
+    $headers=@(Visible-TabNames $window)
+    $paragraphs=@(Read-VisibleParagraphs $window | Where-Object { $_ })
+    $tab=Active-Tab (Journal)
+    [pscustomobject][ordered]@{
+        title=$app.MainWindowTitle
+        visibleHeaders=$headers
+        copyHeaderVisible=@($headers | Where-Object { $_ -and $_.Contains($label) }).Count -gt 0
+        visibleParagraphCount=$paragraphs.Count
+        sourceTextVisible=@($paragraphs | Where-Object { $_.Contains($marker) }).Count -gt 0
+        copyTextVisible=@($paragraphs | Where-Object { $_.Contains($copyMarker) }).Count -gt 0
+        zoomLabel=[string](Visible $window 'ZoomValue').Current.Name
+        chatVisible=[bool](Visible $window 'LocalAgentChat')
+        retryVisible=[bool](Visible $window 'RetryWorkspaceRestore')
+        savedTab=$tab.Id
+        savedSnapshot=$tab.Snapshot.Sha256
+        savedZoom=$tab.View.Zoom
+        savedPanel=$tab.View.ActivePanel
+    }
+}
 try {
     Copy-Item -LiteralPath $Fixture -Destination $sample
     $originalHash=(Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash
@@ -156,7 +176,8 @@ try {
         $state=Journal; $tab=Active-Tab $state
         (Test-HistoryTabPair $state) -and $state.Windows[0].Tabs[0].Snapshot.Sha256 -ne $tab.Snapshot.Sha256 -and
             $tab.View.Selection.Focus.ScalarOffset -gt 0 -and
-            [math]::Abs($tab.View.Zoom-1.25) -lt .001 -and $tab.View.ActivePanel -eq 'Chat' -and (Visible $w 'LocalAgentChat')
+            [math]::Abs($tab.View.Zoom-1.25) -lt .001 -and $tab.View.ActivePanel -eq 'Chat' -and
+            (Visible $w 'ZoomValue').Current.Name -eq '125%' -and (Visible $w 'LocalAgentChat')
     } 45
     $before=Journal; $focus=(Active-Tab $before).View.Selection.Focus
     $tabIds=@($before.Windows[0].Tabs | ForEach-Object { $_.Id })
@@ -168,9 +189,10 @@ try {
     $report.stage='restart without document arguments'
     $app=Start-RhwpProbe $exe
     $null=Wait-RhwpState $app 'visible restored tab, contents, zoom and chat' { param($w)
-        (Test-VisibleDocument $w $label $copyMarker) -and
-            @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count -gt 0 -and
-            (Visible $w 'ZoomValue').Current.Name -match '125' -and (Visible $w 'LocalAgentChat')
+        $view=Read-RestartView $w
+        $report.restartedView=$view
+        $view.title.Contains($label) -and $view.copyHeaderVisible -and $view.sourceTextVisible -and
+            $view.copyTextVisible -and $view.zoomLabel -eq '125%' -and $view.chatVisible
     } 45
     $null=Wait-RhwpState $app 'restored process published the same active selection' {
         if ((Get-Item -LiteralPath $manifest).LastWriteTimeUtc -le $published) { return $false }
@@ -252,7 +274,16 @@ try {
     if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -ne $originalHash) { throw 'The sample file changed without a save.' }
     $report.editedAfterRetry=$true; $report.sourceFilePreserved=$true; $report.status='passed'; $report.stage='complete'
 }
-catch { $report.error=$_.Exception.Message; throw }
+catch {
+    $report.error=$_.Exception.Message
+    if ($app -and !$app.HasExited -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+        try {
+            $window=[System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $report.failureView=Read-RestartView $window
+        } catch { $report.observationError=$_.Exception.Message }
+    }
+    throw
+}
 finally {
     if ($app) { $null=Stop-RhwpProbe $app; $app.Dispose() }
     Remove-Item -LiteralPath $sample -Force -ErrorAction SilentlyContinue

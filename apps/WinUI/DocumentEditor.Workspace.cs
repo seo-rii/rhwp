@@ -185,6 +185,7 @@ public sealed partial class DocumentEditor
         if (view.PropertyTitle is { } title && view.Panels.Contains(nameof(EditorSidePanel.Properties)))
             _ = RestoreWorkspacePropertiesAsync(title, view.ActivePanel, current with { Page = index });
         if (view.ActivePanel == nameof(EditorSidePanel.Chat)) SelectEditorSidePanel(EditorSidePanel.Chat);
+        RefreshDocumentStatusBar(page);
         QueueRender(priorityPage: index);
     }
 
