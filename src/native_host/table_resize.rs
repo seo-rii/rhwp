@@ -34,6 +34,9 @@ pub struct NativeTableResizeEdge {
     pub end: f64,
     pub min_delta: i32,
     pub max_delta: i32,
+    /// The hit cell's original size in HWP units, using the same basis as the edit.
+    pub cell_extent: u32,
+    pub trailing_edge: bool,
 }
 
 impl NativeTableAxis {
@@ -266,6 +269,8 @@ impl NativeDocumentSession {
                                 end,
                                 min_delta: 0,
                                 max_delta: 0,
+                                cell_extent: 0,
+                                trailing_edge: at_end,
                             },
                         ));
                     }
@@ -280,6 +285,13 @@ impl NativeDocumentSession {
         let Some((minimum, maximum)) = delta_bounds(table, edge.axis, edge.boundary, &sizes) else {
             return Ok(None);
         };
+        edge.cell_extent = edge
+            .position
+            .cell_path
+            .last()
+            .and_then(|leaf| sizes.get(leaf.cell as usize))
+            .copied()
+            .ok_or_else(|| NativeHostError::InvalidArgument("missing table edge cell".into()))?;
         edge.min_delta = minimum;
         edge.max_delta = maximum;
         Ok(Some(edge))
