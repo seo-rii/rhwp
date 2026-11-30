@@ -87,6 +87,7 @@ internal static class LocalAgentMcpServer
     internal static async Task RunAsync(TextReader input, TextWriter output, LocalAgentReview review, CancellationToken token)
     {
         bool initialized = false;
+        var allowed = ToolNames(review.Initial).ToHashSet(StringComparer.Ordinal);
         await foreach (string line in ReadLinesAsync(input, MaxMessageLength, token).ConfigureAwait(false))
         {
             JsonElement? id = null;
@@ -150,17 +151,24 @@ internal static class LocalAgentMcpServer
         async Task<object> CallTool(JsonElement parameters)
         {
             string? name = GetString(parameters, "name");
+            var call = name is not null && allowed.Contains(name)
+                ? review.StartTool(name) : null;
+            try { return await ExecuteTool(parameters, name, call).ConfigureAwait(false); }
+            finally { if (call is not null) review.FinishTool(call); }
+        }
+
+        async Task<object> ExecuteTool(JsonElement parameters, string? name, LocalAgentToolCall? call)
+        {
             if (name == "read_context")
             {
                 var (context, digest) = review.Read();
-                review.NotifyTool(name);
                 return TextResult(JsonSerializer.Serialize(new
                 {
                     scope = context.Scope,
                     text = context.Text,
-                    supportsPageAuthoring = context.CanAuthorPages,
                     truncated = context.Truncated,
                     page = context.PageNumber, pageCount = context.DocumentPageCount,
+                    supportsPageAuthoring = context.CanAuthorPages,
                     supportsStyledCellParagraphs = context.CanInsertCellParagraphs,
                     supportsPictureCellAnchors = context.CanInsertPictureAtCell,
                     supportsInsertTableAtCell = context.CanInsertTableAtCell,
@@ -184,7 +192,6 @@ internal static class LocalAgentMcpServer
                 bool wait = parameters.TryGetProperty("arguments", out var options) &&
                     options.ValueKind == JsonValueKind.Object && options.TryGetProperty("wait", out var value) &&
                     value.ValueKind == JsonValueKind.True;
-                review.NotifyTool(name);
                 object decisions = await review.DecisionsAsync(wait, token).ConfigureAwait(false);
                 return TextResult(JsonSerializer.Serialize(decisions));
             }
@@ -203,7 +210,6 @@ internal static class LocalAgentMcpServer
                     if (schema.TryGetProperty("additionalProperties", out var additional) && additional.ValueKind == JsonValueKind.False &&
                         schema.TryGetProperty("properties", out var allowed) && args.EnumerateObject().Any(v => !allowed.TryGetProperty(v.Name, out _)))
                         throw new InvalidDataException("Unexpected tool argument.");
-                    review.NotifyTool(extra.Name);
                     if (extra.Read is not null && review.ReadDocument is not null)
                     {
                         var context = review.Context;
@@ -227,7 +233,7 @@ internal static class LocalAgentMcpServer
                         if (proposal.Operation?.Prepare is not null || proposal.Operation is null || proposal.ContextSha256 != digest)
                             throw new InvalidDataException("The edit preview did not match the observed document.");
                     }
-                    var entry = review.Propose(proposal);
+                    var entry = review.Propose(proposal, call);
                     return TextResult(JsonSerializer.Serialize(new { id = entry.Id, status = entry.Status.ToString().ToLowerInvariant() }));
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or ArgumentException or JsonException or OverflowException or FormatException or NotSupportedException or KeyNotFoundException)
@@ -243,8 +249,7 @@ internal static class LocalAgentMcpServer
                 return TextResult("Read the current context and supply its digest, target and replacement.", isError: true);
             try
             {
-                review.NotifyTool(name);
-                var entry = review.Propose(new(expected, replacement, GetString(arguments, "targetId")));
+                var entry = review.Propose(new(expected, replacement, GetString(arguments, "targetId")), call);
                 return TextResult(JsonSerializer.Serialize(new { id = entry.Id, status = entry.Status.ToString().ToLowerInvariant() }));
             }
             catch (InvalidOperationException error)

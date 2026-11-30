@@ -70,7 +70,7 @@ internal static partial class LocalAgentCli
     }
 
     internal static Task<LocalAgentReply> RunChatAsync(LocalAgentProvider provider, string prompt,
-        LocalAgentReview review, Action<string> onText, CancellationToken cancellation,
+        LocalAgentReview review, Action<string>? onText, CancellationToken cancellation,
         LocalAgentModelOptions? options = null) => InWorkspaceAsync(provider, (exe, workspace) =>
     {
         string app = Environment.ProcessPath ?? throw new InvalidOperationException("RHWP 실행 파일을 확인할 수 없습니다.");
@@ -79,14 +79,14 @@ internal static partial class LocalAgentCli
     });
 
     internal static async Task<LocalAgentReply> ExchangeChatAsync(LocalAgentProvider provider, ProcessStartInfo start,
-        string prompt, LocalAgentReview review, Action<string> onText, CancellationToken cancellation)
+        string prompt, LocalAgentReview review, Action<string>? onText, CancellationToken cancellation)
     {
         using var bridge = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         Guid session = Guid.ParseExact(Path.GetFileName(start.WorkingDirectory), "N");
         Task server = LocalAgentMcpServer.ServeAsync(session, review, bridge.Token);
         try
         {
-            string response = await RunStreamingAsync(provider, start, prompt, LocalAgentMcpServer.ToolNames(review.Initial), onText, cancellation).ConfigureAwait(false);
+            string response = await RunStreamingAsync(provider, start, prompt, LocalAgentMcpServer.ToolNames(review.Initial), onText, review, cancellation).ConfigureAwait(false);
             if (!review.Discovered)
                 throw new InvalidOperationException($"{DisplayName(provider)}에서 RHWP MCP 연결을 확인할 수 없습니다.");
             return new(response, review);

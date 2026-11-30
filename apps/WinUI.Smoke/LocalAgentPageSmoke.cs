@@ -80,13 +80,15 @@ internal static partial class LocalAgentSmoke
                         "both editable cells and a genuine partial assistant reply are available while the CLI is active");
                     var first = review.Edits[0];
                     var second = review.Edits[1];
+                    Assert(first.ToolCall is { Name: "propose_page_edit" } firstCall && second.ToolCall is { Name: "propose_page_edit" } secondCall &&
+                        firstCall.Id < secondCall.Id, "both live proposals retain their distinct MCP invocations across the named pipe");
                     Assert(first.Proposal is { TargetId: "cell", Replacement: CellText } && second.Proposal.TargetId == "neighbor",
                         "distinct table targets cross the real stdio and named-pipe bridge");
                     review.Finish(second, LocalAgentEditStatus.Rejected);
                     Assert(review.Begin(first), "approving first selects just that edit");
                     review.Finish(first, LocalAgentEditStatus.Applied);
                     LocalAgentReply reply = await exchange;
-                    Assert(reply.Text == "첫 답변", "final message and partial chunks are reconciled without duplication");
+                    Assert(reply.Text == "첫\n\n둘째 칸을 확인합니다.\n\n첫 답변", "distinct interstitial messages and the corrected final message are reconciled without duplication");
                 }
                 finally
                 {
@@ -141,6 +143,13 @@ internal static partial class LocalAgentSmoke
         string[] allowed;
         const string thread = "stream-thread";
         string prompt;
+        string? timelineGate = Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_TIMELINE_GATE");
+        async Task WaitForTimelineProbe(string stage)
+        {
+            if (editorExe is null || timelineGate is null || provider != LocalAgentProvider.Codex) return;
+            using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+            while (!File.Exists(Path.Combine(timelineGate, stage))) await Task.Delay(25, timer.Token);
+        }
         if (provider == LocalAgentProvider.Codex)
         {
             string config = flags.Single(flag => flag.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal));
@@ -171,6 +180,7 @@ internal static partial class LocalAgentSmoke
             var turn = await Input("turn/start");
             prompt = turn.GetProperty("params").GetProperty("input")[0].GetProperty("text").GetString()!;
             await Emit(new { id = 4, result = new { turn = new { id = "t" } } });
+            await WaitForTimelineProbe("model-ready");
             await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "msg", delta = "첫" } });
         }
         else
@@ -199,6 +209,9 @@ internal static partial class LocalAgentSmoke
         string sha = doc.RootElement.GetProperty("sha256").GetString()!;
         using var turnInput = editorExe is null ? null : JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
         string? instruction = turnInput?.RootElement.GetProperty("instruction").GetString();
+        bool tableTurn = instruction is null or "REVIEW" or "AUTO" or "AUTO_NEXT";
+        const string nextCell = "둘째 칸을 확인합니다.";
+        string finalItem = tableTurn ? "result" : "msg";
         string finalText = instruction switch
         {
             "WRITE_BODY" => await WriteBlankDocument(),
@@ -210,14 +223,15 @@ internal static partial class LocalAgentSmoke
         Assert(child.ExitCode == 0, "MCP child closed cleanly");
         if (provider == LocalAgentProvider.Codex)
         {
-            await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "msg", delta = " 답변" } });
-            await Emit(new { method = "item/completed", @params = new { threadId = thread, item = new { type = "agentMessage", id = "msg", text = finalText } } });
+            await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = finalItem, delta = " 답변" } });
+            await Emit(new { method = "item/completed", @params = new { threadId = thread, item = new { type = "agentMessage", id = finalItem, text = finalText } } });
             await Emit(new { method = "turn/completed", @params = new { threadId = thread, turn = new { status = "completed" } } });
         }
         else
         {
+            if (tableTurn) await Emit(new { type = "stream_event", @event = new { type = "message_start", message = new { id = finalItem } } });
             await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = " 답변" } } });
-            await Emit(new { type = "assistant", message = new { id = "msg", content = new[] { new { type = "text", text = finalText } } } });
+            await Emit(new { type = "assistant", message = new { id = finalItem, content = new[] { new { type = "text", text = finalText } } } });
             await Emit(new { type = "result", subtype = "success", result = finalText, is_error = false });
         }
 
@@ -288,8 +302,16 @@ internal static partial class LocalAgentSmoke
             if (editorExe is null)
                 Assert((await Propose("clipped", sha, firstValue)).GetProperty("isError").GetBoolean(), "incomplete targets rejected");
             Assert(!(await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
-                (await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean() &&
-                !(await Propose(neighbor, sha, secondValue)).GetProperty("isError").GetBoolean(), "independent cells queue while a duplicate target is rejected");
+                (await Propose(target, sha, firstValue)).GetProperty("isError").GetBoolean(), "the first cell queues once");
+            if (provider == LocalAgentProvider.Codex)
+                await Emit(new { method = "item/agentMessage/delta", @params = new { threadId = thread, itemId = "progress", delta = nextCell } });
+            else
+            {
+                await Emit(new { type = "stream_event", @event = new { type = "message_start", message = new { id = "progress" } } });
+                await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", index = 1, delta = new { type = "text_delta", text = nextCell } } });
+            }
+            await WaitForTimelineProbe("second-cell");
+            Assert(!(await Propose(neighbor, sha, secondValue)).GetProperty("isError").GetBoolean(), "the independent second cell queues");
             var check = await Call("review_edits", new { wait = true });
             using var decisions = JsonDocument.Parse(check.GetProperty("content")[0].GetProperty("text").GetString()!);
             Assert(decisions.RootElement.EnumerateArray().Select(e => e.GetProperty("status").GetString())

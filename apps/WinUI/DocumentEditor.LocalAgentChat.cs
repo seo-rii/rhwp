@@ -74,6 +74,7 @@ public sealed partial class DocumentEditor
         bool hasTurns = ChatMessages.Children.Count > 0;
         bool sameDocument = !hasTurns || chatDocumentId == page?.Target.DocumentId;
         if (!sameDocument && idle) SetChatStatus("다른 문서에서 이어가려면 새 대화를 시작하세요.");
+        else chatTurn?.UpdateActivity();
         if (idle)
             ChatContextSummary.Text = CurrentLocalAgentSelection() is not null ? "문서 MCP · 선택한 텍스트"
                 : page is { } current ? $"문서 MCP · {current.Page + 1}쪽" : "문서 MCP · 열린 문서 없음";
@@ -87,10 +88,13 @@ public sealed partial class DocumentEditor
         ChatReset.IsEnabled = idle && hasTurns;
     }
 
-    private void SetChatStatus(string message)
+    private void SetChatStatus(string message, bool busy = false)
     {
+        if (ChatStatus.Text == message && ChatActivityRing.IsActive == busy) return;
         ChatStatus.Text = message;
-        ChatStatus.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        ChatActivityRing.IsActive = busy;
+        ChatActivityRing.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        ChatActivityRow.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         FollowChatEnd();
     }
 
@@ -99,11 +103,13 @@ public sealed partial class DocumentEditor
     {
         chatRequest?.Cancel();
         chatReview?.Invalidate();
+        chatTurn?.UpdateActivity();
     }
 
     private void OnResetChatClicked(object sender, RoutedEventArgs args)
     {
         if (chatRequest is not null) return;
+        chatTurn = null;
         chatReview?.Invalidate();
         chatReview = null;
         chatSession = null;
@@ -119,14 +125,15 @@ public sealed partial class DocumentEditor
 
     private void OnChatAutoApproveChanged(object sender, RoutedEventArgs args)
     {
-        if (chatReview is not { } review) return;
-        foreach (var edit in review.Edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
-            QueueChatApproval(review, edit, automatic: true);
+        if (ChatAutoApprove.IsChecked == true && chatReview is { } review)
+            foreach (var edit in review.Edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
+                QueueChatApproval(review, edit, automatic: true);
+        chatTurn?.UpdateActivity();
     }
 
     private async void QueueChatApproval(LocalAgentReview review, LocalAgentEdit entry, bool automatic)
     {
-        if (!CanQueueDirectEdit || closing || !queuedChatApprovals.Add(entry)) return;
+        if (!CanQueueDirectEdit || closing || chatReview != review || !queuedChatApprovals.Add(entry)) return;
         try { await EnqueueDirectEdit(Apply); }
         finally { queuedChatApprovals.Remove(entry); }
 
@@ -218,6 +225,7 @@ public sealed partial class DocumentEditor
             {
                 // If the native write succeeded but a subsequent layout read failed, preserve the applied
                 // decision and invalidate outstanding addresses before the agent can attempt another edit.
+                entry.Failure = error.Message;
                 if (written) review.Invalidate();
                 review.Finish(entry, written ? LocalAgentEditStatus.Applied : LocalAgentEditStatus.Stale);
                 if (!closing) SetChatStatus(error.Message);
@@ -291,7 +299,7 @@ public sealed partial class DocumentEditor
 
     private Border ChatCard(UIElement child) => new() { Style = (Style)ChatMessages.Resources["ChatCardStyle"], Child = child };
 
-    private Action<LocalAgentEdit> AddChatChanges(StackPanel thread, LocalAgentReview review)
+    private Action<LocalAgentEdit> AddChatChanges(Func<LocalAgentEdit, StackPanel> location, LocalAgentReview review)
     {
         var cards = new Dictionary<int, Action>();
         return entry =>
@@ -347,7 +355,7 @@ public sealed partial class DocumentEditor
                 void Approve(object sender, RoutedEventArgs args) => QueueChatApproval(review, entry, automatic: false);
                 void Reject(object sender, RoutedEventArgs args)
                 {
-                    if (entry.Status == LocalAgentEditStatus.Pending) review.Finish(entry, LocalAgentEditStatus.Rejected);
+                    if (chatReview == review && entry.Status == LocalAgentEditStatus.Pending) review.Finish(entry, LocalAgentEditStatus.Rejected);
                 }
                 approve.Click += Approve;
                 reject.Click += Reject;
@@ -355,11 +363,12 @@ public sealed partial class DocumentEditor
                 actions.Children.Add(reject);
                 content.Children.Add(actions);
                 var status = ChatText("", 12);
+                AutomationProperties.SetAutomationId(status, $"LocalAgentChatDecision{entry.Id}");
                 content.Children.Add(status);
                 var card = ChatCard(content);
                 AutomationProperties.SetAutomationId(card, $"LocalAgentChatProposal{entry.Id}");
                 AutomationProperties.SetName(card, $"{entry.Location} 변경 제안");
-                thread.Children.Add(card);
+                location(entry).Children.Add(card);
                 refresh = () =>
                 {
                     actions.Visibility = entry.Status == LocalAgentEditStatus.Pending ? Visibility.Visible : Visibility.Collapsed;
@@ -373,6 +382,8 @@ public sealed partial class DocumentEditor
                         LocalAgentEditStatus.Applied => "적용됨", LocalAgentEditStatus.Rejected => "거부됨",
                         LocalAgentEditStatus.Applying => "적용 중…", LocalAgentEditStatus.Stale => "대상이 변경됨", _ => "",
                     };
+                    if (entry.Failure is { } failure) status.Text += " · " + failure;
+                    AutomationProperties.SetName(status, status.Text);
                     status.Visibility = status.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
                 };
                 cards[entry.Id] = refresh;
@@ -391,7 +402,9 @@ public sealed partial class DocumentEditor
         string message = ChatInstruction.Text.Trim();
         using var request = new CancellationTokenSource();
         chatRequest = request;
-        SetChatStatus("문서에 연결하는 중…");
+        chatTurn = null;
+        ChatTurn? submitted = null;
+        SetChatStatus("문서에 연결하는 중…", true);
         RefreshLocalAgentChat();
         try
         {
@@ -415,14 +428,6 @@ public sealed partial class DocumentEditor
             turn.Children.Add(question);
             var name = ChatText(LocalAgentCli.DisplayName(chatSession.Provider), 12);
             turn.Children.Add(name);
-            var answer = ChatText("", selectable: true);
-            AutomationProperties.SetAutomationId(answer, "LocalAgentChatAnswer");
-            var toolList = new StackPanel { Spacing = 4 };
-            var tools = new Expander { Content = toolList, Visibility = Visibility.Collapsed,
-                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-            AutomationProperties.SetAutomationId(tools, "LocalAgentToolHistory");
-            turn.Children.Add(tools);
-            turn.Children.Add(answer);
             while (ChatMessages.Children.Count >= 12)
             {
                 if (!chatScroll.FollowsEnd && ChatMessages.Children[0] is FrameworkElement oldest)
@@ -431,49 +436,31 @@ public sealed partial class DocumentEditor
             }
             ChatMessages.Children.Add(turn);
             FollowChatEnd();
-            var update = AddChatChanges(turn, review);
-            int calls = 0;
-            bool streaming = true;
-            void Post(Action action) => DispatcherQueue.TryEnqueue(() =>
-            {
-                if (!closing && chatReview == review) action();
-            });
-            review.EditChanged += entry => Post(() => update(entry));
-            review.ToolCalled += tool => Post(() =>
-            {
-                string label = tool switch
-                {
-                    "read_context" => "문서 읽기", "propose_page_edit" => "문단·표 셀 변경 제안",
-                    "propose_replacement" => "선택 범위 변경 제안", "review_edits" => "승인 결과 확인", _ => tool,
-                };
-                if (toolList.Children.Count >= 64) toolList.Children.RemoveAt(0);
-                toolList.Children.Add(ChatText($"{++calls}. {label}", 12));
-                tools.Header = $"문서 도구 {calls}회 · {label}";
-                tools.Visibility = Visibility.Visible;
-                FollowChatEnd();
-                if (tool == "review_edits" && review.Edits.Any(e => e.Status == LocalAgentEditStatus.Pending))
-                    SetChatStatus("수정안을 검토해 주세요.");
-            });
+            chatTurn = submitted = new ChatTurn(this, turn, review);
             ChatInstruction.Text = "";
-            SetChatStatus("응답 중…");
+            submitted.UpdateActivity();
             chatAgentRun = chatSession.SendAsync(message, context, (provider, prompt, _, token) =>
-                LocalAgentCli.RunChatAsync(provider, prompt, review,
-                    text => Post(() => { if (streaming) { answer.Text = text; FollowChatEnd(); } }), token, CurrentAgentModelOptions(provider)), request.Token);
-            var reply = await chatAgentRun;
-            if (closing) return;
-            streaming = false;
-            FormatChatReply(answer, reply.Text);
-            SetChatStatus("");
+                LocalAgentCli.RunChatAsync(provider, prompt, review, null, token, CurrentAgentModelOptions(provider)), request.Token);
+            await chatAgentRun;
+            if (!closing) submitted.Finish();
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
             chatReview?.Invalidate();
-            if (!closing) SetChatStatus("요청을 중지했습니다.");
+            if (!closing)
+            {
+                if (submitted is not null) submitted.Finish("요청을 중지했습니다.");
+                else SetChatStatus("요청을 중지했습니다.");
+            }
         }
         catch (Exception error)
         {
             chatReview?.Invalidate();
-            if (!closing) SetChatStatus(error.Message);
+            if (!closing)
+            {
+                if (submitted is not null) submitted.Finish(error.Message);
+                else SetChatStatus(error.Message);
+            }
         }
         finally
         {

@@ -15,6 +15,7 @@ $hostExe = (Resolve-Path -LiteralPath $SmokePath).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ("rhwp-agent-review-" + [Guid]::NewGuid().ToString('N'))
 $originalPath = $env:PATH
 $originalFixture = $env:RHWP_GUI_AGENT_FIXTURE_APP
+$originalGate = $env:RHWP_GUI_AGENT_TIMELINE_GATE
 $process = $null
 $editorHandle = [IntPtr]::Zero
 $uia = [System.Windows.Automation.AutomationElement]
@@ -30,6 +31,15 @@ function Read-LatestChatAnswer($window) {
     $answers = $window.FindAll($scope, $query)
     if ($answers.Count) { return $answers[$answers.Count-1].Current.Name }
     return ''
+}
+function Read-ChatOrder($window) {
+    $transcript = Find-ChatElement $window 'LocalAgentChatTranscript'
+    foreach ($element in $transcript.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition)) {
+        $id = $element.Current.AutomationId
+        if ($id -eq 'LocalAgentChatAnswer') { "text=$($element.Current.Name)" }
+        elseif ($id -match '^LocalAgentChatApprove(\d+)$') { "approve=$($Matches[1])" }
+        elseif ($id -match '^LocalAgentChatDecision(\d+)$') { "decision=$($Matches[1]):$($element.Current.Name)" }
+    }
 }
 function Wait-Chat([string]$description, [scriptblock]$predicate, [switch]$ReturnMatch) {
     $proof.stage = $description
@@ -153,24 +163,48 @@ try {
     foreach ($name in @('codex.exe','claude.exe')) { Copy-Item -LiteralPath $hostExe -Destination (Join-Path $work $name) }
     $env:PATH = "$work;$originalPath"
     $env:RHWP_GUI_AGENT_FIXTURE_APP = $exe
+    $env:RHWP_GUI_AGENT_TIMELINE_GATE = $work
     $process = Start-Process -FilePath $exe -ArgumentList ('"' + $testFile + '"') -PassThru
     $window = Open-Chat
     Select-ChatOption 'Codex'
     $toggle = Get-ChatPattern 'LocalAgentChatAutoApprove' ([System.Windows.Automation.TogglePattern]::Pattern)
     if ($toggle.Current.ToggleState -ne 'Off') { throw 'Automatic approvals must start off.' }
     Send-Turn 'REVIEW'
+    $null = Wait-Chat 'model activity before its first token' {
+        param($w)
+        (Find-ChatElement $w 'LocalAgentChatStatus').Current.Name -ceq '모델이 응답을 준비하는 중…' -and
+            !(Read-LatestChatAnswer $w)
+    }
+    [IO.File]::WriteAllText((Join-Path $work 'model-ready'), '')
+    $null = Wait-Chat 'first proposal followed by the next assistant message' {
+        param($w)
+        (Read-LatestChatAnswer $w) -ceq '둘째 칸을 확인합니다.' -and
+            (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled
+    }
+    [IO.File]::WriteAllText((Join-Path $work 'second-cell'), '')
     $window = Wait-Chat 'a real partial reply and both live proposals' {
         param($w)
-        (Read-LatestChatAnswer $w) -ceq '첫' -and
+        (Read-LatestChatAnswer $w) -ceq '둘째 칸을 확인합니다.' -and
+        (Find-ChatElement $w 'LocalAgentChatStatus').Current.Name -ceq '수정안 2개 승인 대기' -and
         (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled -and
         (Find-ChatElement $w 'LocalAgentChatReject2').Current.IsEnabled
     }
+    $order = @(Read-ChatOrder $window)
+    $expected = @('text=첫','approve=1','text=둘째 칸을 확인합니다.','approve=2')
+    $visible = @($order | Where-Object { $_ -in $expected })
+    if (($visible -join '|') -cne ($expected -join '|')) { throw "Unexpected transcript order: $($order -join '|')" }
+    $proof.manualTranscript = $order
     Invoke-Chat 'LocalAgentChatReject2'
     Invoke-Chat 'LocalAgentChatApprove1'
     $window = Wait-Chat 'read-back of the accepted cell and preserved rejected cell' {
         param($w) (Read-LatestChatAnswer $w) -ceq '승인 한 칸과 거부 한 칸 확인' -and
             (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
     }
+    $decisions = @(Read-ChatOrder $window)
+    $expected = @('text=첫','decision=1:적용됨','text=둘째 칸을 확인합니다.','decision=2:거부됨','text=승인 한 칸과 거부 한 칸 확인')
+    $visible = @($decisions | Where-Object { $_ -in $expected })
+    if (($visible -join '|') -cne ($expected -join '|')) { throw "Decisions moved in the transcript: $($decisions -join '|')" }
+    $proof.reviewedTranscript = $decisions
     $proof.manualCodex = 'partial, two pending, second rejected, first applied, fresh native cell read'
     Invoke-Chat 'LocalAgentChatReset'
     $window = Wait-Chat 'new conversation' { param($w) (Find-ChatElement $w 'LocalAgentChatProvider').Current.IsEnabled }
@@ -183,7 +217,7 @@ try {
     Send-Turn 'AUTO'
     $window = Wait-Chat 'two pending Claude proposals before switching review mode' {
         param($w)
-        (Read-LatestChatAnswer $w) -ceq '첫' -and (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled -and
+        (Read-LatestChatAnswer $w) -ceq '둘째 칸을 확인합니다.' -and (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled -and
             (Find-ChatElement $w 'LocalAgentChatApprove2').Current.IsEnabled
     }
     $toggle = Get-ChatPattern 'LocalAgentChatAutoApprove' ([System.Windows.Automation.TogglePattern]::Pattern)
@@ -199,6 +233,12 @@ try {
         param($w) (Read-LatestChatAnswer $w) -ceq '다음 요청 자동 승인 두 칸 확인' -and
             (Find-ChatElement $w 'LocalAgentChatReset').Current.IsEnabled
     }
+    $history = @(Read-ChatOrder $window)
+    $decisions = @($history | Where-Object { $_ -like 'decision=*' })
+    if (($decisions -join '|') -cne 'decision=1:적용됨|decision=2:적용됨|decision=1:적용됨|decision=2:적용됨') {
+        throw "Each turn must retain its own two decisions: $($history -join '|')"
+    }
+    $proof.twoTurnDecisions = $decisions
     $proof.automaticNextTurn = 'both new proposals applied with the same conversation option'
     Invoke-Chat 'LocalAgentChatReset'
     $null = Wait-Chat 'automatic approval cleared for a new conversation' {
@@ -269,6 +309,7 @@ try {
 } finally {
     $env:PATH = $originalPath
     $env:RHWP_GUI_AGENT_FIXTURE_APP = $originalFixture
+    $env:RHWP_GUI_AGENT_TIMELINE_GATE = $originalGate
     try {
         if ($process -and -not $process.HasExited) {
             # A failed live turn can still own a provider and its MCP child.

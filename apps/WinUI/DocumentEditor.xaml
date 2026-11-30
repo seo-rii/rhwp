@@ -749,11 +749,15 @@
                         </StackPanel>
                     </ScrollViewer>
                     <StackPanel Grid.Row="2" Spacing="8">
-                        <TextBlock x:Name="ChatStatus" TextWrapping="Wrap" Visibility="Collapsed"
-                                   Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite"
-                                   AutomationProperties.AutomationId="LocalAgentChatStatus" />
+                        <Grid x:Name="ChatActivityRow" ColumnDefinitions="Auto,*" ColumnSpacing="8" Visibility="Collapsed">
+                            <ProgressRing x:Name="ChatActivityRing" Width="16" Height="16" IsActive="False"
+                                          Visibility="Collapsed" AutomationProperties.AccessibilityView="Raw" />
+                            <TextBlock x:Name="ChatStatus" Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap"
+                                       Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite"
+                                       AutomationProperties.AutomationId="LocalAgentChatStatus" />
+                        </Grid>
                         <CheckBox x:Name="ChatAutoApprove" Content="이 대화의 문서 수정 자동 승인" MinHeight="28"
-                                  Checked="OnChatAutoApproveChanged" AutomationProperties.AutomationId="LocalAgentChatAutoApprove"/>
+                                  Checked="OnChatAutoApproveChanged" Unchecked="OnChatAutoApproveChanged" AutomationProperties.AutomationId="LocalAgentChatAutoApprove"/>
                         <TextBox x:Name="ChatInstruction" PlaceholderText="문서에 대해 질문하거나 수정 요청"
                                  AutomationProperties.Name="메시지" AcceptsReturn="True" TextWrapping="Wrap"
                                  MinHeight="56" MaxHeight="104" TextChanged="OnChatInstructionChanged"

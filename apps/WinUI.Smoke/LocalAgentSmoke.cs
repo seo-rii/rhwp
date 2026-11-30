@@ -25,6 +25,7 @@ internal static partial class LocalAgentSmoke
             Assert(!scroll.FollowsEnd && scroll.LastOffset == 800, "history remains detached through streaming and partial return");
             scroll.Observe(950, 950);
             Assert(scroll.FollowsEnd, "only returning to the end restarts following");
+            CheckTranscriptOrder();
             CheckLauncherResolution(workspace.FullName);
             await CheckChatAndMcpAsync();
             await CheckPageProvidersAsync();
@@ -60,6 +61,36 @@ internal static partial class LocalAgentSmoke
         {
             workspace.Delete(recursive: true);
         }
+    }
+
+    private static void CheckTranscriptOrder()
+    {
+        var transcript = new LocalAgentTranscript();
+        var rows = new List<object>();
+        void Text(string message, int block, string value, bool append)
+        {
+            transcript.Update(new(message, block, value, append), span =>
+            {
+                if (!rows.Contains(span)) rows.Add(span);
+            });
+        }
+        void Tool(string name) { transcript.StartTool(); rows.Add(name); }
+        string[] Visible() => rows.Select(row => row is LocalAgentTranscript.Span span ? span.Content.ToString() : (string)row)
+            .Where(value => value.Length > 0).ToArray();
+
+        Text("msg", 0, "첫 문장", true);
+        Tool("수정안 1");
+        Text("msg", 0, " 다음", true);
+        Tool("수정안 2");
+        Text("msg", 2, " 셋째", true);
+        Text("msg", 0, "첫 문장 다음", false);
+        Assert(Visible().SequenceEqual(new[] { "첫 문장", "수정안 1", " 다음", "수정안 2", " 셋째" }),
+            "canonical Claude blocks and repeated Codex item IDs preserve both historical tool anchors");
+        Text("msg", 0, "첫 문장 다음 🌱", false);
+        Text("msg", 0, "첫 문장 다음 🌾", false);
+        Text("msg", 2, "", false);
+        Assert(Visible().SequenceEqual(new[] { "첫 문장", "수정안 1", " 다음", "수정안 2", " 🌾" }),
+            "canonical corrections preserve earlier rows, remove empty spans and keep surrogate pairs intact");
     }
 
     private static async Task CheckChatAndMcpAsync()
@@ -114,7 +145,20 @@ internal static partial class LocalAgentSmoke
         ]));
         using var response = new StringWriter();
         var review = new LocalAgentReview(context);
+        var calls = new List<(LocalAgentToolCall Tool, bool Running)>();
+        review.ToolActivity += (tool, running) => calls.Add((tool, running));
         await LocalAgentMcpServer.RunAsync(requests, response, review, CancellationToken.None);
+        var edit = review.Edits.Single();
+        Assert(calls.Count == 8 && calls.Chunk(2).All(pair => pair[0].Running && !pair[1].Running &&
+            ReferenceEquals(pair[0].Tool, pair[1].Tool)) && ReferenceEquals(edit.ToolCall, calls[4].Tool),
+            "even repeated or failed MCP invocations have distinct lifetimes and the proposal belongs to its actual call");
+        var otherTurn = new LocalAgentReview(context);
+        otherTurn.Read();
+        var laterEdit = otherTurn.Propose(edit.Proposal);
+        Assert(!otherTurn.Begin(edit) && !review.Begin(laterEdit), "an identically numbered approval from another turn is never actionable");
+        otherTurn.Finish(edit, LocalAgentEditStatus.Rejected);
+        Assert(edit.Status == LocalAgentEditStatus.Pending && laterEdit.Status == LocalAgentEditStatus.Pending,
+            "old callbacks cannot change either decision");
         var proposals = review.Edits.Select(e => e.Proposal).ToArray();
         JsonElement[] replies = response.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(ParseLine).ToArray();
         JsonElement document = ParseLine(replies[2].GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!);
