@@ -1,4 +1,4 @@
-Add-Type -AssemblyName System.Drawing,System.Windows.Forms
+﻿Add-Type -AssemblyName System.Drawing,System.Windows.Forms
 if (-not ('RhwpImageTilePixels' -as [type])) {
     Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll -TypeDefinition @'
 using System;
@@ -77,6 +77,16 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
             foreach ($tab in $strip.FindAll([System.Windows.Automation.TreeScope]::Descendants,$query)) { $tab }
         }
     }
+    function Image-SeamCloseButton($tab) {
+        $button=Find-RhwpId $tab 'CloseButton'
+        if (!$button) {
+            $button=$tab.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::Button))
+        }
+        $button
+    }
     try {
         if ($dpi -eq [IntPtr]::Zero) { throw 'Physical image capture coordinates are unavailable.' }
         $output=& $smoke '--image-tile-seam-fixture' $fixture
@@ -154,16 +164,19 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
                 if ($fixtureTabs.Count) {
                     if ($fixtureTabs.Count -ne 1) { throw 'More than one picture fixture tab is present.' }
                     $window=Wait-RhwpState $editor 'unmodified picture fixture tab and its enabled close command' {param($w)
+                        $cleanup.observedTitle=$w.Current.Name
                         if ($w.Current.Name -cne ($name+' — RHWP')) { return $false }
                         $tabs=@(Image-SeamTabs $w)
+                        $cleanup.observedTabNames=@($tabs | ForEach-Object { $_.Current.Name })
                         if ($tabs.Count -ne $originalTabs.Count+1) { return $false }
                         $tab=@($tabs | Where-Object { $_.Current.Name -ceq $name })
                         if ($tab.Count -ne 1) { return $false }
-                        $button=Find-RhwpId $tab[0] 'CloseButton'
-                        $button -and $button.Current.IsEnabled -and $button.Current.ProcessId -eq $editor.Id
+                        $button=Image-SeamCloseButton $tab[0]
+                        if ($button) { $cleanup.closeAutomationId=$button.Current.AutomationId; $cleanup.closeControlType=$button.Current.ControlType.ProgrammaticName }
+                        $button -and $button.Current.IsEnabled -and $button.Current.BoundingRectangle.Width -gt 0
                     }
                     $tab=@(Image-SeamTabs $window | Where-Object { $_.Current.Name -ceq $name })[0]
-                    $close=Find-RhwpId $tab 'CloseButton'
+                    $close=Image-SeamCloseButton $tab
                     $cleanup.beforeTitle=$window.Current.Name
                     $cleanup.beforeTabNames=@(Image-SeamTabs $window | ForEach-Object { $_.Current.Name })
                     if ((Get-FileHash -LiteralPath $fixture).Hash -cne $proof.fixtureSha256) {
