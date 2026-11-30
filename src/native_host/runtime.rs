@@ -158,6 +158,10 @@ pub enum NativeMarkupFormat {
 /// Typed transport commands; no engine or renderer crosses the thread boundary.
 /// New/Open replace an existing document only when `replace` names its exact
 /// current revision. Passing that target explicitly discards its unsaved state.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Rust clients construct ExecuteCommand by value. The worker queue holds at most 16 commands and ordinary editor input avoids a payload allocation."
+)]
 #[derive(Serialize, Deserialize)]
 #[serde(
     tag = "op",
