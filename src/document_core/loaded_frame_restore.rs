@@ -30,9 +30,20 @@ pub(crate) struct LoadedFrames {
 
 impl LoadedFrames {
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.sections.capacity().saturating_mul(std::mem::size_of::<LoadedSection>())
-            .saturating_add(self.sections.iter().map(|section| section.source_stream.as_ref()
-                .map_or(0, |(bytes, _)| bytes.capacity())).sum::<usize>())
+        self.sections
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LoadedSection>())
+            .saturating_add(
+                self.sections
+                    .iter()
+                    .map(|section| {
+                        section
+                            .source_stream
+                            .as_ref()
+                            .map_or(0, |(bytes, _)| bytes.capacity())
+                    })
+                    .sum::<usize>(),
+            )
     }
 }
 

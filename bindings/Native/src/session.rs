@@ -880,7 +880,11 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::ImeEditContext(context) => {
                 json!({"ok":true,"kind":"imeEditContext","context":context})
             }
-            NativeRuntimeOutput::ClipboardFragment { target, payload, bytes } => {
+            NativeRuntimeOutput::ClipboardFragment {
+                target,
+                payload,
+                bytes,
+            } => {
                 let byte_length = bytes.len();
                 let buffer = retain_buffer(host, bytes.into_vec())?;
                 json!({"ok":true,"kind":"clipboardFragment","target":target,"payload":payload,"buffer":buffer,"byteLength":byte_length})

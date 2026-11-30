@@ -157,10 +157,7 @@ impl NativeEditor {
                     "inserting cell paragraphs requires a range in one table-cell paragraph".into(),
                 ));
             }
-            super::commands::check_structural_cell_paragraph(
-                self.session().document(),
-                start,
-            )?;
+            super::commands::check_structural_cell_paragraph(self.session().document(), start)?;
         }
         let lines: Vec<&str> = text
             .split('\n')
