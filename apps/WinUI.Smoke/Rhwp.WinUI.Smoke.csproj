@@ -7,6 +7,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../WinUI/Proofreading*.cs" />
+    <Compile Include="../WinUI/ProcessProofreadingEngine.cs" Link="ProcessProofreadingEngine.cs" />
     <Compile Include="../WinUI/ChatScrollState.cs" Link="ChatScrollState.cs" />
     <Compile Include="../WinUI/LocalAgentDocumentTools*.cs" />
     <Compile Include="../WinUI/LocalAgentChat.cs" Link="LocalAgentChat.cs" />
