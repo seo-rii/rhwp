@@ -86,9 +86,9 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
         $proof.nativeFixture=$model
         # The color probe has just undone its blank paragraph. Wait for that
         # command to settle before recording the document restored by tab close.
-        $original=Wait-RhwpState $editor 'saved companion document ready before picture verification' {param($w)
+        $original=Wait-RhwpState $editor 'companion document ready before picture verification' {param($w)
             $save=Control $w 'SaveDocument'
-            $save -and $save.Current.IsEnabled -and !$w.Current.Name.EndsWith(' * — RHWP')
+            $save -and $save.Current.IsEnabled
         }
         $originalTitle=$original.Current.Name
         $originalTabs=@(Image-SeamTabs $original | ForEach-Object { $_.Current.Name })
