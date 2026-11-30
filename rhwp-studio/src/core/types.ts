@@ -296,6 +296,13 @@ export interface TableDimensions {
   cellCount: number;
 }
 
+export type TableGridRange = { startRow: number; startCol: number; endRow: number; endCol: number };
+export type TableGridEdit =
+  | { kind: 'insertRow' | 'insertColumn'; index: number; after: boolean; count: number }
+  | { kind: 'deleteRow' | 'deleteColumn'; index: number; count: number }
+  | ({ kind: 'merge' } & TableGridRange)
+  | ({ kind: 'split'; rows: number; columns: number; equalRowHeight: boolean; mergeFirst: boolean } & TableGridRange);
+
 /** WASM getCellInfo() 반환 타입 */
 export interface CellInfo {
   row: number;
