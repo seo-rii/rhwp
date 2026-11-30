@@ -64,6 +64,12 @@ impl IThumbnailProvider_Impl for Thumbnail_Impl {
         let bytes = worker::read_document(source, &worker::Job::default())?;
         let page =
             render_first_page(&bytes, edge, edge).map_err(|_| Error::from_hresult(E_FAIL))?;
+        let pixel_bytes = (page.width as usize)
+            .checked_mul(page.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if pixel_bytes != Some(page.bgra.len()) {
+            return Err(E_UNEXPECTED.into());
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,

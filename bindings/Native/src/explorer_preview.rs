@@ -111,13 +111,8 @@ impl IClassFactory_Impl for PreviewFactory_Impl {
         if !outer.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        if self.thumbnail {
-            let handler: windows::Win32::UI::Shell::IThumbnailProvider =
-                thumbnail::Thumbnail::new().into();
-            return unsafe { handler.query(iid, out).ok() };
-        }
-        // Direct DLL clients can bypass the COM Apartment registration. The
-        // handler's HWND and Rc state must be created and released in one STA.
+        // COM activates both Apartment registrations on an STA. Direct DLL clients
+        // must provide that apartment too, since the streams and HWNDs are thread-affine.
         let mut apartment = APTTYPE_CURRENT;
         let mut qualifier = APTTYPEQUALIFIER::default();
         unsafe {
@@ -125,6 +120,11 @@ impl IClassFactory_Impl for PreviewFactory_Impl {
         }
         if !matches!(apartment, APTTYPE_STA | APTTYPE_MAINSTA) {
             return Err(RPC_E_WRONG_THREAD.into());
+        }
+        if self.thumbnail {
+            let handler: windows::Win32::UI::Shell::IThumbnailProvider =
+                thumbnail::Thumbnail::new().into();
+            return unsafe { handler.query(iid, out).ok() };
         }
         let handler: IPreviewHandler = Handler::new().into();
         unsafe { handler.query(iid, out).ok() }
