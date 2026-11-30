@@ -148,6 +148,7 @@ impl super::editor::NativeEditor {
         self.check_edit_ready(expected_revision)?;
         if snapshot.origin.revision != expected_revision
             || snapshot.origin.font_generation != self.session().font_generation()
+            || snapshot.font_generation != snapshot.origin.font_generation
         {
             return Err(NativeHostError::InvalidArgument(
                 "the document snapshot has a stale source revision or font environment".into(),
@@ -290,6 +291,74 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use crate::document_core::native_interaction::NativeTextPosition;
+    use crate::native_host::editor::NativeEditor;
+
+    #[test]
+    fn a_changed_fork_font_environment_cannot_commit_to_the_live_document() {
+        let point = NativeTextPosition {
+            section: 0,
+            paragraph: 0,
+            scalar_offset: 0,
+            cell_path: Vec::new(),
+            inline_affinity: 0,
+        };
+        let caret = NativeTextSelection {
+            anchor: point.clone(),
+            focus: point,
+        };
+        let mut source =
+            NativeEditor::new(NativeDocumentSession::new_blank().unwrap(), caret.clone()).unwrap();
+        let origin = NativeSnapshotOrigin {
+            document_id: 19,
+            revision: 0,
+            font_generation: 0,
+        };
+        let initial =
+            NativeDocumentSnapshot::capture(source.session(), origin, Some(caret.clone()), false)
+                .unwrap();
+        let mut session = initial.create_session().unwrap();
+        session.font_generation += 1;
+        let mut fork = NativeEditor::new(session, caret).unwrap();
+        fork.replace_selection(0, "new text").unwrap();
+        let changed = NativeDocumentSnapshot::capture(
+            fork.session(),
+            origin,
+            Some(fork.selection().clone()),
+            true,
+        )
+        .unwrap();
+        assert!(source.commit_document_snapshot(0, &changed).is_err());
+        assert_eq!(source.session().revision(), 0);
+        assert!(!source.can_undo());
+        assert_eq!(
+            source.session().core.document.sections[0].paragraphs[0].text,
+            ""
+        );
+    }
+
+    #[test]
+    fn a_fork_rebuilds_both_core_and_layout_dpi_from_frozen_inputs() {
+        let mut core = crate::DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.set_dpi(144.0);
+        core.layout_engine = crate::renderer::layout::LayoutEngine::new(120.0);
+        let frozen = core
+            .native_core_snapshot(MAX_DOCUMENT_SNAPSHOT_BYTES)
+            .unwrap();
+        let fork = frozen.create_core();
+        assert_eq!(fork.dpi, core.dpi);
+        assert_eq!(fork.layout_engine.native_font_inputs().2, 120.0);
+        assert_eq!(
+            fork.document.sections[0].paragraphs[0].text,
+            core.document.sections[0].paragraphs[0].text
+        );
     }
 }
 

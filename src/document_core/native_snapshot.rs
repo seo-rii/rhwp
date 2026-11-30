@@ -21,6 +21,7 @@ pub(crate) struct NativeCoreSnapshot {
     loaded_frames: Option<super::loaded_frame_restore::LoadedFrames>,
     loaded_unreferenced_bin_data: BTreeSet<u16>,
     dpi: f64,
+    layout_dpi: f64,
     fallback_font: String,
     file_name: String,
     hidden_header_footer: HashSet<(u32, bool)>,
@@ -55,6 +56,7 @@ impl NativeCoreSnapshot {
         core.native_pua_fonts = self.native_pua_fonts.clone();
         core.legacy_font_outlines = self.legacy_font_outlines.clone();
         core.metafile_fonts = self.metafile_fonts.clone();
+        core.layout_engine = crate::renderer::layout::LayoutEngine::new(self.layout_dpi);
         core.layout_engine
             .restore_native_font_inputs(self.exact_fonts.clone(), self.shaping.clone());
         core.loaded_unreferenced_bin_data = self.loaded_unreferenced_bin_data.clone();
@@ -107,7 +109,7 @@ impl DocumentCore {
             .map_err(|error| {
                 crate::HwpError::RenderError(format!("native snapshot model budget: {error:?}"))
             })?;
-        let (exact_fonts, shaping) = self.layout_engine.native_font_inputs();
+        let (exact_fonts, shaping, layout_dpi) = self.layout_engine.native_font_inputs();
         let reflowed = self.text_reflowed_table_paths_for_snapshot();
         let path_bytes = reflowed
             .capacity()
@@ -156,6 +158,7 @@ impl DocumentCore {
             loaded_frames: self.render_normalization.loaded_frames.clone(),
             loaded_unreferenced_bin_data: self.loaded_unreferenced_bin_data.clone(),
             dpi: self.dpi,
+            layout_dpi,
             fallback_font: self.fallback_font.clone(),
             file_name: self.file_name.clone(),
             hidden_header_footer: self.hidden_header_footer.clone(),
