@@ -603,6 +603,13 @@ impl NativeRuntimeCommand {
                 .checked_add(password.as_ref().map_or(0, Vec::capacity)),
             Self::OpenRecovery { bytes, .. } => Some(bytes.capacity()),
             Self::ExecuteCommand {
+                command: NativeEditCommand::AppendPage { blocks },
+                ..
+            } => Some(
+                super::commands::authored_page::request_bytes(blocks)
+                    .map_err(|_| NativeRuntimeError::InvalidArgument)?,
+            ),
+            Self::ExecuteCommand {
                 command:
                     NativeEditCommand::InsertBodyParagraphs {
                         anchor,
