@@ -661,7 +661,7 @@ fn inline_slots(paragraph: &Paragraph, scalar: usize) -> usize {
     paragraph
         .controls
         .iter()
-        .zip(paragraph.control_text_positions())
+        .zip(paragraph.control_scalar_positions())
         .filter(|(control, offset)| control.is_logical_inline() && *offset == scalar)
         .count()
 }
