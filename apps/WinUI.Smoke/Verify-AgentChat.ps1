@@ -85,18 +85,18 @@ function Open-Chat([switch]$Blank) {
     Invoke-Chat 'OpenLocalAgentChat'
     return Wait-Chat 'agent selection' { param($w) (Find-ChatElement $w 'LocalAgentChatProvider').Current.IsEnabled }
 }
-function Select-Provider([string]$provider) {
+function Select-ChatOption([string]$provider, [string]$controlId='LocalAgentChatProvider') {
     $selectionPattern = [System.Windows.Automation.SelectionPattern]::Pattern
     $expandPattern = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
-    $selection = Get-ChatPattern 'LocalAgentChatProvider' $selectionPattern
+    $selection = Get-ChatPattern $controlId $selectionPattern
     $selected = $selection.Current.GetSelection()
     if (!$selected.Count -or $selected[0].Current.Name -cne $provider) {
-        $expand = Get-ChatPattern 'LocalAgentChatProvider' $expandPattern
+        $expand = Get-ChatPattern $controlId $expandPattern
         $expand.Expand()
         $query = [System.Windows.Automation.AndCondition]::new(
             [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $provider),
             [System.Windows.Automation.PropertyCondition]::new($uia::IsSelectionItemPatternAvailableProperty, $true))
-        $option = Wait-Chat "provider option $provider" { param($w) $w.FindFirst($scope,$query) } -ReturnMatch
+        $option = Wait-Chat "$controlId option $provider" { param($w) $w.FindFirst($scope,$query) } -ReturnMatch
         $option.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
         try {
             if ($expand.Current.ExpandCollapseState -ne 'Collapsed') { $expand.Collapse() }
@@ -107,7 +107,7 @@ function Select-Provider([string]$provider) {
     # temporarily be the only subtree exposed by WinUI, even after Select() returned.
     $null = Wait-Chat "$provider selected, list collapsed and composer visible" {
         param($w)
-        $box = Find-ChatElement $w 'LocalAgentChatProvider'
+        $box = Find-ChatElement $w $controlId
         if (!$box) { return $false }
         $list = $box.GetCurrentPattern($expandPattern)
         if ($list.Current.ExpandCollapseState -ne 'Collapsed') { $list.Collapse(); return $false }
@@ -155,7 +155,7 @@ try {
     $env:RHWP_GUI_AGENT_FIXTURE_APP = $exe
     $process = Start-Process -FilePath $exe -ArgumentList ('"' + $testFile + '"') -PassThru
     $window = Open-Chat
-    Select-Provider 'Codex'
+    Select-ChatOption 'Codex'
     $toggle = Get-ChatPattern 'LocalAgentChatAutoApprove' ([System.Windows.Automation.TogglePattern]::Pattern)
     if ($toggle.Current.ToggleState -ne 'Off') { throw 'Automatic approvals must start off.' }
     Send-Turn 'REVIEW'
@@ -174,7 +174,11 @@ try {
     $proof.manualCodex = 'partial, two pending, second rejected, first applied, fresh native cell read'
     Invoke-Chat 'LocalAgentChatReset'
     $window = Wait-Chat 'new conversation' { param($w) (Find-ChatElement $w 'LocalAgentChatProvider').Current.IsEnabled }
-    Select-Provider 'Claude Code'
+    Select-ChatOption 'Claude Code'
+    Select-ChatOption 'sonnet' 'LocalAgentChatModel'
+    Select-ChatOption 'high' 'LocalAgentChatEffort'
+    $proof.claudeModel='sonnet'
+    $proof.claudeEffort='high'
     $proof.selectedClaude = $true
     Send-Turn 'AUTO'
     $window = Wait-Chat 'two pending Claude proposals before switching review mode' {
@@ -205,7 +209,7 @@ try {
     }
     if ($PicturePicker) {
         . (Join-Path $PSScriptRoot 'NativeSavePicker.Helpers.ps1')
-        Select-Provider 'Codex'
+        Select-ChatOption 'Codex'
         Send-Turn 'CANCEL_PICTURE'
         $null = Wait-Chat 'picture proposal' { param($w) (Find-ChatElement $w 'LocalAgentChatApprove1').Current.IsEnabled }
         Invoke-Chat 'LocalAgentChatApprove1'
@@ -243,7 +247,7 @@ try {
     }
     Invoke-Chat 'NewDocument'
     $window = Open-Chat -Blank
-    Select-Provider 'Codex'
+    Select-ChatOption 'Codex'
     Send-Turn 'WRITE_BODY'
     $window = Wait-Chat 'blank document has a pending structural body proposal' {
         param($w)

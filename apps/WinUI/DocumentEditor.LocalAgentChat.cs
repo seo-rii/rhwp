@@ -78,6 +78,8 @@ public sealed partial class DocumentEditor
             ChatContextSummary.Text = CurrentLocalAgentSelection() is not null ? "문서 MCP · 선택한 텍스트"
                 : page is { } current ? $"문서 MCP · {current.Page + 1}쪽" : "문서 MCP · 열린 문서 없음";
         ChatProvider.IsEnabled = idle && !hasTurns;
+        ChatModel.IsEnabled = idle;
+        ChatEffort.IsEnabled = idle;
         ChatInstruction.IsReadOnly = !idle;
         ChatSend.IsEnabled = idle && !pending && sameDocument && DocumentActionsAvailable &&
             !string.IsNullOrWhiteSpace(ChatInstruction.Text);
@@ -456,7 +458,7 @@ public sealed partial class DocumentEditor
             SetChatStatus("응답 중…");
             chatAgentRun = chatSession.SendAsync(message, context, (provider, prompt, _, token) =>
                 LocalAgentCli.RunChatAsync(provider, prompt, review,
-                    text => Post(() => { if (streaming) { answer.Text = text; FollowChatEnd(); } }), token), request.Token);
+                    text => Post(() => { if (streaming) { answer.Text = text; FollowChatEnd(); } }), token, CurrentAgentModelOptions(provider)), request.Token);
             var reply = await chatAgentRun;
             if (closing) return;
             streaming = false;

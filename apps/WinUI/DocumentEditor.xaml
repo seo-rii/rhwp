@@ -711,7 +711,7 @@
                 <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10">
                     <StackPanel Spacing="6">
                         <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
-                            <ComboBox x:Name="ChatProvider" MinWidth="96" HorizontalAlignment="Stretch"
+                            <ComboBox x:Name="ChatProvider" SelectionChanged="OnChatProviderChanged" MinWidth="96" HorizontalAlignment="Stretch"
                                       AutomationProperties.Name="에이전트" AutomationProperties.AutomationId="LocalAgentChatProvider" />
                             <Button Grid.Column="1" x:Name="ChatReset" Style="{StaticResource ToolbarIconButtonStyle}"
                                     Click="OnResetChatClicked" AutomationProperties.Name="새 대화" ToolTipService.ToolTip="새 대화"
@@ -719,6 +719,15 @@
                             <Button Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
                                     ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
                                     AutomationProperties.AutomationId="CloseLocalAgentChat"><SymbolIcon Symbol="Cancel" /></Button>
+                        </Grid>
+                        <Grid x:Name="ChatModelControls" ColumnDefinitions="3*,2*" ColumnSpacing="6">
+                            <ComboBox x:Name="ChatModel" Header="모델" PlaceholderText="CLI 기본값" IsEditable="True"
+                                      HorizontalAlignment="Stretch" MinWidth="0" SelectionChanged="OnChatModelChanged"
+                                      TextSubmitted="OnChatModelSubmitted" LostFocus="OnChatModelLostFocus"
+                                      AutomationProperties.AutomationId="LocalAgentChatModel" />
+                            <ComboBox x:Name="ChatEffort" Grid.Column="1" Header="추론 수준" MinWidth="0"
+                                      HorizontalAlignment="Stretch" SelectionChanged="OnChatEffortChanged"
+                                      AutomationProperties.AutomationId="LocalAgentChatEffort" />
                         </Grid>
                         <TextBlock x:Name="ChatContextSummary" Style="{StaticResource CaptionTextBlockStyle}"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"

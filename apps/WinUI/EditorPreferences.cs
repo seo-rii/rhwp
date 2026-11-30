@@ -45,6 +45,9 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
         ["NewButton", "OpenButton", "SaveButton", "UndoButton", "RedoButton", "QuickCut", "QuickCopy", "QuickPaste", "FindToolbarButton"];
     public static readonly EditorPreferences Default = new(EditorTheme.System, LocalAgentProvider.Codex);
 
+    public LocalAgentModelOptions CodexModel { get; init; } = new();
+    public LocalAgentModelOptions ClaudeModel { get; init; } = new();
+
     public bool ToolbarCollapsed { get; init; }
     public string[] QuickActions { get; init; } = DefaultQuickActions;
     public bool OpenDocumentsInTabs { get; init; } = true;

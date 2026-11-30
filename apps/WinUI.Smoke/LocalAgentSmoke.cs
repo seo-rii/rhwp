@@ -132,6 +132,18 @@ internal static partial class LocalAgentSmoke
         const string id = "12448574312c4a57a70fd6b5a46cff95";
         string[] codex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, context);
         string[] claude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, LocalAgentContext.NoDocument);
+        var selectedModel = new LocalAgentModelOptions("provider/model-v1", "high");
+        string[] customCodex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, context, selectedModel);
+        string[] customClaude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, context, selectedModel);
+        int modelIndex = Array.IndexOf(customCodex, "model=\"provider/model-v1\"");
+        Assert(!codex.Any(value => value.StartsWith("model=", StringComparison.Ordinal)) &&
+            !claude.Contains("--model") && !claude.Contains("--effort") &&
+            modelIndex > 0 &&
+            modelIndex < Array.IndexOf(customCodex, "app-server") && customCodex[modelIndex - 1] == "-c" &&
+            customCodex.Contains("model_reasoning_effort=\"high\"") &&
+            customClaude[Array.IndexOf(customClaude, "--model") + 1] == "provider/model-v1" &&
+            customClaude[Array.IndexOf(customClaude, "--effort") + 1] == "high",
+            "chat defaults inherit the CLI and explicit model/effort reach the selected provider");
         JsonElement claudeConfig = ParseLine(claude[Array.IndexOf(claude, "--mcp-config") + 1]);
         Assert(codex.Any(argument => argument.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal) &&
             argument.Contains(@"C:\\문서 도구\\Rhwp.WinUI.exe", StringComparison.Ordinal)) &&
