@@ -45,6 +45,7 @@ class Document:
         return command(self.worker, op, target=self.target, **args)
 
     def edit(self, reply):
+        assert reply["ok"], reply
         result = reply["outcome"]
         assert result["revision"] == self.target["revision"] + 1 and result["documentChanged"]
         self.target["revision"] = result["revision"]
