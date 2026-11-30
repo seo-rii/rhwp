@@ -97,7 +97,7 @@
                     <MenuFlyoutSeparator />
                     <MenuFlyoutSubItem x:Name="FileExportMenu" Text="내보내기" IsEnabled="False"
                                        AutomationProperties.AutomationId="FileExportMenu">
-                        <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="문서 전체 PDF…" Icon="Save" IsEnabled="False"
+                        <MenuFlyoutItem x:Name="ExportDocumentPdfMenuItem" Text="PDF…" Icon="Save" IsEnabled="False"
                                         Click="OnExportDocumentPdfClicked" AutomationProperties.AutomationId="ExportDocumentPdf" />
                         <MenuFlyoutItem Text="현재 쪽 PDF 미리보기 및 저장…" Click="OnExportPdfClicked"
                                         AutomationProperties.AutomationId="FileExportPagePdf"
