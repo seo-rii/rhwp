@@ -111,8 +111,8 @@ public final class RhwpDocument: NSDocument {
 
     public override func canClose(withDelegate delegate: Any, shouldClose selector: Selector?,
                                   contextInfo: UnsafeMutableRawPointer?) {
-        Task { @MainActor [self] in
-            await session?.drainInput()
+        Task { @MainActor in
+            await self.session?.drainInput()
             super.canClose(withDelegate: delegate, shouldClose: selector, contextInfo: contextInfo)
         }
     }
