@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use super::render_snapshot::{NativeRenderSnapshotLimits, MAX_SNAPSHOT_PAYLOAD_BYTES};
 use super::{NativeDocumentSession, NativeHostError};
@@ -19,8 +19,8 @@ impl NativeDocumentSession {
         first_page: u32,
         page_count: u32,
         max_output_bytes: usize,
-        is_active: impl Fn() -> bool,
-        mut progress: impl FnMut(u32, u32),
+        is_active: impl Fn() -> bool + Sync,
+        mut progress: impl FnMut(u32, u32) + Send,
     ) -> Result<Option<Box<[u8]>>, NativeHostError> {
         let end = first_page
             .checked_add(page_count)
@@ -29,49 +29,57 @@ impl NativeDocumentSession {
                 NativeHostError::InvalidArgument("PDF page range is out of bounds".into())
             })?;
 
-        let renderer = crate::renderer::skia::SkiaLayerRenderer::new()
-            .with_cache_limits(
-                super::MAX_RENDER_CACHE_ENTRIES,
-                super::MAX_RENDER_CACHE_BYTES,
-            )
-            .try_with_font_data(&self.font_data)?;
-        let failed = Cell::new(false);
-        let mut output = PdfOutput {
-            max_bytes: max_output_bytes,
-            bytes: Vec::new(),
-            failed: &failed,
-        };
-        // Replay bounded snapshots one at a time into the same PDF document.
-        let pages = (first_page..end)
-            .map_while(|page| (is_active() && !failed.get()).then(|| self.prepare_pdf_page(page)));
-        let mut completed = 0;
-        progress(completed, page_count);
-        let result = write_pdf_pages(
-            pages,
-            &DirectPdfExportOptions::default(),
-            &mut output,
-            || renderer,
-            |error| HwpError::RenderError(error).into(),
-            || {
-                if !failed.get() && is_active() {
-                    completed += 1;
-                    progress(completed, page_count);
+        let pages = || (first_page..end).map(|page| self.prepare_pdf_page(page));
+        let font_data = &self.font_data;
+        progress(0, page_count);
+
+        if page_count >= 8 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            let pipelined = std::thread::scope(|scope| {
+                // Keep the layout caches on the document owner. While Skia writes
+                // one page, the owner prepares the next and waits for the writer.
+                // No queues of completed pages or duplicate PDF renderers accumulate.
+                let (send, receive) = mpsc::sync_channel(0);
+                let active = &is_active;
+                let report = &mut progress;
+                let writer = std::thread::Builder::new()
+                    .name("rhwp-pdf-writer".into())
+                    .spawn_scoped(scope, move || {
+                        write_prepared_pdf(
+                            receive.into_iter(),
+                            font_data,
+                            max_output_bytes,
+                            page_count,
+                            active,
+                            report,
+                        )
+                    })
+                    .ok()?;
+                for prepared in (first_page..end)
+                    .take_while(|_| active())
+                    .map(|page| self.prepare_pdf_page(page))
+                {
+                    let last = prepared.is_err();
+                    if send.send(prepared).is_err() || last {
+                        break;
+                    }
                 }
-            },
-        );
-        if !is_active() {
-            return Ok(None);
+                drop(send);
+                Some(writer.join().unwrap_or_else(|_| {
+                    Err(HwpError::RenderError("the PDF writer thread failed".into()).into())
+                }))
+            });
+            if let Some(result) = pipelined {
+                return result;
+            }
         }
-        // Skia can close the document even if its stream rejected a write.
-        // Never hand a caller the prefix produced before that failure.
-        if failed.get() {
-            return Err(NativeHostError::LimitExceeded(
-                "PDF output exceeds its reserved byte limit or could not be allocated".into(),
-            ));
-        }
-        result?;
-        check_complete_pdf(&output.bytes).map_err(HwpError::RenderError)?;
-        Ok(Some(output.bytes.into_boxed_slice()))
+        write_prepared_pdf(
+            pages(),
+            font_data,
+            max_output_bytes,
+            page_count,
+            &is_active,
+            &mut progress,
+        )
     }
 
     fn prepare_pdf_page(&self, page: u32) -> Result<PreparedPdfPage, NativeHostError> {
@@ -103,6 +111,59 @@ impl NativeDocumentSession {
             })?;
         Ok((Arc::clone(tree), links, destinations))
     }
+}
+
+fn write_prepared_pdf(
+    mut pages: impl Iterator<Item = Result<PreparedPdfPage, NativeHostError>>,
+    font_data: &[Vec<u8>],
+    max_output_bytes: usize,
+    page_count: u32,
+    is_active: &impl Fn() -> bool,
+    progress: &mut impl FnMut(u32, u32),
+) -> Result<Option<Box<[u8]>>, NativeHostError> {
+    if !is_active() {
+        return Ok(None);
+    }
+    let renderer = crate::renderer::skia::SkiaLayerRenderer::new()
+        .with_cache_limits(
+            super::MAX_RENDER_CACHE_ENTRIES,
+            super::MAX_RENDER_CACHE_BYTES,
+        )
+        .try_with_font_data(font_data)?;
+    let failed = Cell::new(false);
+    let mut output = PdfOutput {
+        max_bytes: max_output_bytes,
+        bytes: Vec::new(),
+        failed: &failed,
+    };
+    let active = || !failed.get() && is_active();
+    let pages = std::iter::from_fn(|| active().then(|| pages.next()).flatten());
+    let mut completed = 0;
+    let result = write_pdf_pages(
+        pages,
+        &DirectPdfExportOptions::default(),
+        &mut output,
+        || renderer,
+        |error| HwpError::RenderError(error).into(),
+        || {
+            if active() {
+                completed += 1;
+                progress(completed, page_count);
+            }
+        },
+    );
+    if !is_active() {
+        return Ok(None);
+    }
+    // Skia may close the document even if its stream rejected a write.
+    if failed.get() {
+        return Err(NativeHostError::LimitExceeded(
+            "PDF output exceeds its reserved byte limit or could not be allocated".into(),
+        ));
+    }
+    result?;
+    check_complete_pdf(&output.bytes).map_err(HwpError::RenderError)?;
+    Ok(Some(output.bytes.into_boxed_slice()))
 }
 
 struct PdfOutput<'a> {
