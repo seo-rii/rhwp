@@ -101,11 +101,11 @@ pub(crate) enum RefNode<'a> {
 }
 
 pub(crate) fn walk_ref<S: crate::storage::Storage>(
-    paras: &[Paragraph],
+    root: RefNode<'_>,
     storage: &S,
     mut visit: impl FnMut(RefNode<'_>) -> Result<(), S::Error>,
 ) -> Result<(), S::Error> {
-    let mut stack = storage.collect([RefNode::Paragraphs(paras)])?;
+    let mut stack = storage.collect([root])?;
     while let Some(node) = stack.pop() {
         visit(node)?;
         match node {

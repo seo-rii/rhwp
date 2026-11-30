@@ -872,16 +872,13 @@ impl NativeEditor {
             && end.scalar_offset - start.scalar_offset <= 8
             && text.chars().count() <= 8
         {
-            core.replace_body_text_local_native(
+            core.replace_native_editor_body_text(
                 start.section as usize,
                 start.paragraph as usize,
                 start.scalar_offset as usize,
                 (end.scalar_offset - start.scalar_offset) as usize,
                 text,
             )?;
-            // Expose a settled document to native geometry/save consumers. This
-            // session does not yet own Studio's deferred-pagination scheduler.
-            core.paginate_if_needed();
             return Ok(());
         }
         if start != end {
