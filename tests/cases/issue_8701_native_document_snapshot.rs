@@ -1,4 +1,8 @@
-//! Exercise independent save, editing and rendering ownership through host entry points.
+//! 관계형 검사. 독립 저장 토큰, 워커 소유권, 일괄 편집 실행 취소와 글꼴 세대를 검증한다.
+//! 주석 갱신 2026-12-01T00:35:19+09:00. 직전 파일 커밋 2026-12-01T00:32:32+09:00, f9cb14aefa.
+//! 빈 문서에 두 번 쓴 뒤 원본 워커를 닫고 같은 스냅샷을 다른 스레드에서 열었다.
+//! Skia 1.5배율에서 글자 영역의 크기, stride와 RGBA 바이트가 같았다. 독립 한컴 Print
+//! PDF와의 조판 일치율은 이 워커 소유권 검사의 측정 대상 밖이다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
