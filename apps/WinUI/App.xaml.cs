@@ -64,7 +64,7 @@ public partial class App : Application
             {
                 lock (launchGate)
                 {
-                    if (exiting) return false;
+                    if (exiting || updateHandoff) return false;
                     pendingLaunches++;
                     if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(document, permit))) return true;
                     pendingLaunches--;

@@ -75,7 +75,7 @@ public sealed partial class DocumentEditor
 
     private bool TryInvokeUserShortcut(string command)
     {
-        if (closing || suspendedView is not null || HasActiveComposition || owner is null || !Root.IsLoaded) return false;
+        if (closing || updateSuspended || suspendedView is not null || HasActiveComposition || owner is null || !Root.IsLoaded) return false;
         bool utility = EditingUtilityText;
         if (utility && (command.StartsWith("edit.", StringComparison.Ordinal) ||
             command.StartsWith("format.", StringComparison.Ordinal) || command.StartsWith("page.", StringComparison.Ordinal) ||

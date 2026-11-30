@@ -69,14 +69,19 @@ public partial class App
     internal Task<DocumentSnapshot> LoadWorkspaceSnapshotAsync(WorkspaceSnapshot snapshot) =>
         workspaceStore?.LoadSnapshotAsync(snapshot) ?? throw new IOException("작업공간 저장소를 사용할 수 없습니다.");
 
-    internal async Task SaveWorkspaceAsync(MainWindow? closing = null)
+    internal async Task SaveWorkspaceAsync(MainWindow? closing = null, bool forShutdown = false)
     {
         if (restoringWorkspace || exiting) return;
         await workspaceWrite.WaitAsync();
         try
         {
             EnsureWorkspaceStore();
-            if (workspaceStore is null) return; // Another running profile owner keeps its journal.
+            if (workspaceStore is null)
+            {
+                if (forShutdown && Preferences.RestoreWorkspaceOnStartup)
+                    throw new IOException("다른 프로세스에서 작업공간을 사용하고 있습니다.");
+                return;
+            }
             var live = windows.Where(window => !window.IsEmptyTearOutWindow && window.HasWorkspaceTabs).ToArray();
             if (!Preferences.RestoreWorkspaceOnStartup)
             {
@@ -88,12 +93,12 @@ public partial class App
             MainWindow[] keep = closing is null || live.Length == 1 ? live : live.Where(window => window != closing).ToArray();
             var states = new List<WorkspaceWindow>();
             foreach (MainWindow window in keep)
-                states.Add(await window.CaptureWorkspaceAsync(workspaceStore, window == closing));
+                states.Add(await window.CaptureWorkspaceAsync(workspaceStore, forShutdown || window == closing));
             Guid? active = states.Any(window => window.Id == recentWindow?.WorkspaceId)
                 ? recentWindow!.WorkspaceId : states.LastOrDefault()?.Id;
             await workspaceStore.SaveAsync(new(1, active, states.ToArray()));
         }
-        catch (Exception error)
+        catch (Exception error) when (!forShutdown)
         {
             // A workspace journal is supplementary to explicit file saves and the
             // independently owned recovery checkpoints; failure must not close data.

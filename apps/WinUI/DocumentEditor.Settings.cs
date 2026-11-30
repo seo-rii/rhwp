@@ -56,6 +56,7 @@ public sealed partial class DocumentEditor
 
         editorBusy = true;
         RefreshButtons();
+        using var settingsLifetime = new CancellationTokenSource();
         try
         {
             var theme = new ComboBox
@@ -165,6 +166,7 @@ public sealed partial class DocumentEditor
             AddSettingsTab(tabs, "글꼴", "SettingsFontsTab", ScrollSettings(fonts));
             AddSettingsTab(tabs, "파일", "SettingsFilesTab", ScrollSettings(files));
             AddSettingsTab(tabs, "단축키", "SettingsShortcutsTab", CreateShortcutSettings());
+            AddSettingsTab(tabs, "업데이트", "SettingsUpdatesTab", CreateUpdateSettings(settingsLifetime.Token, settingsLifetime.Cancel));
 
             void ObserveChoice(ComboBox choice, Func<EditorPreferences, int, EditorPreferences> change)
             {
@@ -211,7 +213,7 @@ public sealed partial class DocumentEditor
             ObserveNumber(recoveryInterval, (s, v) => s with { RecoveryIntervalMinutes = v });
             ObserveNumber(idleDelay, (s, v) => s with { IdleDelaySeconds = v });
 
-            await PropertyWindow.ShowAsync(OwnerWindow, "설정", tabs, apply: null, height: 500);
+            await PropertyWindow.ShowAsync(OwnerWindow, "설정", tabs, apply: null, height: 500, cancellation: settingsLifetime.Token);
         }
         catch (Exception error)
         {
@@ -220,6 +222,7 @@ public sealed partial class DocumentEditor
         }
         finally
         {
+            settingsLifetime.Cancel();
             editorBusy = false;
             if (!closing)
             {
@@ -227,6 +230,7 @@ public sealed partial class DocumentEditor
                 RestorePageEditFocus();
             }
         }
+        await CompleteRequestedUpdateAsync();
     }
 
     private static TextBlock SettingsHeading(string text)

@@ -596,6 +596,8 @@ public sealed partial class DocumentEditor : UserControl
 
     internal async Task FinishCloseAsync()
     {
+        updateRequest?.Cancel();
+        ForgetDownloadedUpdate();
         await PersistAgentConversationAsync();
         closing = true;
         FinishOpeningProgress();
