@@ -26,6 +26,8 @@ pub mod builders;
 mod canvas_metric_requests;
 mod canvas_metrics;
 mod native_pua_fonts;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native_snapshot;
 pub use native_pua_fonts::NativePuaFontRequest;
 mod font_environment;
 mod host_font_environment;

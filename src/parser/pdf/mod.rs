@@ -240,7 +240,7 @@ impl std::fmt::Display for PdfImportError {
 }
 impl std::error::Error for PdfImportError {}
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfSpanEvidence {
     pub source_span: usize,
@@ -249,7 +249,7 @@ pub struct PdfSpanEvidence {
     pub baseline: f32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfPageMetadata {
     pub source_page: usize,
@@ -263,7 +263,7 @@ pub struct PdfPageMetadata {
     pub table_inference: Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfImportMetadata {
     pub pdf_import_support: crate::pdf_support::PdfImportSupport,
