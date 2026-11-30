@@ -7,6 +7,9 @@ namespace Rhwp.WinUI;
 
 public sealed partial class MainWindow
 {
+    internal bool HasUnopenedSnapshotToKeep => tabs.TabItems.Cast<TabViewItem>().Any(tab =>
+        ((DocumentEditor)tab.Tag).KeepsUnopenedSnapshotOnClose);
+
     internal bool CanAcceptFileActivation => !managingDocuments && !closingWindow && ActiveEditor is { CanSwitchAway: true };
 
     internal DocumentEditor AddEditor(WorkspaceTab? workspace = null)
@@ -40,8 +43,8 @@ public sealed partial class MainWindow
             if (!editor.CanTransferView)
                 return;
 
-            bool inNewTab = app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
-                (path is null || !await editor.IsDisposableBlankAsync());
+            bool inNewTab = editor.HasPendingWorkspace || (app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
+                (path is null || !await editor.IsDisposableBlankAsync()));
             DocumentEditor target = inNewTab ? AddEditor() : editor;
             await target.WaitForLoadedAsync();
             if (path is not null)
@@ -96,7 +99,7 @@ public sealed partial class MainWindow
     {
         if (managingDocuments || closingWindow || FindTab(editor) is not { } tab)
             return Task.CompletedTask;
-        if (!app.Preferences.OpenDocumentsInTabs && tabs.TabItems.Count == 1)
+        if (!app.Preferences.OpenDocumentsInTabs && tabs.TabItems.Count == 1 && !editor.HasPendingWorkspace)
             return CloseReplacementDocumentAsync(editor);
         return CloseTabAsync(tab);
     }
@@ -186,7 +189,7 @@ public sealed partial class MainWindow
                 if (editor.NeedsVisibleClosePrompt)
                     ShowTab(tab);
                 await editor.WaitForLoadedAsync();
-                if (!await editor.CanCloseAsync())
+                if (!await editor.CanCloseAsync(keepUnopenedWorkspace: app.KeepsClosingWorkspace(this)))
                 {
                     ShowTab(original);
                     return;
@@ -194,7 +197,7 @@ public sealed partial class MainWindow
             }
 
             ShowTab(original);
-            await app.SaveWorkspaceAsync(closing: this);
+            if (!await app.SaveWorkspaceAsync(closing: this) && HasUnopenedSnapshotToKeep) return;
             await Task.WhenAll(tabsToClose.Select(tab => ((DocumentEditor)tab.Tag).FinishCloseAsync()));
             foreach (TabViewItem tab in tabsToClose)
                 ((DocumentEditor)tab.Tag).DetachFromWindow();
