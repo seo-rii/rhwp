@@ -43,6 +43,7 @@ $envKeys=@('PATH','DOTNET_ROOT','DOTNET_ROOT_X64','DOTNET_NOLOGO','DOTNET_CLI_TE
 $before=@{}
 foreach ($key in $envKeys) {$before[$key]=[Environment]::GetEnvironmentVariable($key)}
 $baseline=$null
+$memoryBaseline=$null
 $dotnet=$null
 $manifest=[ordered]@{status='running';source=(git -C $repo rev-parse HEAD);tree=(git -C $repo rev-parse 'HEAD^{tree}');nativeSha256=(File-Sha $dll);checks=[ordered]@{}}
 $env:RHWP_APP_SOURCE=$manifest.source
@@ -159,6 +160,26 @@ try {
         $test=Join-Path $repo 'bindings/Native/tests/native_input_ink_contract.py'
         Run-Tool 'large-report-input-to-tile' $python @('-X','utf8',$test,'--library',$dll,'--fixture',$largeFixture,'--rounds','2','--output',(Join-Path $evidence 'large-report-input-to-tile.json')) 600
     } @('inputs')
+    Invoke-Check 'gui-large-report-memory' {
+        $probe=Join-Path $PSScriptRoot 'Verify-ReportMemory.ps1'
+        $options=@('-Fixture',$largeFixture,'-Anchor',$textFixture,'-ProbeTools',$helpersDir,'-SmokeRoot',$smokeRoot)
+        Find-Baseline -ReportMemory
+        if ($memoryBaseline) { Run-Gui 'gui-large-report-memory-baseline' $probe $memoryBaseline $options 240 }
+        Run-Gui 'gui-large-report-memory' $probe $candidate $options 240
+        $now=Get-Content -Raw -LiteralPath (Join-Path $evidence 'gui-large-report-memory.json') -Encoding UTF8 | ConvertFrom-Json
+        if ($now.nativeSha256 -ne $manifest.nativeSha256) { throw 'Memory measurement did not load the candidate native DLL.' }
+        $record=[ordered]@{status='candidateOnly'; candidate='gui-large-report-memory.json'}
+        if ($memoryBaseline) {
+            $prior=Get-Content -Raw -LiteralPath (Join-Path $evidence 'gui-large-report-memory-baseline.json') -Encoding UTF8 | ConvertFrom-Json
+            if ($prior.nativeSha256 -ne 'abd9e95fc72dbc2b1702593feaa51354b3b541372693161aa4811bc5bebaad94') { throw 'Memory measurement did not load the pinned prior native DLL.' }
+            if ($prior.fixtureSha256 -ne $now.fixtureSha256 -or $prior.cycles.Count -ne $now.cycles.Count) { throw 'Different report or cycle count in memory comparison.' }
+            $record.status='measured'
+            $record.baseline='gui-large-report-memory-baseline.json'
+            $record.baselineRetainedBytes=$prior.retainedBytes
+            $record.candidateRetainedBytes=$now.retainedBytes
+        } else { $record.reason=$manifest.reportMemoryBaseline.reason }
+        Write-JsonFile (Join-Path $evidence 'large-report-memory-comparison.json') $record
+    } @('inputs','publish')
     Invoke-Check 'gui-pdf-progress' { Run-Gui 'gui-pdf-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Scenario','Pdf','-Helpers',$helper,'-Fixture',$pdfFixture,'-RequirePdfProgress') } @('publish','inputs','make-pdf-fixture')
     Invoke-Check 'gui-table-edge-drag' { Run-Gui 'gui-table-edge-drag' (Join-Path $smokeRoot 'Verify-TableEdgeDrag.ps1') $candidate @('-Fixture',$table,'-Helpers',$helper) } @('publish','inputs')
     Invoke-Check 'gui-status-progress' { Run-Gui 'gui-status-progress' (Join-Path $smokeRoot 'Verify-StatusProgress.ps1') $candidate @('-Fixture',$largeFixture,'-Helpers',$helper) } @('publish','inputs')
