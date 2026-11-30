@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Transfer an actual rich clipboard stream after the producing process exits."""
 import argparse
+from copy import deepcopy
 import io
 from pathlib import Path
 import subprocess
@@ -76,25 +77,60 @@ def inspect(raw):
 def rich_content(raw):
     labels, root, assets, header = inspect(raw)
     assert root.find(".//{*}tbl") is not None and root.find(".//{*}pic") is not None
-    assert any(t.text == "셀 안쪽" for t in root.iter("{*}t"))
+    assert any(t.text == "셀 안쪽" for t in root.findall(".//{*}t"))
     assert PNG in assets
-    assert any(p.get("textColor", "").upper() == "#B00046" for p in header.iter("{*}charPr"))
+    colors = {p.get("id"): p.get("textColor", "").upper() for p in header.findall(".//{*}charPr")}
+    runs = root.findall("{*}p/{*}run")
+    red = "".join(text.text or "" for run in runs if colors.get(run.get("charPrIDRef")) == "#B00046"
+                  for text in run.findall("{*}t"))
+    assert "선택😀" in red and "대상" not in red, red
     return labels, assets
 
 
-def protected_cell_fixture(raw):
+def rewrite_section(raw, update):
     result = io.BytesIO()
     with ZipFile(io.BytesIO(raw)) as source, ZipFile(result, "w") as output:
         for entry in source.infolist():
             contents = source.read(entry)
             if entry.filename == "Contents/section0.xml":
+                for _, mapping in ET.iterparse(io.BytesIO(contents), events=("start-ns",)):
+                    ET.register_namespace(*mapping)
                 root = ET.fromstring(contents)
-                cell = root.find(".//{*}tc")
-                assert cell is not None
-                cell.set("protect", "1")
+                update(root)
                 contents = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             output.writestr(entry, contents)
     return result.getvalue()
+
+
+def check_adjacent_pictures(library, baseline, first_cell):
+    def add_neighbor(section):
+        run = next(r for r in section.findall(".//{*}tc/{*}subList/{*}p/{*}run")
+                   if r.find("{*}pic") is not None)
+        first = run.find("{*}pic")
+        body_picture, = section.findall("{*}p/{*}run/{*}pic")
+        neighbor = deepcopy(first)
+        neighbor.set("id", "2147480000")
+        neighbor.find(".//{*}img").set("binaryItemIDRef",
+                                       body_picture.find(".//{*}img").get("binaryItemIDRef"))
+        run.insert(list(run).index(first) + 1, neighbor)
+
+    with NativeWorker(library) as worker:
+        doc = Document(worker, rewrite_section(baseline, add_neighbor))
+        boundaries = [dict(first_cell, scalarOffset=len("셀 안쪽"), inlineAffinity=i) for i in range(3)]
+        before = doc.saved()
+        for index, expected in enumerate((PNG, JPEG)):
+            source = {"kind": "text", "selection": span(boundaries[index + 1], boundaries[index])}
+            _, section, assets, _ = inspect(doc.copy(source))
+            assert len(section.findall(".//{*}pic")) == 1 and assets == [expected]
+        # Capture the right-hand picture, then move the live caret before cutting.
+        selected = {"kind": "text", "selection": span(boundaries[2], boundaries[1])}
+        doc.call("setSelection", selection=span(boundaries[0]))
+        caret = doc.edit(doc.call("removeFragment", source=selected))
+        assert caret["scalarOffset"] == len("셀 안쪽") and caret["inlineAffinity"] == 1, caret
+        remaining = inspect(doc.saved())[1].findall(".//{*}tc/{*}subList/{*}p/{*}run/{*}pic")
+        assert len(remaining) == 1
+        doc.edit(doc.call("undo"))
+        assert doc.saved() == before
 
 
 def produce(library, path):
@@ -130,13 +166,14 @@ def produce(library, path):
         rejected = worker.wait(worker.submit({"op": "removeFragment", "target": stale, "source": captured}))
         assert rejected["code"] == "staleRevision" and doc.saved() == baseline
         with NativeWorker(library) as other:
-            protected = Document(other, protected_cell_fixture(baseline))
+            protected = Document(other, rewrite_section(baseline, lambda root: root.find(".//{*}tc").set("protect", "1")))
             protected.call("setSelection", selection=span(first_cell))
             state = command(other, "info")["info"]
             protected_before = protected.saved()
             denied = protected.binary("workerPasteFragment", fragment)
             assert denied["code"] == "unsupported" and protected.saved() == protected_before, denied
             assert command(other, "info")["info"] == state
+        check_adjacent_pictures(library, baseline, first_cell)
         doc.edit(doc.call("removeFragment", source=captured))
         labels, root, _, _ = inspect(doc.saved())
         assert "비공개 처음" in labels and "비공개 끝" in labels and root.find(".//{*}tbl") is None
@@ -164,14 +201,17 @@ def consume(library, path):
         assert doc.saved() == before
         doc.edit(doc.call("redo"))
         assert doc.saved() == after
+        with NativeWorker(library) as other:
+            reopened = Document(other, after)
+            assert rich_content(reopened.saved()) == (labels, assets)
         # Repeated paste into a cell reuses the identical image and assigns fresh table identities.
         cell = doc.edit(doc.call("executeCommand", command={"command": "createTable", "rows": 1, "columns": 1}))
         doc.call("setSelection", selection=span(cell))
         doc.edit(doc.binary("workerPasteFragment", fragment))
         _, nested, assets, _ = inspect(doc.saved())
         assert nested.find(".//{*}tc//{*}tbl") is not None and assets == [PNG]
-        ids = [node.get("id") for node in nested.iter("{*}tbl")]
-        assert len(ids) == len(set(ids)), ids
+        ids = [node.get("id") for node in nested.findall(".//{*}tbl")]
+        assert len(ids) == 3 and len(ids) == len(set(ids)), ids
 
 
 if __name__ == "__main__":
