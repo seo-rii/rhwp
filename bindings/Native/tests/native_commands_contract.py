@@ -1049,6 +1049,10 @@ def table_edge_drag(library):
             delta=min(375,e['maxDelta']); assert delta>75, (side,e)
             drag(e,delta)
             saved=save(); changed=sizes(saved)
+            hit_cell = list(original)[e['position']['cellPath'][-1]['cell']]
+            axis = 0 if e['axis'] == 'column' else 1
+            expected_extent = e['cellExtent'] + (delta if e['trailingEdge'] else -delta)
+            assert changed[hit_cell][axis] == expected_extent, (side, hit_cell, changed[hit_cell], e)
             filename=Path(directory)/(side+'.hwpx'); filename.write_bytes(saved)
             with NativeWorker(library) as reopened:
                 assert reopened.wait(reopened.open_bytes(filename.read_bytes()))['ok']

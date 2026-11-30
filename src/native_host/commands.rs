@@ -32,6 +32,9 @@ use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
+#[path = "authored_page.rs"]
+pub mod authored_page;
+
 #[path = "body_paragraph_writing.rs"]
 mod body_paragraph_writing;
 pub use body_paragraph_writing::NativeBodyParagraphPlacement;
@@ -369,6 +372,10 @@ pub enum NativeEditCommand {
     DeleteForward {},
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
+    /// Append new page content after the document's last paragraph, independent of the caret.
+    AppendPage {
+        blocks: Vec<authored_page::NativePageBlock>,
+    },
     /// Add real body paragraphs before or after their owning controls in one history entry.
     InsertBodyParagraphs {
         position: NativeBodyParagraphPlacement,
@@ -630,6 +637,9 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
+            NativeEditCommand::AppendPage { blocks } => {
+                self.append_page(expected_revision, &blocks)?
+            }
             NativeEditCommand::InsertBodyParagraphs {
                 position,
                 anchor,

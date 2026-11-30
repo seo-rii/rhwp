@@ -19,6 +19,15 @@ const MAX_REPORT: usize = 128 * 1024;
 )]
 pub enum NativeAgentQuery {
     Info,
+    Tables {
+        #[serde(default)]
+        from: usize,
+    },
+    TableStructure {
+        table: u32,
+        #[serde(default)]
+        from: usize,
+    },
     TextLeaf {
         position: crate::document_core::native_interaction::NativeTextPosition,
     },
@@ -102,6 +111,12 @@ impl NativeDocumentSession {
         let core = &self.core;
         let sections = &core.document().sections;
         let data = match query {
+            NativeAgentQuery::Tables { from } => {
+                super::commands::authored_page::list_tables(core, from)?
+            }
+            NativeAgentQuery::TableStructure { table, from } => {
+                super::commands::authored_page::table_structure(core, table, from)?
+            }
             NativeAgentQuery::ParagraphStyles { position } => {
                 let paragraph = core.native_text_paragraph(&position)?;
                 json!(
