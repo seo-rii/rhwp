@@ -6,7 +6,10 @@ use std::hash::Hash;
 use crate::model::provenance::LayoutCompatibilityProfile;
 use crate::renderer::float_placement::{FloatCarveEvidence, StoredLineLaneProbe};
 use crate::renderer::page_layout::{LayoutRect, PageLayoutInfo};
-use crate::renderer::pagination::{PageItem, PaginationResult, StraddleCellCarry, FootnoteRef, FootnoteFragment, FootnoteSource, TableFootnotePathEntry};
+use crate::renderer::pagination::{
+    FootnoteFragment, FootnoteRef, FootnoteSource, PageItem, PaginationResult, StraddleCellCarry,
+    TableFootnotePathEntry,
+};
 use crate::storage::Storage;
 
 const MAX_CACHE_BYTES: usize = 512 * 1024;
@@ -23,12 +26,20 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    pub(crate) fn boundary_count(&self) -> usize {
+        self.boundaries.len()
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self.section_parameters.capacity()
             + self.paragraph_styles.capacity() * std::mem::size_of::<(u16, u8)>()
             + self.float_evidence.capacity() * std::mem::size_of::<FloatCarveEvidence>()
             + self.boundaries.capacity() * std::mem::size_of::<Boundary>()
-            + self.boundaries.iter().map(|point| point.key.capacity() * 8).sum::<usize>()
+            + self
+                .boundaries
+                .iter()
+                .map(|point| point.key.capacity() * 8)
+                .sum::<usize>()
     }
 }
 
@@ -51,7 +62,10 @@ pub(super) struct Boundary {
 
 impl Boundary {
     pub fn copy<S: Storage>(&self, storage: &S) -> Result<Self, S::Error> {
-        Ok(Self { key: crate::storage::try_clone(&self.key, storage)?, ..*self })
+        Ok(Self {
+            key: crate::storage::try_clone(&self.key, storage)?,
+            ..*self
+        })
     }
 }
 
@@ -67,9 +81,13 @@ pub(super) struct Trace {
     pub mismatch_logged: std::cell::Cell<bool>,
 }
 impl Trace {
-    pub fn can_record(&self) -> bool { !self.full }
+    pub fn can_record(&self) -> bool {
+        !self.full
+    }
     pub fn reject(&mut self, field: &'static str) {
-        if self.diagnostics { *self.rejections.entry(field).or_default() += 1; }
+        if self.diagnostics {
+            *self.rejections.entry(field).or_default() += 1;
+        }
     }
     pub fn push<S: Storage>(&mut self, point: Boundary, storage: &S) -> Result<(), S::Error> {
         let bytes = point.key.capacity().saturating_mul(8) + std::mem::size_of::<Boundary>();
@@ -94,9 +112,19 @@ macro_rules! scalar_words { ($($ty:ty),*) => { $(impl Words for $ty {
         storage.push(into, *self as u64)
     }
 })* }; }
-scalar_words!(bool, u8, u16, u32, u64, usize, i16, i32,
+scalar_words!(
+    bool,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    i16,
+    i32,
     crate::model::footnote::FootnotePlacement,
-    crate::model::page::ColumnType, crate::model::page::ColumnDirection);
+    crate::model::page::ColumnType,
+    crate::model::page::ColumnDirection
+);
 impl Words for f64 {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
         storage.push(into, self.to_bits())
@@ -105,7 +133,9 @@ impl Words for f64 {
 impl<T: Words> Words for Option<T> {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
         self.is_some().append(into, storage)?;
-        if let Some(value) = self { value.append(into, storage)?; }
+        if let Some(value) = self {
+            value.append(into, storage)?;
+        }
         Ok(())
     }
 }
@@ -117,7 +147,9 @@ impl<T: Words> Words for Box<T> {
 impl<T: Words> Words for Vec<T> {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
         self.len().append(into, storage)?;
-        for value in self { value.append(into, storage)?; }
+        for value in self {
+            value.append(into, storage)?;
+        }
         Ok(())
     }
 }
@@ -126,7 +158,9 @@ impl<T: Words + Ord + Hash + Eq> Words for HashSet<T> {
         let mut ordered = storage.collect(self.iter())?;
         ordered.sort_unstable();
         ordered.len().append(into, storage)?;
-        for value in ordered { value.append(into, storage)?; }
+        for value in ordered {
+            value.append(into, storage)?;
+        }
         Ok(())
     }
 }
@@ -135,7 +169,10 @@ impl<K: Words + Ord + Hash + Eq, V: Words> Words for HashMap<K, V> {
         let mut ordered = storage.collect(self.iter())?;
         ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
         ordered.len().append(into, storage)?;
-        for (key, value) in ordered { key.append(into, storage)?; value.append(into, storage)?; }
+        for (key, value) in ordered {
+            key.append(into, storage)?;
+            value.append(into, storage)?;
+        }
         Ok(())
     }
 }
@@ -154,15 +191,37 @@ tuple_words!(A:0,B:1,C:2,D:3,E:4,F:5,G:6);
 
 impl Words for LayoutRect {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { x, y, width, height } = self;
-        x.append(into, storage)?; y.append(into, storage)?;
-        width.append(into, storage)?; height.append(into, storage)
+        let Self {
+            x,
+            y,
+            width,
+            height,
+        } = self;
+        x.append(into, storage)?;
+        y.append(into, storage)?;
+        width.append(into, storage)?;
+        height.append(into, storage)
     }
 }
 
 impl Words for PageLayoutInfo {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { page_width, page_height, header_area, body_area, unmirrored_body_x, column_areas, column_direction, footnote_area, footer_area, dpi, separator_type, separator_width, separator_color, pagination_tolerance_px } = self;
+        let Self {
+            page_width,
+            page_height,
+            header_area,
+            body_area,
+            unmirrored_body_x,
+            column_areas,
+            column_direction,
+            footnote_area,
+            footer_area,
+            dpi,
+            separator_type,
+            separator_width,
+            separator_color,
+            pagination_tolerance_px,
+        } = self;
         page_width.append(into, storage)?;
         page_height.append(into, storage)?;
         header_area.append(into, storage)?;
@@ -183,7 +242,15 @@ impl Words for PageLayoutInfo {
 
 impl Words for StraddleCellCarry {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { cell_index, physical_height, owns_blank_band, accepted_physical_height, accepted_before_fragment, next_unit, fragment_cut } = self;
+        let Self {
+            cell_index,
+            physical_height,
+            owns_blank_band,
+            accepted_physical_height,
+            accepted_before_fragment,
+            next_unit,
+            fragment_cut,
+        } = self;
         cell_index.append(into, storage)?;
         physical_height.append(into, storage)?;
         owns_blank_band.append(into, storage)?;
@@ -202,18 +269,44 @@ impl Words for PageItem {
                 storage.push(into, 0)?;
                 para_index.append(into, storage)?;
             }
-            Self::PartialParagraph { para_index, start_line, end_line } => {
+            Self::PartialParagraph {
+                para_index,
+                start_line,
+                end_line,
+            } => {
                 storage.push(into, 1)?;
                 para_index.append(into, storage)?;
                 start_line.append(into, storage)?;
                 end_line.append(into, storage)?;
             }
-            Self::Table { para_index, control_index } => {
+            Self::Table {
+                para_index,
+                control_index,
+            } => {
                 storage.push(into, 2)?;
                 para_index.append(into, storage)?;
                 control_index.append(into, storage)?;
             }
-            Self::PartialTable { para_index, control_index, start_row, end_row, is_continuation, start_cut, end_cut, is_block_split, start_cut_is_block, row_cursor_is_nested, end_row_height_override, start_row_height_override, remaining_child_row, straddle_row_relief, straddle_page_bands, fragment_row_heights, fragment_block_frames, end_row_owns_stored_frame } => {
+            Self::PartialTable {
+                para_index,
+                control_index,
+                start_row,
+                end_row,
+                is_continuation,
+                start_cut,
+                end_cut,
+                is_block_split,
+                start_cut_is_block,
+                row_cursor_is_nested,
+                end_row_height_override,
+                start_row_height_override,
+                remaining_child_row,
+                straddle_row_relief,
+                straddle_page_bands,
+                fragment_row_heights,
+                fragment_block_frames,
+                end_row_owns_stored_frame,
+            } => {
                 storage.push(into, 3)?;
                 para_index.append(into, storage)?;
                 control_index.append(into, storage)?;
@@ -234,12 +327,23 @@ impl Words for PageItem {
                 fragment_block_frames.append(into, storage)?;
                 end_row_owns_stored_frame.append(into, storage)?;
             }
-            Self::Shape { para_index, control_index } => {
+            Self::Shape {
+                para_index,
+                control_index,
+            } => {
                 storage.push(into, 4)?;
                 para_index.append(into, storage)?;
                 control_index.append(into, storage)?;
             }
-            Self::EndnoteSeparator { flow_origin, separator_length, margin_above, margin_below, line_type, line_width, color } => {
+            Self::EndnoteSeparator {
+                flow_origin,
+                separator_length,
+                margin_above,
+                margin_below,
+                line_type,
+                line_width,
+                color,
+            } => {
                 storage.push(into, 5)?;
                 flow_origin.append(into, storage)?;
                 separator_length.append(into, storage)?;
@@ -269,18 +373,22 @@ pub(super) fn reuse<S: Storage>(
     let visited = trace.visited;
     let mut result = state.into_result();
     result.pages.truncate(page);
-    storage.reserve(&mut result.pages, old.pages.len()-page)?;
+    storage.reserve(&mut result.pages, old.pages.len() - page)?;
     for tail in &old.pages[page..] {
         result.pages.push(crate::storage::try_clone(tail, storage)?);
     }
     result.hidden_empty_paras = crate::storage::try_clone(&old.hidden_empty_paras, storage)?;
-    result.pre_emitted_host_paras = crate::storage::try_clone(&old.pre_emitted_host_paras, storage)?;
-    result.pre_emitted_host_heights = crate::storage::try_clone(&old.pre_emitted_host_heights, storage)?;
-    result.pre_emitted_host_content_heights = crate::storage::try_clone(&old.pre_emitted_host_content_heights, storage)?;
+    result.pre_emitted_host_paras =
+        crate::storage::try_clone(&old.pre_emitted_host_paras, storage)?;
+    result.pre_emitted_host_heights =
+        crate::storage::try_clone(&old.pre_emitted_host_heights, storage)?;
+    result.pre_emitted_host_content_heights =
+        crate::storage::try_clone(&old.pre_emitted_host_content_heights, storage)?;
     result.endnotes = crate::storage::try_clone(&old.endnotes, storage)?;
     result.endnote_paragraphs = crate::storage::try_clone(&old.endnote_paragraphs, storage)?;
     result.endnote_para_sources = crate::storage::try_clone(&old.endnote_para_sources, storage)?;
-    result.endnote_measured_tables = crate::storage::try_clone(&old.endnote_measured_tables, storage)?;
+    result.endnote_measured_tables =
+        crate::storage::try_clone(&old.endnote_measured_tables, storage)?;
     result.endnote_between_notes_hu = old.endnote_between_notes_hu;
     result.endnote_separator_above_hu = old.endnote_separator_above_hu;
     result.endnote_separator_below_hu = old.endnote_separator_below_hu;
@@ -289,7 +397,9 @@ pub(super) fn reuse<S: Storage>(
     let mut bytes = run.output.retained_bytes();
     for point in cache.boundaries.iter().filter(|point| point.page > page) {
         let additional = point.key.len() * 8 + std::mem::size_of::<Boundary>();
-        if bytes.saturating_add(additional) > MAX_CACHE_BYTES { break; }
+        if bytes.saturating_add(additional) > MAX_CACHE_BYTES {
+            break;
+        }
         storage.push(&mut run.output.boundaries, point.copy(storage)?)?;
         bytes += additional;
     }
@@ -305,15 +415,25 @@ pub(super) fn reuse<S: Storage>(
     }
     #[cfg(not(target_arch = "wasm32"))]
     if std::env::var("RHWP_2424_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0") {
-        eprintln!("RHWP_REFLOW sec={} visited={} reused_pages={} source_para={}",
-            result.pages.first().map_or(0, |p| p.section_index), visited, old.pages.len()-page, paragraph);
+        eprintln!(
+            "RHWP_REFLOW sec={} visited={} reused_pages={} source_para={}",
+            result.pages.first().map_or(0, |p| p.section_index),
+            visited,
+            old.pages.len() - page,
+            paragraph
+        );
     }
     Ok(result)
 }
 
 impl Words for FootnoteRef {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { column_index, number, source, fragment } = self;
+        let Self {
+            column_index,
+            number,
+            source,
+            fragment,
+        } = self;
         column_index.append(into, storage)?;
         number.append(into, storage)?;
         source.append(into, storage)?;
@@ -324,7 +444,13 @@ impl Words for FootnoteRef {
 
 impl Words for FootnoteFragment {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { start_line, end_line, draw_separator, draw_number, refold } = self;
+        let Self {
+            start_line,
+            end_line,
+            draw_separator,
+            draw_number,
+            refold,
+        } = self;
         start_line.append(into, storage)?;
         end_line.append(into, storage)?;
         draw_separator.append(into, storage)?;
@@ -336,7 +462,11 @@ impl Words for FootnoteFragment {
 
 impl Words for TableFootnotePathEntry {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { cell_index, cell_para_index, control_index } = self;
+        let Self {
+            cell_index,
+            cell_para_index,
+            control_index,
+        } = self;
         cell_index.append(into, storage)?;
         cell_para_index.append(into, storage)?;
         control_index.append(into, storage)?;
@@ -347,12 +477,21 @@ impl Words for TableFootnotePathEntry {
 impl Words for FootnoteSource {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
         match self {
-            Self::Body { para_index, control_index } => {
+            Self::Body {
+                para_index,
+                control_index,
+            } => {
                 storage.push(into, 0)?;
                 para_index.append(into, storage)?;
                 control_index.append(into, storage)?;
             }
-            Self::TableCell { para_index, table_control_index, cell_index, cell_para_index, cell_control_index } => {
+            Self::TableCell {
+                para_index,
+                table_control_index,
+                cell_index,
+                cell_para_index,
+                cell_control_index,
+            } => {
                 storage.push(into, 1)?;
                 para_index.append(into, storage)?;
                 table_control_index.append(into, storage)?;
@@ -360,13 +499,22 @@ impl Words for FootnoteSource {
                 cell_para_index.append(into, storage)?;
                 cell_control_index.append(into, storage)?;
             }
-            Self::NestedTableCell { para_index, table_control_index, cell_path } => {
+            Self::NestedTableCell {
+                para_index,
+                table_control_index,
+                cell_path,
+            } => {
                 storage.push(into, 2)?;
                 para_index.append(into, storage)?;
                 table_control_index.append(into, storage)?;
                 cell_path.append(into, storage)?;
             }
-            Self::ShapeTextBox { para_index, shape_control_index, tb_para_index, tb_control_index } => {
+            Self::ShapeTextBox {
+                para_index,
+                shape_control_index,
+                tb_para_index,
+                tb_control_index,
+            } => {
                 storage.push(into, 3)?;
                 para_index.append(into, storage)?;
                 shape_control_index.append(into, storage)?;

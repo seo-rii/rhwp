@@ -6006,7 +6006,7 @@ impl DocumentCore {
                     eprintln!("RHWP_REFLOW_GATE sec={} previous={} normalized={} stable={} dirty={:?} old_paras={} new_paras={} epoch={} parameters={} checkpoints={}",
                         idx, previous.is_some(), norm.is_some(), stable_text_edit, last_dirty,
                         old_cache.paragraphs, para_src.len(), old_cache.epoch == self.render_normalization.document_epoch,
-                        parameters.as_ref().is_some_and(|p| *p == old_cache.section_parameters), old_cache.boundaries.len());
+                        parameters.as_ref().is_some_and(|p| *p == old_cache.section_parameters), old_cache.boundary_count());
                 }
                 let result = typesetter.typeset_section_with_reflow_with_storage(
                     para_src,
