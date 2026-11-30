@@ -713,13 +713,16 @@
                     AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
                 <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10">
                     <StackPanel Spacing="6">
-                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                        <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="4">
                             <ComboBox x:Name="ChatProvider" SelectionChanged="OnChatProviderChanged" MinWidth="96" HorizontalAlignment="Stretch"
                                       AutomationProperties.Name="에이전트" AutomationProperties.AutomationId="LocalAgentChatProvider" />
                             <Button Grid.Column="1" x:Name="ChatReset" Style="{StaticResource ToolbarIconButtonStyle}"
                                     Click="OnResetChatClicked" AutomationProperties.Name="새 대화" ToolTipService.ToolTip="새 대화"
                                     AutomationProperties.AutomationId="LocalAgentChatReset"><SymbolIcon Symbol="Add" /></Button>
-                            <Button Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
+                            <Button Grid.Column="2" x:Name="ChatHistory" Style="{StaticResource ToolbarIconButtonStyle}"
+                                    Click="OnAgentConversationHistoryClicked" ToolTipService.ToolTip="문서 대화 기록" AutomationProperties.Name="문서 대화 기록"
+                                    AutomationProperties.AutomationId="LocalAgentChatHistory"><SymbolIcon Symbol="Clock" /></Button>
+                            <Button Grid.Column="3" Style="{StaticResource ToolbarIconButtonStyle}" Click="OnCloseLocalAgentChatClicked"
                                     ToolTipService.ToolTip="채팅 닫기" AutomationProperties.Name="채팅 닫기"
                                     AutomationProperties.AutomationId="CloseLocalAgentChat"><SymbolIcon Symbol="Cancel" /></Button>
                         </Grid>
@@ -761,6 +764,10 @@
                         </Grid>
                         <CheckBox x:Name="ChatAutoApprove" Content="이 대화의 문서 수정 자동 승인" MinHeight="28"
                                   Checked="OnChatAutoApproveChanged" Unchecked="OnChatAutoApproveChanged" AutomationProperties.AutomationId="LocalAgentChatAutoApprove"/>
+                        <Button x:Name="ChatApproveBatch" Visibility="Collapsed" HorizontalAlignment="Stretch"
+                                Click="OnApproveChatBatchClicked" AutomationProperties.AutomationId="LocalAgentChatApproveBatch" />
+                        <Button x:Name="ChatPreviewBatch" Content="수정안 묶음 쪽 비교" Visibility="Collapsed" HorizontalAlignment="Stretch"
+                                Click="OnPreviewChatBatchClicked" AutomationProperties.AutomationId="LocalAgentChatPreviewBatch" />
                         <TextBox x:Name="ChatInstruction" PlaceholderText="문서에 대해 질문하거나 수정 요청"
                                  AutomationProperties.Name="메시지" AcceptsReturn="True" TextWrapping="Wrap"
                                  MinHeight="56" MaxHeight="104" TextChanged="OnChatInstructionChanged"

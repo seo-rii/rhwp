@@ -36,6 +36,7 @@ internal static class LocalAgentConversationSmoke
             await Task.WhenAll(store.SaveAsync(saved), new LocalAgentConversationStore(directory).SaveAsync(otherWindow));
             Expect(Directory.GetFiles(directory, "*.json").Length == 3, "two windows keep distinct histories");
             Expect(Directory.GetFiles(directory, "*.tmp").Length == 0, "atomic write releases temporary files");
+            Expect((await store.ReadRecentAsync(key)).Length == 2, "document history lists both window sessions and skips corruption");
 
             string large = new('한', 65000);
             var many = Enumerable.Range(0, 48).Select(_ => turn with { Reply = large }).ToArray();

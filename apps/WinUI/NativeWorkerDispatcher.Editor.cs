@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal sealed record CellPathEntry(uint Control, uint Cell, uint Paragraph);
-internal sealed record TextPosition(uint Section, uint Paragraph, uint ScalarOffset, CellPathEntry[] CellPath);
+internal sealed record TextPosition(uint Section, uint Paragraph, uint ScalarOffset, CellPathEntry[] CellPath, uint InlineAffinity = 0);
 internal sealed record TextSelection(TextPosition Anchor, TextPosition Focus);
 internal sealed record CaretBounds(double X, double Y, double Width, double Height);
 internal sealed record PageCaret(uint Page, double X, double Y, double Height, CaretBounds? CellBounds,
@@ -25,7 +25,7 @@ internal sealed record Utf16Selection(uint Anchor, uint Focus);
 internal sealed record ImeReplacement(Utf16Range Range, string Text);
 internal sealed record ImeSurroundingText(string Text, uint CursorScalar, uint? AnchorScalar,
     string SelectedText, uint AbsoluteStartScalar, TextPosition Position, bool TextTruncated,
-    bool SelectionTruncated);
+    bool SelectionTruncated, uint StartInlineAffinity = 0);
 internal sealed record ImeEditContext(ulong Revision, ulong FontGeneration, ImeSurroundingText Context,
     TextSelection Selection, ulong? CompositionId, Utf16Range? Preedit);
 

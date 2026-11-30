@@ -20,6 +20,7 @@ internal sealed class LocalAgentConversationStore(string directory)
     private const int MaxBytes = 2 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { MaxDepth = 16 };
     private readonly SemaphoreSlim writes = new(1, 1);
+    private readonly Dictionary<string, DateTimeOffset> lastWrites = [];
 
     internal static string DocumentKey(string path) => Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
@@ -27,7 +28,10 @@ internal sealed class LocalAgentConversationStore(string directory)
     internal static string RecoveryKey(string id) => Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes("recovery:" + id)));
 
-    internal async Task SaveAsync(LocalAgentConversation value, CancellationToken token = default)
+    internal Task SaveAsync(LocalAgentConversation value, CancellationToken token = default) =>
+        Task.Run(() => SaveCoreAsync(value, token), token);
+
+    private async Task SaveCoreAsync(LocalAgentConversation value, CancellationToken token)
     {
         Validate(value);
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(value, Json);
@@ -49,6 +53,7 @@ internal sealed class LocalAgentConversationStore(string directory)
         {
             EnsureDirectory(create: true);
             string path = Path.Combine(directory, value.DocumentKey + "-" + value.SessionId + ".json");
+            if (lastWrites.TryGetValue(path, out var previous) && previous > value.Updated) return;
             staged = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp");
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write,
                 Share = FileShare.None, Options = FileOptions.Asynchronous };
@@ -61,6 +66,8 @@ internal sealed class LocalAgentConversationStore(string directory)
             token.ThrowIfCancellationRequested();
             File.Move(staged, path, overwrite: true);
             staged = null;
+            lastWrites[path] = value.Updated;
+            if (lastWrites.Count > 256) lastWrites.Remove(lastWrites.Keys.First());
             // Each window owns a different session file. Retention never overwrites another window.
             foreach (var old in Files(value.DocumentKey).OrderByDescending(File.GetLastWriteTimeUtc).Skip(12))
                 TryDelete(old);
@@ -74,10 +81,15 @@ internal sealed class LocalAgentConversationStore(string directory)
         }
     }
 
-    internal async Task<LocalAgentConversation?> ReadLatestAsync(string key, CancellationToken token = default)
+    internal async Task<LocalAgentConversation?> ReadLatestAsync(string key, CancellationToken token = default) =>
+        (await ReadRecentAsync(key, 1, token).ConfigureAwait(false)).FirstOrDefault();
+
+    internal async Task<LocalAgentConversation[]> ReadRecentAsync(string key, int count = 12, CancellationToken token = default)
     {
         if (!ValidKey(key)) throw new ArgumentException("잘못된 문서 기록 식별자입니다.", nameof(key));
-        if (!EnsureDirectory(create: false)) return null;
+        if (count is < 1 or > 12) throw new ArgumentOutOfRangeException(nameof(count));
+        if (!EnsureDirectory(create: false)) return [];
+        var found = new List<LocalAgentConversation>();
         foreach (string path in Files(key).OrderByDescending(File.GetLastWriteTimeUtc).Take(12))
         {
             token.ThrowIfCancellationRequested();
@@ -92,14 +104,15 @@ internal sealed class LocalAgentConversationStore(string directory)
                 var value = JsonSerializer.Deserialize<LocalAgentConversation>(bytes, Json);
                 if (value is null || value.DocumentKey != key) continue;
                 Validate(value);
-                return value;
+                found.Add(value);
+                if (found.Count == count) break;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
             {
                 // A damaged or concurrently removed archive must not prevent opening the document.
             }
         }
-        return null;
+        return found.ToArray();
     }
 
     private IEnumerable<string> Files(string? key) => Directory.EnumerateFiles(directory, (key ?? "*") + "-*.json")
@@ -116,6 +129,7 @@ internal sealed class LocalAgentConversationStore(string directory)
     }
 
     private static bool ValidKey(string key) => key.Length == 64 && key.All(char.IsAsciiHexDigit);
+    internal static string ArchiveText(string text) => Abbreviate(text);
     private static string Abbreviate(string text) => text.Length <= 1024 ? text :
         text[..(char.IsHighSurrogate(text[1023]) ? 1023 : 1024)] + "\n(긴 내용은 기록에서 생략됨)";
     private static void Validate(LocalAgentConversation value)
@@ -125,7 +139,8 @@ internal sealed class LocalAgentConversationStore(string directory)
             value.Turns is not { Length: <= MaxTurns } || value.Context.Any(t => t is null ||
                 t.Instruction is null || t.Reply is null || t.Instruction.Length > LocalAgentCli.MaxInstructionLength ||
                 t.Reply.Length > LocalAgentCli.MaxResponseLength) || value.Turns.Any(t => t is null ||
-                t.Instruction is null || t.Reply is null || t.Edits is not { Length: <= LocalAgentContext.MaxTargets } ||
+                t.Instruction is null || t.Reply is null || t.Instruction.Length > LocalAgentCli.MaxInstructionLength ||
+                t.Reply.Length > LocalAgentCli.MaxResponseLength || t.Edits is not { Length: <= LocalAgentContext.MaxTargets } ||
                 t.Tools is not { Length: <= 192 } || t.Edits.Any(e => e is null || e.Location is null || e.Before is null ||
                     e.After is null || e.Status is null) || t.Tools.Any(s => s is null)))
             throw new InvalidDataException("AI 대화 기록의 형식이 올바르지 않습니다.");

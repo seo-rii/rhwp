@@ -147,7 +147,7 @@ internal static partial class LocalAgentDocumentTools
 
     private static void VerifyFormatTarget(TextSelection original, TextSelection current)
     {
-        bool Equal(TextPosition a, TextPosition b) => SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset;
+        bool Equal(TextPosition a, TextPosition b) => SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset && a.InlineAffinity == b.InlineAffinity;
         if (!Equal(original.Anchor, current.Anchor) || !Equal(original.Focus, current.Focus))
             throw new InvalidOperationException("제안한 본문 범위가 변경되었습니다.");
     }

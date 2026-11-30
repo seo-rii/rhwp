@@ -59,7 +59,7 @@ internal static partial class LocalAgentDocumentTools
             return field is "ratios" or "spacings" && property is JsonArray slots ? slots[0] : property;
         }
         var value = From(values);
-        if (value is null && (!SameTextLeaf(range.Anchor, range.Focus) || range.Anchor.ScalarOffset != range.Focus.ScalarOffset))
+        if (value is null && (!SameTextLeaf(range.Anchor, range.Focus) || range.Anchor.ScalarOffset != range.Focus.ScalarOffset || range.Anchor.InlineAffinity != range.Focus.InlineAffinity))
         {
             // The editor bases relative commands on its caret when the selection contains mixed runs.
             var caret = new TextSelection(range.Focus, range.Focus);

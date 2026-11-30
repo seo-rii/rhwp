@@ -164,8 +164,11 @@ public sealed partial class DocumentEditor
 
         internal LocalAgentArchivedTurn Capture() => new(instruction,
             string.Concat(text.Keys.Select(span => span.Content.ToString())), notice,
-            review.Edits.Select(e => new LocalAgentArchivedEdit(e.Id, e.Location, e.Before, e.After,
+            review.Edits.Select(e => new LocalAgentArchivedEdit(e.Id, e.Location,
+                LocalAgentConversationStore.ArchiveText(e.Before), LocalAgentConversationStore.ArchiveText(e.After),
                 e.Status.ToString().ToLowerInvariant(), e.Failure)).ToArray(), toolNames.Values.ToArray());
+
+        internal bool Owns(UIElement item) => ReferenceEquals(thread, item);
 
         internal void UpdateActivity()
         {

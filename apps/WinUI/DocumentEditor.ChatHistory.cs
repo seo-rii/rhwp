@@ -13,9 +13,22 @@ public sealed partial class DocumentEditor
     private string chatArchiveSession = Guid.NewGuid().ToString("N");
     private CancellationTokenSource? chatArchiveDelay;
     private bool restoringChatArchive;
+    private Task agentArchiveWrite = Task.CompletedTask;
     private string? agentWorkspaceIdentity;
 
     internal void SetAgentWorkspaceIdentity(string identity) => agentWorkspaceIdentity = identity;
+
+    private void ArchiveHiddenAgentTurn(UIElement removed)
+    {
+        if (archivedChatTurns.FirstOrDefault(t => t.Owns(removed)) is not { } turn) return;
+        restoredChatTurns.Add(turn.Capture());
+        archivedChatTurns.Remove(turn);
+        long Size(LocalAgentArchivedTurn item) => item.Instruction.Length + item.Reply.Length +
+            item.Edits.Sum(e => (long)e.Before.Length + e.After.Length + e.Location.Length);
+        long size = restoredChatTurns.Sum(Size);
+        while (restoredChatTurns.Count > 1 && (restoredChatTurns.Count > LocalAgentConversationStore.MaxTurns || size > 512 * 1024))
+        { size -= Size(restoredChatTurns[0]); restoredChatTurns.RemoveAt(0); }
+    }
 
     private string? AgentConversationKey() => saveLocation is { } location && location.DocumentId == page?.Target.DocumentId
         ? LocalAgentConversationStore.DocumentKey(location.Location.Path)
@@ -34,7 +47,8 @@ public sealed partial class DocumentEditor
             try
             {
                 await Task.Delay(750, pause.Token);
-                if (ReferenceEquals(chatArchiveDelay, pause)) await PersistAgentConversationAsync(suspend: false);
+                if (ReferenceEquals(chatArchiveDelay, pause) && agentArchiveWrite.IsCompleted)
+                    await PersistAgentConversationAsync(suspend: false);
             }
             catch (OperationCanceledException) when (pause.IsCancellationRequested) { }
             finally
@@ -65,7 +79,8 @@ public sealed partial class DocumentEditor
                 .TakeLast(LocalAgentConversationStore.MaxTurns).ToArray();
             var value = new LocalAgentConversation(1, key, chatArchiveSession, DateTimeOffset.UtcNow,
                 saveLocation?.Location.Fingerprint, chatSession.Provider, chatSession.Snapshot(chatReview), turns);
-            await agentConversations.SaveAsync(value);
+            agentArchiveWrite = agentConversations.SaveAsync(value);
+            await agentArchiveWrite;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
@@ -74,7 +89,7 @@ public sealed partial class DocumentEditor
         }
     }
 
-    internal async Task RestoreAgentConversationAsync()
+    internal async Task RestoreAgentConversationAsync(LocalAgentConversation? chosen = null)
     {
         chatArchiveDelay?.Cancel();
         if (page is not { } current) return;
@@ -94,7 +109,8 @@ public sealed partial class DocumentEditor
             ChatMessages.Children.Clear();
             chatScroll.Reset();
             if (AgentConversationKey() is not { } key) return;
-            var saved = await agentConversations.ReadLatestAsync(key);
+            var saved = chosen ?? await agentConversations.ReadLatestAsync(key);
+            if (saved is not null && saved.DocumentKey != key) return;
             if (saved is null || page?.Target != current.Target || closing) return;
             chatSession = new(saved.Provider);
             chatSession.Restore(saved.Context);
@@ -104,7 +120,20 @@ public sealed partial class DocumentEditor
                 : "이전 대화입니다. 미완료 작업은 현재 문서를 다시 확인한 뒤 새 수정안으로 제안합니다.", 12);
             AutomationProperties.SetAutomationId(hint, "LocalAgentConversationRestored");
             ChatMessages.Children.Add(hint);
-            foreach (var turn in saved.Turns) AddArchivedAgentTurn(turn);
+            if (saved.Turns.Length > 12)
+            {
+                var older = new Expander { Header = $"이전 대화 {saved.Turns.Length - 12}개 보기", HorizontalAlignment = HorizontalAlignment.Stretch };
+                older.Expanding += (_, _) =>
+                {
+                    if (older.Content is not null) return;
+                    var items = new StackPanel { Spacing = 12 };
+                    foreach (var turn in saved.Turns.SkipLast(12)) AddArchivedAgentTurn(turn, items);
+                    older.Content = items;
+                };
+                older.Collapsed += (_, _) => older.Content = null;
+                ChatMessages.Children.Add(older);
+            }
+            foreach (var turn in saved.Turns.TakeLast(12)) AddArchivedAgentTurn(turn);
             if (ChatProvider.ItemsSource is not null) ChatProvider.SelectedIndex = (int)saved.Provider;
             FollowChatEnd();
         }
@@ -120,7 +149,35 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private void AddArchivedAgentTurn(LocalAgentArchivedTurn turn)
+    private async void OnAgentConversationHistoryClicked(object sender, RoutedEventArgs args)
+    {
+        if (chatRequest is not null || AgentConversationKey() is not { } key || page is not { } current) return;
+        try
+        {
+            await PersistAgentConversationAsync(suspend: false);
+            var recent = await agentConversations.ReadRecentAsync(key);
+            if (closing || page?.Target != current.Target) return;
+            var menu = new MenuFlyout();
+            foreach (var archived in recent)
+            {
+                string topic = archived.Turns.FirstOrDefault()?.Instruction.ReplaceLineEndings(" ") ?? "대화";
+                if (topic.Length > 34) topic = topic[..(char.IsHighSurrogate(topic[33]) ? 33 : 34)] + "…";
+                var item = new MenuFlyoutItem { Text = $"{archived.Updated.ToLocalTime():MM-dd HH:mm} · {topic}" };
+                item.Click += async (_, _) =>
+                {
+                    if (chatRequest is null && page?.Target == current.Target)
+                        await RestoreAgentConversationAsync(archived);
+                };
+                menu.Items.Add(item);
+            }
+            if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "저장된 대화가 없습니다.", IsEnabled = false });
+            menu.ShowAt(ChatHistory);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        { SetChatStatus("대화 기록을 열 수 없습니다. " + error.Message); }
+    }
+
+    private void AddArchivedAgentTurn(LocalAgentArchivedTurn turn, StackPanel? destination = null)
     {
         var body = new StackPanel { Spacing = 7 };
         body.Children.Add(ChatCard(ChatText(turn.Instruction, selectable: true)));
@@ -153,6 +210,6 @@ public sealed partial class DocumentEditor
             };
             body.Children.Add(resume);
         }
-        ChatMessages.Children.Add(body);
+        (destination ?? ChatMessages).Children.Add(body);
     }
 }

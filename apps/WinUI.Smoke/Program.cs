@@ -1,6 +1,18 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--local-agent-review-worker"] or ["--local-agent-review-worker", _])
+{
+    await LocalAgentBatchSmoke.RunWorkerAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-batch-contract-only"])
+{
+    await LocalAgentBatchSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--local-agent-conversation-contract-only"])
 {
     await LocalAgentConversationSmoke.RunAsync();
