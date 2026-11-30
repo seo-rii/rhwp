@@ -213,8 +213,14 @@ public sealed partial class DocumentEditor
 
         menu.Items.Add(ContextAction("찾기", "ContextFind", OnFindClicked, true, "Ctrl+F"));
         menu.Items.Add(ContextAction("바꾸기", "ContextReplace", OnFindReplaceClicked, true, "Ctrl+H"));
-        menu.ShowAt(PageCanvas, new FlyoutShowOptions { Position = position,
-            ShowMode = pointer is null ? FlyoutShowMode.Standard : FlyoutShowMode.Transient });
+        // Standard menus take keyboard focus, so Escape and arrow navigation
+        // reach the flyout even when the right-click collapsed the text selection.
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(FocusManager.GetFocusedElement(Root.XamlRoot), PageCanvas))
+                RestorePageEditFocus();
+        };
+        menu.ShowAt(PageCanvas, new FlyoutShowOptions { Position = position, ShowMode = FlyoutShowMode.Standard });
 
         void PlaceAt(uint sheet, CaretBounds? bounds)
         {

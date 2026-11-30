@@ -4,7 +4,7 @@ param([Parameter(Mandatory)][string]$AppPath,[Parameter(Mandatory)][string]$Fixt
 $ErrorActionPreference='Stop'
 . $Helpers
 . (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot 'TableEdgePointer.ps1')
 $exe=(Resolve-Path -LiteralPath $AppPath).Path
 $temp=Join-Path ([IO.Path]::GetTempPath()) ('rhwp-cell-edge-'+[guid]::NewGuid().ToString('N')+'.hwpx')
