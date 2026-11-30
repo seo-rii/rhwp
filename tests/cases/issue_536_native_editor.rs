@@ -17,6 +17,7 @@ fn position(paragraph: u32, scalar_offset: u32) -> NativeTextPosition {
         paragraph,
         scalar_offset,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     }
 }
 
@@ -89,6 +90,7 @@ fn cell_editor(protected: bool) -> (NativeEditor, NativeTextSelection) {
             cell: 0,
             paragraph: 0,
         }],
+        inline_affinity: 0,
     };
     let mut focus = anchor.clone();
     focus.scalar_offset = 1;
@@ -273,6 +275,7 @@ fn issue_536_native_editor_rejects_writes_through_a_protected_nested_cell_ancest
                 paragraph: 0,
             },
         ],
+        inline_affinity: 0,
     };
     let selection = NativeTextSelection {
         anchor: point.clone(),

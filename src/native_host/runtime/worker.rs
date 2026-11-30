@@ -9,6 +9,7 @@ enum DocumentOwner {
 struct OwnedDocument {
     id: NativeRequestId,
     owner: DocumentOwner,
+    snapshot_origin: Option<NativeSnapshotOrigin>,
 }
 impl OwnedDocument {
     fn session(&self) -> &NativeDocumentSession {
@@ -117,6 +118,7 @@ fn execute(
             *owner = Some(OwnedDocument {
                 id,
                 owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: None,
             });
             Ok(O::Info(document(owner)?.info()))
         }
@@ -130,6 +132,7 @@ fn execute(
             *owner = Some(OwnedDocument {
                 id,
                 owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: None,
             });
             Ok(O::Info(document(owner)?.info()))
         }
@@ -139,8 +142,108 @@ fn execute(
             *owner = Some(OwnedDocument {
                 id,
                 owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: None,
             });
             Ok(O::Info(document(owner)?.info()))
+        }
+        C::OpenDocumentSnapshot { replace, snapshot } => {
+            replacement(owner, replace)?;
+            let session = snapshot.create_session()?;
+            *owner = Some(OwnedDocument {
+                id,
+                owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: Some(snapshot.origin()),
+            });
+            Ok(O::Info(document(owner)?.info()))
+        }
+        C::ExportDocumentSnapshot { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
+            {
+                return Err(invalid(
+                    "finish composition before taking a document snapshot",
+                ));
+            }
+            let origin = doc.snapshot_origin.unwrap_or(NativeSnapshotOrigin {
+                document_id: doc.id.as_u64(),
+                revision: target.revision,
+                font_generation: doc.session().font_generation(),
+            });
+            let selected = match &doc.owner {
+                DocumentOwner::Editor(editor) => Some(editor.selection().clone()),
+                _ => None,
+            };
+            let snapshot = Arc::new(NativeDocumentSnapshot::capture(
+                doc.session(),
+                origin,
+                selected,
+                doc.snapshot_origin.is_some() && doc.session().revision() != 0,
+            )?);
+            Ok(O::DocumentSnapshot {
+                target,
+                font_generation: doc.session().font_generation(),
+                snapshot,
+            })
+        }
+        C::CommitDocumentSnapshot {
+            target,
+            snapshot,
+            selection,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if snapshot.origin()
+                != (NativeSnapshotOrigin {
+                    document_id: doc.id.as_u64(),
+                    revision: target.revision,
+                    font_generation: doc.session().font_generation(),
+                })
+            {
+                return Err(invalid("the document snapshot belongs to a different document, revision or font environment"));
+            }
+            if let DocumentOwner::Editor(editor) = &mut doc.owner {
+                return editor
+                    .commit_document_snapshot(target.revision, &snapshot)
+                    .map(O::Edited);
+            }
+            let previous = owner.take().expect("validated document");
+            let DocumentOwner::Viewer(session) = previous.owner else {
+                unreachable!("validated viewer")
+            };
+            let mut editor = match NativeEditor::try_new(*session, selection) {
+                Ok(editor) => editor,
+                Err(failed) => {
+                    let (session, error) = *failed;
+                    *owner = Some(OwnedDocument {
+                        id: previous.id,
+                        owner: DocumentOwner::Viewer(Box::new(session)),
+                        snapshot_origin: previous.snapshot_origin,
+                    });
+                    return Err(error);
+                }
+            };
+            let result = editor.commit_document_snapshot(target.revision, &snapshot);
+            let restored = match result {
+                Ok(outcome) => {
+                    *owner = Some(OwnedDocument {
+                        id: previous.id,
+                        owner: DocumentOwner::Editor(Box::new(editor)),
+                        snapshot_origin: previous.snapshot_origin,
+                    });
+                    return Ok(O::Edited(outcome));
+                }
+                Err(error) => error,
+            };
+            let session = editor
+                .into_session()
+                .unwrap_or_else(|_| unreachable!("fork commit cannot begin composition"));
+            *owner = Some(OwnedDocument {
+                id: previous.id,
+                owner: DocumentOwner::Viewer(Box::new(session)),
+                snapshot_origin: previous.snapshot_origin,
+            });
+            Err(restored)
         }
         C::Info {} => Ok(O::Info(document(owner)?.info())),
         C::ExecuteCommand { target, command } => {
@@ -367,12 +470,16 @@ fn execute(
             target,
             selection,
             cell_block,
+            cells,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            let (values, editable) =
-                doc.editor()?
-                    .text_shape(target.revision, &selection, cell_block)?;
+            let (values, editable) = doc.editor()?.text_shape_for_cells(
+                target.revision,
+                &selection,
+                cell_block,
+                &cells,
+            )?;
             Ok(O::TextShape {
                 target,
                 values,
@@ -383,15 +490,17 @@ fn execute(
             target,
             selection,
             all,
+            cells,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
             Ok(O::TableCellAppearance {
                 target,
-                appearance: doc.session().table_cell_appearance(
+                appearance: doc.session().table_cell_appearance_for_cells(
                     target.revision,
                     &selection,
                     all,
+                    &cells,
                 )?,
             })
         }
@@ -406,6 +515,7 @@ fn execute(
             movement,
             extend,
             all,
+            cells,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -421,6 +531,7 @@ fn execute(
                     movement,
                     extend,
                     all,
+                    cells,
                 },
             )?;
             Ok(O::TableCellSelection {
@@ -810,6 +921,7 @@ fn execute(
                     *owner = Some(OwnedDocument {
                         id: doc.id,
                         owner: DocumentOwner::Editor(Box::new(editor)),
+                        snapshot_origin: doc.snapshot_origin,
                     });
                     Ok(O::Info(document(owner)?.info()))
                 }
@@ -818,6 +930,7 @@ fn execute(
                     *owner = Some(OwnedDocument {
                         id: doc.id,
                         owner: DocumentOwner::Viewer(Box::new(session)),
+                        snapshot_origin: doc.snapshot_origin,
                     });
                     Err(error)
                 }
@@ -897,6 +1010,31 @@ fn execute(
             let doc = document(owner)?;
             doc.check(target)?;
             doc.editor()?.redo(target.revision).map(O::Edited)
+        }
+        C::ExportRecoverySnapshot { target, format } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            if matches!(&doc.owner, DocumentOwner::Editor(editor) if editor.composition_id().is_some())
+            {
+                return Err(invalid(
+                    "finish composition before creating a recovery snapshot",
+                ));
+            }
+            let serialized = doc
+                .session()
+                .export_recovery_snapshot(target.revision, format)?;
+            if serialized.bytes().len() > MAX_DOCUMENT_BYTES {
+                return Err(NativeHostError::LimitExceeded(
+                    "runtime recovery snapshot exceeds its reserved byte limit".into(),
+                ));
+            }
+            let (bytes, content_loss) = serialized.into_parts();
+            Ok(O::RecoverySnapshot {
+                target,
+                format,
+                bytes: bytes.into_boxed_slice(),
+                content_loss,
+            })
         }
         C::PrepareSave { target, format } => {
             let doc = document(owner)?;
@@ -1063,9 +1201,11 @@ pub(super) fn worker_loop(
             Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
             Ok(
                 NativeRuntimeOutput::ExportedPdf { bytes, .. }
-                | NativeRuntimeOutput::ExportedDocumentMarkup { bytes, .. },
+                | NativeRuntimeOutput::ExportedDocumentMarkup { bytes, .. }
+                | NativeRuntimeOutput::RecoverySnapshot { bytes, .. },
             ) => bytes.len(),
             Ok(NativeRuntimeOutput::PreparedSave { prepared, .. }) => prepared.bytes.len(),
+            Ok(NativeRuntimeOutput::DocumentSnapshot { snapshot, .. }) => snapshot.retained_bytes(),
             Ok(NativeRuntimeOutput::SelectionRects { rects, .. }) => rects
                 .capacity()
                 .checked_mul(std::mem::size_of::<NativeSelectionRect>())

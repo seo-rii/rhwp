@@ -53,6 +53,7 @@ impl NativePictureObjectAddress {
             paragraph: self.paragraph,
             scalar_offset: 0,
             cell_path: self.cell_path.clone(),
+            inline_affinity: 0,
         };
         let paragraph = core.native_text_paragraph(&position).ok()?;
         let picture = match paragraph.controls.get(self.control as usize)? {
@@ -522,6 +523,7 @@ fn drawing_shape(
             paragraph: paragraph.try_into().ok()?,
             scalar_offset: 0,
             cell_path: Vec::new(),
+            inline_affinity: 0,
         },
         (Some(index), Some(para), Some(_), Some(container)) => {
             let RenderNodeType::Table(meta) = &container.node_type else {
@@ -789,6 +791,7 @@ impl NativeEditor {
                         paragraph,
                         scalar_offset,
                         cell_path: vec![],
+                        inline_affinity: 0,
                     };
                     Self::validate_selection(
                         core,
@@ -845,6 +848,7 @@ impl NativeEditor {
                         paragraph: paragraph as u32,
                         scalar_offset: 0,
                         cell_path: vec![],
+                        inline_affinity: 0,
                     }
                 }
             };
@@ -921,6 +925,7 @@ impl NativeEditor {
             paragraph: address.paragraph,
             scalar_offset: 0,
             cell_path: address.cell_path,
+            inline_affinity: 0,
         };
         let owner = core.native_editable_text_paragraph(&position)?;
         let control = address.control as usize;

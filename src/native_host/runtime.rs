@@ -30,6 +30,7 @@ use super::clipboard::{NativeClipboardPayload, MAX_CLIPBOARD_BYTES};
 use super::commands::{
     NativeCommandOutcome, NativeEditCommand, NativeImeContext, NativeSelectionFormatting,
 };
+use super::document_snapshot::{NativeDocumentSnapshot, NativeSnapshotOrigin};
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
 use super::header_footer_edit::NativeHeaderFooter;
@@ -175,6 +176,20 @@ pub enum NativeRuntimeCommand {
         replace: Option<NativeRuntimeTarget>,
         bytes: Vec<u8>,
     },
+    #[serde(skip)]
+    OpenDocumentSnapshot {
+        replace: Option<NativeRuntimeTarget>,
+        snapshot: Arc<NativeDocumentSnapshot>,
+    },
+    ExportDocumentSnapshot {
+        target: NativeRuntimeTarget,
+    },
+    #[serde(skip)]
+    CommitDocumentSnapshot {
+        target: NativeRuntimeTarget,
+        snapshot: Arc<NativeDocumentSnapshot>,
+        selection: NativeTextSelection,
+    },
     Info {},
     ExecuteCommand {
         target: NativeRuntimeTarget,
@@ -218,6 +233,8 @@ pub enum NativeRuntimeCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         cell_block: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     SelectionFormatting {
         target: NativeRuntimeTarget,
@@ -268,6 +285,8 @@ pub enum NativeRuntimeCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     TableCellSelection {
         target: NativeRuntimeTarget,
@@ -282,6 +301,8 @@ pub enum NativeRuntimeCommand {
         extend: bool,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     SystemFontFamilies {
         target: NativeRuntimeTarget,
@@ -454,6 +475,10 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         format: NativeSaveFormat,
     },
+    ExportRecoverySnapshot {
+        target: NativeRuntimeTarget,
+        format: NativeSaveFormat,
+    },
     AcknowledgeSave {
         document_id: NativeRequestId,
         token: NativeSaveToken,
@@ -599,6 +624,26 @@ impl NativeRuntimeCommand {
                 .checked_add(selection.focus.cell_path.capacity())?
                 .checked_mul(std::mem::size_of::<NativeCellPathEntry>())
         };
+        let selection_cells = match self {
+            Self::TextShape { cells, .. }
+            | Self::TableCellAppearance { cells, .. }
+            | Self::TableCellSelection { cells, .. }
+            | Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::FormatTextShape { cells, .. }
+                    | NativeEditCommand::FormatTableCells { cells, .. }
+                    | NativeEditCommand::FormatTableCellText { cells, .. }
+                    | NativeEditCommand::EditTableGrid { cells, .. },
+                ..
+            } => Some(cells),
+            _ => None,
+        };
+        if selection_cells.is_some_and(|cells| cells.len() > 16_384) {
+            return Err(NativeRuntimeError::InvalidArgument);
+        }
+        let selection_cell_bytes = selection_cells.map_or(0, |cells| {
+            cells.capacity().saturating_mul(std::mem::size_of::<u32>())
+        });
         let bytes = match self {
             Self::InsertPicture { bytes, .. } | Self::InsertPictureAt { bytes, .. } => {
                 if bytes.len() > MAX_PICTURE_BYTES {
@@ -816,7 +861,12 @@ impl NativeRuntimeCommand {
             Self::SelectionRects { selection, .. } => {
                 selection_bytes(selection).map(|input| input.max(1024 * 1024))
             }
-            Self::PrepareSave { .. } => Some(MAX_DOCUMENT_BYTES),
+            Self::PrepareSave { .. } | Self::ExportRecoverySnapshot { .. } => {
+                Some(MAX_DOCUMENT_BYTES)
+            }
+            Self::ExportDocumentSnapshot { .. } => Some(MAX_DOCUMENT_BYTES),
+            Self::OpenDocumentSnapshot { snapshot, .. }
+            | Self::CommitDocumentSnapshot { snapshot, .. } => Some(snapshot.retained_bytes()),
             Self::ImeContext { .. } | Self::ImeEditContext { .. } => Some(64 * 1024),
             Self::ApplyImeEdit { expected, edit, .. } => {
                 let replacement_bytes = match edit {
@@ -875,7 +925,9 @@ impl NativeRuntimeCommand {
             }
             _ => Some(0),
         };
-        bytes.ok_or(NativeRuntimeError::ByteCapacity)
+        bytes
+            .and_then(|bytes| bytes.checked_add(selection_cell_bytes))
+            .ok_or(NativeRuntimeError::ByteCapacity)
     }
 }
 
@@ -961,6 +1013,11 @@ impl NativeRuntimePreparedSave {
 }
 
 pub enum NativeRuntimeOutput {
+    DocumentSnapshot {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        snapshot: Arc<NativeDocumentSnapshot>,
+    },
     DocumentHistory {
         target: NativeRuntimeTarget,
         history: super::history::NativeHistoryChunk,
@@ -1114,6 +1171,12 @@ pub enum NativeRuntimeOutput {
         document_id: NativeRequestId,
         prepared: NativeRuntimePreparedSave,
     },
+    RecoverySnapshot {
+        target: NativeRuntimeTarget,
+        format: NativeSaveFormat,
+        bytes: Box<[u8]>,
+        content_loss: ContentLossReport,
+    },
     SaveStatus {
         document_id: NativeRequestId,
         status: NativeSaveStatus,
@@ -1125,6 +1188,7 @@ pub enum NativeRuntimeOutput {
 impl fmt::Debug for NativeRuntimeOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::DocumentSnapshot { .. } => "DocumentSnapshot",
             Self::Info(_) => "Info",
             Self::CommandExecuted(_) => "CommandExecuted",
             Self::PictureMoved { .. } => "PictureMoved",
@@ -1164,6 +1228,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::ExportedDocumentMarkup { .. } => "ExportedDocumentMarkup",
             Self::Frame { .. } => "Frame",
             Self::PreparedSave { .. } => "PreparedSave",
+            Self::RecoverySnapshot { .. } => "RecoverySnapshot",
             Self::SaveStatus { .. } => "SaveStatus",
             Self::Cancelled => "Cancelled",
             Self::Skipped(_) => "Skipped",

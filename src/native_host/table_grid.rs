@@ -6,7 +6,7 @@ use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelec
 use crate::document_core::StructureEdit;
 use crate::native_host::editor::{NativeEditOutcome, NativeEditor};
 use crate::native_host::table_cell_selection::{
-    cell_index, position_in_cell, resolve_table, same_table, CellRange,
+    cell_index, position_in_cell, resolve_table, same_table, SelectedCells,
 };
 use crate::native_host::table_object::can_edit_table;
 use crate::native_host::NativeHostError;
@@ -44,6 +44,7 @@ impl NativeEditor {
         selection: NativeTextSelection,
         all: bool,
         action: NativeTableGridAction,
+        cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let core = self.session().document();
         let NativeTextSelection { anchor, focus } = selection;
@@ -61,8 +62,19 @@ impl NativeEditor {
             ));
         }
         let index = cell_index(&focus)?;
-        let range = CellRange::selection(table, cell_index(&anchor)?, index, all)?;
-        let count = range.count_cells(table);
+        let selected = SelectedCells::new(table, cell_index(&anchor)?, index, all, cells)?;
+        if !selected.contains(table, index) || !selected.contains(table, cell_index(&anchor)?) {
+            return Err(invalid(
+                "cell selection endpoints lie outside the selected cells",
+            ));
+        }
+        if !selected.rectangular {
+            return Err(NativeHostError::Unsupported(
+                "table structure edits require a rectangular cell selection".into(),
+            ));
+        }
+        let count = selected.count(table);
+        let range = selected.range;
         if count == 0 {
             return Err(invalid("the selected range has no cells"));
         }

@@ -1478,6 +1478,64 @@ enum BodyEditPagination {
     Immediate,
 }
 
+/// Replace a range on the same logical axis used by caret geometry. Source
+/// control identities, field references and their raw slots move together.
+fn replace_paragraph_at_logical_boundary(
+    paragraph: &mut Paragraph,
+    from: usize,
+    to: usize,
+    text: &str,
+    active: Option<usize>,
+) -> Result<usize, HwpError> {
+    if from > to || to > logical_paragraph_length(paragraph) {
+        return Err(HwpError::RenderError(
+            "inline text range is outside the paragraph".into(),
+        ));
+    }
+    let start = logical_to_text_offset(paragraph, from).0;
+    let end = logical_to_text_offset(paragraph, to).0;
+    let affinity = from.saturating_sub(super::super::helpers::text_to_logical_offset(
+        paragraph, start,
+    ));
+    let removed: Vec<usize> = paragraph
+        .controls
+        .iter()
+        .zip(paragraph.logical_control_positions())
+        .enumerate()
+        .filter_map(|(index, (control, slot))| {
+            (control.is_logical_inline() && (from..to).contains(&slot)).then_some(index)
+        })
+        .collect();
+    let active = active.map(|index| {
+        index.saturating_sub(removed.iter().filter(|&&removed| removed < index).count())
+    });
+    for &index in removed.iter().rev() {
+        paragraph.remove_control(index);
+    }
+    let mut at_boundary: Vec<(usize, usize)> = paragraph
+        .controls
+        .iter()
+        .zip(paragraph.logical_control_positions())
+        .zip(paragraph.control_text_positions())
+        .enumerate()
+        .filter_map(|(index, ((control, logical), scalar))| {
+            (control.is_logical_inline() && scalar == start).then_some((logical, index))
+        })
+        .collect();
+    at_boundary.sort_unstable();
+    let next_control = at_boundary.get(affinity).map(|(_, index)| *index);
+    paragraph.replace_text_at_control_boundary(
+        start,
+        end - start,
+        text,
+        active,
+        affinity > 0,
+        next_control,
+    );
+    paragraph.invalidate_layout_inputs();
+    Ok(end - start)
+}
+
 impl DocumentCore {
     pub fn replace_body_text_local_native(
         &mut self,
@@ -1493,6 +1551,7 @@ impl DocumentCore {
             char_offset,
             delete_count,
             text,
+            None,
             None,
             BodyEditPagination::Deferred,
         )
@@ -1514,6 +1573,42 @@ impl DocumentCore {
             delete_count,
             text,
             None,
+            None,
+            BodyEditPagination::Immediate,
+        )
+    }
+
+    pub(crate) fn replace_native_editor_body_logical(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        from: usize,
+        to: usize,
+        text: &str,
+    ) -> Result<String, HwpError> {
+        let value = self
+            .document
+            .sections
+            .get(section)
+            .and_then(|section| section.paragraphs.get(paragraph))
+            .ok_or_else(|| {
+                HwpError::RenderError("inline text paragraph is outside the document".into())
+            })?;
+        if from > to || to > logical_paragraph_length(value) {
+            return Err(HwpError::RenderError(
+                "inline text range is outside the paragraph".into(),
+            ));
+        }
+        let scalar = logical_to_text_offset(value, from).0;
+        let count = logical_to_text_offset(value, to).0.saturating_sub(scalar);
+        self.replace_body_text_local(
+            section,
+            paragraph,
+            scalar,
+            count,
+            text,
+            None,
+            Some((from, to)),
             BodyEditPagination::Immediate,
         )
     }
@@ -1555,6 +1650,7 @@ impl DocumentCore {
             1,
             next.encode_utf8(&mut utf8),
             Some(byte..byte + previous.len_utf8()),
+            None,
             BodyEditPagination::Immediate,
         )?;
         Ok(true)
@@ -1569,6 +1665,7 @@ impl DocumentCore {
         delete_count: usize,
         text: &str,
         preedit_bytes: Option<std::ops::Range<usize>>,
+        logical_boundary: Option<(usize, usize)>,
         pagination: BodyEditPagination,
     ) -> Result<String, HwpError> {
         if section_idx >= self.document.sections.len() {
@@ -1587,8 +1684,7 @@ impl DocumentCore {
             )));
         }
         let new_chars_count = text.chars().count();
-        if delete_count > 8
-            || new_chars_count > 8
+        if (logical_boundary.is_none() && (delete_count > 8 || new_chars_count > 8))
             || text.chars().any(|ch| matches!(ch, '\r' | '\n' | '\t'))
         {
             return Err(HwpError::RenderError(
@@ -1617,7 +1713,9 @@ impl DocumentCore {
 
         let active = active_field_control(self.active_field.as_ref(), section_idx, para_idx, None);
         let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
-        let deleted_count = if let Some(bytes) = preedit_bytes {
+        let deleted_count = if let Some((from, to)) = logical_boundary {
+            replace_paragraph_at_logical_boundary(paragraph, from, to, text, active)?
+        } else if let Some(bytes) = preedit_bytes {
             paragraph.text.replace_range(bytes, text);
             paragraph.invalidate_layout_inputs();
             delete_count
@@ -1797,6 +1895,45 @@ impl DocumentCore {
         };
         let caret_utf16 = Self::caret_utf16_at(para, char_idx);
         Self::stamp_document_caret(document, section_idx as u32, para_idx as u32, caret_utf16);
+    }
+
+    pub(crate) fn set_document_caret_with_affinity(
+        document: &mut Document,
+        section: usize,
+        paragraph: usize,
+        scalar: usize,
+        affinity: u32,
+    ) -> Result<(), HwpError> {
+        let value = document
+            .sections
+            .get(section)
+            .and_then(|section| section.paragraphs.get(paragraph))
+            .ok_or_else(|| HwpError::RenderError("saved caret is outside the document".into()))?;
+        let length = value.text.chars().count();
+        let slots = value
+            .controls
+            .iter()
+            .zip(value.control_text_positions())
+            .filter(|(control, at)| control.is_logical_inline() && *at == scalar)
+            .count();
+        if scalar > length || affinity as usize > slots {
+            return Err(HwpError::RenderError(
+                "saved caret affinity is outside the paragraph".into(),
+            ));
+        }
+        if slots == 0 {
+            Self::set_document_caret_position(document, section, paragraph, scalar);
+            return Ok(());
+        }
+        let raw = Self::caret_utf16_at(value, scalar);
+        let unit = crate::model::control::CTRL_CHAR_CODE_UNITS;
+        let caret = if scalar < length || length == 0 {
+            raw.saturating_sub((slots as u32 - affinity).saturating_mul(unit))
+        } else {
+            raw.saturating_add(affinity.saturating_mul(unit))
+        };
+        Self::stamp_document_caret(document, section as u32, paragraph as u32, caret);
+        Ok(())
     }
 
     pub fn insert_text_native(
@@ -6996,6 +7133,25 @@ impl DocumentCore {
             "\"charOffset\":{}",
             offset + text.chars().count()
         )))
+    }
+
+    pub(crate) fn replace_native_editor_cell_logical(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        path: &[(usize, usize, usize)],
+        from: usize,
+        to: usize,
+        text: &str,
+    ) -> Result<String, HwpError> {
+        let active =
+            active_field_control(self.active_field.as_ref(), section, paragraph, Some(path));
+        let leaf = self.get_cell_paragraph_mut_by_path(section, paragraph, path)?;
+        let start = logical_to_text_offset(leaf, from).0;
+        replace_paragraph_at_logical_boundary(leaf, from, to, text, active)?;
+        // Reuse the same reflow, source invalidation and events as scalar cell
+        // edits after the single slot-aware replacement has been performed.
+        self.replace_text_in_cell_by_path(section, paragraph, path, start, 0, "", false)
     }
 
     /// path 기반 셀 내 범위 삭제 (중첩 표 지원). `deleteRangeInCell`(flat)의 cellPath 변형.

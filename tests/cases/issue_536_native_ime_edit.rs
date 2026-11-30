@@ -28,6 +28,7 @@ fn position(offset: u32) -> NativeTextPosition {
         paragraph: 0,
         scalar_offset: offset,
         cell_path: vec![],
+        inline_affinity: 0,
     }
 }
 

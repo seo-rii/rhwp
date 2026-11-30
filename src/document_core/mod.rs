@@ -26,6 +26,8 @@ pub mod builders;
 mod canvas_metric_requests;
 mod canvas_metrics;
 mod native_pua_fonts;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native_snapshot;
 pub use native_pua_fonts::NativePuaFontRequest;
 mod font_environment;
 mod host_font_environment;
@@ -231,6 +233,8 @@ pub struct DocumentCore {
     pub(crate) document: Document,
     /// 페이지 분할 결과
     pub(crate) pagination: Vec<PaginationResult>,
+    /// Whole-paragraph/page fit checkpoints; invalidated with derived layout.
+    pub(crate) reflow_cache: Vec<crate::renderer::typeset::reflow::Cache>,
     /// 해소된 스타일 세트
     pub(crate) styles: ResolvedStyleSet,
     native_pua_fonts: std::sync::Arc<crate::renderer::native_pua_fonts::NativePuaFonts>,
@@ -569,6 +573,7 @@ impl DocumentCore {
     }
 
     pub(crate) fn rebuild_resolved_styles(&mut self) -> bool {
+        self.reflow_cache.clear();
         let equation_frames_changed = crate::renderer::equation::declared_frame::set_generation(
             &mut self.document,
             self.hangul2024_compat,
@@ -654,6 +659,7 @@ impl DocumentCore {
         DocumentCore {
             document: Document::default(),
             pagination: Vec::new(),
+            reflow_cache: Vec::new(),
             styles: ResolvedStyleSet::default(),
             native_pua_fonts: Default::default(),
             canvas_metrics: None,

@@ -7,6 +7,7 @@ pub mod accessibility;
 pub mod agent_document;
 pub mod clipboard;
 pub mod commands;
+pub mod document_snapshot;
 pub mod editor;
 pub mod fonts;
 #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]

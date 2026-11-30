@@ -1368,6 +1368,7 @@ impl DocumentParser for HmlParser {
 }
 
 /// HML 입력에서만 제공되는 열기 메타데이터와 손실 진단.
+#[derive(Clone)]
 pub struct HmlImportMetadata {
     pub hwpml_version: Option<String>,
     pub sub_version: Option<String>,
