@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Rhwp.WinUI;
 
 internal static class ResponsivePaintSmoke
@@ -17,9 +18,14 @@ internal static class ResponsivePaintSmoke
             foreach (PageViewport viewport in new[] { full, partial })
             {
                 RasterWindow pixels = viewport.Pixels;
-                int expectedEnd = index * PageTile.Size + (viewport == full ? PageTile.Size : 412);
-                Check(pixels == new RasterWindow(index * PageTile.Size, index * PageTile.Size, expectedEnd, expectedEnd),
-                    "full and partial tiles keep exact integer pixel edges");
+                int expectedStart = Math.Max(0, index * PageTile.Size - PageTile.SamplingBorder);
+                int expectedEnd = index * PageTile.Size + (viewport == full ? PageTile.Size + PageTile.SamplingBorder : 412);
+                Check(pixels == new RasterWindow(expectedStart, expectedStart, expectedEnd, expectedEnd),
+                    "full and partial tiles preserve the integer sampling border");
+                Check(viewport.UnpaddedPixels == new RasterWindow(index * PageTile.Size, index * PageTile.Size,
+                    index * PageTile.Size + (viewport == full ? PageTile.Size : 412),
+                    index * PageTile.Size + (viewport == full ? PageTile.Size : 412)),
+                    "legacy native libraries keep the original one-tile window");
                 RenderRegion region = pixels.ToNativeRegion(scale);
                 foreach (double x in new[] { Math.BitIncrement(region.X), Math.BitDecrement(region.X) })
                 foreach (double width in new[] { Math.BitIncrement(region.Width), Math.BitDecrement(region.Width) })
@@ -41,6 +47,8 @@ internal static class ResponsivePaintSmoke
     {
         CheckPixelWindows();
         CancellationToken token = CancellationToken.None;
+        using var capabilities = JsonDocument.Parse(Rhwp.RhwpNative.SessionCapabilities());
+        bool tileSampling = capabilities.RootElement.TryGetProperty("workerTileSampling", out var enabled) && enabled.GetBoolean();
         var worker = new NativeWorkerDispatcher();
         try
         {
@@ -53,7 +61,7 @@ internal static class ResponsivePaintSmoke
                 PageFrame frame = await worker.RenderAsync(page, viewport, token);
                 var actual = new RasterWindow(frame.OriginX, frame.OriginY, frame.OriginX + frame.PixelWidth,
                     frame.OriginY + frame.PixelHeight);
-                Check(actual == viewport.Pixels && frame.Bgra.Length == frame.PixelWidth * frame.PixelHeight * 4,
+                Check(actual == (tileSampling ? viewport.Pixels : viewport.UnpaddedPixels) && frame.Bgra.Length == frame.PixelWidth * frame.PixelHeight * 4,
                     "native Skia returns every requested full or clipped fractional-DPI tile");
                 frames++;
             }
@@ -91,6 +99,7 @@ internal static class ResponsivePaintSmoke
             page = (await worker.ReadEditedPageAsync(page, cancelled.Target, token)).Page!;
             Check((await worker.RenderAsync(page, line, token)).Bgra.AsSpan().SequenceEqual(blank.Bgra),
                 "cancelled Hangul composition leaves no stale glyph");
+            await CheckPictureTilesAsync(worker, token);
             Console.WriteLine($"Rendered {frames} fractional-DPI tiles. Worker edit-to-caret-tile milliseconds: " +
                 string.Join(", ", durations.Select(time => time.ToString("F2", System.Globalization.CultureInfo.InvariantCulture))));
         }
@@ -98,6 +107,67 @@ internal static class ResponsivePaintSmoke
         {
             await worker.CloseAsync();
         }
+    }
+
+    private static async Task CheckPictureTilesAsync(NativeWorkerDispatcher worker, CancellationToken token)
+    {
+        PageInfo page = await CreatePicturePageAsync(worker, token);
+        int coloredBoundaryPixels = 0;
+        foreach (double scale in new[] { 1.1, 1.25 * 1.1, 1.6 })
+        {
+            var whole = new PageViewport(new RenderRegion(0, 0, page.Width, page.Height), scale, scale);
+            PageFrame reference = await worker.RenderAsync(page, whole, token);
+            foreach (PageTile tile in PageTile.Intersecting(whole.Region, scale))
+            {
+                PageViewport viewport = tile.Viewport(page.Width, page.Height, scale, 1);
+                PageFrame raster = await worker.RenderAsync(page, viewport, token);
+                Check(viewport.Region.Width * scale <= PageTile.Size + 0.000001,
+                    "the visible tile range stays on its original grid");
+                for (int y = 0; y < raster.PixelHeight; y++)
+                {
+                    int source = ((raster.OriginY + y) * reference.PixelWidth + raster.OriginX) * 4;
+                    ReadOnlySpan<byte> expected = reference.Bgra.AsSpan(source, raster.PixelWidth * 4);
+                    Check(expected.SequenceEqual(raster.Bgra.AsSpan(y * raster.PixelWidth * 4, raster.PixelWidth * 4)),
+                        "image tile and sampling border match the full-page pixels");
+                    int seam = (PageTile.Size - raster.OriginX) * 4;
+                    if (tile.Column == 1 && seam >= 0 && seam + 2 < expected.Length &&
+                        expected[seam + 2] > 200 && expected[seam + 1] < 100 && expected[seam] < 80)
+                        coloredBoundaryPixels++;
+                }
+            }
+        }
+        Check(coloredBoundaryPixels > 40, "the inserted color image crosses the tile sampling seam");
+    }
+
+    internal static async Task WritePictureFixtureAsync(string path)
+    {
+        var worker = new NativeWorkerDispatcher();
+        try
+        {
+            PageInfo page = await CreatePicturePageAsync(worker, CancellationToken.None);
+            var prepared = await worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, CancellationToken.None);
+            try
+            {
+                await File.WriteAllBytesAsync(path, prepared.Bytes);
+                Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new {
+                    pageWidth = page.Width, pageHeight = page.Height,
+                    imageWidthCssPixels = 120.0 * 96 / 25.4, red = 225, green = 70, blue = 35,
+                }));
+            }
+            finally { await worker.CancelSaveAsync(prepared); }
+        }
+        finally { await worker.CloseAsync(); }
+    }
+
+    private static async Task<PageInfo> CreatePicturePageAsync(NativeWorkerDispatcher worker, CancellationToken token)
+    {
+        byte[] png = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGN86KbMAANMDEgANwcAQjYBUleN11wAAAAASUVORK5CYII=");
+        PageInfo page = await worker.NewAsync(token, discardChanges: true);
+        var first = new TextPosition(0, 0, 0, []);
+        await worker.BeginEditAsync(page.Target, new(first, first), token);
+        EditResult inserted = await worker.InsertAddressedPictureAsync(page.Target, png, true, first, 120, token);
+        return (await worker.ReadEditedPageAsync(page, inserted.Target, token)).Page!;
     }
 
     private static void Check(bool condition, string scenario)

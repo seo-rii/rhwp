@@ -21,23 +21,17 @@ internal readonly record struct RasterWindow(double Left, double Top, double Rig
 internal sealed record PageViewport(RenderRegion Region, double Scale, double DeviceScale)
 {
     internal const int MaxRasterDimension = 2048;
-    internal PageTile? Tile { get; init; }
+    // Keep the visible tile's logical area independent of the sampling pixels.
+    // Neighboring opaque images overlap so XAML can filter fractional edges
+    // without exposing the paper behind two separately composited quads.
+    internal RasterWindow? TilePixels { get; init; }
+    internal RasterWindow? TileContentPixels { get; init; }
+    internal RasterWindow UnpaddedPixels => TileContentPixels ?? Pixels;
 
-    internal RasterWindow Pixels
-    {
-        get
-        {
-            double right = Math.Ceiling((Region.X + Region.Width) * Scale);
-            double bottom = Math.Ceiling((Region.Y + Region.Height) * Scale);
-            if (Tile is { } tile)
-            {
-                double left = tile.Column * (double)PageTile.Size;
-                double top = tile.Row * (double)PageTile.Size;
-                return new(left, top, Math.Min(right, left + PageTile.Size), Math.Min(bottom, top + PageTile.Size));
-            }
-            return new(Math.Floor(Region.X * Scale), Math.Floor(Region.Y * Scale), right, bottom);
-        }
-    }
+    internal RasterWindow Pixels => TilePixels ?? new(
+        Math.Floor(Region.X * Scale), Math.Floor(Region.Y * Scale),
+        Math.Ceiling((Region.X + Region.Width) * Scale),
+        Math.Ceiling((Region.Y + Region.Height) * Scale));
 
 
     public static PageViewport? Visible(PageInfo page, double offsetX, double offsetY,
@@ -71,6 +65,7 @@ internal readonly record struct PageTile(int Column, int Row)
 {
     // Match the Native tiled renderer's physical pixel grid across viewport movement.
     internal const int Size = 512;
+    internal const int SamplingBorder = 2;
 
     internal static PageTile AtCaret(PageCaret caret, double scale, double pageWidth, double pageHeight)
     {
@@ -100,7 +95,19 @@ internal readonly record struct PageTile(int Column, int Row)
         double y = Row * (double)Size / scale;
         double right = Math.Min(pageWidth, (Column + 1.0) * Size / scale);
         double bottom = Math.Min(pageHeight, (Row + 1.0) * Size / scale);
-        return new PageViewport(new RenderRegion(x, y, right - x, bottom - y), scale, scale / zoom) { Tile = this };
+        var pixels = new RasterWindow(
+            Math.Max(0, Column * (double)Size - SamplingBorder),
+            Math.Max(0, Row * (double)Size - SamplingBorder),
+            Math.Min(Math.Ceiling(pageWidth * scale), (Column + 1.0) * Size + SamplingBorder),
+            Math.Min(Math.Ceiling(pageHeight * scale), (Row + 1.0) * Size + SamplingBorder));
+        var content = new RasterWindow(Column * (double)Size, Row * (double)Size,
+            Math.Min(Math.Ceiling(pageWidth * scale), (Column + 1.0) * Size),
+            Math.Min(Math.Ceiling(pageHeight * scale), (Row + 1.0) * Size));
+        return new PageViewport(new RenderRegion(x, y, right - x, bottom - y), scale, scale / zoom)
+        {
+            TilePixels = pixels,
+            TileContentPixels = content,
+        };
     }
 
     internal static bool Overlaps(RenderRegion left, RenderRegion right) =>
