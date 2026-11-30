@@ -64,6 +64,19 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
     $report.imageTileSeams=$proof
     $dpi=[RhwpImageTilePixels]::SetThreadDpiAwarenessContext([IntPtr](-4))
     $activation=$null
+    $pixelsPassed=$false
+    $fixtureClosed=$false
+    $originalTitle=$null
+    $originalTabs=@()
+    $originalText=$null
+    function Image-SeamTabs($window) {
+        $strip=Find-RhwpId $window 'DocumentTabs'
+        if ($strip) {
+            $query=[System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty,'DocumentTab')
+            foreach ($tab in $strip.FindAll([System.Windows.Automation.TreeScope]::Descendants,$query)) { $tab }
+        }
+    }
     try {
         if ($dpi -eq [IntPtr]::Zero) { throw 'Physical image capture coordinates are unavailable.' }
         $output=& $smoke '--image-tile-seam-fixture' $fixture
@@ -71,6 +84,16 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
         $model=($output | Select-Object -Last 1) | ConvertFrom-Json
         $proof.fixtureSha256=(Get-FileHash -LiteralPath $fixture).Hash
         $proof.nativeFixture=$model
+        # The color probe has just undone its blank paragraph. Wait for that
+        # command to settle before recording the document restored by tab close.
+        $original=Wait-RhwpState $editor 'saved companion document ready before picture verification' {param($w)
+            $save=Control $w 'SaveDocument'
+            $save -and $save.Current.IsEnabled -and !$w.Current.Name.EndsWith(' * — RHWP')
+        }
+        $originalTitle=$original.Current.Name
+        $originalTabs=@(Image-SeamTabs $original | ForEach-Object { $_.Current.Name })
+        $originalText=ConvertTo-Json -Compress -InputObject @(Read-RhwpParagraphs $original)
+        if ($originalTabs.Count -eq 0) { throw 'The companion document tab is unavailable before picture verification.' }
         $activation=Start-Process -FilePath $executable -ArgumentList ('"'+$fixture+'"') -PassThru
         $window=Wait-RhwpState $editor 'synthetic picture document activated' {param($w) $w.Current.Name.Contains([IO.Path]::GetFileName($fixture))}
         $handle=[IntPtr]$window.Current.NativeWindowHandle
@@ -117,19 +140,67 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
                 if ($phase -eq 'scrolled' -and $pixels.Y -ge $previous.Y) { throw 'The picture capture did not move after physical scrolling.' }
             }
         }
-        $proof.status='passed'
+        $pixelsPassed=$true
         return $proof
     } finally {
         try {
             $editor.Refresh()
-            if (!$editor.HasExited -and $editor.MainWindowTitle.Contains([IO.Path]::GetFileName($fixture))) {
-                Send-RhwpKeys $editor @(0x11,0x57)
-                $null=Wait-RhwpState $editor 'picture verification tab closed' {param($w) !$w.Current.Name.Contains([IO.Path]::GetFileName($fixture))}
+            $name=[IO.Path]::GetFileName($fixture)
+            $cleanup=[ordered]@{status='started';command='DocumentTab CloseButton InvokePattern';fixture=$name}
+            $proof.cleanup=$cleanup
+            if (!$editor.HasExited) {
+                $window=[System.Windows.Automation.AutomationElement]::FromHandle($editor.MainWindowHandle)
+                $fixtureTabs=@(Image-SeamTabs $window | Where-Object { $_.Current.Name -eq $name -or $_.Current.Name -eq ($name+' *') })
+                if ($fixtureTabs.Count) {
+                    if ($fixtureTabs.Count -ne 1) { throw 'More than one picture fixture tab is present.' }
+                    $window=Wait-RhwpState $editor 'unmodified picture fixture tab and its enabled close command' {param($w)
+                        if ($w.Current.Name -cne ($name+' — RHWP')) { return $false }
+                        $tabs=@(Image-SeamTabs $w)
+                        if ($tabs.Count -ne $originalTabs.Count+1) { return $false }
+                        $tab=@($tabs | Where-Object { $_.Current.Name -ceq $name })
+                        if ($tab.Count -ne 1) { return $false }
+                        $button=Find-RhwpId $tab[0] 'CloseButton'
+                        $button -and $button.Current.IsEnabled -and $button.Current.ProcessId -eq $editor.Id
+                    }
+                    $tab=@(Image-SeamTabs $window | Where-Object { $_.Current.Name -ceq $name })[0]
+                    $close=Find-RhwpId $tab 'CloseButton'
+                    $cleanup.beforeTitle=$window.Current.Name
+                    $cleanup.beforeTabNames=@(Image-SeamTabs $window | ForEach-Object { $_.Current.Name })
+                    if ((Get-FileHash -LiteralPath $fixture).Hash -cne $proof.fixtureSha256) {
+                        throw 'The picture fixture changed during the display-only verification.'
+                    }
+                    # The tab close command is scoped to this clean fixture. Its
+                    # native handler settles the editor and disposes its worker.
+                    $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                    $restored=Wait-RhwpState $editor 'picture tab removed and intact companion document restored' {param($w)
+                        if ($w.Current.Name -cne $originalTitle) { return $false }
+                        $names=@(Image-SeamTabs $w | ForEach-Object { $_.Current.Name })
+                        if ($names.Count -ne $originalTabs.Count -or
+                            (ConvertTo-Json -Compress -InputObject $names) -cne
+                                (ConvertTo-Json -Compress -InputObject $originalTabs)) { return $false }
+                        (ConvertTo-Json -Compress -InputObject @(Read-RhwpParagraphs $w)) -ceq $originalText
+                    }
+                    $cleanup.afterTitle=$restored.Current.Name
+                    $cleanup.afterTabNames=@(Image-SeamTabs $restored | ForEach-Object { $_.Current.Name })
+                    $cleanup.fixtureSha256=(Get-FileHash -LiteralPath $fixture).Hash
+                    if ($cleanup.fixtureSha256 -cne $proof.fixtureSha256) { throw 'Closing the clean picture fixture modified its file.' }
+                    $cleanup.companionTextRestored=$true
+                    $cleanup.status='passed'
+                    $fixtureClosed=$true
+                } else {
+                    if ($pixelsPassed) { throw 'The verified picture tab disappeared before its close command could be checked.' }
+                    $cleanup.status='not opened'
+                    $fixtureClosed=$true
+                }
+            } else {
+                throw 'The editor exited before the picture fixture tab was closed.'
             }
+            if ($pixelsPassed) { $proof.status='passed' }
         } finally {
             if ($activation) { $activation.Dispose() }
             if ($dpi -ne [IntPtr]::Zero) { [void][RhwpImageTilePixels]::SetThreadDpiAwarenessContext($dpi) }
-            Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue
+            if ($fixtureClosed) { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+            elseif ([IO.File]::Exists($fixture)) { $proof.retainedFixture=$fixture }
         }
     }
 }
