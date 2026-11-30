@@ -561,7 +561,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal bool NeedsVisibleClosePrompt => editorInfo?.IsDirty == true || PendingWorkspaceDirty;
 
-    internal async Task<bool> CanCloseAsync()
+    internal async Task<bool> CanCloseAsync(bool keepUnopenedWorkspace = false)
     {
         if (confirmingClose || closing || picking || documentRequest is not null)
             return false;
@@ -584,6 +584,12 @@ public sealed partial class DocumentEditor : UserControl
             // Return the canceled native closing event before opening a modal
             // prompt or destroying the window in a new dispatcher turn.
             await Task.Yield();
+            if (HasPendingWorkspace)
+            {
+                if (keepUnopenedWorkspace || !PendingWorkspaceDirty) return true;
+                discardedOnClose = await ConfirmDiscardUnopenedWorkspaceAsync();
+                return discardedOnClose;
+            }
             UnsavedDecision decision = await ResolveUnsavedChangesAsync(closingWindow: true);
             if (decision == UnsavedDecision.Cancel)
                 return false;

@@ -66,12 +66,15 @@ public partial class App
         await SaveWorkspaceAsync();
     }
 
+    internal bool KeepsClosingWorkspace(MainWindow closing) => Preferences.RestoreWorkspaceOnStartup &&
+        windows.All(window => window == closing || window.IsEmptyTearOutWindow || !window.HasWorkspaceTabs);
+
     internal Task<DocumentSnapshot> LoadWorkspaceSnapshotAsync(WorkspaceSnapshot snapshot) =>
         workspaceStore?.LoadSnapshotAsync(snapshot) ?? throw new IOException("작업공간 저장소를 사용할 수 없습니다.");
 
-    internal async Task SaveWorkspaceAsync(MainWindow? closing = null, bool forShutdown = false)
+    internal async Task<bool> SaveWorkspaceAsync(MainWindow? closing = null, bool forShutdown = false)
     {
-        if (restoringWorkspace || exiting) return;
+        if (restoringWorkspace || exiting) return false;
         await workspaceWrite.WaitAsync();
         try
         {
@@ -80,29 +83,32 @@ public partial class App
             {
                 if (forShutdown && Preferences.RestoreWorkspaceOnStartup)
                     throw new IOException("다른 프로세스에서 작업공간을 사용하고 있습니다.");
-                return;
+                return false;
             }
             var live = windows.Where(window => !window.IsEmptyTearOutWindow && window.HasWorkspaceTabs).ToArray();
             if (!Preferences.RestoreWorkspaceOnStartup)
             {
                 await workspaceStore.SaveAsync(WorkspaceState.Empty);
-                return;
+                return true;
             }
             // Closing one of several windows removes it. Closing the final window
             // records its surviving documents after all save/discard decisions.
             MainWindow[] keep = closing is null || live.Length == 1 ? live : live.Where(window => window != closing).ToArray();
+            if (closing is not null && !keep.Contains(closing) && closing.HasUnopenedSnapshotToKeep) return false;
             var states = new List<WorkspaceWindow>();
             foreach (MainWindow window in keep)
                 states.Add(await window.CaptureWorkspaceAsync(workspaceStore, forShutdown || window == closing));
             Guid? active = states.Any(window => window.Id == recentWindow?.WorkspaceId)
                 ? recentWindow!.WorkspaceId : states.LastOrDefault()?.Id;
             await workspaceStore.SaveAsync(new(1, active, states.ToArray()));
+            return true;
         }
         catch (Exception error) when (!forShutdown)
         {
             // A workspace journal is supplementary to explicit file saves and the
             // independently owned recovery checkpoints; failure must not close data.
             Debug.WriteLine(error);
+            return false;
         }
         finally { workspaceWrite.Release(); }
     }

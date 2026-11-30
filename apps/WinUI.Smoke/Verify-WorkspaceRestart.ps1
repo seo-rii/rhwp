@@ -208,13 +208,49 @@ try {
     $report.stage='restart the original tab after closing the history copy'
     $app.Kill()
     if (!$app.WaitForExit(10000)) { throw 'The second probe process did not exit.' }
-    $app.Dispose(); $app=Start-RhwpProbe $exe
+    $app.Dispose(); $app=$null
+    $published=(Get-Item -LiteralPath $manifest).LastWriteTimeUtc
+    $lock=[IO.File]::Open($snapshotPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        $app=Start-RhwpProbe $exe
+        $null=Wait-RhwpState $app 'unavailable original can be retried' { param($w)
+            (Visible $w 'RetryWorkspaceRestore') -and $app.MainWindowTitle.Contains($sourceName)
+        } 45
+        $null=Wait-RhwpState $app 'a normal checkpoint retains the locked original' { param($w)
+            if ((Get-Item -LiteralPath $manifest).LastWriteTimeUtc -le $published) { return $false }
+            $saved=Active-Tab (Journal)
+            (Visible $w 'RetryWorkspaceRestore') -and $saved.Id -eq $remaining.Id -and
+                $saved.Dirty -and $saved.Snapshot.File -ceq $remaining.Snapshot.File -and
+                $saved.Snapshot.Sha256 -ceq $remaining.Snapshot.Sha256
+        } 45
+        $report.lockedSnapshotRetained=$true
+    } finally { $lock.Dispose() }
+    Set-RhwpForeground $app
+    $window=Wait-RhwpState $app 'retry original after releasing its file' { param($w) Visible $w 'RetryWorkspaceRestore' }
+    Activate-Control (Visible $window 'RetryWorkspaceRestore')
     $null=Wait-RhwpState $app 'original edit recovered from its surviving snapshot' { param($w)
         (Test-VisibleDocument $w $sourceName $marker) -and
             @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($copyMarker) }).Count -eq 0
     } 45
+    $report.sourceSnapshotReopened=$true
+    $report.stage='edit the recovered original and reopen its new checkpoint'
+    $retryMarker='7'+$marker+'3'
+    Focus-Paragraph $marker
+    Send-RhwpKeys $app @(0x23)
+    Send-RhwpDigits $app $retryMarker
+    $null=Wait-RhwpState $app 'recovered original accepts a new edit and snapshot' { param($w)
+        $saved=Active-Tab (Journal)
+        (Test-VisibleDocument $w $sourceName $retryMarker) -and $saved.Id -eq $remaining.Id -and
+            $saved.Dirty -and $saved.Snapshot.ByteLength -gt 0 -and $saved.Snapshot.Sha256 -ne $remaining.Snapshot.Sha256
+    } 45
+    $app.Kill()
+    if (!$app.WaitForExit(10000)) { throw 'The edited original probe did not exit.' }
+    $app.Dispose(); $app=Start-RhwpProbe $exe
+    $null=Wait-RhwpState $app 'edit after retry survives another restart' { param($w)
+        (Test-VisibleDocument $w $sourceName $retryMarker) -and !(Visible $w 'RetryWorkspaceRestore')
+    } 45
     if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -ne $originalHash) { throw 'The sample file changed without a save.' }
-    $report.sourceSnapshotReopened=$true; $report.sourceFilePreserved=$true; $report.status='passed'; $report.stage='complete'
+    $report.editedAfterRetry=$true; $report.sourceFilePreserved=$true; $report.status='passed'; $report.stage='complete'
 }
 catch { $report.error=$_.Exception.Message; throw }
 finally {

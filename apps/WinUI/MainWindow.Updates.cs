@@ -29,7 +29,7 @@ public sealed partial class MainWindow
                 var editor = (DocumentEditor)tab.Tag;
                 await editor.PersistAgentConversationAsync();
                 if (editor.NeedsVisibleClosePrompt) { Activate(); ShowTab(tab); }
-                if (!await editor.CanCloseAsync()) return false;
+                if (!await editor.CanCloseAsync(keepUnopenedWorkspace: app.Preferences.RestoreWorkspaceOnStartup)) return false;
             }
         }
         finally { ShowTab(original); }

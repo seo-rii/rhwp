@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Windows.Foundation;
 
 namespace Rhwp.WinUI;
@@ -19,6 +20,7 @@ public sealed partial class DocumentEditor
 
     internal bool HasPendingWorkspace => pendingWorkspaceTab is not null;
     internal bool PendingWorkspaceDirty => pendingWorkspaceTab?.Dirty == true;
+    internal bool KeepsUnopenedSnapshotOnClose => PendingWorkspaceDirty && !discardedOnClose;
     private bool discardedOnClose;
 
     internal void SetPendingWorkspace(WorkspaceTab tab)
@@ -30,7 +32,7 @@ public sealed partial class DocumentEditor
 
     internal async Task<WorkspaceTab?> CaptureWorkspaceAsync(WorkspaceStore store, bool forClose)
     {
-        if (pendingWorkspaceTab is { } pending) return pending;
+        if (pendingWorkspaceTab is { } pending) return forClose && discardedOnClose ? null : pending;
         if (!HasDocument || page is not { } current) return null;
         if (!DocumentActionsAvailable || restoringWorkspaceTab) return lastWorkspaceTab;
 
@@ -79,9 +81,28 @@ public sealed partial class DocumentEditor
         return null;
     }
 
-    internal Task RestorePendingWorkspaceAsync() => pendingWorkspaceTab is null
-        ? workspaceRestore ?? Task.CompletedTask
-        : workspaceRestore ??= RestoreWorkspaceTabAsync();
+    internal Task RestorePendingWorkspaceAsync()
+    {
+        if (workspaceRestore is { IsCompleted: false } current) return current;
+        return pendingWorkspaceTab is null ? Task.CompletedTask : workspaceRestore = RestoreWorkspaceTabAsync();
+    }
+
+    private async void OnRetryWorkspaceRestoreClicked(object sender, RoutedEventArgs args) =>
+        await RestorePendingWorkspaceAsync();
+
+    private async Task<bool> ConfirmDiscardUnopenedWorkspaceAsync()
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = "복원하지 못한 문서를 닫을까요?",
+            Content = "저장 안함을 선택하면 작업공간에 보관한 미저장 사본이 삭제됩니다.",
+            SecondaryButtonText = "저장 안함",
+            CloseButtonText = "취소",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Secondary;
+    }
 
     private async Task RestoreWorkspaceTabAsync()
     {
@@ -89,10 +110,11 @@ public sealed partial class DocumentEditor
         // Closing a sibling tab can save the workspace while this document is still opening.
         // Keep its saved record (and therefore its snapshot file) until the handoff finishes.
         restoringWorkspaceTab = true;
+        WorkspaceRestoreNotice.IsOpen = false;
+        bool opened = false;
         try
         {
             await WaitForLoadedAsync();
-            bool opened;
             if (tab.Snapshot is { } snapshot)
             {
                 DocumentSnapshot bytes = await OwnerWindow.LoadWorkspaceSnapshotAsync(snapshot);
@@ -116,12 +138,18 @@ public sealed partial class DocumentEditor
         catch (Exception error)
         {
             Debug.WriteLine(error);
-            await OpenNewDocumentAtStartupAsync();
-            StatusText.Text = "작업공간의 문서를 복원할 수 없습니다. " + error.Message;
+            if (opened)
+                StatusText.Text = "문서는 열었지만 이전 보기 설정을 복원하지 못했습니다. " + error.Message;
+            else
+            {
+                WorkspaceRestoreNotice.Message = error.Message;
+                WorkspaceRestoreNotice.IsOpen = true;
+                StatusText.Text = "작업공간에 문서의 복원 기록을 보관했습니다.";
+            }
         }
         finally
         {
-            pendingWorkspaceTab = null;
+            if (opened) pendingWorkspaceTab = null;
             restoringWorkspaceTab = false;
             UpdateTitle();
         }

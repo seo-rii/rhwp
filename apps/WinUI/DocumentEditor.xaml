@@ -597,6 +597,14 @@
                 </local:DocumentCanvas>
             </ScrollViewer>
 
+            <InfoBar x:Name="WorkspaceRestoreNotice" Margin="16" MaxWidth="560"
+                     HorizontalAlignment="Center" VerticalAlignment="Top" Severity="Warning" IsClosable="False"
+                     Title="작업공간 문서를 열 수 없습니다." AutomationProperties.AutomationId="WorkspaceRestoreNotice">
+                <InfoBar.ActionButton>
+                    <Button Content="다시 시도" Click="OnRetryWorkspaceRestoreClicked"
+                            AutomationProperties.AutomationId="RetryWorkspaceRestore" />
+                </InfoBar.ActionButton>
+            </InfoBar>
             <Border x:Name="SearchPanel" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top"
                     Margin="16,8,28,0" Padding="8" MaxWidth="440" CornerRadius="8"
                     Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
