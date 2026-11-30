@@ -473,6 +473,11 @@ fn parse_hwp_with_cfb(
         .consume(doc_info_data.len())
         .map_err(ParseError::CfbError)?;
     let (mut doc_info, doc_properties) = parse_doc_info_stream(&doc_info_data, encrypted)?;
+    // Only recover what a standard CFB identifies by its full internal path and signature.
+    // An encrypted stream, or a lenient filename-only lookup, cannot supply that evidence.
+    if !encrypted {
+        bin_data::recover_mislabeled_images(&mut doc_info, &mut cfb, compressed);
+    }
     doc_info::apply_v5024_strike_bits(&mut doc_info.char_shapes, &file_header.version);
     if let Ok(bytes) = cfb.read_stream_raw_limited(
         crate::model::native_font_program::HWP_STREAM,

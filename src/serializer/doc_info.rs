@@ -384,7 +384,14 @@ fn write_serialize_bin_data<W: std::io::Write>(
     bin_data: &BinData,
     w: &mut ByteWriter<W>,
 ) -> std::io::Result<()> {
-    w.write_u16(bin_data.attr)?;
+    // HWPX items have a modeled type even when they have no HWP5 attribute word.
+    // The tag must describe the payload below. Keep the original compression and flags.
+    let storage_kind = match bin_data.data_type {
+        BinDataType::Link => 0,
+        BinDataType::Embedding => 1,
+        BinDataType::Storage => 2,
+    };
+    w.write_u16((bin_data.attr & !0x000f) | storage_kind)?;
 
     match bin_data.data_type {
         BinDataType::Link => {
