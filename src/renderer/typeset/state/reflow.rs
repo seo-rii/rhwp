@@ -10,9 +10,15 @@ impl TypesetState {
         &mut self,
         storage: &S,
     ) -> Result<(), S::Error> {
-        let Some(trace) = self.reflow.as_ref() else { return Ok(()); };
-        if !trace.can_record() { return Ok(()); }
-        let Some((paragraph, previous)) = trace.source else { return Ok(()); };
+        let Some(trace) = self.reflow.as_ref() else {
+            return Ok(());
+        };
+        if !trace.can_record() {
+            return Ok(());
+        }
+        let Some((paragraph, previous)) = trace.source else {
+            return Ok(());
+        };
         let StateView {
             deferred_table_successor_start,
             page_band_host_line,
@@ -164,13 +170,24 @@ impl TypesetState {
         } = &*self.data;
         // A whole paragraph must start here; a table or line continuation may
         // create the same empty page but still owes source units from its host.
-        if pages.len() < 2 || pages.last().is_some_and(|p| !p.column_contents.is_empty() || !p.footnotes.is_empty()) {
+        if pages.len() < 2
+            || pages
+                .last()
+                .is_some_and(|p| !p.column_contents.is_empty() || !p.footnotes.is_empty())
+        {
             self.reflow.as_mut().unwrap().reject("openPage");
             return Ok(());
         }
-        if pages[..pages.len()-1].iter().flat_map(|p| &p.column_contents)
-            .flat_map(|c| &c.items).any(|item| item.para_index() >= paragraph) {
-            self.reflow.as_mut().unwrap().reject("paragraphContinuation");
+        if pages[..pages.len() - 1]
+            .iter()
+            .flat_map(|p| &p.column_contents)
+            .flat_map(|c| &c.items)
+            .any(|item| item.para_index() >= paragraph)
+        {
+            self.reflow
+                .as_mut()
+                .unwrap()
+                .reject("paragraphContinuation");
             return Ok(());
         }
         macro_rules! empty { ($($field:ident),* $(,)?) => { $(
@@ -338,22 +355,36 @@ impl TypesetState {
         current_zone_layout.append(&mut key, storage)?;
         // The previous physical page is still queried by stored table-entry
         // rules. Keep its source tail, column cursor and accepted item cuts.
-        let previous_page = &pages[pages.len()-2];
+        let previous_page = &pages[pages.len() - 2];
         previous_page.page_index.append(&mut key, storage)?;
         previous_page.footnotes.append(&mut key, storage)?;
-        previous_page.column_contents.len().append(&mut key, storage)?;
+        previous_page
+            .column_contents
+            .len()
+            .append(&mut key, storage)?;
         for column in &previous_page.column_contents {
             column.column_index.append(&mut key, storage)?;
             column.used_height.append(&mut key, storage)?;
             column.start_height.append(&mut key, storage)?;
             storage.push(&mut key, column.items.len() as u64)?;
-            for item in &column.items { item.append(&mut key, storage)?; }
+            for item in &column.items {
+                item.append(&mut key, storage)?;
+            }
         }
         let point = Boundary {
-            paragraph, previous, page: pages.len()-1, key,
-            previous_page_first: previous_page.column_contents.iter()
-                .flat_map(|c| &c.items).map(|item| item.para_index()).min().unwrap_or(usize::MAX),
-            profile: *profile, next_lane: *next_para_lane_probe,
+            paragraph,
+            previous,
+            page: pages.len() - 1,
+            key,
+            previous_page_first: previous_page
+                .column_contents
+                .iter()
+                .flat_map(|c| &c.items)
+                .map(|item| item.para_index())
+                .min()
+                .unwrap_or(usize::MAX),
+            profile: *profile,
+            next_lane: *next_para_lane_probe,
         };
         self.reflow.as_mut().unwrap().push(point, storage)
     }
@@ -361,16 +392,25 @@ impl TypesetState {
 
 impl TypesetState {
     pub(in crate::renderer::typeset) fn enable_reflow(&mut self, diagnostics: bool) {
-        self.reflow = Some(crate::renderer::typeset::reflow::Trace { diagnostics, ..Default::default() });
+        self.reflow = Some(crate::renderer::typeset::reflow::Trace {
+            diagnostics,
+            ..Default::default()
+        });
     }
-    pub(in crate::renderer::typeset) fn begin_reflow_paragraph(&mut self, paragraph: usize, previous: Option<usize>) {
+    pub(in crate::renderer::typeset) fn begin_reflow_paragraph(
+        &mut self,
+        paragraph: usize,
+        previous: Option<usize>,
+    ) {
         if let Some(trace) = self.reflow.as_mut() {
             trace.source = Some((paragraph, previous));
             trace.visited += 1;
         }
     }
     pub(in crate::renderer::typeset) fn matching_reflow_boundary(
-        &self, run: &crate::renderer::typeset::reflow::Run<'_>, checked: &mut usize,
+        &self,
+        run: &crate::renderer::typeset::reflow::Run<'_>,
+        checked: &mut usize,
     ) -> Option<(usize, usize)> {
         let trace = self.reflow.as_ref()?;
         let (cache, old, last_dirty) = run.previous?;
@@ -378,15 +418,23 @@ impl TypesetState {
             *checked += 1;
             // Previous-page queries must also read unchanged source. Recompute
             // one complete clean page after the edit before considering reuse.
-            if point.paragraph <= last_dirty || point.previous_page_first <= last_dirty
-                || point.page >= old.pages.len() { continue; }
+            if point.paragraph <= last_dirty
+                || point.previous_page_first <= last_dirty
+                || point.page >= old.pages.len()
+            {
+                continue;
+            }
             if cache.boundaries.iter().any(|old| old == point) {
                 return Some((point.page, point.paragraph));
             }
             #[cfg(not(target_arch = "wasm32"))]
             if trace.diagnostics && !trace.mismatch_logged.replace(true) {
-                let old = cache.boundaries.iter().find(|old| old.paragraph == point.paragraph && old.page == point.page);
-                let difference = old.and_then(|old| old.key.iter().zip(&point.key).position(|(a, b)| a != b));
+                let old = cache
+                    .boundaries
+                    .iter()
+                    .find(|old| old.paragraph == point.paragraph && old.page == point.page);
+                let difference =
+                    old.and_then(|old| old.key.iter().zip(&point.key).position(|(a, b)| a != b));
                 eprintln!("RHWP_REFLOW_MISMATCH page={} source={} cached={} profile={} lane={} words={}/{} first_word={:?} old={:?} new={:?}",
                     point.page, point.paragraph, old.is_some(), old.is_some_and(|old| old.profile == point.profile),
                     old.is_some_and(|old| old.next_lane == point.next_lane),
@@ -396,14 +444,21 @@ impl TypesetState {
         }
         None
     }
-    pub(in crate::renderer::typeset) fn take_reflow_trace(&mut self) -> Option<crate::renderer::typeset::reflow::Trace> {
+    pub(in crate::renderer::typeset) fn take_reflow_trace(
+        &mut self,
+    ) -> Option<crate::renderer::typeset::reflow::Trace> {
         self.reflow.take()
     }
 }
 
 impl Words for super::paragraph_fragment::ParagraphFragmentBounds {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { content_bottom, flow_end, last_line_spacing, stored_frame } = self;
+        let Self {
+            content_bottom,
+            flow_end,
+            last_line_spacing,
+            stored_frame,
+        } = self;
         content_bottom.append(into, storage)?;
         flow_end.append(into, storage)?;
         last_line_spacing.append(into, storage)?;
@@ -412,14 +467,23 @@ impl Words for super::paragraph_fragment::ParagraphFragmentBounds {
 }
 impl Words for crate::renderer::float_placement::StoredColumnFrame {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { source_origin_hu, column_anchor_y } = self;
+        let Self {
+            source_origin_hu,
+            column_anchor_y,
+        } = self;
         source_origin_hu.append(into, storage)?;
         column_anchor_y.append(into, storage)
     }
 }
 impl Words for super::data::DeferredTableTerminalGap {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
-        let Self { para_index, control_index, flow_end, page_index, column_index } = self;
+        let Self {
+            para_index,
+            control_index,
+            flow_end,
+            page_index,
+            column_index,
+        } = self;
         para_index.append(into, storage)?;
         control_index.append(into, storage)?;
         flow_end.append(into, storage)?;
