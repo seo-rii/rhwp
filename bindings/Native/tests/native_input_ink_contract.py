@@ -209,7 +209,14 @@ def compare_reflow(args):
                       for row in re.findall(r"RHWP_REFLOW sec=(\d+) visited=(\d+) reused_pages=(\d+) source_para=(\d+)",
                                             completed.stderr)]
             assert traces, f"{mode}: the source loop did not report its actual work"
-            records[mode] = {"result": json.loads(output.read_text(encoding="utf-8")), "traces": traces}
+            records[mode] = {"result": json.loads(output.read_text(encoding="utf-8")), "traces": traces,
+                             "diagnostics": [line for line in completed.stderr.splitlines()
+                                             if line.startswith("RHWP_REFLOW")]}
+    # Preserve the original replays even if a strict display/work assertion below
+    # fails. A failed comparison must not erase the evidence needed to diagnose it.
+    if args.output:
+        args.output.write_text(json.dumps({"passed": False, **records}, indent=2, ensure_ascii=False) + "\n",
+                               encoding="utf-8")
     def display(result):
         return {"fixture": result["fixtureSha256"], "pages": result["pageCount"],
                 "samples": [{key: sample[key] for key in ("key", "caret", "frame")}
@@ -223,7 +230,7 @@ def compare_reflow(args):
     full_work = sum(row["visited"] for row in full)
     converged_work = sum(row["visited"] for row in converged)
     assert converged_work < full_work, "Convergence did not reduce actual visited source paragraphs"
-    return {"displayIdentical": True, "fullVisited": full_work, "convergedVisited": converged_work,
+    return {"passed": True, "displayIdentical": True, "fullVisited": full_work, "convergedVisited": converged_work,
             "reusedPages": sum(row["reusedPages"] for row in converged), **records}
 
 
