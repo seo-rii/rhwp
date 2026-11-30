@@ -1,5 +1,10 @@
-//! A retained PDF rule inside a nested table coexists with independent parent-cell paint.
-//! The source HWPX retains the imported native-pen-blue.pdf crops used by native_nested_border_contract.py.
+//! 관계형 검사. 안쪽 표 편집·저장·실행 취소 전후에 바깥 셀의 그림과 옆 셀의 소유·내용을 대조한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:02:41+09:00 (8ec3c468e634de75fac1f4fb689085f0d402fe14).
+//! `bindings/Native/tests/fixtures/nested-cell-retained-rule.hwpx`의 안쪽 그림을 바깥 셀에도 배치한다.
+//! 서로 떨어진 경우 안쪽 표의 행만 줄고 HWP·HWPX 재열기 후에도 지정한 그림의 HWPUNIT 위치가 유지된다.
+//! 겹친 경우 문서·선택·이력의 원자적 보존을 검사한다. 별도 실물 PDF 선과의 대조는
+//! `bindings/Native/tests/native_nested_border_contract.py`에 있다. 이 검사는 모델 소유권과 저장값을
+//! 비교하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
 use rhwp::document_core::native_interaction::{
     NativeCellPathEntry, NativeTextPosition, NativeTextSelection,

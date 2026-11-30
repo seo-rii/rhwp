@@ -1,4 +1,9 @@
-//! The native Skia catalog and replay harness use the same font bytes, selected collection face and axis code.
+//! 관계형 검사. 서로 다른 워커가 같은 글꼴 데이터를 공유하는지와 다시 연 서체의 윤곽·축 값을 비교한다.
+//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:49:24+09:00 (f51ebb85ba58dcc5f0f7cfb6b46b7eb0cbefdaf9).
+//! `tests/fixtures/fonts`의 버전별 글꼴과 TTC의 서로 다른 면에서 Skia로 추출한 테이블을 비교하고
+//! `ttfs/redistributable/happiness-sans/HappinessSansVF.ttf`의 wght·opsz 값을 바꿔 재개방한다.
+//! 입력 글꼴 및 실제 Skia의 글꼴 테이블·축 좌표가 기준이다. 참조를 해제한 뒤 약한 참조의 만료도 확인한다.
+//! 글꼴 프로그램과 메모리 소유권을 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 #![cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
 
 use skia_safe::{
