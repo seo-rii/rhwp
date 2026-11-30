@@ -65,6 +65,12 @@ if (args is ["--document-recovery-contract-only"])
     return;
 }
 
+if (args is ["--shortcut-settings-contract-only"])
+{
+    EditorShortcutSmoke.Run();
+    return;
+}
+
 if (args is ["--workspace-contract-only"])
 {
     await WorkspaceSmoke.RunAsync();

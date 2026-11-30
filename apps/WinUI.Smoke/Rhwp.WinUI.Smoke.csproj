@@ -14,6 +14,7 @@
     <Compile Include="../WinUI/FileActivation.cs" Link="FileActivation.cs" />
     <Compile Include="../WinUI/EditorLaunchRequest.cs" Link="EditorLaunchRequest.cs" />
     <Compile Include="../WinUI/DocumentWorkProgress.cs" Link="DocumentWorkProgress.cs" />
+    <Compile Include="../WinUI/EditorShortcuts.cs" Link="EditorShortcuts.cs" />
     <Compile Include="../WinUI/EditorPreferences.cs" Link="EditorPreferences.cs" />
     <Compile Include="../WinUI/LocalAgentReview.cs" Link="LocalAgentReview.cs" />
     <Compile Include="../WinUI/LocalAgentTranscript.cs" Link="LocalAgentTranscript.cs" />
