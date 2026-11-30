@@ -91,10 +91,16 @@ function Run-TrialProcess([string]$mode,$sid,$credential,$capture) {
         $process=Start-Process @params
     }
     try {
+        # Retain the Windows handle while the credential-launched process is alive.
+        # Process.ExitCode can stay unset when Start-Process initially returned only its ID.
+        $processHandle=$process.Handle
+        if ($processHandle -eq [IntPtr]::Zero) {throw 'Could not retain the probe process handle.'}
+        $attempt.processId=$process.Id
         if (!$process.WaitForExit(240000)) {
             $process.Kill();$null=$process.WaitForExit(10000);throw "$mode child timed out."
         }
-        $attempt.exitCode=$process.ExitCode
+        $attempt.exitCode=[StandardPreviewToken]::CompletedProcessExitCode($processHandle)
+        $attempt.exitCodeSource='GetExitCodeProcess on the retained child handle'
     } finally {$process.Dispose()}
     $token=Join-Path $output 'token.json';$source=Join-Path $output 'original.json'
     if (Test-Path -LiteralPath $token) {$attempt.token=Get-Content -Raw -Encoding UTF8 -LiteralPath $token | ConvertFrom-Json}

@@ -22,6 +22,8 @@ public static class StandardPreviewToken
     [StructLayout(LayoutKind.Sequential)] struct Child { public IntPtr Process, Thread; public uint ProcessId, ThreadId; }
     [DllImport("kernel32",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint milliseconds);
+    [DllImport("kernel32",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint exitCode);
     [DllImport("advapi32",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,int access,out IntPtr token);
     [DllImport("advapi32",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr buffer,int length,out int needed);
     [DllImport("advapi32",SetLastError=true)] static extern bool IsTokenRestricted(IntPtr token);
@@ -75,6 +77,16 @@ public static class StandardPreviewToken
                     HasRestrictions=Info(token,21,p=>Marshal.ReadByte(p)!=0),IsTokenRestricted=IsTokenRestricted(token) };
             } finally {CloseHandle(token);}
         }
+    }
+    public static int CompletedProcessExitCode(IntPtr process) {
+        if(process==IntPtr.Zero || process==new IntPtr(-1))
+            throw new ArgumentException("The child process handle is invalid.", "process");
+        uint wait=WaitForSingleObject(process,0);
+        if(wait==0xffffffff)throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(wait!=0)throw new InvalidOperationException("The child process is still running.");
+        uint exitCode;
+        Ok(GetExitCodeProcess(process,out exitCode));
+        return unchecked((int)exitCode);
     }
     public static Facts WindowFacts(IntPtr window) {
         uint pid;if(GetWindowThreadProcessId(window,out pid)==0)throw new InvalidDataException("Window has no owner.");
