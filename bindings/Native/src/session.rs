@@ -1123,6 +1123,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["addressedTableEdits"] = true.into();
         capabilities["insertTableAtCell"] = true.into();
         capabilities["deleteTableAndPictureObjects"] = true.into();
+        capabilities["nestedTableObjectDeletion"] = true.into();
         capabilities["maxDocumentMarkupBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
         capabilities["documentDocxExport"] = true.into();

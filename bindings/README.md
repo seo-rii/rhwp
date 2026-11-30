@@ -352,6 +352,11 @@ worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으�
 확인할 수 있다. 가져온 문서의 테두리가 별도 벡터 개체로 저장된 중첩 표는 원본을 보존할 수 있는
 경우에만 구조를 변경한다. 새 기능은 세션의 capability 응답에서 각각 확인한다.
 
+`nestedTableObjectDeletion`은 전체 셀 경로로 지정한 표를 한 번의 undo로 삭제한다.
+`agentInspect`의 `{kind:"tableObjectDeletion",position}` 조회는 편집 세션이나 선택을 변경하지 않고
+삭제 가능한 대상에 `data: {canDelete:true}`를 반환한다. 상위 셀이 보호되었거나 삭제될 표 안에
+잠긴 표 또는 보호 셀이 있으면 조회와 `deleteTableObject` 모두 `unsupported`를 반환한다.
+
 `agentParagraphStyles` 기능이 있는 worker에서는 `{op:"agentInspect",target,query:{kind:"paragraphStyles",position}}`으로
 편집 세션을 열기 전이나 다른 문단을 선택한 상태에서도 해당 주소의 스타일을 읽을 수 있다.
 성공 응답의 `kind`는 `agentInspection`이며 `data`에 `currentStyleId`와 `styles`가 있다.

@@ -240,14 +240,15 @@ def cell_insertion(library):
             assert tuple(int(size.get(axis)) for axis in ("width", "height")) == dimensions
             assert package.read(asset) == image
 
-    def protect_outer_cell(hwpx):
+    def protect(hwpx, element="tc", index=0):
         result = BytesIO()
         with ZipFile(BytesIO(hwpx)) as source, ZipFile(result, "w") as document:
             for entry in source.infolist():
                 contents = source.read(entry)
                 if entry.filename == "Contents/section0.xml":
                     section = minidom.parseString(contents)
-                    section.getElementsByTagNameNS("*", "tc")[0].setAttribute("protect", "1")
+                    node = section.getElementsByTagNameNS("*", element)[index]
+                    node.setAttribute("lock" if element == "tbl" else "protect", "1")
                     contents = section.toxml(encoding="utf-8")
                 document.writestr(entry, contents)
         return result.getvalue()
@@ -516,8 +517,35 @@ def cell_insertion(library):
                 advance(accepted("redo"))
                 advance(accepted("undo"))
 
+            if nested and capabilities.get("nestedTableObjectDeletion"):
+                # XML document order: outer left cell, inner cell, outer right cell.
+                for element, index, can_remove_inner in (("tc", 1, False), ("tbl", 1, False), ("tc", 2, True)):
+                    opened = worker.wait(worker.open_bytes(protect(saved, element, index), replace=target))
+                    assert opened["ok"], opened
+                    target = {key: opened["info"][key] for key in ("documentId", "revision")}
+                    inspect = {"kind": "tableObjectDeletion", "position": right}
+                    denied = call("agentInspect", query=inspect)
+                    assert denied["code"] == "unsupported", denied
+                    inner_check = call("agentInspect", query={**inspect, "position": inner})
+                    if can_remove_inner:
+                        assert inner_check["data"] == {"canDelete": True}, inner_check
+                    else:
+                        assert inner_check["code"] == "unsupported", inner_check
+                    clean = accepted("info")["info"]
+                    assert clean["revision"] == target["revision"] and not clean["canUndo"] and not clean["isDirty"]
+                    accepted("beginEdit", selection=caret(0))
+                    denied = call("executeCommand", command={"command": "deleteTableObject", "position": right})
+                    assert denied["code"] == "unsupported", denied
+                    assert accepted("info")["info"]["revision"] == clean["revision"]
+                    assert not accepted("info")["info"]["canUndo"]
+                    inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image, (900, 450))
+                    if can_remove_inner:
+                        advance(accepted("executeCommand", command={"command": "deleteTableObject", "position": inner}))
+                        assert advance(accepted("undo")) == caret(0)
+                        inspect_cell_contents(save(worker, target, "hwpx"), nested, prefix, tail, image, (900, 450))
+
             if nested:
-                opened = worker.wait(worker.open_bytes(protect_outer_cell(saved), replace=target))
+                opened = worker.wait(worker.open_bytes(protect(saved), replace=target))
                 assert opened["ok"], opened
                 target = {key: opened["info"][key] for key in ("documentId", "revision")}
                 accepted("beginEdit", selection=after)
