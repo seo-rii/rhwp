@@ -178,9 +178,9 @@ internal sealed partial class NativeWorkerDispatcher
             object? characters = null;
             if (properties.GetProperty("command").GetString() == "formatCharacters")
                 characters = attributes;
-            command = new { command = "formatTableCellText", selection = cells.Selection, all = cells.All, characters,
+            command = WithCellIndices(new { command = "formatTableCellText", selection = cells.Selection, all = cells.All, characters,
                 alignment = attributes.TryGetValue("alignment", out var align) ? (JsonElement?)align : null,
-                styleId = attributes.TryGetValue("styleId", out var id) ? (JsonElement?)id : null };
+                styleId = attributes.TryGetValue("styleId", out var id) ? (JsonElement?)id : null }, cells.Cells);
         }
         return Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected, command, token)), cancellation);
     }
