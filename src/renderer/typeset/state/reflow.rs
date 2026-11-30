@@ -164,62 +164,83 @@ impl TypesetState {
         } = &*self.data;
         // A whole paragraph must start here; a table or line continuation may
         // create the same empty page but still owes source units from its host.
-        if pages.len() < 2 || pages.last().is_some_and(|p| !p.column_contents.is_empty() || !p.footnotes.is_empty())
-            || pages[..pages.len()-1].iter().flat_map(|p| &p.column_contents)
-                .flat_map(|c| &c.items).any(|item| item.para_index() >= paragraph)
-            || !behind_pending_absorbs.is_empty()
-            || !cascaded_pile_pictures.is_empty()
-            || !computed_paragraphs.is_empty()
-            || !current_column_overlay_continuations.is_empty()
-            || !current_column_overlay_cuts.is_empty()
-            || !current_column_wrap_anchors.is_empty()
-            || !current_column_wrap_around_paras.is_empty()
-            || !current_items.is_empty()
-            || !current_ladder_band_tables.is_empty()
-            || !deferred_body_footnotes.is_empty()
-            || !deferred_column_shapes.is_empty()
-            || !deferred_next_column_stored_frames.is_empty()
-            || !deferred_next_page_square_pictures.is_empty()
-            || !deferred_next_page_stored_frames.is_empty()
-            || !deferred_source_frame_body_pages.is_empty()
-            || !deferred_table_controls.is_empty()
-            || !endnote_measured_tables.is_empty()
-            || !endnote_para_sources.is_empty()
-            || !endnote_paragraphs.is_empty()
-            || !endnotes.is_empty()
-            || !float_pushed_line_spacings.is_empty()
-            || !footnote_frames.is_empty()
-            || !host_compositions.is_empty()
-            || !inline_flow_plans.is_empty()
-            || !inline_placements.is_empty()
-            || !own_line_notes.is_empty()
-            || !page_anchored_bands.is_empty()
-            || !page_band_flow_starts.is_empty()
-            || !page_start_pile_pictures.is_empty()
-            || !page_start_square_pictures.is_empty()
-            || !page_start_stored_frames.is_empty()
-            || !paragraph_float_placements.is_empty()
-            || !paragraph_fragment_content_bottoms.is_empty()
-            || !paragraph_origins.is_empty()
-            || !pending_overlay_continuations.is_empty()
-            || !pending_paragraph_origins.is_empty()
-            || !reissued_endnote_rows.is_empty()
-            || !side_wrap_exclusions.is_empty()
-            || !stored_column_top_spacings.is_empty()
-            || !stored_paragraph_flow_ends.is_empty()
-            || !unstored_square_boxes.is_empty()
-            || !unwitnessed_side_wraps.is_empty()
-            || !visible_float_exclusions.is_empty()
-            || !wrap_synth_rects.is_empty()
-            || endnote_para_base.is_some()
-            || note_refold.is_some()
-            || pending_table_terminal_gap.is_some()
-            || saved_empty_run.is_some()
-            || stored_paragraph_boundary_carry.is_some()
-        { return Ok(()); }
+        if pages.len() < 2 || pages.last().is_some_and(|p| !p.column_contents.is_empty() || !p.footnotes.is_empty()) {
+            self.reflow.as_mut().unwrap().reject("openPage");
+            return Ok(());
+        }
+        if pages[..pages.len()-1].iter().flat_map(|p| &p.column_contents)
+            .flat_map(|c| &c.items).any(|item| item.para_index() >= paragraph) {
+            self.reflow.as_mut().unwrap().reject("paragraphContinuation");
+            return Ok(());
+        }
+        macro_rules! empty { ($($field:ident),* $(,)?) => { $(
+            if !$field.is_empty() {
+                self.reflow.as_mut().unwrap().reject(stringify!($field));
+                return Ok(());
+            }
+        )* }; }
+        macro_rules! absent { ($($field:ident),* $(,)?) => { $(
+            if $field.is_some() {
+                self.reflow.as_mut().unwrap().reject(stringify!($field));
+                return Ok(());
+            }
+        )* }; }
+        empty!(
+            behind_pending_absorbs,
+            cascaded_pile_pictures,
+            computed_paragraphs,
+            current_column_overlay_continuations,
+            current_column_overlay_cuts,
+            current_column_wrap_anchors,
+            current_column_wrap_around_paras,
+            current_items,
+            current_ladder_band_tables,
+            deferred_body_footnotes,
+            deferred_column_shapes,
+            deferred_next_column_stored_frames,
+            deferred_next_page_square_pictures,
+            deferred_next_page_stored_frames,
+            deferred_table_controls,
+            endnote_measured_tables,
+            endnote_para_sources,
+            endnote_paragraphs,
+            endnotes,
+            float_pushed_line_spacings,
+            footnote_frames,
+            host_compositions,
+            inline_flow_plans,
+            inline_placements,
+            own_line_notes,
+            page_anchored_bands,
+            page_band_flow_starts,
+            page_start_pile_pictures,
+            page_start_square_pictures,
+            page_start_stored_frames,
+            paragraph_float_placements,
+            paragraph_origins,
+            pending_overlay_continuations,
+            pending_paragraph_origins,
+            reissued_endnote_rows,
+            side_wrap_exclusions,
+            stored_column_top_spacings,
+            stored_paragraph_flow_ends,
+            unwitnessed_side_wraps,
+            visible_float_exclusions,
+            wrap_synth_rects,
+        );
+        absent!(endnote_para_base, note_refold, saved_empty_run);
         let mut key = storage.vec(128)?;
         // IEEE bits are retained, including signed zero. No hash or coordinate
         // tolerance can turn different fit/placement states into convergence.
+        // Past host fragments and source-frame destinations live for the whole
+        // section, even after their table/float has finished. Compare their exact
+        // addresses and accepted geometry; emptiness would disable every later
+        // page of an ordinary document whose cover contains a table.
+        paragraph_fragment_content_bottoms.append(&mut key, storage)?;
+        deferred_source_frame_body_pages.append(&mut key, storage)?;
+        unstored_square_boxes.append(&mut key, storage)?;
+        stored_paragraph_boundary_carry.append(&mut key, storage)?;
+        pending_table_terminal_gap.append(&mut key, storage)?;
         deferred_table_successor_start.append(&mut key, storage)?;
         page_band_host_line.append(&mut key, storage)?;
         current_height.append(&mut key, storage)?;
@@ -339,8 +360,8 @@ impl TypesetState {
 }
 
 impl TypesetState {
-    pub(in crate::renderer::typeset) fn enable_reflow(&mut self) {
-        self.reflow = Some(Default::default());
+    pub(in crate::renderer::typeset) fn enable_reflow(&mut self, diagnostics: bool) {
+        self.reflow = Some(crate::renderer::typeset::reflow::Trace { diagnostics, ..Default::default() });
     }
     pub(in crate::renderer::typeset) fn begin_reflow_paragraph(&mut self, paragraph: usize, previous: Option<usize>) {
         if let Some(trace) = self.reflow.as_mut() {
@@ -362,10 +383,47 @@ impl TypesetState {
             if cache.boundaries.iter().any(|old| old == point) {
                 return Some((point.page, point.paragraph));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if trace.diagnostics && !trace.mismatch_logged.replace(true) {
+                let old = cache.boundaries.iter().find(|old| old.paragraph == point.paragraph && old.page == point.page);
+                let difference = old.and_then(|old| old.key.iter().zip(&point.key).position(|(a, b)| a != b));
+                eprintln!("RHWP_REFLOW_MISMATCH page={} source={} cached={} profile={} lane={} words={}/{} first_word={:?} old={:?} new={:?}",
+                    point.page, point.paragraph, old.is_some(), old.is_some_and(|old| old.profile == point.profile),
+                    old.is_some_and(|old| old.next_lane == point.next_lane),
+                    old.map_or(0, |old| old.key.len()), point.key.len(), difference,
+                    difference.and_then(|i| old.and_then(|old| old.key.get(i))), difference.and_then(|i| point.key.get(i)));
+            }
         }
         None
     }
     pub(in crate::renderer::typeset) fn take_reflow_trace(&mut self) -> Option<crate::renderer::typeset::reflow::Trace> {
         self.reflow.take()
+    }
+}
+
+impl Words for super::paragraph_fragment::ParagraphFragmentBounds {
+    fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
+        let Self { content_bottom, flow_end, last_line_spacing, stored_frame } = self;
+        content_bottom.append(into, storage)?;
+        flow_end.append(into, storage)?;
+        last_line_spacing.append(into, storage)?;
+        stored_frame.append(into, storage)
+    }
+}
+impl Words for crate::renderer::float_placement::StoredColumnFrame {
+    fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
+        let Self { source_origin_hu, column_anchor_y } = self;
+        source_origin_hu.append(into, storage)?;
+        column_anchor_y.append(into, storage)
+    }
+}
+impl Words for super::data::DeferredTableTerminalGap {
+    fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {
+        let Self { para_index, control_index, flow_end, page_index, column_index } = self;
+        para_index.append(into, storage)?;
+        control_index.append(into, storage)?;
+        flow_end.append(into, storage)?;
+        page_index.append(into, storage)?;
+        column_index.append(into, storage)
     }
 }

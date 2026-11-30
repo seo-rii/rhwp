@@ -172,7 +172,7 @@ impl TypesetEngine {
                         || cache.uniform_ladder != run.output.uniform_ladder
                         || cache.float_evidence != run.output.float_evidence)
             { run.previous = None; }
-            st.enable_reflow();
+            st.enable_reflow(issue2424_ts_enabled);
         }
         let mut checked_reflow = 0;
         let mut placed_through = None;
@@ -636,8 +636,8 @@ impl TypesetEngine {
             if let Some(trace) = st.take_reflow_trace() {
                 #[cfg(not(target_arch = "wasm32"))]
                 if issue2424_ts_enabled {
-                    eprintln!("RHWP_REFLOW sec={} visited={} reused_pages=0 source_para={} checkpoints={}",
-                        section_index, trace.visited, paragraphs.len(), trace.boundaries.len());
+                    eprintln!("RHWP_REFLOW sec={} visited={} reused_pages=0 source_para={} checkpoints={} rejections={:?}",
+                        section_index, trace.visited, paragraphs.len(), trace.boundaries.len(), trace.rejections);
                 }
                 run.output.boundaries = trace.boundaries;
             }

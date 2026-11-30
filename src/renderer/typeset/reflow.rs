@@ -60,11 +60,17 @@ pub(super) struct Trace {
     pub source: Option<(usize, Option<usize>)>,
     pub boundaries: Vec<Boundary>,
     pub visited: usize,
-    bytes: usize,
-    full: bool,
+    pub bytes: usize,
+    pub full: bool,
+    pub diagnostics: bool,
+    pub rejections: std::collections::BTreeMap<&'static str, usize>,
+    pub mismatch_logged: std::cell::Cell<bool>,
 }
 impl Trace {
     pub fn can_record(&self) -> bool { !self.full }
+    pub fn reject(&mut self, field: &'static str) {
+        if self.diagnostics { *self.rejections.entry(field).or_default() += 1; }
+    }
     pub fn push<S: Storage>(&mut self, point: Boundary, storage: &S) -> Result<(), S::Error> {
         let bytes = point.key.capacity().saturating_mul(8) + std::mem::size_of::<Boundary>();
         if self.bytes.saturating_add(bytes) <= MAX_CACHE_BYTES {
@@ -144,6 +150,7 @@ macro_rules! tuple_words { ($($ty:ident:$index:tt),+) => {
 tuple_words!(A:0,B:1);
 tuple_words!(A:0,B:1,C:2);
 tuple_words!(A:0,B:1,C:2,D:3);
+tuple_words!(A:0,B:1,C:2,D:3,E:4,F:5,G:6);
 
 impl Words for LayoutRect {
     fn append<S: Storage>(&self, into: &mut Vec<u64>, storage: &S) -> Result<(), S::Error> {

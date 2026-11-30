@@ -6001,6 +6001,13 @@ impl DocumentCore {
                         && force_breaks.get(idx).is_none_or(|breaks| breaks.is_empty())
                         && std::env::var("RHWP_REFLOW_CONVERGENCE").map_or(true, |value| value != "0")
                 }).map(|last| (old_cache, &self.pagination[idx], last));
+                #[cfg(not(target_arch = "wasm32"))]
+                if issue2424_profile_enabled {
+                    eprintln!("RHWP_REFLOW_GATE sec={} previous={} normalized={} stable={} dirty={:?} old_paras={} new_paras={} epoch={} parameters={} checkpoints={}",
+                        idx, previous.is_some(), norm.is_some(), stable_text_edit, last_dirty,
+                        old_cache.paragraphs, para_src.len(), old_cache.epoch == self.render_normalization.document_epoch,
+                        parameters.as_ref().is_some_and(|p| *p == old_cache.section_parameters), old_cache.boundaries.len());
+                }
                 let result = typesetter.typeset_section_with_reflow_with_storage(
                     para_src,
                     composed,
