@@ -1628,13 +1628,16 @@ impl WebCanvasRenderer {
         if (scale_y - 1.0).abs() > 0.01 {
             let _ = self.ctx.scale(1.0, scale_y);
         }
-        super::equation::canvas_render::render_equation_canvas(
+        super::equation::canvas_render::render_equation_with_fonts(
             &self.ctx,
             &eq.layout_box,
             0.0,
             0.0,
             &eq.color_str,
             eq.font_size,
+            self.legacy_font_outlines
+                .as_ref()
+                .map(|fonts| &fonts.pua_coverage),
         );
         self.ctx.restore();
     }
