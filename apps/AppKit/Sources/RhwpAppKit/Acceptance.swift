@@ -67,6 +67,9 @@ private func require(_ value: Bool, _ reason: String) throws {
         }
         let painted = try await form.raster(page: 0, x: 0, y: 0, width: width, height: height, scale: 1.25)
         try require(painted.width > 0 && painted.height > 0 && painted.pixels.contains { $0 < 128 }, "native Skia form pixels")
+        let sampling = try await form.raster(page: 0, x: 0.25 / 1.25, y: 0.25 / 1.25,
+            width: 513.5 / 1.25, height: 513.5 / 1.25, scale: 1.25, displayTile: true)
+        try require(sampling.width == 514 && sampling.height == 514, "fractional Retina tile sampling")
         try require(blank.ime?.text == "가😀한", "separate document workers")
         if blank.clipboardFragmentLimit > 0 {
             try await blank.edit("executeCommand", ["command": ["command": "selectAll"]])

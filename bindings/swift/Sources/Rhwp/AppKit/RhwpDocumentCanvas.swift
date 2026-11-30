@@ -198,8 +198,20 @@ import AppKit
                 }) else { return }
                 let source = sourceRegion(key)
                 do {
-                    let frame = try await session.raster(page: key.page, x: source.minX, y: source.minY,
-                        width: source.width, height: source.height, scale: key.scale)
+                    var request = source
+                    if session.tileSamplingBorder > 0, let pageSize = sizes[key.page] {
+                        let margin = CGFloat(session.tileSamplingBorder)
+                        let minX = max(0, CGFloat(key.column * 512) - margin)
+                        let minY = max(0, CGFloat(key.row * 512) - margin)
+                        let maxX = min(ceil(pageSize.width * key.scale), CGFloat((key.column + 1) * 512) + margin)
+                        let maxY = min(ceil(pageSize.height * key.scale), CGFloat((key.row + 1) * 512) + margin)
+                        // Enclosing integers stay exact even after JSON decimal conversion.
+                        // Crop the two guard pixels while drawing so adjacent tiles share samples.
+                        request = CGRect(x: (minX + 0.25) / key.scale, y: (minY + 0.25) / key.scale,
+                                         width: (maxX - minX - 0.5) / key.scale, height: (maxY - minY - 0.5) / key.scale)
+                    }
+                    let frame = try await session.raster(page: key.page, x: request.minX, y: request.minY,
+                        width: request.width, height: request.height, scale: key.scale, displayTile: true)
                     guard !invalidated, current.revision == session.state?.revision, frame.revision == current.revision,
                           key.scale == deviceScale else { continue }
                     guard let provider = CGDataProvider(data: frame.pixels as CFData),

@@ -381,12 +381,14 @@ public final class NativeDocumentSession {
         }
     }
 
+    var tileSamplingBorder: Int { samplingBorder }
+
     public func raster(page: Int, x: Double, y: Double, width: Double, height: Double,
-                       scale: Double) async throws -> NativeRasterFrame {
+                       scale: Double, displayTile: Bool = false) async throws -> NativeRasterFrame {
         guard let before = state else { throw RhwpNativeHostError.invalidResponse }
         var arguments: [String: Any] = ["page": page, "fontGeneration": before.fontGeneration,
             "region": ["x": x, "y": y, "width": width, "height": height], "scale": scale]
-        if samplingBorder != 0 { arguments["samplingBorder"] = samplingBorder }
+        if displayTile && samplingBorder != 0 { arguments["samplingBorder"] = samplingBorder }
         let frame = try await send("renderTiledRegion", arguments)
         let width = try nativeInt(frame, "width"), height = try nativeInt(frame, "height")
         let stride = try nativeInt(frame, "stride"), length = try nativeInt(frame, "byteLength")
