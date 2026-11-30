@@ -6,7 +6,7 @@ if (!$Helper) { $Helper = Join-Path $PSScriptRoot '../WinUI/Packaging/Apply-Upda
 $root = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-update-contract-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($root) | Out-Null
 try {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $fixture = Join-Path $root 'fixture.msix'
     $zip = [IO.Compression.ZipFile]::Open($fixture,[IO.Compression.ZipArchiveMode]::Create)
     try {

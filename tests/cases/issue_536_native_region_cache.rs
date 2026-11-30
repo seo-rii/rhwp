@@ -1932,6 +1932,7 @@ mod runtime_contracts {
     fn tiled(target: NativeRuntimeTarget) -> Command {
         Command::RenderTiledRegion {
             target,
+            sampling_border: 0,
             font_generation: 0,
             page: 0,
             region: NativeRuntimeRegion {
@@ -2032,6 +2033,7 @@ mod runtime_contracts {
                 if use_tiles {
                     Command::RenderTiledRegion {
                         target,
+                        sampling_border: 0,
                         font_generation: 0,
                         page: 0,
                         region,

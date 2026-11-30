@@ -708,10 +708,10 @@
                 </Grid>
             </Border>
 
-            <Border x:Name="LocalAgentChatPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
-                    Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-                    AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
-                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="10">
+            <Grid x:Name="LocalAgentChatPane" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Padding="12,12,16,12"
+                  Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                  AutomationProperties.Name="AI 채팅" AutomationProperties.AutomationId="LocalAgentChat">
+                <Grid x:Name="ChatConversationLayout" RowDefinitions="Auto,*,Auto" RowSpacing="10">
                     <StackPanel Spacing="6">
                         <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="4">
                             <ComboBox x:Name="ChatProvider" SelectionChanged="OnChatProviderChanged" MinWidth="96" HorizontalAlignment="Stretch"
@@ -780,7 +780,24 @@
                         </Grid>
                     </StackPanel>
                 </Grid>
-            </Border>
+                <Grid x:Name="ChatComparisonPane" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="10" Visibility="Collapsed"
+                      AutomationProperties.Name="쪽 전후 비교" AutomationProperties.AutomationId="LocalAgentComparisonPane">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                        <Button x:Name="ChatComparisonBack" Style="{StaticResource ToolbarIconButtonStyle}"
+                                Click="OnCloseChatComparisonClicked" AutomationProperties.Name="대화로 돌아가기"
+                                AutomationProperties.AutomationId="LocalAgentComparisonBack" ToolTipService.ToolTip="대화로 돌아가기">
+                            <SymbolIcon Symbol="Back" />
+                        </Button>
+                        <TextBlock Grid.Column="1" Text="쪽 전후 비교" Style="{StaticResource SubtitleTextBlockStyle}"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                    <StackPanel x:Name="ChatComparisonControls" Grid.Row="1" Spacing="6" />
+                    <Border x:Name="ChatComparisonPages" Grid.Row="2" />
+                    <Button x:Name="ChatComparisonApprove" Grid.Row="3" HorizontalAlignment="Right"
+                            Style="{StaticResource AccentButtonStyle}" Click="OnApproveChatComparisonClicked"
+                            AutomationProperties.AutomationId="LocalAgentComparisonApprove" />
+                </Grid>
+            </Grid>
             </Grid>
         </Grid>
 

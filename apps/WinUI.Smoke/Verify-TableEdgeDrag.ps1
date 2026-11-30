@@ -318,13 +318,22 @@ try {
     $win=Wait-RhwpState $app 'select whole table menu' {param($w) Find-RhwpId $w 'ContextSelectTableObject'}
     (Find-RhwpId $win 'ContextSelectTableObject').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $win=Wait-RhwpState $app 'whole table selected' {param($w) (Find-RhwpId $w 'DocumentStatus').Current.Name -like '표 전체 선택됨*' }
+    $selection=(Find-RhwpId $win 'DocumentStatus').Current.Name
     [RhwpAcceptanceInput]::RightClick($inside.x,$inside.y,$app.Id)
     $win=Wait-RhwpState $app 'retained whole table menu' {param($w)
-        (Find-RhwpId $w 'ContextTableObjectProperties') -and
-        (Find-RhwpId $w 'DocumentStatus').Current.Name -like '표 전체 선택됨*' -and !(Find-RhwpId $w 'ContextCopy') }
+        (Find-RhwpId $w 'DocumentStatus').Current.Name -ceq $selection -and
+        (Find-RhwpId $w 'ContextTableObjectProperties').Current.IsEnabled -and
+        (Find-RhwpId $w 'ContextCut').Current.IsEnabled -and (Find-RhwpId $w 'ContextCopy').Current.IsEnabled -and
+        !(Find-RhwpId $w 'ContextSelectAll') }
     $receipt.rightClickWholeTable=(Find-RhwpId $win 'DocumentStatus').Current.Name
-    Send-RhwpKeys $app @(0x1b)
-    $null=Wait-RhwpState $app 'object menu closed' {param($w) !(Find-RhwpId $w 'ContextTableObjectProperties')}
+    $receipt.stage='open whole-table properties from the context menu'
+    Invoke-ProbeCommand $win 'ContextTableObjectProperties'
+    $win=Wait-RhwpState $app 'table properties opened from the selection' {param($w)
+        (Find-RhwpId $w 'TableObjectRepeatHeader') -and (Find-RhwpId $w 'PropertyClose').Current.IsEnabled }
+    $receipt.wholeTablePropertiesField=(Find-RhwpId $win 'TableObjectRepeatHeader').Current.AutomationId
+    Invoke-ProbeCommand $win 'PropertyClose'
+    $win=Wait-RhwpState $app 'table properties closed without editing' {param($w)
+        !(Find-RhwpId $w 'TableObjectRepeatHeader') -and !(Is-Dirty $w) }
     $status=Find-RhwpId $win 'DocumentStatus'
     $r=$status.Current.BoundingRectangle
     $outside=@{x=[int]($r.Left+$r.Width/2);y=[int]($r.Top+$r.Height/2)}
