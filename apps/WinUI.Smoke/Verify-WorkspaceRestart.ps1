@@ -22,8 +22,14 @@ $app=$null
 $report=[ordered]@{status='failed';stage='open';executableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash}
 
 function Visible($root,[string]$id) {
-    $element=Find-RhwpId $root $id
-    if ($element -and !$element.Current.IsOffscreen -and !$element.Current.BoundingRectangle.IsEmpty) { return $element }
+    $ae=[System.Windows.Automation.AutomationElement]
+    $condition=[System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,$id),
+        [System.Windows.Automation.PropertyCondition]::new($ae::IsOffscreenProperty,$false))
+    foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+        $bounds=$element.Current.BoundingRectangle
+        if (!$bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) { return $element }
+    }
 }
 function Activate-Control($element) {
     if (!$element -or !$element.Current.IsEnabled) { throw 'A requested editor control is unavailable.' }
@@ -41,9 +47,17 @@ function Open-MenuCommand([string]$menu,[string]$command) {
     $window=Wait-RhwpState $app $command { param($w) Visible $w $command }
     Activate-Control (Visible $window $command)
 }
+function Read-VisibleParagraphs($window) {
+    $canvas=Visible $window 'DocumentCanvas'
+    if ($canvas) {
+        foreach ($paragraph in (Find-RhwpClass $canvas 'DocumentParagraph')) {
+            if (!$paragraph.Current.IsOffscreen) { $paragraph.Current.Name }
+        }
+    }
+}
 function Focus-Paragraph([string]$contains) {
     $window=Wait-RhwpState $app 'editable document paragraph' { param($w)
-        @(Read-RhwpParagraphs $w | Where-Object { $_ -and $_.Contains($contains) }).Count -gt 0
+        @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($contains) }).Count -gt 0
     }
     $paragraph=Find-RhwpClass (Visible $window 'DocumentCanvas') 'DocumentParagraph' |
         Where-Object { !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty -and $_.Current.Name -and $_.Current.Name.Contains($contains) } |
@@ -64,11 +78,12 @@ function Active-Tab($state) {
     if ($window) { return @($window.Tabs | Where-Object { $_.Id -eq $window.ActiveTab }) | Select-Object -First 1 }
 }
 function Visible-TabNames($window) {
-    $tabs=Visible $window 'DocumentTabs'
+    $tabs=Find-RhwpId $window 'DocumentTabs'
     if (!$tabs) { return }
-    $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TabItem)
+    $ae=[System.Windows.Automation.AutomationElement]
+    $condition=[System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,'DocumentTab')
     foreach ($item in $tabs.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
-        if (!$item.Current.IsOffscreen) { $item.Current.Name }
+        if (!$item.Current.IsOffscreen -and $item.Current.BoundingRectangle.Width -gt 0) { $item.Current.Name }
     }
 }
 try {
@@ -76,13 +91,13 @@ try {
     $originalHash=(Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash
     $app=Start-RhwpProbe $exe $sample
     $null=Wait-RhwpState $app 'original sample loaded' { param($w)
-        $app.MainWindowTitle.Contains([IO.Path]::GetFileName($sample)) -and @(Read-RhwpParagraphs $w | Where-Object { $_ }).Count
+        $app.MainWindowTitle.Contains([IO.Path]::GetFileName($sample)) -and @(Read-VisibleParagraphs $w | Where-Object { $_ }).Count
     }
     Set-RhwpForeground $app
     Focus-Paragraph ''
     Send-RhwpKeys $app @(0x23)
     Send-RhwpDigits $app $marker
-    $null=Wait-RhwpState $app 'unsaved source contents' { param($w) @(Read-RhwpParagraphs $w | Where-Object { $_.Contains($marker) }).Count }
+    $null=Wait-RhwpState $app 'unsaved source contents' { param($w) @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count }
     $report.stage='restore a history version into another tab'
     Send-RhwpKeys $app @(0x11,0x10,0x48)
     $null=Wait-RhwpState $app 'owned history window' {
@@ -97,8 +112,10 @@ try {
     $null=Wait-RhwpState $app 'captured history revision available' { (Visible $history 'HistoryRestore').Current.IsEnabled }
     Activate-Control (Visible $history 'HistoryRestore')
     $null=Wait-RhwpState $app 'independently restored history tab' { param($w)
-        @(Visible-TabNames $w).Count -eq 2 -and $app.MainWindowTitle.Contains($label) -and
-            @(Read-RhwpParagraphs $w | Where-Object { $_.Contains($marker) }).Count
+        $report.historyTabs=@(Visible-TabNames $w)
+        $report.historyMarkerVisible=@(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count -gt 0
+        $report.historyTabs.Count -eq 2 -and $report.historyTabs[0].Contains([IO.Path]::GetFileName($sample)) -and
+            $report.historyTabs[1].Contains($label) -and $app.MainWindowTitle.Contains($label) -and $report.historyMarkerVisible
     }
     Set-RhwpForeground $app
     Focus-Paragraph $marker
@@ -131,7 +148,7 @@ try {
         $restoredNames=@(Visible-TabNames $w)
         $app.MainWindowTitle.Contains($label) -and $restoredNames.Count -eq 2 -and
             $restoredNames[0] -ceq $names[0] -and $restoredNames[1] -ceq $names[1] -and
-            @(Read-RhwpParagraphs $w | Where-Object { $_.Contains($marker) }).Count -gt 0 -and
+            @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count -gt 0 -and
             (Visible $w 'ZoomValue').Current.Name -match '125' -and (Visible $w 'LocalAgentChat')
     } 45
     $null=Wait-RhwpState $app 'restored process published the same active selection' {
@@ -153,7 +170,7 @@ try {
     Activate-Control ($window.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$byName))
     $null=Wait-RhwpState $app 'original unsaved tab retained' { param($w)
         @(Visible-TabNames $w).Count -eq 1 -and $app.MainWindowTitle.Contains([IO.Path]::GetFileName($sample)) -and
-            @(Read-RhwpParagraphs $w | Where-Object { $_.Contains($marker) }).Count
+            @(Read-VisibleParagraphs $w | Where-Object { $_ -and $_.Contains($marker) }).Count
     }
     if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -ne $originalHash) { throw 'The sample file changed without a save.' }
     $report.ctrlWRetainedOriginal=$true; $report.sourceFilePreserved=$true; $report.status='passed'; $report.stage='complete'
