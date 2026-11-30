@@ -25,7 +25,7 @@ public sealed partial class DocumentEditor
         if (ChatProvider.ItemsSource is null)
         {
             ChatProvider.ItemsSource = Enum.GetValues<LocalAgentProvider>().Select(LocalAgentCli.DisplayName).ToArray();
-            ChatProvider.SelectedIndex = (int)PreferredLocalAgent;
+            ChatProvider.SelectedIndex = (int)(chatSession?.Provider ?? PreferredLocalAgent);
             ChatInstruction.MaxLength = LocalAgentCli.MaxInstructionLength;
         }
         ShowEditorSidePanel(EditorSidePanel.Chat);
@@ -106,15 +106,19 @@ public sealed partial class DocumentEditor
         chatTurn?.UpdateActivity();
     }
 
-    private void OnResetChatClicked(object sender, RoutedEventArgs args)
+    private async void OnResetChatClicked(object sender, RoutedEventArgs args)
     {
         if (chatRequest is not null) return;
+        await PersistAgentConversationAsync(suspend: false);
         chatTurn = null;
         chatReview?.Invalidate();
         chatReview = null;
         chatSession = null;
         chatDocumentId = null;
         chatSelection = null;
+        archivedChatTurns.Clear();
+        restoredChatTurns.Clear();
+        chatArchiveSession = Guid.NewGuid().ToString("N");
         ChatAutoApprove.IsChecked = false;
         chatScroll.Reset();
         restoreChatOffset = null;
@@ -436,7 +440,9 @@ public sealed partial class DocumentEditor
             }
             ChatMessages.Children.Add(turn);
             FollowChatEnd();
-            chatTurn = submitted = new ChatTurn(this, turn, review);
+            chatTurn = submitted = new ChatTurn(this, turn, review, message);
+            archivedChatTurns.Add(submitted);
+            if (archivedChatTurns.Count > LocalAgentConversationStore.MaxTurns) archivedChatTurns.RemoveAt(0);
             ChatInstruction.Text = "";
             submitted.UpdateActivity();
             chatAgentRun = chatSession.SendAsync(message, context, (provider, prompt, _, token) =>
@@ -466,6 +472,7 @@ public sealed partial class DocumentEditor
         {
             chatRequest = null;
             chatAgentRun = null;
+            await PersistAgentConversationAsync(suspend: false);
             if (!closing) RefreshLocalAgentChat();
         }
     }

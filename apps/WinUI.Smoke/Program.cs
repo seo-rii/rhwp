@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--local-agent-conversation-contract-only"])
+{
+    await LocalAgentConversationSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
 {
     await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);

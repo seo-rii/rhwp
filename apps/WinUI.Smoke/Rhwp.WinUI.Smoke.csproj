@@ -10,6 +10,7 @@
     <Compile Include="../WinUI/ChatScrollState.cs" Link="ChatScrollState.cs" />
     <Compile Include="../WinUI/LocalAgentDocumentTools*.cs" />
     <Compile Include="../WinUI/LocalAgentChat.cs" Link="LocalAgentChat.cs" />
+    <Compile Include="../WinUI/LocalAgentConversationStore.cs" Link="LocalAgentConversationStore.cs" />
     <Compile Include="../WinUI/ExplorerPreview*.cs" />
     <Compile Include="../WinUI/FileActivation.cs" Link="FileActivation.cs" />
     <Compile Include="../WinUI/EditorLaunchRequest.cs" Link="EditorLaunchRequest.cs" />
