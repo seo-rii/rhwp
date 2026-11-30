@@ -122,6 +122,10 @@ impl NativeEditor {
         let paragraph = focus.paragraph as usize;
         let path = legacy_cell_path(&focus.cell_path);
         self.edit_explicit_ranges_transaction(revision, |core| {
+            let merge_bounds = matches!(action, Action::Merge {})
+                .then_some(((range.top, range.left), (range.bottom - 1, range.right - 1)));
+            let parent_paint =
+                core.prepare_native_parent_frame_edit(section, paragraph, &path, merge_bounds)?;
             let (new_row, new_column, keep_offset) = match action {
                 Action::Merge {} => {
                     core.merge_table_cells_at(
@@ -216,6 +220,9 @@ impl NativeEditor {
                     (row, column, false)
                 }
             };
+            if let Some(parent_paint) = parent_paint {
+                parent_paint.verify(core, section, paragraph, &path)?;
+            }
             let table = resolve_table(core, &focus)?;
             let index = table
                 .cell_index_at(
