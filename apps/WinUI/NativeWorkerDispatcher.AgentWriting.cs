@@ -17,12 +17,14 @@ internal sealed partial class NativeWorkerDispatcher
                 InsertCellParagraphs: Has("insertCellParagraphs"), NestedStyles: Has("nestedCellParagraphStyles"),
                 Styles: Has("agentParagraphStyles"),
                 Relief: Has("characterReliefFormatting"), Tables: Has("addressedTableEdits"),
+                DeleteTable: Has("deleteTableAndPictureObjects"), DeleteNestedTable: Has("nestedTableObjectDeletion"),
                 Pictures: Has("insertPictureAt"), CellPictures: Has("insertPictureAtCell"),
                 CellTables: Has("insertTableAtCell"), NestedGrid: Has("nestedTableGridEditing"), Delete: Has("deleteBodyParagraph"),
                 ReplaceAll: Has("replaceAllMatches") && Has("workerTextSearch"));
         }, cancellation);
         context = context with { AddressedTableEdits = features.Tables, CanInsertPictureAt = features.Pictures, CanDeleteBodyParagraph = features.Delete, CanReplaceAll = features.ReplaceAll,
             CanInsertPictureAtCell = features.CellPictures, CanInsertTableAtCell = features.CellTables, CanEditNestedTableGrid = features.NestedGrid,
+            CanDeleteTableObject = features.DeleteTable, CanDeleteNestedTableObject = features.DeleteTable && features.DeleteNestedTable,
             CanWriteCellParagraphs = features.CellParagraphs, CanInsertBodyParagraphs = features.BodyParagraphs,
             CanInsertCellParagraphs = features.InsertCellParagraphs, CanReadParagraphStyles = features.Styles, NestedCellParagraphStyles = features.NestedStyles,
             CanSearchDocumentLeaf = features.Leaf, CharacterReliefFormatting = features.Relief };
@@ -44,8 +46,10 @@ internal sealed partial class NativeWorkerDispatcher
     internal Task<LocalAgentContext> ReadAgentSelectionFeaturesAsync(LocalAgentContext context, CancellationToken cancellation) => Dispatch(_ =>
     {
         using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+        bool deleteTable = HasCapability(report.RootElement, "deleteTableAndPictureObjects");
         return context with { CanWriteCellParagraphs = HasCapability(report.RootElement, "pasteCellParagraphRange"),
             CanInsertCellParagraphs = HasCapability(report.RootElement, "insertCellParagraphs"),
+            CanDeleteTableObject = deleteTable, CanDeleteNestedTableObject = deleteTable && HasCapability(report.RootElement, "nestedTableObjectDeletion"),
             CanReadParagraphStyles = HasCapability(report.RootElement, "agentParagraphStyles"),
             NestedCellParagraphStyles = HasCapability(report.RootElement, "nestedCellParagraphStyles"),
             CharacterReliefFormatting = HasCapability(report.RootElement, "characterReliefFormatting") };
