@@ -57,6 +57,7 @@ struct Composition {
     /// an atomic IME event supplies an explicit surrounding-text range.
     replacement_range: NativeTextSelection,
     original_text: String,
+    original_contains_inline: bool,
     preview_text: Option<String>,
     changed: bool,
     typing_format: NativeTypingFormat,
@@ -275,7 +276,10 @@ impl NativeEditor {
         let (start, end) = selection.ordered();
         let joins_cell_paragraphs =
             !start.cell_path.is_empty() && start.leaf_paragraph() != end.leaf_paragraph();
-        if !joins_cell_paragraphs && self.selected_text(selection) == text {
+        if !joins_cell_paragraphs
+            && self.selected_text(selection) == text
+            && !Self::selection_has_inline_objects(&self.session.core, selection)?
+        {
             self.adopt_non_typing_selection(selection_after);
             return Ok(self.outcome(false, false));
         }
@@ -398,6 +402,8 @@ impl NativeEditor {
             NativeHostError::LimitExceeded("composition identifiers exhausted".into())
         })?;
         let original_text = self.selected_text(&self.selection);
+        let original_contains_inline =
+            Self::selection_has_inline_objects(&self.session.core, &self.selection)?;
         let before = self.session.core.save_snapshot_native();
         self.composition = Some(Composition {
             id: self.next_composition_id,
@@ -405,6 +411,7 @@ impl NativeEditor {
             selection_before: self.selection.clone(),
             replacement_range: self.selection.clone(),
             original_text,
+            original_contains_inline,
             preview_text: None,
             changed: false,
             typing_format: self.typing_format.clone(),
@@ -438,7 +445,7 @@ impl NativeEditor {
         let selection_after = Self::replacement_end(&selection_before, text)?;
         let before = composition.before;
         let was_changed = composition.changed;
-        let changed = text != composition.original_text;
+        let changed = text != composition.original_text || composition.original_contains_inline;
         let needs_mutation = changed || was_changed;
         let formatting = composition.typing_format.clone();
         let point = &selection_before.anchor;
@@ -710,28 +717,9 @@ impl NativeEditor {
         let last = end.leaf_paragraph() as usize;
         // Resolve through the editable path to check every ancestor cell's
         // protection before any mutation, including a join through the range.
-        let paragraph = core.native_editable_text_paragraph(start)?;
-        if first == last && core.native_is_shape_text(start) {
-            // Editing neighboring characters uses the existing slot-aware core.
-            // A range that would consume a semantic control must be addressed
-            // through the explicit object/field editing commands instead.
-            if start.scalar_offset != end.scalar_offset
-                && paragraph.control_text_positions().iter().any(|&pos| {
-                    pos >= start.scalar_offset as usize && pos <= end.scalar_offset as usize
-                })
-            {
-                return Err(NativeHostError::Unsupported(
-                    "shape text replacement crosses an embedded control".into(),
-                ));
-            }
-            return Ok(());
-        }
+        core.native_editable_text_paragraph(start)?;
         if first == last {
-            if !paragraph.controls.is_empty() {
-                return Err(NativeHostError::Unsupported(
-                    "cell text edits cannot include semantic controls".into(),
-                ));
-            }
+            return Self::check_inline_deletion_protection(core, selection);
         } else {
             let paragraphs = core.native_text_container(start)?;
             if paragraphs[first..=last].iter().any(|paragraph| {
@@ -758,6 +746,9 @@ impl NativeEditor {
         selection: &NativeTextSelection,
     ) -> Result<(), NativeHostError> {
         let (start, end) = selection.ordered();
+        if start.paragraph == end.paragraph {
+            return Self::check_inline_deletion_protection(core, selection);
+        }
         for paragraph in &core.document().sections[start.section as usize].paragraphs
             [start.paragraph as usize..=end.paragraph as usize]
         {
@@ -776,6 +767,56 @@ impl NativeEditor {
         Ok(())
     }
 
+    fn selection_has_inline_objects(
+        core: &DocumentCore,
+        selection: &NativeTextSelection,
+    ) -> Result<bool, NativeHostError> {
+        let (start, end) = selection.ordered();
+        if start.leaf_paragraph() != end.leaf_paragraph() {
+            return Ok(false);
+        }
+        let paragraph = core.native_text_paragraph(start)?;
+        let from = core.native_layout_offset(start)?;
+        let to = core.native_layout_offset(end)?;
+        Ok(paragraph
+            .controls
+            .iter()
+            .zip(paragraph.logical_control_positions())
+            .any(|(control, slot)| control.is_logical_inline() && (from..to).contains(&slot)))
+    }
+
+    fn check_inline_deletion_protection(
+        core: &DocumentCore,
+        selection: &NativeTextSelection,
+    ) -> Result<(), NativeHostError> {
+        let (start, end) = selection.ordered();
+        let paragraph = core.native_editable_text_paragraph(start)?;
+        let from = core.native_layout_offset(start)?;
+        let to = core.native_layout_offset(end)?;
+        for (control, slot) in paragraph
+            .controls
+            .iter()
+            .zip(paragraph.logical_control_positions())
+        {
+            if !control.is_logical_inline() || !(from..to).contains(&slot) {
+                continue;
+            }
+            let locked = match control {
+                Control::Table(table) => !super::table_object::can_edit_table(table),
+                Control::Picture(picture) => picture.common.locked,
+                Control::Shape(shape) => shape.common().locked,
+                Control::Equation(equation) => equation.common.locked,
+                _ => false,
+            };
+            if locked {
+                return Err(NativeHostError::Unsupported(
+                    "locked inline objects cannot be removed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn replacement_end(
         selection: &NativeTextSelection,
         text: &str,
@@ -788,6 +829,9 @@ impl NativeEditor {
         end.scalar_offset = end.scalar_offset.checked_add(length).ok_or_else(|| {
             NativeHostError::LimitExceeded("input text exceeds the scalar address range".into())
         })?;
+        if length > 0 {
+            end.inline_affinity = 0;
+        }
         Ok(NativeTextSelection {
             anchor: end.clone(),
             focus: end,
@@ -848,6 +892,35 @@ impl NativeEditor {
         // editor's current selection. This check precedes all core mutations.
         Self::check_editable_text_span(core, selection)?;
         let (start, end) = selection.ordered();
+        if start.leaf_paragraph() == end.leaf_paragraph()
+            && core
+                .native_text_paragraph(start)?
+                .controls
+                .iter()
+                .any(Control::is_logical_inline)
+        {
+            let from = core.native_layout_offset(start)?;
+            let to = core.native_layout_offset(end)?;
+            if start.cell_path.is_empty() {
+                core.replace_native_editor_body_logical(
+                    start.section as usize,
+                    start.paragraph as usize,
+                    from,
+                    to,
+                    text,
+                )?;
+            } else {
+                core.replace_native_editor_cell_logical(
+                    start.section as usize,
+                    start.paragraph as usize,
+                    &legacy_cell_path(&start.cell_path),
+                    from,
+                    to,
+                    text,
+                )?;
+            }
+            return Ok(());
+        }
         if !start.cell_path.is_empty() {
             let path = legacy_cell_path(&start.cell_path);
             let section = start.section as usize;

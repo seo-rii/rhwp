@@ -51,6 +51,7 @@ impl NativeTextPosition {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_leaf_paragraph(&mut self, paragraph: u32) {
+        self.inline_affinity = 0;
         if let Some(entry) = self.cell_path.last_mut() {
             entry.paragraph = paragraph;
         } else {
@@ -609,21 +610,7 @@ impl DocumentCore {
             cell_path,
             inline_affinity: 0,
         };
-        position.scalar_offset = {
-            let para = self.native_text_paragraph(&position)?;
-            super::helpers::logical_to_text_offset(para, legacy.char_offset as usize)
-                .0
-                .try_into()
-                .map_err(|_| invalid_result("text offset overflow"))?
-        };
-        let leading = super::helpers::text_to_logical_offset(
-            self.native_text_paragraph(&position)?,
-            position.scalar_offset as usize,
-        );
-        position.inline_affinity = (legacy.char_offset as usize)
-            .checked_sub(leading)
-            .and_then(|offset| u32::try_from(offset).ok())
-            .ok_or_else(|| invalid_result("invalid inline affinity"))?;
+        position = self.native_position_at_logical(&position, legacy.char_offset as usize)?;
         if !allow_inline {
             self.check_native_interaction_support(&position)?;
         }
