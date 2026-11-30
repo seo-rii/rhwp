@@ -64,7 +64,7 @@ public partial class App : Application
             {
                 lock (launchGate)
                 {
-                    if (exiting) return false;
+                    if (exiting || updateHandoff) return false;
                     pendingLaunches++;
                     if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(document, permit))) return true;
                     pendingLaunches--;
@@ -81,7 +81,12 @@ public partial class App : Application
         {
             Debug.WriteLine(ex);
         }
-        try { await OpenStartupWindowAsync(path, recover: launchRouter is not null); }
+        try
+        {
+            if (!await RestoreWorkspaceAsync(path))
+                await OpenStartupWindowAsync(path, recover: launchRouter is not null);
+            StartWorkspaceJournal();
+        }
         finally { launchOrder.Release(); }
         // A portable upgrade keeps an existing opt-in and installs the Details pane provider.
         // Registry reads and copying the versioned payload must not block the first document.
@@ -131,6 +136,8 @@ public partial class App : Application
             exiting = true;
         }
         launchRouter?.Dispose();
+        workspaceTimer?.Stop();
+        workspaceStore?.Dispose();
         // WinUI may reserve a hidden tear-out window without moving an editor into it.
         // Once every document window has closed, retire those empty hosts as well.
         moveSource = null;
@@ -246,9 +253,15 @@ public partial class App : Application
         {
             EditorPreferences updated = change(Preferences);
             await updated.SaveAsync();
+            bool workspaceChanged = updated.RestoreWorkspaceOnStartup != Preferences.RestoreWorkspaceOnStartup;
             Preferences = updated;
             foreach (MainWindow window in windows)
                 window.ApplyPreferences(updated);
+            if (workspaceChanged)
+            {
+                StartWorkspaceJournal();
+                await SaveWorkspaceAsync();
+            }
         }
         finally
         {

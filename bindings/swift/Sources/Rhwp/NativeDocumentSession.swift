@@ -1,0 +1,447 @@
+import Foundation
+
+/// A lossless address: newer core position fields (including inline affinity)
+/// survive a round trip through an older host.
+public struct NativeTextPosition {
+    public let json: [String: Any]
+    public init(json: [String: Any]) { self.json = json }
+    public init(section: Int = 0, paragraph: Int = 0, scalar: Int = 0) {
+        json = ["section": section, "paragraph": paragraph, "scalarOffset": scalar, "cellPath": []]
+    }
+}
+
+public struct NativeDocumentState {
+    public let documentID: UInt64
+    public let revision: UInt64
+    public let fontGeneration: UInt64
+    public let pageCount: Int
+    public let isDirty: Bool
+    public let canUndo: Bool
+    public let canRedo: Bool
+    public let selection: [String: Any]?
+    public let compositionID: UInt64?
+
+    init(_ value: [String: Any]) throws {
+        documentID = try nativeNumber(value, "documentId")
+        revision = try nativeNumber(value, "revision")
+        fontGeneration = try nativeNumber(value, "fontGeneration")
+        pageCount = try nativeInt(value, "pageCount")
+        isDirty = value["isDirty"] as? Bool ?? false
+        canUndo = value["canUndo"] as? Bool ?? false
+        canRedo = value["canRedo"] as? Bool ?? false
+        selection = value["selection"] as? [String: Any]
+        compositionID = (value["compositionId"] as? NSNumber)?.uint64Value
+    }
+    var target: [String: Any] { ["documentId": documentID, "revision": revision] }
+}
+
+public struct NativeRasterFrame {
+    public let pixels: Data
+    public let width: Int
+    public let height: Int
+    public let stride: Int
+    public let originX: Int
+    public let originY: Int
+    public let scale: Double
+    public let revision: UInt64
+}
+
+public struct NativeImeSnapshot {
+    public let json: [String: Any]
+    public let text: String
+    public let selection: NSRange
+    public let preedit: NSRange?
+
+    public init(json: [String: Any]) throws {
+        guard let context = json["context"] as? [String: Any], let text = context["text"] as? String,
+              let cursor = context["cursorScalar"] as? Int else { throw RhwpNativeHostError.invalidResponse }
+        let anchor = context["anchorScalar"] as? Int ?? cursor
+        let cursorUTF16 = try Self.utf16Offset(text, scalar: cursor)
+        let anchorUTF16 = try Self.utf16Offset(text, scalar: anchor)
+        self.json = json
+        self.text = text
+        selection = NSRange(location: min(anchorUTF16, cursorUTF16), length: abs(cursorUTF16 - anchorUTF16))
+        if let range = json["preedit"] as? [String: Any], let start = range["start"] as? Int,
+           let end = range["end"] as? Int, end >= start {
+            let marked = NSRange(location: start, length: end - start)
+            try Self.validate(marked, in: text)
+            preedit = marked
+        } else { preedit = nil }
+    }
+
+    func position(atUTF16 offset: Int) -> [String: Any]? {
+        guard let context = json["context"] as? [String: Any], var position = context["position"] as? [String: Any],
+              let start = context["absoluteStartScalar"] as? Int, offset >= 0 else { return nil }
+        var utf16 = 0, scalar = 0
+        for value in text.unicodeScalars {
+            if utf16 >= offset { break }
+            utf16 += value.value > 0xffff ? 2 : 1
+            scalar += 1
+        }
+        guard utf16 == offset else { return nil }
+        position["scalarOffset"] = start + scalar
+        let affinity = scalar == 0 ? (context["startInlineAffinity"] as? Int ?? 0) : 0
+        if affinity > 0 { position["inlineAffinity"] = affinity } else { position.removeValue(forKey: "inlineAffinity") }
+        return position
+    }
+
+    func offset(of other: [String: Any]) -> Int? {
+        guard let context = json["context"] as? [String: Any], let position = context["position"] as? [String: Any],
+              position["section"] as? Int == other["section"] as? Int,
+              position["paragraph"] as? Int == other["paragraph"] as? Int,
+              let cellPath = position["cellPath"] as? NSArray, let targetPath = other["cellPath"] as? [Any],
+              cellPath.isEqual(to: targetPath), let start = context["absoluteStartScalar"] as? Int,
+              let scalar = other["scalarOffset"] as? Int, scalar >= start else { return nil }
+        let requiredAffinity = scalar == start ? (context["startInlineAffinity"] as? Int ?? 0) : 0
+        guard (other["inlineAffinity"] as? Int ?? 0) == requiredAffinity else { return nil }
+        return try? Self.utf16Offset(text, scalar: scalar - start)
+    }
+
+    public static func utf16Offset(_ text: String, scalar: Int) throws -> Int {
+        guard scalar >= 0, scalar <= text.unicodeScalars.count else { throw RhwpNativeHostError.invalidResponse }
+        return text.unicodeScalars.prefix(scalar).reduce(0) { $0 + ($1.value > 0xFFFF ? 2 : 1) }
+    }
+
+    public static func validate(_ range: NSRange, in text: String) throws {
+        let utf16 = Array(text.utf16)
+        let (end, overflow) = range.location.addingReportingOverflow(range.length)
+        guard !overflow, range.location >= 0, range.length >= 0, end <= utf16.count else {
+            throw RhwpNativeHostError.failed(code: "invalidArgument", message: "입력기 범위가 문단을 벗어났습니다.")
+        }
+        for offset in [range.location, end] where offset > 0 && offset < utf16.count {
+            if (0xD800...0xDBFF).contains(utf16[offset - 1]) && (0xDC00...0xDFFF).contains(utf16[offset]) {
+                throw RhwpNativeHostError.failed(code: "invalidArgument", message: "입력기 범위가 문자를 나눕니다.")
+            }
+        }
+    }
+}
+
+func nativeNumber(_ object: [String: Any], _ key: String) throws -> UInt64 {
+    guard let value = object[key] as? NSNumber else { throw RhwpNativeHostError.invalidResponse }
+    return value.uint64Value
+}
+
+func nativeInt(_ object: [String: Any], _ key: String) throws -> Int {
+    let value = try nativeNumber(object, key)
+    guard value <= UInt64(Int.max) else { throw RhwpNativeHostError.invalidResponse }
+    return Int(value)
+}
+
+/// AppKit/SwiftUI observe owned values on the main actor. The native worker
+/// and its pixel buffers stay on a dedicated owner thread.
+/// Mutations are serialized; each receives the revision produced by its predecessor.
+@MainActor
+public final class NativeDocumentSession {
+    public private(set) var state: NativeDocumentState?
+    public private(set) var ime: NativeImeSnapshot?
+    public private(set) var markedRects: [[String: Any]] = []
+    public private(set) var selectionRects: [[String: Any]] = []
+    public private(set) var caret: [String: Any]?
+    public private(set) var isUntitled = false
+    public private(set) var isPristineBlank = false
+    public var didChange: (() -> Void)?
+    public var isDirty: Bool { (state?.isDirty ?? false) && !isPristineBlank }
+
+    private let owner: NativeWorkerOwner
+    private let samplingBorder: Int
+    public let clipboardFragmentLimit: Int
+    private var operationTail: Task<Void, Never>?
+    private var closing = false
+    private var closeTask: Task<Void, Error>?
+
+    public init() throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        guard capabilities["workerWait"] as? Bool == true, capabilities["renderTiledRegion"] as? Bool == true else {
+            throw RhwpNativeHostError.failed(code: "unsupported", message: "네이티브 Skia 문서 엔진이 필요합니다.")
+        }
+        samplingBorder = capabilities["workerTileSampling"] as? Bool == true ? 2 : 0
+        clipboardFragmentLimit = capabilities["richClipboardFragments"] as? Bool == true
+            ? min(16 * 1024 * 1024, capabilities["maxClipboardFragmentBytes"] as? Int ?? 0) : 0
+        owner = NativeWorkerOwner()
+    }
+
+    deinit {
+        if closeTask == nil {
+            let owner = owner
+            Task { try? await owner.close() }
+        }
+    }
+
+    private func enqueue<T>(_ body: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
+        let previous = operationTail
+        let operation = Task { @MainActor in
+            await previous?.value
+            guard !self.closing else { throw self.closedError() }
+            return try await body()
+        }
+        operationTail = Task { @MainActor in _ = try? await operation.value }
+        return operation
+    }
+
+    private func queued<T>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
+        try await enqueue(body).value
+    }
+
+    private func closedError() -> Error {
+        RhwpNativeHostError.failed(code: "documentClosed", message: "문서가 닫혔습니다.")
+    }
+
+    private func submit(_ command: [String: Any]) async throws -> [String: Any] {
+        guard !closing else { throw closedError() }
+        return try await owner.request(["op": "workerSubmit", "command": command])
+    }
+
+    private func send(_ op: String, _ arguments: [String: Any] = [:]) async throws -> [String: Any] {
+        guard let target = state?.target else { throw RhwpNativeHostError.invalidResponse }
+        return try await submit(arguments.merging(["op": op, "target": target]) { _, supplied in supplied })
+    }
+
+    public func open(_ bytes: Data? = nil) async throws {
+        try await queued { [self] in
+            let reply: [String: Any]
+            if let bytes {
+                reply = try await owner.request(["op": "workerOpen", "replace": NSNull()], data: bytes)
+            } else { reply = try await submit(["op": "new", "replace": NSNull()]) }
+            guard let info = reply["info"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
+            state = try NativeDocumentState(info)
+            isUntitled = bytes == nil
+            isPristineBlank = bytes == nil
+            let snapshot = try await send("accessibility", ["request": ["maxNodes": 1]])
+            if let nodes = (snapshot["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]],
+               let start = nodes.compactMap({ $0["start"] as? [String: Any] }).first {
+                _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
+            } else if bytes == nil {
+                let start = NativeTextPosition().json
+                _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
+            }
+            try await refresh()
+        }
+    }
+
+    private func refresh() async throws {
+        let reply = try await submit(["op": "info"])
+        guard let info = reply["info"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
+        state = try NativeDocumentState(info)
+        if isUntitled && !isPristineBlank && state?.pageCount == 1 && state?.canUndo == false {
+            let reply = try await send("accessibility", ["request": ["maxNodes": 2, "maxDepth": 1]])
+            if let snapshot = reply["snapshot"] as? [String: Any], snapshot["complete"] as? Bool == true,
+               let nodes = snapshot["nodes"] as? [[String: Any]], nodes.count == 1,
+               nodes[0]["role"] as? String == "bodyParagraph", nodes[0]["text"] as? String == "" {
+                isPristineBlank = true
+            }
+        }
+        if let selection = state?.selection, let focus = selection["focus"] as? [String: Any] {
+            caret = try? await send("caretRect", ["position": focus])["caret"] as? [String: Any]
+            if let anchor = selection["anchor"] as? NSDictionary, !anchor.isEqual(to: focus) {
+                selectionRects = (try? await send("selectionRects", ["selection": selection])["rects"] as? [[String: Any]]) ?? []
+            } else { selectionRects = [] }
+            ime = try? NativeImeSnapshot(json: await send("imeEditContext")["context"] as? [String: Any] ?? [:])
+        } else { caret = nil; ime = nil; selectionRects = [] }
+        if let ime, let marked = ime.preedit, let anchor = ime.position(atUTF16: marked.location),
+           let focus = ime.position(atUTF16: NSMaxRange(marked)), marked.length > 0 {
+            markedRects = (try? await send("selectionRects", ["selection": ["anchor": anchor, "focus": focus]])["rects"] as? [[String: Any]]) ?? []
+        } else { markedRects = [] }
+        didChange?()
+    }
+
+    private func adopt(_ reply: [String: Any]) async throws {
+        if let outcome = reply["outcome"] as? [String: Any], outcome["documentChanged"] as? Bool == true {
+            isPristineBlank = false
+        }
+        // info owns both the monotonic revision and the undo checkpoint's dirty flag.
+        try await refresh()
+    }
+
+    public func query(_ op: String, _ arguments: [String: Any] = [:]) async throws -> [String: Any] {
+        try await queued { [self] in try await send(op, arguments) }
+    }
+
+    /// Bounded read-only geometry for Cocoa text-input callbacks with synchronous
+    /// return values. An occupied owner returns immediately; the cached caret
+    /// remains available during background layout.
+    func inputGeometry(_ op: String, _ arguments: [String: Any]) -> [String: Any]? {
+        guard (op == "hitTest" || op == "caretRect"), !closing, let state else { return nil }
+        var command = arguments
+        command["op"] = op
+        command["target"] = state.target
+        return owner.geometry(command)
+    }
+
+    public func edit(_ op: String, _ arguments: [String: Any] = [:]) async throws {
+        try await submitEdit(op, arguments).value
+    }
+
+    /// Enqueue synchronously from NSTextInputClient callbacks, so successive
+    /// key/IME events retain their event order before their Tasks start running.
+    public func submitEdit(_ op: String, _ arguments: [String: Any] = [:]) -> Task<Void, Error> {
+        enqueue { [self] in try await adopt(send(op, arguments)) }
+    }
+
+    public func text(_ text: String, marked: Bool = false, replacement: NSRange? = nil,
+                     selected: NSRange? = nil) async throws {
+        try await submitText(text, marked: marked, replacement: replacement, selected: selected).value
+    }
+
+    public func submitText(_ text: String, marked: Bool = false, replacement: NSRange? = nil,
+                           selected: NSRange? = nil) -> Task<Void, Error> {
+        enqueue { [self] in
+            let response = try await send("imeEditContext")
+            let expected = try NativeImeSnapshot(json: response["context"] as? [String: Any] ?? [:])
+            let range = replacement ?? expected.preedit ?? expected.selection
+            try NativeImeSnapshot.validate(range, in: expected.text)
+            let chosen = selected ?? NSRange(location: text.utf16.count, length: 0)
+            try NativeImeSnapshot.validate(chosen, in: text)
+            let delta: [String: Any] = ["range": ["start": range.location, "end": NSMaxRange(range)], "text": text]
+            let selection = ["anchor": range.location + chosen.location, "focus": range.location + NSMaxRange(chosen)]
+            let edit: [String: Any]
+            if marked && expected.preedit == nil {
+                // Start the native preview at the selected range in a single
+                // transaction, including when Cocoa replaces an existing word.
+                edit = ["kind": "commit", "replacement": [
+                    "range": ["start": range.location, "end": range.location], "text": ""],
+                    "preedit": ["replacement": delta, "selection": selection]]
+            } else {
+                edit = ["kind": marked ? "continue" : "commit", "replacement": delta, "selection": selection]
+            }
+            try await adopt(send("applyImeEdit", ["expected": expected.json, "edit": edit]))
+        }
+    }
+
+    public func finishComposition(cancel: Bool = false) async throws {
+        try await submitCompositionEnd(cancel: cancel).value
+    }
+
+    public func submitCompositionEnd(cancel: Bool = false) -> Task<Void, Error> {
+        enqueue { [self] in
+            if let composition = state?.compositionID {
+                try await adopt(send(cancel ? "cancelComposition" : "commitComposition", ["compositionId": composition]))
+            }
+        }
+    }
+
+
+    public func submitSelection(page: Int, x: Double, y: Double, extend: Bool,
+                                unit: String? = nil) -> Task<Void, Error> {
+        enqueue { [self] in
+            try await finishCompositionNow()
+            let hit = try await send("hitTest", ["page": page, "x": x, "y": y])
+            guard let position = (hit["hit"] as? [String: Any])?["position"] as? [String: Any] else {
+                throw RhwpNativeHostError.invalidResponse
+            }
+            let anchor = extend ? (state?.selection?["anchor"] as? [String: Any] ?? position) : position
+            let selection: [String: Any] = ["anchor": anchor, "focus": position]
+            try await adopt(send(state?.selection == nil ? "beginEdit" : "setSelection", ["selection": selection]))
+            if let unit {
+                try await adopt(send("executeCommand", ["command": ["command": "selectTextUnit", "unit": unit, "position": position]]))
+            }
+        }
+    }
+
+    public func submitToggle(_ property: String) -> Task<Void, Error> {
+        enqueue { [self] in
+            try await finishCompositionNow()
+            guard let state, let selection = state.selection else { throw RhwpNativeHostError.invalidResponse }
+            let reply = try await send("selectionFormatting", ["selection": selection, "fontGeneration": state.fontGeneration])
+            let value = ((reply["formatting"] as? [String: Any])?[property] as? [String: Any])?["value"] as? Bool ?? false
+            try await adopt(send("executeCommand", ["command": ["command": "formatCharacters", property: !value]]))
+        }
+    }
+
+    public func submitCopy(cut: Bool, consume: @escaping ([String: Any]) throws -> Void) -> Task<Void, Error> {
+        enqueue { [self] in
+            try await finishCompositionNow()
+            guard let state, let selection = state.selection else { throw RhwpNativeHostError.invalidResponse }
+            if clipboardFragmentLimit > 0 {
+                let source: [String: Any] = ["kind": "text", "selection": selection]
+                let reply = try await send("copyFragment", ["source": source])
+                guard var payload = reply["payload"] as? [String: Any], let data = reply["data"] as? Data,
+                      !data.isEmpty, data.count <= clipboardFragmentLimit else { throw RhwpNativeHostError.invalidResponse }
+                payload["fragment"] = data
+                try consume(payload)
+                if cut {
+                    try await adopt(submit(["op": "removeFragment", "target": state.target, "source": source]))
+                }
+            } else {
+                let reply = try await send("copySelection")
+                guard let payload = reply["payload"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
+                try consume(payload)
+                if cut { try await adopt(send("cutSelection")) }
+            }
+        }
+    }
+
+    public func submitPasteFragment(_ data: Data) -> Task<Void, Error> {
+        enqueue { [self] in
+            try await finishCompositionNow()
+            guard let state, !data.isEmpty, data.count <= clipboardFragmentLimit else {
+                throw RhwpNativeHostError.failed(code: "invalidArgument", message: "문서 조각의 크기가 올바르지 않습니다.")
+            }
+            let result = try await owner.request(["op": "workerPasteFragment", "target": state.target], data: data)
+            try await adopt(result)
+        }
+    }
+
+    var tileSamplingBorder: Int { samplingBorder }
+
+    public func raster(page: Int, x: Double, y: Double, width: Double, height: Double,
+                       scale: Double, displayTile: Bool = false) async throws -> NativeRasterFrame {
+        guard let before = state else { throw RhwpNativeHostError.invalidResponse }
+        var arguments: [String: Any] = ["page": page, "fontGeneration": before.fontGeneration,
+            "region": ["x": x, "y": y, "width": width, "height": height], "scale": scale]
+        if displayTile && samplingBorder != 0 { arguments["samplingBorder"] = samplingBorder }
+        let frame = try await send("renderTiledRegion", arguments)
+        let width = try nativeInt(frame, "width"), height = try nativeInt(frame, "height")
+        let stride = try nativeInt(frame, "stride"), length = try nativeInt(frame, "byteLength")
+        let (expected, overflow) = height.multipliedReportingOverflow(by: stride)
+        guard width > 0, width <= 32_768, height > 0, height <= 32_768, stride >= width * 4,
+              !overflow, expected == length else { throw RhwpNativeHostError.invalidBufferLength }
+        guard let pixels = frame["data"] as? Data, pixels.count == length,
+              frame["pixelFormat"] as? String == "rgba8Premultiplied", frame["colorSpace"] as? String == "srgb"
+        else { throw RhwpNativeHostError.invalidBufferLength }
+        return NativeRasterFrame(pixels: pixels, width: width, height: height, stride: stride,
+            originX: frame["originX"] as? Int ?? Int((x * scale).rounded(.down)),
+            originY: frame["originY"] as? Int ?? Int((y * scale).rounded(.down)), scale: scale, revision: before.revision)
+    }
+
+    public func save(format: String, confirmLoss: @escaping (Int) async -> Bool = { _ in false },
+                     write: @escaping (Data) async throws -> Void) async throws {
+        try await queued { [self] in
+            try await finishCompositionNow()
+            let prepared = try await send("prepareSave", ["format": format])
+            guard let state, let token = prepared["token"] else { throw RhwpNativeHostError.invalidResponse }
+            let transaction: [String: Any] = ["documentId": state.documentID, "token": token]
+            do {
+                guard let data = prepared["data"] as? Data else { throw RhwpNativeHostError.invalidResponse }
+                guard let report = prepared["report"] as? [String: Any],
+                      report["schemaVersion"] as? Int == 1, let losses = report["count"] as? Int,
+                      losses >= 0 else { throw RhwpNativeHostError.invalidResponse }
+                if losses > 0, await !confirmLoss(losses) { throw CocoaError(.userCancelled) }
+                try await write(data)
+                _ = try await submit(transaction.merging(["op": "acknowledgeSave"]) { _, value in value })
+            } catch {
+                _ = try? await submit(transaction.merging(["op": "cancelSave"]) { _, value in value })
+                throw error
+            }
+            isUntitled = false
+            try await refresh()
+        }
+    }
+
+    private func finishCompositionNow() async throws {
+        if let composition = state?.compositionID {
+            try await adopt(send("commitComposition", ["compositionId": composition]))
+        }
+    }
+
+    /// Wait for input callbacks already delivered by the operating system.
+    public func drainInput() async { await operationTail?.value }
+
+    public func close() async throws {
+        if let closeTask { return try await closeTask.value }
+        closing = true
+        didChange = nil
+        let task = Task { [owner] in try await owner.close() }
+        closeTask = task
+        try await task.value
+    }
+}

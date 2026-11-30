@@ -25,6 +25,34 @@ internal static class DocumentHistorySmoke
                 result.Any(x => x.Kind == "본문" && x.Before == "양식" && x.After == "휴일 양식" && x.Anchor?.Paragraph == 2) &&
                 result.Any(x => x.Kind == "표" && x.Change == "추가" && x.CurrentObject is { Kind: "table", Slot: 0 }) &&
                 result.Any(x => x.Kind == "문단 서식") && result.Any(x => x.Change == "삭제" && x.Before == "끝"));
+            byte[] documentBytes = "edited document bytes"u8.ToArray();
+            var complete = await store.SaveAsync("복원", "원본.hwpx", original, default,
+                new DocumentSnapshot(DocumentFormat.Hwpx, documentBytes));
+            Check((await reopened.ListAsync(default)).Single(item => item.Id == complete.Id).CanRestore);
+            var document = await reopened.LoadSnapshotAsync(complete.Id, default);
+            Check(document.Format == DocumentFormat.Hwpx && document.Bytes.AsSpan().SequenceEqual(documentBytes));
+            string completePath = Path.Combine(tmp.FullName, complete.Id.ToString("N") + ".history");
+            using (var corruptedPayload = new FileStream(completePath, FileMode.Open, FileAccess.ReadWrite))
+            {
+                corruptedPayload.Position = corruptedPayload.Length - 1;
+                int last = corruptedPayload.ReadByte();
+                corruptedPayload.Position--;
+                corruptedPayload.WriteByte((byte)(last ^ 1));
+            }
+            try { await reopened.LoadSnapshotAsync(complete.Id, default); throw new InvalidOperationException("Corrupt history was accepted."); }
+            catch (InvalidDataException) { }
+            await store.DeleteAsync(complete.Id, default);
+            var legacy = new HistoryEntry(Guid.NewGuid(), "이전 기록", "이전.hwpx", DateTimeOffset.Now);
+            using (var oldFile = File.Create(Path.Combine(tmp.FullName, legacy.Id.ToString("N") + ".history")))
+            {
+                using var writer = new BinaryWriter(oldFile, System.Text.Encoding.UTF8, leaveOpen: true);
+                byte[] header = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(legacy);
+                writer.Write(header.Length); writer.Write(header);
+                System.Text.Json.JsonSerializer.Serialize(oldFile, original);
+            }
+            Check(!(await reopened.ListAsync(default)).Single(item => item.Id == legacy.Id).CanRestore &&
+                DocumentHistoryComparison.Compare(original, await store.LoadAsync(legacy.Id, default)).Count == 0);
+            await store.DeleteAsync(legacy.Id, default);
             var priorObjects = A(0, "") with { Controls = [new("image", 0, "a", "사진"), new("chart", 1, "b", "차트")] };
             var newObjects = priorObjects with { Controls = [new("image", 0, "c", "새 사진"), new("shape", 1, "d", "글상자")] };
             Check(DocumentHistoryComparison.Compare([priorObjects], [newObjects]).Count == 3);

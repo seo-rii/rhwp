@@ -46,7 +46,8 @@ public sealed partial class DocumentEditor
                 var focus = requested.Selection.Focus;
                 editorInfo = await worker.BeginEditAsync(context.Target, new(focus, focus), token);
             }
-            var (values, editable) = await worker.ReadTextShapeAsync(context.Target, requested.Selection, isBlock, token);
+            var (values, editable) = await worker.ReadTextShapeAsync(context.Target, requested.Selection, isBlock, token,
+                ExplicitCells(requested.Block));
             var form = new TextShapeDialog(Root, values[key]!.AsObject(), paragraph, editable, languages,
                 systemFontChooserAvailable ? () => worker.GetSystemFontFamiliesAsync(context.Target, token) : null);
             bool Current() => TextShapeTarget() is { } live && context.Matches(live.Page, live.Selection, live.Block);
@@ -55,7 +56,8 @@ public sealed partial class DocumentEditor
             {
                 if (!editable || TextShapeTarget() is not { } active || form.TakeChanges() is not { Count: > 0 } patch) return;
                 EditResult edit;
-                try { edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token); }
+                try { edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token,
+                    ExplicitCells(active.Block)); }
                 catch { form.Close(); throw; }
                 formattingRead?.Cancel();
                 lastFormattingContext = null;

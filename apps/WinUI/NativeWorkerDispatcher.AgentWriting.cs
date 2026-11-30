@@ -115,6 +115,6 @@ internal sealed partial class NativeWorkerDispatcher
         return await ApplyEdit(page.Target, new { op = multiline ? "pasteTextRange" : "replaceRange",
             target = page.Target, selection = range, text }, token);
 
-        static bool Same(TextPosition a, TextPosition b) => LocalAgentDocumentTools.SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset;
+        static bool Same(TextPosition a, TextPosition b) => LocalAgentDocumentTools.SameTextLeaf(a, b) && a.ScalarOffset == b.ScalarOffset && a.InlineAffinity == b.InlineAffinity;
     }
 }

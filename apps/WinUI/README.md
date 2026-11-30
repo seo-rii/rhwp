@@ -47,6 +47,33 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 & (Join-Path $out "Rhwp.WinUI.exe") (Resolve-Path ".\문서.hwpx").Path
 ```
 
+## MSIX 설치와 업데이트
+
+Windows SDK의 MakeAppx와 SignTool을 사용해 서명된 x64 설치 패키지를 만들 수 있습니다.
+위에서 빌드한 네이티브 DLL과 RHWP 아이콘을 포함합니다. 서명에는 현재 사용자의 개인 인증서
+저장소에 있는 코드 서명 인증서와 그 인증서의 게시자 이름을 사용합니다.
+
+```powershell
+$publish = Join-Path $PWD "output\winui-publish"
+dotnet publish apps/WinUI/Rhwp.WinUI.csproj -c Release -r win-x64 --self-contained true `
+    -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true -p:PublishSingleFile=false `
+    "-p:RhwpNativeDll=$dll" -o $publish
+$package = & .\apps\WinUI\Packaging\Build-Msix.ps1 -PublishDirectory $publish `
+    -OutputDirectory .\output\packages -Publisher $certificate.Subject -Version 1.0.0.1 `
+    -CertificateThumbprint $certificate.Thumbprint
+& (Join-Path (Split-Path $package.Package) "Install-Rhwp.ps1") -Launch
+```
+
+`$certificate`에는 `Cert:\CurrentUser\My`에 있는 발급된 인증서를 지정합니다.
+설치기는 SHA-256, Windows 서명 신뢰, 게시자, 앱 식별자와 버전을 검사합니다.
+인증서가 없는 빌드 환경에서는 `-Unsigned`로 패키지 구성을 검사할 수 있습니다.
+그 결과에는 `.unsigned.msix` 확장자가 붙습니다.
+
+공식 GitHub 릴리스에 서명된 `.msix`와 같은 이름의 `.msix.sha256` 파일을 함께 게시하면
+설치판의 **설정 → 업데이트**에서 확인하고 받을 수 있습니다. **다시 시작하여 설치**를
+누르면 열린 창마다 문서를 저장할지 확인합니다. 설치가 실패하면 Windows가 유지한 버전으로
+다시 열리며, 설정에서 결과를 확인할 수 있습니다.
+
 ## 파일 탐색기 미리 보기
 
 **설정 → 파일 → 파일 탐색기에서 한글 문서 미리 보기**를 켭니다. 탐색기에서 HWP 또는 HWPX를 선택하면 세부 정보 창에 첫 쪽 축소판이 표시됩니다. **Alt+P**로 미리 보기 창을 열면 같은 쪽을 크게 볼 수 있습니다. 이전 버전에서 켜 둔 경우 앱이 시작될 때 축소판을 함께 등록합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)
@@ -67,7 +94,10 @@ Backspace·Delete, Enter를 사용할 수 있습니다. 실행 취소와 다시 
 조합이 끝난 문서에서 동작합니다.
 
 **편집** 메뉴에서 실제 문서 선택을 복사하거나 잘라내고, Windows 클립보드에서 붙여넣습니다.
-본문은 텍스트와 HTML을 사용할 수 있습니다. 표 셀의 붙여넣기는 한 문단의 일반 텍스트를 사용합니다.
+rhwp 창 사이에서는 문단 서식·표·그림을 함께 옮길 수 있습니다. 본문이나 같은 셀 안에서
+글을 선택하거나, 표 전체 또는 그림을 선택한 뒤 복사합니다. 붙여넣을 때에는 선택한
+내용이 사용하는 서식과 그림을 대상 문서로 옮기며, 한 번에 실행 취소할 수 있습니다.
+다른 앱과는 일반 텍스트와 본문 HTML을 주고받습니다.
 
 문서의 표 셀을 우클릭해 **표 전체 선택**, **표 크기…**, **표 속성…**을 열 수 있습니다.
 표를 선택하면 화면에 보이는 쪽마다 표 둘레가 표시됩니다. **Esc** 또는 **F2**를 누르면
@@ -81,7 +111,10 @@ Backspace·Delete, Enter를 사용할 수 있습니다. 실행 취소와 다시 
 문단 정렬은 캐럿이나 한 문단 안의 선택에 적용하며, 지원하는 Native 라이브러리에서 표시됩니다.
 
 표 안에 들어 있는 표에서도 **표** 도구 모음으로 행·열을 추가하거나 지우고 셀을 병합·분할할 수 있습니다.
-로컬 AI 채팅에는 같은 문서의 표 셀을 지정해 안쪽에 새 표나 그림을 넣도록 요청할 수 있습니다.
+로컬 AI 채팅에서 수정안의 **실제 쪽 전후 비교**를 누르면 원본과 수정안을 Skia로 그려
+나란히 보여 줍니다. 여러 본문·서식·셀 변경은 **함께 승인**으로 적용하고 한 번에
+실행 취소할 수 있습니다. 대화 기록에서 이전 작업을 이어 가면 현재 문서를 다시 읽습니다.
+같은 문서의 표 셀을 지정해 안쪽에 새 표나 그림을 넣도록 요청할 수 있습니다.
 빈 셀은 `read_context`가 돌려준 `targetId`로 지정합니다. 그림 제안을 승인하면 Windows 파일 선택기가 열립니다.
 **표 전체 삭제**는 지정한 셀이 직접 속한 표를 삭제합니다. 안쪽 표를 지정하면 바깥 표와 이웃 표가 보존됩니다.
 보호된 표나 셀을 포함한 표는 삭제할 수 없으며, 승인한 삭제는 **Ctrl+Z** 한 번으로 되돌릴 수 있습니다.

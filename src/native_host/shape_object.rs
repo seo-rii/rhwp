@@ -65,6 +65,7 @@ fn owner(address: &NativePictureObjectAddress) -> NativeTextPosition {
         paragraph: address.paragraph,
         scalar_offset: 0,
         cell_path: address.cell_path.clone(),
+        inline_affinity: 0,
     }
 }
 

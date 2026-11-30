@@ -146,7 +146,7 @@ internal static partial class LocalAgentDocumentTools
             if (!SameTextLeaf(target.Range.Anchor, target.Range.Focus)) throw new InvalidDataException("Offset requires a single paragraph.");
             uint offset = relative.GetUInt32();
             if (offset > target.Text.EnumerateRunes().Count()) throw new InvalidDataException("Offset exceeds the observed paragraph.");
-            var p = target.Range.Anchor with { ScalarOffset = checked(Math.Min(target.Range.Anchor.ScalarOffset, target.Range.Focus.ScalarOffset) + offset) };
+            var p = AtRangeScalar(target.Range, checked(Math.Min(target.Range.Anchor.ScalarOffset, target.Range.Focus.ScalarOffset) + offset));
             range = new(p, p);
         }
         else if (context.Scope == "selection")
@@ -210,10 +210,10 @@ internal static partial class LocalAgentDocumentTools
             };
             if (context.CanInsertBodyParagraphs)
                 return NewBody(context, id, placement, point, paragraphs, style);
-            bool soleEmpty = context.FirstBody is { } begin && context.LastBody is { } end && SameTextLeaf(begin, end) && end.ScalarOffset == 0;
+            bool soleEmpty = context.FirstBody is { } begin && context.LastBody is { } end && SameTextLeaf(begin, end) && end.ScalarOffset == 0 && end.InlineAffinity == 0;
             // At the end an already empty trailing paragraph can be filled directly.
             if (placement == "start" && !soleEmpty) content += "\n";
-            if (placement == "end" && point.ScalarOffset > 0) content = "\n" + content;
+            if (placement == "end" && (point.ScalarOffset > 0 || point.InlineAffinity > 0)) content = "\n" + content;
             if (content.Length == 0) content = "\n";
         }
         if (style is not null) throw new NotSupportedException(point.CellPath.Length == 0

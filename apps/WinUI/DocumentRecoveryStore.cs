@@ -128,6 +128,8 @@ internal sealed class DocumentRecoveryStore(string directory)
 
     internal sealed class RecoveryLease(DocumentRecoveryStore store, string id, FileStream lease) : IDisposable
     {
+        internal string Id => id;
+
         private static ReadOnlySpan<byte> Magic => "RHWP-R1\n"u8;
         private const int PrefixBytes = 12;
         private const int MaxHeaderBytes = 64 * 1024;

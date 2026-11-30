@@ -17,7 +17,9 @@ public sealed partial class DocumentEditor
     private LocalAgentSelection? chatSelection;
     private readonly HashSet<LocalAgentEdit> queuedChatApprovals = new(ReferenceEqualityComparer.Instance);
 
-    private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args)
+    private void OnLocalAgentChatClicked(object sender, RoutedEventArgs args) => ShowLocalAgentChat(focusInstruction: true);
+
+    private void ShowLocalAgentChat(bool focusInstruction)
     {
         if (!DocumentActionsAvailable)
             return;
@@ -25,11 +27,12 @@ public sealed partial class DocumentEditor
         if (ChatProvider.ItemsSource is null)
         {
             ChatProvider.ItemsSource = Enum.GetValues<LocalAgentProvider>().Select(LocalAgentCli.DisplayName).ToArray();
-            ChatProvider.SelectedIndex = (int)PreferredLocalAgent;
+            ChatProvider.SelectedIndex = (int)(chatSession?.Provider ?? PreferredLocalAgent);
             ChatInstruction.MaxLength = LocalAgentCli.MaxInstructionLength;
         }
         ShowEditorSidePanel(EditorSidePanel.Chat);
         RefreshLocalAgentChat();
+        if (!focusInstruction) return;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!closing && LocalAgentChatPane.Visibility == Visibility.Visible)
@@ -65,9 +68,9 @@ public sealed partial class DocumentEditor
              (captured.Scope == "page" ? page.Page + 1 != captured.PageNumber && !review.HasPendingDocumentTarget : chatSelection?.Matches(editorInfo) != true)))
             review.Invalidate();
         if (CanQueueDirectEdit && ChatAutoApprove?.IsChecked == true && chatReview is { } autoReview)
-            foreach (var edit in edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
-                QueueChatApproval(autoReview, edit, automatic: true);
+            QueueAutomaticChatApprovals(autoReview);
         RefreshChatPreview();
+        RefreshChatBatchActions();
         if (LocalAgentChatPane.Visibility != Visibility.Visible) return;
 
         bool pending = edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying);
@@ -86,6 +89,7 @@ public sealed partial class DocumentEditor
             !string.IsNullOrWhiteSpace(ChatInstruction.Text);
         ChatStop.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
         ChatReset.IsEnabled = idle && hasTurns;
+        ChatHistory.IsEnabled = idle && AgentConversationKey() is not null;
     }
 
     private void SetChatStatus(string message, bool busy = false)
@@ -106,15 +110,19 @@ public sealed partial class DocumentEditor
         chatTurn?.UpdateActivity();
     }
 
-    private void OnResetChatClicked(object sender, RoutedEventArgs args)
+    private async void OnResetChatClicked(object sender, RoutedEventArgs args)
     {
         if (chatRequest is not null) return;
+        await PersistAgentConversationAsync(suspend: false);
         chatTurn = null;
         chatReview?.Invalidate();
         chatReview = null;
         chatSession = null;
         chatDocumentId = null;
         chatSelection = null;
+        archivedChatTurns.Clear();
+        restoredChatTurns.Clear();
+        chatArchiveSession = Guid.NewGuid().ToString("N");
         ChatAutoApprove.IsChecked = false;
         chatScroll.Reset();
         restoreChatOffset = null;
@@ -126,13 +134,18 @@ public sealed partial class DocumentEditor
     private void OnChatAutoApproveChanged(object sender, RoutedEventArgs args)
     {
         if (ChatAutoApprove.IsChecked == true && chatReview is { } review)
-            foreach (var edit in review.Edits.Where(e => e.Status == LocalAgentEditStatus.Pending))
-                QueueChatApproval(review, edit, automatic: true);
+            QueueAutomaticChatApprovals(review);
         chatTurn?.UpdateActivity();
     }
 
     private async void QueueChatApproval(LocalAgentReview review, LocalAgentEdit entry, bool automatic)
     {
+        if (chatBatchQueued) return;
+        if (agentComparisonReview == review && agentComparison?.Edits is [var compared] && ReferenceEquals(compared, entry))
+        {
+            QueueChatBatchApproval(review, [entry]);
+            return;
+        }
         if (!CanQueueDirectEdit || closing || chatReview != review || !queuedChatApprovals.Add(entry)) return;
         try { await EnqueueDirectEdit(Apply); }
         finally { queuedChatApprovals.Remove(entry); }
@@ -324,6 +337,8 @@ public sealed partial class DocumentEditor
                     content.Children.Add(new Expander { Header = "변경 내용 보기", Content = diff,
                         HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
                 else content.Children.Add(diff);
+                if (entry.Proposal.Operation is not (LocalAgentNewTab or LocalAgentPictureChoice or LocalAgentSelectEdit))
+                    content.Children.Add(AgentPageComparisonControl(review, entry));
                 if (entry.Proposal.Remote is { } remote)
                 {
                     var show = new HyperlinkButton { Content = $"{remote.Page.Page + 1}쪽에서 보기" };
@@ -388,7 +403,7 @@ public sealed partial class DocumentEditor
                 };
                 cards[entry.Id] = refresh;
                 if (ChatAutoApprove.IsChecked == true && entry.Status == LocalAgentEditStatus.Pending)
-                    QueueChatApproval(review, entry, automatic: true);
+                    QueueAutomaticChatApprovals(review);
             }
             refresh();
             FollowChatEnd();
@@ -430,13 +445,16 @@ public sealed partial class DocumentEditor
             turn.Children.Add(name);
             while (ChatMessages.Children.Count >= 12)
             {
+                ArchiveHiddenAgentTurn(ChatMessages.Children[0]);
                 if (!chatScroll.FollowsEnd && ChatMessages.Children[0] is FrameworkElement oldest)
                     restoreChatOffset = Math.Max(0, (restoreChatOffset ?? chatScroll.LastOffset) - oldest.ActualHeight - ChatMessages.Spacing);
                 ChatMessages.Children.RemoveAt(0);
             }
             ChatMessages.Children.Add(turn);
             FollowChatEnd();
-            chatTurn = submitted = new ChatTurn(this, turn, review);
+            chatTurn = submitted = new ChatTurn(this, turn, review, message);
+            archivedChatTurns.Add(submitted);
+            if (archivedChatTurns.Count > LocalAgentConversationStore.MaxTurns) archivedChatTurns.RemoveAt(0);
             ChatInstruction.Text = "";
             submitted.UpdateActivity();
             chatAgentRun = chatSession.SendAsync(message, context, (provider, prompt, _, token) =>
@@ -466,6 +484,7 @@ public sealed partial class DocumentEditor
         {
             chatRequest = null;
             chatAgentRun = null;
+            await PersistAgentConversationAsync(suspend: false);
             if (!closing) RefreshLocalAgentChat();
         }
     }

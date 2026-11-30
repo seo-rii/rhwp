@@ -68,10 +68,12 @@ public sealed partial class DocumentEditor
         await UpdateDirectGeometryAsync(followCaret: true);
     });
 
-    private async void OnPageColumnsClicked(object sender, RoutedEventArgs args)
+    private async void OnPageColumnsClicked(object sender, RoutedEventArgs args) => await ShowPageColumnsAsync((sender as FrameworkElement)?.Tag as string);
+
+    private async Task ShowPageColumnsAsync(string? preset, PageInfo? restorePage = null)
     {
         await SettleDirectInputAsync();
-        if (!pageLayoutCommandsAvailable || !DocumentActionsAvailable || page is not { } requested)
+        if (!pageLayoutCommandsAvailable || !DocumentActionsAvailable || (restorePage ?? page) is not { } requested)
             return;
 
         try
@@ -79,7 +81,7 @@ public sealed partial class DocumentEditor
             var token = CancellationToken.None;
             NativePageSetup setup = await worker.GetPageSetupAsync(requested, token);
             if (page?.Target != requested.Target || setup.Columns is not { } original) return;
-            if (sender is FrameworkElement { Tag: string preset } && int.TryParse(preset, out int count))
+            if (int.TryParse(preset, out int count))
             {
                 var columns = new NativePageColumns(count, 0, true, 2268);
                 if (columns != original)
@@ -118,10 +120,12 @@ public sealed partial class DocumentEditor
         catch (Exception error) { if (!closing) StatusText.Text = "다단 설정을 열 수 없습니다. " + error.Message; }
     }
 
-    private async void OnPageBorderFillClicked(object sender, RoutedEventArgs args)
+    private async void OnPageBorderFillClicked(object sender, RoutedEventArgs args) => await ShowPageBorderFillAsync();
+
+    private async Task ShowPageBorderFillAsync(PageInfo? restorePage = null)
     {
         await SettleDirectInputAsync();
-        if (!pageBorderFillAvailable || !DocumentActionsAvailable || page is not { } requested) return;
+        if (!pageBorderFillAvailable || !DocumentActionsAvailable || (restorePage ?? page) is not { } requested) return;
         try
         {
             var token = CancellationToken.None;
@@ -140,10 +144,12 @@ public sealed partial class DocumentEditor
         catch (Exception error) { if (!closing) StatusText.Text = "쪽 테두리/배경을 열 수 없습니다. " + error.Message; }
     }
 
-    private async void OnPageSetupClicked(object sender, RoutedEventArgs args)
+    private async void OnPageSetupClicked(object sender, RoutedEventArgs args) => await ShowPageSetupAsync();
+
+    private async Task ShowPageSetupAsync(PageInfo? restorePage = null)
     {
         await SettleDirectInputAsync();
-        if (!pageSetupAvailable || !DocumentActionsAvailable || page is not { } requested) return;
+        if (!pageSetupAvailable || !DocumentActionsAvailable || (restorePage ?? page) is not { } requested) return;
         try
         {
             var token = CancellationToken.None;

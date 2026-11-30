@@ -5,9 +5,13 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import re
 from statistics import median
+import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
@@ -186,18 +190,69 @@ def run(worker, document, rounds):
             "openMs": open_ms, "summary": summary, "samples": samples, "wrappedLayout": after}
 
 
+def compare_reflow(args):
+    """Replay the same native input in separate processes with/without tail reuse."""
+    records = {}
+    with tempfile.TemporaryDirectory(prefix="rhwp-native-reflow-") as temporary:
+        for mode in ("full", "converged"):
+            output = Path(temporary) / (mode + ".json")
+            environment = dict(os.environ, RHWP_REFLOW_CONVERGENCE="0" if mode == "full" else "1",
+                               RHWP_2424_PROFILE="1")
+            completed = subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).resolve()), "--library", args.library,
+                 "--fixture", str(args.fixture), "--rounds", str(args.rounds), "--output", str(output)],
+                env=environment, capture_output=True, text=True, check=False,
+            )
+            if completed.returncode:
+                raise AssertionError(f"{mode} input replay failed ({completed.returncode}):\n{completed.stderr[-12000:]}")
+            traces = [dict(zip(("section", "visited", "reusedPages", "sourceParagraph"), map(int, row)))
+                      for row in re.findall(r"RHWP_REFLOW sec=(\d+) visited=(\d+) reused_pages=(\d+) source_para=(\d+)",
+                                            completed.stderr)]
+            assert traces, f"{mode}: the source loop did not report its actual work"
+            records[mode] = {"result": json.loads(output.read_text(encoding="utf-8")), "traces": traces,
+                             "diagnostics": [line for line in completed.stderr.splitlines()
+                                             if line.startswith("RHWP_REFLOW")]}
+    # Preserve the original replays even if a strict display/work assertion below
+    # fails. A failed comparison must not erase the evidence needed to diagnose it.
+    if args.output:
+        args.output.write_text(json.dumps({"passed": False, **records}, indent=2, ensure_ascii=False) + "\n",
+                               encoding="utf-8")
+    def display(result):
+        return {"fixture": result["fixtureSha256"], "pages": result["pageCount"],
+                "samples": [{key: sample[key] for key in ("key", "caret", "frame")}
+                            for sample in result["samples"]], "wrappedLayout": result["wrappedLayout"]}
+    assert display(records["full"]["result"]) == display(records["converged"]["result"]), \
+        "Convergence changed a caret, page count, initial/adjacent/last tile, or wrapped layout"
+    full = records["full"]["traces"]
+    converged = records["converged"]["traces"]
+    assert not any(row["reusedPages"] for row in full), "The full reference unexpectedly reused a tail"
+    assert any(row["reusedPages"] > 0 for row in converged), "The input contract did not exercise tail reuse"
+    full_work = sum(row["visited"] for row in full)
+    converged_work = sum(row["visited"] for row in converged)
+    assert converged_work < full_work, "Convergence did not reduce actual visited source paragraphs"
+    return {"passed": True, "displayIdentical": True, "fullVisited": full_work, "convergedVisited": converged_work,
+            "reusedPages": sum(row["reusedPages"] for row in converged), **records}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True)
     parser.add_argument("--fixture", type=Path, default=Path(__file__).resolve().parents[3] /
                         "samples/issue2006/1790387_prep_final_report.hwpx")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--compare-reflow", action="store_true",
+                        help="Replay full/converged source loops and require identical display with less work.")
     parser.add_argument("--output", type=Path, help="Write all samples and pixel digests as JSON.")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    with NativeWorker(args.library) as owner:
-        result = run(owner, args.fixture.read_bytes(), args.rounds)
+    if args.compare_reflow:
+        result = compare_reflow(args)
+    else:
+        with NativeWorker(args.library) as owner:
+            result = run(owner, args.fixture.read_bytes(), args.rounds)
     if args.output:
         args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps(result["summary"], indent=2, ensure_ascii=False))
+    summary = {key: result[key] for key in ("displayIdentical", "fullVisited", "convergedVisited", "reusedPages")} \
+        if args.compare_reflow else result["summary"]
+    print(json.dumps(summary, indent=2, ensure_ascii=False))

@@ -9,7 +9,8 @@ public sealed partial class DocumentEditor
 
     private CellFormatTarget? CurrentCellFormatTarget =>
         cellAppearanceAvailable && selectedTableCells is { } block && IsCurrentTablePage(block.Sheet)
-            ? new(new(block.Selection.Anchor, block.Selection.Focus), block.Phase == CellSelectionPhase.WholeTable) : null;
+            ? new(new(block.Selection.Anchor, block.Selection.Focus), block.Phase == CellSelectionPhase.WholeTable,
+                ExplicitCells(block)) : null;
 
     private async Task ShowCellAppearanceAsync(string section, bool wholeTable = false)
     {
@@ -17,7 +18,8 @@ public sealed partial class DocumentEditor
         if (!cellAppearanceAvailable || !DocumentActionsAvailable || !TryGetTableToolbarContext(out var context))
             return;
         bool Current() => TryGetTableToolbarContext(out var current) && context.Matches(current);
-        var cells = new CellFormatTarget(context.Selection, wholeTable || context.All || context.Object is not null);
+        var cells = new CellFormatTarget(context.Selection, wholeTable || context.All || context.Object is not null,
+            wholeTable ? null : ExplicitCells(context.Block));
         try
         {
             var appearance = await worker.ReadCellAppearanceAsync(context.Page.Target, cells, CancellationToken.None);
@@ -74,7 +76,7 @@ public sealed partial class DocumentEditor
             return;
         var sheet = live with { Page = Math.Min(block.Sheet.Page, live.PageCount - 1) };
         var cells = await worker.SelectTableCellsAsync(sheet, CancellationToken.None, anchor: block.Selection.Anchor,
-            focus: block.Selection.Focus, all: block.Phase == CellSelectionPhase.WholeTable);
+            focus: block.Selection.Focus, all: block.Phase == CellSelectionPhase.WholeTable, cells: ExplicitCells(block));
         if (cells is not null)
             SetTableCellBlock(sheet, cells, block.Phase);
     }

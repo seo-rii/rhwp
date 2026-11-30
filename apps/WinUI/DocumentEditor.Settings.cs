@@ -56,6 +56,7 @@ public sealed partial class DocumentEditor
 
         editorBusy = true;
         RefreshButtons();
+        using var settingsLifetime = new CancellationTokenSource();
         try
         {
             var theme = new ComboBox
@@ -88,9 +89,15 @@ public sealed partial class DocumentEditor
                 Items = { "상단 메뉴 옆", "상단 메뉴 아래" }, SelectedIndex = (int)preferences.TabPlacement,
             };
             AutomationProperties.SetAutomationId(tabPlacement, "DocumentTabPlacement");
+            var restoreWorkspace = new CheckBox
+            {
+                Content = "다시 시작할 때 창과 문서 탭 복원",
+                IsChecked = preferences.RestoreWorkspaceOnStartup,
+            };
+            AutomationProperties.SetAutomationId(restoreWorkspace, "RestoreWorkspaceOnStartup");
             var general = new StackPanel
             {
-                Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs, tabPlacement },
+                Spacing = 16, Children = { theme, provider, objectProperties, openDocumentsInTabs, tabPlacement, restoreWorkspace },
             };
 
             var smoothNavigation = new CheckBox
@@ -159,6 +166,7 @@ public sealed partial class DocumentEditor
             AddSettingsTab(tabs, "글꼴", "SettingsFontsTab", ScrollSettings(fonts));
             AddSettingsTab(tabs, "파일", "SettingsFilesTab", ScrollSettings(files));
             AddSettingsTab(tabs, "단축키", "SettingsShortcutsTab", CreateShortcutSettings());
+            AddSettingsTab(tabs, "업데이트", "SettingsUpdatesTab", CreateUpdateSettings(settingsLifetime.Token, settingsLifetime.Cancel));
 
             void ObserveChoice(ComboBox choice, Func<EditorPreferences, int, EditorPreferences> change)
             {
@@ -194,6 +202,7 @@ public sealed partial class DocumentEditor
             ObserveChoice(tabPlacement, (s, v) => s with { TabPlacement = (DocumentTabPlacement)v });
             ObserveChoice(recentCount, (s, v) => s with { RecentFontCount = v + 1 });
             ObserveToggle(openDocumentsInTabs, (s, v) => s with { OpenDocumentsInTabs = v });
+            ObserveToggle(restoreWorkspace, (s, v) => s with { RestoreWorkspaceOnStartup = v });
             ObserveToggle(smoothNavigation, (s, v) => s with { SmoothKeyboardNavigation = v });
             ObserveToggle(showRecent, (s, v) => s with { ShowRecentFonts = v });
             ObserveToggle(autoSave, (s, v) => s with { AutoSaveOriginal = v });
@@ -204,7 +213,7 @@ public sealed partial class DocumentEditor
             ObserveNumber(recoveryInterval, (s, v) => s with { RecoveryIntervalMinutes = v });
             ObserveNumber(idleDelay, (s, v) => s with { IdleDelaySeconds = v });
 
-            await PropertyWindow.ShowAsync(OwnerWindow, "설정", tabs, apply: null, height: 500);
+            await PropertyWindow.ShowAsync(OwnerWindow, "설정", tabs, apply: null, height: 500, cancellation: settingsLifetime.Token);
         }
         catch (Exception error)
         {
@@ -213,6 +222,7 @@ public sealed partial class DocumentEditor
         }
         finally
         {
+            settingsLifetime.Cancel();
             editorBusy = false;
             if (!closing)
             {
@@ -220,6 +230,7 @@ public sealed partial class DocumentEditor
                 RestorePageEditFocus();
             }
         }
+        await CompleteRequestedUpdateAsync();
     }
 
     private static TextBlock SettingsHeading(string text)

@@ -105,8 +105,10 @@ public sealed partial class DocumentEditor
     {
         uint leftParagraph = left.CellPath.Length > 0 ? left.CellPath[^1].Paragraph : left.Paragraph;
         uint rightParagraph = right.CellPath.Length > 0 ? right.CellPath[^1].Paragraph : right.Paragraph;
-        return leftParagraph == rightParagraph ? left.ScalarOffset.CompareTo(right.ScalarOffset) :
-            leftParagraph.CompareTo(rightParagraph);
+        int order = leftParagraph.CompareTo(rightParagraph);
+        if (order != 0) return order;
+        order = left.ScalarOffset.CompareTo(right.ScalarOffset);
+        return order != 0 ? order : left.InlineAffinity.CompareTo(right.InlineAffinity);
     }
 
     [DllImport("user32.dll", ExactSpelling = true)]

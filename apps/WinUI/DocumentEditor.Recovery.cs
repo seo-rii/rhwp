@@ -116,36 +116,13 @@ public sealed partial class DocumentEditor
 
     private async Task<bool> TryCheckpointRecoveryAsync(DocumentTarget target, DocumentFormat format)
     {
-        PreparedDocumentSave prepared = await worker.PrepareSaveAsync(target, format, CancellationToken.None);
-        Exception? failure = null;
-        try
-        {
-            if (prepared.Report.Count != 0)
-                return false;
-
-            recoveryLease ??= await GetRecoveryStore().CreateAsync();
-            await recoveryLease.SaveAsync(target.Revision, format, fileName, prepared.Bytes);
-            checkpointTarget = target;
-            recoverySavedAt = Environment.TickCount64;
-            return true;
-        }
-        catch (Exception error)
-        {
-            failure = error;
-            throw;
-        }
-        finally
-        {
-            try
-            {
-                // A recovery checkpoint keeps the worker's document dirty.
-                await worker.CancelSaveAsync(prepared);
-            }
-            catch (Exception error) when (failure is not null)
-            {
-                failure.Data["NativeRecoveryCleanup"] = error;
-            }
-        }
+        DocumentRecoverySnapshot snapshot = await worker.ExportRecoverySnapshotAsync(target, format, CancellationToken.None);
+        if (snapshot.Report.Count != 0) return false;
+        recoveryLease ??= await GetRecoveryStore().CreateAsync();
+        await recoveryLease.SaveAsync(target.Revision, format, fileName, snapshot.Bytes);
+        checkpointTarget = target;
+        recoverySavedAt = Environment.TickCount64;
+        return true;
     }
 
     private async Task ClearRecoveryAsync()

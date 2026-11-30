@@ -10,10 +10,13 @@
     <Compile Include="../WinUI/ChatScrollState.cs" Link="ChatScrollState.cs" />
     <Compile Include="../WinUI/LocalAgentDocumentTools*.cs" />
     <Compile Include="../WinUI/LocalAgentChat.cs" Link="LocalAgentChat.cs" />
+    <Compile Include="../WinUI/LocalAgentConversationStore.cs" Link="LocalAgentConversationStore.cs" />
     <Compile Include="../WinUI/ExplorerPreview*.cs" />
     <Compile Include="../WinUI/FileActivation.cs" Link="FileActivation.cs" />
     <Compile Include="../WinUI/EditorLaunchRequest.cs" Link="EditorLaunchRequest.cs" />
     <Compile Include="../WinUI/DocumentWorkProgress.cs" Link="DocumentWorkProgress.cs" />
+    <Compile Include="../WinUI/AppUpdateService.cs" Link="AppUpdateService.cs" />
+    <Compile Include="../WinUI/EditorShortcuts.cs" Link="EditorShortcuts.cs" />
     <Compile Include="../WinUI/EditorPreferences.cs" Link="EditorPreferences.cs" />
     <Compile Include="../WinUI/LocalAgentReview.cs" Link="LocalAgentReview.cs" />
     <Compile Include="../WinUI/LocalAgentTranscript.cs" Link="LocalAgentTranscript.cs" />
@@ -23,6 +26,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.cs" Link="NativeWorkerDispatcher.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.AgentWriting.cs" Link="NativeWorkerDispatcher.AgentWriting.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.AgentPreview.cs" Link="NativeWorkerDispatcher.AgentPreview.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.AgentBatch.cs" Link="NativeWorkerDispatcher.AgentBatch.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Accessibility.cs" Link="NativeWorkerDispatcher.Accessibility.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Editor.cs" Link="NativeWorkerDispatcher.Editor.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.DirectEdit.cs" Link="NativeWorkerDispatcher.DirectEdit.cs" />
@@ -33,6 +37,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.Search.cs" Link="NativeWorkerDispatcher.Search.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Save.cs" Link="NativeWorkerDispatcher.Save.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Recovery.cs" Link="NativeWorkerDispatcher.Recovery.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.DocumentSnapshot.cs" Link="NativeWorkerDispatcher.DocumentSnapshot.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Pdf.cs" Link="NativeWorkerDispatcher.Pdf.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Markup.cs" Link="NativeWorkerDispatcher.Markup.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Table.cs" Link="NativeWorkerDispatcher.Table.cs" />
@@ -48,6 +53,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableObject.cs" Link="NativeWorkerDispatcher.TableObject.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.ObjectDeletion.cs" Link="NativeWorkerDispatcher.ObjectDeletion.cs" />
     <Compile Include="../WinUI/LivePdfContract.cs" Link="LivePdfContract.cs" />
+    <Compile Include="../WinUI/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
     <Compile Include="../WinUI/DocumentHistory.cs" Link="DocumentHistory.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.History.cs" Link="NativeWorkerDispatcher.History.cs" />
     <Compile Include="../WinUI/DocumentFileStore.cs" Link="DocumentFileStore.cs" />

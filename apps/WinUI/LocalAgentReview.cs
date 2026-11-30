@@ -86,8 +86,10 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
                 throw new InvalidOperationException("This turn has reached its edit limit. Start another turn.");
             entry = new(edits.Count + 1, source, proposal) { ToolCall = toolCall };
             if (!TryResolve(entry, current, out _) || edits.Any(e => e.Proposal.TargetId == proposal.TargetId &&
-                (e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying ||
-                 e.Status == LocalAgentEditStatus.Rejected && e.Proposal.Replacement == proposal.Replacement)))
+                (e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying &&
+                    (!LocalAgentBatchPlan.CanCombine(e) || !LocalAgentBatchPlan.CanCombine(entry) ||
+                     e.ToolCall?.Name == toolCall?.Name) ||
+                 e.Status == LocalAgentEditStatus.Rejected && e.Proposal.Replacement == proposal.Replacement && e.ToolCall?.Name == toolCall?.Name)))
                 throw new InvalidOperationException("This target has changed, has a pending edit, or the same change was already rejected.");
             edits.Add(entry);
             replacementBytes += proposal.Replacement.Length;
@@ -129,7 +131,7 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
     }
 
     private static bool SamePosition(TextPosition a, TextPosition b) => a.Section == b.Section &&
-        a.Paragraph == b.Paragraph && a.ScalarOffset == b.ScalarOffset && a.CellPath.SequenceEqual(b.CellPath);
+        a.Paragraph == b.Paragraph && a.ScalarOffset == b.ScalarOffset && a.InlineAffinity == b.InlineAffinity && a.CellPath.SequenceEqual(b.CellPath);
 
     internal bool Begin(LocalAgentEdit edit)
     {
@@ -141,6 +143,39 @@ internal sealed class LocalAgentReview(LocalAgentContext initial)
         }
         EditChanged?.Invoke(edit);
         return true;
+    }
+
+    internal bool BeginBatch(IReadOnlyList<LocalAgentEdit> entries)
+    {
+        lock (gate)
+        {
+            if (invalid || entries.Count == 0 || entries.Distinct(ReferenceEqualityComparer.Instance).Count() != entries.Count ||
+                entries.Any(edit => edit.Status != LocalAgentEditStatus.Pending || !edits.Exists(e => ReferenceEquals(e, edit)))) return false;
+            foreach (var edit in entries) edit.Status = LocalAgentEditStatus.Applying;
+        }
+        foreach (var edit in entries) EditChanged?.Invoke(edit);
+        return true;
+    }
+
+    internal void FinishBatch(IReadOnlyList<LocalAgentEdit> entries, LocalAgentEditStatus status, LocalAgentContext? updated = null)
+    {
+        LocalAgentEdit[] affected;
+        lock (gate)
+        {
+            if (entries.Any(edit => !edits.Exists(e => ReferenceEquals(e, edit)) || edit.Status != LocalAgentEditStatus.Applying)) return;
+            foreach (var edit in entries) edit.Status = status;
+            affected = entries.ToArray();
+            if (updated is not null)
+            {
+                current = updated;
+                var stale = edits.Where(e => e.Status == LocalAgentEditStatus.Pending && !TryResolve(e, current, out _)).ToArray();
+                foreach (var edit in stale) edit.Status = LocalAgentEditStatus.Stale;
+                affected = affected.Concat(stale).ToArray();
+            }
+            changed.TrySetResult();
+            changed = NewSignal();
+        }
+        foreach (var edit in affected) EditChanged?.Invoke(edit);
     }
 
     internal void Finish(LocalAgentEdit edit, LocalAgentEditStatus status, LocalAgentContext? updated = null)

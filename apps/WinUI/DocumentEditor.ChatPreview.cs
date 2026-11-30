@@ -21,6 +21,7 @@ public sealed partial class DocumentEditor
 
     private void ClearChatPreview()
     {
+        ClearAgentPageComparison();
         previewRequest?.Cancel();
         previewRequest = null;
         previewReview = null;

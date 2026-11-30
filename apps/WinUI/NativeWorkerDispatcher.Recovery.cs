@@ -2,10 +2,28 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
+internal sealed record DocumentSnapshot(DocumentFormat Format, byte[] Bytes);
+
 internal sealed record RecoveredDocument(PageInfo Page, NativeDocumentInfo Info);
 
 internal sealed partial class NativeWorkerDispatcher
 {
+    internal async Task<DocumentSnapshot> CaptureSnapshotAsync(DocumentTarget expected, CancellationToken cancellation)
+    {
+        Exception? failure = null;
+        foreach (DocumentFormat format in new[] { DocumentFormat.Hwpx, DocumentFormat.Hwp })
+        {
+            try
+            {
+                DocumentRecoverySnapshot snapshot = await ExportRecoverySnapshotAsync(expected, format, cancellation);
+                if (snapshot.Report.Count == 0) return new(format, snapshot.Bytes);
+            }
+            catch (NativeRequestException error) when (error.Code is "unsupported" or "documentError")
+            { failure = error; }
+        }
+        throw new InvalidOperationException("이 문서는 내용을 보존한 스냅샷으로 저장할 수 없습니다.", failure);
+    }
+
     public Task<RecoveredDocument> OpenRecoveryAsync(byte[] bytes, CancellationToken cancellation) =>
         Dispatch(token =>
         {

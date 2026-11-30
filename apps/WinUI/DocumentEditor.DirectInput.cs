@@ -74,6 +74,17 @@ public sealed partial class DocumentEditor
         if (!point.Properties.IsLeftButtonPressed)
             return;
 
+        if (IsKeyPressed(VirtualKey.Control) && !IsKeyPressed(VirtualKey.Menu) && !HasActiveComposition &&
+            AcceptPageInput(point.Position, out PageInfo cellPage, out Point cellPoint))
+        {
+            args.Handled = true;
+            lastPageClick = null;
+            CancelKeyboardNavigation();
+            _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
+            _ = EnqueueDirectEdit(() => ToggleTableCellAsync(cellPage, cellPoint));
+            return;
+        }
+
         CancelKeyboardNavigation();
         ClearTableObjectSelection();
         ClearPictureObjectSelection();
@@ -454,7 +465,8 @@ public sealed partial class DocumentEditor
     }
 
     private static bool SamePosition(TextPosition left, TextPosition right) =>
-        SharesTextLeaf(left, right) && left.ScalarOffset == right.ScalarOffset;
+        SharesTextLeaf(left, right) && left.ScalarOffset == right.ScalarOffset &&
+        left.InlineAffinity == right.InlineAffinity;
 
     private bool CanQueueDirectEdit => !closing && !picking && documentRequest is null &&
         (!editorBusy || directQueueRunning);
