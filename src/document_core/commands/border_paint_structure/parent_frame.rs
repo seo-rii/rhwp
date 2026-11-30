@@ -50,7 +50,11 @@ impl DocumentCore {
         let mut resources = Resources::new(&self.document.bin_data_content);
         let mut prefix = vec![coordinate(si)?, coordinate(pi)?];
         for (depth, &(ti, ci, leaf)) in parents.iter().enumerate() {
-            let paragraph = self.resolve_paragraph_by_path(si, pi, &parents[..depth])?;
+            let paragraph = if depth == 0 {
+                self.get_render_paragraph_ref(si, pi)?
+            } else {
+                self.resolve_paragraph_by_path(si, pi, &parents[..depth])?
+            };
             prefix.extend([coordinate(ti)?, coordinate(ci)?]);
             if let Some(Control::Table(table)) = paragraph.controls.get(ti) {
                 let cell = table.cells.get(ci).ok_or_else(error)?;
