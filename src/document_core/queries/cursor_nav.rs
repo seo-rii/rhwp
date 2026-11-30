@@ -2011,6 +2011,48 @@ impl DocumentCore {
             .then_some(control)
         }
 
+        // An inline table may be a sibling of the host TextLine. An empty run
+        // after it starts at the next logical slot, so text line starts cannot
+        // be used to limit a selection consisting entirely of painted objects.
+        fn collect_graphic_selection(
+            node: &RenderNode,
+            section: usize,
+            paragraph: usize,
+            target: Option<SelectionCellTarget<'_>>,
+            source: &Paragraph,
+            selected: &mut std::collections::BTreeMap<usize, bool>,
+            page: u32,
+            rects: &mut Vec<String>,
+        ) {
+            if !node.visible
+                || node.cell_frame_paint
+                || node.node_type.is_page_area()
+                || matches!(node.node_type, RenderNodeType::FootnoteArea)
+                || matches!(&node.node_type, RenderNodeType::TextLine(line) if line.caption_owner.is_some())
+            {
+                return;
+            }
+            if let Some(found) = graphic_control_index(node, section, paragraph, target, source)
+                .and_then(|index| selected.get_mut(&index))
+            {
+                let b = &node.bbox;
+                if b.width > 0.0 && b.height > 0.0 {
+                    *found = true;
+                    rects.push(format!(
+                        r#"{{"pageIndex":{},"x":{:.1},"y":{:.1},"width":{:.1},"height":{:.1}}}"#,
+                        page, b.x, b.y, b.width, b.height
+                    ));
+                }
+                // The contents of a selected table belong to its cells.
+                return;
+            }
+            for child in &node.children {
+                collect_graphic_selection(
+                    child, section, paragraph, target, source, selected, page, rects,
+                );
+            }
+        }
+
         // 본문 캐럿과 선택 줄의 시작이 같은 인라인 개체의 논리 칸을 사용한다.
         fn body_cursor_control_index(
             node: &RenderNode,
@@ -2642,6 +2684,45 @@ impl DocumentCore {
                         if !tree_cache.iter().any(|(p, _)| *p == pn) {
                             tree_cache.push((pn, selection_tree(pn)?));
                         }
+                    }
+                }
+            }
+
+            if start_para_idx == end_para_idx
+                && para.controls.len() >= sel_end - sel_start
+                && para
+                    .controls
+                    .iter()
+                    .any(|c| matches!(c, Control::Table(_) | Control::Picture(_)))
+            {
+                let mut graphics: std::collections::BTreeMap<_, _> = para
+                    .controls
+                    .iter()
+                    .zip(find_logical_control_positions(para))
+                    .enumerate()
+                    .filter(|(_, (control, position))| {
+                        (sel_start..sel_end).contains(position)
+                            && matches!(control, Control::Table(_) | Control::Picture(_))
+                            && control.is_treat_as_char_object()
+                    })
+                    .map(|(index, _)| (index, false))
+                    .collect();
+                if graphics.len() == sel_end - sel_start {
+                    let mut frames = Vec::new();
+                    for (page, tree) in &tree_cache {
+                        collect_graphic_selection(
+                            &tree.root,
+                            section_idx,
+                            para_idx,
+                            cell_target,
+                            para,
+                            &mut graphics,
+                            *page,
+                            &mut frames,
+                        );
+                    }
+                    if graphics.values().all(|found| *found) {
+                        return Ok(format!("[{}]", frames.join(",")));
                     }
                 }
             }
