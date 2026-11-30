@@ -275,6 +275,7 @@ impl DocumentCore {
                     paragraph: s.cell_para_index,
                 })
                 .collect(),
+            inline_affinity: 0,
         };
         let last = position
             .cell_path
