@@ -2,6 +2,7 @@
 //! The apartment owns all HWNDs. The worker obtains its own marshaled IStream.
 #![allow(non_snake_case)]
 
+mod thumbnail;
 mod view;
 mod worker;
 
@@ -28,6 +29,7 @@ use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandlerFrame, IPreviewH
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, MSG};
 
 const PREVIEW_CLSID: GUID = GUID::from_u128(0xe9b092c1_cafb_4f07_8f2e_9058990e8526);
+const THUMBNAIL_CLSID: GUID = GUID::from_u128(0x6b75c145_6a40_41f3_9e0a_17fb3a2b25b5);
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,10 +74,11 @@ pub unsafe extern "system" fn DllGetClassObject(
     let Some(clsid) = clsid.as_ref() else {
         return E_POINTER;
     };
-    if *clsid != PREVIEW_CLSID {
+    if *clsid != PREVIEW_CLSID && *clsid != THUMBNAIL_CLSID {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
     let factory: IClassFactory = PreviewFactory {
+        thumbnail: *clsid == THUMBNAIL_CLSID,
         _lease: ModuleLease::new(),
     }
     .into();
@@ -93,6 +96,7 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 
 #[implement(IClassFactory, Agile = false)]
 struct PreviewFactory {
+    thumbnail: bool,
     _lease: ModuleLease,
 }
 
@@ -106,6 +110,11 @@ impl IClassFactory_Impl for PreviewFactory_Impl {
         check_out(iid, out)?;
         if !outer.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        if self.thumbnail {
+            let handler: windows::Win32::UI::Shell::IThumbnailProvider =
+                thumbnail::Thumbnail::new().into();
+            return unsafe { handler.query(iid, out).ok() };
         }
         // Direct DLL clients can bypass the COM Apartment registration. The
         // handler's HWND and Rc state must be created and released in one STA.
@@ -203,19 +212,27 @@ impl Drop for Handler {
 
 impl IInitializeWithStream_Impl for Handler_Impl {
     fn Initialize(&self, stream: Ref<IStream>, mode: u32) -> Result<()> {
-        let stream = stream.ok()?;
-        if mode & 3 == STGM_WRITE.0 {
-            return Err(STG_E_ACCESSDENIED.into());
-        }
-        if mode & 3 == 3 {
-            return Err(E_INVALIDARG.into());
-        }
-        if self.stream.borrow().is_some() {
-            return Err(ERROR_ALREADY_INITIALIZED.to_hresult().into());
-        }
-        self.stream.replace(Some(stream.clone()));
-        Ok(())
+        initialize_stream(&self.stream, stream, mode)
     }
+}
+
+fn initialize_stream(
+    slot: &RefCell<Option<IStream>>,
+    stream: Ref<IStream>,
+    mode: u32,
+) -> Result<()> {
+    let stream = stream.ok()?;
+    if mode & 3 == STGM_WRITE.0 {
+        return Err(STG_E_ACCESSDENIED.into());
+    }
+    if mode & 3 == 3 {
+        return Err(E_INVALIDARG.into());
+    }
+    if slot.borrow().is_some() {
+        return Err(ERROR_ALREADY_INITIALIZED.to_hresult().into());
+    }
+    slot.replace(Some(stream.clone()));
+    Ok(())
 }
 
 impl IObjectWithSite_Impl for Handler_Impl {
