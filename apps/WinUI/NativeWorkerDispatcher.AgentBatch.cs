@@ -79,10 +79,10 @@ internal sealed class PreparedAgentBatch(NativeWorkerDispatcher worker, PageInfo
 
 internal sealed partial class NativeWorkerDispatcher
 {
-    internal async Task<PageFrame> RenderAgentComparisonPageAsync(PageInfo document, uint number, CancellationToken token)
+    internal async Task<PageFrame> RenderAgentPageAsync(PageInfo document, uint number, CancellationToken token, int maxEdge = 960)
     {
         var sheet = await GetPageAsync(document, number, token).ConfigureAwait(false);
-        double scale = Math.Min(1, 960 / Math.Max(sheet.Width, sheet.Height));
+        double scale = Math.Min(1, maxEdge / Math.Max(sheet.Width, sheet.Height));
         return await RenderAsync(sheet, new(new(0, 0, sheet.Width, sheet.Height), scale, scale), token).ConfigureAwait(false);
     }
 

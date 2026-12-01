@@ -154,7 +154,7 @@ public sealed partial class DocumentEditor
                         if (number >= document.PageCount) pageContent = ChatText(label == "원본" ? "새로 추가되는 쪽" : "삭제되는 쪽", 12);
                         else
                         {
-                            var frame = await owner.RenderAgentComparisonPageAsync(document, number, comparisonToken);
+                            var frame = await owner.RenderAgentPageAsync(document, number, comparisonToken);
                             if (agentComparison != ready || request.IsCancellationRequested) return;
                             var bitmap = new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);
                             using (var pixels = bitmap.PixelBuffer.AsStream()) pixels.Write(frame.Bgra, 0, frame.Bgra.Length);

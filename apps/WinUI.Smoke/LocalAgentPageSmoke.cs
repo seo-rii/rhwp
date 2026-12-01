@@ -189,16 +189,18 @@ internal static partial class LocalAgentSmoke
             await Emit(new { type = "stream_event", @event = new { type = "message_start", message = new { id = "msg" } } });
             await Emit(new { type = "stream_event", @event = new { type = "content_block_delta", delta = new { type = "text_delta", text = "첫" } } });
         }
+        bool readImages = prompt.TrimEnd() == PageImageInstruction;
+        string[] requiredTools = readImages ? ["read_context", "read_page_image"] : ["read_context", "propose_page_edit", "review_edits"];
         Assert(command == (editorExe ?? Environment.ProcessPath) && args is [LocalAgentMcpServer.Command, _] &&
             args[1] == Path.GetFileName(Environment.CurrentDirectory) &&
-            new[] { "read_context", "propose_page_edit", "review_edits" }.All(n => allowed.Contains(n)) &&
+            requiredTools.All(n => allowed.Contains(n)) &&
             allowed.Distinct().Count() == allowed.Length, "actual provider command and scoped allowlist");
         string[] launch = Path.GetFileNameWithoutExtension(command) == "dotnet" ? [typeof(LocalAgentSmoke).Assembly.Location] : [];
         using var child = Process.Start(LocalAgentCli.CreateStartInfo(command, Environment.CurrentDirectory, [.. launch, .. args]))
             ?? throw new InvalidOperationException("Could not start MCP child.");
         if (editorExe is null)
             await File.WriteAllLinesAsync("provider-pids.txt", [Environment.ProcessId.ToString(), child.Id.ToString()]);
-        using var timeout = new CancellationTokenSource(editorExe is null ? Timeout : TimeSpan.FromSeconds(90));
+        using var timeout = new CancellationTokenSource(editorExe is null && !readImages ? Timeout : TimeSpan.FromSeconds(90));
         int id = 0;
         await Send("initialize", new { protocolVersion = "2025-11-25" });
         JsonElement tools = await Send("tools/list", new { });
@@ -208,7 +210,7 @@ internal static partial class LocalAgentSmoke
         using var doc = JsonDocument.Parse(read.GetProperty("content")[0].GetProperty("text").GetString()!);
         string sha = doc.RootElement.GetProperty("sha256").GetString()!;
         using var turnInput = editorExe is null ? null : JsonDocument.Parse(prompt[(prompt.IndexOf("\n\n", StringComparison.Ordinal) + 2)..]);
-        string? instruction = turnInput?.RootElement.GetProperty("instruction").GetString();
+        string? instruction = readImages ? PageImageInstruction : turnInput?.RootElement.GetProperty("instruction").GetString();
         bool tableTurn = instruction is null or "REVIEW" or "AUTO" or "AUTO_NEXT";
         const string nextCell = "둘째 칸을 확인합니다.";
         string finalItem = tableTurn ? "result" : "msg";
@@ -216,6 +218,7 @@ internal static partial class LocalAgentSmoke
         {
             "WRITE_BODY" => await WriteBlankDocument(),
             "CANCEL_PICTURE" => await CancelPicture(),
+            PageImageInstruction => await ReadProviderPageImagesAsync(provider, Call, Emit, thread),
             _ => await ReviewTableCells(),
         };
         child.StandardInput.Close();
@@ -398,8 +401,8 @@ internal static partial class LocalAgentSmoke
                 Assert(original!.Paragraphs.Single(p => SameAddress(p, owner)).Text.Length == 0,
                     "previewing the host paragraph leaves the open form untouched");
                 uint comparedPage = preview.AffectedPages.First();
-                PageFrame originalPixels = await worker.RenderAgentComparisonPageAsync(preview.Before, comparedPage, token);
-                PageFrame proposedPixels = await preview.Worker.RenderAgentComparisonPageAsync(preview.After, comparedPage, token);
+                PageFrame originalPixels = await worker.RenderAgentPageAsync(preview.Before, comparedPage, token);
+                PageFrame proposedPixels = await preview.Worker.RenderAgentPageAsync(preview.After, comparedPage, token);
                 Assert(originalPixels.PixelWidth == proposedPixels.PixelWidth && originalPixels.PixelHeight == proposedPixels.PixelHeight &&
                     !originalPixels.Bgra.AsSpan().SequenceEqual(proposedPixels.Bgra), "the chat compares two different rendered pages before approval");
             }
@@ -453,6 +456,7 @@ internal static partial class LocalAgentSmoke
                 }
                 var split = await worker.OpenAsync(pagedCopy, token);
                 Assert(split.PageCount >= 2, "the same form is now on a later physical page");
+                await CheckPageImagesAsync(worker, split, token);
                 var later = await worker.GetPageAsync(split, 1, token);
                 var laterTree = await worker.GetAgentPageAsync(later, token);
                 var leaf = laterTree!.Paragraphs.Single(p => p.Address?.CellPath.SequenceEqual(leafPath) == true);
