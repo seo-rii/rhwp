@@ -536,66 +536,77 @@ fn native_commands_join_checks_previous_paragraph_outside_collapsed_selection() 
     }
 }
 
-#[test]
-fn native_commands_split_at_semantic_paragraph_caret_preserves_redo() {
-    let mut core = core(&["A", "B"]);
-    let mut document = core.document().clone();
-    document.sections[0].paragraphs[1]
-        .controls
-        .push(Control::Bookmark(Default::default()));
-    core.set_document(document);
-    let mut editor =
-        NativeEditor::new(NativeDocumentSession::from_core(core), caret(0, 0)).unwrap();
-    editor.replace_selection(0, "x").unwrap();
-    editor.undo(1).unwrap();
-    let revision = editor.session().revision();
-    let range = caret(1, 1);
-    select(&mut editor, range.clone());
-    let before = format!("{:?}", editor.session().document().document());
-    assert!(matches!(
-        editor.execute_command(revision, Command::SplitParagraph {}),
-        Err(NativeHostError::Unsupported(_))
-    ));
-    assert_eq!(
-        format!("{:?}", editor.session().document().document()),
-        before
-    );
-    assert_eq!(editor.selection(), &range);
-    assert_eq!(editor.session().revision(), revision);
-    assert!(editor.can_redo());
-    assert!(!editor.can_undo());
+fn assert_point_bookmark(document: &DocumentCore, paragraph: usize, scalar: u32) {
+    let marks: serde_json::Value =
+        serde_json::from_str(&document.get_bookmarks_native().unwrap()).unwrap();
+    let marks = marks.as_array().unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0]["name"], "보존할 위치");
+    assert_eq!(marks[0]["kind"], "point");
+    assert_eq!(marks[0]["para"], paragraph);
+    assert_eq!(marks[0]["charPos"], scalar);
 }
 
 #[test]
-fn native_commands_semantic_control_paragraph_allows_selection_and_identical_text() {
+fn native_commands_split_keeps_the_point_bookmark_with_its_text() {
+    for split in [0u32, 1, 2] {
+        let mut core = core(&["앞", "가😀나"]);
+        core.add_bookmark_native(0, 1, 1, "보존할 위치").unwrap();
+        let mut editor =
+            NativeEditor::new(NativeDocumentSession::from_core(core), caret(1, split)).unwrap();
+        let split_outcome = run(&mut editor, Command::SplitParagraph {});
+        let (mark_paragraph, mark_offset) = if split == 0 { (2, 1) } else { (1, 1) };
+        let prefix: String = "가😀나".chars().take(split as usize).collect();
+        let suffix: String = "가😀나".chars().skip(split as usize).collect();
+        assert_eq!(texts(&editor), ["앞", &prefix, &suffix]);
+        assert_eq!(split_outcome.outcome.selection, caret(2, 0));
+        assert_point_bookmark(editor.session().document(), mark_paragraph, mark_offset);
+        assert_eq!(
+            editor
+                .undo(split_outcome.outcome.revision)
+                .unwrap()
+                .selection,
+            caret(1, split)
+        );
+        assert_eq!(texts(&editor), ["앞", "가😀나"]);
+        assert_point_bookmark(editor.session().document(), 1, 1);
+        editor.redo(editor.session().revision()).unwrap();
+        assert_eq!(texts(&editor), ["앞", &prefix, &suffix]);
+        for format in [NativeSaveFormat::Hwp, NativeSaveFormat::Hwpx] {
+            let bytes = editor.prepare_save(format).unwrap();
+            let reopened = DocumentCore::from_bytes(bytes.bytes()).unwrap();
+            assert_point_bookmark(&reopened, mark_paragraph, mark_offset);
+        }
+    }
+}
+
+#[test]
+fn native_commands_point_bookmark_survives_noop_and_ordinary_typing() {
     let mut core = core(&["A"]);
-    let mut document = core.document().clone();
-    document.sections[0].paragraphs[0]
-        .controls
-        .push(Control::Bookmark(Default::default()));
-    core.set_document(document);
+    core.add_bookmark_native(0, 0, 1, "보존할 위치").unwrap();
     let range = selected(position(0, 0), position(0, 1));
     let mut editor = NativeEditor::new(NativeDocumentSession::from_core(core), range).unwrap();
-    let before = format!("{:?}", editor.session().document().document());
     assert!(!editor.replace_selection(0, "A").unwrap().document_changed);
     assert_eq!(editor.selection(), &caret(0, 1));
+    assert!(!editor.can_undo());
     run(
         &mut editor,
         Command::MoveLeft {
             extend_selection: false,
         },
     );
-    assert_eq!(editor.selection(), &caret(0, 0));
-    assert!(matches!(
-        editor.replace_selection(0, "B"),
-        Err(NativeHostError::Unsupported(_))
-    ));
-    assert_eq!(
-        format!("{:?}", editor.session().document().document()),
-        before
-    );
-    assert_eq!(editor.session().revision(), 0);
-    assert!(!editor.can_undo());
+    let edit = editor.replace_selection(0, "😀").unwrap();
+    assert_eq!(texts(&editor), ["😀A"]);
+    assert_point_bookmark(editor.session().document(), 0, 2);
+    editor.undo(edit.revision).unwrap();
+    assert_eq!(texts(&editor), ["A"]);
+    assert_point_bookmark(editor.session().document(), 0, 1);
+    editor.redo(editor.session().revision()).unwrap();
+    for format in [NativeSaveFormat::Hwp, NativeSaveFormat::Hwpx] {
+        let bytes = editor.prepare_save(format).unwrap();
+        let reopened = DocumentCore::from_bytes(bytes.bytes()).unwrap();
+        assert_point_bookmark(&reopened, 0, 2);
+    }
 }
 
 #[test]
