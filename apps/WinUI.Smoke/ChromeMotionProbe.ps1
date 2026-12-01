@@ -125,34 +125,43 @@ function Test-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem,
             throw "The document jumped without an intermediate frame during $step ($first to $last)."
         }
     }
-    $w=Wait-Control 'FormattingToolbar'
-    $bar=(Control $w 'FormattingToolbar').Current.BoundingRectangle
-    $status=(Find-RhwpId $w 'DocumentStatusBar').Current.BoundingRectangle
-    $scale=[RhwpImageTilePixels]::GetDpiForWindow([IntPtr]$w.Current.NativeWindowHandle)/96.0
-    $proof.scale=$scale
-    $proof.statusHeightDip=$status.Height/$scale
-    $bounds=@{}
-    foreach ($id in @('ParagraphStyleButton','ApplyItalic','FormattingFontSize','FormattingTextColor')) {
-        $element=Control $w $id
-        if (!$element) { continue }
-        $b=$element.Current.BoundingRectangle
-        if ($b.Top -lt $bar.Top+1 -or $b.Bottom -gt $bar.Bottom-1) { throw "$id extends outside the formatting toolbar at scale $scale." }
-        $bounds[$id]=[Math]::Round($b.Height/$scale,2)
-    }
-    $proof.buttonHeightsDip=$bounds
-    if ($bounds.Count -lt 2 -or $status.Height/$scale -gt 36.5) { throw 'Missing formatting controls or unused status bar height.' }
-    $button=Control $w 'ApplyItalic'
-    if (!$button -or !$button.Current.IsEnabled) { throw 'The formatting button is unavailable for the pointer-state check.' }
-    $b=$button.Current.BoundingRectangle
-    $rect=[Drawing.Rectangle]::FromLTRB([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom)
-    $away=[Drawing.Point]::new([int]($status.Left+$status.Width/2),[int]($status.Top+$status.Height/2))
-    Assert-RhwpForeground $editor
-    $paint=@([RhwpChromePixels]::ButtonStates($rect,$away,"${captureStem}-button"))
-    $proof.pointerPaintPixels=$paint
-    $proof.buttonHeightPixels=$rect.Height
-    $proof.buttonCaptures=@('rest','hover','pressed' | ForEach-Object { [IO.Path]::GetFileName("${captureStem}-button-${_}.png") })
-    Assert-RhwpForeground $editor
-    if ($paint[0] -lt $rect.Height-6*$scale -or $paint[1] -lt $rect.Height-6*$scale) {
-        throw "Incomplete formatting button background: button $($rect.Height), hover $($paint[0]), pressed $($paint[1]) physical pixels."
-    }
+}
+
+function Test-RhwpFormattingButtonPaint($editor, [string]$captureStem, $proof) {
+    $dpi=[RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    if ($dpi -eq [IntPtr]::Zero) { throw 'Physical button coordinates are unavailable.' }
+    try {
+        $w=Wait-RhwpState $editor 'active text caret and enabled italic button' { param($window)
+            $italic=Control $window 'ApplyItalic'
+            $italic -and $italic.Current.IsEnabled -and (Test-RhwpFocus $editor 'DirectEditorInput')
+        }
+        $bar=(Control $w 'FormattingToolbar').Current.BoundingRectangle
+        $status=(Find-RhwpId $w 'DocumentStatusBar').Current.BoundingRectangle
+        $scale=[RhwpImageTilePixels]::GetDpiForWindow([IntPtr]$w.Current.NativeWindowHandle)/96.0
+        $proof.scale=$scale
+        $proof.statusHeightDip=$status.Height/$scale
+        $bounds=@{}
+        foreach ($id in @('ParagraphStyleButton','ApplyItalic','FormattingFontSize','FormattingTextColor')) {
+            $element=Control $w $id
+            if (!$element) { continue }
+            $b=$element.Current.BoundingRectangle
+            if ($b.Top -lt $bar.Top+1 -or $b.Bottom -gt $bar.Bottom-1) { throw "$id extends outside the formatting toolbar at scale $scale." }
+            $bounds[$id]=[Math]::Round($b.Height/$scale,2)
+        }
+        $proof.buttonHeightsDip=$bounds
+        if ($bounds.Count -lt 2 -or $status.Height/$scale -gt 36.5) { throw 'Missing formatting controls or unused status bar height.' }
+        $button=Control $w 'ApplyItalic'
+        $b=$button.Current.BoundingRectangle
+        $rect=[Drawing.Rectangle]::FromLTRB([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom)
+        $away=[Drawing.Point]::new([int]($status.Left+$status.Width/2),[int]($status.Top+$status.Height/2))
+        Assert-RhwpForeground $editor
+        $paint=@([RhwpChromePixels]::ButtonStates($rect,$away,"${captureStem}-button"))
+        $proof.pointerPaintPixels=$paint
+        $proof.buttonHeightPixels=$rect.Height
+        $proof.buttonCaptures=@('rest','hover','pressed' | ForEach-Object { [IO.Path]::GetFileName("${captureStem}-button-${_}.png") })
+        Assert-RhwpForeground $editor
+        if ($paint[0] -lt $rect.Height-6*$scale -or $paint[1] -lt $rect.Height-6*$scale) {
+            throw "Incomplete formatting button background: button $($rect.Height), hover $($paint[0]), pressed $($paint[1]) physical pixels."
+        }
+    } finally { [void][RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext($dpi) }
 }
