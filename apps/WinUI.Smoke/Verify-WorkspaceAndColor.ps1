@@ -275,6 +275,8 @@ try {
         if ($SmokePath) {
             . (Join-Path $PSScriptRoot 'ImageTileSeams.ps1')
             . (Join-Path $PSScriptRoot 'ChromeMotionProbe.ps1')
+            $report.stage='picture tiles and editor chrome motion'
+            $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence
             $report.stage='formatting button pointer states'
             $w=Wait-Control 'DocumentCanvas'
             $line=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
@@ -282,8 +284,6 @@ try {
             Click $line
             $report.formattingToolbar=[ordered]@{}
             Test-RhwpFormattingButtonPaint $app ([IO.Path]::ChangeExtension($Evidence,$null)) $report.formattingToolbar
-            $report.stage='picture tiles and editor chrome motion'
-            $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence
         }
     }
     if ($Scenario -in @('All','Toolbar')) {

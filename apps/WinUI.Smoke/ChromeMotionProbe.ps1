@@ -15,9 +15,7 @@ public sealed class RhwpChromePixels {
         int value;
         return SystemParametersInfo(0x1042, 0, out value, 0) && value != 0;
     }
-    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
-    static int[] ButtonEdge(Rectangle rect, string capture) {
+    public static int[] ButtonEdge(Rectangle rect, string capture) {
         using (var image = new Bitmap(rect.Width,rect.Height)) {
             using (var g = Graphics.FromImage(image))
                 g.CopyFromScreen(rect.Location,Point.Empty,image.Size);
@@ -27,26 +25,10 @@ public sealed class RhwpChromePixels {
             return result;
         }
     }
-    static int PaintedHeight(int[] resting, int[] active) {
+    public static int PaintedHeight(int[] resting, int[] active) {
         int first=resting.Length,last=-1;
         for (int y=0;y<resting.Length;y++) if (resting[y]!=active[y]) { first=Math.Min(first,y); last=y; }
         return last<first ? 0 : last-first+1;
-    }
-    public static int[] ButtonStates(Rectangle rect, Point away, string stem) {
-        SetCursorPos(away.X,away.Y);
-        Thread.Sleep(200);
-        var baseline=ButtonEdge(rect,stem+"-rest.png");
-        SetCursorPos(rect.X+rect.Width/2,rect.Y+rect.Height/2);
-        Thread.Sleep(200);
-        var hover=ButtonEdge(rect,stem+"-hover.png");
-        mouse_event(2,0,0,0,UIntPtr.Zero);
-        try {
-            Thread.Sleep(160);
-            return new int[]{PaintedHeight(baseline,hover),PaintedHeight(baseline,ButtonEdge(rect,stem+"-pressed.png"))};
-        } finally {
-            SetCursorPos(away.X,away.Y);
-            mouse_event(4,0,0,0,UIntPtr.Zero);
-        }
     }
     readonly Rectangle line;
     readonly bool horizontal;
@@ -127,6 +109,18 @@ function Test-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem,
     }
 }
 
+function Measure-RhwpButtonPaint($rect, [int[]]$resting, $path, $minimum) {
+    # Wait for WinUI's brush transition before comparing the settled pointer states.
+    Start-Sleep -Milliseconds 150
+    $deadline=[DateTime]::UtcNow.AddSeconds(2)
+    do {
+        Start-Sleep -Milliseconds 40
+        $pixels=[RhwpChromePixels]::ButtonEdge($rect,$path)
+        $height=[RhwpChromePixels]::PaintedHeight($resting,$pixels)
+    } while ($height -lt $minimum -and [DateTime]::UtcNow -lt $deadline)
+    return $height
+}
+
 function Test-RhwpFormattingButtonPaint($editor, [string]$captureStem, $proof) {
     $dpi=[RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
     if ($dpi -eq [IntPtr]::Zero) { throw 'Physical button coordinates are unavailable.' }
@@ -154,13 +148,42 @@ function Test-RhwpFormattingButtonPaint($editor, [string]$captureStem, $proof) {
         $b=$button.Current.BoundingRectangle
         $rect=[Drawing.Rectangle]::FromLTRB([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom)
         $away=[Drawing.Point]::new([int]($status.Left+$status.Width/2),[int]($status.Top+$status.Height/2))
+        $center=[System.Windows.Point]::new([int]($b.Left+$b.Width/2),[int]($b.Top+$b.Height/2))
         Assert-RhwpForeground $editor
-        $paint=@([RhwpChromePixels]::ButtonStates($rect,$away,"${captureStem}-button"))
+        [TableEdgePointer]::Move($away.X,$away.Y)
+        Start-Sleep -Milliseconds 200
+        $rest=[RhwpChromePixels]::ButtonEdge($rect,"${captureStem}-button-rest.png")
+        [TableEdgePointer]::Move(($center.X-2),$center.Y)
+        [TableEdgePointer]::Move($center.X,$center.Y)
+        $deadline=[DateTime]::UtcNow.AddSeconds(2)
+        do {
+            Start-Sleep -Milliseconds 20
+            $position=[TableEdgePointer]::State().Position
+        } while (($position.X -ne $center.X -or $position.Y -ne $center.Y) -and [DateTime]::UtcNow -lt $deadline)
+        $hit=[System.Windows.Automation.AutomationElement]::FromPoint($center)
+        $proof.pointerHit=[ordered]@{x=$position.X;y=$position.Y;target=$hit.Current.AutomationId}
+        while ($hit -and $hit.Current.ProcessId -eq $editor.Id -and !$button.Equals($hit)) {
+            $hit=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+        }
+        if ($position.X -ne $center.X -or $position.Y -ne $center.Y -or !$hit -or !$button.Equals($hit) -or
+            ![RhwpPhysicalProbeWindow]::CanHit($editor.MainWindowHandle,$center.X,$center.Y)) {
+            throw "The mouse did not reach ApplyItalic at $center (hit $($proof.pointerHit.target) at $($position.X),$($position.Y))."
+        }
+        $minimum=$rect.Height-6*$scale
+        $hover=Measure-RhwpButtonPaint $rect $rest "${captureStem}-button-hover.png" $minimum
+        [TableEdgePointer]::Button($true)
+        try { $pressed=Measure-RhwpButtonPaint $rect $rest "${captureStem}-button-pressed.png" $minimum }
+        finally {
+            try { [TableEdgePointer]::Move($away.X,$away.Y) }
+            finally { [TableEdgePointer]::Button($false) }
+        }
+        $paint=@($hover,$pressed)
         $proof.pointerPaintPixels=$paint
         $proof.buttonHeightPixels=$rect.Height
         $proof.buttonCaptures=@('rest','hover','pressed' | ForEach-Object { [IO.Path]::GetFileName("${captureStem}-button-${_}.png") })
         Assert-RhwpForeground $editor
-        if ($paint[0] -lt $rect.Height-6*$scale -or $paint[1] -lt $rect.Height-6*$scale) {
+        if ($hover -lt $minimum -or $pressed -lt $minimum) {
+            $proof.failureCapture=Save-RhwpWindowCapture $editor $w "${captureStem}-button-window.png"
             throw "Incomplete formatting button background: button $($rect.Height), hover $($paint[0]), pressed $($paint[1]) physical pixels."
         }
     } finally { [void][RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext($dpi) }
