@@ -1,9 +1,8 @@
 //! Bounded body and cell text clipboard adapters; the OS clipboard belongs to the host.
 //!
 //! HTML uses the core's existing formatting importer/exporter, not a browser or
-//! a general HTML sanitizer. Objects/tables and scalar/logical inline affinity
-//! are outside this surface. Cells support plain text copy and cut across
-//! paragraphs, and paste accepts a single line.
+//! a general HTML sanitizer. Plain-text paste uses the editor's inline edges when
+//! splitting body paragraphs. An explicit cell range may also insert paragraphs.
 //! Empty body HTML and empty text preserve selection/history.
 
 mod fragment;
@@ -184,43 +183,42 @@ impl NativeEditor {
             );
         }
         let paste = |core: &mut DocumentCore| {
+            let mut caret = Self::replacement_end(&selection, lines[0])?;
             Self::apply_replacement(core, &selection, lines[0])?;
-            let mut focus = start.clone();
-            focus.scalar_offset = focus
-                .scalar_offset
-                .checked_add(lines[0].chars().count() as u32)
-                .ok_or_else(clipboard_limit)?;
             for line in &lines[1..] {
-                let section = focus.section as usize;
-                let paragraph = focus.paragraph as usize;
-                let offset = focus.scalar_offset as usize;
-                if focus.cell_path.is_empty() {
+                let mut next = caret.focus;
+                let section = next.section as usize;
+                let paragraph = next.paragraph as usize;
+                let offset = core.native_layout_offset(&next)?;
+                if next.cell_path.is_empty() {
                     core.split_paragraph_native(section, paragraph, offset, None)?;
-                    focus.paragraph = focus.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
-                    if !line.is_empty() {
-                        core.insert_text_native(section, focus.paragraph as usize, 0, line)?;
-                    }
                 } else {
-                    let path = legacy_cell_path(&focus.cell_path);
-                    core.split_paragraph_in_cell_by_path(section, paragraph, &path, offset, None)?;
-                    let leaf = focus.cell_path.last_mut().ok_or_else(clipboard_limit)?;
-                    leaf.paragraph = leaf.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
-                    if !line.is_empty() {
-                        core.insert_text_in_cell_by_path(
-                            section,
-                            paragraph,
-                            &legacy_cell_path(&focus.cell_path),
-                            0,
-                            line,
-                        )?;
-                    }
+                    core.split_paragraph_in_cell_by_path(
+                        section,
+                        paragraph,
+                        &legacy_cell_path(&next.cell_path),
+                        offset,
+                        None,
+                    )?;
                 }
-                focus.scalar_offset = line.chars().count() as u32;
+                next.set_leaf_paragraph(
+                    next.leaf_paragraph()
+                        .checked_add(1)
+                        .ok_or_else(clipboard_limit)?,
+                );
+                // The following line is inserted before any objects carried into the new paragraph.
+                next.scalar_offset = 0;
+                next.inline_affinity = 0;
+                caret = NativeTextSelection {
+                    anchor: next.clone(),
+                    focus: next,
+                };
+                if !line.is_empty() {
+                    Self::apply_replacement(core, &caret, line)?;
+                    caret = Self::replacement_end(&caret, line)?;
+                }
             }
-            Ok(NativeTextSelection {
-                anchor: focus.clone(),
-                focus,
-            })
+            Ok(caret)
         };
         if explicit.is_some() {
             self.edit_explicit_ranges_transaction(expected_revision, paste)
