@@ -80,6 +80,8 @@ public sealed partial class DocumentEditor
             args.Handled = true;
             lastPageClick = null;
             CancelKeyboardNavigation();
+            if (continuousPages is { } layout && layout.TryGet(cellPage.Page, out var placement))
+                PreferViewportPage(cellPage, placement);
             _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
             _ = EnqueueDirectEdit(() => ToggleTableCellAsync(cellPage, cellPoint));
             return;
@@ -90,7 +92,7 @@ public sealed partial class DocumentEditor
         ClearPictureObjectSelection();
         ClearShapeObjectSelection();
         ClearTableCellBlock();
-        if (!AcceptPageInput(point.Position, out PageInfo current, out Point location))
+        if (!AcceptPageInput(point.Position, out PageInfo current, out Point location, allowUnmeasured: true))
         {
             lastPageClick = null;
             return;
@@ -171,7 +173,7 @@ public sealed partial class DocumentEditor
         if (args.PointerDeviceType == PointerDeviceType.Mouse)
             return;
         ClearShapeObjectSelection();
-        if (!AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location))
+        if (!AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location, allowUnmeasured: true))
             return;
 
         args.Handled = true;
@@ -245,7 +247,8 @@ public sealed partial class DocumentEditor
                 return;
 
             var location = new Point(
-                Math.Clamp((PageScroll.HorizontalOffset + 4) / ViewZoom - placement.Left, 0, Math.Max(0, placement.Width - 1)),
+                Math.Clamp((PageScroll.HorizontalOffset + 4 - layout.HorizontalInset(ViewZoom, PageScroll.ViewportWidth)) / ViewZoom -
+                    placement.Left, 0, Math.Max(0, placement.Width - 1)),
                 Math.Clamp((PageScroll.VerticalOffset + 4) / ViewZoom - placement.Top, 0, Math.Max(0, placement.Height - 1)));
             await MovePointerSelectionAsync(current, location, extend: false);
         });
@@ -266,7 +269,7 @@ public sealed partial class DocumentEditor
         {
             if (!extend)
                 return false;
-            placement = layout.NearestPage(y);
+            placement = layout.NearestPage(x, y);
         }
 
         PageInfo? measured = layout.Measured(active, placement.Index);
@@ -281,6 +284,8 @@ public sealed partial class DocumentEditor
     private void QueuePointerSelection(PageInfo current, Point location, bool extend, bool final = false,
         PageClick? click = null, bool pickDrawingObject = false)
     {
+        if (continuousPages is { } layout && layout.TryGet(current.Page, out var placement))
+            PreferViewportPage(current, placement);
         long gesture = extend ? pointerGesture : ++pointerGesture;
         long version = ++dragVersion;
         EnqueueDirectEdit(() =>
@@ -303,8 +308,16 @@ public sealed partial class DocumentEditor
             return false;
 
         CancellationToken token = CancellationToken.None;
-        PageInfo current = layout.Measured(activePage, placement.Index) ??
-            await worker.GetPageAsync(activePage, placement.Index, token);
+        PageInfo? measured = layout.Measured(activePage, placement.Index);
+        PageInfo current = measured ?? await worker.GetPageAsync(activePage, placement.Index, token);
+        if (measured is null)
+        {
+            if (!ReferenceEquals(layout, continuousPages) || page is not { } visibleDocument || !layout.Matches(visibleDocument) ||
+                !layout.Matches(current))
+                return false;
+            if (ApplyPageMeasurements(layout, [current]))
+                QueueRender(priorityPage: current.Page);
+        }
         if (extend)
         {
             // A captured drag can pass through the canvas margin or between sheets.

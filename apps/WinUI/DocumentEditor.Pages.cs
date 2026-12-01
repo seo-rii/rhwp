@@ -15,6 +15,7 @@ public sealed partial class DocumentEditor
     private const int PrefetchTiles = 8;
     private const int ScaleFallbackTiles = 8;
     private ContinuousPageLayout? continuousPages;
+    private uint? preferredViewportPage;
     private readonly Dictionary<uint, PageSurface> pageSurfaces = [];
     private ulong? firstPaintDocument;
     private uint? pendingPriorityRenderPage;
@@ -30,6 +31,7 @@ public sealed partial class DocumentEditor
         ClearPageHover();
         ClearChatPreview();
         continuousPages = null;
+        preferredViewportPage = null;
         firstPaintDocument = null;
         FinishOpeningProgress();
         pendingPriorityRenderPage = null;
@@ -49,9 +51,47 @@ public sealed partial class DocumentEditor
     private void SetPageSize(PageInfo current)
     {
         var layout = continuousPages ??= new ContinuousPageLayout();
-        if (layout.UpdateDocument(current))
+        if (preferredViewportPage >= current.PageCount)
+            preferredViewportPage = null;
+        PageViewAnchor? anchor = layout.TryGet(0, out _) ? CaptureReadingAnchor(layout) : null;
+        if (layout.UpdateDocument(current, PageScroll.ViewportWidth / ViewZoom))
+        {
             UpdatePageExtent(layout);
+            if (anchor is { } saved && current.PageCount > 0 && suspendedView is null && !PinchOwnsViewport)
+                RestoreReadingAnchor(layout, saved);
+        }
         RefreshViewportOverlays(current);
+    }
+
+    private PageViewAnchor CaptureReadingAnchor(ContinuousPageLayout layout)
+    {
+        PagePlacement? preferred = preferredViewportPage is uint index && layout.TryGet(index, out var sheet) &&
+            GetPageRegion(sheet, 0) is not null ? sheet : null;
+        return layout.CaptureAnchor(CurrentViewportOffset, ViewZoom, PageScroll.ViewportWidth,
+            PageScroll.ViewportWidth / 2, PageScroll.ViewportHeight / 2, preferred);
+    }
+
+    private void RestoreReadingAnchor(ContinuousPageLayout layout, PageViewAnchor anchor)
+    {
+        PageScroll.UpdateLayout();
+        var offset = layout.RestoreAnchor(anchor, ViewZoom, PageScroll.ViewportWidth)
+            .Clamp(PageScroll.ScrollableWidth, PageScroll.ScrollableHeight);
+        if (!CurrentViewportOffset.IsNear(offset))
+            PageScroll.ChangeView(offset.Left, offset.Top, null, disableAnimation: true);
+    }
+
+    private void ReflowViewport(ContinuousPageLayout layout, PageViewAnchor? anchor = null)
+    {
+        double width = PageScroll.ViewportWidth / ViewZoom;
+        if (width <= 0 || width == layout.AvailableWidth || !layout.TryGet(0, out _))
+            return;
+        var saved = anchor ?? CaptureReadingAnchor(layout);
+        if (!layout.SetAvailableWidth(width))
+            return;
+        renderRequest?.Cancel();
+        UpdatePageExtent(layout);
+        RestoreReadingAnchor(layout, saved);
+        RefreshViewportOverlays(page);
     }
 
     private void UpdatePageExtent(ContinuousPageLayout layout)
@@ -82,8 +122,10 @@ public sealed partial class DocumentEditor
         {
             if (!preserveSelection)
                 ClearShapeObjectSelection();
+            PreferViewportPage(current, destination);
             PageScroll.UpdateLayout();
-            NavigateViewport(new(PageScroll.HorizontalOffset, destination.Top * ViewZoom), keyboard: true);
+            double left = destination.ScrollLeft(PageScroll.HorizontalOffset, PageScroll.ViewportWidth, ViewZoom);
+            NavigateViewport(new(left, destination.Top * ViewZoom), keyboard: true);
             QueueRender(priorityPage: index);
         }
         return Task.CompletedTask;
@@ -114,8 +156,11 @@ public sealed partial class DocumentEditor
         if ((!editorWindowActive && !fromOwnedWindow) || HasActiveComposition || directViewportManipulation || PinchOwnsViewport)
             return;
 
+        if (page is { } current)
+            PreferViewportPage(current, placement);
         ViewportOffset from = keyboard ? pendingKeyboardOffset ?? CurrentViewportOffset : CurrentViewportOffset;
-        ViewportOffset target = from.Reveal((placement.Left + localX) * ViewZoom, (placement.Top + localY) * ViewZoom,
+        double inset = continuousPages?.HorizontalInset(ViewZoom, PageScroll.ViewportWidth) ?? 0;
+        ViewportOffset target = from.Reveal((placement.Left + localX) * ViewZoom + inset, (placement.Top + localY) * ViewZoom,
             height * ViewZoom, PageScroll.ViewportWidth, PageScroll.ViewportHeight);
         if (from != target)
             NavigateViewport(target, keyboard, fromOwnedWindow);
@@ -147,15 +192,29 @@ public sealed partial class DocumentEditor
 
     private void UpdateViewportPage()
     {
-        if (page is not PageInfo current || continuousPages is not { } layout || !layout.Matches(current))
+        if (page is not { PageCount: > 0 } current || continuousPages is not { } layout || !layout.Matches(current))
             return;
 
         double top = PageScroll.VerticalOffset / ViewZoom;
-        PagePlacement visible = top > 0 && PageScroll.VerticalOffset >= PageScroll.ScrollableHeight - 0.5
-            ? layout.AtOffset(layout.Height)
-            : layout.AtOffset(top);
+        bool atEnd = top > 0 && PageScroll.VerticalOffset >= PageScroll.ScrollableHeight - 0.5;
+        PagePlacement visible = preferredViewportPage is uint index && layout.TryGet(index, out var preferred) &&
+            GetPageRegion(preferred, 0) is not null ? preferred :
+            atEnd ? layout.AtOffset(layout.Height, current.PageCount - 1) : layout.AtOffset(top, current.Page);
+        SetViewportPage(current, layout, visible);
+    }
+
+    private void PreferViewportPage(PageInfo current, PagePlacement placement)
+    {
+        if (continuousPages is not { } layout || !layout.Matches(current))
+            return;
+        preferredViewportPage = placement.Index;
+        SetViewportPage(current, layout, placement);
+    }
+
+    private void SetViewportPage(PageInfo current, ContinuousPageLayout layout, PagePlacement visible)
+    {
         PageInfo shown = layout.Describe(current, visible);
-        if (current == shown)
+        if (page == shown)
             return;
 
         page = shown;
@@ -236,6 +295,8 @@ public sealed partial class DocumentEditor
             PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport)
             return;
 
+        // A hidden tab may have changed width while its viewport updates were suspended.
+        ReflowViewport(layout);
         uint? priorityPage = pendingPriorityRenderPage ?? (firstPaintDocument == current.Target.DocumentId ? current.Page : null);
         pendingPriorityRenderPage = null;
         ulong version = viewVersion;
@@ -325,7 +386,8 @@ public sealed partial class DocumentEditor
         double top = PageScroll.VerticalOffset / ViewZoom;
         double bottom = (PageScroll.VerticalOffset + PageScroll.ViewportHeight) / ViewZoom;
         double centerY = (top + bottom) / 2;
-        double centerX = (PageScroll.HorizontalOffset + PageScroll.ViewportWidth / 2) / ViewZoom;
+        double inset = layout.HorizontalInset(ViewZoom, PageScroll.ViewportWidth);
+        double centerX = (PageScroll.HorizontalOffset + PageScroll.ViewportWidth / 2 - inset) / ViewZoom;
         foreach (PagePlacement placement in layout.Intersecting(top - margin / ViewZoom, bottom + margin / ViewZoom))
         {
             if (GetPageRegion(placement, margin) is not { } near)
@@ -413,21 +475,10 @@ public sealed partial class DocumentEditor
             return false;
         }
 
-        // Preserve the top visible sheet and the offset inside it when different paper sizes reflow the document.
-        double before = PageScroll.VerticalOffset;
-        PagePlacement anchor = layout.AtOffset(before / ViewZoom);
-        double localOffset = before / ViewZoom - anchor.Top;
+        PageViewAnchor anchor = CaptureReadingAnchor(layout);
         layout.Rebuild();
         UpdatePageExtent(layout);
-        if (layout.TryGet(anchor.Index, out PagePlacement updated))
-        {
-            double offset = (updated.Top + Math.Min(localOffset, updated.Height)) * ViewZoom;
-            if (Math.Abs(before - offset) > 0.5)
-            {
-                PageScroll.UpdateLayout();
-                PageScroll.ChangeView(null, offset, null, true);
-            }
-        }
+        RestoreReadingAnchor(layout, anchor);
         UpdateViewportPage();
         RefreshViewportOverlays(page);
         return true;
@@ -451,7 +502,7 @@ public sealed partial class DocumentEditor
 
     private RenderRegion? GetPageRegion(PagePlacement placement, double margin)
     {
-        double pageX = placement.Left * ViewZoom;
+        double pageX = placement.Left * ViewZoom + (continuousPages?.HorizontalInset(ViewZoom, PageScroll.ViewportWidth) ?? 0);
         double pageY = placement.Top * ViewZoom;
         double horizontal = Math.Min(margin, 192);
         double left = Math.Max(PageScroll.HorizontalOffset - horizontal, pageX);
@@ -560,14 +611,16 @@ public sealed partial class DocumentEditor
             if (arrangement == (placement, zoom))
                 return;
 
+            bool rescaled = arrangement.Zoom != zoom;
             arrangement = (placement, zoom);
             Layer.Width = placement.Width * zoom;
             Layer.Height = placement.Height * zoom;
             ((RectangleGeometry)Layer.Clip!).Rect = new Rect(0, 0, Layer.Width, Layer.Height);
             Canvas.SetLeft(Layer, placement.Left * zoom);
             Canvas.SetTop(Layer, placement.Top * zoom);
-            foreach (Raster raster in fallback.Concat(rasters.Values))
-                ArrangeRaster(raster, zoom);
+            if (rescaled)
+                foreach (Raster raster in fallback.Concat(rasters.Values))
+                    ArrangeRaster(raster, zoom);
         }
 
         private static void ArrangeRaster(Raster raster, double zoom)
