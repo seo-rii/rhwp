@@ -76,7 +76,10 @@ internal sealed partial class NativeWorkerDispatcher
     }), CancellationToken.None);
 
     internal Task<DocumentRecoverySnapshot> ExportRecoverySnapshotAsync(DocumentTarget expected,
-        DocumentFormat format, CancellationToken cancellation) => Dispatch(token =>
+        DocumentFormat format, CancellationToken cancellation) =>
+        Dispatch(token => ExportRecoverySnapshot(expected, format, token), cancellation);
+
+    private DocumentRecoverySnapshot ExportRecoverySnapshot(DocumentTarget expected, DocumentFormat format, CancellationToken token)
     {
         string name = format == DocumentFormat.Hwp ? "hwp" : "hwpx";
         var result = Submit(EnsureWorker(), new { op = "exportRecoverySnapshot", target = expected, format = name }, token);
@@ -95,5 +98,5 @@ internal sealed partial class NativeWorkerDispatcher
             return new DocumentRecoverySnapshot(expected, format, CopyExactBuffer(buffer, length), report);
         }
         finally { ReleaseBuffer(buffer); }
-    }, cancellation);
+    }
 }
