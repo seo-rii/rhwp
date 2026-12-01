@@ -823,7 +823,7 @@
         </Grid>
 
         <Border x:Name="DocumentStatusBar" Grid.Row="3" Padding="8,0" MinHeight="32"
-                AutomationProperties.AutomationId="DocumentStatusBar"
+                AutomationProperties.Name="상태 표시줄" AutomationProperties.AutomationId="DocumentStatusBar"
                 Background="{ThemeResource LayerFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
             <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="8">
