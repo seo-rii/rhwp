@@ -150,7 +150,8 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
                 if ($phase -eq 'scrolled' -and $pixels.Y -ge $previous.Y) { throw 'The picture capture did not move after physical scrolling.' }
                 if ($percent -eq 110 -and $phase -eq 'zoomed') {
                     . (Join-Path $PSScriptRoot 'ChromeMotionProbe.ps1')
-                    $proof.editorChrome=Test-RhwpChromeMotion $editor $window $pixels
+                    $proof.editorChrome=[ordered]@{}
+                    Test-RhwpChromeMotion $editor $window $pixels $captureStem $proof.editorChrome
                 }
             }
         }

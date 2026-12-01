@@ -79,6 +79,7 @@ try {
     Set-StatusNumber Page 2
     $second = Read-PagePosition 'Page02'
     $report.facing = @($first,$second)
+    $report.facingCapture = Save-RhwpWindowCapture $app $window ([IO.Path]::ChangeExtension($Evidence,'facing.png'))
     if ($second.x-$first.x -lt 150 -or [Math]::Abs($first.y-$second.y) -gt 4 -or
         [Math]::Abs($first.scroll-$second.scroll) -gt 0.1) {
         throw 'Pages 1 and 2 did not appear side by side in the same viewport.'
@@ -119,6 +120,7 @@ try {
     Set-StatusNumber Page 2
     $second = Read-PagePosition 'Page02' ($first.scroll+1)
     $report.singleColumn = @($first,$second)
+    $report.singleColumnCapture = Save-RhwpWindowCapture $app $window ([IO.Path]::ChangeExtension($Evidence,'single.png'))
     if ([Math]::Abs($first.x-$second.x) -gt 4 -or [Math]::Abs($first.y-$second.y) -gt 5) {
         throw 'The separate rows did not align after navigating to the second page.'
     }

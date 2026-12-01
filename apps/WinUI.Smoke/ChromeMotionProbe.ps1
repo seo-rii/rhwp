@@ -17,12 +17,13 @@ public sealed class RhwpChromePixels {
     }
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
-    static int[] ButtonEdge(Rectangle rect) {
-        using (var image = new Bitmap(1,rect.Height)) {
+    static int[] ButtonEdge(Rectangle rect, string capture) {
+        using (var image = new Bitmap(rect.Width,rect.Height)) {
             using (var g = Graphics.FromImage(image))
-                g.CopyFromScreen(rect.X+Math.Max(3,rect.Width/5),rect.Y,0,0,image.Size);
+                g.CopyFromScreen(rect.Location,Point.Empty,image.Size);
+            image.Save(capture, ImageFormat.Png);
             var result = new int[rect.Height];
-            for (int y=0;y<result.Length;y++) result[y]=image.GetPixel(0,y).ToArgb();
+            for (int y=0;y<result.Length;y++) result[y]=image.GetPixel(Math.Max(3,rect.Width/5),y).ToArgb();
             return result;
         }
     }
@@ -31,17 +32,17 @@ public sealed class RhwpChromePixels {
         for (int y=0;y<resting.Length;y++) if (resting[y]!=active[y]) { first=Math.Min(first,y); last=y; }
         return last<first ? 0 : last-first+1;
     }
-    public static int[] ButtonStates(Rectangle rect, Point away) {
+    public static int[] ButtonStates(Rectangle rect, Point away, string stem) {
         SetCursorPos(away.X,away.Y);
         Thread.Sleep(200);
-        var baseline=ButtonEdge(rect);
+        var baseline=ButtonEdge(rect,stem+"-rest.png");
         SetCursorPos(rect.X+rect.Width/2,rect.Y+rect.Height/2);
         Thread.Sleep(200);
-        var hover=ButtonEdge(rect);
+        var hover=ButtonEdge(rect,stem+"-hover.png");
         mouse_event(2,0,0,0,UIntPtr.Zero);
         try {
             Thread.Sleep(160);
-            return new int[]{PaintedHeight(baseline,hover),PaintedHeight(baseline,ButtonEdge(rect))};
+            return new int[]{PaintedHeight(baseline,hover),PaintedHeight(baseline,ButtonEdge(rect,stem+"-pressed.png"))};
         } finally {
             SetCursorPos(away.X,away.Y);
             mouse_event(4,0,0,0,UIntPtr.Zero);
@@ -92,10 +93,11 @@ public sealed class RhwpChromePixels {
 '@
 }
 
-function Test-RhwpChromeMotion($editor, $window, $picture) {
+function Test-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem, $proof) {
     $r=$window.Current.BoundingRectangle
     $screen=[Drawing.Rectangle]::Intersect([Drawing.Rectangle]::FromLTRB([int]$r.Left,[int]$r.Top,[int]$r.Right,[int]$r.Bottom),[Windows.Forms.SystemInformation]::VirtualScreen)
-    $stepProof=[ordered]@{}
+    $proof.motion=[ordered]@{}
+    $proof.animationsEnabled=[RhwpChromePixels]::AnimationsEnabled()
     foreach ($step in @('fold','expand','openPanel','closePanel')) {
         $alongX=$step -in @('openPanel','closePanel')
         $cross=if ($alongX) { [int]($picture.Y+$picture.Height/2) } else { [int]($picture.X+$picture.Width/3) }
@@ -110,19 +112,25 @@ function Test-RhwpChromeMotion($editor, $window, $picture) {
             }
             Start-Sleep -Milliseconds 260
         } finally { $positions=@($capture.Finish()) }
+        $frame=Save-RhwpWindowCapture $editor $window ("${captureStem}-chrome-${step}.png")
+        $proof.motion[$step]=[ordered]@{capture=$frame;samples=$positions.Count}
         if ($positions.Count -lt 2) { throw "No document pixels captured during $step." }
         $first=$positions[0]; $last=$positions[-1]; $lo=[Math]::Min($first,$last); $hi=[Math]::Max($first,$last)
         $between=@($positions | Where-Object { $_ -gt $lo+1 -and $_ -lt $hi-1 } | Sort-Object -Unique)
+        $proof.motion[$step].start=$first
+        $proof.motion[$step].end=$last
+        $proof.motion[$step].intermediatePixels=$between
         if (!$alongX -and $hi-$lo -lt 24) { throw "The document did not follow the toolbar during $step ($first to $last)." }
-        if ([RhwpChromePixels]::AnimationsEnabled() -and $hi-$lo -gt 8 -and $between.Count -eq 0) {
+        if ($proof.animationsEnabled -and $hi-$lo -gt 8 -and $between.Count -eq 0) {
             throw "The document jumped without an intermediate frame during $step ($first to $last)."
         }
-        $stepProof[$step]=[ordered]@{start=$first;end=$last;intermediatePixels=$between;samples=$positions.Count}
     }
     $w=Wait-Control 'FormattingToolbar'
     $bar=(Control $w 'FormattingToolbar').Current.BoundingRectangle
     $status=(Find-RhwpId $w 'DocumentStatusBar').Current.BoundingRectangle
     $scale=[RhwpImageTilePixels]::GetDpiForWindow([IntPtr]$w.Current.NativeWindowHandle)/96.0
+    $proof.scale=$scale
+    $proof.statusHeightDip=$status.Height/$scale
     $bounds=@{}
     foreach ($id in @('ParagraphStyleButton','ApplyItalic','FormattingFontSize','FormattingTextColor')) {
         $element=Control $w $id
@@ -131,6 +139,7 @@ function Test-RhwpChromeMotion($editor, $window, $picture) {
         if ($b.Top -lt $bar.Top+1 -or $b.Bottom -gt $bar.Bottom-1) { throw "$id extends outside the formatting toolbar at scale $scale." }
         $bounds[$id]=[Math]::Round($b.Height/$scale,2)
     }
+    $proof.buttonHeightsDip=$bounds
     if ($bounds.Count -lt 2 -or $status.Height/$scale -gt 36.5) { throw 'Missing formatting controls or unused status bar height.' }
     $button=Control $w 'ApplyItalic'
     if (!$button -or !$button.Current.IsEnabled) { throw 'The formatting button is unavailable for the pointer-state check.' }
@@ -138,10 +147,12 @@ function Test-RhwpChromeMotion($editor, $window, $picture) {
     $rect=[Drawing.Rectangle]::FromLTRB([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom)
     $away=[Drawing.Point]::new([int]($status.Left+$status.Width/2),[int]($status.Top+$status.Height/2))
     Assert-RhwpForeground $editor
-    $paint=@([RhwpChromePixels]::ButtonStates($rect,$away))
+    $paint=@([RhwpChromePixels]::ButtonStates($rect,$away,"${captureStem}-button"))
+    $proof.pointerPaintPixels=$paint
+    $proof.buttonHeightPixels=$rect.Height
+    $proof.buttonCaptures=@('rest','hover','pressed' | ForEach-Object { [IO.Path]::GetFileName("${captureStem}-button-${_}.png") })
     Assert-RhwpForeground $editor
     if ($paint[0] -lt $rect.Height-6*$scale -or $paint[1] -lt $rect.Height-6*$scale) {
         throw "Incomplete formatting button background: button $($rect.Height), hover $($paint[0]), pressed $($paint[1]) physical pixels."
     }
-    return [ordered]@{animationsEnabled=[RhwpChromePixels]::AnimationsEnabled();scale=$scale;statusHeightDip=$status.Height/$scale;buttonHeightsDip=$bounds;pointerPaintPixels=$paint;buttonHeightPixels=$rect.Height;motion=$stepProof}
 }

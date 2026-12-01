@@ -91,3 +91,20 @@ function Set-RhwpForeground($app, [IntPtr]$windowHandle=[IntPtr]::Zero) {
     if ($actual -ne $windowHandle) { throw "Target HWND $windowHandle (PID $($app.Id)) is not foreground; observed HWND $actual (PID $([RhwpPhysicalProbeWindow]::Owner($actual)))." }
     Assert-RhwpForeground $app
 }
+
+function Save-RhwpWindowCapture($app, $window, [string]$path) {
+    Assert-RhwpForeground $app
+    Add-Type -AssemblyName System.Drawing,System.Windows.Forms
+    $r=$window.Current.BoundingRectangle
+    $bounds=[Drawing.Rectangle]::FromLTRB([int][Math]::Ceiling($r.Left),[int][Math]::Ceiling($r.Top),
+        [int][Math]::Floor($r.Right),[int][Math]::Floor($r.Bottom))
+    $area=[Drawing.Rectangle]::Intersect($bounds,[Windows.Forms.Screen]::FromHandle($app.MainWindowHandle).WorkingArea)
+    $image=[Drawing.Bitmap]::new($area.Width,$area.Height)
+    try {
+        $graphics=[Drawing.Graphics]::FromImage($image)
+        try { $graphics.CopyFromScreen($area.Location,[Drawing.Point]::Empty,$area.Size) }
+        finally { $graphics.Dispose() }
+        $image.Save($path,[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $image.Dispose() }
+    return [IO.Path]::GetFileName($path)
+}
