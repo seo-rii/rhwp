@@ -576,7 +576,11 @@ fn native_ime_snapshot_budget_rejection_preserves_live_composition() {
         1,
     )
     .unwrap();
-    editor.replace_selection(0, "x").unwrap();
+    // A structural edit owns before/after document snapshots. Ordinary local
+    // typing uses a paragraph journal and leaves these two slots free.
+    editor
+        .execute_command(0, NativeEditCommand::SplitParagraph {})
+        .unwrap();
     let id = editor
         .begin_composition(revision(&editor))
         .unwrap()
@@ -600,24 +604,35 @@ fn native_ime_snapshot_budget_rejection_preserves_live_composition() {
     ));
     assert_eq!(editor.ime_edit_context(context.revision).unwrap(), context);
     editor.cancel_composition(revision(&editor), id).unwrap();
-    assert_eq!(text(&editor), "xAB");
+    let paragraphs = &editor.session().document().document().sections[0].paragraphs;
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[0].text, "");
+    assert_eq!(paragraphs[1].text, "AB");
     editor.undo(revision(&editor)).unwrap();
     assert_eq!(text(&editor), "AB");
 }
 
 #[test]
-fn native_ime_context_rejects_semantic_paragraphs_and_mixed_selection_scopes() {
+fn native_ime_edits_text_beside_a_point_bookmark_and_rejects_mixed_scopes() {
     let mut core = core("AB");
-    let mut document = core.document().clone();
-    document.sections[0].paragraphs[0]
-        .controls
-        .push(Control::Bookmark(Default::default()));
-    core.set_document(document);
-    let editor = NativeEditor::new(NativeDocumentSession::from_core(core), selected(0, 0)).unwrap();
-    assert!(matches!(
-        editor.ime_edit_context(0),
-        Err(NativeHostError::Unsupported(_))
-    ));
+    core.add_bookmark_native(0, 0, 1, "중간").unwrap();
+    let mut editor =
+        NativeEditor::new(NativeDocumentSession::from_core(core), selected(0, 0)).unwrap();
+    let context = editor.ime_edit_context(0).unwrap();
+    let outcome = editor
+        .apply_ime_edit(0, &context, commit(replace(0, 0, "한")))
+        .unwrap();
+    assert_eq!(text(&editor), "한AB");
+    for format in [NativeSaveFormat::Hwp, NativeSaveFormat::Hwpx] {
+        let bytes = editor.prepare_save(format).unwrap();
+        let reopened = DocumentCore::from_bytes(bytes.bytes()).unwrap();
+        let marks: serde_json::Value =
+            serde_json::from_str(&reopened.get_bookmarks_native().unwrap()).unwrap();
+        assert_eq!(marks[0]["name"], "중간");
+        assert_eq!(marks[0]["charPos"], 2);
+    }
+    editor.undo(outcome.revision).unwrap();
+    assert_eq!(text(&editor), "AB");
     let mut editor = self::editor("AB");
     let mut context = editor.ime_edit_context(0).unwrap();
     context.selection.focus.cell_path.push(NativeCellPathEntry {

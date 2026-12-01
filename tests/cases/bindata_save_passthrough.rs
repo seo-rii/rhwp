@@ -1,5 +1,5 @@
 //! 검사 유형: 관계형.
-//! 갱신 2026-12-01T05:54:50+09:00. 직전 변경 b68e334c2edbbea22ddfb3d5e13db74a3836282b (2026-11-19T23:24:38+09:00).
+//! 갱신 2026-12-01T10:56:14+09:00. 직전 변경 a67ac72f819f2497ae83eb28c14bcad9451defb4 (2026-12-01T05:56:09+09:00).
 //! 2026-12-01 HWP5 저장 회귀의 기대값은 그림 원본 바이트, CFB 정식 경로, BIN_DATA 레코드에서 얻는다.
 //! 2026-10-28 원본 측정 raw(96dpi, PDFium): exam_kor.hwp 1쪽 Native 99.69502% / fresh WASM 99.70440%; 전20쪽 최저 96.74140% / 96.66238%.
 //! 저장 스트림의 원본·저장본 비교이며 그림 교체본의 시각 측정값은 아니다.
@@ -115,7 +115,33 @@ fn recover_only_owned_legacy_image_records() {
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
     };
-    let check = |raw: &[Vec<u8>], paths: &[(&str, &[u8])], compressed: bool| {
+    let picture_body = |slot: u16| {
+        use rhwp::model::{
+            control::Control,
+            document::Section,
+            image::{ImageAttr, Picture},
+            paragraph::Paragraph,
+        };
+        let picture = Picture {
+            image_attr: ImageAttr {
+                bin_data_id: slot,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut paragraph = Paragraph::default();
+        paragraph.controls.push(Control::Picture(Box::new(picture)));
+        let mut section = Section::default();
+        section.paragraphs.push(paragraph);
+        rhwp::serializer::body_text::serialize_section(&section)
+    };
+    let body = picture_body(1);
+    let check_body = |raw: &[Vec<u8>],
+                      paths: &[(&str, &[u8])],
+                      compressed: bool,
+                      body: &[u8],
+                      signed: Option<&[u8]>| {
+        use sha2::{Digest, Sha256};
         let mut header = [0u8; 256];
         let signature = b"HWP Document File";
         header[..signature.len()].copy_from_slice(signature);
@@ -131,15 +157,23 @@ fn recover_only_owned_legacy_image_records() {
             records.extend(write_record(tags::HWPTAG_BIN_DATA, 1, data));
         }
         let doc_info = stored(&records, compressed);
-        let section = stored(&[], compressed);
+        let section = stored(body, compressed);
         let mut streams = vec![
             ("/FileHeader", header.as_slice()),
             ("/DocInfo", doc_info.as_slice()),
             ("/BodyText/Section0", section.as_slice()),
         ];
+        let mut marker = b"RHWPLT01".to_vec();
+        if let Some(signed) = signed {
+            marker.extend_from_slice(&Sha256::digest(signed));
+            streams.push(("/RhwpLineSegTags", marker.as_slice()));
+        }
         streams.extend_from_slice(paths);
         let bytes = build_cfb(&streams).unwrap();
         parse_document(&bytes).expect("parse complete HWP5 compound file")
+    };
+    let check = |raw: &[Vec<u8>], paths: &[(&str, &[u8])], compressed| {
+        check_body(raw, paths, compressed, &body, Some(&body))
     };
     for (ext, signature) in [
         ("png", b"\x89PNG\r\n\x1a\n".as_slice()),
@@ -171,6 +205,19 @@ fn recover_only_owned_legacy_image_records() {
             assert_eq!(result.bin_data_content[0].data.load(), signature);
         }
     }
+    let assert_original_record = |mut document: rhwp::model::document::Document, raw: &[u8]| {
+        let original_type = document.doc_info.bin_data_list[0].data_type;
+        for pass in 0..3 {
+            let record = &document.doc_info.bin_data_list[0];
+            assert_eq!(record.raw_data.as_deref(), Some(raw));
+            assert_eq!(record.data_type, original_type);
+            assert!(!document.doc_info.raw_stream_dirty);
+            if pass < 2 {
+                let saved = rhwp::serializer::cfb_writer::serialize_hwp(&document).unwrap();
+                document = parse_document(&saved).unwrap();
+            }
+        }
+    };
     let png = b"\x89PNG\r\n\x1a\n";
     let stream = ("/BinData/BIN0001.png", png.as_slice());
     let link = |abs: &str, rel: &str| {
@@ -205,23 +252,78 @@ fn recover_only_owned_legacy_image_records() {
         (mislabeled(1, "../png"), vec![stream]),
         (extra, vec![stream]),
     ] {
-        let info = check(std::slice::from_ref(&data), &streams, false).doc_info;
-        assert_eq!(
-            info.bin_data_list[0].raw_data.as_deref(),
-            Some(data.as_slice())
-        );
-        assert!(!info.raw_stream_dirty);
+        let document = check(std::slice::from_ref(&data), &streams, false);
+        assert_original_record(document, &data);
     }
     let broken = mislabeled(1, "png");
-    let info = check(
+    let other_body = picture_body(2);
+    for (body, signed) in [
+        (body.as_slice(), None),
+        (body.as_slice(), Some(other_body.as_slice())),
+        (other_body.as_slice(), Some(other_body.as_slice())),
+        ([].as_slice(), Some([].as_slice())),
+    ] {
+        let document = check_body(
+            std::slice::from_ref(&broken),
+            &[stream],
+            false,
+            body,
+            signed,
+        );
+        assert_eq!(
+            document.doc_info.bin_data_list[0].data_type,
+            BinDataType::Link
+        );
+        assert_original_record(document, &broken);
+    }
+    let document = check(
         &[broken.clone(), serialize_bin_data(&embedded(1, "png"))],
         &[stream],
         false,
-    )
-    .doc_info;
-    assert_eq!(
-        info.bin_data_list[0].raw_data.as_deref(),
-        Some(broken.as_slice())
     );
-    assert!(!info.raw_stream_dirty);
+    assert_eq!(
+        document.doc_info.bin_data_list[1].data_type,
+        BinDataType::Embedding
+    );
+    assert_original_record(document, &broken);
+}
+
+#[test]
+fn rhwp_resave_keeps_the_external_picture_bullet_record() {
+    use rhwp::model::bin_data::BinDataType;
+    use rhwp::parser::cfb_reader::CfbReader;
+    use rhwp::serializer::cfb_writer::serialize_hwp;
+
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/semanticist21_next10_review/paragraph-head-edited.hwp");
+    let mut document = parse_document(&std::fs::read(source).unwrap()).unwrap();
+    let slot = document
+        .doc_info
+        .bullets
+        .iter()
+        .find_map(|b| b.image_reference())
+        .unwrap();
+    let raw = document.doc_info.bin_data_list[usize::from(slot) - 1]
+        .raw_data
+        .clone()
+        .unwrap();
+    for pass in 0..3 {
+        let record = &document.doc_info.bin_data_list[usize::from(slot) - 1];
+        assert_eq!(record.data_type, BinDataType::Link);
+        assert_eq!(record.raw_data.as_deref(), Some(raw.as_slice()));
+        assert!(document
+            .bin_data_content
+            .iter()
+            .all(|item| item.data.is_empty()));
+        if pass < 2 {
+            document.sections[0].raw_stream = None;
+            let saved = serialize_hwp(&document).unwrap();
+            let mut cfb = CfbReader::open(&saved).unwrap();
+            assert!(cfb
+                .read_stream_raw("/RhwpLineSegTags")
+                .unwrap()
+                .starts_with(b"RHWPLT01"));
+            document = parse_document(&saved).unwrap();
+        }
+    }
 }

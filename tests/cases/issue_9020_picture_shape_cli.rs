@@ -443,6 +443,8 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
         "\n    pub(crate) fn ",
         "\n    fn ",
         "\nfn ",
+        "\npub ",
+        "\npub(",
     ]
     .iter()
     .filter_map(|marker| rest.find(marker))
@@ -462,19 +464,30 @@ fn shape_prop_list_matches_the_setter() {
         env!("CARGO_MANIFEST_DIR"),
         "/src/document_core/commands/object_ops/common.rs"
     ));
+    let helpers = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/document_core/helpers.rs"
+    ));
+    let setter = fn_body(shape, "set_shape_properties_native");
+    let image_fill = fn_body(helpers, "image_fill_from_json");
+    assert!(setter.contains("image_fill_from_json(props_json)"));
     let mut read = std::collections::BTreeSet::new();
-    // 도형 변경 전에 별도로 검사하는 기울기와 회전·대칭 키도 CLI 계약에 속한다.
-    for (body, argument) in [
-        (fn_body(shape, "set_shape_properties_native"), "props_json"),
-        (fn_body(shape, "apply_shape_caption_props"), "props_json"),
-        (fn_body(shape, "validated_skew"), "props"),
+    // 그림 채우기와 밝기·대비 읽기를 포함해 실제 설정기가 위임한 입력도 대조한다.
+    for (body, prefix) in [
+        (setter, "props_json, \""),
+        (
+            fn_body(shape, "apply_shape_caption_props"),
+            "props_json, \"",
+        ),
+        (fn_body(shape, "validated_skew"), "props, \""),
         (
             fn_body(common, "apply_common_obj_attr_from_json"),
-            "props_json",
+            "props_json, \"",
         ),
+        (image_fill, "json, \""),
+        (image_fill, "byte(\""),
     ] {
-        let prefix = format!("{argument}, \"");
-        for rest in body.split(&prefix).skip(1) {
+        for rest in body.split(prefix).skip(1) {
             read.insert(rest[..rest.find('"').unwrap()].to_string());
         }
     }
