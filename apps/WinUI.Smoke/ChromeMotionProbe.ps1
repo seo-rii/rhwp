@@ -39,9 +39,12 @@ public sealed class RhwpChromePixels {
         }
     }
     public static int PaintedHeight(int[] resting, int[] active) {
-        int first=resting.Length,last=-1;
-        for (int y=0;y<resting.Length;y++) if (resting[y]!=active[y]) { first=Math.Min(first,y); last=y; }
-        return last<first ? 0 : last-first+1;
+        int longest=0,run=0;
+        for (int y=0;y<resting.Length;y++) {
+            run = resting[y]!=active[y] ? run+1 : 0;
+            longest = Math.Max(longest,run);
+        }
+        return longest;
     }
     readonly Rectangle line;
     readonly bool horizontal;
@@ -159,7 +162,7 @@ function Measure-RhwpButtonPaint($rect, [int[]]$resting, $path, $minimum) {
     return $height
 }
 
-function Test-RhwpFormattingButtonPaint($editor, [string]$captureStem, $proof) {
+function Test-RhwpFormattingButtonPaint($editor, [string]$captureStem, $proof, [scriptblock]$verifyEdit) {
     $dpi=[RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
     if ($dpi -eq [IntPtr]::Zero) { throw 'Physical button coordinates are unavailable.' }
     try {
@@ -186,43 +189,56 @@ function Test-RhwpFormattingButtonPaint($editor, [string]$captureStem, $proof) {
         $b=$button.Current.BoundingRectangle
         $rect=[Drawing.Rectangle]::FromLTRB([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom)
         $away=[Drawing.Point]::new([int]($status.Left+$status.Width/2),[int]($status.Top+$status.Height/2))
-        $center=[System.Windows.Point]::new([int]($b.Left+$b.Width/2),[int]($b.Top+$b.Height/2))
-        Assert-RhwpForeground $editor
-        [TableEdgePointer]::Move($away.X,$away.Y)
-        Start-Sleep -Milliseconds 200
-        $rest=[RhwpChromePixels]::ButtonEdge($rect,"${captureStem}-button-rest.png")
-        [TableEdgePointer]::Move(($center.X-2),$center.Y)
-        [TableEdgePointer]::Move($center.X,$center.Y)
-        $deadline=[DateTime]::UtcNow.AddSeconds(2)
-        do {
-            Start-Sleep -Milliseconds 20
-            $position=[TableEdgePointer]::State().Position
-        } while (($position.X -ne $center.X -or $position.Y -ne $center.Y) -and [DateTime]::UtcNow -lt $deadline)
-        $hit=[System.Windows.Automation.AutomationElement]::FromPoint($center)
-        $proof.pointerHit=[ordered]@{x=$position.X;y=$position.Y;target=$hit.Current.AutomationId}
-        while ($hit -and $hit.Current.ProcessId -eq $editor.Id -and !$button.Equals($hit)) {
-            $hit=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
-        }
-        if ($position.X -ne $center.X -or $position.Y -ne $center.Y -or !$hit -or !$button.Equals($hit) -or
-            ![RhwpPhysicalProbeWindow]::CanHit($editor.MainWindowHandle,$center.X,$center.Y)) {
-            throw "The mouse did not reach ApplyItalic at $center (hit $($proof.pointerHit.target) at $($position.X),$($position.Y))."
-        }
-        $minimum=$rect.Height-6*$scale
-        $hover=Measure-RhwpButtonPaint $rect $rest "${captureStem}-button-hover.png" $minimum
-        [TableEdgePointer]::Button($true)
-        try { $pressed=Measure-RhwpButtonPaint $rect $rest "${captureStem}-button-pressed.png" $minimum }
-        finally {
-            try { [TableEdgePointer]::Move($away.X,$away.Y) }
-            finally { [TableEdgePointer]::Button($false) }
-        }
-        $paint=@($hover,$pressed)
-        $proof.pointerPaintPixels=$paint
+        $point=[System.Windows.Point]::new([int]($b.Left+$b.Width/4),[int]($b.Top+$b.Height/2))
         $proof.buttonHeightPixels=$rect.Height
         $proof.buttonCaptures=@('rest','hover','pressed' | ForEach-Object { [IO.Path]::GetFileName("${captureStem}-button-${_}.png") })
-        Assert-RhwpForeground $editor
-        if ($hover -lt $minimum -or $pressed -lt $minimum) {
-            $proof.failureCapture=Save-RhwpWindowCapture $editor $w "${captureStem}-button-window.png"
-            throw "Incomplete formatting button background: button $($rect.Height), hover $($paint[0]), pressed $($paint[1]) physical pixels."
+        $proof.pointerStates=@()
+        $failures=@()
+        $minimum=$rect.Height-6*$scale
+        foreach ($enabled in @($true,$false)) {
+            $stem=if ($enabled) { "${captureStem}-button" } else { "${captureStem}-checked-button" }
+            $state=[ordered]@{applyingItalic=$enabled}
+            $proof.pointerStates+=@($state)
+            Assert-RhwpForeground $editor
+            [TableEdgePointer]::Move($away.X,$away.Y)
+            Start-Sleep -Milliseconds 200
+            $rest=[RhwpChromePixels]::ButtonEdge($rect,"${stem}-rest.png")
+            foreach ($x in @([int]($b.Left-4*$scale),[int]($b.Left+2*$scale),[int]$point.X)) {
+                [TableEdgePointer]::Move($x,[int]$point.Y)
+                Start-Sleep -Milliseconds 40
+            }
+            $deadline=[DateTime]::UtcNow.AddSeconds(2)
+            do {
+                $position=[TableEdgePointer]::State().Position
+                if ($position.X -eq $point.X -and $position.Y -eq $point.Y) { break }
+                Start-Sleep -Milliseconds 20
+            } while ([DateTime]::UtcNow -lt $deadline)
+            $target=Get-RhwpPointerTarget $editor $w $point
+            $state.target=$target
+            if ($enabled) { $proof.pointerHit=$target }
+            if ($position.X -ne $point.X -or $position.Y -ne $point.Y -or !$target.owned -or
+                $target.hitTest.hit.code -eq 2) {
+                $state.window=Save-RhwpWindowCapture $editor $w "${stem}-window.png"
+                throw "The editor cannot receive the button click at $point (cursor at $position, $($target.reason), hit test $($target.hitTest.hit.code))."
+            }
+            $hover=Measure-RhwpButtonPaint $rect $rest "${stem}-hover.png" $minimum
+            if ($hover -lt $minimum) { $state.hoverWindow=Save-RhwpWindowCapture $editor $w "${stem}-hover-window.png" }
+            Assert-RhwpForeground $editor
+            if (![RhwpPhysicalProbeWindow]::CanHit([IntPtr]$w.Current.NativeWindowHandle,$point.X,$point.Y)) {
+                throw "Another window covered the button before mouse down at $point."
+            }
+            [TableEdgePointer]::Button($true)
+            try { $pressed=Measure-RhwpButtonPaint $rect $rest "${stem}-pressed.png" $minimum }
+            finally { [TableEdgePointer]::Button($false) }
+            $state.paintPixels=@($hover,$pressed)
+            if ($enabled) { $proof.pointerPaintPixels=$state.paintPixels }
+            [TableEdgePointer]::Move($away.X,$away.Y)
+            if ($hover -lt $minimum -or $pressed -lt $minimum) {
+                $failures+="Formatting button height $($rect.Height), hover $hover, pressed $pressed pixels (applying=$enabled)."
+            }
+            try { & $verifyEdit $enabled }
+            catch { $failures+=$_.Exception.Message }
         }
+        if ($failures.Count) { throw ($failures -join ' ') }
     } finally { [void][RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext($dpi) }
 }

@@ -3,6 +3,7 @@ if (-not ('RhwpPhysicalProbeWindow' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class RhwpPhysicalProbeWindow
 {
@@ -10,7 +11,11 @@ public static class RhwpPhysicalProbeWindow
     public struct Point { public int X, Y; }
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true)] private static extern IntPtr SendMessageTimeout(
+        IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint milliseconds, out IntPtr result);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
 
@@ -19,6 +24,19 @@ public static class RhwpPhysicalProbeWindow
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out int value, int size);
     public static IntPtr Hit(int x, int y) { return WindowFromPoint(new Point { X = x, Y = y }); }
     public static IntPtr Root(IntPtr window) { return GetAncestor(window, 2); }
+    public static IntPtr OwnerWindow(IntPtr window) { return GetWindow(window, 4); } // GW_OWNER
+    public static string ClassName(IntPtr window) {
+        var name = new StringBuilder(256);
+        return GetClassName(window, name, name.Capacity) == 0 ? "" : name.ToString();
+    }
+    public static int? NonClientHitTest(IntPtr window, int x, int y) {
+        if (window == IntPtr.Zero || x < short.MinValue || x > short.MaxValue || y < short.MinValue || y > short.MaxValue) return null;
+        int xy = (ushort)x | ((ushort)y << 16);
+        IntPtr result;
+        // WM_NCHITTEST takes signed screen coordinates. Limit waits on the editor's UI thread.
+        if (SendMessageTimeout(window, 0x84, IntPtr.Zero, new IntPtr(xy), 2, 100, out result) == IntPtr.Zero) return null;
+        return unchecked((int)result.ToInt64());
+    }
     public static int Cloak(IntPtr window) {
         int value;
         return DwmGetWindowAttribute(window,14,out value,4) >= 0 ? value : -1;
@@ -40,6 +58,58 @@ public static class RhwpPhysicalProbeWindow
     }
 }
 '@
+}
+
+function Get-RhwpPointerTarget($app, $window, [System.Windows.Point]$point) {
+    function Describe-RhwpPointerWindow([IntPtr]$handle) {
+        $owner=[RhwpPhysicalProbeWindow]::OwnerWindow($handle)
+        [ordered]@{hwnd=$handle.ToInt64();pid=[RhwpPhysicalProbeWindow]::Owner($handle)
+            className=[RhwpPhysicalProbeWindow]::ClassName($handle);ownerHwnd=$owner.ToInt64();ownerPid=[RhwpPhysicalProbeWindow]::Owner($owner)}
+    }
+    $x=[int]$point.X; $y=[int]$point.Y
+    $editor=[IntPtr]$window.Current.NativeWindowHandle
+    $foreground=[RhwpAcceptanceInput]::GetForegroundWindow()
+    $hit=[RhwpPhysicalProbeWindow]::Hit($x,$y)
+    $hitRoot=[RhwpPhysicalProbeWindow]::Root($hit)
+    $evidence=[ordered]@{x=$x;y=$y;owned=$false;reason='';editorPid=$app.Id
+        editor=(Describe-RhwpPointerWindow $editor);foreground=(Describe-RhwpPointerWindow $foreground)
+        hit=(Describe-RhwpPointerWindow $hit);hitRoot=(Describe-RhwpPointerWindow $hitRoot)
+        hitTest=[ordered]@{editor=$null;hit=$null};path=@();uiaError=$null}
+    # GA_ROOT follows child HWNDs. An owned but separate top-level popup can cover a button in the same process.
+    if ($editor -eq [IntPtr]::Zero -or $evidence.editor.pid -ne $app.Id -or [RhwpPhysicalProbeWindow]::Root($editor) -ne $editor) {
+        $evidence.reason='invalid editor HWND'
+    } elseif ($foreground -ne $editor) { $evidence.reason='another window is foreground' }
+    elseif ($hit -eq [IntPtr]::Zero -or $evidence.hit.pid -ne $app.Id) { $evidence.reason='point belongs to another process or has no HWND' }
+    elseif ($hitRoot -ne $editor) { $evidence.reason='another top-level window covers the point' }
+    else {
+        $evidence.owned=$true
+        $evidence.reason='active editor window or its child'
+        $evidence.hitTest.editor=@{code=[RhwpPhysicalProbeWindow]::NonClientHitTest($editor,$x,$y)}
+        $evidence.hitTest.hit=if ($hit -eq $editor) { $evidence.hitTest.editor }
+                              else { @{code=[RhwpPhysicalProbeWindow]::NonClientHitTest($hit,$x,$y)} }
+    }
+    try {
+        $node=[System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x,$y))
+        for ($depth=0; $node -and $depth -lt 8; $depth++) {
+            $current=$node.Current
+            $box=$current.BoundingRectangle
+            $bounds=if (!$box.IsEmpty) { @{left=$box.Left;top=$box.Top;width=$box.Width;height=$box.Height} }
+            $evidence.path+=@([ordered]@{className=$current.ClassName;name=$current.Name;id=$current.AutomationId
+                type=$current.ControlType.ProgrammaticName;pid=$current.ProcessId;hwnd=$current.NativeWindowHandle
+                runtimeId=($node.GetRuntimeId() -join '.');bounds=$bounds})
+            if ($depth -lt 7) { $node=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node) }
+        }
+    } catch { $evidence.uiaError=$_.Exception.Message }
+    if ($evidence.owned) {
+        $lastForeground=[RhwpAcceptanceInput]::GetForegroundWindow()
+        $lastHit=[RhwpPhysicalProbeWindow]::Hit($x,$y)
+        if ($lastForeground -ne $foreground -or $lastHit -ne $hit) {
+            $evidence.owned=$false
+            $evidence.reason='window under the pointer or foreground changed during sampling'
+            $evidence.after=@{foreground=(Describe-RhwpPointerWindow $lastForeground);hit=(Describe-RhwpPointerWindow $lastHit)}
+        }
+    }
+    return [pscustomobject]$evidence
 }
 
 function Set-RhwpForeground($app, [IntPtr]$windowHandle=[IntPtr]::Zero) {
