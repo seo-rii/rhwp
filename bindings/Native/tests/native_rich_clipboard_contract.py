@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # 관계형 검사. 생산 프로세스 종료 후 별도 소비 프로세스에서 서식·표·셀 안 그림을 함께 붙여넣는다.
-# 주석 갱신 2026-12-01T05:38:28+09:00. 직전 파일 변경 2026-12-01T03:33:42+09:00 (66d99747015257bbcfcba96dda52f04eb6e2cf51).
+# 주석 갱신 2026-12-01T11:28:14+09:00. 직전 파일 변경 2026-12-01T05:39:12+09:00 (1a6fae12731e20724c05fb5b4c1cbf892cf1091b).
 # 공개 C ABI로 HWPX 조각을 생성하고 ZIP의 XML·이미지 바이트를 원본 선택과 대조한다.
 # 선택 밖 JPEG·텍스트 제외, 중첩 붙여넣기의 객체 ID, 실패 시 원본 보존과 한 번의 Undo를 검사한다.
 # 원래 JPEG가 있는 HWP에 혼합 조각을 붙이고 두 번 저장·재열기하여, 원본 그림 바이트와 신규 셀 안 PNG의 소유권·서식을 확인한다.
+# 외부 그림 글머리표와 참조되지 않은 BMP가 든 실제 양식도 본문을 편집하고 HWP로 두 번 저장해 원본 그림으로 노출되는지 검사한다.
 # 근거는 bindings/README.md의 문서 사이의 클립보드 계약과 아래 produce/consume 실행 절차다.
 # 객체·파일 소유 및 구조 보존을 검사하므로 독립 한컴 Print PDF의 페이지 픽셀 일치율은 비해당이다.
 """Transfer an actual rich clipboard stream after the producing process exits."""
@@ -195,24 +196,27 @@ def produce(library, path):
         path.write_bytes(fragment)
 
 
-def resave_into_hwp(library, fragment):
-    def save_owned(doc):
-        pending = doc.call("prepareSave", format="hwp")
-        data = doc.worker.copy_buffer(pending)
-        assert data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")) and pending["report"]["count"] == 0
-        saved = command(doc.worker, "acknowledgeSave", documentId=doc.target["documentId"], token=pending["token"])
-        assert not saved["isDirty"]
-        return data
+def save_hwp(doc, destination=None):
+    pending = doc.call("prepareSave", format="hwp")
+    data = doc.worker.copy_buffer(pending)
+    assert data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")) and pending["report"]["count"] == 0
+    if destination is not None:
+        destination.write_bytes(data)
+    saved = command(doc.worker, "acknowledgeSave", documentId=doc.target["documentId"], token=pending["token"])
+    assert not saved["isDirty"]
+    return data
 
+
+def resave_into_hwp(library, fragment):
     # Start with an actual binary HWP which already owns a different picture.
     with NativeWorker(library) as worker:
         source = Document(worker)
         source.edit(source.binary("workerInsertPictureAt", JPEG, options={"placement": {"kind": "end"}}))
-        data = save_owned(source)
+        data = save_hwp(source)
     with NativeWorker(library) as worker:
         destination = Document(worker, data)
         destination.edit(destination.binary("workerPasteFragment", fragment))
-        data = save_owned(destination)
+        data = save_hwp(destination)
 
     for reopen in range(2):
         with NativeWorker(library) as worker:
@@ -234,7 +238,33 @@ def resave_into_hwp(library, fragment):
             image = doc.call("exportPictureOriginal", address={**address, "control": 0})
             assert worker.copy_buffer(image) == PNG
             if reopen == 0:
-                data = save_owned(doc)
+                data = save_hwp(doc)
+
+
+def check_unowned_hwp_images(library):
+    repository = Path(__file__).resolve().parents[3]
+    fixtures = (
+        ("tests/fixtures/semanticist21_next10_review/paragraph-head-edited.hwp", "Golf picture bullet", 1),
+        ("samples/issue8582/word_hcr_p100_hwp5b.hwp", "가나다 ABC", 0),
+    )
+    edit_text = "링크 검증 "
+    with tempfile.TemporaryDirectory() as directory:
+        for relative, body_label, picture_bullets in fixtures:
+            source = repository / relative
+            for phase in range(3):
+                with NativeWorker(library) as worker:
+                    doc = Document(worker, source.read_bytes())
+                    labels, _, assets, header = inspect(doc.saved())
+                    assert not assets, f"{relative}: a link or unused image became embedded on open {phase + 1}"
+                    assert any(label.startswith(body_label) for label in labels), (relative, body_label)
+                    assert sum(b.get("useImage") == "1" for b in header.findall(".//{*}bullet")) == picture_bullets
+                    if phase == 0:
+                        doc.edit(doc.call("replaceRange", selection=span(position()), text=edit_text))
+                    else:
+                        assert any(label.startswith(edit_text) for label in labels), relative
+                    if phase < 2:
+                        source = Path(directory) / f"{Path(relative).stem}-{phase + 1}.hwp"
+                        save_hwp(doc, source)
 
 
 def consume(library, path):
@@ -275,6 +305,7 @@ def consume(library, path):
         assert len(ids) == 3 and len(ids) == len(set(ids)), ids
 
     resave_into_hwp(library, fragment)
+    check_unowned_hwp_images(library)
 
 
 if __name__ == "__main__":
@@ -292,4 +323,4 @@ if __name__ == "__main__":
             path = str(Path(directory) / "fragment.hwpx")
             for phase in ("--produce", "--consume"):
                 subprocess.run([sys.executable, "-B", __file__, "--library", str(args.library), phase, path], check=True)
-        print("Cross-process mixed clipboard, resource isolation, nested paste, failure rollback and single Undo passed.")
+        print("Cross-process mixed clipboard, resource isolation, HWP link ownership, nested paste, failure rollback and single Undo passed.")
