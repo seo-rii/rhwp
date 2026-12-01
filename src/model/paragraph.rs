@@ -2537,6 +2537,10 @@ impl Paragraph {
             .map(|(ci, ctrl)| {
                 ((Self::is_split_movable_control(ctrl)
                     && control_positions.get(ci).copied().unwrap_or(usize::MAX) >= char_offset)
+                    // A point bookmark has no caret slot. Typing at its position is
+                    // after the mark, so Enter there leaves it at the end of the prefix.
+                    || (matches!(ctrl, Control::Bookmark(_))
+                        && text_positions.get(ci).is_some_and(|&at| at > split_pos))
                     || self
                         .field_ranges
                         .iter()
