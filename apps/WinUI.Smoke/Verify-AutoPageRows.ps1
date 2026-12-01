@@ -122,7 +122,7 @@ try {
     if ([Math]::Abs($first.x-$second.x) -gt 4 -or [Math]::Abs($first.y-$second.y) -gt 5) {
         throw 'The separate rows did not align after navigating to the second page.'
     }
-    $report.status = 'verified'
+    $report.status = 'passed'
 } catch {
     $report.error = $_.Exception.ToString()
     throw
