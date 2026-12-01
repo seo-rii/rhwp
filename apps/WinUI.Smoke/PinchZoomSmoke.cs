@@ -21,6 +21,7 @@ internal static class PinchZoomSmoke
             "a subsequent gesture can return exactly to the canvas scale");
 
         ResponsivePaintSmoke.CheckPixelWindows();
+        ContinuousPageLayoutSmoke.Run();
 
         var at = new ViewportOffset(110, 240);
         Check(at.Reveal(125, 300, 20, 320, 200) == at, "a visible caret never moves the viewport");

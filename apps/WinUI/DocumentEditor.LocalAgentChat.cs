@@ -35,7 +35,7 @@ public sealed partial class DocumentEditor
         if (!focusInstruction) return;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!closing && LocalAgentChatPane.Visibility == Visibility.Visible)
+            if (!closing && activeSidePanel == EditorSidePanel.Chat)
                 ChatInstruction.Focus(FocusState.Programmatic);
         });
     }
@@ -71,7 +71,7 @@ public sealed partial class DocumentEditor
             QueueAutomaticChatApprovals(autoReview);
         RefreshChatPreview();
         RefreshChatBatchActions();
-        if (LocalAgentChatPane.Visibility != Visibility.Visible) return;
+        if (activeSidePanel != EditorSidePanel.Chat) return;
 
         bool pending = edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying);
         bool hasTurns = ChatMessages.Children.Count > 0;
@@ -354,8 +354,12 @@ public sealed partial class DocumentEditor
                                 page?.Target != current.Target || entry.Status != LocalAgentEditStatus.Pending) return;
                             if (previewGeometry.TryGetValue(entry, out var geometry) &&
                                 geometry.Marks.FirstOrDefault(m => m.Page == destination.Page) is { } mark)
-                                NavigateViewport(new(PageScroll.HorizontalOffset, Math.Clamp(
-                                    (placement.Top + mark.Bounds.Y) * ViewZoom - PageScroll.ViewportHeight / 3, 0, PageScroll.ScrollableHeight)), keyboard: true);
+                            {
+                                PreferViewportPage(current, placement);
+                                double left = placement.ScrollLeft(PageScroll.HorizontalOffset, PageScroll.ViewportWidth, ViewZoom);
+                                double top = (placement.Top + mark.Bounds.Y) * ViewZoom - PageScroll.ViewportHeight / 3;
+                                NavigateViewport(new(left, top), keyboard: true);
+                            }
                             else await GoToPageAsync(current, destination.Page, preserveSelection: true);
                         }
                         catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException) { SetChatStatus(ex.Message); }

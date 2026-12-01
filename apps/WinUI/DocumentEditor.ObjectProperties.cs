@@ -130,7 +130,7 @@ public sealed partial class DocumentEditor
         ShowEditorSidePanel(EditorSidePanel.Properties);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!closing && objectPropertiesPane?.Result == result && ObjectPropertiesPane.Visibility == Visibility.Visible &&
+            if (!closing && objectPropertiesPane?.Result == result && activeSidePanel == EditorSidePanel.Properties &&
                 ReferenceEquals(focusBeforeOpening, FocusManager.GetFocusedElement(Root.XamlRoot)))
                 CloseObjectPropertiesButton.Focus(FocusState.Programmatic);
         });
@@ -141,8 +141,9 @@ public sealed partial class DocumentEditor
         finally
         {
             objectPropertiesPane = null;
-            ObjectPropertiesFields.Content = null;
             CloseEditorSidePanel(EditorSidePanel.Properties);
+            if (panelSlide.Animation is null || panelSlide.Open)
+                ObjectPropertiesFields.Content = null;
         }
     }
 

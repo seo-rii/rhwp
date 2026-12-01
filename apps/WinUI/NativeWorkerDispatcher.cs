@@ -34,8 +34,6 @@ internal sealed partial class NativeWorkerDispatcher
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
     private DocumentTarget? target;
-    private ulong committedRevision;
-    private bool dirty;
     private bool workerWaitAvailable;
 
     public NativeWorkerDispatcher()
@@ -65,8 +63,7 @@ internal sealed partial class NativeWorkerDispatcher
             {
                 Submit(handle, new { op = "closeDocument", target = current }, token);
                 target = null;
-                dirty = false;
-                newDocumentBaseline = null;
+                ResetSaveHistory(initiallyDirty: false);
             }
             return true;
         }, cancellation);
@@ -195,7 +192,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckDirty(bool discardChanges)
     {
-        if (dirty && !discardChanges)
+        if (IsDirty && !discardChanges)
             throw new InvalidOperationException("문서를 닫기 전에 변경 사항을 저장할지 확인해야 합니다.");
     }
 
@@ -206,16 +203,10 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("문서가 바뀌었습니다.");
 
         if (expected is null)
-        {
-            newDocumentBaseline = null;
-            committedRevision = info.Revision;
-            dirty = info.IsDirty;
-        }
+            ResetSaveHistory(info.IsDirty);
 
         target = info.Target;
-        // Native uses the render revision for its dirty flag. A canceled
-        // composition can advance that revision without keeping any change.
-        return info with { IsDirty = dirty };
+        return info with { IsDirty = IsDirty };
     }
 
     private PageInfo ReadPage(ulong handle, DocumentTarget current, ulong fontGeneration, uint page,

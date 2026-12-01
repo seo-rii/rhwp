@@ -50,7 +50,7 @@ public sealed partial class DocumentEditor
         }
 
         double top = PageScroll.VerticalOffset / ViewZoom;
-        PagePlacement? placement = continuousPages?.AtOffset(top);
+        PagePlacement? placement = current.PageCount > 0 ? continuousPages?.AtOffset(top, current.Page) : null;
         uint index = placement?.Index ?? current.Page;
         WorkspaceCells? cells = selectedTableCells is { } block && IsCurrentTablePage(block.Sheet)
             ? new(block.Sheet.Page, block.Phase.ToString(), new(block.Selection.Anchor, block.Selection.Focus), ExplicitCells(block))
@@ -159,7 +159,11 @@ public sealed partial class DocumentEditor
     {
         if (page is not { } current) return;
         ResetDocumentZoom(Math.Clamp(view.Zoom, MinZoom, MaxZoom));
-        if (continuousPages is { } layout) UpdatePageExtent(layout);
+        if (continuousPages is { } layout)
+        {
+            layout.SetAvailableWidth(PageScroll.ViewportWidth / ViewZoom);
+            UpdatePageExtent(layout);
+        }
         PageScroll.UpdateLayout();
         uint index = Math.Min(view.Page, current.PageCount - 1);
         PagePlacement? placement = await EnsurePagePlacementAsync(current, index, CancellationToken.None);
@@ -177,8 +181,10 @@ public sealed partial class DocumentEditor
         else if (view.Object is { } selectedObject) await RestoreWorkspaceObjectAsync(current, selectedObject);
         if (placement is { } target)
         {
+            PreferViewportPage(current, target);
             double top = (target.Top + Math.Min(view.Top, target.Height)) * ViewZoom;
-            double left = Math.Min(view.Left * ViewZoom, PageScroll.ScrollableWidth);
+            double left = Math.Min(target.ScrollLeft(view.Left * ViewZoom, PageScroll.ViewportWidth, ViewZoom),
+                PageScroll.ScrollableWidth);
             PageScroll.ChangeView(left, Math.Min(top, PageScroll.ScrollableHeight), null, disableAnimation: true);
         }
         if (view.Panels.Contains(nameof(EditorSidePanel.Chat))) ShowLocalAgentChat(focusInstruction: false);

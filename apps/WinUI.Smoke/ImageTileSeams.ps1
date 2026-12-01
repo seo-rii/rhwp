@@ -148,6 +148,10 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
                     throw "Picture tiles at $percent% ($phase) have $($pixels.WrongPixels) wrong interior pixels and $($pixels.WhitePixels) white pixels, width $($pixels.Width)/$expectedWidth."
                 }
                 if ($phase -eq 'scrolled' -and $pixels.Y -ge $previous.Y) { throw 'The picture capture did not move after physical scrolling.' }
+                if ($percent -eq 110 -and $phase -eq 'zoomed') {
+                    . (Join-Path $PSScriptRoot 'ChromeMotionProbe.ps1')
+                    $proof.editorChrome=Test-RhwpChromeMotion $editor $window $pixels
+                }
             }
         }
         $pixelsPassed=$true

@@ -42,6 +42,7 @@ public sealed partial class DocumentEditor : UserControl
     public DocumentEditor()
     {
         InitializeComponent();
+        InitializeChromeMotion();
         // Bound the shared checkmark, icon and accelerator columns in the native View flyout.
         foreach (var item in ViewMenu.Items)
             item.MaxWidth = 288;
@@ -483,6 +484,8 @@ public sealed partial class DocumentEditor : UserControl
         if (observedXamlRoot is { } root)
             root.Changed -= OnXamlRootChanged;
         observedXamlRoot = null;
+        if (panelSlide.Animation is not null) FinishChromeSlide(panelSlide);
+        if (toolbarSlide.Animation is not null) FinishChromeSlide(toolbarSlide);
         if (closing)
             ClearPage();
     }

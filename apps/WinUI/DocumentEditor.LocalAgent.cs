@@ -33,7 +33,7 @@ public sealed partial class DocumentEditor
 
     private void RefreshLocalAgentActions(bool available)
     {
-        LocalAgentChatMenuItem.IsEnabled = available || LocalAgentChatPane.Visibility == Visibility.Visible;
+        LocalAgentChatMenuItem.IsEnabled = available || activeSidePanel == EditorSidePanel.Chat;
         RefreshLocalAgentChat();
         bool canSend = available && directEditing && dragPointer is null && editorInfo?.Selection is { } selection &&
             !SamePosition(selection.Anchor, selection.Focus);
