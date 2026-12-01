@@ -18,12 +18,32 @@ internal enum NativeEditKey
     SelectAll,
 }
 
+internal enum NativeTextUnit { Word, Sentence }
+
 internal sealed record NativeCommandResult(EditResult Edit, double? PreferredX);
 internal sealed record SelectionRectangle([property: JsonRequired] uint Page, CaretBounds Bounds);
 
 internal sealed partial class NativeWorkerDispatcher
 {
     private bool? cellTextNavigation;
+    private bool? cellParagraphSelection;
+    private bool? textUnitSelection;
+
+    public Task<EditResult?> SelectTextUnitAsync(DocumentTarget expected, NativeTextUnit unit, TextPosition position,
+        CancellationToken cancellation) => Dispatch<EditResult?>(token =>
+        {
+            if (textUnitSelection is null)
+            {
+                using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
+                textUnitSelection = HasCapability(capabilities.RootElement, "textUnitSelection");
+            }
+            if (textUnitSelection != true)
+                return null;
+
+            string name = unit == NativeTextUnit.Word ? "word" : "sentence";
+            JsonElement reply = SubmitEditCommand(expected, new { command = "selectTextUnit", unit = name, position }, token);
+            return AdoptEditOutcome(expected, reply);
+        }, cancellation);
 
     public Task<bool> SupportsCellTextNavigationAsync(CancellationToken cancellation) => Dispatch(_ =>
     {
@@ -34,6 +54,31 @@ internal sealed partial class NativeWorkerDispatcher
         supported = HasCapability(capabilities.RootElement, "tableCellTextNavigation");
         cellTextNavigation = supported;
         return supported;
+    }, cancellation);
+
+    public Task<bool> SupportsCellParagraphSelectionAsync(CancellationToken cancellation) => Dispatch(_ =>
+    {
+        if (cellParagraphSelection is bool supported)
+            return supported;
+
+        using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
+        supported = HasCapability(capabilities.RootElement, "tableCellParagraphSelection");
+        cellParagraphSelection = supported;
+        return supported;
+    }, cancellation);
+
+    public Task<PageCaret?[]> GetFollowingCaretsAsync(DocumentTarget target, TextPosition position, int count,
+        CancellationToken cancellation) => Dispatch(token =>
+    {
+        ulong handle = EnsureWorker();
+        var carets = new PageCaret?[count];
+        for (int i = 0; i < count; i++)
+        {
+            TextPosition next = position with { ScalarOffset = position.ScalarOffset + (uint)(i + 1) };
+            carets[i] = Submit(handle, new { op = "caretRect", target, position = next }, token, interactive: true)
+                .GetProperty("caret").Deserialize<PageCaret>(WireJson);
+        }
+        return carets;
     }, cancellation);
 
     public Task<EditResult> NavigateTableCellAsync(DocumentTarget expected, bool previous,
