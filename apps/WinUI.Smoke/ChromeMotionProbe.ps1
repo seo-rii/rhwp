@@ -3,17 +3,30 @@ if (-not ('RhwpChromePixels' -as [type])) {
     Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll -TypeDefinition @'
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Threading;
 
 public sealed class RhwpChromePixels {
-    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint p, out int value, uint flags);
+    const uint SPI_GETCLIENTAREAANIMATION = 0x1042, SPI_SETCLIENTAREAANIMATION = 0x1043;
+    const uint SPIF_SENDCHANGE = 2;
+    [DllImport("user32.dll", EntryPoint="SystemParametersInfoW", ExactSpelling=true, SetLastError=true)]
+    static extern bool GetSystemParameter(uint action, uint parameter, out int value, uint flags);
+    [DllImport("user32.dll", EntryPoint="SystemParametersInfoW", ExactSpelling=true, SetLastError=true)]
+    static extern bool SetSystemParameter(uint action, uint parameter, IntPtr value, uint flags);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     public static bool AnimationsEnabled() {
         int value;
-        return SystemParametersInfo(0x1042, 0, out value, 0) && value != 0;
+        if (!GetSystemParameter(SPI_GETCLIENTAREAANIMATION, 0, out value, 0))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read client-area animations.");
+        return value != 0;
+    }
+    public static void SetSessionAnimations(bool enabled) {
+        // Broadcast the live change to the running editor without writing the user profile.
+        if (!SetSystemParameter(SPI_SETCLIENTAREAANIMATION, 0, enabled ? new IntPtr(1) : IntPtr.Zero, SPIF_SENDCHANGE))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not set client-area animations.");
     }
     public static int[] ButtonEdge(Rectangle rect, string capture) {
         using (var image = new Bitmap(rect.Width,rect.Height)) {
@@ -75,11 +88,9 @@ public sealed class RhwpChromePixels {
 '@
 }
 
-function Test-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem, $proof) {
+function Measure-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem, $motion, [bool]$requireIntermediate) {
     $r=$window.Current.BoundingRectangle
     $screen=[Drawing.Rectangle]::Intersect([Drawing.Rectangle]::FromLTRB([int]$r.Left,[int]$r.Top,[int]$r.Right,[int]$r.Bottom),[Windows.Forms.SystemInformation]::VirtualScreen)
-    $proof.motion=[ordered]@{}
-    $proof.animationsEnabled=[RhwpChromePixels]::AnimationsEnabled()
     foreach ($step in @('fold','expand','openPanel','closePanel')) {
         $alongX=$step -in @('openPanel','closePanel')
         $cross=if ($alongX) { [int]($picture.Y+$picture.Height/2) } else { [int]($picture.X+$picture.Width/3) }
@@ -95,17 +106,44 @@ function Test-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem,
             Start-Sleep -Milliseconds 260
         } finally { $positions=@($capture.Finish()) }
         $frame=Save-RhwpWindowCapture $editor $window ("${captureStem}-chrome-${step}.png")
-        $proof.motion[$step]=[ordered]@{capture=$frame;samples=$positions.Count}
+        $motion[$step]=[ordered]@{capture=$frame;samples=$positions.Count}
         if ($positions.Count -lt 2) { throw "No document pixels captured during $step." }
         $first=$positions[0]; $last=$positions[-1]; $lo=[Math]::Min($first,$last); $hi=[Math]::Max($first,$last)
         $between=@($positions | Where-Object { $_ -gt $lo+1 -and $_ -lt $hi-1 } | Sort-Object -Unique)
-        $proof.motion[$step].start=$first
-        $proof.motion[$step].end=$last
-        $proof.motion[$step].intermediatePixels=$between
-        if (!$alongX -and $hi-$lo -lt 24) { throw "The document did not follow the toolbar during $step ($first to $last)." }
-        if ($proof.animationsEnabled -and $hi-$lo -gt 8 -and $between.Count -eq 0) {
+        $motion[$step].start=$first
+        $motion[$step].end=$last
+        $motion[$step].intermediatePixels=$between
+        $travel=if ($step -in @('fold','openPanel')) { $first-$last } else { $last-$first }
+        $minimum=if ($alongX) { 9 } else { 24 }
+        if ($travel -lt $minimum) { throw "The document did not follow the $step transition ($first to $last)." }
+        if ($requireIntermediate -and $between.Count -eq 0) {
             throw "The document jumped without an intermediate frame during $step ($first to $last)."
         }
+    }
+}
+
+function Test-RhwpChromeMotion($editor, $window, $picture, [string]$captureStem, $proof) {
+    $initial=[RhwpChromePixels]::AnimationsEnabled()
+    $proof.animationsInitiallyEnabled=$initial
+    $proof.animationsEnabled=$initial
+    $proof.motion=[ordered]@{}
+    $hosted=$env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:RUNNER_OS -ceq 'Windows'
+    if ($initial -or !$hosted) {
+        Measure-RhwpChromeMotion $editor $window $picture $captureStem $proof.motion $initial
+        return
+    }
+
+    $proof.reducedMotion=[ordered]@{}
+    Measure-RhwpChromeMotion $editor $window $picture "${captureStem}-reduced" $proof.reducedMotion $false
+    try {
+        [RhwpChromePixels]::SetSessionAnimations($true)
+        $proof.animationsEnabled=[RhwpChromePixels]::AnimationsEnabled()
+        if (!$proof.animationsEnabled) { throw 'The hosted desktop did not enable client-area animations.' }
+        Measure-RhwpChromeMotion $editor $window $picture $captureStem $proof.motion $true
+    } finally {
+        [RhwpChromePixels]::SetSessionAnimations($initial)
+        $proof.animationsRestored=([RhwpChromePixels]::AnimationsEnabled() -eq $initial)
+        if (!$proof.animationsRestored) { throw 'The hosted desktop did not restore client-area animations.' }
     }
 }
 
