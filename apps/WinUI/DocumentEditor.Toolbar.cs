@@ -14,7 +14,7 @@ public sealed partial class DocumentEditor
 
     private void UpdateEditorToolbar(EditorPreferences settings)
     {
-        ToolbarRows.Visibility = settings.ToolbarCollapsed ? Visibility.Collapsed : Visibility.Visible;
+        SetChromeVisible(toolbarSlide, !settings.ToolbarCollapsed);
         ShowToolbarMenu.IsChecked = !settings.ToolbarCollapsed;
         ToolbarFoldIcon.Glyph = settings.ToolbarCollapsed ? "\uE70D" : "\uE70E";
         string label = settings.ToolbarCollapsed ? "도구 모음 펼치기" : "도구 모음 접기";

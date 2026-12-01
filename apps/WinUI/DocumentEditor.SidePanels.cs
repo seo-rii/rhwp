@@ -49,9 +49,12 @@ public sealed partial class DocumentEditor
         selectingSidePanel = true;
         try
         {
-            SidePanelDock.Visibility = panel is null ? Visibility.Collapsed : Visibility.Visible;
-            ObjectPropertiesPane.Visibility = panel == EditorSidePanel.Properties ? Visibility.Visible : Visibility.Collapsed;
-            LocalAgentChatPane.Visibility = panel == EditorSidePanel.Chat ? Visibility.Visible : Visibility.Collapsed;
+            if (panel is not null)
+            {
+                ObjectPropertiesPane.Visibility = panel == EditorSidePanel.Properties ? Visibility.Visible : Visibility.Collapsed;
+                LocalAgentChatPane.Visibility = panel == EditorSidePanel.Chat ? Visibility.Visible : Visibility.Collapsed;
+            }
+            SetChromeVisible(panelSlide, panel is not null);
             SidePanelTabs.Visibility = openSidePanels.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             SidePanelTabs.SelectedItem = panel switch
             {
@@ -89,7 +92,7 @@ public sealed partial class DocumentEditor
         bool overlay = available < EditorPreferences.MinSidePanelWidth + minimumDocumentWidth;
         double maximum = Math.Min(EditorPreferences.MaxSidePanelWidth, overlay ? available : available - minimumDocumentWidth);
         SidePanelDock.Width = Math.Clamp(width, Math.Min(EditorPreferences.MinSidePanelWidth, maximum), maximum);
-        Grid.SetColumn(SidePanelDock, overlay ? 0 : 1);
+        SidePanelSpace.Width = panelSlide.Open && !overlay ? SidePanelDock.Width : 0;
     }
 
     private void OnSidePanelResizeStarted(object sender, DragStartedEventArgs args) => sidePanelResizing = true;

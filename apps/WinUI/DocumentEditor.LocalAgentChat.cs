@@ -35,7 +35,7 @@ public sealed partial class DocumentEditor
         if (!focusInstruction) return;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!closing && LocalAgentChatPane.Visibility == Visibility.Visible)
+            if (!closing && activeSidePanel == EditorSidePanel.Chat)
                 ChatInstruction.Focus(FocusState.Programmatic);
         });
     }
@@ -71,7 +71,7 @@ public sealed partial class DocumentEditor
             QueueAutomaticChatApprovals(autoReview);
         RefreshChatPreview();
         RefreshChatBatchActions();
-        if (LocalAgentChatPane.Visibility != Visibility.Visible) return;
+        if (activeSidePanel != EditorSidePanel.Chat) return;
 
         bool pending = edits.Any(e => e.Status is LocalAgentEditStatus.Pending or LocalAgentEditStatus.Applying);
         bool hasTurns = ChatMessages.Children.Count > 0;
