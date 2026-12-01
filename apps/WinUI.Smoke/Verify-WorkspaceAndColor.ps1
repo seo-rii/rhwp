@@ -275,15 +275,23 @@ try {
         if ($SmokePath) {
             . (Join-Path $PSScriptRoot 'ImageTileSeams.ps1')
             . (Join-Path $PSScriptRoot 'ChromeMotionProbe.ps1')
-            $report.stage='picture tiles and editor chrome motion'
-            $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence
-            $report.stage='formatting button pointer states'
-            $w=Wait-Control 'DocumentCanvas'
-            $line=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
-                $_.Current.Name -ceq ($sample+'7') } | Select-Object -First 1
-            Click $line
+            $errors=@()
             $report.formattingToolbar=[ordered]@{}
-            Test-RhwpFormattingButtonPaint $app ([IO.Path]::ChangeExtension($Evidence,$null)) $report.formattingToolbar
+            $report.stage='formatting button pointer states'
+            try {
+                $w=Wait-Control 'DocumentCanvas'
+                $line=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
+                    $_.Current.Name -ceq ($sample+'7') } | Select-Object -First 1
+                Click $line
+                Test-RhwpFormattingButtonPaint $app ([IO.Path]::ChangeExtension($Evidence,$null)) $report.formattingToolbar
+            } catch {
+                $report.formattingToolbar.error=$_.Exception.Message
+                $errors+="Formatting toolbar: $($_.Exception.Message)"
+            }
+            $report.stage='picture tiles and editor chrome motion'
+            try { $report.imageTileSeams=Test-ImageTileSeams $app $exe $SmokePath $Evidence }
+            catch { $errors+="Picture and chrome: $($_.Exception.Message)" }
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
         }
     }
     if ($Scenario -in @('All','Toolbar')) {
