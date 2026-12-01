@@ -195,16 +195,19 @@ fn issue_536_native_editor_keeps_protected_cells_read_only() {
     ));
     let mut next_paragraph = selection.focus.clone();
     next_paragraph.cell_path[0].paragraph = 1;
+    let span = NativeTextSelection {
+        anchor: selection.anchor.clone(),
+        focus: next_paragraph,
+    };
+    editor.set_selection(0, span.clone()).unwrap();
+    assert_eq!(editor.copy_selection(0).unwrap().plain_text, "나\n다");
     assert!(matches!(
-        editor.set_selection(
-            0,
-            NativeTextSelection {
-                anchor: selection.anchor.clone(),
-                focus: next_paragraph
-            }
-        ),
+        editor.replace_selection(0, "한"),
         Err(NativeHostError::Unsupported(_))
     ));
+    assert_eq!(editor.selection(), &span);
+    assert_eq!(revision(&editor), 0);
+    editor.set_selection(0, selection.clone()).unwrap();
     let mut invalid = selection.clone();
     invalid.anchor.scalar_offset = 4;
     assert!(matches!(

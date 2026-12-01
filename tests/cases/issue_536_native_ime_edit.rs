@@ -576,7 +576,11 @@ fn native_ime_snapshot_budget_rejection_preserves_live_composition() {
         1,
     )
     .unwrap();
-    editor.replace_selection(0, "x").unwrap();
+    // A structural edit owns before/after document snapshots. Ordinary local
+    // typing uses a paragraph journal and leaves these two slots free.
+    editor
+        .execute_command(0, NativeEditCommand::SplitParagraph {})
+        .unwrap();
     let id = editor
         .begin_composition(revision(&editor))
         .unwrap()
@@ -600,7 +604,10 @@ fn native_ime_snapshot_budget_rejection_preserves_live_composition() {
     ));
     assert_eq!(editor.ime_edit_context(context.revision).unwrap(), context);
     editor.cancel_composition(revision(&editor), id).unwrap();
-    assert_eq!(text(&editor), "xAB");
+    let paragraphs = &editor.session().document().document().sections[0].paragraphs;
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[0].text, "");
+    assert_eq!(paragraphs[1].text, "AB");
     editor.undo(revision(&editor)).unwrap();
     assert_eq!(text(&editor), "AB");
 }
