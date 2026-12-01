@@ -383,6 +383,7 @@ mod image_adjustment_regressions {
                     page,
                     PageBackgroundNode {
                         background_color: None,
+                        pattern: None,
                         border_color: None,
                         border_width: 0.0,
                         gradient: None,
@@ -1601,6 +1602,7 @@ mod direct_pdf_radial_gradient_contract {
                 bounds,
                 PageBackgroundNode {
                     background_color: None,
+                    pattern: None,
                     border_color: None,
                     border_width: 0.0,
                     gradient,
