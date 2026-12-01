@@ -2,8 +2,8 @@
 //!
 //! Offsets are Unicode scalar indices. Plain-text replacement supports body
 //! ranges within one body section or table cell, including nested tables.
-//! Object-bearing paragraph mutations, inline-control affinity and tabs are
-//! rejected explicitly. Cell IME composition stays within one paragraph.
+//! Inline affinity locates either side of a logical object. Cell IME composition
+//! stays within one paragraph.
 
 use std::collections::VecDeque;
 

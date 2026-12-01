@@ -393,12 +393,15 @@ fn native_commands_select_all_is_limited_to_the_current_body_section() {
 }
 
 #[test]
-fn native_commands_unsupported_adjacent_inline_target_preserves_document_and_history() {
+fn native_commands_navigate_adjacent_inline_paragraph_and_refuse_unsafe_join() {
     let mut core = core(&["가", "나"]);
     let mut document = core.document().clone();
     document.sections[0].paragraphs[1]
         .controls
-        .push(Control::CharOverlap(Default::default()));
+        .push(Control::CharOverlap(rhwp::model::control::CharOverlap {
+            chars: vec!['①', '나'],
+            ..Default::default()
+        }));
     core.set_document(document);
     let mut editor =
         NativeEditor::new(NativeDocumentSession::from_core(core), caret(0, 1)).unwrap();
@@ -406,25 +409,39 @@ fn native_commands_unsupported_adjacent_inline_target_preserves_document_and_his
     editor.undo(1).unwrap();
     let revision = editor.session().revision();
     let before = format!("{:?}", editor.session().document().document());
-    for command in [
-        Command::DeleteForward {},
+    assert!(matches!(
+        editor.execute_command(revision, Command::DeleteForward {}),
+        Err(NativeHostError::Unsupported(_))
+    ));
+    assert_eq!(editor.selection(), &caret(0, 1));
+    run(
+        &mut editor,
         Command::MoveRight {
             extend_selection: false,
         },
-        Command::SelectAll {},
-    ] {
-        assert!(matches!(
-            editor.execute_command(revision, command),
-            Err(NativeHostError::Unsupported(_))
-        ));
-        assert_eq!(editor.selection(), &caret(0, 1));
-        assert_eq!(editor.session().revision(), revision);
-        assert!(editor.can_redo());
-    }
+    );
+    assert_eq!(editor.selection(), &caret(1, 0));
+    run(&mut editor, Command::SelectAll {});
+    let end = NativeTextPosition {
+        inline_affinity: 1,
+        ..position(1, 1)
+    };
+    let all = selected(position(0, 0), end);
+    assert_eq!(editor.selection(), &all);
+    assert!(matches!(
+        editor.replace_selection(revision, ""),
+        Err(NativeHostError::Unsupported(_))
+    ));
+    assert_eq!(editor.selection(), &all);
     assert_eq!(
         format!("{:?}", editor.session().document().document()),
         before
     );
+    assert_eq!(editor.session().revision(), revision);
+    assert!(editor.can_redo());
+    assert!(!editor.can_undo());
+    editor.redo(revision).unwrap();
+    assert_eq!(texts(&editor), ["가x", "나"]);
 }
 
 #[test]

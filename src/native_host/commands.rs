@@ -1488,7 +1488,8 @@ impl NativeEditor {
         insert: impl FnOnce(&mut DocumentCore, &NativeTextPosition) -> Result<(), HwpError>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let caret = self.object_insertion_caret(command)?;
-        let paragraphs_added = 1 + u32::from(caret.scalar_offset != 0);
+        let paragraphs_added =
+            1 + u32::from(self.session().document().native_layout_offset(&caret)? != 0);
         let after_paragraph = caret
             .leaf_paragraph()
             .checked_add(paragraphs_added)
@@ -1579,12 +1580,7 @@ impl NativeEditor {
             if start != end {
                 Self::apply_replacement(core, &selection, "")?;
             }
-            core.split_paragraph_native(
-                start.section as usize,
-                start.paragraph as usize,
-                start.scalar_offset as usize,
-                None,
-            )?;
+            split_at_position(core, start)?;
             Ok(NativeTextSelection {
                 anchor: after.clone(),
                 focus: after,
@@ -1630,10 +1626,10 @@ impl NativeEditor {
 fn split_at_position(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
-) -> Result<(), HwpError> {
+) -> Result<(), NativeHostError> {
     let section = position.section as usize;
     let paragraph = position.paragraph as usize;
-    let offset = position.scalar_offset as usize;
+    let offset = core.native_layout_offset(position)?;
     if position.cell_path.is_empty() {
         core.split_paragraph_native(section, paragraph, offset, None)?;
     } else {
