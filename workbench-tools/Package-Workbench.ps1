@@ -151,6 +151,17 @@ try {
         $label='gui-workspace-'+$scenario.ToLowerInvariant()
         Invoke-Check $label { Run-Gui $label $WorkspaceProbe $candidate @('-Helpers',$helper,'-Fixture',$textFixture,'-Scenario',$scenario,'-SmokePath',$smokeExe) } @('publish','inputs')
     }
+    Invoke-Check 'gui-automatic-page-rows' {
+        $rowsFixture=Join-Path $repo 'bindings/Native/tests/fixtures/inline-svg-page-6.hwpx'
+        Run-Gui 'gui-automatic-page-rows' (Join-Path $smokeRoot 'Verify-AutoPageRows.ps1') $candidate @('-Helpers',$helper,'-Fixture',$rowsFixture)
+    } @('publish','inputs')
+    foreach ($format in @('hwp','hwpx')) {
+        $label='gui-undo-savepoint-'+$format
+        $fixture=if ($format -eq 'hwp') { Join-Path $repo 'samples/re-03-latin-only-hancom.hwp' } else { $textFixture }
+        Invoke-Check $label {
+            Run-Gui $label (Join-Path $smokeRoot 'Verify-UndoSavepoint.ps1') $candidate @('-Helpers',$helper,'-Fixture',$fixture)
+        } @('publish','inputs')
+    }
     Invoke-Check 'gui-workspace-restart' {
         Run-Gui 'gui-workspace-restart' (Join-Path $smokeRoot 'Verify-WorkspaceRestart.ps1') $candidate @('-Helpers',$helper,'-Fixture',$textFixture)
     } @('publish','inputs')
