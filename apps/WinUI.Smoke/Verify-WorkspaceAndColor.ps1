@@ -143,14 +143,19 @@ function Read-Runs {
             foreach ($f in $group.SelectNodes("./*[local-name()='font']")) { $faces[$f.GetAttribute('id')]=$f.GetAttribute('face') }
         }
         $families=@{}
-        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) {
-            $ref=$pr.SelectSingleNode("./*[local-name()='fontRef']")
-            if ($ref) { $families[$pr.GetAttribute('id')]=$faces[$ref.GetAttribute('latin')] }
-        }
         $colors=@{}
-        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) { $colors[$pr.GetAttribute('id')]=$pr.GetAttribute('textColor') }
+        $italics=@{}
+        foreach ($pr in $xml[0].SelectNodes("//*[local-name()='charPr']")) {
+            $id=$pr.GetAttribute('id')
+            $colors[$id]=$pr.GetAttribute('textColor')
+            $italics[$id]=$null -ne $pr.SelectSingleNode("./*[local-name()='italic']")
+            $ref=$pr.SelectSingleNode("./*[local-name()='fontRef']")
+            if ($ref) { $families[$id]=$faces[$ref.GetAttribute('latin')] }
+        }
         foreach ($run in $xml[1].SelectNodes("//*[local-name()='run'][*[local-name()='t']]")) {
-            [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join ''); color=$colors[$run.GetAttribute('charPrIDRef')]; family=$families[$run.GetAttribute('charPrIDRef')]}
+            $id=$run.GetAttribute('charPrIDRef')
+            [pscustomobject]@{text=(@($run.SelectNodes("./*[local-name()='t']") | ForEach-Object InnerText) -join '')
+                color=$colors[$id];family=$families[$id];italic=$italics[$id]}
         }
     } finally {
         try { if ($zip) { $zip.Dispose() } } finally { $stream.Dispose() }
@@ -163,6 +168,43 @@ function Save-And-Read([string]$text,[string]$color) {
         try { @((Read-Runs) | Where-Object { $_.text -ceq $text -and $_.color -ieq $color }).Count -eq 1 }
         catch [IO.IOException] { $false }
     } 20
+}
+
+function Get-CharacterFormatting($runs) {
+    # Saving can split or combine runs without changing their characters or formatting.
+    foreach ($run in $runs) {
+        foreach ($character in $run.text.ToCharArray()) {
+            [pscustomobject]@{text=[string]$character;color=$run.color;family=$run.family;italic=$run.italic}
+        }
+    }
+}
+
+function Confirm-SavedItalic([bool]$enabled, $original, $proof) {
+    $phase=if ($enabled) { 'applied' } else { 'restored' }
+    $status=if ($enabled) { '기울임꼴 적용됨' } else { '' }
+    $check=[ordered]@{expectedItalic=$enabled;expectedItemStatus=$status}
+    $proof[$phase]=$check
+    try {
+        $null=Wait-RhwpState $app "italic button status $phase" {param($window)
+            $button=Control $window 'ApplyItalic'
+            if (!$button) { return $false }
+            $check.itemStatus=$button.Current.ItemStatus
+            return $check.itemStatus -ceq $status
+        } 8
+    } catch { $check.itemStatusError=$_.Exception.Message }
+
+    $expected=@($original | Select-Object text,color,family,italic)
+    $expected[-1].italic=$enabled
+    Send-RhwpKeys $app @(0x11,0x53)
+    $null=Wait-RhwpState $app "saved HWPX with only the final digit's italic $phase" {
+        if ($app.MainWindowTitle.Contains(' * ')) { return $false }
+        try { $check.reopenedRuns=@(Read-Runs) } catch [IO.IOException] { return $false }
+        $actual=@(Get-CharacterFormatting $check.reopenedRuns)
+        $check.matches=$actual.Count -eq $expected.Count -and
+            @(Compare-Object $expected $actual -Property text,color,family,italic -CaseSensitive -SyncWindow 0).Count -eq 0
+        return $check.matches
+    } 20
+    if ($check.itemStatusError) { throw $check.itemStatusError }
 }
 try {
     Copy-Item -LiteralPath $Fixture -Destination $temp
@@ -283,7 +325,25 @@ try {
                 $line=Find-RhwpClass (Control $w 'DocumentCanvas') 'DocumentParagraph' | Where-Object {
                     $_.Current.Name -ceq ($sample+'7') } | Select-Object -First 1
                 Click $line
-                Test-RhwpFormattingButtonPaint $app ([IO.Path]::ChangeExtension($Evidence,$null)) $report.formattingToolbar
+                $null=Wait-RhwpState $app 'keyboard input for the italic selection' {Test-RhwpFocus $app 'DirectEditorInput'}
+                Send-RhwpKeys $app @(0x23)
+                Send-RhwpKeys $app @(0x10,0x25)
+                Set-Clipboard -Value ('rhwp-italic-'+[guid]::NewGuid().ToString('N'))
+                Send-RhwpKeys $app @(0x11,0x43)
+                $before=[ordered]@{}
+                $report.formattingToolbar.before=$before
+                $null=Wait-RhwpState $app 'selected final digit reached the clipboard' {
+                    $before.copied=Read-ClipboardText
+                    return $before.copied -ceq '7'
+                } 15
+                $before.reopenedRuns=@(Read-Runs)
+                $originalItalicCharacters=@(Get-CharacterFormatting $before.reopenedRuns)
+                if (($originalItalicCharacters.text -join '') -cne ($sample+'7') -or
+                    $originalItalicCharacters[-1].italic -isnot [bool] -or $originalItalicCharacters[-1].italic) {
+                    throw 'The saved fixture did not end in the expected non-italic digit.'
+                }
+                $verifyEdit={param([bool]$enabled) Confirm-SavedItalic $enabled $originalItalicCharacters $report.formattingToolbar}
+                Test-RhwpFormattingButtonPaint $app ([IO.Path]::ChangeExtension($Evidence,$null)) $report.formattingToolbar $verifyEdit
             } catch {
                 $report.formattingToolbar.error=$_.Exception.Message
                 $errors+="Formatting toolbar: $($_.Exception.Message)"
