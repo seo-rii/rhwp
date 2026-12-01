@@ -397,10 +397,18 @@
             <Border x:Name="FormattingToolbar" Visibility="Collapsed" Loaded="OnFormattingToolbarLoaded"
                     Padding="8,0" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                     AutomationProperties.Name="글자와 문단 서식" AutomationProperties.AutomationId="FormattingToolbar">
-                <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
-                              VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
+                <Grid x:Name="FormattingStrip" ColumnDefinitions="Auto,*,Auto" SizeChanged="OnFormattingStripSizeChanged">
+                    <Button x:Name="FormattingEarlier" Style="{StaticResource ToolbarIconButtonStyle}" Width="28"
+                            Visibility="Collapsed" Click="OnScrollFormattingCommands"
+                            AutomationProperties.Name="이전 서식 도구" AutomationProperties.AutomationId="FormattingEarlier"
+                            ToolTipService.ToolTip="이전 서식 도구">
+                        <FontIcon Glyph="&#xE76B;" FontSize="12" />
+                    </Button>
+                    <ScrollViewer x:Name="FormattingScroll" Grid.Column="1" HorizontalScrollMode="Enabled"
+                                  HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
+                                  ViewChanged="OnFormattingScrolled" SizeChanged="OnFormattingStripSizeChanged">
                         <StackPanel x:Name="FormattingCommands" Orientation="Horizontal" Spacing="2" Padding="2,3"
-                                    VerticalAlignment="Center" UseLayoutRounding="True">
+                                    SizeChanged="OnFormattingStripSizeChanged" VerticalAlignment="Center" UseLayoutRounding="True">
                                 <DropDownButton x:Name="ParagraphStyleButton" Height="32" Width="104" Padding="8,0"
                                                 MinHeight="0" Visibility="Collapsed" IsEnabled="False"
                                                 AutomationProperties.Name="문단 양식" AutomationProperties.AutomationId="ParagraphStyleButton">
@@ -528,7 +536,14 @@
                                     </Button.Flyout>
                                 </Button>
                         </StackPanel>
-                </ScrollViewer>
+                    </ScrollViewer>
+                    <Button x:Name="FormattingLater" Grid.Column="2" Style="{StaticResource ToolbarIconButtonStyle}" Width="28"
+                            Visibility="Collapsed" Click="OnScrollFormattingCommands"
+                            AutomationProperties.Name="다음 서식 도구" AutomationProperties.AutomationId="FormattingLater"
+                            ToolTipService.ToolTip="다음 서식 도구">
+                        <FontIcon Glyph="&#xE76C;" FontSize="12" />
+                    </Button>
+                </Grid>
             </Border>
         </StackPanel>
 

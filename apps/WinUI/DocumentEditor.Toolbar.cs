@@ -38,6 +38,40 @@ public sealed partial class DocumentEditor
                 DocumentCommandBar.SecondaryCommands.Add(button);
     }
 
+    private void OnFormattingStripSizeChanged(object sender, SizeChangedEventArgs args) => UpdateFormattingScrollButtons();
+
+    private void OnFormattingScrolled(object sender, ScrollViewerViewChangedEventArgs args) => UpdateFormattingScrollButtons();
+
+    private void UpdateFormattingScrollButtons()
+    {
+        if (FormattingLater is null || FormattingStrip.ActualWidth <= 0) return;
+        bool overflow = FormattingCommands.ActualWidth > FormattingStrip.ActualWidth + 0.5;
+        FormattingEarlier.Visibility = FormattingLater.Visibility = overflow ? Visibility.Visible : Visibility.Collapsed;
+        FormattingEarlier.IsEnabled = FormattingScroll.HorizontalOffset > 0.5;
+        FormattingLater.IsEnabled = FormattingScroll.HorizontalOffset + 0.5 < FormattingScroll.ScrollableWidth;
+    }
+
+    private void OnScrollFormattingCommands(object sender, RoutedEventArgs args)
+    {
+        double offset = FormattingScroll.HorizontalOffset;
+        double viewport = FormattingScroll.ViewportWidth;
+        bool forward = sender == FormattingLater;
+        var commands = FormattingCommands.Children.OfType<Control>().Where(item => item.Visibility == Visibility.Visible);
+        foreach (var item in forward ? commands : commands.Reverse())
+        {
+            double left = item.TransformToVisual(FormattingCommands).TransformPoint(new Windows.Foundation.Point()).X;
+            if (forward ? left + item.ActualWidth > offset + viewport - 2 : left < offset + 2)
+            {
+                double target = forward ? left - 2 : left + item.ActualWidth + 2 - viewport;
+                if (forward ? target <= offset + .5 : target >= offset - .5)
+                    target = offset + (forward ? 1 : -1) * Math.Max(1, viewport - 4);
+                target = Math.Clamp(target, 0, FormattingScroll.ScrollableWidth);
+                FormattingScroll.ChangeView(target, null, null, disableAnimation: !motionSettings.AnimationsEnabled);
+                break;
+            }
+        }
+    }
+
     private async void OnToggleEditorToolbar(object sender, RoutedEventArgs args) =>
         await SaveEditorPreferenceAsync(current => current with { ToolbarCollapsed = !current.ToolbarCollapsed });
 
