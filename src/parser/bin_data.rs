@@ -58,10 +58,20 @@ pub(super) fn recover_mislabeled_images(
     info: &mut crate::model::document::DocInfo,
     cfb: &mut CfbReader,
     compressed: bool,
+    sections: &[crate::model::document::Section],
+    rhwp_section_digests: &[[u8; 32]],
 ) {
-    use crate::model::bin_data::BinDataType;
+    use crate::model::{
+        bin_data::BinDataType,
+        control::Control,
+        identity::walk::{walk_ref, RefNode},
+        shape::ShapeObject,
+    };
     use std::collections::HashSet;
 
+    if rhwp_section_digests.is_empty() {
+        return;
+    }
     let candidates: Vec<_> = info
         .bin_data_list
         .iter()
@@ -98,15 +108,51 @@ pub(super) fn recover_mislabeled_images(
     if candidates.is_empty() {
         return;
     }
+    // An external picture bullet and an orphan BMP in genuine HWP5 files can have
+    // exactly the same malformed bytes and matching internal stream as a clipboard
+    // image. The clipboard writer rewrote the owning body section, leaving its digest.
+    let mut picture_slots = HashSet::new();
+    for section in sections {
+        let Some(bytes) = section.raw_stream.as_deref() else {
+            continue;
+        };
+        if !rhwp_section_digests.contains(&crate::model::line_seg_tags::section_digest(bytes)) {
+            continue;
+        }
+        walk_ref(
+            RefNode::Paragraphs(&section.paragraphs),
+            &crate::storage::Unbounded,
+            |node| {
+                let picture = match node {
+                    RefNode::Control(Control::Picture(picture)) => picture,
+                    RefNode::Shape(ShapeObject::Picture(picture)) => picture,
+                    _ => return Ok(()),
+                };
+                if picture.image_attr.external_path.is_none() {
+                    picture_slots.insert(picture.image_attr.bin_data_id);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    }
     let owned: HashSet<_> = info
         .bin_data_list
         .iter()
         .filter(|record| record.data_type != BinDataType::Link)
         .map(|record| record.storage_id)
+        .chain(
+            info.bullets
+                .iter()
+                .filter_map(|bullet| bullet.image_reference()),
+        )
         .collect();
     for (index, id, extension, format) in candidates {
         let path = format!("/BinData/BIN{id:04X}.{extension}");
-        if owned.contains(&id) || cfb.embedded_image_format(&path, compressed) != Some(format) {
+        if !picture_slots.contains(&id)
+            || owned.contains(&id)
+            || cfb.embedded_image_format(&path, compressed) != Some(format)
+        {
             continue;
         }
         let record = &mut info.bin_data_list[index];
