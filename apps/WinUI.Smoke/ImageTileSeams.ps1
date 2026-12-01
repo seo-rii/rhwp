@@ -57,6 +57,16 @@ public static class RhwpImageTilePixels {
 '@
 }
 
+function Test-ImageTileScrollFrame($before, $pixels, $viewport, [double]$scrollPercent) {
+    if ($scrollPercent -le $before.verticalScrollPercent -or $viewport.Height -ne $before.viewportHeight) { return $false }
+    $oldTop = $before.pixels.Y - $before.viewportTop
+    $top = $pixels.Y - $viewport.Top
+    $oldBottom = $oldTop + $before.pixels.Height
+    $bottom = $top + $pixels.Height
+    # A clipped top stays on the viewport edge as the visible bottom moves up.
+    return ($oldTop -gt 0 -and $top -lt $oldTop) -or ($bottom -lt $viewport.Height -and $bottom -lt $oldBottom)
+}
+
 function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [string]$evidencePath) {
     $fixture=Join-Path ([IO.Path]::GetTempPath()) ('rhwp-image-tile-'+[guid]::NewGuid().ToString('N')+'.hwpx')
     $captureStem=[IO.Path]::ChangeExtension($evidencePath,$null)
@@ -119,39 +129,68 @@ function Test-ImageTileSeams($editor, [string]$executable, [string]$smoke, [stri
             $expected=([Math]::Round($percent)).ToString()+'%'
             $null=Wait-RhwpState $editor 'native zoom applied and returned to document' {param($w)
                 (Control $w 'ZoomValue').Current.Name -ceq $expected -and !(Control $w 'StatusZoomInput')}
-            Send-RhwpKeys $editor @(0x11,0x24)
+            $window=Wait-RhwpState $editor 'vertically scrollable picture viewport' {param($w)
+                $view=Control $w 'DocumentViewport'
+                $pattern=$null
+                $view -and $view.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern,[ref]$pattern) -and
+                    $pattern.Current.VerticallyScrollable
+            }
+            $scroll=(Control $window 'DocumentViewport').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+            $scroll.SetScrollPercent(-1,0)
+            $previous=$null
+            $expectedWidth=$model.imageWidthCssPixels*$percent/100*$deviceScale
             foreach ($phase in @('zoomed','scrolled')) {
                 if ($phase -eq 'scrolled') {
-                    $previous=$proof.samples[-1].pixels
-                    [RhwpAcceptanceInput]::Wheel([int]($previous.X+$previous.Width/2),[int]($previous.Y+$previous.Height/2),$editor.Id,-120)
+                    $picture=$previous.pixels
+                    [RhwpAcceptanceInput]::Wheel([int]($picture.X+$picture.Width/2),[int]($picture.Y+$picture.Height/2),$editor.Id,-120)
                 }
                 $path=$captureStem+'-image-'+$percent.ToString([Globalization.CultureInfo]::InvariantCulture)+'-'+$phase+'.png'
-                $deadline=[DateTime]::UtcNow.AddSeconds(18)
+                $timer=[Diagnostics.Stopwatch]::StartNew()
+                $lastFrame=$null
+                $settled=$false
                 do {
                     Assert-RhwpForeground $editor
                     $editor.Refresh()
                     $window=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
-                    $box=(Control $window 'DocumentViewport').Current.BoundingRectangle
+                    $view=Control $window 'DocumentViewport'
+                    $scroll=$view.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+                    $box=$view.Current.BoundingRectangle
                     $bounds=[Drawing.Rectangle]::FromLTRB([int]$box.Left,[int]$box.Top,[int]$box.Right,[int]$box.Bottom)
                     $bounds=[Drawing.Rectangle]::Intersect($bounds,[Windows.Forms.SystemInformation]::VirtualScreen)
                     $pixels=[RhwpImageTilePixels]::Read($bounds,$path)
+                    $vertical=$scroll.Current.VerticalScrollPercent
                     Assert-RhwpForeground $editor
                     # A complete-width image is required so an unpainted neighboring tile
                     # cannot make a smaller solid fragment count as a successful capture.
-                    $expectedWidth=$model.imageWidthCssPixels*$percent/100*$deviceScale
-                    if ($pixels.Solid -and [Math]::Abs($pixels.Width-$expectedWidth) -le 5) { break }
+                    $complete=$pixels.Solid -and $pixels.WhitePixels -eq 0 -and [Math]::Abs($pixels.Width-$expectedWidth) -le 5
+                    $positionReady=if ($phase -eq 'zoomed') { $vertical -ge 0 -and $vertical -le 0.01 }
+                                   else { Test-ImageTileScrollFrame $previous $pixels $bounds $vertical }
+                    if ($complete -and $positionReady) {
+                        if ($lastFrame -and $lastFrame.Sha256 -ceq $pixels.Sha256 -and $lastFrame.X -eq $pixels.X -and
+                            $lastFrame.Y -eq $pixels.Y -and [Math]::Abs($lastVertical-$vertical) -le 0.01) {
+                            if ($timer.ElapsedMilliseconds-$stableSince -ge 200) { $settled=$true; break }
+                        } else {
+                            $lastFrame=$pixels
+                            $lastVertical=$vertical
+                            $stableSince=$timer.ElapsedMilliseconds
+                        }
+                    } else { $lastFrame=$null }
                     Start-Sleep -Milliseconds 100
-                } while ([DateTime]::UtcNow -lt $deadline)
-                $sample=[ordered]@{percent=$percent;phase=$phase;pixels=$pixels;expectedWidth=$expectedWidth}
+                } while ($timer.Elapsed.TotalSeconds -lt 18)
+                $sample=[ordered]@{percent=$percent;phase=$phase;pixels=$pixels;expectedWidth=$expectedWidth
+                    verticalScrollPercent=$vertical;viewportTop=$bounds.Top;viewportHeight=$bounds.Height;settled=$settled}
                 $proof.samples+=@($sample)
-                if (!$pixels.Solid -or [Math]::Abs($pixels.Width-$expectedWidth) -gt 5) {
+                if (!$complete) {
                     throw "Picture tiles at $percent% ($phase) have $($pixels.WrongPixels) wrong interior pixels and $($pixels.WhitePixels) white pixels, width $($pixels.Width)/$expectedWidth."
                 }
-                if ($phase -eq 'scrolled' -and $pixels.Y -ge $previous.Y) { throw 'The picture capture did not move after physical scrolling.' }
-                if ($percent -eq 110 -and $phase -eq 'zoomed') {
-                    $proof.editorChrome=[ordered]@{}
-                    Test-RhwpChromeMotion $editor $window $pixels $captureStem $proof.editorChrome
+                if (!$settled) {
+                    throw "Picture at $percent% ($phase) did not settle at the expected scroll position (vertical $vertical%, visible Y $($pixels.Y) to $($pixels.Y+$pixels.Height))."
                 }
+                $previous=$sample
+            }
+            if ($percent -eq 110) {
+                $proof.editorChrome=[ordered]@{}
+                Test-RhwpChromeMotion $editor $window $pixels $captureStem $proof.editorChrome
             }
         }
         $pixelsPassed=$true
