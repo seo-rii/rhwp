@@ -1,12 +1,6 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
-if (args is ["--startup-capability-contract-only"])
-{
-    await StartupCapabilitySmoke.RunAsync();
-    return;
-}
-
 if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
 {
     await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
@@ -107,6 +101,12 @@ if (args is ["--workspace-contract-only"])
     return;
 }
 
+if (args is ["--startup-capability-contract-only"])
+{
+    await StartupCapabilitySmoke.RunAsync();
+    return;
+}
+
 if (args is ["--document-history-contract-only"])
 {
     await DocumentHistorySmoke.RunAsync();
@@ -192,7 +192,6 @@ if (args is ["--table-object-contract-only"])
 }
 
 bool testLivePdf = args.Length == 3 && args[2] == "--live-pdf";
-await StartupCapabilitySmoke.RunAsync();
 await EditorLaunchSmoke.RunAsync();
 
 if (args.Length != 2 && !testLivePdf)
@@ -201,6 +200,7 @@ if (args.Length != 2 && !testLivePdf)
 PinchZoomSmoke.Run();
 DrawingInteractionSmoke.Run();
 await StatusNavigationSmoke.RunAsync();
+await StartupCapabilitySmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try

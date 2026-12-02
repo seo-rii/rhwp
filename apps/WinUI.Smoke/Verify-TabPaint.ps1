@@ -46,6 +46,28 @@ function Get-SelectedIndex($tabs) {
     }
     return -1
 }
+function Get-NewTabCommandState([IntPtr]$hwnd) {
+    $state = [ordered]@{ window = $hwnd.ToInt64(); foreground = [RhwpAcceptanceInput]::GetForegroundWindow().ToInt64() }
+    try {
+        $focus = $ae::FocusedElement
+        if ($focus) {
+            $state.focusProcess = $focus.Current.ProcessId
+            if ($state.focusProcess -eq $app.Id) {
+                $state.focusId = $focus.Current.AutomationId
+                $state.focusType = $focus.Current.ControlType.ProgrammaticName
+            }
+        }
+        $window = $ae::FromHandle($hwnd)
+        $tabs = @(Read-Tabs $window)
+        $state.selectedIndex = Get-SelectedIndex $tabs
+        $state.tabs = @($tabs | ForEach-Object { $_.GetRuntimeId() -join '.' })
+        foreach ($id in 'PagePosition', 'DocumentStatus') {
+            $element = Find-RhwpId $window $id
+            if ($element) { $state[$id] = $element.Current.Name }
+        }
+    } catch { $state.readError = $_.Exception.Message }
+    return $state
+}
 function Wait-Tabs([int]$count,[int]$selected) {
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     do {
@@ -282,9 +304,14 @@ try {
     $ownerWindow=[IntPtr]$win.Current.NativeWindowHandle
     if ($Scenario -eq 'Paint') { Set-InitialPaintForeground $ownerWindow }
     Set-RhwpForeground $app $ownerWindow
-    Send-RhwpKeys $app @(0x11,0x4e)
-    $win=Wait-Tabs 2 1
     $result.originHwnd=$ownerWindow.ToInt64()
+    $result.newTabCommand = [ordered]@{ before = Get-NewTabCommandState $ownerWindow }
+    try {
+        Send-RhwpKeys $app @(0x11,0x4e)
+        $win=Wait-Tabs 2 1
+    } finally {
+        $result.newTabCommand.after = Get-NewTabCommandState $ownerWindow
+    }
     if ($Scenario -eq 'Transfer') {
         Test-TabTransfer $win
         $result.status='passed'

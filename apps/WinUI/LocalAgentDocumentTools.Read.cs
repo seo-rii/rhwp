@@ -15,6 +15,9 @@ internal static partial class LocalAgentDocumentTools
         Add("list_fields", "Read form field IDs, names, types, guides and current values. Continue at nextFrom.", from, []);
         Add("list_charts", "Read charts, series, category labels and values. Chart and series numbers start at 1.", from, []);
         Add("read_page_text", "Read a rendered page including table cells. The page number starts at 1. Continue with nextOffset.", new { page = ReadIndex(1), offset = index }, ["page"]);
+        tools.Add(new("read_page_image", "View a page of the open document as a PNG. Use this for scanned pages, figures, and visual layout. Page numbers start at 1.",
+            new { type = "object", properties = new { page = ReadIndex(1) }, required = new[] { "page" }, additionalProperties = false },
+            c => c.Scope == "page" && c.Source is not null && c.FontGeneration is not null, Read: LocalAgentPageImage.ReadAsync));
         Add("read_paragraphs", "Read body paragraphs in document order. Indexes and offsets are zero-based Unicode scalars. Continue with nextFrom and nextOffset.",
             new { section = index, from = index, count = ReadIndex(1, 50), offset = index }, ["section", "from", "count"]);
         Add("get_selection", "Read the text and range selected when the user sent the message.", new { }, []);

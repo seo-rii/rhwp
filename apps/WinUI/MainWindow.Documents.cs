@@ -30,10 +30,12 @@ public sealed partial class MainWindow
         return editor;
     }
 
-    internal async Task OpenDocumentAsync(string? path)
+    // A busy window can decline before opening. A handled request includes a
+    // user cancellation or a file error already shown in this window.
+    internal async Task<bool> OpenDocumentAsync(string? path)
     {
         if (managingDocuments || closingWindow || ActiveEditor is not { CanSwitchAway: true } editor)
-            return;
+            return false;
 
         managingDocuments = true;
         try
@@ -41,14 +43,18 @@ public sealed partial class MainWindow
             await editor.RestorePendingWorkspaceAsync();
             await editor.SettleForTabSwitchAsync();
             if (!editor.CanTransferView)
-                return;
+                return false;
 
             bool inNewTab = editor.HasPendingWorkspace || (app.Preferences.OpenDocumentsInTabs && editor.HasDocument &&
                 (path is null || !await editor.IsDisposableBlankAsync()));
             DocumentEditor target = inNewTab ? AddEditor() : editor;
             await target.WaitForLoadedAsync();
+            bool handled = true;
             if (path is not null)
-                await target.OpenFileInEditorAsync(path);
+            {
+                handled = target.CanTransferView;
+                if (handled) await target.OpenFileInEditorAsync(path);
+            }
             else if (inNewTab)
                 await target.OpenNewDocumentAtStartupAsync();
             else
@@ -59,8 +65,9 @@ public sealed partial class MainWindow
                 await target.FinishCloseAsync();
                 RemoveTab(failedTab);
                 ShowTab(FindTab(editor));
-                editor.ShowDocumentOpenError(target);
+                if (handled) editor.ShowDocumentOpenError(target);
             }
+            return handled;
         }
         finally
         {

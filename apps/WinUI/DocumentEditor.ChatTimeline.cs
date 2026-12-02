@@ -106,7 +106,7 @@ public sealed partial class DocumentEditor
             "read_context" => "문서 읽기", "review_edits" => "승인 결과 확인",
             "propose_page_edit" => "문단·표 셀 변경 제안", "propose_replacement" => "선택 범위 변경 제안",
             "get_document_info" => "문서 정보 확인", "get_outline" => "문서 개요 확인",
-            "get_selection" => "선택 영역 확인", "read_page_text" => "쪽 본문 읽기",
+            "get_selection" => "선택 영역 확인", "read_page_text" => "쪽 본문 읽기", "read_page_image" => "쪽 이미지 보기",
             "read_paragraphs" => "문단 읽기", "read_table_structure" => "표 구조 확인",
             "create_document" => "새 문서 만들기", "insert_paragraphs" => "문단 삽입",
             "insert_text" => "글 삽입", "replace_text" or "replace_all" => "글 바꾸기",
