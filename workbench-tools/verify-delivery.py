@@ -22,7 +22,7 @@ WINDOWS_CHECKS = frozenset("""
     gui-key-paint baseline-lookup gui-explorer-preview document-backup document-history
     document-recovery workspace shortcut-settings app-update local-agent-batch
     local-agent-conversation local-agent-review native-rich-clipboard gui-workspace-restart
-    windows-update-helper unsigned-msix
+    windows-update-helper unsigned-msix gui-startup-visibility startup-capabilities
 """.split())
 
 

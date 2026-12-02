@@ -127,6 +127,7 @@ try {
         @{name='document-history';args=@('--document-history-contract-only')},
         @{name='document-recovery';args=@('--document-recovery-contract-only')},
         @{name='workspace';args=@('--workspace-contract-only')},
+        @{name='startup-capabilities';args=@('--startup-capability-contract-only')},
         @{name='shortcut-settings';args=@('--shortcut-settings-contract-only')},
         @{name='app-update';args=@('--app-update-contract-only')},
         @{name='local-agent';args=@('--local-agent-contract-only')},
@@ -162,6 +163,9 @@ try {
             Run-Gui $label (Join-Path $smokeRoot 'Verify-UndoSavepoint.ps1') $candidate @('-Helpers',$helper,'-Fixture',$fixture)
         } @('publish','inputs')
     }
+    Invoke-Check 'gui-startup-visibility' {
+        Run-Gui 'gui-startup-visibility' (Join-Path $smokeRoot 'Verify-StartupVisibility.ps1') $candidate @('-Helpers',$helper)
+    } @('publish','inputs')
     Invoke-Check 'gui-workspace-restart' {
         Run-Gui 'gui-workspace-restart' (Join-Path $smokeRoot 'Verify-WorkspaceRestart.ps1') $candidate @('-Helpers',$helper,'-Fixture',$textFixture)
     } @('publish','inputs')
