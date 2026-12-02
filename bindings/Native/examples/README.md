@@ -60,6 +60,10 @@ python3 /path/to/rhwp/bindings/Native/examples/native_host.py \
 - Native 결과 문자열은 `rhwp_string_free`로 해제한다. 렌더·저장 버퍼는 복사한 뒤
   `rhwp_session_buffer_release`로 해제한다. 실패 경로에서도 `finally`에서 세션을 닫는다.
 - 세션 handle은 thread 소유이므로 모든 호출은 같은 thread에서 실행한다.
+- `setPageSetup`으로 위아래 여백이나 용지 높이만 바꾸면 새 높이에 맞춰 쪽을 나누고,
+  원본 HWP에 저장된 본문의 줄바꿈과 표 셀의 줄 배치를 유지한다.
+  편집 화면과 HWP·HWPX 저장본을 다시 연 화면에서 표가 같은 행에서 다음 쪽으로 이어져야 한다.
+  본문 폭까지 바뀌면 해당 구역의 본문 줄을 새 폭에 맞춰 다시 계산한다.
 - `originX`/`originY`는 배율 적용 후 페이지 픽셀 좌표다. hit-test·caret는 배율 적용 전의
   페이지 조판 좌표다. 이 예제의 영역 배율은 1이므로 조판 좌표를 그대로 전달한다.
 
