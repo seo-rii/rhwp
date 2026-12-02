@@ -467,11 +467,8 @@ public sealed partial class DocumentEditor : UserControl
             capabilitiesStarted = true;
             _ = RefreshRecentDocumentsAsync();
             _ = LoadTitleBarLogoAsync();
-            _ = LoadDocumentExportCapabilitiesAsync();
-            _ = LoadInsertCapabilitiesAsync();
-            _ = LoadTableToolbarAsync();
-            _ = LoadPageSetupCapabilityAsync();
-            _ = LoadHeaderFooterCapabilityAsync();
+            _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
+                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadHeaderFooterCapabilityAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();

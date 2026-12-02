@@ -41,6 +41,17 @@ internal sealed partial class NativeWorkerDispatcher
         new Thread(Run) { IsBackground = true, Name = "RHWP ABI dispatcher" }.Start();
     }
 
+    internal async Task LoadStartupCapabilitiesAsync(params Func<Task>[] readGroups)
+    {
+        // Leave the bounded ABI queue available for creating or opening the first document
+        // while the native DLL and the optional command groups are loading.
+        foreach (var read in readGroups)
+        {
+            if (closing) return;
+            await read();
+        }
+    }
+
     public Task<PageInfo> OpenAsync(string path, CancellationToken cancellation, bool discardChanges = false) =>
         Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation);
 
