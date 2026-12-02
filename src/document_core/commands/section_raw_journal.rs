@@ -1,6 +1,6 @@
 //! 구역 raw 저널 — #5769 Stage 4.
 //!
-//! set_section_def / set_page_def 는 적용 시 `section.raw_stream = None` 으로
+//! set_section_def 또는 본문 폭을 바꾸는 set_page_def 는 `section.raw_stream = None` 으로
 //! passthrough 를 무효화한다(`apply_section_def_json`, `set_page_def_native`).
 //! 무효화된 채 저장하면 직렬화기가 IR 재구성 경로로 바뀌어 원본 한컴 바이트와
 //! 어긋난다 — **속성을 하나도 바꾸지 않고 같은 값을 한 번 적용만 해도** 저장
@@ -24,8 +24,8 @@
 //! - 캡처는 반드시 setter 호출 **전**, 복원은 old 재적용 **후** 에 한다. 캡처와
 //!   복원 사이에 그 구역의 다른 편집이 끼면 안 된다(TS 히스토리의 선형
 //!   execute/undo 가 보장하는 엄격 짝).
-//! - 복원 전제 검증: 현재 raw 가 무효화(None) 상태여야 한다 — Some 인 채의 복원
-//!   요청은 이중 undo 같은 배선 버그므로 거부해 무음 중복 복원을 막는다.
+//! - setter가 raw를 무효화했거나, 본문 폭을 유지하는 용지 변경을 거쳐 캡처 당시의
+//!   원본과 봉인이 그대로 있어야 복원한다. setter를 거치지 않은 복원은 거부한다.
 //! - 코어는 자동 축출하지 않는다 — TS 히스토리가 스택에서 내보낼 때
 //!   `discardSectionRaw` 로 해제하는 것이 계약이다(delete fragment 와 동일).
 
@@ -42,9 +42,19 @@ pub struct SectionRawCapture {
     pub raw_stream: Option<Vec<u8>>,
     /// raw_stream 출처 봉인 — raw 와 짝으로 복원한다(#4493 계약)
     pub raw_provenance: Option<SectionSeal>,
+    /// 캡처 후 본문 줄을 유지한 용지 변경이 이 구역에 적용됐다.
+    page_def_kept_source: bool,
 }
 
 impl DocumentCore {
+    pub(crate) fn set_page_def_source_retained(&mut self, section_idx: usize, retained: bool) {
+        for (_, capture) in &mut self.section_raw_store {
+            if capture.section_idx == section_idx {
+                capture.page_def_kept_source = retained;
+            }
+        }
+    }
+
     /// 속성 변경 직전 구역 raw 를 보관하고 ID 를 돌려준다.
     ///
     /// 반드시 `set_section_def_native` / `set_page_def_native` 호출 **전** 에 불린다.
@@ -60,6 +70,7 @@ impl DocumentCore {
             section_idx,
             raw_stream: section.raw_stream.clone(),
             raw_provenance: section.raw_provenance.clone(),
+            page_def_kept_source: false,
         };
         let id = self.next_section_raw_id;
         self.next_section_raw_id += 1;
@@ -95,8 +106,10 @@ impl DocumentCore {
                     capture_id, capture.section_idx
                 ))
             })?;
-        // 전제 검증 — setter 가 무효화한 직후(None)여야 복원이 성립한다.
-        if section.raw_stream.is_some() {
+        let kept_captured_source = capture.page_def_kept_source
+            && section.raw_provenance == capture.raw_provenance
+            && section.raw_stream == capture.raw_stream;
+        if section.raw_stream.is_some() && !kept_captured_source {
             return Err(HwpError::RenderError(format!(
                 "구역 raw 캡처 {} 의 전제가 어긋났습니다 — passthrough 가 이미 살아있다",
                 capture_id
@@ -104,6 +117,7 @@ impl DocumentCore {
         }
         section.raw_stream = capture.raw_stream;
         section.raw_provenance = capture.raw_provenance;
+        self.set_page_def_source_retained(capture.section_idx, false);
         // raw 복원이 실제로 끝난 경우에만 소비한다. 전제 오류는 호출자가 같은
         // undo를 재시도하거나 discard 하도록 캡처를 남긴다.
         self.section_raw_store

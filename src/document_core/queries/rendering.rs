@@ -4021,9 +4021,6 @@ impl DocumentCore {
             }
         }
 
-        // FIX 3: raw_stream 무효화 → 직렬화 시 모델에서 재구성
-        section.raw_stream = None;
-
         // [#4956] 본문 가로 상자가 바뀌었으면 이 구역 본문을 새 폭으로 다시 접는다.
         //
         // 저장 분할은 파일이 기록해 둔 "이 용지 폭에서의 줄 나눔"이다. 본문 폭이 바뀌면 그
@@ -4041,6 +4038,15 @@ impl DocumentCore {
         // 범위는 이 구역의 본문 문단뿐이다 — 표 셀 폭은 용지 여백이 아니라 표 자신이 정하므로
         // 셀 문단의 저장 분할은 여전히 유효하다.
         let wrap_changed = self.body_wrap_width(section_idx) != wrap_width_before;
+        let section = &mut self.document.sections[section_idx];
+        if wrap_changed || section.raw_provenance.is_none() {
+            section.raw_stream = None;
+        } else if section.raw_stream.is_some() {
+            // 세로 여백 등은 저장된 본문 줄을 바꾸지 않는다. 원본과 봉인을 유지하면
+            // HWP도 재개방 때와 같은 줄·표 분할을 쓴다. 저장기는 바뀐 PageDef를
+            // 모델 다이제스트로 감지해 구역을 재작성한다 (#4488).
+            self.set_page_def_source_retained(section_idx, true);
+        }
         if wrap_changed {
             self.reflow_body_paragraphs_in_section(section_idx);
         }
