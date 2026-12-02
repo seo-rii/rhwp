@@ -8,6 +8,8 @@ public partial class App
     private WorkspaceStore? workspaceStore;
     private DispatcherQueueTimer? workspaceTimer;
     private readonly SemaphoreSlim workspaceWrite = new(1);
+    private readonly List<WorkspaceWindow> unopenedWorkspaceWindows = [];
+    private (Guid Window, Guid? Tab, Guid? OriginalActiveWindow)? workspaceFallback;
     private bool restoringWorkspace;
 
     private void EnsureWorkspaceStore()
@@ -19,29 +21,54 @@ public partial class App
     private async Task<bool> RestoreWorkspaceAsync(string? activationPath)
     {
         if (!Preferences.RestoreWorkspaceOnStartup) return false;
+        WorkspaceState? saved;
         try
         {
             EnsureWorkspaceStore();
-            WorkspaceState? saved = workspaceStore is null ? null : await workspaceStore.ReadAsync();
-            if (saved is null || saved.Windows.All(window => window.Tabs.Length == 0)) return false;
-            restoringWorkspace = true;
-            var restored = new List<MainWindow>();
-            foreach (WorkspaceWindow state in saved.Windows.Where(window => window.Tabs.Length != 0))
-            {
-                MainWindow window = CreateWindow();
-                restored.Add(window);
-                await window.RestoreWorkspaceAsync(state);
-            }
-            MainWindow active = restored.FirstOrDefault(window => window.WorkspaceId == saved.ActiveWindow) ?? restored[^1];
-            active.Activate();
-            recentWindow = active;
-            if (activationPath is not null) await active.OpenDocumentAsync(activationPath);
-            return true;
+            saved = workspaceStore is null ? null : await workspaceStore.ReadAsync();
         }
         catch (Exception error)
         {
             Debug.WriteLine(error);
-            return windows.Count != 0;
+            return false;
+        }
+        if (saved is null || saved.Windows.All(window => window.Tabs.Length == 0)) return false;
+        restoringWorkspace = true;
+        try
+        {
+            var restored = new List<MainWindow>();
+            var incomplete = new List<MainWindow>();
+            foreach (WorkspaceWindow state in saved.Windows.Where(window => window.Tabs.Length != 0))
+            {
+                MainWindow? window = null;
+                try
+                {
+                    window = CreateWindow();
+                    await window.RestoreWorkspaceAsync(state);
+                    restored.Add(window);
+                }
+                catch (Exception error)
+                {
+                    Debug.WriteLine(error);
+                    unopenedWorkspaceWindows.Add(state);
+                    if (window is not null) incomplete.Add(window);
+                }
+            }
+            if (restored.Count == 0)
+            {
+                var fallback = await OpenStartupWindowAsync(activationPath, recover: launchRouter is not null);
+                workspaceFallback = (fallback.WorkspaceId, fallback.ActiveWorkspaceTabId, saved.ActiveWindow);
+            }
+            else
+            {
+                MainWindow active = restored.FirstOrDefault(window => window.WorkspaceId == saved.ActiveWindow) ?? restored[^1];
+                if (active != restored[^1]) active.Activate();
+                recentWindow = active;
+                if (activationPath is not null) await active.OpenDocumentAsync(activationPath);
+            }
+            // Keep an activated document window alive while releasing partially constructed HWNDs and workers.
+            foreach (MainWindow window in incomplete) await window.FinishCloseAsync();
+            return true;
         }
         finally { restoringWorkspace = false; }
     }
@@ -89,17 +116,30 @@ public partial class App
             if (!Preferences.RestoreWorkspaceOnStartup)
             {
                 await workspaceStore.SaveAsync(WorkspaceState.Empty);
+                unopenedWorkspaceWindows.Clear();
+                workspaceFallback = null;
                 return true;
             }
             // Closing one of several windows removes it. Closing the final window
             // records its surviving documents after all save/discard decisions.
             MainWindow[] keep = closing is null || live.Length == 1 ? live : live.Where(window => window != closing).ToArray();
             if (closing is not null && !keep.Contains(closing) && closing.HasUnopenedSnapshotToKeep) return false;
-            var states = new List<WorkspaceWindow>();
+            // The store removes snapshot payloads absent from the replacement manifest.
+            // Preserve the original tabs of any window that Windows could not create on this launch.
+            var states = new List<WorkspaceWindow>(unopenedWorkspaceWindows);
             foreach (MainWindow window in keep)
-                states.Add(await window.CaptureWorkspaceAsync(workspaceStore, forShutdown || window == closing));
-            Guid? active = states.Any(window => window.Id == recentWindow?.WorkspaceId)
-                ? recentWindow!.WorkspaceId : states.LastOrDefault()?.Id;
+            {
+                var captured = await window.CaptureWorkspaceAsync(workspaceStore, forShutdown || window == closing);
+                // A temporary blank window must not consume a 17th window or 65th tab in a full journal.
+                if (workspaceFallback is { } fallback && window.WorkspaceId == fallback.Window &&
+                    (captured.Tabs.Length == 0 || captured.Tabs is [{ Dirty: false, Location: null, Snapshot: null } blank] &&
+                        blank.Id == fallback.Tab))
+                    continue;
+                states.Add(captured);
+            }
+            Guid? active = states.FirstOrDefault(window => window.Id == recentWindow?.WorkspaceId)?.Id
+                ?? states.FirstOrDefault(window => window.Id == workspaceFallback?.OriginalActiveWindow)?.Id
+                ?? states.LastOrDefault()?.Id;
             await workspaceStore.SaveAsync(new(1, active, states.ToArray()));
             return true;
         }

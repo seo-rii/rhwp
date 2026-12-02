@@ -38,7 +38,7 @@ public partial class App
             await SaveWorkspaceAsync(forShutdown: true);
             using Process installer = await AppUpdateWindows.StartInstallerAsync(update, identity, CancellationToken.None);
             installingPackage = update;
-            await Task.WhenAll(reserved.Select(window => window.CloseForUpdateAsync()));
+            await Task.WhenAll(reserved.Select(window => window.FinishCloseAsync()));
         }
         finally
         {
