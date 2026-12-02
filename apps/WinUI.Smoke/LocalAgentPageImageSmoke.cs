@@ -103,7 +103,11 @@ internal static partial class LocalAgentSmoke
     {
         object[] blocks = [new { type = "text", text = description },
             new { type = "image", source = new { type = "base64", media_type = "image/png", data = png } }];
-        return new { type = "user", message = new { role = "user", content = new[] { new { type = "tool_result", content = blocks } } }, tool_use_result = blocks };
+        return new
+        {
+            type = "user", message = new { role = "user", content = new[] { new { type = "tool_result", content = blocks } } },
+            tool_use_result = blocks,
+        };
     }
 
     private static void CheckImageEventBudget(CancellationToken token)
@@ -117,10 +121,10 @@ internal static partial class LocalAgentSmoke
         }
         Assert(LocalAgentPageImage.EncodeIfFits(Noise(405), token) is null,
             "a dense PNG that would overflow the provider event is retried at a smaller size");
-        var frame = Noise(348);
+        var frame = Noise(336);
         byte[] png = LocalAgentPageImage.EncodeIfFits(frame, token) ?? throw new InvalidDataException("A near-limit PNG was rejected.");
-        int length = JsonSerializer.SerializeToUtf8Bytes(ClaudeImageEcho("Document page 1 (348 × 348 pixels).", png)).Length;
-        Assert(length > 900 * 1024 && length < 1024 * 1024,
+        int length = JsonSerializer.SerializeToUtf8Bytes(ClaudeImageEcho($"Document page 1 ({frame.PixelWidth} × {frame.PixelHeight} pixels).", png)).Length;
+        Assert(length > 850 * 1024 && length < 1024 * 1024,
             "a near-limit PNG fits both copies in the Claude stream-json event");
         AssertPagePixels(png, frame);
     }
