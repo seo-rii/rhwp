@@ -60,22 +60,24 @@ public partial class App : Application
         DispatcherQueue ui = DispatcherQueue.GetForCurrentThread();
         try
         {
-            launchRouter = await EditorLaunchRouter.StartAsync(path, (document, permit) =>
+            var routing = await EditorLaunchRouter.StartAsync(path, (request, cancellation) =>
             {
                 lock (launchGate)
                 {
-                    if (exiting || updateHandoff) return false;
+                    if (exiting || updateHandoff) return Task.FromResult(false);
+                    var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     pendingLaunches++;
-                    if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(document, permit))) return true;
+                    if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(request, accepted, cancellation))) return accepted.Task;
                     pendingLaunches--;
-                    return false;
+                    return Task.FromResult(false);
                 }
             });
-            if (launchRouter is null)
+            if (routing.Redirected)
             {
                 Exit();
                 return;
             }
+            launchRouter = routing.Router;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or System.Runtime.InteropServices.COMException)
         {
@@ -94,12 +96,26 @@ public partial class App : Application
         catch (Exception ex) { Debug.WriteLine(ex); }
     }
 
-    private async void OpenRedirectedWindowAsync(string? path, Semaphore permit)
+    private async void OpenRedirectedWindowAsync(EditorLaunchRequest request, TaskCompletionSource<bool> accepted,
+        CancellationToken cancellation)
     {
-        await launchOrder.WaitAsync();
+        bool ordered = false;
         try
         {
-            if (exiting || !EditorLaunchRequest.Claim(permit)) return;
+            await launchOrder.WaitAsync(cancellation);
+            ordered = true;
+            if (exiting || updateHandoff || cancellation.IsCancellationRequested) return;
+            try
+            {
+                if (!request.TryClaimForWindow()) return;
+            }
+            catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine(ex);
+                return;
+            }
+            accepted.SetResult(true);
+            string? path = request.Document;
             if (path is not null && Preferences.OpenDocumentsInTabs && recentWindow is { CanAcceptFileActivation: true } owner)
             {
                 owner.Activate();
@@ -108,10 +124,11 @@ public partial class App : Application
             else
                 await OpenStartupWindowAsync(path, recover: false);
         }
+        catch (OperationCanceledException) when (!ordered && cancellation.IsCancellationRequested) { }
         finally
         {
-            permit.Dispose();
-            launchOrder.Release();
+            accepted.TrySetResult(false);
+            if (ordered) launchOrder.Release();
             lock (launchGate) pendingLaunches--;
             ExitWhenEmpty();
         }

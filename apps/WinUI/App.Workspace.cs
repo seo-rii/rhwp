@@ -20,7 +20,7 @@ public partial class App
 
     private async Task<bool> RestoreWorkspaceAsync(string? activationPath)
     {
-        if (!Preferences.RestoreWorkspaceOnStartup) return false;
+        if (launchRouter is null || !Preferences.RestoreWorkspaceOnStartup) return false;
         WorkspaceState? saved;
         try
         {
@@ -75,6 +75,7 @@ public partial class App
 
     private void StartWorkspaceJournal()
     {
+        if (launchRouter is null) return;
         workspaceTimer ??= DispatcherQueue.GetForCurrentThread().CreateTimer();
         workspaceTimer.Stop();
         workspaceTimer.Interval = TimeSpan.FromSeconds(5);
@@ -93,7 +94,7 @@ public partial class App
         await SaveWorkspaceAsync();
     }
 
-    internal bool KeepsClosingWorkspace(MainWindow closing) => Preferences.RestoreWorkspaceOnStartup &&
+    internal bool KeepsClosingWorkspace(MainWindow closing) => launchRouter is not null && Preferences.RestoreWorkspaceOnStartup &&
         windows.All(window => window == closing || window.IsEmptyTearOutWindow || !window.HasWorkspaceTabs);
 
     internal Task<DocumentSnapshot> LoadWorkspaceSnapshotAsync(WorkspaceSnapshot snapshot) =>
@@ -101,7 +102,9 @@ public partial class App
 
     internal async Task<bool> SaveWorkspaceAsync(MainWindow? closing = null, bool forShutdown = false)
     {
-        if (restoringWorkspace || exiting) return false;
+        // An independent fallback window owns its document recovery lease, while
+        // the elected editor keeps sole ownership of the shared workspace manifest.
+        if (launchRouter is null || restoringWorkspace || exiting) return false;
         await workspaceWrite.WaitAsync();
         try
         {
