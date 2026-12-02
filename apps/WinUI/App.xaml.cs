@@ -117,7 +117,7 @@ public partial class App : Application
         }
     }
 
-    private async Task OpenStartupWindowAsync(string? path, bool recover)
+    private async Task<MainWindow> OpenStartupWindowAsync(string? path, bool recover)
     {
         MainWindow current = CreateWindow();
         DocumentEditor editor = current.AddEditor();
@@ -126,6 +126,7 @@ public partial class App : Application
         if (recover) await editor.RestoreRecoveryAtStartupAsync();
         if (path is not null) await current.OpenDocumentAsync(path);
         await editor.OpenNewDocumentAtStartupAsync();
+        return current;
     }
 
     private void ExitWhenEmpty()

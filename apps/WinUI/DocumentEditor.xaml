@@ -394,7 +394,7 @@
                                 AutomationProperties.Name="표 도구 모음" AutomationProperties.AutomationId="TableContextToolbar" />
                 </Grid>
             </Border>
-            <Border x:Name="FormattingToolbar" Visibility="Collapsed" Loaded="OnFormattingToolbarLoaded"
+            <Border x:Name="FormattingToolbar" Visibility="Collapsed"
                     Padding="8,0" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                     AutomationProperties.Name="글자와 문단 서식" AutomationProperties.AutomationId="FormattingToolbar">
                 <Grid x:Name="FormattingStrip" ColumnDefinitions="Auto,*,Auto" SizeChanged="OnFormattingStripSizeChanged">

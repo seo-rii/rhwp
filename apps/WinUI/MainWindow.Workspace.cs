@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml.Controls;
 using Windows.Graphics;
@@ -7,6 +8,7 @@ namespace Rhwp.WinUI;
 public sealed partial class MainWindow
 {
     internal Guid WorkspaceId { get; private set; } = Guid.NewGuid();
+    internal Guid? ActiveWorkspaceTabId => ActiveEditor?.WorkspaceId;
     private bool restoringWorkspaceWindow;
     internal bool HasWorkspaceTabs => tabs.TabItems.Count != 0;
     internal bool CanCheckpointWorkspace => !closingWindow && !managingDocuments &&
@@ -39,17 +41,32 @@ public sealed partial class MainWindow
             foreach (WorkspaceTab tab in state.Tabs) AddEditor(tab);
             ShowTab(tabs.TabItems.Cast<TabViewItem>().FirstOrDefault(tab =>
                 ((DocumentEditor)tab.Tag).WorkspaceId == state.ActiveTab) ?? tabs.TabItems.Cast<TabViewItem>().FirstOrDefault());
-            var area = DisplayArea.GetFromPoint(new(state.X, state.Y), DisplayAreaFallback.Nearest).WorkArea;
-            int width = Math.Clamp(state.Width, Math.Min(480, area.Width), area.Width);
-            int height = Math.Clamp(state.Height, Math.Min(320, area.Height), area.Height);
-            int x = Math.Clamp(state.X, area.X, area.X + area.Width - width);
-            int y = Math.Clamp(state.Y, area.Y, area.Y + area.Height - height);
-            AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
-            if (state.Presentation == "fullscreen") AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
-            else if (state.Presentation == "maximized" && AppWindow.Presenter is OverlappedPresenter presenter) presenter.Maximize();
+            RestoreWindowPlacement(state);
             Activate();
             if (ActiveEditor is { } editor) await editor.RestorePendingWorkspaceAsync();
         }
         finally { restoringWorkspaceWindow = false; }
+    }
+
+    private void RestoreWindowPlacement(WorkspaceWindow state)
+    {
+        try
+        {
+            var saved = new RectInt32(state.X, state.Y, state.Width, state.Height);
+            if (DisplayArea.GetFromRect(saved, DisplayAreaFallback.Nearest) is not { } display) return;
+            RectInt32 screen = display.OuterBounds, work = display.WorkArea;
+            var rect = WorkspaceWindowPlacement.FitToDisplay(new(saved.X, saved.Y, saved.Width, saved.Height),
+                new(screen.X, screen.Y, screen.Width, screen.Height), new(work.X, work.Y, work.Width, work.Height));
+            if (rect is not { } bounds) return;
+            AppWindow.MoveAndResize(new RectInt32(bounds.X, bounds.Y, bounds.Width, bounds.Height));
+            if (state.Presentation == "fullscreen") AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+            else if (state.Presentation == "maximized" && AppWindow.Presenter is OverlappedPresenter presenter) presenter.Maximize();
+        }
+        catch (Exception error)
+        {
+            // A display or presenter can disappear between the query and the move.
+            // The document can still open at the position assigned by Windows.
+            Debug.WriteLine(error);
+        }
     }
 }

@@ -46,7 +46,7 @@ public sealed partial class MainWindow
         foreach (TabViewItem item in tabs.TabItems) ((DocumentEditor)item.Tag).SuspendForUpdate(false);
     }
 
-    internal async Task CloseForUpdateAsync()
+    internal async Task FinishCloseAsync()
     {
         closingWindow = true;
         var closing = tabs.TabItems.Cast<TabViewItem>().ToArray();

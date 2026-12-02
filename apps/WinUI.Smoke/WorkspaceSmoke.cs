@@ -1,9 +1,11 @@
 using Rhwp.WinUI;
+using System.Drawing;
 
 internal static class WorkspaceSmoke
 {
     internal static async Task RunAsync()
     {
+        CheckWindowPlacement();
         var directory = Directory.CreateTempSubdirectory("rhwp-workspace-");
         try
         {
@@ -57,6 +59,23 @@ internal static class WorkspaceSmoke
                 File.Exists(unrelated), "disabled/closed workspace removes only its data");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    private static void CheckWindowPlacement()
+    {
+        var primary = new Rectangle(0, 0, 1366, 768);
+        var leftDisplay = new Rectangle(-3840, 0, 3840, 2160);
+        var saved = new Rectangle(-2500, 1100, 900, 700);
+        Check(WorkspaceWindowPlacement.FitToDisplay(saved, leftDisplay, new(0, 0, 3840, 2112)) == saved,
+            "restore on the left 4K display without moving into the gap below the primary");
+        Check(WorkspaceWindowPlacement.FitToDisplay(saved, primary, new(0, 0, 1366, 720)) == new Rectangle(0, 20, 900, 700),
+            "removed monitor moves the whole window into the surviving display");
+        Check(WorkspaceWindowPlacement.FitToDisplay(new(int.MaxValue, int.MinValue, 3000, 1800),
+            new(1366, -600, 1920, 1080), new(40, 32, 1880, 1048)) == new Rectangle(1406, -568, 1880, 1048),
+            "clamp an oversized window within a monitor-relative taskbar inset");
+        Check(WorkspaceWindowPlacement.FitToDisplay(saved, primary, Rectangle.Empty) is null &&
+            WorkspaceWindowPlacement.FitToDisplay(saved, primary, new(20, 0, 1366, 720)) is null,
+            "unavailable work areas preserve the default window placement");
     }
 
     private static async Task RejectAsync(Func<Task<DocumentSnapshot>> action)
