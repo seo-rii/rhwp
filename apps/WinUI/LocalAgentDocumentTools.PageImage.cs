@@ -6,9 +6,11 @@ namespace Rhwp.WinUI;
 
 internal sealed record LocalAgentPageImage(uint Page, int Width, int Height, byte[] Png)
 {
-    // Providers can echo the whole tool response on their 1 MiB JSON event stream.
-    // A 384px square RGB PNG fits the byte budget even with incompressible pixels.
-    private const int MaxPngBytes = 512 * 1024;
+    // Claude echoes the base64 image twice in a single 1 MiB stream-json event.
+    // Two copies of a 360 KiB PNG leave 64 KiB for the rest of that event.
+    private const int MaxPngBytes = 360 * 1024;
+    private const int PngOverhead = 8 + 3 * 12 + 13; // Signature, three chunks and IHDR data.
+    private const int MinimumEdge = 320; // Even an incompressible square fits at this size.
     private static readonly uint[] crcTable = MakeCrcTable();
 
     internal static async Task<object> ReadAsync(NativeWorkerDispatcher worker, PageInfo page,
@@ -20,28 +22,19 @@ internal sealed record LocalAgentPageImage(uint Page, int Width, int Height, byt
         if (requested.ValueKind != JsonValueKind.Number || !requested.TryGetUInt32(out uint number) || number == 0 || number > page.PageCount)
             throw new InvalidDataException($"Choose a page from 1 to {page.PageCount}.");
 
-        for (int edge = 1280; ; edge = Math.Max(384, edge * 3 / 4))
+        for (int edge = 1280; ; edge = Math.Max(MinimumEdge, edge * 3 / 4))
         {
+            token.ThrowIfCancellationRequested();
             var frame = await worker.RenderAgentPageAsync(page, number - 1, token, edge).ConfigureAwait(false);
-            byte[] png = Encode(frame, token);
-            if (png.Length <= MaxPngBytes)
+            if (EncodeIfFits(frame, token) is { } png)
                 return new LocalAgentPageImage(number, frame.PixelWidth, frame.PixelHeight, png);
-            if (edge == 384) throw new InvalidDataException("The rendered image exceeds the tool response limit.");
+            if (edge == MinimumEdge) throw new InvalidDataException("The rendered image exceeds the tool response limit.");
         }
     }
 
-    private static byte[] Encode(PageFrame frame, CancellationToken token)
+    internal static byte[]? EncodeIfFits(PageFrame frame, CancellationToken token)
     {
-        using var png = new MemoryStream();
-        png.Write([137, 80, 78, 71, 13, 10, 26, 10]);
-        Span<byte> header = stackalloc byte[13];
-        header.Clear();
-        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)frame.PixelWidth);
-        BinaryPrimitives.WriteUInt32BigEndian(header[4..], (uint)frame.PixelHeight);
-        header[8] = 8;
-        header[9] = 2; // RGB with 8 bits per channel.
-        WriteChunk(png, "IHDR"u8, header);
-
+        token.ThrowIfCancellationRequested();
         using var compressed = new MemoryStream();
         using (var zlib = new ZLibStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
         {
@@ -59,10 +52,23 @@ internal sealed record LocalAgentPageImage(uint Page, int Width, int Height, byt
                     row[x + 2] = (byte)(frame.Bgra[offset] + white);
                 }
                 zlib.Write(row);
+                if (compressed.Length > MaxPngBytes - PngOverhead) return null;
             }
         }
+        token.ThrowIfCancellationRequested();
+        if (compressed.Length > MaxPngBytes - PngOverhead) return null;
+        using var png = new MemoryStream(PngOverhead + (int)compressed.Length);
+        png.Write([137, 80, 78, 71, 13, 10, 26, 10]);
+        Span<byte> header = stackalloc byte[13];
+        header.Clear();
+        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)frame.PixelWidth);
+        BinaryPrimitives.WriteUInt32BigEndian(header[4..], (uint)frame.PixelHeight);
+        header[8] = 8;
+        header[9] = 2; // RGB with 8 bits per channel.
+        WriteChunk(png, "IHDR"u8, header);
         WriteChunk(png, "IDAT"u8, compressed.GetBuffer().AsSpan(0, checked((int)compressed.Length)));
         WriteChunk(png, "IEND"u8, []);
+        token.ThrowIfCancellationRequested();
         return png.ToArray();
     }
 

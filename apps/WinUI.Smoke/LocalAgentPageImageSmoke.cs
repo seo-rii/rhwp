@@ -10,6 +10,7 @@ internal static partial class LocalAgentSmoke
 
     internal static async Task CheckPageImagesAsync(NativeWorkerDispatcher worker, PageInfo page, CancellationToken token)
     {
+        CheckImageEventBudget(token);
         var context = LocalAgentContext.FromPage(page, null); // No accessible text or editable targets.
         var selected = LocalAgentContext.FromSelection("한") with { Source = page.Target, FontGeneration = page.FontGeneration };
         Assert(!context.CanPropose && LocalAgentMcpServer.ToolNames(context).Contains("read_page_image") &&
@@ -48,6 +49,7 @@ internal static partial class LocalAgentSmoke
         var image = LocalAgentDocumentTools.For(context).Single(t => t.Name == "read_page_image");
         var args = JsonSerializer.SerializeToElement(new { page = 1 });
         foreach (var bad in new[] { context with { FontGeneration = page.FontGeneration + 1 },
+            context with { Source = page.Target with { DocumentId = page.Target.DocumentId + 1 } },
             context with { Source = page.Target with { Revision = page.Target.Revision + 1 } }, selected })
         {
             try { await image.Read!(worker, page, bad, args, token); }
@@ -79,14 +81,14 @@ internal static partial class LocalAgentSmoke
                 "stdio returns a named document page and a real MCP image block");
             byte[] png = content[1].GetProperty("data").GetBytesFromBase64();
             string file = $"page-{number}.png";
-            Assert(png.Length <= 512 * 1024 && (previous is null || png.AsSpan().SequenceEqual(previous) == File.Exists(file)),
+            Assert(previous is null || png.AsSpan().SequenceEqual(previous) == File.Exists(file),
                 "different pages have different pixels and a repeated page is identical");
             await File.WriteAllBytesAsync(file, png);
             previous = png;
             if (provider == LocalAgentProvider.Codex)
                 await emit(new { method = "item/completed", @params = new { threadId = thread, item = new { type = "mcpToolCall", id = "vision", result } } });
             else
-                await emit(new { type = "user", message = new { role = "user", content = new[] { new { type = "tool_result", content } } } });
+                await emit(ClaudeImageEcho(content[0].GetProperty("text").GetString()!, png));
         }
         foreach (object invalid in new object[] { new { }, new { page = 0 }, new { page = 3_000_000 }, new { page = "1" }, new { page = 1, path = "elsewhere" } })
         {
@@ -95,6 +97,32 @@ internal static partial class LocalAgentSmoke
                 .All(block => block.GetProperty("type").GetString() == "text"), "rejected tool arguments return no image");
         }
         return PageImageReply;
+    }
+
+    private static object ClaudeImageEcho(string description, byte[] png)
+    {
+        object[] blocks = [new { type = "text", text = description },
+            new { type = "image", source = new { type = "base64", media_type = "image/png", data = png } }];
+        return new { type = "user", message = new { role = "user", content = new[] { new { type = "tool_result", content = blocks } } }, tool_use_result = blocks };
+    }
+
+    private static void CheckImageEventBudget(CancellationToken token)
+    {
+        static PageFrame Noise(int edge)
+        {
+            byte[] bgra = new byte[edge * edge * 4];
+            new Random(8701).NextBytes(bgra);
+            for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+            return new(edge, edge, 0, 0, 1, bgra);
+        }
+        Assert(LocalAgentPageImage.EncodeIfFits(Noise(405), token) is null,
+            "a dense PNG that would overflow the provider event is retried at a smaller size");
+        var frame = Noise(348);
+        byte[] png = LocalAgentPageImage.EncodeIfFits(frame, token) ?? throw new InvalidDataException("A near-limit PNG was rejected.");
+        int length = JsonSerializer.SerializeToUtf8Bytes(ClaudeImageEcho("Document page 1 (348 × 348 pixels).", png)).Length;
+        Assert(length > 900 * 1024 && length < 1024 * 1024,
+            "a near-limit PNG fits both copies in the Claude stream-json event");
+        AssertPagePixels(png, frame);
     }
 
     private static void AssertPagePixels(byte[] png, PageFrame expected)
