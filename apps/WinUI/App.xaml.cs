@@ -119,10 +119,9 @@ public partial class App : Application
             if (path is not null && Preferences.OpenDocumentsInTabs && recentWindow is { CanAcceptFileActivation: true } owner)
             {
                 owner.Activate();
-                await owner.OpenDocumentAsync(path);
+                if (await owner.OpenDocumentAsync(path)) return;
             }
-            else
-                await OpenStartupWindowAsync(path, recover: false);
+            await OpenStartupWindowAsync(path, recover: false);
         }
         catch (OperationCanceledException) when (!ordered && cancellation.IsCancellationRequested) { }
         finally
