@@ -667,7 +667,114 @@ def patch_regular_streams(source, changes):
     return bytes(result)
 
 
-def binary_final_insert(data, flags, source_stream, decode, raw_records, section_count):
+def reject_cell_insertions(view, body, paragraphs, view_edits, records):
+    """Remove inserted units on both the tracked source and its persisted final-text projection."""
+    def cell_headers(frames):
+        # A single-paragraph cell's complete native LIST_HEADER identifies its
+        # row, column, span, size, margins and formatting in both streams.
+        cells = {}
+        table = False
+        for i, (tag, level, raw, _) in enumerate(frames):
+            if level <= 1:
+                table = tag == 71 and level == 1 and raw[:4] == b" lbt"
+            if table and tag == 72 and level == 2 and len(raw) >= 34 and raw[:2] == b"\1\0":
+                cells[raw] = i + 1 if raw not in cells else None
+        return cells
+
+    def text_records(frames, start):
+        if start is None or start >= len(frames) or frames[start][:2] != (66, 2):
+            raise ValueError("Final insertion requires an unambiguous one-paragraph table cell")
+        header = frames[start][2]
+        if len(header) != 24 or int.from_bytes(header[4:8], "little") or header[12:14] != b"\1\0":
+            raise ValueError("Insertion has complex cell controls or multiple character runs")
+        children = {}
+        for i in range(start + 1, len(frames)):
+            tag, level, raw, _ = frames[i]
+            if level <= 2:
+                break
+            if level != 3 or tag not in (67, 68, 69, 70) or tag in children:
+                raise ValueError("Unsupported nested HWP5 cell records")
+            children[tag] = (i, raw)
+        if 67 not in children or 68 not in children:
+            raise ValueError("Insertion requires a plain HWP5 cell paragraph")
+        text = children[67][1]
+        value = text.decode("utf-16-le")
+        if (not value.endswith("\r") or any(ord(c) < 32 for c in value[:-1]) or
+                int.from_bytes(header[:4], "little") & 0x7fffffff != len(text) // 2 or
+                len(text) > 128 * 1024 or len(children[68][1]) != 8 or children[68][1][:4] != bytes(4)):
+            raise ValueError("Unsupported text, size or character offsets in target cell")
+        line = children.get(69, (None, b""))[1]
+        if (int.from_bytes(header[16:18], "little") != bool(line) or
+                line and (len(line) != 36 or line[:4] != bytes(4))):
+            raise ValueError("Final insertion requires a single line with no internal line positions")
+        return children
+
+    def resize(header, units):
+        return struct.pack("<I", (int.from_bytes(header[:4], "little") & 0x80000000) | units) + header[4:]
+
+    view_cells, body_cells = cell_headers(view), cell_headers(body)
+    body_edits = {}
+    for vp, paragraph in paragraphs.items():
+        if not paragraph["removed"]:
+            continue
+        cell = view[vp - 1][2]
+        if view_cells.get(cell) != vp or body_cells.get(cell) is None:
+            raise ValueError("Cannot locate the same unique table cell in ViewText and BodyText")
+        bp = body_cells[cell]
+        source, final = text_records(view, vp), text_records(body, bp)
+        if (70 not in source or 70 in final or source[68][1] != final[68][1] or
+                view[vp][2][8:12] != body[bp][2][8:12] or body[bp][2][14:16] != bytes(2)):
+            raise ValueError("The source and final cells have different formatting or tracking")
+        raw = source[67][1]
+        units = len(raw) // 2
+        hidden, remove = bytearray(units), bytearray(units)
+        for left, right, key in paragraph["ranges"]:
+            kind, tc = key >> 24, key & 0xffffff
+            if not (0 <= left < right <= units and kind in (16, 17, 18, 19) and 1 <= tc <= len(records)
+                    and int.from_bytes(records[tc - 1][:4], "little") == kind):
+                raise ValueError("Unsupported independent tracking range in target cell")
+            if kind in (16, 17):
+                state = int.from_bytes(records[tc - 1][22:26], "little")
+                if state not in (0, 1) or right == units:
+                    raise ValueError("Unsupported hidden control or paragraph-end edit")
+                if state:
+                    hidden[left:right] = b"\1" * (right - left)
+                if tc == len(records):
+                    if any(remove[left:right]):
+                        raise ValueError("Overlapping ranges in final insertion")
+                    remove[left:right] = b"\1" * (right - left)
+        projected = bytearray()
+        edited_view, edited_body = bytearray(), bytearray()
+        mapping = [0]
+        for i in range(units):
+            unit = raw[i * 2:i * 2 + 2]
+            if not remove[i]:
+                edited_view.extend(unit)
+            if not hidden[i]:
+                projected.extend(unit)
+                if not remove[i]:
+                    edited_body.extend(unit)
+            mapping.append(len(edited_view) // 2)
+        if projected != final[67][1] or len(edited_body) <= 2:
+            raise ValueError("The independently stored final cell does not verify the source text")
+        edited_view.decode("utf-16-le")
+        edited_body.decode("utf-16-le")
+        ranges = bytearray()
+        for left, right, key in paragraph["ranges"]:
+            if key == (16 << 24 | len(records)):
+                continue
+            if mapping[left] == mapping[right]:
+                raise ValueError("Rejecting the insertion would erase a separate tracked range")
+            ranges.extend(struct.pack("<III", mapping[left], mapping[right], key))
+        view_edits[source[67][0]] = edited_view
+        view_edits[source[70][0]] = ranges or None
+        view_edits[vp] = resize(view_edits[vp], len(edited_view) // 2)
+        body_edits[final[67][0]] = edited_body
+        body_edits[bp] = resize(body[bp][2], len(edited_body) // 2)
+    return body_edits
+
+
+def binary_final_insert(data, flags, source_stream, decode, raw_records, section_count, decision):
     if section_count != 1 or flags & ~(1 | 0x4000):
         raise ValueError("Only a single unrestricted binary section supports this decision")
     if len(raw_records) < 2:
@@ -675,7 +782,7 @@ def binary_final_insert(data, flags, source_stream, decode, raw_records, section
     tc = len(raw_records)
     last = raw_records[-1]
     if len(last) != 26 or struct.unpack_from("<I", last)[0] != 16 or struct.unpack_from("<I", last, 22)[0]:
-        raise ValueError("Only the final visible HWP5 insertion can be accepted")
+        raise ValueError("Only the final visible HWP5 insertion supports a decision")
     before = {n: source_stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
 
     def frames(raw):
@@ -781,7 +888,11 @@ def binary_final_insert(data, flags, source_stream, decode, raw_records, section
             if len(raw) < 18 or struct.unpack_from("<H", raw, 14)[0] != len(p["ranges"]):
                 raise ValueError("Inconsistent HWP5 paragraph range count")
             replacements[i] = raw[:14] + struct.pack("<H", len(p["ranges"]) - p["removed"]) + raw[16:]
-    new = {"DocInfo": doc_info, "ViewText/Section0": assemble(view, replacements)}
+    new = {"DocInfo": doc_info}
+    if decision == "reject":
+        body_edits = reject_cell_insertions(view, body, paragraphs, replacements, raw_records)
+        new["BodyText/Section0"] = assemble(body, body_edits)
+    new["ViewText/Section0"] = assemble(view, replacements)
     changes = {}
     for name, raw in new.items():
         if flags & 1:
@@ -795,7 +906,7 @@ def binary_final_insert(data, flags, source_stream, decode, raw_records, section
     return patch_regular_streams(data, changes)
 
 
-def binary_inventory(data, offset, decision_output=None):
+def binary_inventory(data, offset, decision_output=None, decision=None):
     # 7-Zip supplies the CFB envelope only. The record axes and stored ranges
     # follow src/parser/tracked_viewtext.rs, before its visibility projection.
     executable = shutil.which("7zz") or shutil.which("7z")
@@ -866,7 +977,7 @@ def binary_inventory(data, offset, decision_output=None):
             items[index] = {"id": str(index), "kind": kinds.get(kind, "Unknown"), "author": authors[author] if author < len(authors) else "",
                             "date": f"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}", "hidden": int.from_bytes(raw[-4:], "little") == 1,
                             "spanCount": 0, "locations": [], "preview": "", "canAccept": False, "canReject": False,
-                            "acceptReason": "Only the final visible HWP5 insertion with neutral offsets can be accepted", "rejectReason": "HWP5 rejection requires source-axis rewriting"}
+                            "acceptReason": "Only the final visible HWP5 insertion with neutral offsets can be accepted", "rejectReason": "Only verified final HWP5 insertions in matching plain table cells can be rejected"}
         for section in range(section_count):
             part = f"ViewText/Section{section}"
             try:
@@ -911,14 +1022,17 @@ def binary_inventory(data, offset, decision_output=None):
                                 item["preview"] = chars.decode("utf-16-le", "replace")[:150]
         if len(records) in items and items[len(records)]["kind"] == "Insert" and not items[len(records)]["hidden"]:
             item = items[len(records)]
-            try:
-                candidate = binary_final_insert(data, flags, stream, decode, records, section_count)
-                item["canAccept"] = True
-                del item["acceptReason"]
-                if decision_output is not None:
-                    decision_output.append(candidate)
-            except (ValueError, zlib.error) as exc:
-                item["acceptReason"] = str(exc)
+            for which, capability, reason in [("accept", "canAccept", "acceptReason"), ("reject", "canReject", "rejectReason")]:
+                if decision is not None and which != decision:
+                    continue
+                try:
+                    candidate = binary_final_insert(data, flags, stream, decode, records, section_count, which)
+                    item[capability] = True
+                    del item[reason]
+                    if decision_output is not None:
+                        decision_output.append(candidate)
+                except (ValueError, zlib.error) as exc:
+                    item[reason] = str(exc)
         result["revisions"] = list(items.values())
         if offset + len(items) < len(records):
             result["nextOffset"] = offset + len(items)
@@ -973,19 +1087,19 @@ def reply(request):
             elif name == "hwp_decide_revision":
                 if hashlib.sha256(data).hexdigest() != args["expectedSha256"]:
                     raise ValueError("Source changed; list revisions again")
-                if args["decision"] != "accept" or not re.fullmatch(r"[1-9][0-9]{0,5}", args["id"]):
+                if args["decision"] not in ("accept", "reject") or not re.fullmatch(r"[1-9][0-9]{0,5}", args["id"]):
                     raise ValueError("Unsupported HWP5 revision or decision")
                 tc = int(args["id"])
                 proposed = []
-                listed = binary_inventory(data, tc - 1, proposed)
+                listed = binary_inventory(data, tc - 1, proposed, args["decision"])
                 if not proposed or tc != listed["total"]:
-                    raise ValueError(listed["revisions"][0].get("acceptReason") if listed["revisions"] else "Unsupported HWP5 revision")
+                    raise ValueError(listed["revisions"][0].get(args["decision"] + "Reason") if listed["revisions"] else "Unsupported HWP5 revision")
                 remaining = binary_inventory(proposed[0], 0)["total"]
                 if remaining != tc - 1:
                     raise ValueError("Reopened HWP5 tracking count failed verification")
                 publish(proposed[0], args["output"], ".hwp")
                 result = {"sha256": hashlib.sha256(proposed[0]).hexdigest(), "sourceSha256": listed["sha256"], "id": args["id"],
-                          "decision": "accept", "remaining": remaining, "written": True}
+                          "decision": args["decision"], "remaining": remaining, "written": True}
             else:
                 raise ValueError("Recording new tracked text requires an HWPX source")
         else:
