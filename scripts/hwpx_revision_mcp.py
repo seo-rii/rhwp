@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Source-preserving HWP/HWPX tracked changes over MCP stdio (Python 3.10+)."""
 
+from functools import lru_cache
 from datetime import datetime, timezone
 import hashlib
 import html
@@ -825,15 +826,15 @@ def reject_cell_insertions(view, body, paragraphs, view_edits, records):
     return body_edits
 
 
-def binary_final_insert(data, flags, source_stream, decode, raw_records, section_count, decision):
+def binary_insert(data, flags, source_stream, decode, raw_records, section_count, tc, decision):
     if section_count != 1 or flags & ~(1 | 0x4000):
         raise ValueError("Only a single unrestricted binary section supports this decision")
     if len(raw_records) < 2:
         raise ValueError("Resolving the last remaining HWP5 change requires final-mode conversion")
-    tc = len(raw_records)
-    last = raw_records[-1]
+    count = len(raw_records)
+    last = raw_records[tc - 1]
     if len(last) != 26 or struct.unpack_from("<I", last)[0] != 16 or struct.unpack_from("<I", last, 22)[0]:
-        raise ValueError("Only the final visible HWP5 insertion supports a decision")
+        raise ValueError("Only a visible HWP5 insertion supports this decision")
     before = {n: source_stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
 
     def frames(raw):
@@ -864,12 +865,12 @@ def binary_final_insert(data, flags, source_stream, decode, raw_records, section
     docs = frames(decode(before["DocInfo"]))
     indexes = [i for i, (tag, *_rest) in enumerate(docs) if tag == 96]
     maps = [i for i, (tag, *_rest) in enumerate(docs) if tag == 17]
-    if len(maps) != 1 or len(indexes) != tc:
+    if len(maps) != 1 or len(indexes) != count:
         raise ValueError("Inconsistent HWP5 tracking metadata")
     table = docs[maps[0]][2]
-    if len(table) != 72 or struct.unpack_from("<I", table, 64)[0] != tc:
+    if len(table) != 72 or struct.unpack_from("<I", table, 64)[0] != count:
         raise ValueError("Missing authoritative tracking count in HWP5 ID_MAPPINGS")
-    doc_info = assemble(docs, {indexes[-1]: None, maps[0]: table[:64] + struct.pack("<I", tc - 1) + table[68:]})
+    doc_info = assemble(docs, {indexes[tc - 1]: None, maps[0]: table[:64] + struct.pack("<I", count - 1) + table[68:]})
     # BodyText is already the final projection in this Hancom layout. A second
     # editable source of tracked ranges would require matching both coordinate axes.
     body = frames(decode(before["BodyText/Section0"]))
@@ -924,8 +925,14 @@ def binary_final_insert(data, flags, source_stream, decode, raw_records, section
                     p["removed"] += 1
                     total += 1
                 else:
+                    kind, previous = key >> 24, key & 0xffffff
+                    if tc < count and kind in (16, 17, 18, 19):
+                        if not 1 <= previous <= count or int.from_bytes(raw_records[previous - 1][:4], "little") != kind:
+                            raise ValueError("HWP5 range refers to a missing or mismatched tracking record")
+                        if previous > tc:
+                            key -= 1
                     keep.extend(struct.pack("<III", left, right, key))
-            if len(keep) != len(raw):
+            if keep != raw:
                 replacements[i] = bytes(keep) if keep else None
     if not total:
         raise ValueError("Final HWP5 insertion has no text ranges")
@@ -957,7 +964,7 @@ def binary_final_insert(data, flags, source_stream, decode, raw_records, section
     return patch_regular_streams(data, changes)
 
 
-def binary_inventory(data, offset, decision_output=None, decision=None):
+def binary_inventory(data, offset, decision_output=None, decision=None, include_capabilities=True):
     # 7-Zip supplies the CFB envelope only. The record axes and stored ranges
     # follow src/parser/tracked_viewtext.rs, before its visibility projection.
     executable = shutil.which("7zz") or shutil.which("7z")
@@ -968,6 +975,7 @@ def binary_inventory(data, offset, decision_output=None, decision=None):
         source = Path(directory) / "source.hwp"
         source.write_bytes(data)
 
+        @lru_cache(maxsize=4)
         def stream(name):
             with tempfile.TemporaryFile() as output:
                 code = subprocess.run([executable, "x", "-so", "-tCompound", "--", str(source), name],
@@ -985,6 +993,7 @@ def binary_inventory(data, offset, decision_output=None, decision=None):
             raise ValueError("Protected HWP5 review streams require an authorized decoded document")
         budget = MAX_EXPANDED
 
+        @lru_cache(maxsize=4)
         def decode(raw):
             nonlocal budget
             if not raw:
@@ -1028,7 +1037,7 @@ def binary_inventory(data, offset, decision_output=None, decision=None):
             items[index] = {"id": str(index), "kind": kinds.get(kind, "Unknown"), "author": authors[author] if author < len(authors) else "",
                             "date": f"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}", "hidden": int.from_bytes(raw[-4:], "little") == 1,
                             "spanCount": 0, "locations": [], "preview": "", "canAccept": False, "canReject": False,
-                            "acceptReason": "Only the final visible HWP5 insertion with neutral offsets can be accepted", "rejectReason": "Only verified final HWP5 insertions in matching plain table cells can be rejected"}
+                            "acceptReason": "Only a visible HWP5 insertion with verifiable range references can be accepted", "rejectReason": "Only verified final HWP5 insertions in matching plain table cells can be rejected"}
         for section in range(section_count):
             part = f"ViewText/Section{section}"
             try:
@@ -1071,13 +1080,14 @@ def binary_inventory(data, offset, decision_output=None, decision=None):
                                         chars.extend(b" \0")
                                     i += 8 if (1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23) else 1
                                 item["preview"] = chars.decode("utf-16-le", "replace")[:150]
-        if len(records) in items and items[len(records)]["kind"] == "Insert" and not items[len(records)]["hidden"]:
-            item = items[len(records)]
+        for tc, item in items.items():
+            if not include_capabilities or item["kind"] != "Insert" or item["hidden"] or (decision and tc != offset + 1):
+                continue
             for which, capability, reason in [("accept", "canAccept", "acceptReason"), ("reject", "canReject", "rejectReason")]:
-                if decision is not None and which != decision:
+                if (decision is not None and which != decision) or (which == "reject" and tc != len(records)):
                     continue
                 try:
-                    candidate = binary_final_insert(data, flags, stream, decode, records, section_count, which)
+                    candidate = binary_insert(data, flags, stream, decode, records, section_count, tc, which)
                     item[capability] = True
                     del item[reason]
                     if decision_output is not None:
@@ -1146,10 +1156,10 @@ def reply(request):
                 tc = int(args["id"])
                 proposed = []
                 listed = binary_inventory(data, tc - 1, proposed, args["decision"])
-                if not proposed or tc != listed["total"]:
+                if not proposed:
                     raise ValueError(listed["revisions"][0].get(args["decision"] + "Reason") if listed["revisions"] else "Unsupported HWP5 revision")
-                remaining = binary_inventory(proposed[0], 0)["total"]
-                if remaining != tc - 1:
+                remaining = binary_inventory(proposed[0], 0, include_capabilities=False)["total"]
+                if remaining != listed["total"] - 1:
                     raise ValueError("Reopened HWP5 tracking count failed verification")
                 publish(proposed[0], args["output"], ".hwp")
                 result = {"sha256": hashlib.sha256(proposed[0]).hexdigest(), "sourceSha256": listed["sha256"], "id": args["id"],
