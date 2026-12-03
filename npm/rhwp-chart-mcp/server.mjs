@@ -4,7 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { insertChart, tool } from './chart.mjs'
 
-const server = new Server({ name: 'rhwp-chart', version: '0.1.0' }, { capabilities: { tools: {} } })
+const server = new Server({ name: 'rhwp-chart', version: '0.2.0' }, { capabilities: { tools: {} } })
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [tool] }))
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   try {
