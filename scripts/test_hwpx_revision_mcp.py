@@ -668,7 +668,7 @@ class Revisions(unittest.TestCase):
         result = reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})
         self.assertFalse(result.get("isError"),result)
         for name,value in compound_streams(out).items():
-            if name in changed:
+            if name in ("BodyText/Section0","ViewText/Section0"):
                 self.assertIn(struct.pack("<IIII",0,62,7,48),zlib.decompress(value,-15))
             else:
                 self.assertEqual(value,payloads[name])
