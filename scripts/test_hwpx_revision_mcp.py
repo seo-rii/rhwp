@@ -100,6 +100,31 @@ class Revisions(unittest.TestCase):
             self.assertIn((text + self.independent).encode(), entry(final, SECTION))
             self.assertEqual(Review(final).list(0)["total"], 1)
 
+    def test_formatted_proposal_keeps_byte_exact_deleted_runs_and_uses_first_style(self):
+        first = '<hp:run charPrIDRef="1"><hp:t>'
+        second = '<hp:run charPrIDRef="2"><hp:t>'
+        boundary = '</hp:t></hp:run>'
+        text = '<hp:p>' + first + '앞 &#x26; 가' + boundary + second + '😀나 뒤' + boundary + '</hp:p>'
+        original = package(text, [])
+        model = Review(original)
+        output = self.root / 'formatted.hwpx'
+        result = model.track_replacement(0, 0, '& 가😀나', '& 새나', '서리', model.sha, output)
+        proposal = output.read_bytes()
+        delete, insert = result['deleteId'], result['insertId']
+        self.assertEqual([x['preview'] for x in Review(proposal).list(0)['revisions']], ['가😀', '새'])
+        accepted = self.decide(self.decide(proposal, delete, 'accept'), insert, 'accept')
+        expected = entry(original, SECTION).replace('가'.encode(), '새'.encode()).replace('😀'.encode(), b'')
+        self.assertEqual(entry(accepted, SECTION), expected)
+        rejected = self.decide(self.decide(proposal, insert, 'reject'), delete, 'reject')
+        self.assertEqual(entry(rejected, SECTION), entry(original, SECTION))
+
+    def test_formatted_proposal_refuses_inline_controls_and_ambiguous_matches(self):
+        for text, message in [('가<hp:tab/>나', 'contiguous'), ('가</hp:t></hp:run><hp:run><hp:t>나 가나', 'more than once')]:
+            model = Review(package(body(text), []))
+            with self.assertRaisesRegex(ValueError, message):
+                model.track_replacement(0, 0, '가나', '다', '서리', model.sha, self.root / 'blocked.hwpx')
+            self.assertFalse((self.root / 'blocked.hwpx').exists())
+
     def test_track_clean_anchor_insert_delete_and_refusals(self):
         source = package(body("왼쪽 &amp; 오른쪽"), [])
         # Hancom blank documents commonly omit both optional metadata collections.
