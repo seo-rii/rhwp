@@ -282,7 +282,10 @@ public sealed partial class DocumentEditor
                 if (request == zoomRequest && zoomFitMode is { } mode)
                     await FitZoomAsync(mode, userInitiated: false);
                 if (continuousPages is { } layout && !PinchOwnsViewport)
+                {
                     ReflowViewport(layout);
+                    UpdateDocumentEnd(layout);
+                }
             }
             finally
             {

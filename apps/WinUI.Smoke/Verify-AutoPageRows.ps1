@@ -124,6 +124,21 @@ try {
     if ([Math]::Abs($first.x-$second.x) -gt 4 -or [Math]::Abs($first.y-$second.y) -gt 5) {
         throw 'The separate rows did not align after navigating to the second page.'
     }
+
+    $report.stage = 'document end appears below the last page'
+    $scroll.SetScrollPercent(-1,100)
+    $null = Wait-RhwpState $app 'document end visible' { param($w)
+        $end = Find-RhwpId $w 'DocumentEndMarker'
+        $viewport = Find-RhwpId $w 'DocumentViewport'
+        if (!$end -or !$viewport -or $end.Current.IsOffscreen) { return $false }
+        $endBox = $end.Current.BoundingRectangle
+        $viewBox = $viewport.Current.BoundingRectangle
+        $position = $viewport.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+        return $endBox.Height -gt 0 -and $endBox.Top -ge $viewBox.Top -and $endBox.Bottom -le $viewBox.Bottom -and
+            $viewBox.Bottom - $endBox.Bottom -ge 4 -and $position.Current.VerticalScrollPercent -ge 99.9 -and
+            (Find-RhwpId $w 'PagePosition').Current.Name -match '^6\s*/\s*6(?!\d)'
+    }
+    $report.documentEndVisible = $true
     $report.status = 'passed'
 } catch {
     $report.error = $_.Exception.ToString()

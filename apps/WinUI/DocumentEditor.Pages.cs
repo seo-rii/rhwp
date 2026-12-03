@@ -14,6 +14,10 @@ public sealed partial class DocumentEditor
     private const int PagesPerRender = 4;
     private const int PrefetchTiles = 8;
     private const int ScaleFallbackTiles = 8;
+    private const double DocumentEndGap = 20;
+    private const double DocumentEndHeight = 28;
+    private const double DocumentEndPadding = 16;
+    private const double DocumentEndWidth = 120;
     private ContinuousPageLayout? continuousPages;
     private uint? preferredViewportPage;
     private readonly Dictionary<uint, PageSurface> pageSurfaces = [];
@@ -46,6 +50,7 @@ public sealed partial class DocumentEditor
         PageLayers.Children.Clear();
         PageCanvas.Width = 0;
         PageCanvas.Height = 0;
+        DocumentEndMarker.Visibility = Visibility.Collapsed;
     }
 
     private void SetPageSize(PageInfo current)
@@ -97,10 +102,35 @@ public sealed partial class DocumentEditor
     private void UpdatePageExtent(ContinuousPageLayout layout)
     {
         PageCanvas.Width = layout.Width * zoom;
-        PageCanvas.Height = layout.Height * zoom;
+        UpdateDocumentEnd(layout);
         foreach (var (index, surface) in pageSurfaces)
             if (layout.TryGet(index, out PagePlacement placement))
                 surface.Arrange(placement, zoom);
+    }
+
+    private void UpdateDocumentEnd(ContinuousPageLayout layout)
+    {
+        double paperBottom = layout.Height * zoom;
+        if (paperBottom <= 0)
+        {
+            PageCanvas.Height = 0;
+            DocumentEndMarker.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        // Keep the footer in viewport units while leaving sheet and tile
+        // coordinates measured from the same canvas origin.
+        double scale = pinchZoom.Scale;
+        double viewportWidth = PageScroll.ViewportWidth;
+        double center = (PageScroll.HorizontalOffset + viewportWidth / 2 -
+            layout.HorizontalInset(ViewZoom, viewportWidth)) / scale;
+        PageCanvas.Height = paperBottom + (DocumentEndGap + DocumentEndHeight + DocumentEndPadding) / scale;
+        DocumentEndMarker.Width = Math.Min(DocumentEndWidth, viewportWidth) / scale;
+        DocumentEndMarker.Height = DocumentEndHeight / scale;
+        DocumentEndLabel.FontSize = 12 / scale;
+        Canvas.SetLeft(DocumentEndMarker, center - DocumentEndMarker.Width / 2);
+        Canvas.SetTop(DocumentEndMarker, paperBottom + DocumentEndGap / scale);
+        DocumentEndMarker.Visibility = viewportWidth > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void RefreshViewportOverlays(PageInfo? current)
@@ -177,6 +207,8 @@ public sealed partial class DocumentEditor
         if (top != scrollTop)
             scrollDirection = top > scrollTop ? 1 : -1;
         scrollTop = top;
+        if (continuousPages is { } layout)
+            UpdateDocumentEnd(layout);
         PageInfo? previous = page;
         UpdateViewportPage();
         if (!args.IsIntermediate && hoverViewportPoint is not null && dragPointer is null && pictureResizeDrag is null)

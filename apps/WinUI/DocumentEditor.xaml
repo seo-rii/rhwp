@@ -288,18 +288,13 @@
                     <MenuFlyoutItem Text="빠른 실행 설정…" Click="OnCustomizeQuickActions"
                                     AutomationProperties.AutomationId="CustomizeQuickActions" />
                     <MenuFlyoutSeparator />
-                    <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
-                                    Click="OnPreviousClicked" IsEnabled="False" />
-                    <MenuFlyoutItem x:Name="NextPageMenuItem" Text="다음 쪽" Icon="Forward"
-                                    Click="OnNextClicked" IsEnabled="False" />
-                    <MenuFlyoutSeparator />
-                    <MenuFlyoutItem Text="확대" Icon="ZoomIn" Click="OnZoomInClicked"
-                                    KeyboardAcceleratorTextOverride="Ctrl+↑"
-                                    IsEnabled="{x:Bind ZoomInButton.IsEnabled, Mode=OneWay}" />
-                    <MenuFlyoutItem Text="축소" Icon="ZoomOut" Click="OnZoomOutClicked"
-                                    KeyboardAcceleratorTextOverride="Ctrl+↓"
-                                    IsEnabled="{x:Bind ZoomOutButton.IsEnabled, Mode=OneWay}" />
-                    <MenuFlyoutSeparator />
+                    <MenuFlyoutSubItem x:Name="ViewPageNavigationMenu" Text="쪽 이동" IsEnabled="False"
+                                       AutomationProperties.AutomationId="ViewPageNavigation">
+                        <MenuFlyoutItem x:Name="PreviousPageMenuItem" Text="이전 쪽" Icon="Back"
+                                        Click="OnPreviousClicked" IsEnabled="False" />
+                        <MenuFlyoutItem x:Name="NextPageMenuItem" Text="다음 쪽" Icon="Forward"
+                                        Click="OnNextClicked" IsEnabled="False" />
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutItem x:Name="FitWidthMenuItem" Text="너비 맞춤" Click="OnFitWidthClicked"
                                     IsEnabled="False" AutomationProperties.AutomationId="FitPageWidth" />
                     <MenuFlyoutItem x:Name="FitPageMenuItem" Text="쪽 맞춤" Click="OnFitPageClicked"
@@ -307,8 +302,15 @@
                     <MenuFlyoutItem x:Name="ActualSizeMenuItem" Text="100%" Click="OnActualSizeClicked"
                                     KeyboardAcceleratorTextOverride="Ctrl+0"
                                     IsEnabled="False" AutomationProperties.AutomationId="Zoom100Percent" />
-                    <MenuFlyoutSubItem Text="확대 비율" IsEnabled="{x:Bind ActualSizeMenuItem.IsEnabled, Mode=OneWay}"
+                    <MenuFlyoutSubItem Text="확대/축소" IsEnabled="{x:Bind ActualSizeMenuItem.IsEnabled, Mode=OneWay}"
                                        AutomationProperties.AutomationId="ZoomPresets">
+                        <MenuFlyoutItem Text="확대" Icon="ZoomIn" Click="OnZoomInClicked"
+                                        KeyboardAcceleratorTextOverride="Ctrl+↑"
+                                        IsEnabled="{x:Bind ZoomInButton.IsEnabled, Mode=OneWay}" />
+                        <MenuFlyoutItem Text="축소" Icon="ZoomOut" Click="OnZoomOutClicked"
+                                        KeyboardAcceleratorTextOverride="Ctrl+↓"
+                                        IsEnabled="{x:Bind ZoomOutButton.IsEnabled, Mode=OneWay}" />
+                        <MenuFlyoutSeparator />
                         <MenuFlyoutItem Text="50%" Tag="50" Click="OnZoomPresetClicked" />
                         <MenuFlyoutItem Text="75%" Tag="75" Click="OnZoomPresetClicked" />
                         <MenuFlyoutItem Text="125%" Tag="125" Click="OnZoomPresetClicked" />
@@ -572,6 +574,12 @@
                             <SolidColorBrush x:Key="PagePaperBrush" Color="White" />
                         </Canvas.Resources>
                     </Canvas>
+                    <Border x:Name="DocumentEndMarker" Visibility="Collapsed" IsHitTestVisible="False"
+                            BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                        <TextBlock x:Name="DocumentEndLabel" Text="문서 끝" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   AutomationProperties.AutomationId="DocumentEndMarker" />
+                    </Border>
                     <Canvas x:Name="SearchHighlightCanvas" IsHitTestVisible="False"
                             AutomationProperties.AccessibilityView="Raw">
                         <Canvas.Resources>

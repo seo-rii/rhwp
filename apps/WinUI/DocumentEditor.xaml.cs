@@ -43,9 +43,6 @@ public sealed partial class DocumentEditor : UserControl
     {
         InitializeComponent();
         InitializeChromeMotion();
-        // Bound the shared checkmark, icon and accelerator columns in the native View flyout.
-        foreach (var item in ViewMenu.Items)
-            item.MaxWidth = 288;
         ApplyEditorPreferences(EditorPreferences.Default);
         Root.AddHandler(UIElement.DragOverEvent, new DragEventHandler(OnFilesDragOver), handledEventsToo: true);
         Root.AddHandler(UIElement.DropEvent, new DragEventHandler(OnFilesDropped), handledEventsToo: true);
@@ -514,6 +511,7 @@ public sealed partial class DocumentEditor : UserControl
         CloseButton.IsEnabled = available && fileName is not null;
         PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
         NextPageMenuItem.IsEnabled = available && page is PageInfo current && current.Page + 1 < current.PageCount;
+        ViewPageNavigationMenu.IsEnabled = PreviousPageMenuItem.IsEnabled || NextPageMenuItem.IsEnabled;
         ZoomOutButton.IsEnabled = available && page is not null && ViewZoom > MinZoom;
         ZoomInButton.IsEnabled = available && page is not null && ViewZoom < MaxZoom;
         RefreshFitZoomActions(available && page is not null);
