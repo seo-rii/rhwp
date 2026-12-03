@@ -991,7 +991,9 @@ def text_records(frames, start, level, expected_runs=1):
     if start is None or start >= len(frames) or frames[start][:2] != (66, level):
         raise ValueError("This decision requires an unambiguous plain paragraph")
     header = frames[start][2]
-    if len(header) != 24 or int.from_bytes(header[4:8], "little") or int.from_bytes(header[12:14], "little") != expected_runs:
+    run_count = int.from_bytes(header[12:14], "little")
+    if (len(header) != 24 or int.from_bytes(header[4:8], "little") or not run_count
+            or (expected_runs is not None and run_count != expected_runs)):
         raise ValueError("The target has complex paragraph controls or multiple character runs")
     children = {}
     for i in range(start + 1, len(frames)):
@@ -1007,13 +1009,40 @@ def text_records(frames, start, level, expected_runs=1):
     value = text.decode("utf-16-le")
     if (not value.endswith("\r") or any(ord(c) < 32 for c in value[:-1]) or
             int.from_bytes(header[:4], "little") & 0x7fffffff != len(text) // 2 or
-            len(text) > 128 * 1024 or len(children[68][1]) != expected_runs*8 or children[68][1][:4] != bytes(4)):
+            len(text) > 128 * 1024 or len(children[68][1]) != run_count*8 or children[68][1][:4] != bytes(4)):
         raise ValueError("Unsupported text, size or character offsets in the target paragraph")
     line = children.get(69, (None, b""))[1]
     if (int.from_bytes(header[16:18], "little") != bool(line) or
             line and (len(line) != 36 or line[:4] != bytes(4))):
         raise ValueError("This decision requires a single line with no internal line positions")
     return children
+
+def character_style_units(fields):
+    text = fields[67][1]
+    runs = list(struct.iter_unpack("<II",fields[68][1]))
+    result = []
+    for i,(start,style) in enumerate(runs):
+        end = runs[i+1][0] if i+1<len(runs) else len(text)//2
+        if (not start < end <= len(text)//2 or (i and runs[i-1][1] == style)
+                or 0xdc00 <= int.from_bytes(text[start*2:start*2+2],"little") <= 0xdfff):
+            raise ValueError("The native character-style timeline is not canonical")
+        result.extend([style]*(end-start))
+    return result
+
+
+def style_record(styles):
+    return b''.join(struct.pack("<II",offset,style) for offset,style in enumerate(styles)
+                    if offset == 0 or styles[offset-1] != style)
+
+
+def set_text_and_styles(edits, header_id, header, fields, text, styles):
+    shaped = style_record(styles)
+    size = resize(header,len(text)//2)
+    edits[header_id] = size[:12]+struct.pack("<H",len(shaped)//8)+size[14:]
+    edits[fields[67][0]] = text
+    if shaped != fields[68][1]:
+        edits[fields[68][0]] = shaped
+
 
 def resize(header, units):
     return struct.pack("<I", (int.from_bytes(header[:4], "little") & 0x80000000) | units) + header[4:]
@@ -1084,8 +1113,8 @@ def resolve_plain_text(view, body, paragraphs, view_edits, records, target, deci
             if level != 2 or view_cells.get(cell) != vp or body_cells.get(cell) is None:
                 raise ValueError("Cannot locate the same unique table cell in ViewText and BodyText")
             bp = body_cells[cell]
-        source, final = text_records(view, vp, level), text_records(body, bp, level)
-        if (70 not in source or 70 in final or source[68][1] != final[68][1] or
+        source, final = text_records(view, vp, level, None), text_records(body, bp, level, None)
+        if (70 not in source or 70 in final or
                 view[vp][2][8:12] != body[bp][2][8:12] or body[bp][2][14:16] != bytes(2)):
             raise ValueError("The source and final paragraphs have different formatting or tracking")
         raw = source[67][1]
@@ -1106,6 +1135,8 @@ def resolve_plain_text(view, body, paragraphs, view_edits, records, target, deci
                     if any(selected[left:right]):
                         raise ValueError("Overlapping ranges in target revision")
                     selected[left:right] = b"\1" * (right - left)
+        styles = character_style_units(source)
+        visible_styles, view_styles, body_styles = [], [], []
         projected = bytearray()
         edited_view, edited_body = bytearray(), bytearray()
         mapping = [0]
@@ -1113,12 +1144,15 @@ def resolve_plain_text(view, body, paragraphs, view_edits, records, target, deci
             unit = raw[i * 2:i * 2 + 2]
             if not (selected[i] and drop_text):
                 edited_view.extend(unit)
+                view_styles.append(styles[i])
             if not hidden[i]:
                 projected.extend(unit)
+                visible_styles.append(styles[i])
             if (selected[i] and not drop_text) or (not selected[i] and not hidden[i]):
                 edited_body.extend(unit)
+                body_styles.append(styles[i])
             mapping.append(len(edited_view) // 2)
-        if projected != final[67][1] or len(edited_body) <= 2:
+        if projected != final[67][1] or visible_styles != character_style_units(final) or len(edited_body) <= 2:
             raise ValueError("The independently stored final cell does not verify the source text")
         edited_view.decode("utf-16-le")
         edited_body.decode("utf-16-le")
@@ -1129,11 +1163,9 @@ def resolve_plain_text(view, body, paragraphs, view_edits, records, target, deci
             if mapping[left] == mapping[right]:
                 raise ValueError("Resolving this change would erase a separate tracked range")
             ranges.extend(struct.pack("<III", mapping[left], mapping[right], key - int((key & 0xffffff) > target)))
-        view_edits[source[67][0]] = edited_view
         view_edits[source[70][0]] = ranges or None
-        view_edits[vp] = resize(view_edits[vp], len(edited_view) // 2)
-        body_edits[final[67][0]] = edited_body
-        body_edits[bp] = resize(body[bp][2], len(edited_body) // 2)
+        set_text_and_styles(view_edits,vp,view_edits[vp],source,edited_view,view_styles)
+        set_text_and_styles(body_edits,bp,body[bp][2],final,edited_body,body_styles)
     return body_edits
 
 
@@ -1328,7 +1360,7 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
         raise ValueError("Provide two distinct single-line strings and a reviewer")
     before = {n: stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
     docs, view, body = (frames(decode(before[n])) for n in before)
-    vp,bp,src,final = editable_binary_body(view,body,body_review_anchors(view,body,records),paragraph)
+    vp,bp,src,final = editable_binary_body(view,body,body_review_anchors(view,body,records),paragraph,None)
     text = src[67][1].decode("utf-16-le")
     match = text.find(original)
     if match < 0 or text.find(original, match + 1) >= 0:
@@ -1340,6 +1372,26 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
     right = left + len(removed)
     raw = src[67][1]
     new_view, new_body = raw[:right] + added + raw[right:], raw[:left] + added + raw[right:]
+    original_styles = character_style_units(src)
+    start_unit, end_unit = left//2, right//2
+    style = original_styles[start_unit]
+    if not added:
+        added_styles = []
+    elif not removed and start_unit and original_styles[start_unit-1] != style:
+        raise ValueError("A new HWP5 insertion is ambiguous at this character-style boundary")
+    elif all(other == style for other in original_styles[start_unit:end_unit]):
+        added_styles = [style]*(len(added)//2)
+    else:
+        old_chars, new_chars = removed.decode("utf-16-le"), added.decode("utf-16-le")
+        if len(old_chars) != len(new_chars):
+            raise ValueError("A cross-style HWP5 replacement needs one replacement character per original")
+        added_styles = []
+        offset = start_unit
+        for previous,current in zip(old_chars,new_chars):
+            added_styles.extend([original_styles[offset]]*(len(current.encode("utf-16-le"))//2))
+            offset += len(previous.encode("utf-16-le"))//2
+    view_styles = original_styles[:end_unit]+added_styles+original_styles[end_unit:]
+    body_styles = original_styles[:start_unit]+added_styles+original_styles[end_unit:]
     maps = [i for i, (tag, *_) in enumerate(docs) if tag == 17]
     changes = [i for i, (tag, *_) in enumerate(docs) if tag == 96]
     names = [i for i, (tag, *_) in enumerate(docs) if tag == 97]
@@ -1374,12 +1426,15 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
     additions[changes[-1]] = added_records
     count = len(changes) + len(added_records)
     doc_changes = {maps[0]: table[:64] + struct.pack("<II", count, max(len(names), author_id))}
-    v_header = resize(view[vp][2], len(new_view) // 2)
-    v_header = v_header[:14] + struct.pack("<H", len(added_records)) + v_header[16:]
+    header = view[vp][2]
+    header = header[:14]+struct.pack("<H",len(added_records))+header[16:]
+    view_edits, body_edits = {}, {}
+    set_text_and_styles(view_edits,vp,header,src,new_view,view_styles)
+    set_text_and_styles(body_edits,bp,body[bp][2],final,new_body,body_styles)
     end_child = max(i for i, _ in src.values())
     new = {"DocInfo": assemble(docs, doc_changes, additions),
-           "ViewText/Section0": assemble(view, {vp: v_header, src[67][0]: new_view}, {end_child: [(70, 1, tags)]}),
-           "BodyText/Section0": assemble(body, {bp: resize(body[bp][2], len(new_body) // 2), final[67][0]: new_body})}
+           "ViewText/Section0": assemble(view, view_edits, {end_child: [(70, 1, tags)]}),
+           "BodyText/Section0": assemble(body, body_edits)}
     edited = encode_binary_changes(data, flags, before, new)
     inventory = binary_inventory(edited, len(changes))
     if (inventory["total"] != count or len(inventory["revisions"]) != len(added_records) or

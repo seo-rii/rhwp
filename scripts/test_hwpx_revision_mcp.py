@@ -530,6 +530,41 @@ class Revisions(unittest.TestCase):
                 new = binary_inventory(current.read_bytes(), offset, include_capabilities=False)["revisions"]
                 self.assertEqual(old, new)
 
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_record_and_resolve_hwp5_with_trailing_character_style(self):
+        original = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        def call(name, **args):
+            result = reply({"method":"tools/call","params":{"name":name,"arguments":args}})
+            self.assertFalse(result.get("isError"),result)
+            return json.loads(result["content"][0]["text"])
+        before = compound_streams(original)
+        proposal = self.root/"styled-proposal.hwp"
+        result = call("hwp_track_text_replacement",path=str(original),section=0,paragraph=91,original="개인별",
+                      replacement="개별😀참여자",author="서식 검토",output=str(proposal),
+                      expectedSha256=hashlib.sha256(original.read_bytes()).hexdigest())
+        self.assertEqual(result["remaining"],231)
+        for decision in ("reject","accept"):
+            current,digest = proposal,result["sha256"]
+            for key in ("insertId","deleteId"):
+                out = self.root/f"{decision}-{key}.hwp"
+                response = call("hwp_decide_revision",path=str(current),id=result[key],expectedSha256=digest,
+                                decision=decision,output=str(out))
+                current,digest = out,response["sha256"]
+            self.assertEqual(response["remaining"],229)
+            edited = compound_streams(current)
+            for n in ("ViewText/Section0","BodyText/Section0"):
+                old,new = [list(hwp_records(zlib.decompress(stream,-15))) for stream in (before[n],edited[n])]
+                self.assertEqual(len(old),len(new))
+                changes = [(a,b) for a,b in zip(old,new) if a!=b]
+                if decision=="reject":
+                    self.assertEqual(changes,[])
+                else:
+                    self.assertEqual([a[0] for a,b in changes],[66,67,68])
+                    self.assertEqual(changes[1][1][2],"참여인력 개별😀참여자 이력사항\r".encode("utf-16-le"))
+                    self.assertEqual(list(struct.iter_unpack("<II",changes[2][1][2])),[(0,62),(17,48)])
+            for n in before.keys()-{"ViewText/Section0","BodyText/Section0","DocInfo"}:
+                self.assertEqual(before[n],edited[n])
+
     @unittest.skipUnless(os.environ.get("RHWP_BIN"), "Binary projection test requires the native CLI")
     def test_preserve_binary_manual_edit_without_changing_author_or_revision_streams(self):
         source = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
@@ -610,17 +645,7 @@ class Revisions(unittest.TestCase):
     def test_preserve_two_populated_character_runs_and_verify_native_style_ids(self):
         origin = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
         source, before, after, out = [self.root/name for name in ("two-runs.hwp","before.hwpx","after.hwpx","edited.hwp")]
-        # Place the fixture's existing end style on the second half of this title.
-        payloads = compound_streams(origin)
-        changed = {}
-        old = struct.pack("<IIII",0,62,13,48)
-        new = struct.pack("<IIII",0,62,5,48)
-        for name in ("BodyText/Section0","ViewText/Section0"):
-            raw = zlib.decompress(payloads[name],-15)
-            self.assertEqual(raw.count(old),1)
-            encoder = zlib.compressobj(6,wbits=-15)
-            changed[name] = (payloads[name],encoder.compress(raw.replace(old,new))+encoder.flush())
-        source.write_bytes(patch_regular_streams(origin.read_bytes(),changed))
+        payloads = self.make_two_style_source(origin,source)
         subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],check=True,capture_output=True)
         def edit(target, spoof):
             with zipfile.ZipFile(before) as src, zipfile.ZipFile(target,"w") as dst:
@@ -651,6 +676,52 @@ class Revisions(unittest.TestCase):
         args["output"] = str(self.root/"unmatched.hwp")
         self.assertTrue(reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})["isError"])
         self.assertFalse(Path(args["output"]).exists())
+
+    def make_two_style_source(self, origin, source):
+        # Place the fixture's existing end style on the second half of this title.
+        payloads = compound_streams(origin)
+        changed = {}
+        old = struct.pack("<IIII",0,62,13,48)
+        new = struct.pack("<IIII",0,62,5,48)
+        for name in ("BodyText/Section0","ViewText/Section0"):
+            raw = zlib.decompress(payloads[name],-15)
+            self.assertEqual(raw.count(old),1)
+            encoder = zlib.compressobj(6,wbits=-15)
+            changed[name] = (payloads[name],encoder.compress(raw.replace(old,new))+encoder.flush())
+        source.write_bytes(patch_regular_streams(origin.read_bytes(),changed))
+        return payloads
+
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_reject_and_accept_hwp5_replacement_across_two_character_styles(self):
+        source, proposed = self.root/"styled.hwp",self.root/"proposal.hwp"
+        self.make_two_style_source(REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp",source)
+        def call(name,**args):
+            return reply({"method":"tools/call","params":{"name":name,"arguments":args}})
+        def result(response):
+            self.assertFalse(response.get("isError"),response)
+            return json.loads(response["content"][0]["text"])
+        args = dict(path=str(source),output=str(proposed),section=0,paragraph=91,original="인력 개인",
+                    replacement="😀가나다라",author="검토",expectedSha256=hashlib.sha256(source.read_bytes()).hexdigest())
+        refused = call("hwp_track_text_replacement",**(args|{"replacement":"짧게"}))
+        self.assertTrue(refused["isError"])
+        self.assertFalse(proposed.exists())
+        tracked = result(call("hwp_track_text_replacement",**args))
+        for decision in ("reject","accept"):
+            current,sha = proposed,tracked["sha256"]
+            for key in ("insertId","deleteId"):
+                out = self.root/f"{decision}-{key}.hwp"
+                info = result(call("hwp_decide_revision",path=str(current),id=tracked[key],decision=decision,
+                                   output=str(out),expectedSha256=sha))
+                current,sha = out,info["sha256"]
+            self.assertEqual(info["remaining"],229)
+            before, after = compound_streams(source),compound_streams(current)
+            for name in ("ViewText/Section0","BodyText/Section0"):
+                original, edited = [zlib.decompress(st[name],-15) for st in (before,after)]
+                if decision=="reject":
+                    self.assertEqual(original,edited)
+                else:
+                    self.assertIn("참여😀가나다라별 이력사항".encode("utf-16-le"),edited)
+                    self.assertIn(struct.pack("<IIII",0,62,6,48),edited)
 
     def test_unique_three_paragraph_context_for_body_edits(self):
         def frames(words):
