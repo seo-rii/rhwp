@@ -107,6 +107,44 @@ class XmlPart:
         return b"".join(chunks)
 
 
+def direct_cell_paragraphs(owner):
+    """Index direct cells by table ordinal, anchor coordinates and inner paragraph."""
+    result = {}
+    tables = [table for run in owner.children if run.name == PARA + "run"
+              for table in run.children if table.name == PARA + "tbl"]
+    for table_index, table in enumerate(tables):
+        cells = (cell for row in table.children if row.name == PARA + "tr"
+                 for cell in row.children if cell.name == PARA + "tc")
+        for cell in cells:
+            addresses = [n for n in cell.children if n.name == PARA + "cellAddr"]
+            sublists = [n for n in cell.children if n.name == PARA + "subList"]
+            if len(addresses) != 1 or len(sublists) != 1:
+                raise ValueError("Ambiguous table cell address")
+            coords = [addresses[0].attrs.get(key, "") for key in ("rowAddr", "colAddr")]
+            if not all(re.fullmatch(r"[0-9]{1,5}", value) for value in coords):
+                raise ValueError("Invalid native table cell address")
+            paragraphs = [n for n in sublists[0].children if n.name == PARA + "p"]
+            for index, paragraph in enumerate(paragraphs):
+                key = (table_index, int(coords[0]), int(coords[1]), index)
+                if key in result:
+                    raise ValueError("Duplicate table cell address")
+                result[key] = (paragraph, cell, table)
+    return result
+
+
+def table_shell(xml, owner, entries):
+    """Compare the exact outer bytes after excluding cell paragraphs and line caches."""
+    cuts = [(para.start, para.end) for para, _, _ in entries.values()]
+    cuts.extend((node.start, node.end) for node in owner.children if node.name == PARA + "linesegarray"
+                and all(child.name == PARA + "lineseg" and not child.children for child in node.children))
+    parts, offset = [], owner.start
+    for begin, end in sorted(cuts):
+        parts.append(xml.data[offset:begin])
+        offset = end
+    parts.append(xml.data[offset:owner.end])
+    return b"".join(parts)
+
+
 def ancestor(node, name):
     while node and node.name != name:
         node = node.parent
@@ -656,13 +694,43 @@ class Review:
                     for start,end in sorted(pieces,reverse=True):
                         data=data[:start-p.start]+data[end-p.start:]
                     return data
+                targets=[]
                 for index,(a,b) in enumerate(zip(old_paras,new_paras)):
                     if old[a.start:a.end]==new[b.start:b.end]:
                         continue
+                    replacements.append((a.start,a.end,new[b.start:b.end]))
                     if skeleton(old_xml,a)==skeleton(new_xml,b):
-                        replacements.append((a.start,a.end,new[b.start:b.end]))
                         continue
-                    actual = source_values[index]
+                    before_cells,after_cells=direct_cell_paragraphs(a),direct_cell_paragraphs(b)
+                    if not before_cells and not after_cells:
+                        targets.append((index,None,source_paras[index],a,b))
+                        continue
+                    if (before_cells.keys()!=after_cells.keys()
+                            or table_shell(old_xml,a,before_cells)!=table_shell(new_xml,b,after_cells)):
+                        raise ValueError("The editor changed a table position or surrounding table properties")
+                    owner=source_paras[index]
+                    source_cells=direct_cell_paragraphs(owner)
+                    for key,(previous_cell,_,_) in before_cells.items():
+                        current_cell=after_cells[key][0]
+                        if skeleton(old_xml,previous_cell)==skeleton(new_xml,current_cell):
+                            continue
+                        match=source_cells.get(key)
+                        if not match:
+                            raise ValueError("Missing original table cell")
+                        para,c,table=match
+                        previous_key=(*key[:3],key[3]-1)
+                        previous_in_cell=source_cells.get(previous_key)
+                        if (previous_in_cell and original.boundary_owners.get(previous_in_cell[0])):
+                            raise ValueError("A pending paragraph boundary precedes the edited cell paragraph")
+                        if (c.attrs.get('protect') not in (None,'0','false') or owner in linked
+                                or any(k.endswith('TcId') for k in (*owner.attrs,*table.parent.attrs))
+                                or original.boundary_owners.get(owner) or owner.attrs.get("merged") in ("1","true")
+                                or any(left < table.end and right > table.start for _,left,right in original.in_paragraph.get(owner,()))
+                                or any(ancestor(n,PARA+'p') is owner for tc in original.incomplete for n in original.markers[tc])):
+                            raise ValueError("A protected or tracked table anchor contains the edited cell")
+                        targets.append((index,key,para,previous_cell,current_cell))
+                for index,cell,orig,a,b in targets:
+                    actual = text_nodes(original.xml,orig) if cell else source_values[index]
                     prev, curr = text_nodes(old_xml,a), text_nodes(new_xml,b)
                     if not actual or not prev or not curr or len(prev) != len(curr):
                         raise ValueError("The source paragraph or editor operation is not plain formatted text")
@@ -671,13 +739,13 @@ class Review:
                     if [value for _,value in actual] != old_runs or old_runs == new_runs:
                         raise ValueError("The source and projected text run boundaries must match")
                     old_text, new_text = ''.join(old_runs), ''.join(new_runs)
-                    if frequencies[old_text] != 1 or old_text == new_text:
+                    if (not cell and frequencies[old_text] != 1) or old_text == new_text:
                         raise ValueError("The source paragraph text must be unique and changed")
-                    orig = source_paras[index]
                     if original.in_paragraph.get(orig):
                         raise ValueError("A pending revision overlaps the edited paragraph")
                     # Reject multi-paragraph fields and unmatched revision boundaries.
-                    if (orig in linked or (index and original.boundary_owners.get(source_paras[index-1]))):
+                    if (orig in linked or original.boundary_owners.get(orig)
+                            or (index and original.boundary_owners.get(source_paras[index-1]))):
                         raise ValueError("A pending control or paragraph boundary spans the edited paragraph")
                     # Each source run owns its formatting. Keep other runs, XML entities,
                     # source metadata and independent revision ranges byte-for-byte.
@@ -705,10 +773,9 @@ class Review:
                     if skeleton(old_xml,a,prev)!=skeleton(new_xml,b,curr):
                         raise ValueError("The editor also changed formatting or paragraph controls")
                     source_edits.extend((n.start,n.end,b'') for n in orig.children if n.name==PARA+'linesegarray')
-                    replacements.append((a.start,a.end,new[b.start:b.end]))
                     styles = [node.parent.attrs.get('charPrIDRef') for node,_ in prev]
                     changes.append((int(re.fullmatch(r'Contents/section(\d+)\.xml',part_name)[1]),index,
-                                    old_text,new_text,tuple(zip(styles,old_runs,new_runs))))
+                                    old_text,new_text,tuple(zip(styles,old_runs,new_runs)),cell))
                 if old_xml.patch(replacements)!=new:
                     raise ValueError("The editor changed section metadata outside the verified paragraphs")
                 edits[part_name] = source_edits
@@ -1326,6 +1393,8 @@ def editable_binary_cell(view, body, paragraph, cell):
     if len(matches) != 1:
         raise ValueError("No unique cell at the requested HWP5 table position")
     header, bp = matches[0]
+    if int.from_bytes(header[6:8],"little") & 2:
+        raise ValueError("Cannot edit a protected HWP5 table cell")
     vp = cell_headers(view).get(header)
     if vp is None or cell_headers(body).get(header) != bp:
         raise ValueError("No unique matching single-paragraph cell in both HWP5 streams")
@@ -1348,10 +1417,16 @@ def preserve_binary_text(data,flags,section_count,stream,decode,frames,records,c
     view, body = [frames(decode(before[name])) for name in names]
     anchors = body_review_anchors(view,body,records)
     view_edits, body_edits = {}, {}
-    for section,paragraph,old,new,runs in changes:
+    for section,paragraph,old,new,runs,cell in changes:
         if section != 0 or not old or len(new.encode("utf-16-le"))>128*1024 or any(ord(c)<32 for c in new):
             raise ValueError("The binary editing target needs plain body text")
-        vp,bp,src,final = editable_binary_body(view,body,anchors,paragraph,len(runs))
+        if cell:
+            address=dict(zip(("table","row","column","paragraph"),cell))
+            vp,bp,src,final=editable_binary_cell(view,body,paragraph,address)
+            if len(src[68][1]) != len(runs) * 8:
+                raise ValueError("Projected cell run count differs from native styles")
+        else:
+            vp,bp,src,final = editable_binary_body(view,body,anchors,paragraph,len(runs))
         if src[67][1] != (old+"\r").encode("utf-16-le"):
             raise ValueError("The original binary paragraph does not match the editor projection")
         shapes = None
@@ -1650,7 +1725,7 @@ def schema(name, description, props, required):
 
 TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
-    schema("hwp_preserve_revision_text_edits", "Apply ordinary text edits to untracked body paragraphs while preserving original HWPX or eligible HWP5 revisions and explicit character-style runs. Binary edits match the original BodyText and ViewText paragraphs with their neighbors. Supply the same editor's complete before and after HWPX projections.",
+    schema("hwp_preserve_revision_text_edits", "Apply ordinary text edits to untracked body or table cell paragraphs while preserving HWPX or eligible HWP5 revisions and character styles. Binary edits verify both BodyText and ViewText using neighboring body paragraphs or a unique matching single-paragraph cell. Supply the same editor's complete before and after HWPX projections.",
            {"path":TEXT,"before":TEXT,"after":TEXT,"expectedSha256":TEXT,"output":TEXT},
            ["path","before","after","expectedSha256","output"]),
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",

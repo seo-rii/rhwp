@@ -180,6 +180,29 @@ class Revisions(unittest.TestCase):
                 model.track_replacement(0, 0, '가나', '다', '서리', model.sha, self.root / 'blocked.hwpx')
             self.assertFalse((self.root / 'blocked.hwpx').exists())
 
+    def test_preserve_cell_edit_without_touching_pending_revisions_or_duplicate_text(self):
+        tracked=body(span('insert',1,'변경'))
+        def table(text, second='반복',protect='0'):
+            def cell(value,col,prot):
+                return (f'<hp:tc protect="{prot}"><hp:subList>'+body(value)+
+                        f'</hp:subList><hp:cellAddr rowAddr="0" colAddr="{col}"/></hp:tc>')
+            return '<hp:p><hp:run><hp:tbl><hp:tr>'+cell(text,0,protect)+cell(second,1,'0')+'</hp:tr></hp:tbl></hp:run></hp:p>'
+        source=package(tracked+table('반복'),[R1])
+        before=package(body('변경')+table('반복'),[])
+        after=package(body('변경')+table('새 &amp; 작업'),[])
+        model=Review(source)
+        out=self.root/'cell.hwpx'
+        info=model.preserve_edits(before,after,model.sha,out)
+        self.assertEqual((info['count'],info['remaining']),(1,1))
+        self.assertEqual(entry(out.read_bytes(),SECTION),entry(package(tracked+table('새 &amp; 작업'),[R1]),SECTION))
+        self.assertEqual(entry(out.read_bytes(),HEADER),entry(source,HEADER))
+        for data,changed in [(package(tracked+table('반복',protect='1'),[R1]),after),
+                             (source,package(body('변경')+table('새',protect='1'),[]))]:
+            model=Review(data)
+            with self.assertRaises(ValueError):
+                model.preserve_edits(before,changed,model.sha,self.root/'blocked.hwpx')
+            self.assertFalse((self.root/'blocked.hwpx').exists())
+
     def test_track_cell_targets_the_anchor_and_inner_paragraph(self):
         table = ('<hp:tbl><hp:tr><hp:tc protect="0"><hp:subList>' + body('반복') + body('반복') +
                  '</hp:subList><hp:cellAddr rowAddr="0" colAddr="0"/></hp:tc>' +
@@ -676,6 +699,35 @@ class Revisions(unittest.TestCase):
         args["output"] = str(self.root/"unmatched.hwp")
         self.assertTrue(reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})["isError"])
         self.assertFalse(Path(args["output"]).exists())
+
+    @unittest.skipUnless(os.environ.get("RHWP_BIN"), "The binary projection needs the native CLI")
+    def test_preserve_binary_cell_edit_only_patches_native_text_records(self):
+        source=REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        before,after,out=[self.root/name for name in ("before.hwpx","after.hwpx","result.hwp")]
+        subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],capture_output=True,check=True)
+        with zipfile.ZipFile(before) as src, zipfile.ZipFile(after,"w") as dst:
+            for item in src.infolist():
+                data=src.read(item)
+                if item.filename==SECTION:
+                    old,new=[f"<hp:t>{v}</hp:t>".encode() for v in ("경제학","통계학")]
+                    self.assertEqual(data.count(old),1)
+                    data=data.replace(old,new)
+                dst.writestr(item,data)
+        response=reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":{
+            "path":str(source),"before":str(before),"after":str(after),"output":str(out),
+            "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}}})
+        self.assertFalse(response.get("isError"),response)
+        self.assertEqual(json.loads(response["content"][0]["text"])["remaining"],229)
+        original,edited=compound_streams(source),compound_streams(out)
+        for name in original:
+            if name not in ("BodyText/Section0","ViewText/Section0"):
+                self.assertEqual(original[name],edited[name])
+                continue
+            old=list(hwp_records(zlib.decompress(original[name],-15)))
+            new=list(hwp_records(zlib.decompress(edited[name],-15)))
+            self.assertEqual(len(old),len(new))
+            self.assertEqual([(a,b) for a,b in zip(old,new) if a!=b],
+                [((67,3,"경제학\r".encode("utf-16-le")),(67,3,"통계학\r".encode("utf-16-le")))])
 
     def make_two_style_source(self, origin, source):
         # Place the fixture's existing end style on the second half of this title.
