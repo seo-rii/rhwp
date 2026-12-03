@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Native HWPX bookmark CROSSREF and DATE fields with verified display caches."""
+"""Native HWPX fields and explicitly refreshed, bookmark-backed named sequences."""
+from collections import Counter
 import datetime
 import html
 import io
@@ -10,6 +11,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import unicodedata
 from xml.parsers import expat
 import zipfile
 import zlib
@@ -20,14 +22,18 @@ from hwpx_toc_mcp import text_content
 HP = PARA[:-1]
 FILE = {"type": "string", "minLength": 1}
 INDEX = {"type": "integer", "minimum": 0}
+SEQUENCE_PARAM = "rhwp.Sequence.v1"
+SEQUENCE_BOOKMARK = re.compile(r"RHWP_SEQ_[0-9a-f]{24}")
 TOOL = schema(
     "hwp_document_fields",
-    "Insert or refresh native HWPX DATE and bookmark CROSSREF fields. Dates use the Korean long date format. Bookmark text needs a block bookmark; page references also accept point bookmarks. Set action=refresh to update all supported fields of the optional kind.",
+    "Insert or refresh HWPX DATE, bookmark CROSSREF and named sequences. A sequence wraps an Arabic number in a regular block bookmark. Set kind=sequence and sequenceName when inserting. Refresh after reordering body paragraphs; each name counts independently in document order. Dates use the Korean long date format. Bookmark text needs a block bookmark; page references also accept point bookmarks.",
     {
         "path": FILE,
         "output": FILE,
         "action": {"type": "string", "enum": ["insert", "refresh"]},
-        "kind": {"type": "string", "enum": ["date", "ref"]},
+        "kind": {"type": "string", "enum": ["date", "ref", "sequence"]},
+        "sequenceName": {"type": "string", "minLength": 1, "maxLength": 64,
+                         "description": "Case-sensitive name. Required on sequence insertion; optionally select one series on sequence refresh."},
         "bookmark": {"type": "string", "minLength": 1, "maxLength": 128},
         "display": {"type": "string", "enum": ["text", "page"]},
         "asOf": {
@@ -61,6 +67,9 @@ class Package:
         self.bookmarks = {}
         self.fields = []
         self.ids = set()
+        self.bookmark_names = Counter()
+        self.sequences = {}
+        self.invalid_sequences = set()
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             listing = z.infolist()
             if (
@@ -90,6 +99,14 @@ class Package:
                 self.sections.append((path, xml, paragraphs))
                 end_ids = {}
                 begins = []
+                ids = Counter()
+                body_begins = set()
+                for n in xml.elements:
+                    if n.name == PARA + "fieldBegin":
+                        ids[n.attrs.get("id")] += 1
+                        self.ids.add(n.attrs.get("id"))
+                    if n.name == PARA + "bookmark" or (n.name == PARA + "fieldBegin" and n.attrs.get("type") == "BOOKMARK"):
+                        self.bookmark_names[n.attrs.get("name")] += 1
                 for p, paragraph in enumerate(paragraphs):
                     for run in paragraph.children:
                         if run.name != PARA + "run":
@@ -102,7 +119,7 @@ class Package:
                                     end_ids.setdefault(n.attrs.get("beginIDRef"), []).append((p, n))
                                 elif n.name == PARA + "fieldBegin":
                                     begins.append((p, n))
-                                    self.ids.add(n.attrs.get("id"))
+                                    body_begins.add(n.start)
                                 elif n.name == PARA + "bookmark":
                                     self.bookmarks.setdefault(n.attrs.get("name"), []).append(
                                         (s, p, n, None)
@@ -115,6 +132,20 @@ class Package:
                             (s, p, begin, pair)
                         )
                     self.fields.append((s, p, begin, pair))
+                for n in xml.elements:
+                    if (n.name != PARA + "fieldBegin" or n.attrs.get("type") != "BOOKMARK"
+                            or not SEQUENCE_BOOKMARK.fullmatch(n.attrs.get("name", ""))):
+                        continue
+                    values = [text_content(xml, v) for g in n.children if g.name == PARA + "parameters"
+                              for v in g.children if v.name == PARA + "stringParam" and v.attrs.get("name") == SEQUENCE_PARAM]
+                    if not values:
+                        continue
+                    series = [sequence_name(value) for value in values]
+                    if len(series) != 1 or ids[n.attrs.get("id")] != 1 or n.start not in body_begins:
+                        self.invalid_sequences.update(series)
+                    self.sequences[(s, n.start)] = (n.attrs["name"], series[0])
+        self.invalid_sequences.update(series for name, series in self.sequences.values()
+                                      if self.bookmark_names[name] != 1)
 
     def write(self, patches):
         updates = {}
@@ -172,7 +203,21 @@ def parameters(xml, begin):
     }
 
 
-def wrap_field(kind, identifier, bookmark, display):
+def sequence_name(name):
+    if (not isinstance(name, str) or not 1 <= len(name) <= 64 or name != name.strip()
+            or any(unicodedata.category(c).startswith("C") for c in name)):
+        raise ValueError("Choose a sequence name of 1–64 printable characters with no outer whitespace.")
+    return unicodedata.normalize("NFC", name)
+
+
+def wrap_field(kind, identifier, bookmark, display, series=None):
+    if kind == "sequence":
+        return (
+            f'<hp:ctrl xmlns:hp="{HP}"><hp:fieldBegin id="{identifier}" type="BOOKMARK" name="{bookmark}" editable="0" dirty="1">'
+            f'<hp:parameters cnt="2" name=""><hp:integerParam name="Prop">2</hp:integerParam>'
+            f'<hp:stringParam name="{SEQUENCE_PARAM}">{html.escape(series)}</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl>'
+            f'<hp:t xmlns:hp="{HP}">0</hp:t><hp:ctrl xmlns:hp="{HP}"><hp:fieldEnd beginIDRef="{identifier}"/></hp:ctrl>'
+        ).encode()
     if kind == "date":
         field_type, magic = "DATE", 627340389
         params = [
@@ -222,6 +267,9 @@ def insert(package, args):
     kind = args.get("kind")
     bookmark = args.get("bookmark")
     display = args.get("display", "text")
+    series = None
+    if "sequenceName" in args and kind != "sequence":
+        raise ValueError("Only a sequence takes sequenceName.")
     if kind == "ref":
         if (
             not isinstance(bookmark, str)
@@ -231,12 +279,17 @@ def insert(package, args):
         ):
             raise ValueError("Choose a named bookmark and text or page display.")
         package.target(bookmark, display)
+    elif kind == "sequence" and not set(args) & {"bookmark", "display", "asOf"}:
+        series = sequence_name(args.get("sequenceName"))
+        bookmark = "RHWP_SEQ_" + secrets.token_hex(12)
+        while bookmark in package.bookmark_names:
+            bookmark = "RHWP_SEQ_" + secrets.token_hex(12)
     elif kind != "date" or "bookmark" in args or "display" in args:
-        raise ValueError("Choose date or ref. Only a ref takes a bookmark and display.")
+        raise ValueError("Choose date, ref or sequence and its corresponding options.")
     identifier = secrets.randbelow(2**31 - 1) + 1
     while str(identifier) in package.ids:
         identifier = secrets.randbelow(2**31 - 1) + 1
-    field = wrap_field(kind, identifier, bookmark, display)
+    field = wrap_field(kind, identifier, bookmark, display, series)
     runs = [n for n in paragraph.children if n.name == PARA + "run"]
     offset = args.get("offset")
     if offset is None:
@@ -312,17 +365,30 @@ def refresh(package, args, path, work, identifier, day):
     targets = []
     positions = set()
     skipped = 0
+    counters = Counter()
+    selected = sequence_name(args["sequenceName"]) if "sequenceName" in args else None
+    if args.get("kind", "sequence") == "sequence" and (
+        selected in package.invalid_sequences or (selected is None and package.invalid_sequences)
+    ):
+        raise ValueError("A sequence has a duplicate bookmark name, ambiguous IDs, or an anchor outside the main body. Restore unique body bookmarks before updating.")
     for s, p, begin, pair in package.fields:
+        marker = package.sequences.get((s, begin.start))
         kind = {"CROSSREF": "ref", "DATE": "date"}.get(begin.attrs.get("type"))
+        if marker:
+            kind = "sequence"
         if (
             not kind
-            or (identifier is not None and begin.attrs.get("id") != str(identifier))
+            or (identifier is not None and not marker and begin.attrs.get("id") != str(identifier))
             or args.get("kind", kind) != kind
+            or (marker and selected is not None and selected != marker[1])
         ):
             continue
         xml = package.sections[s][1]
         props = parameters(xml, begin)
-        if kind == "date" and props.get("DateFormat") == "YYYY년 M월 D일":
+        if marker:
+            counters[marker[1]] += 1
+            value = str(counters[marker[1]])
+        elif kind == "date" and props.get("DateFormat") == "YYYY년 M월 D일":
             value = f"{day.year}년 {day.month}월 {day.day}일"
         elif (
             kind == "ref"
@@ -355,11 +421,13 @@ def refresh(package, args, path, work, identifier, day):
             or any(n.name != PARA + "t" or n.children for n in nodes)
         ):
             raise ValueError("A field cache contains nested content or controls.")
-        targets.append((s, begin, nodes, value))
+        if marker and not re.fullmatch(r"[0-9]+", "".join(text_content(xml, n) for n in nodes)):
+            raise ValueError("A sequence bookmark contains edited text. Restore its numeric range before refreshing.")
+        targets.append((s, begin, nodes, value, bool(marker)))
     pages = page_numbers(path, positions, work)
     patches = {}
     changed = set()
-    for s, begin, nodes, value in targets:
+    for s, begin, nodes, value, sequence in targets:
         xml = package.sections[s][1]
         expected = pages[value] if isinstance(value, tuple) else value
         if "".join(text_content(xml, n) for n in nodes) == expected:
@@ -371,7 +439,12 @@ def refresh(package, args, path, work, identifier, day):
             at = begin.parent.end
             changes.append((at, at, f'<hp:t xmlns:hp="{HP}">'.encode() + value + b"</hp:t>"))
         for i, node in enumerate(nodes):
-            content = value if i == 0 else b""
+            if sequence:
+                # Retain the character formatting of each existing digit run.
+                size = len(text_content(xml, node)) if i < len(nodes) - 1 else len(value)
+                content, value = value[:size], value[size:]
+            else:
+                content = value if i == 0 else b""
             if node.empty:
                 if content:
                     tag = xml.data[node.start + 1 : node.body - 2].split(maxsplit=1)[0]
@@ -398,7 +471,9 @@ def edit(data, args, work):
     elif (
         args["action"] != "refresh"
         or set(args) & {"bookmark", "display", "section", "paragraph", "offset"}
-        or args.get("kind", "ref") not in ("ref", "date")
+        or args.get("kind", "ref") not in ("ref", "date", "sequence")
+        or ("sequenceName" in args and args.get("kind") != "sequence")
+        or ("asOf" in args and args.get("kind") == "sequence")
     ):
         raise ValueError("Invalid refresh arguments.")
     candidate = work / "candidate.hwpx"
@@ -411,7 +486,7 @@ def edit(data, args, work):
         )
         refreshed.update(changed)
         if result == current:
-            if identifier is not None and total != 1:
+            if identifier is not None and (total < 1 or (args.get("kind") != "sequence" and total != 1)):
                 raise ValueError("Could not verify the inserted field.")
             return candidate, {
                 "changedCount": int(data != result),
@@ -430,7 +505,7 @@ def reply(request):
         from hwpx_revision_mcp import reply as shared
 
         result = shared(request)
-        result["serverInfo"] = {"name": "rhwp-fields", "version": "1.0.0"}
+        result["serverInfo"] = {"name": "rhwp-fields", "version": "1.1.0"}
         return result
     if method == "tools/list":
         return {"tools": [TOOL]}

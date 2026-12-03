@@ -11,7 +11,8 @@ bundle with `python3 scripts/build_hwpx_watermark_mcp.py --tool fields`.
 | Insert a DATE | `action: "insert", kind: "date"`. The Korean date format is `YYYY년 M월 D일`. |
 | Reference bookmarked text | `action: "insert", kind: "ref", bookmark: "매출", display: "text"`. Select a single-paragraph block bookmark. |
 | Reference a bookmarked page | Use `display: "page"` for a point or block bookmark whose anchor paragraph is on one page. |
-| Refresh supported fields | `action: "refresh"`. Optional `kind` restricts the update to dates or references. |
+| Insert a named number | `action: "insert", kind: "sequence", sequenceName: "사례"`. Each series starts at 1 and follows body order across sections. Inserting earlier also updates later numbers in the same series. |
+| Refresh supported fields | `action: "refresh"`. Optional `kind` restricts the update to dates, references, or sequences. Use `kind: "sequence", sequenceName: "사례"` to refresh only that series. |
 
 For insertion, zero-based `section` and `paragraph` select a body paragraph.
 The field is appended by default. `offset` selects a Unicode character boundary
@@ -25,7 +26,19 @@ The bookmark PAGE wire matches `samples/issue6284/child_policy_top_caption_chart
 For bookmark body text the Hancom cross-reference content code is 1 with
 `OBJECT_TYPE_NUMBER`. See the [HwpForge reference type documentation](https://docs.rs/hwpforge-foundation/0.16.11/hwpforge_foundation/enums/enum.RefContentType.html).
 
-The HWPX field type enumeration has no arbitrary named SEQ field. The native
-renderer displays picture/table/equation numbering according to caption context.
-Standalone document-order sequences and HWP5 source editing are outside this
-tool's supported operations.
+### Named sequences
+
+The companion writes the visible digits inside a standard HWPX block bookmark
+with a unique generated name. Its `rhwp.Sequence.v1` string parameter carries
+the case-sensitive series name. A normal bookmark can have the same name as
+the series. Insert labels such as “그림 ” as ordinary formatted text, then
+append a number with `sequenceName: "그림"`. Other readers can display and
+print the stored numbers. After moving or deleting paragraphs, explicitly
+refresh with this tool to renumber them. This representation does not require
+a Word SEQ field or another application's calculation engine.
+
+Sequence numbers belong in the main body. A refresh stops atomically when
+managed bookmarks have ambiguous names or IDs, their ranges span paragraphs,
+or their displayed digits contain user text or other objects. Renaming a
+generated bookmark detaches its number from automatic processing by this tool.
+The companion currently edits HWPX source files.
