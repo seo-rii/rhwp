@@ -2,7 +2,7 @@
 
 use skia_safe::{surfaces, Image, ImageInfo};
 
-use super::prepared_page::clear_color;
+use super::prepared_page::{clear_color, read_region};
 use super::{SkiaLayerRenderer, SkiaRegionPlan};
 use crate::error::HwpError;
 use crate::paint::PageLayerTree;
@@ -215,6 +215,30 @@ impl SkiaLayerRenderer {
             || true,
         )?
         .ok_or_else(|| HwpError::RenderError("uninterrupted tiled render stopped".into()))
+    }
+
+    /// Draw a transient editing patch at the requested display scale. A single
+    /// guarded raster covers the on-page part of the request. It is discarded
+    /// after readback. As with fixed tiles, translation can affect antialiasing.
+    pub(crate) fn render_patch_pixels(
+        &self,
+        tree: &PageLayerTree,
+        region: RasterRegion,
+        options: RasterRenderOptions,
+    ) -> LayerRenderResult<RasterRegionPixels> {
+        let plan = SkiaRegionPlan::for_patch(tree.page_width, tree.page_height, region, options)?;
+        let Some((left, top, right, bottom)) = plan.patch_bounds() else {
+            return read_region(None, plan, options);
+        };
+        let bounds = SkiaTileBounds {
+            origin: (left, top),
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let patch = self.prepare_tile(tree, bounds, options)?;
+        read_region(Some((&patch.image, (left, top))), plan, options)
     }
 
     /// Poll only between complete native tile operations. Returning false drops

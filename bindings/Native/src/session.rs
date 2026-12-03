@@ -425,6 +425,14 @@ enum Request {
         height: f64,
         scale: f64,
     },
+    RenderPatch {
+        page: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        scale: f64,
+    },
     RenderTiledRegion {
         page: u32,
         x: f64,
@@ -1211,6 +1219,9 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["pasteTextRange"] = true.into();
         capabilities["pasteCellParagraphRange"] = true.into();
         capabilities["deleteBodyParagraph"] = true.into();
+        capabilities["renderPatch"] = cfg!(feature = "native-skia").into();
+        capabilities["maxPatchDimension"] = rhwp_core::native_host::MAX_PATCH_DIMENSION.into();
+        capabilities["maxPatchPixels"] = rhwp_core::native_host::MAX_PATCH_PIXELS.into();
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
         capabilities["tableEdgeResize"] = true.into();
@@ -1517,9 +1528,14 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let frame = session.render_page(page, scale)?;
                     frame_result(&mut host, frame)
                 }
-                Request::RenderRegion { page, x, y, width, height, scale } => {
-                    let frame = session.render_region(page,
-                        rhwp_core::renderer::raster_pixels::RasterRegion { x, y, width, height }, scale)?;
+                Request::RenderRegion { page, x, y, width, height, scale }
+                | Request::RenderPatch { page, x, y, width, height, scale } => {
+                    let region = rhwp_core::renderer::raster_pixels::RasterRegion { x, y, width, height };
+                    let frame = if matches!(request, Request::RenderPatch { .. }) {
+                        session.render_patch(page, region, scale)?
+                    } else {
+                        session.render_region(page, region, scale)?
+                    };
                     frame_result(&mut host, frame)
                 }
                 Request::RenderTiledRegion { page, x, y, width, height, scale } => {
