@@ -1,4 +1,5 @@
 """Run with python3 -m unittest discover -s scripts -p test_hwpx_revision_mcp.py."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import unittest
 import zipfile
 from xml.etree import ElementTree as ET
 
-from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory
+from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory, hwp_records, reply
 
 HEADER = "Contents/header.xml"
 SECTION = "Contents/section0.xml"
@@ -70,6 +71,50 @@ class Revisions(unittest.TestCase):
                 if name not in {HEADER, SECTION}:
                     self.assertEqual(z.read(name), entry(content, name))
         return content
+
+    def test_track_text_roundtrip_preserves_independent_changes_and_source_entities(self):
+        source = package(body("원문 &#x26; 😀" + self.independent), [R2])
+        model = Review(source)
+        output = self.root / "proposal.hwpx"
+        result = model.track_replacement(0, 0, "원문 & 😀", "원문 → ✨", 'A & "B"', model.sha, output)
+        self.assertEqual((result["deleteId"], result["insertId"], result["remaining"]), ("3", "4", 3))
+        proposal = output.read_bytes()
+        listing = Review(proposal).list(0)["revisions"]
+        self.assertEqual([(r["kind"], r["preview"]) for r in listing[1:]], [("Delete", "& 😀"), ("Insert", "→ ✨")])
+        self.assertEqual(listing[1]["author"], 'A & "B"')
+        self.assertEqual(entry(proposal, "BinData/image.png"), entry(source, "BinData/image.png"))
+        for d1, d2, text in [("accept", "accept", "원문 → ✨"), ("reject", "reject", "원문 &#x26; 😀")]:
+            intermediate = self.decide(proposal, "3", d1)
+            final = self.decide(intermediate, "4", d2)
+            self.assertIn((text + self.independent).encode(), entry(final, SECTION))
+            self.assertEqual(Review(final).list(0)["total"], 1)
+
+    def test_track_clean_anchor_insert_delete_and_refusals(self):
+        source = package(body("왼쪽 &amp; 오른쪽"), [])
+        # Hancom blank documents commonly omit both optional metadata collections.
+        src = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(source)) as old, zipfile.ZipFile(src, "w") as out:
+            for name in old.namelist():
+                data = old.read(name)
+                if name == HEADER:
+                    start = data.index(b"<hh:trackChanges ")
+                    end = data.index(b"</hh:trackChangeAuthors>") + len(b"</hh:trackChangeAuthors>")
+                    data = data[:start] + data[end:]
+                out.writestr(name, data)
+        source = src.getvalue()
+        for original, replacement, expected in [("왼쪽", "왼쪽 추가", (None, "1")), ("오른쪽", "", ("1", None))]:
+            model = Review(source)
+            path = self.root / (original + ".hwpx")
+            res = model.track_replacement(0, 0, original, replacement, "서리", model.sha, path)
+            self.assertEqual((res["deleteId"], res["insertId"]), expected)
+            self.assertTrue(Review(path.read_bytes()).list(0)["revisions"][0]["canReject"])
+        for data, text, error in [(self.source, "새", "overlaps"), (package(body("반복 반복"), []), "반복", "more than once")]:
+            model = Review(data)
+            with self.assertRaisesRegex(ValueError, error):
+                model.track_replacement(0, 0, text, "대상", "서리", model.sha, self.root / "failed.hwpx")
+            with self.assertRaisesRegex(ValueError, "Source changed"):
+                model.track_replacement(0, 0, text, "대상", "서리", "old", self.root / "failed.hwpx")
+        self.assertFalse((self.root / "failed.hwpx").exists())
 
     def test_each_decision_keeps_the_other_revision_and_mixed_text_exact(self):
         for tc, decision, expected in [
@@ -153,6 +198,58 @@ class Revisions(unittest.TestCase):
         self.assertFalse(item["canAccept"] or item["canReject"])
         self.assertEqual(binary.read_bytes(), origin)
 
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_hwp5_accepts_only_neutral_last_insert_and_preserves_other_streams(self):
+        binary = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
+        original = binary.read_bytes()
+        baseline = binary_inventory(original, 220)
+        self.assertTrue(baseline["revisions"][-1]["canAccept"])
+        self.assertFalse(any(r["canReject"] for r in baseline["revisions"]))
+        out = self.root / "resolved.hwp"
+        args = {"path": str(binary), "id": "229", "decision": "accept", "expectedSha256": baseline["sha256"], "output": str(out)}
+
+        def run(**overrides):
+            return reply({"method": "tools/call", "params": {"name": "hwp_decide_revision", "arguments": args | overrides}})
+
+        for bad in [{"id": "228"}, {"decision": "reject"}, {"expectedSha256": "stale"},
+                    {"output": str(self.root / "wrong.hwpx")}]:
+            self.assertTrue(run(**bad)["isError"])
+        self.assertFalse(out.exists())
+        res = json.loads(run()["content"][0]["text"])
+        self.assertEqual((res["id"], res["remaining"]), ("229", 228))
+        self.assertEqual(res["sha256"], hashlib.sha256(out.read_bytes()).hexdigest())
+        self.assertTrue(run()["isError"])
+        self.assertEqual(binary.read_bytes(), original)
+        executable = shutil.which("7zz") or shutil.which("7z")
+
+        def streams(path):
+            listing = subprocess.check_output([executable, "l", "-ba", "-slt", "-tCompound", "--", str(path)], text=True)
+            names = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")]
+            return {n: subprocess.check_output([executable, "x", "-so", "-tCompound", "--", str(path), n])
+                    for n in names if "/" in n or n not in {"BinData", "BodyText", "ViewText", "Scripts", "DocOptions"}}
+
+        before, after = streams(binary), streams(out)
+        self.assertEqual(set(before), set(after))
+        self.assertEqual({n for n in before if before[n] != after[n]}, {"DocInfo", "ViewText/Section0"})
+        for offset in range(0, 228, 20):
+            old = binary_inventory(original, offset)["revisions"]
+            new = binary_inventory(out.read_bytes(), offset)["revisions"]
+            self.assertEqual([r for r in old if r["id"] != "229"], new)
+        # In DocInfo only the final metadata record and the corresponding count may change.
+        import zlib
+        pairs = [[(t, lvl, r) for t, lvl, r in hwp_records(zlib.decompress(x["DocInfo"], -15))] for x in (before, after)]
+        old, new = pairs
+        last = max(i for i, (t, _, _) in enumerate(old) if t == 96)
+        old.pop(last)
+        idx = next(i for i, (t, _, _) in enumerate(old) if t == 17)
+        tag, lvl, data = old[idx]
+        old[idx] = (tag, lvl, data[:64] + (228).to_bytes(4, "little") + data[68:])
+        self.assertEqual(old, new)
+        # All UTF-16 original text remains, including hidden independent revisions.
+        for tag in (67, 68, 69):
+            self.assertEqual(*[[r for t, _, r in hwp_records(zlib.decompress(x["ViewText/Section0"], -15)) if t == tag]
+                               for x in (before, after)])
+
     def test_stdio_and_real_hancom_source(self):
         commands = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
                     {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"},
@@ -161,7 +258,7 @@ class Revisions(unittest.TestCase):
                                  input="".join(json.dumps(c) + "\n" for c in commands), text=True, capture_output=True, check=True)
         init, tools, result = (json.loads(line) for line in process.stdout.splitlines())
         self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(len(tools["result"]["tools"]), 2)
+        self.assertEqual(len(tools["result"]["tools"]), 3)
         inventory = json.loads(result["result"]["content"][0]["text"])
         self.assertEqual((inventory["total"], inventory["nextOffset"]), (229, 20))
         self.assertEqual(inventory["revisions"][0]["preview"], "제도")
