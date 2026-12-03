@@ -2,20 +2,31 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
+import struct
+import zlib
 import sys
 import tempfile
 import unittest
 import zipfile
 from xml.etree import ElementTree as ET
 
-from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory, hwp_records, reply
+from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory, hwp_records, patch_regular_streams, reply
 
 HEADER = "Contents/header.xml"
 SECTION = "Contents/section0.xml"
 REAL = Path(__file__).resolve().parents[1] / "tests/fixtures/issue5169_tracked_visibility/issue5169_viewtext_changetracking.hwpx"
+
+
+def compound_streams(path):
+    executable = shutil.which("7zz") or shutil.which("7z")
+    listing = subprocess.check_output([executable, "l", "-ba", "-slt", "-tCompound", "--", str(path)], text=True)
+    names = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")]
+    return {n: subprocess.check_output([executable, "x", "-so", "-tCompound", "--", str(path), n])
+            for n in names if "/" in n or n not in {"BinData", "BodyText", "ViewText", "Scripts", "DocOptions"}}
 
 
 def package(section, records):
@@ -204,14 +215,14 @@ class Revisions(unittest.TestCase):
         original = binary.read_bytes()
         baseline = binary_inventory(original, 220)
         self.assertTrue(baseline["revisions"][-1]["canAccept"])
-        self.assertFalse(any(r["canReject"] for r in baseline["revisions"]))
+        self.assertEqual([r["id"] for r in baseline["revisions"] if r["canReject"]], ["229"])
         out = self.root / "resolved.hwp"
         args = {"path": str(binary), "id": "229", "decision": "accept", "expectedSha256": baseline["sha256"], "output": str(out)}
 
         def run(**overrides):
             return reply({"method": "tools/call", "params": {"name": "hwp_decide_revision", "arguments": args | overrides}})
 
-        for bad in [{"id": "228"}, {"decision": "reject"}, {"expectedSha256": "stale"},
+        for bad in [{"id": "228"}, {"decision": "invalid"}, {"expectedSha256": "stale"},
                     {"output": str(self.root / "wrong.hwpx")}]:
             self.assertTrue(run(**bad)["isError"])
         self.assertFalse(out.exists())
@@ -220,15 +231,7 @@ class Revisions(unittest.TestCase):
         self.assertEqual(res["sha256"], hashlib.sha256(out.read_bytes()).hexdigest())
         self.assertTrue(run()["isError"])
         self.assertEqual(binary.read_bytes(), original)
-        executable = shutil.which("7zz") or shutil.which("7z")
-
-        def streams(path):
-            listing = subprocess.check_output([executable, "l", "-ba", "-slt", "-tCompound", "--", str(path)], text=True)
-            names = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")]
-            return {n: subprocess.check_output([executable, "x", "-so", "-tCompound", "--", str(path), n])
-                    for n in names if "/" in n or n not in {"BinData", "BodyText", "ViewText", "Scripts", "DocOptions"}}
-
-        before, after = streams(binary), streams(out)
+        before, after = compound_streams(binary), compound_streams(out)
         self.assertEqual(set(before), set(after))
         self.assertEqual({n for n in before if before[n] != after[n]}, {"DocInfo", "ViewText/Section0"})
         for offset in range(0, 228, 20):
@@ -236,7 +239,6 @@ class Revisions(unittest.TestCase):
             new = binary_inventory(out.read_bytes(), offset)["revisions"]
             self.assertEqual([r for r in old if r["id"] != "229"], new)
         # In DocInfo only the final metadata record and the corresponding count may change.
-        import zlib
         pairs = [[(t, lvl, r) for t, lvl, r in hwp_records(zlib.decompress(x["DocInfo"], -15))] for x in (before, after)]
         old, new = pairs
         last = max(i for i, (t, _, _) in enumerate(old) if t == 96)
@@ -249,6 +251,73 @@ class Revisions(unittest.TestCase):
         for tag in (67, 68, 69):
             self.assertEqual(*[[r for t, _, r in hwp_records(zlib.decompress(x["ViewText/Section0"], -15)) if t == tag]
                                for x in (before, after)])
+
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_hwp5_rejects_checked_final_cell_insert_and_preserves_both_axes(self):
+        binary = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
+        original = binary.read_bytes()
+        out = self.root / "rejected.hwp"
+        args = {"path": str(binary), "id": "229", "decision": "reject", "expectedSha256": hashlib.sha256(original).hexdigest(),
+                "output": str(out)}
+        result = reply({"method": "tools/call", "params": {"name": "hwp_decide_revision", "arguments": args}})
+        self.assertEqual(json.loads(result["content"][0]["text"])["remaining"], 228)
+        self.assertEqual(binary.read_bytes(), original)
+        before, after = compound_streams(binary), compound_streams(out)
+        self.assertEqual({n for n in before.keys() | after.keys() if before[n] != after[n]},
+                         {"DocInfo", "ViewText/Section0", "BodyText/Section0"})
+        def records(source, part):
+            return list(hwp_records(zlib.decompress(source[part], -15)))
+
+        old_track = [raw for tag, _, raw in records(before, "DocInfo") if tag == 96]
+        self.assertEqual(old_track[:-1], [raw for tag, _, raw in records(after, "DocInfo") if tag == 96])
+        axes = {"ViewText/Section0": {"2.37%\r": "2.3%\r", "30,000×56인×3회=450540,000\r": "30,000×56인×3회=450,000\r"},
+                "BodyText/Section0": {"2.7%\r": "2.%\r", "30,000×6인×3회=540,000\r": "30,000×6인×3회=,000\r"}}
+        for part, expected in axes.items():
+            old, new = records(before, part), records(after, part)
+            self.assertEqual([(t, l) for t, l, _ in old], [(t, l) for t, l, _ in new])
+            changed = [(tag, a, b) for (tag, _, a), (_, _, b) in zip(old, new) if a != b]
+            self.assertEqual({a.decode("utf-16-le"): b.decode("utf-16-le") for t, a, b in changed if t == 67}, expected)
+            self.assertEqual([t for t, _, _ in changed], [66, 67, 70, 66, 67, 70] if part.startswith("View") else [66, 67, 66, 67])
+            for tag, a, b in changed:
+                if tag == 70:
+                    tags = list(struct.iter_unpack("<III", a))
+                    left, right, _ = next(r for r in tags if r[2] == (16 << 24 | 229))
+                    def move(pos):
+                        return pos - max(0, min(pos, right) - left)
+                    self.assertEqual(list(struct.iter_unpack("<III", b)),
+                                     [(move(s), move(e), k) for s, e, k in tags if k != (16 << 24 | 229)])
+        rhwp = os.environ.get("RHWP_BIN")
+        if rhwp:
+            pages = []
+            for file, folder in [(binary, "source-pages"), (out, "rejected-pages")]:
+                target = self.root / folder
+                subprocess.run([rhwp, "export-svg", str(file), "-o", str(target)], capture_output=True, check=True)
+                pages.append([p.read_bytes() for p in sorted(target.glob("*.svg"))])
+            self.assertEqual([len(p) for p in pages], [6, 6])
+            self.assertEqual(pages[0][:5], pages[1][:5])
+            old_page, new_page = [ET.fromstring(p[-1]) for p in pages]
+            for clip, old_text, new_text in [("95", "2.7%", "2.%"), ("98", "30,000×6인×3회=540,000", "30,000×6인×3회=,000")]:
+                for page, expected in [(old_page, old_text), (new_page, new_text)]:
+                    group = page.find(".//{*}g[@clip-path='url(#cell-clip-" + clip + ")']")
+                    glyphs = group.findall("{*}text")
+                    self.assertEqual("".join(glyph.text for glyph in glyphs), expected)
+                    for glyph in glyphs:
+                        group.remove(glyph)
+            self.assertEqual(ET.tostring(old_page), ET.tostring(new_page))
+
+        # A mismatching persisted final cell cannot be safely edited even if the
+        # raw ViewText target and its offsets still look valid.
+        key = "BodyText/Section0"
+        raw = zlib.decompress(before[key], -15)
+        marker = "2.7%\r".encode("utf-16-le")
+        self.assertEqual(raw.count(marker), 1)
+        altered = raw.replace(marker, "2.8%\r".encode("utf-16-le"))
+        compressor = zlib.compressobj(wbits=-15)
+        inconsistent = patch_regular_streams(original, {key: (before[key], compressor.compress(altered) + compressor.flush())})
+        unsupported = binary_inventory(inconsistent, 228)["revisions"][0]
+        self.assertTrue(unsupported["canAccept"])
+        self.assertFalse(unsupported["canReject"])
+        self.assertIn("final cell", unsupported["rejectReason"])
 
     def test_stdio_and_real_hancom_source(self):
         commands = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
