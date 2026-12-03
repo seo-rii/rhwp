@@ -2,6 +2,8 @@
 """Native HWPX fields and explicitly refreshed, bookmark-backed named sequences."""
 from collections import Counter
 import datetime
+import hashlib
+from bisect import bisect_left
 import html
 import io
 import json
@@ -23,10 +25,11 @@ HP = PARA[:-1]
 FILE = {"type": "string", "minLength": 1}
 INDEX = {"type": "integer", "minimum": 0}
 SEQUENCE_PARAM = "rhwp.Sequence.v1"
+BINARY_SEQUENCE = re.compile(r"RHWP_SEQ2_([0-9a-f]{64})_[0-9a-f]{24}")
 SEQUENCE_BOOKMARK = re.compile(r"RHWP_SEQ_[0-9a-f]{24}")
 TOOL = schema(
     "hwp_document_fields",
-    "Insert or refresh HWPX DATE, bookmark CROSSREF and named sequences. A sequence wraps an Arabic number in a regular block bookmark. Set kind=sequence and sequenceName when inserting. Refresh after reordering body paragraphs; each name counts independently in document order. Dates use the Korean long date format. Bookmark text needs a block bookmark; page references also accept point bookmarks.",
+    "Insert or refresh HWPX or losslessly convertible HWP5 DATE, bookmark CROSSREF and named sequences. A sequence wraps an Arabic number in a regular block bookmark. Set kind=sequence and sequenceName when inserting. Refresh after reordering body paragraphs; each name counts independently in document order. Dates use the Korean long date format. Bookmark text needs a block bookmark; page references also accept point bookmarks.",
     {
         "path": FILE,
         "output": FILE,
@@ -133,14 +136,21 @@ class Package:
                         )
                     self.fields.append((s, p, begin, pair))
                 for n in xml.elements:
+                    name = n.attrs.get("name", "")
+                    binary_marker = BINARY_SEQUENCE.fullmatch(name)
                     if (n.name != PARA + "fieldBegin" or n.attrs.get("type") != "BOOKMARK"
-                            or not SEQUENCE_BOOKMARK.fullmatch(n.attrs.get("name", ""))):
+                            or not (binary_marker or SEQUENCE_BOOKMARK.fullmatch(name))):
                         continue
                     values = [text_content(xml, v) for g in n.children if g.name == PARA + "parameters"
                               for v in g.children if v.name == PARA + "stringParam" and v.attrs.get("name") == SEQUENCE_PARAM]
-                    if not values:
+                    series = [sequence_key(sequence_name(value)) for value in values]
+                    if binary_marker:
+                        key = binary_marker[1]
+                        if series and series != [key]:
+                            self.invalid_sequences.update([*series, key])
+                        series = [key]
+                    if not series:
                         continue
-                    series = [sequence_name(value) for value in values]
                     if len(series) != 1 or ids[n.attrs.get("id")] != 1 or n.start not in body_begins:
                         self.invalid_sequences.update(series)
                     self.sequences[(s, n.start)] = (n.attrs["name"], series[0])
@@ -210,6 +220,10 @@ def sequence_name(name):
     return unicodedata.normalize("NFC", name)
 
 
+def sequence_key(series):
+    return hashlib.sha256(series.encode("utf-8")).hexdigest()
+
+
 def wrap_field(kind, identifier, bookmark, display, series=None):
     if kind == "sequence":
         return (
@@ -251,7 +265,7 @@ def wrap_field(kind, identifier, bookmark, display, series=None):
     ).encode()
 
 
-def insert(package, args):
+def insert(package, args, binary=False):
     s, p = args.get("section", 0), args.get("paragraph", 0)
     if (
         type(s) != int
@@ -281,9 +295,10 @@ def insert(package, args):
         package.target(bookmark, display)
     elif kind == "sequence" and not set(args) & {"bookmark", "display", "asOf"}:
         series = sequence_name(args.get("sequenceName"))
-        bookmark = "RHWP_SEQ_" + secrets.token_hex(12)
+        prefix = "RHWP_SEQ2_" + sequence_key(series) + "_" if binary else "RHWP_SEQ_"
+        bookmark = prefix + secrets.token_hex(12)
         while bookmark in package.bookmark_names:
-            bookmark = "RHWP_SEQ_" + secrets.token_hex(12)
+            bookmark = prefix + secrets.token_hex(12)
     elif kind != "date" or "bookmark" in args or "display" in args:
         raise ValueError("Choose date, ref or sequence and its corresponding options.")
     identifier = secrets.randbelow(2**31 - 1) + 1
@@ -366,7 +381,7 @@ def refresh(package, args, path, work, identifier, day):
     positions = set()
     skipped = 0
     counters = Counter()
-    selected = sequence_name(args["sequenceName"]) if "sequenceName" in args else None
+    selected = sequence_key(sequence_name(args["sequenceName"])) if "sequenceName" in args else None
     if args.get("kind", "sequence") == "sequence" and (
         selected in package.invalid_sequences or (selected is None and package.invalid_sequences)
     ):
@@ -385,6 +400,17 @@ def refresh(package, args, path, work, identifier, day):
             continue
         xml = package.sections[s][1]
         props = parameters(xml, begin)
+        # HWP5 preserves the native command string. The projected HWPX may
+        # omit the additional presentation parameters written by Hancom.
+        command = props.get("Command", "")
+        if kind == "date" and command == r"\:1년 2월 3일;0;":
+            props.setdefault("DateFormat", "YYYY년 M월 D일")
+        elif kind == "ref":
+            native = re.fullmatch(r"(\?[^#;][^;]*;)6;([01]);0;0;", command)
+            if native:
+                props.setdefault("RefPath", native[1])
+                props.setdefault("RefType", "TARGET_BOOKMARK")
+                props.setdefault("RefContentType", "OBJECT_TYPE_PAGE" if native[2] == "0" else "OBJECT_TYPE_NUMBER")
         if marker:
             counters[marker[1]] += 1
             value = str(counters[marker[1]])
@@ -456,7 +482,7 @@ def refresh(package, args, path, work, identifier, day):
     return package.write(patches), changed, skipped, len(targets)
 
 
-def edit(data, args, work):
+def edit(data, args, work, binary=False):
     try:
         value = args.get("asOf")
         if value is not None and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
@@ -467,7 +493,7 @@ def edit(data, args, work):
     current = data
     identifier = None
     if args["action"] == "insert":
-        current, identifier = insert(Package(data), args)
+        current, identifier = insert(Package(data), args, binary)
     elif (
         args["action"] != "refresh"
         or set(args) & {"bookmark", "display", "section", "paragraph", "offset"}
@@ -499,13 +525,56 @@ def edit(data, args, work):
     raise ValueError("Printed page references did not stabilize.")
 
 
+def field_projection(data):
+    package = Package(data)
+    texts = []
+    for _, xml, _ in package.sections:
+        nodes = [n for n in xml.elements if n.name == PARA + "t"]
+        texts.append(([n.start for n in nodes], [text_content(xml, n) for n in nodes]))
+    result = []
+    for s, p, begin, pair in package.fields:
+        starts, values = texts[s]
+        cached = None
+        if pair:
+            first, last = bisect_left(starts, begin.parent.end), bisect_left(starts, pair[1].parent.start)
+            cached = (pair[0], "".join(values[first:last]))
+        result.append((s, p, begin.attrs.get("id"), begin.attrs.get("type"), begin.attrs.get("name", ""),
+                       parameters(package.sections[s][1], begin).get("Command"), cached,
+                       package.sequences.get((s, begin.start))))
+    return result
+
+
+def edit_hwp(data, args, work):
+    original = work / "original.hwp"
+    original.write_bytes(data)
+    def convert(command, src, dest):
+        run = subprocess.run([os.environ.get("RHWP_BIN", "rhwp"), command, str(src), str(dest)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+        if run.returncode or not dest.is_file():
+            raise ValueError("Could not reopen the document with the installed rhwp runtime")
+        return load_file(dest)
+    projected = work / "source.hwpx"
+    source = convert("export-hwpx", original, projected)
+    if convert("convert", projected, work / "baseline.hwp") != data:
+        raise ValueError("The HWP5 source cannot be reproduced byte for byte for this field edit")
+    candidate, report = edit(source, args, work, binary=True)
+    if not report["changedCount"]:
+        return original, report
+    output = work / "edited.hwp"
+    convert("convert", candidate, output)
+    reopened = convert("export-hwpx", output, work / "reopened.hwpx")
+    if field_projection(load_file(candidate)) != field_projection(reopened):
+        raise ValueError("The native field commands, anchors or displayed values changed during HWP5 save")
+    return output, report
+
+
 def reply(request):
     method = request["method"]
     if method == "initialize":
         from hwpx_revision_mcp import reply as shared
 
         result = shared(request)
-        result["serverInfo"] = {"name": "rhwp-fields", "version": "1.1.0"}
+        result["serverInfo"] = {"name": "rhwp-fields", "version": "1.2.0"}
         return result
     if method == "tools/list":
         return {"tools": [TOOL]}
@@ -525,16 +594,17 @@ def reply(request):
             raise ValueError("Invalid document field arguments.")
         src, output = Path(args["path"]), Path(args["output"])
         if (
-            src.suffix.lower() != ".hwpx"
-            or output.suffix.lower() != ".hwpx"
+            src.suffix.lower() not in (".hwp", ".hwpx")
+            or output.suffix.lower() != src.suffix.lower()
             or src.resolve() == output.resolve()
             or output.exists()
         ):
-            raise ValueError("Specify a current HWPX and a new HWPX output.")
+            raise ValueError("Specify a source and new output of the same HWP or HWPX format.")
         with tempfile.TemporaryDirectory(dir=output.parent) as folder:
-            candidate, report = edit(load_file(src), args, Path(folder))
+            binary = src.suffix.lower() == ".hwp"
+            candidate, report = (edit_hwp if binary else edit)(load_file(src), args, Path(folder))
             os.link(candidate, output)
-        report.update(output=str(output), outputFormat="hwpx")
+        report.update(output=str(output), outputFormat="hwp5" if binary else "hwpx")
         return {"content": [{"type": "text", "text": json.dumps(report)}], "structuredContent": report}
     except (
         KeyError,

@@ -4,7 +4,7 @@ Run `python3 scripts/hwpx_fields_mcp.pyz` as an MCP stdio process with Python
 3.10+ and rhwp 0.9.1. Set `RHWP_BIN` to the executable when needed. Build the
 bundle with `python3 scripts/build_hwpx_watermark_mcp.py --tool fields`.
 
-`hwp_document_fields` accepts a current HWPX `path` and a new HWPX `output`.
+`hwp_document_fields` accepts an HWP or HWPX `path` and a new `output` of the same format.
 
 | Operation | Arguments |
 | --- | --- |
@@ -41,4 +41,6 @@ Sequence numbers belong in the main body. A refresh stops atomically when
 managed bookmarks have ambiguous names or IDs, their ranges span paragraphs,
 or their displayed digits contain user text or other objects. Renaming a
 generated bookmark detaches its number from automatic processing by this tool.
-The companion currently edits HWPX source files.
+For HWP5 the companion first exports to HWPX and reproduces the original binary byte for byte with the installed rhwp runtime. After saving an edit it reopens the binary and checks field IDs, commands, bookmark anchors and cached text. Unsupported source conversions leave the output path empty. A no-op refresh returns the original bytes.
+
+HWP5 stores a series identifier in the generated block-bookmark name so the name-based counters survive saving and reopening in binary format. The identifier is the SHA-256 digest of the normalized series name.
