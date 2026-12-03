@@ -1220,7 +1220,10 @@ def resolve_plain_text(view, body, paragraphs, view_edits, records, target, deci
                 edited_body.extend(unit)
                 body_styles.append(styles[i])
             mapping.append(len(edited_view) // 2)
-        if projected != final[67][1] or visible_styles != character_style_units(final) or len(edited_body) <= 2:
+        # Rejecting a whole-paragraph insertion while its paired deletion is still
+        # hidden leaves the final paragraph empty. Its terminator and character
+        # style remain explicit in the independent native BodyText stream.
+        if projected != final[67][1] or visible_styles != character_style_units(final) or not edited_body.endswith(b"\r\0"):
             raise ValueError("The independently stored final cell does not verify the source text")
         edited_view.decode("utf-16-le")
         edited_body.decode("utf-16-le")
