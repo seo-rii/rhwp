@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::AtomicBool;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageMargins {
     pub margin_left: u32,
@@ -17,26 +17,41 @@ pub struct PageMargins {
     pub margin_gutter: u32,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PageSettings {
-    width: u32,
-    height: u32,
-    landscape: bool,
+pub struct PageSettings {
+    pub width: u32,
+    pub height: u32,
+    pub landscape: bool,
+    pub binding: u8,
     #[serde(flatten)]
-    margins: PageMargins,
-    // Echo the Native library's other paper settings, including binding.
+    pub margins: PageMargins,
+    // Carry forward any additional settings provided by newer Native libraries.
     #[serde(flatten)]
     other: Map<String, Value>,
 }
 
+pub const MIN_PAPER_UNITS: u32 = 720;
+pub const MAX_PAPER_UNITS: u32 = 288_000;
+
 impl PageSettings {
-    fn has_body(&self, margins: PageMargins) -> bool {
-        let (width, height) = if self.landscape {
+    pub fn displayed_size(&self) -> (u32, u32) {
+        if self.landscape {
             (self.height, self.width)
         } else {
             (self.width, self.height)
-        };
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (MIN_PAPER_UNITS..=MAX_PAPER_UNITS).contains(&self.width)
+                && (MIN_PAPER_UNITS..=MAX_PAPER_UNITS).contains(&self.height),
+            "용지 폭과 높이는 2.54~1016 mm 사이로 입력해 주세요."
+        );
+        ensure!(self.binding <= 2, "제본 방식을 선택해 주세요.");
+        let (width, height) = self.displayed_size();
+        let margins = self.margins;
         let horizontal = u64::from(margins.margin_left)
             + u64::from(margins.margin_right)
             + u64::from(margins.margin_gutter);
@@ -44,7 +59,11 @@ impl PageSettings {
             + u64::from(margins.margin_bottom)
             + u64::from(margins.margin_header)
             + u64::from(margins.margin_footer);
-        horizontal < u64::from(width) && vertical < u64::from(height)
+        ensure!(
+            horizontal < u64::from(width) && vertical < u64::from(height),
+            "여백을 줄여 본문 공간을 남겨 주세요."
+        );
+        Ok(())
     }
 }
 
@@ -57,14 +76,14 @@ struct SectionSetup {
 }
 
 #[derive(Clone)]
-pub struct PageMarginContext {
+pub struct PageSetupContext {
     source: Page,
     pub index: u32,
     setup: SectionSetup,
     pub editable: bool,
 }
 
-impl PageMarginContext {
+impl PageSetupContext {
     pub fn matches(&self, page: Page, visible_index: u32) -> bool {
         page.same_document_revision(self.source) && visible_index == self.index
     }
@@ -73,22 +92,18 @@ impl PageMarginContext {
         self.setup.section
     }
 
-    pub fn margins(&self) -> PageMargins {
-        self.setup.settings.margins
-    }
-
-    pub fn has_body(&self, margins: PageMargins) -> bool {
-        self.setup.settings.has_body(margins)
+    pub fn settings(&self) -> &PageSettings {
+        &self.setup.settings
     }
 }
 
 impl Worker {
-    pub fn page_margins(
+    pub fn page_setup(
         &mut self,
         page: Page,
         index: u32,
         stop: &AtomicBool,
-    ) -> Result<PageMarginContext> {
+    ) -> Result<PageSetupContext> {
         let info = self.feature_document(page, stop)?;
         let mut reply = self.current(json!({"op":"pageSetup", "page":index}), stop)?;
         check_target(&reply, "pageSetup", info.document.target)?;
@@ -99,7 +114,7 @@ impl Worker {
             ),
             "현재 구역의 편집 위치를 확인할 수 없습니다."
         );
-        Ok(PageMarginContext {
+        Ok(PageSetupContext {
             source: page,
             index,
             editable: info.selection.is_some() || setup.start_position.is_some(),
@@ -107,28 +122,21 @@ impl Worker {
         })
     }
 
-    pub fn set_page_margins(
+    pub fn set_page_setup(
         &mut self,
         page: Page,
-        context: &PageMarginContext,
-        margins: PageMargins,
+        context: &PageSetupContext,
+        settings: PageSettings,
         stop: &AtomicBool,
     ) -> Result<EditReceipt> {
         ensure!(
             page.same_document_revision(context.source),
-            "현재 쪽이 바뀌었습니다. 여백을 다시 열어 주세요."
+            "현재 쪽이 바뀌었습니다. 쪽 설정을 다시 열어 주세요."
         );
         let info = self.feature_document(page, stop)?;
-        if margins != context.margins() {
-            ensure!(
-                context.has_body(margins),
-                "여백을 줄여 본문 공간을 남겨 주세요."
-            );
+        if &settings != context.settings() {
+            settings.validate()?;
             self.begin_edit_at(&info, context.setup.start_position.as_ref(), stop)?;
-            let settings = PageSettings {
-                margins,
-                ..context.setup.settings.clone()
-            };
             self.edit_command(
                 json!({"op":"executeCommand","command":{
                     "command":"setPageSetup", "section":context.section(), "settings":settings
@@ -154,34 +162,32 @@ mod tests {
         let mut worker = Worker::create()?;
         let first = worker.open(&fixture, &stop)?;
         let last_index = first.count() - 1;
-        let first_section = worker.page_margins(first, first.index, &stop)?;
-        let visible = worker.page_margins(first, last_index, &stop)?;
+        let first_section = worker.page_setup(first, first.index, &stop)?;
+        let visible = worker.page_setup(first, last_index, &stop)?;
         assert_ne!(visible.section(), first_section.section());
         assert!(visible.matches(first, last_index));
         assert!(!visible.matches(first, first.index));
-        let mut margins = visible.margins();
-        margins.margin_bottom += 300;
+        let mut settings = visible.settings().clone();
+        settings.width = 61_200;
+        settings.height = 79_200;
+        settings.landscape = true;
+        settings.binding = 2;
+        settings.margins.margin_bottom += 300;
         let changed = worker
-            .set_page_margins(first, &visible, margins, &stop)?
+            .set_page_setup(first, &visible, settings.clone(), &stop)?
             .page;
-        assert_eq!(changed.index, last_index);
+        assert_eq!(changed.index, last_index.min(changed.count() - 1));
         assert_eq!(
-            worker
-                .page_margins(changed, first.index, &stop)?
-                .margins()
-                .margin_bottom,
-            first_section.margins().margin_bottom
+            worker.page_setup(changed, first.index, &stop)?.settings(),
+            first_section.settings()
         );
         assert_eq!(
-            worker
-                .page_margins(changed, last_index, &stop)?
-                .margins()
-                .margin_bottom,
-            margins.margin_bottom
+            worker.page_setup(changed, changed.index, &stop)?.settings(),
+            &settings
         );
         assert!(
             worker
-                .set_page_margins(changed, &visible, margins, &stop)
+                .set_page_setup(changed, &visible, settings, &stop)
                 .is_err()
         );
         Ok(())
@@ -189,23 +195,23 @@ mod tests {
 
     #[test]
     fn landscape_margins_preserve_other_native_fields_and_leave_space_for_text() {
-        let original = json!({"width":9000,"height":12000,"landscape":true,"binding":2,
+        let original = json!({"width":9000,"height":12000,"landscape":true,"binding":2,"futureProperty":42,
             "marginLeft":1000,"marginRight":250,"marginGutter":10,"marginTop":500,
             "marginBottom":4252,"marginHeader":800,"marginFooter":400});
         let mut settings: PageSettings = serde_json::from_value(original.clone()).unwrap();
         settings.margins.margin_bottom = 5452;
-        assert!(settings.has_body(settings.margins));
+        assert!(settings.validate().is_ok());
         let mut expected = original;
         expected["marginBottom"] = json!(5452);
         assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
         settings.margins.margin_top = 2348;
-        assert!(!settings.has_body(settings.margins));
+        assert!(settings.validate().is_err());
         settings.margins.margin_top = 100;
         settings.margins.margin_left = 11739;
-        assert!(settings.has_body(settings.margins));
+        assert!(settings.validate().is_ok());
         settings.margins.margin_gutter = 11;
-        assert!(!settings.has_body(settings.margins));
+        assert!(settings.validate().is_err());
         settings.margins.margin_left = u32::MAX;
-        assert!(!settings.has_body(settings.margins));
+        assert!(settings.validate().is_err());
     }
 }

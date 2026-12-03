@@ -1,7 +1,7 @@
 pub mod accessibility;
 pub(super) mod features;
 pub(super) mod objects;
-pub(super) mod page_margins;
+pub(super) mod page_setup;
 pub(super) mod recovery;
 
 use super::{Document, Page, Worker};

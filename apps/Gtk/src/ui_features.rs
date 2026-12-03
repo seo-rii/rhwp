@@ -33,8 +33,8 @@ pub enum Feature {
     FontSize(i32),
     Alignment(ParagraphAlignment),
     InspectStyle,
-    InspectPageMargins(u32),
-    SetPageMargins(crate::native::PageMarginContext, crate::native::PageMargins),
+    InspectPageSetup(u32),
+    SetPageSetup(crate::native::PageSetupContext, crate::native::PageSettings),
     Object(crate::ui_objects::ObjectFeature),
     Print {
         path: PathBuf,
@@ -49,7 +49,7 @@ pub enum Feature {
 pub enum FeatureReply {
     Edit(EditReceipt),
     EditInPlace(EditReceipt),
-    PageMargins(crate::native::PageMarginContext),
+    PageSetup(crate::native::PageSetupContext),
     CellRange(crate::native::CellBlockContext),
     CellAppearance(
         crate::native::CellBlockContext,
@@ -167,11 +167,11 @@ pub fn execute(
                 "{weight}, {size}, {alignment}"
             )))
         }
-        Feature::InspectPageMargins(index) => worker
-            .page_margins(page, index, stop)
-            .map(FeatureReply::PageMargins),
-        Feature::SetPageMargins(context, margins) => worker
-            .set_page_margins(page, &context, margins, stop)
+        Feature::InspectPageSetup(index) => worker
+            .page_setup(page, index, stop)
+            .map(FeatureReply::PageSetup),
+        Feature::SetPageSetup(context, settings) => worker
+            .set_page_setup(page, &context, settings, stop)
             .map(FeatureReply::EditInPlace),
         Feature::Object(action) => action.execute(worker, page, stop),
         Feature::Print {
@@ -246,10 +246,10 @@ impl Viewer {
     pub(super) fn attach_features(self: &Rc<Self>, app: &gtk::Application, menu: &gio::Menu) {
         self.action(app, "page-margins", &[], |ui| {
             let index = ui.state.borrow().requested_page;
-            ui.queue_feature(Feature::InspectPageMargins(index))
+            ui.queue_feature(Feature::InspectPageSetup(index))
         });
         let page_menu = gio::Menu::new();
-        page_menu.append(Some("쪽 여백…"), Some("win.page-margins"));
+        page_menu.append(Some("쪽 설정…"), Some("win.page-margins"));
         menu.append_section(None, &page_menu);
 
         let pane = &self.find_panel;
@@ -516,7 +516,7 @@ impl Viewer {
     pub(super) fn apply_feature_reply(self: &Rc<Self>, reply: FeatureReply) {
         match reply {
             FeatureReply::OriginalPicture(original) => self.choose_original_destination(original),
-            FeatureReply::PageMargins(context) => self.show_page_margins(context),
+            FeatureReply::PageSetup(context) => self.show_page_setup(context),
             FeatureReply::EditInPlace(edit) => {
                 self.find_panel.clear();
                 self.update_edit_receipt(edit, false, false);

@@ -826,7 +826,7 @@ fn proportional_picture_size(
     }
 }
 
-const MM_PER_HWPUNIT: f64 = 25.4 / 7200.0;
+pub(super) const MM_PER_HWPUNIT: f64 = 25.4 / 7200.0;
 
 pub(super) fn object_measurement(
     grid: &gtk::Grid,
