@@ -1,0 +1,26 @@
+{
+  "name": "@rhwp/chart-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "rhwp-chart-mcp": "./server.mjs"
+  },
+  "scripts": {
+    "test": "node --test test.mjs",
+    "build": "node build.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@xmldom/xmldom": "0.8.15",
+    "cfb": "1.2.2",
+    "jszip": "3.10.1",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}
