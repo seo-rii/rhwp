@@ -125,6 +125,28 @@ class Revisions(unittest.TestCase):
                 model.track_replacement(0, 0, '가나', '다', '서리', model.sha, self.root / 'blocked.hwpx')
             self.assertFalse((self.root / 'blocked.hwpx').exists())
 
+    def test_track_cell_targets_the_anchor_and_inner_paragraph(self):
+        table = ('<hp:tbl><hp:tr><hp:tc protect="0"><hp:subList>' + body('반복') + body('반복') +
+                 '</hp:subList><hp:cellAddr rowAddr="0" colAddr="0"/></hp:tc>' +
+                 '<hp:tc protect="1"><hp:subList>' + body('반복') +
+                 '</hp:subList><hp:cellAddr rowAddr="0" colAddr="2"/></hp:tc></hp:tr></hp:tbl>')
+        source = package('<hp:p><hp:run><hp:t>반복</hp:t>' + table + '</hp:run></hp:p>', [])
+        model = Review(source)
+        cell = dict(table=0, row=0, column=0, paragraph=1)
+        output = self.root / 'cell.hwpx'
+        result = model.track_replacement(0, 0, '반복', '목표', '서리', model.sha, output, cell)
+        self.assertEqual(result['cell'], cell)
+        proposal = output.read_bytes()
+        final = self.decide(self.decide(proposal, result['deleteId'], 'accept'), result['insertId'], 'accept')
+        self.assertEqual([n.text for n in ET.fromstring(entry(final, SECTION)).iter('{' + PARA + 't')],
+                         ['반복', '반복', '목표', '반복'])
+        final = self.decide(self.decide(proposal, result['deleteId'], 'reject'), result['insertId'], 'reject')
+        self.assertEqual(entry(final, SECTION), entry(source, SECTION))
+        for bad in [dict(table=1), dict(row=1), dict(column=1), dict(column=2), dict(paragraph=2), dict(paragraph=True)]:
+            with self.assertRaises(ValueError):
+                model.track_replacement(0, 0, '반복', '목표', '서리', model.sha, self.root / 'bad.hwpx', cell | bad)
+        self.assertFalse((self.root / 'bad.hwpx').exists())
+
     def test_track_clean_anchor_insert_delete_and_refusals(self):
         source = package(body("왼쪽 &amp; 오른쪽"), [])
         # Hancom blank documents commonly omit both optional metadata collections.

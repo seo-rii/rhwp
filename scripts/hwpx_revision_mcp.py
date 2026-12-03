@@ -357,7 +357,7 @@ class Review:
         return {"sha256": reviewed.sha, "sourceSha256": self.sha, "id": tc, "decision": decision,
                 "remaining": len(reviewed.records), "written": True}
 
-    def track_replacement(self, section, paragraph, original, replacement, author, expected, output):
+    def track_replacement(self, section, paragraph, original, replacement, author, expected, output, cell=None):
         if expected != self.sha:
             raise ValueError("Source changed; read the current document again")
         if any(type(n) is not int or n < 0 for n in (section, paragraph)):
@@ -376,6 +376,33 @@ class Review:
         if paragraph >= len(top):
             raise ValueError("Top-level paragraph does not exist")
         p = top[paragraph]
+        if cell is not None:
+            if (not isinstance(cell, dict) or set(cell) != {"table", "row", "column", "paragraph"} or
+                    any(type(v) is not int or v < 0 for v in cell.values())):
+                raise ValueError("Invalid tracked cell address")
+            # The table ordinal belongs to this body paragraph. Only owning
+            # runs, rows and cells participate; nested tables have their own list.
+            tables = [t for run in p.children if run.name == PARA + "run"
+                      for t in run.children if t.name == PARA + "tbl"]
+            if cell["table"] >= len(tables):
+                raise ValueError("Table not found in the target paragraph")
+            table = tables[cell["table"]]
+            matches = [c for row in table.children if row.name == PARA + "tr"
+                       for c in row.children if c.name == PARA + "tc"
+                       for pos in c.children if pos.name == PARA + "cellAddr" and
+                       pos.attrs.get("rowAddr") == str(cell["row"]) and pos.attrs.get("colAddr") == str(cell["column"])]
+            if len(matches) != 1 or matches[0].attrs.get("protect") not in (None, "0", "false"):
+                raise ValueError("The target cell is missing, ambiguous or protected")
+            lists = [n for n in matches[0].children if n.name == PARA + "subList"]
+            paras = [n for li in lists for n in li.children if n.name == PARA + "p"]
+            if len(lists) != 1 or cell["paragraph"] >= len(paras):
+                raise ValueError("Paragraph not found in the target cell")
+            if ("paraTcId" in p.attrs or p.attrs.get("merged") in ("1", "true") or part.boundary_owners[p]
+                    or "charTcId" in table.parent.attrs or
+                    any(left < table.end and right > table.start for _, left, right in part.in_paragraph[p])
+                    or any(ancestor(n, PARA + "p") is p for tc in part.incomplete for n in part.markers[tc])):
+                raise ValueError("Table anchor overlaps another tracked change")
+            p = paras[cell["paragraph"]]
         if p.end - p.start > 512 * 1024:
             raise ValueError("Target paragraph is too large for a tracked text proposal")
         if "paraTcId" in p.attrs or p.attrs.get("merged") in ("1", "true") or part.boundary_owners[p]:
@@ -531,7 +558,7 @@ class Review:
         publish(data, output, ".hwpx")
         ids = dict(inserted)
         return {"written": True, "sourceSha256": self.sha, "sha256": reopened.sha, "remaining": len(expected_ids),
-                "section": section, "paragraph": paragraph, "deleteId": ids.get("Delete"), "insertId": ids.get("Insert")}
+                "section": section, "paragraph": paragraph, **({"cell": cell} if cell is not None else {}), "deleteId": ids.get("Delete"), "insertId": ids.get("Insert")}
 
     def rebuild(self, edits, expected_records):
         # Build and reopen the full result before publishing any output path.
@@ -1072,8 +1099,11 @@ TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
-    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one top-level paragraph. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text.",
+    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one body paragraph or a paragraph in its table cell. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text.",
            {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
+            "cell": {"type": "object", "properties": {k: {"type": "integer", "minimum": 0}
+                     for k in ("table", "row", "column", "paragraph")}, "additionalProperties": False,
+                     "required": ["table", "row", "column", "paragraph"]},
             "original": TEXT, "replacement": {"type": "string"}, "author": TEXT, "expectedSha256": TEXT, "output": TEXT},
            ["path", "section", "paragraph", "original", "replacement", "author", "expectedSha256", "output"]),
     schema("hwp_decide_revision", "Resolve one supported HWPX or HWP5 revision in a new file of the same format. Supply the exact source digest from the list.",
@@ -1102,7 +1132,7 @@ def reply(request):
         definition = next((t["inputSchema"] for t in TOOLS if t["name"] == name), None)
         if not definition or not isinstance(args, dict) or not set(definition["required"]) <= args.keys() <= definition["properties"].keys():
             raise ValueError("Unknown revision tool or invalid arguments")
-        if any(not isinstance(v, str) or (not v and k != "replacement") or len(v) > 4096 for k, v in args.items() if k not in ("offset", "section", "paragraph")):
+        if any(not isinstance(v, str) or (not v and k != "replacement") or len(v) > 4096 for k, v in args.items() if k not in ("offset", "section", "paragraph", "cell")):
             raise ValueError("Invalid revision tool argument")
         data = load_file(args["path"])
         if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
@@ -1132,7 +1162,7 @@ def reply(request):
                 result = review.list(args.get("offset", 0))
             elif name == "hwp_track_text_replacement":
                 result = review.track_replacement(args["section"], args["paragraph"], args["original"], args["replacement"],
-                                                  args["author"], args["expectedSha256"], args["output"])
+                                                  args["author"], args["expectedSha256"], args["output"], args.get("cell"))
             else:
                 result = review.decide(args["id"], args["decision"], args["expectedSha256"], args["output"])
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
