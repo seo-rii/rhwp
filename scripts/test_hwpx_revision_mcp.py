@@ -547,6 +547,87 @@ class Revisions(unittest.TestCase):
             self.assertEqual(a[:2],b[:2])
             self.assertEqual(b[2],a[2].replace("연구".encode("utf-16-le"),"조사".encode("utf-16-le")))
 
+    @unittest.skipUnless(os.environ.get("RHWP_BIN"), "The binary run projection needs the native CLI")
+    def test_preserve_binary_formatted_text_and_move_run_boundaries_in_both_views(self):
+        source = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        before, after, out = [self.root/name for name in ("formatted-before.hwpx","formatted-after.hwpx","formatted.hwp")]
+        subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],capture_output=True,check=True)
+        with zipfile.ZipFile(before) as src, zipfile.ZipFile(after,"w") as dst:
+            for item in src.infolist():
+                data = src.read(item)
+                if item.filename == SECTION:
+                    xml = XmlPart(data)
+                    p = [p for p in xml.elements[0].children if p.name == PARA+"p"][91]
+                    runs = [r for r in p.children if r.name == PARA+"run"]
+                    self.assertEqual([r.attrs["charPrIDRef"] for r in runs],["62","48"])
+                    text = runs[0].children[0]
+                    self.assertEqual(xml.data[text.body:text.close].decode(),"참여인력 개인별 이력사항")
+                    data = xml.patch([(text.close,text.close,"😀 ".encode())])
+                dst.writestr(item,data)
+        args = {"path":str(source),"before":str(before),"after":str(after),"output":str(out),
+                "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}
+        result = reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})
+        self.assertFalse(result.get("isError"),result)
+        self.assertEqual(json.loads(result["content"][0]["text"])["remaining"],229)
+        orig, edited = compound_streams(source), compound_streams(out)
+        self.assertEqual({name for name in orig if orig[name] != edited[name]},{"ViewText/Section0","BodyText/Section0"})
+        for name in ("ViewText/Section0","BodyText/Section0"):
+            records = lambda stream: list(hwp_records(zlib.decompress(stream,-15)))
+            prev, after = records(orig[name]), records(edited[name])
+            self.assertEqual(len(prev),len(after))
+            changes = [(a,b) for a,b in zip(prev,after) if a != b]
+            self.assertEqual([a[0] for a,b in changes],[66,67,68])
+            header, text, shapes = [(a[2],b[2]) for a,b in changes]
+            self.assertEqual(header[0][4:],header[1][4:])
+            self.assertEqual(text[1],text[0][:-2]+"😀 ".encode("utf-16-le")+text[0][-2:])
+            self.assertEqual(list(struct.iter_unpack("<II",shapes[1])),[(0,62),(16,48)])
+
+    @unittest.skipUnless(os.environ.get("RHWP_BIN"), "The binary run projection needs the native CLI")
+    def test_preserve_two_populated_character_runs_and_verify_native_style_ids(self):
+        origin = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        source, before, after, out = [self.root/name for name in ("two-runs.hwp","before.hwpx","after.hwpx","edited.hwp")]
+        # Place the fixture's existing end style on the second half of this title.
+        payloads = compound_streams(origin)
+        changed = {}
+        old = struct.pack("<IIII",0,62,13,48)
+        new = struct.pack("<IIII",0,62,5,48)
+        for name in ("BodyText/Section0","ViewText/Section0"):
+            raw = zlib.decompress(payloads[name],-15)
+            self.assertEqual(raw.count(old),1)
+            encoder = zlib.compressobj(6,wbits=-15)
+            changed[name] = (payloads[name],encoder.compress(raw.replace(old,new))+encoder.flush())
+        source.write_bytes(patch_regular_streams(origin.read_bytes(),changed))
+        subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],check=True,capture_output=True)
+        def edit(target, spoof):
+            with zipfile.ZipFile(before) as src, zipfile.ZipFile(target,"w") as dst:
+                for item in src.infolist():
+                    data = src.read(item)
+                    if item.filename == SECTION:
+                        xml = XmlPart(data)
+                        p = [p for p in xml.elements[0].children if p.name == PARA+"p"][91]
+                        first,second = [r for r in p.children if r.name == PARA+"run"]
+                        a,b = first.children[0],second.children[0]
+                        self.assertEqual([data[x.body:x.close].decode() for x in (a,b)],["참여인력 ","개인별 이력사항"])
+                        edits = [(a.body,a.body,"새 ".encode()),(b.close,b.close," 개정".encode())]
+                        if spoof:
+                            edits.append(xml.attribute_edit(second,"charPrIDRef","62"))
+                        data = xml.patch(edits)
+                    dst.writestr(item,data)
+        edit(after,False)
+        args = {"path":str(source),"before":str(before),"after":str(after),"output":str(out),
+                "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}
+        result = reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})
+        self.assertFalse(result.get("isError"),result)
+        for name,value in compound_streams(out).items():
+            if name in changed:
+                self.assertIn(struct.pack("<IIII",0,62,7,48),zlib.decompress(value,-15))
+            else:
+                self.assertEqual(value,payloads[name])
+        edit(after,True)
+        args["output"] = str(self.root/"unmatched.hwp")
+        self.assertTrue(reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})["isError"])
+        self.assertFalse(Path(args["output"]).exists())
+
     def test_unique_three_paragraph_context_for_body_edits(self):
         def frames(words):
             values = []
