@@ -34,7 +34,7 @@ public sealed partial class DocumentEditor
     private long previewVersion;
     private uint? dragPointer;
     private TextPosition? dragAnchor;
-    private TextSelection? dragTextUnit;
+    private (TextSelection Range, NativeTextUnit Unit)? dragTextUnit;
     private long pointerGesture;
     private long dragVersion;
     private double? preferredX;
@@ -170,16 +170,29 @@ public sealed partial class DocumentEditor
 
     private void OnPageTapped(object sender, TappedRoutedEventArgs args)
     {
-        if (args.PointerDeviceType == PointerDeviceType.Mouse)
-            return;
-        ClearShapeObjectSelection();
-        if (!AcceptPageInput(args.GetPosition(PageCanvas), out PageInfo current, out Point location, allowUnmeasured: true))
-            return;
+        args.Handled = SelectFromPageTap(args.PointerDeviceType, args.GetPosition(PageCanvas), args.GetPosition(Root));
+    }
 
-        args.Handled = true;
-        lastPageClick = null;
+    private void OnPageDoubleTapped(object sender, DoubleTappedRoutedEventArgs args)
+    {
+        args.Handled = SelectFromPageTap(args.PointerDeviceType, args.GetPosition(PageCanvas), args.GetPosition(Root));
+    }
+
+    private bool SelectFromPageTap(PointerDeviceType device, Point canvasPoint, Point rootPoint)
+    {
+        if (device == PointerDeviceType.Mouse)
+            return false;
+        ClearShapeObjectSelection();
+        if (!AcceptPageInput(canvasPoint, out PageInfo current, out Point location, allowUnmeasured: true))
+        {
+            lastPageClick = null;
+            return false;
+        }
+
+        PageClick? click = RegisterPageClick(current, device, rootPoint, (ulong)Environment.TickCount64 * 1000);
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-        QueuePointerSelection(current, location, extend: false, pickDrawingObject: true);
+        QueuePointerSelection(current, location, extend: false, click: click, pickDrawingObject: true);
+        return true;
     }
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
@@ -416,12 +429,28 @@ public sealed partial class DocumentEditor
             return extend && await ExtendTableCellBlockAsync(current, location);
 
         var selection = new TextSelection(anchor, hit.Position);
-        if (extend && dragTextUnit is { } selectedUnit)
+        if (click is not null)
+            click.TextHit = hit.Position;
+        if (extend && dragTextUnit is { } unitDrag)
         {
-            selection = CompareInTextContainer(hit.Position, selectedUnit.Anchor) < 0
-                ? new TextSelection(selectedUnit.Focus, hit.Position)
-                : CompareInTextContainer(hit.Position, selectedUnit.Focus) > 0 ?
-                    new TextSelection(selectedUnit.Anchor, hit.Position) : selectedUnit;
+            TextSelection initial = unitDrag.Range;
+            bool backward = CompareInTextContainer(hit.Position, initial.Anchor) < 0;
+            bool forward = CompareInTextContainer(hit.Position, initial.Focus) > 0;
+            selection = initial;
+            if (backward || forward)
+            {
+                TextPosition endpoint = hit.Position;
+                if (editorInfo is { Editing: true } editing && editing.Target == current.Target &&
+                    await worker.SelectTextUnitAsync(current.Target, unitDrag.Unit, hit.Position, token) is { } endpointEdit &&
+                    endpointEdit.Outcome.Selection is { } endpointRange)
+                {
+                    // Native now holds just the endpoint unit. Track it so the
+                    // usual selection update restores the full drag range.
+                    editorInfo = editing with { Selection = endpointRange };
+                    endpoint = backward ? endpointRange.Anchor : endpointRange.Focus;
+                }
+                selection = new TextSelection(backward ? initial.Focus : initial.Anchor, endpoint);
+            }
         }
         if (editorInfo is { Editing: true } active && active.Target == current.Target)
         {
@@ -440,7 +469,8 @@ public sealed partial class DocumentEditor
         if (!extend && click?.TextUnit is { } textUnit &&
             await worker.SelectTextUnitAsync(current.Target, textUnit, hit.Position, token) is { } unitEdit)
         {
-            dragTextUnit = unitEdit.Outcome.Selection;
+            if (unitEdit.Outcome.Selection is { } unitRange)
+                dragTextUnit = (unitRange, textUnit);
             editorInfo = editorInfo! with { Selection = unitEdit.Outcome.Selection };
         }
 
