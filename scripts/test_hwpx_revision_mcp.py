@@ -335,22 +335,11 @@ class Revisions(unittest.TestCase):
                                for x in (before, after)])
 
     @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
-    def test_hwp5_middle_insertion_preserves_every_other_range_and_visible_page(self):
+    def test_hwp5_format_and_text_acceptance_preserves_ranges_styles_and_visible_pages(self):
         binary = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
         data = binary.read_bytes()
-        out = self.root / "middle.hwp"
-        tc = 222
-        result = reply({"method": "tools/call", "params": {"name": "hwp_decide_revision",
-                        "arguments": {"path": str(binary), "id": str(tc), "decision": "accept", "output": str(out),
-                                      "expectedSha256": hashlib.sha256(data).hexdigest()}}})
-        self.assertEqual(json.loads(result["content"][0]["text"])["remaining"], 228)
-        before, after = compound_streams(binary), compound_streams(out)
-        self.assertEqual({n for n in before if after[n] != before[n]}, {"DocInfo", "ViewText/Section0"})
         def records(streams, name):
             return list(hwp_records(zlib.decompress(streams[name], -15)))
-        old = [r for tag, _, r in records(before, "DocInfo") if tag == 96]
-        new = [r for tag, _, r in records(after, "DocInfo") if tag == 96]
-        self.assertEqual(new, old[:tc - 1] + old[tc:])
         def ranges(streams):
             paragraph = -1
             results = []
@@ -360,23 +349,40 @@ class Revisions(unittest.TestCase):
                 if tag == 70:
                     results.extend((paragraph, *span) for span in struct.iter_unpack("<III", raw))
             return results
-        expected = []
-        for p, left, right, key in ranges(before):
-            ident, kind = key & 0xffffff, key >> 24
-            if kind in (16, 17, 18, 19):
-                if ident == tc:
-                    continue
-                key -= int(ident > tc)
-            expected.append((p, left, right, key))
-        self.assertEqual(ranges(after), expected)
-        if os.environ.get("RHWP_BIN"):
-            renders = []
-            for path in (binary, out):
-                folder = self.root / path.stem
-                subprocess.run([os.environ["RHWP_BIN"], "export-svg", str(path), "-o", str(folder)], capture_output=True, check=True)
-                renders.append([p.read_bytes() for p in sorted(folder.glob("*.svg"))])
-            self.assertEqual(len(renders[0]), 6)
-            self.assertEqual(*renders)
+        before = compound_streams(binary)
+        cli = os.environ.get("RHWP_BIN")
+        if cli:
+            folder = self.root / "original"
+            subprocess.run([cli, "export-svg", str(binary), "-o", str(folder)], capture_output=True, check=True)
+            baseline = [p.read_bytes() for p in sorted(folder.glob("*.svg"))]
+            self.assertEqual(len(baseline), 6)
+        for tc in (10, 15, 222):  # character style, paragraph style, text insertion
+            out = self.root / f"accepted-{tc}.hwp"
+            result = reply({"method": "tools/call", "params": {"name": "hwp_decide_revision",
+                            "arguments": {"path": str(binary), "id": str(tc), "decision": "accept", "output": str(out),
+                                          "expectedSha256": hashlib.sha256(data).hexdigest()}}})
+            self.assertEqual(json.loads(result["content"][0]["text"])["remaining"], 228)
+            after = compound_streams(out)
+            self.assertEqual({n for n in before if after[n] != before[n]}, {"DocInfo", "ViewText/Section0"})
+            old = [r for tag, _, r in records(before, "DocInfo") if tag == 96]
+            new = [r for tag, _, r in records(after, "DocInfo") if tag == 96]
+            self.assertEqual(new, old[:tc - 1] + old[tc:])
+            expected = []
+            for p, left, right, key in ranges(before):
+                ident, kind = key & 0xffffff, key >> 24
+                if kind in (16, 17, 18, 19):
+                    if ident == tc:
+                        continue
+                    key -= int(ident > tc)
+                expected.append((p, left, right, key))
+            self.assertEqual(ranges(after), expected)
+            for tag in (67, 68, 69):
+                self.assertEqual([r for t, _, r in records(before, "ViewText/Section0") if tag == t],
+                                 [r for t, _, r in records(after, "ViewText/Section0") if tag == t])
+            if cli:
+                destination = self.root / out.stem
+                subprocess.run([cli, "export-svg", str(out), "-o", str(destination)], capture_output=True, check=True)
+                self.assertEqual([p.read_bytes() for p in sorted(destination.glob("*.svg"))], baseline)
 
     @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
     def test_hwp5_accept_and_reject_hidden_cell_deletion(self):

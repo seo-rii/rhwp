@@ -899,7 +899,7 @@ def resolve_cell_text(view, body, paragraphs, view_edits, records, target, decis
     return body_edits
 
 
-def binary_text_decision(data, flags, source_stream, decode, frames, raw_records, section_count, tc, decision):
+def binary_decision(data, flags, source_stream, decode, frames, raw_records, section_count, tc, decision):
     if section_count != 1 or flags & ~(1 | 0x4000):
         raise ValueError("Only a single unrestricted binary section supports this decision")
     if len(raw_records) < 2:
@@ -907,8 +907,11 @@ def binary_text_decision(data, flags, source_stream, decode, frames, raw_records
     count = len(raw_records)
     target = raw_records[tc - 1]
     kind = int.from_bytes(target[:4], "little")
-    hidden = int.from_bytes(target[22:], "little")
-    if len(target) != 26 or (kind, hidden) not in ((16, 0), (17, 1)):
+    formatting = kind in (18, 19)
+    if formatting:
+        if decision != "accept" or len(target) != 30 or target[18:22] != struct.pack("<I", 4) or target[26:] != bytes(4):
+            raise ValueError("This HWP5 formatting record cannot be resolved with the requested decision")
+    elif len(target) != 26 or (kind, int.from_bytes(target[22:], "little")) not in ((16, 0), (17, 1)):
         raise ValueError("This decision requires a visible insertion or a hidden deletion")
     before = {n: source_stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
 
@@ -927,6 +930,10 @@ def binary_text_decision(data, flags, source_stream, decode, frames, raw_records
         return bytes(result)
 
     docs = frames(decode(before["DocInfo"]))
+    if formatting:
+        style_tag = 21 if kind == 18 else 25
+        if int.from_bytes(target[22:26], "little") >= sum(tag == style_tag for tag, *_ in docs):
+            raise ValueError("The tracked HWP5 formatting record names an unknown prior style")
     indexes = [i for i, (tag, *_rest) in enumerate(docs) if tag == 96]
     maps = [i for i, (tag, *_rest) in enumerate(docs) if tag == 17]
     if len(maps) != 1 or len(indexes) != count:
@@ -975,17 +982,26 @@ def binary_text_decision(data, flags, source_stream, decode, frames, raw_records
                 p["ranges"].append((left, right, key))
                 if key >> 24 in (16, 17, 18, 19) and key & 0xffffff == tc:
                     text = p["text"] or b""
-                    if (key >> 24 != kind or not left < right <= len(text) // 2
-                            or any(unit[0] < 32 for unit in struct.iter_unpack("<H", text[left * 2:right * 2]))):
-                        raise ValueError("Target HWP5 text includes a control, paragraph break or invalid range")
-                    text[left * 2:right * 2].decode("utf-16-le")
-                    offset = 0
-                    while offset < right:
-                        unit, = struct.unpack_from("<H", text, offset * 2)
-                        width = 8 if 1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23 else 1
-                        if offset < right and left < offset + width and unit < 32:
-                            raise ValueError("Target HWP5 range intersects an inline control")
-                        offset += width
+                    units = len(text) // 2
+                    # Empty HWP5 paragraphs may omit PARA_TEXT while the
+                    # header still counts their single paragraph terminator.
+                    if kind == 19 and p["text"] is None:
+                        header = view[parents[level - 1]][2]
+                        if len(header) >= 4 and int.from_bytes(header[:4], "little") & 0x7fffffff == 1:
+                            units = 1
+                    if key >> 24 != kind or not 0 <= left < right <= units:
+                        raise ValueError("Target HWP5 change has a mismatched kind or invalid range")
+                    if not formatting:
+                        if any(unit[0] < 32 for unit in struct.iter_unpack("<H", text[left * 2:right * 2])):
+                            raise ValueError("Target HWP5 text includes a control or paragraph break")
+                        text[left * 2:right * 2].decode("utf-16-le")
+                        offset = 0
+                        while offset < right:
+                            unit, = struct.unpack_from("<H", text, offset * 2)
+                            width = 8 if 1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23 else 1
+                            if offset < right and left < offset + width and unit < 32:
+                                raise ValueError("Target HWP5 range intersects an inline control")
+                            offset += width
                     p["removed"] += 1
                     total += 1
                 else:
@@ -1003,7 +1019,7 @@ def binary_text_decision(data, flags, source_stream, decode, frames, raw_records
     for i, p in paragraphs.items():
         if p["removed"]:
             spans = [(a, b) for a, b, key in p["ranges"] if key == (tc | kind << 24)]
-            if any(a < y and b > x for a, b in spans for x, y, key in p["ranges"]
+            if not formatting and any(a < y and b > x for a, b in spans for x, y, key in p["ranges"]
                    if key & 0xffffff != tc and key >> 24 in (16, 17)):
                 raise ValueError("Target HWP5 text overlaps an independent insertion or deletion")
             raw = view[i][2]
@@ -1159,14 +1175,17 @@ def binary_inventory(data, offset, decision_output=None, decision=None, include_
                                     i += 8 if (1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23) else 1
                                 item["preview"] = chars.decode("utf-16-le", "replace")[:150]
         for tc, item in items.items():
-            if (not include_capabilities or (item["kind"], item["hidden"]) not in (("Insert", False), ("Delete", True))
+            if (not include_capabilities or (item["kind"], item["hidden"]) not in (("Insert", False), ("Delete", True), ("CharShape", False), ("ParaShape", False))
                     or (decision and tc != offset + 1)):
                 continue
             for which, capability, reason in [("accept", "canAccept", "acceptReason"), ("reject", "canReject", "rejectReason")]:
                 if decision is not None and which != decision:
                     continue
+                if which == "reject" and item["kind"] in ("CharShape", "ParaShape"):
+                    item[reason] = "Restoring the prior HWP5 character or paragraph style is unsupported"
+                    continue
                 try:
-                    candidate = binary_text_decision(data, flags, stream, decode, frames, records, section_count, tc, which)
+                    candidate = binary_decision(data, flags, stream, decode, frames, records, section_count, tc, which)
                     item[capability] = True
                     del item[reason]
                     if decision_output is not None:
