@@ -771,7 +771,24 @@ impl DocumentCore {
             .into_iter()
             .max()
             .unwrap_or(0);
-        (start <= paragraph.text.chars().count()).then_some((0, start))
+        let count = paragraph.text.chars().count();
+        if start > count {
+            return None;
+        }
+        // AutoNumber occupies eight raw units and leaves one space in the
+        // editable text. Replacing that space sends the number to the end in
+        // HWPX, where everything before it becomes the caption prefix.
+        let after_number = !paragraph.controls.is_empty()
+            && paragraph.text.chars().nth(start) == Some(' ')
+            && paragraph.char_offsets.get(start).is_some_and(|offset| {
+                let end = paragraph
+                    .char_offsets
+                    .get(start + 1)
+                    .copied()
+                    .unwrap_or(paragraph.char_count.saturating_sub(1));
+                offset.checked_add(crate::model::control::CTRL_CHAR_CODE_UNITS) == Some(end)
+            });
+        Some((0, start + usize::from(after_number)))
     }
     /// [Task #825] 머리말/꼬리말 안 그림 속성 변경.
     /// path: section[si].paragraphs[outer_para].controls[outer_ctrl] = Header/Footer

@@ -124,6 +124,38 @@ fn picture(core: &DocumentCore, para: usize, ctrl: usize) -> &rhwp::model::image
 }
 
 #[test]
+fn editing_caption_keeps_number_before_description_in_hwp_and_hwpx() {
+    let mut core = blank();
+    let (para, ctrl) = floating_picture(&mut core, r#"{"hasCaption":true}"#);
+    core.set_picture_properties_native(0, para, ctrl, r#"{"captionText":"새 캡션 설명"}"#)
+        .expect("캡션 입력");
+    let check = |core: &DocumentCore| {
+        let caption = picture(core, para, ctrl).caption.as_ref().unwrap();
+        let paragraph = &caption.paragraphs[0];
+        assert!(matches!(
+            paragraph.controls.as_slice(),
+            [Control::AutoNumber(_)]
+        ));
+        let number = paragraph.control_text_positions()[0];
+        assert_eq!(
+            paragraph.text.chars().take(number).collect::<String>(),
+            "그림 "
+        );
+        assert_eq!(
+            paragraph.text.chars().skip(number + 1).collect::<String>(),
+            "새 캡션 설명"
+        );
+    };
+    check(&core);
+    for bytes in [
+        core.export_hwp_native().unwrap(),
+        core.export_hwpx_native().unwrap(),
+    ] {
+        check(&DocumentCore::from_bytes(&bytes).expect("저장본 열기"));
+    }
+}
+
+#[test]
 fn narrowing_a_side_caption_rewraps_its_text() {
     let mut core = blank();
     let (para, ctrl) = floating_picture(
