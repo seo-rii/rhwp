@@ -1612,7 +1612,7 @@ impl NativeEditor {
     }
 }
 
-fn split_at_position(
+pub(super) fn split_at_position(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
 ) -> Result<(), NativeHostError> {

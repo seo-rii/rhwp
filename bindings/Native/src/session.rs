@@ -1194,6 +1194,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "recoveryOpen":true,
         "tableCellTextClipboard":true,
         "atomicImeEdits":true,
+        "imeParagraphBreaks":true,
         "workerTextSearch":true,
         "workerWait":true,
         "replaceAllMatches":true,
