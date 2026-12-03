@@ -615,18 +615,26 @@ class Review:
                 if not len(source_paras) == len(old_paras) == len(new_paras):
                     raise ValueError("Body paragraph boundaries changed")
                 replacements, source_edits = [], []
-                def plain(xml, para):
-                    runs = [n for n in para.children if n.name != PARA+'linesegarray']
-                    if (len(runs)!=1 or runs[0].name!=PARA+'run' or len(runs[0].children)!=1
-                            or any(k.endswith('TcId') for n in (para,runs[0]) for k in n.attrs)):
+                def text_nodes(xml, para):
+                    nodes = []
+                    if any(key.endswith('TcId') for key in para.attrs):
                         return None
-                    text = runs[0].children[0]
-                    if text.name != PARA+'t' or text.children or text.empty:
-                        return None
-                    content=xml.data[text.body:text.close]
-                    return None if b'<' in content else (text,html.unescape(content.decode()))
-                source_values = [plain(original.xml,p) for p in source_paras]
-                frequencies = Counter(v[1] for v in source_values if v is not None)
+                    for run in para.children:
+                        if run.name == PARA+'linesegarray':
+                            continue
+                        if (run.name != PARA+'run' or len(run.children) != 1
+                                or any(key.endswith('TcId') for key in run.attrs)):
+                            return None
+                        node = run.children[0]
+                        if node.name != PARA+'t' or node.children or node.empty:
+                            return None
+                        content = xml.data[node.body:node.close]
+                        if b'<' in content or b'\r' in content:
+                            return None
+                        nodes.append((node,html.unescape(content.decode())))
+                    return nodes or None
+                source_values = [text_nodes(original.xml,p) for p in source_paras]
+                frequencies = Counter(''.join(value for _,value in nodes) for nodes in source_values if nodes)
                 opened, linked = set(), set()
                 for n in original.xml.elements:
                     if n.name == PARA+'p' and opened:
@@ -638,10 +646,10 @@ class Review:
                         key = (kind,n.attrs.get('Id'),n.attrs.get('TcId'))
                         if side=='Begin': opened.add(key)
                         else: opened.discard(key)
-                def skeleton(xml,p,text=None):
+                def skeleton(xml,p,nodes=()):
                     # Studio repaginates subsequent paragraphs after typing. Only
                     # native line-segment cache entries may differ in those rows.
-                    pieces=[(text.body,text.close)] if text is not None else []
+                    pieces=[(node.body,node.close) for node,_ in nodes]
                     pieces.extend((n.start,n.end) for n in p.children if n.name==PARA+'linesegarray'
                                   and all(c.name==PARA+'lineseg' and not c.children for c in n.children))
                     data=xml.data[p.start:p.end]
@@ -655,24 +663,48 @@ class Review:
                         replacements.append((a.start,a.end,new[b.start:b.end]))
                         continue
                     actual = source_values[index]
-                    prev, curr = plain(old_xml,a), plain(new_xml,b)
-                    if not actual or not prev or not curr or actual[1]!=prev[1] or prev[1]==curr[1]:
-                        raise ValueError("The source paragraph or editor operation is not plain text")
-                    if frequencies[prev[1]]!=1:
-                        raise ValueError("The source paragraph text must be unique")
+                    prev, curr = text_nodes(old_xml,a), text_nodes(new_xml,b)
+                    if not actual or not prev or not curr or len(prev) != len(curr):
+                        raise ValueError("The source paragraph or editor operation is not plain formatted text")
+                    old_runs = [value for _,value in prev]
+                    new_runs = [value for _,value in curr]
+                    if [value for _,value in actual] != old_runs or old_runs == new_runs:
+                        raise ValueError("The source and projected text run boundaries must match")
+                    old_text, new_text = ''.join(old_runs), ''.join(new_runs)
+                    if frequencies[old_text] != 1 or old_text == new_text:
+                        raise ValueError("The source paragraph text must be unique and changed")
                     orig = source_paras[index]
                     if original.in_paragraph.get(orig):
                         raise ValueError("A pending revision overlaps the edited paragraph")
                     # Reject multi-paragraph fields and unmatched revision boundaries.
                     if (orig in linked or (index and original.boundary_owners.get(source_paras[index-1]))):
                         raise ValueError("A pending control or paragraph boundary spans the edited paragraph")
-                    source_edits.append((actual[0].body,actual[0].close,html.escape(curr[1],quote=False).encode()))
-                    # Only permit changed text and its derived line segments in the projection.
-                    if skeleton(old_xml,a,prev[0])!=skeleton(new_xml,b,curr[0]):
+                    # Each source run owns its formatting. Keep other runs, XML entities,
+                    # source metadata and independent revision ranges byte-for-byte.
+                    for (node, old_value), new_value in zip(actual,new_runs):
+                        if old_value == new_value:
+                            continue
+                        raw = original.xml.data[node.body:node.close]
+                        left, right = change_window(old_value,new_value)
+                        stop = len(old_value)-right
+                        if b'&' in raw:
+                            offsets = {len(old_value):len(raw)}
+                            for i,token in enumerate(re.finditer(rb'&[^;]+;|[\xc0-\xf4][\x80-\xbf]+|[\x00-\x7f]',raw)):
+                                if i in (left,stop):
+                                    offsets[i] = token.start()
+                            if left not in offsets or stop not in offsets:
+                                raise ValueError("Cannot locate source character boundaries")
+                            start, end = offsets[left], offsets[stop]
+                        else:
+                            start = len(old_value[:left].encode())
+                            end = len(raw)-len(old_value[stop:].encode())
+                        value = new_value[left:len(new_value)-right]
+                        source_edits.append((node.body+start,node.body+end,html.escape(value,quote=False).encode()))
+                    if skeleton(old_xml,a,prev)!=skeleton(new_xml,b,curr):
                         raise ValueError("The editor also changed formatting or paragraph controls")
                     source_edits.extend((n.start,n.end,b'') for n in orig.children if n.name==PARA+'linesegarray')
                     replacements.append((a.start,a.end,new[b.start:b.end]))
-                    changes.append((int(re.fullmatch(r'Contents/section(\d+)\.xml',part_name)[1]),index,prev[1],curr[1]))
+                    changes.append((int(re.fullmatch(r'Contents/section(\d+)\.xml',part_name)[1]),index,old_text,new_text))
                 if old_xml.patch(replacements)!=new:
                     raise ValueError("The editor changed section metadata outside the verified paragraphs")
                 edits[part_name] = source_edits

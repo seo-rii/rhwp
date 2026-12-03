@@ -101,6 +101,26 @@ class Revisions(unittest.TestCase):
                 model.preserve_edits(before,invalid,model.sha,self.root/"invalid.hwpx")
         self.assertFalse((self.root/"invalid.hwpx").exists())
 
+    def test_preserve_text_in_independent_formatted_runs(self):
+        tracked = body(span("insert",1,"보류"))
+        def paragraph(first,second):
+            return f'<hp:p><hp:run charPrIDRef="4"><hp:t>{first}</hp:t></hp:run><hp:run charPrIDRef="9"><hp:t>{second}</hp:t></hp:run></hp:p>'
+        source = package(tracked+paragraph("첫 &#x26; 글","둘째 &#x1F600; 문장"),[R1])
+        original = paragraph("첫 &amp; 글","둘째 😀 문장")
+        updated = paragraph("첫 &amp; 글!","둘째 😀 수정")
+        before = package(body("보류")+original,[])
+        after = package(body("보류")+updated,[])
+        model = Review(source)
+        out = self.root/"formatted.hwpx"
+        model.preserve_edits(before,after,model.sha,out)
+        self.assertEqual(entry(out.read_bytes(),SECTION),entry(source,SECTION).replace(" 글<".encode()," 글!<".encode()).replace(" 문장".encode()," 수정".encode()))
+        for part in (HEADER,"BinData/image.png"):
+            self.assertEqual(entry(out.read_bytes(),part),entry(source,part))
+        for invalid in (updated.replace('charPrIDRef="9"','charPrIDRef="4"'),body("합쳐진 글")):
+            with self.assertRaises(ValueError):
+                model.preserve_edits(before,package(body("보류")+invalid,[]),model.sha,self.root/"invalid.hwpx")
+        self.assertFalse((self.root/"invalid.hwpx").exists())
+
     def test_track_text_roundtrip_preserves_independent_changes_and_source_entities(self):
         source = package(body("원문 &#x26; 😀" + self.independent), [R2])
         model = Review(source)
