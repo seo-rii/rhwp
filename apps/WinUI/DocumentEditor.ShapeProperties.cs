@@ -21,29 +21,30 @@ public sealed partial class DocumentEditor
             if (details is null || !DocumentActionsAvailable || !Current())
                 return;
             var patch = new Dictionary<string, object>();
-            if (!await ShowObjectPropertiesAsync("도형 속성", () => BuildShapeForm(details, patch), 660, Current) ||
-                !Current() || patch.Count == 0)
-                return;
-
-            await EnqueueDirectEdit(async () =>
+            JsonElement currentValues = details.Properties;
+            LivePropertyInputs? liveInputs = null;
+            var form = BuildShapeForm(details, patch, () => currentValues, () => liveInputs?.Changed());
+            await ShowLiveObjectPropertiesAsync("도형 속성", form.Fields, 660, details.Editable, Current, async () =>
             {
-                if (!Current())
-                    return;
+                if (form.Apply?.Invoke() != true || patch.Count == 0) return;
                 await EnsureShapeEditSessionAsync(context, details, token);
                 EditResult edit = await worker.UpdateShapeObjectAsync(context.Page.Target, details.Address, patch, token);
+                if (!edit.Outcome.DocumentChanged) return;
                 await RefreshEditedPageAsync(context.Page, edit);
-                if (!edit.Outcome.DocumentChanged || page is not { PageCount: > 0 } updated)
-                    return;
-                // A wrap or position change can move the shape to a different sheet.
-                // Only restore its outline if the renderer still finds that address.
+                if (page is not { PageCount: > 0 } updated || updated.Target != edit.Target) return;
                 var sheet = updated with { Page = Math.Min(context.Page.Page, updated.PageCount - 1) };
+                var latest = await worker.GetShapeDetailsAsync(edit.Target, details.Address, token);
+                if (latest is null) { CancelObjectPropertiesForTabTransfer(); return; }
+                currentValues = latest.Properties;
                 CaretBounds b = context.Shape.Bounds;
                 var hit = await worker.GetDrawingObjectAtAsync(sheet, b.X + b.Width / 2, b.Y + b.Height / 2,
                     includePictures: false, token);
-                if (hit?.Shape is { } found && details.Address.Matches(found.Address))
-                    SelectShapeObject(new(sheet, found), preservePointer: false);
-                StatusText.Text = "도형 속성을 변경했습니다.";
-            });
+                // Keep the exact object address when an edit moves it off this sheet. Only
+                // draw the selection rectangle for bounds verified at this revision.
+                context = hit?.Shape is { } found && details.Address.Matches(found.Address)
+                    ? new(sheet, found) : new(sheet, context.Shape, BoundsKnown: false);
+                SelectShapeObject(context, preservePointer: false);
+            }, inputs => { liveInputs = inputs; inputs.Watch(form.Fields); });
         }
         catch (Exception error)
         {
@@ -57,7 +58,7 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private ObjectPropertiesForm BuildShapeForm(NativeShapeDetails details, Dictionary<string, object> patch)
+    private ObjectPropertiesForm BuildShapeForm(NativeShapeDetails details, Dictionary<string, object> patch, Func<JsonElement> currentValues, Action changed)
     {
         JsonElement data = details.Properties;
         var inputs = new List<Func<bool>>();
@@ -107,27 +108,27 @@ public sealed partial class DocumentEditor
             string Mode() => mode.SelectedItem is ComboBoxItem { Tag: string kind } ? kind : initialFill;
             var solid = new StackPanel { Spacing = 8 };
             fill.Children.Add(solid);
-            AddColor(solid, "바탕색", "fillBgColor", 0xffffff, () => Mode() == "solid", () => initialFill != "solid");
-            AddColor(solid, "무늬 색", "fillPatColor", 0, () => Mode() == "solid", () => initialFill != "solid");
+            AddColor(solid, "바탕색", "fillBgColor", 0xffffff, () => Mode() == "solid", () => CurrentFill() != "solid");
+            AddColor(solid, "무늬 색", "fillPatColor", 0, () => Mode() == "solid", () => CurrentFill() != "solid");
             Index(solid, "무늬", "fillPatType", -1, -1,
                 ["없음", "가로줄", "세로줄", "오른쪽 올라가는 줄", "오른쪽 내려가는 줄", "격자", "대각 격자"],
-                () => Mode() == "solid", () => initialFill != "solid");
+                () => Mode() == "solid", () => CurrentFill() != "solid");
 
             var gradient = new StackPanel { Spacing = 8 };
             fill.Children.Add(gradient);
             Index(gradient, "유형", "gradientType", 1, 1, ["선형", "원형", "원뿔형", "사각형"],
-                () => Mode() == "gradient", () => initialFill != "gradient");
+                () => Mode() == "gradient", () => CurrentFill() != "gradient");
             Numeric(gradient, "기울기(°)", "gradientAngle", 0, 0, 360, active: () => Mode() == "gradient");
             Numeric(gradient, "가로 중심(%)", "gradientCenterX", 50, 0, 100, active: () => Mode() == "gradient",
-                force: () => initialFill != "gradient");
+                force: () => CurrentFill() != "gradient");
             Numeric(gradient, "세로 중심(%)", "gradientCenterY", 50, 0, 100, active: () => Mode() == "gradient",
-                force: () => initialFill != "gradient");
+                force: () => CurrentFill() != "gradient");
             Numeric(gradient, "번짐(%)", "gradientBlur", 0, 0, 100, active: () => Mode() == "gradient");
 
             var image = new StackPanel { Spacing = 8 };
             fill.Children.Add(image);
             Numeric(image, "문서 안의 그림 번호", "imageBinDataId", 0, 1, ushort.MaxValue, active: () => Mode() == "image",
-                force: () => initialFill != "image");
+                force: () => CurrentFill() != "image");
             Strings(image, "그림 배치", "imageFillMode", Text("imageFillMode", "fitToSize"),
                 [("fitToSize", "크기에 맞춤"), ("zoom", "비율에 맞춤"), ("total", "전체"), ("tileAll", "바둑판식"),
                  ("tileHorzTop", "가로 바둑판식 위"), ("tileHorzBottom", "가로 바둑판식 아래"),
@@ -135,7 +136,7 @@ public sealed partial class DocumentEditor
                  ("center", "가운데"), ("centerTop", "위 가운데"), ("centerBottom", "아래 가운데"),
                  ("leftCenter", "왼쪽 가운데"), ("leftTop", "왼쪽 위"), ("leftBottom", "왼쪽 아래"),
                  ("rightCenter", "오른쪽 가운데"), ("rightTop", "오른쪽 위"), ("rightBottom", "오른쪽 아래"),
-                 ("none", "없음")], () => Mode() == "image", () => initialFill != "image");
+                 ("none", "없음")], () => Mode() == "image", () => CurrentFill() != "image");
             Numeric(image, "밝기", "imageBrightness", 0, -100, 100, active: () => Mode() == "image");
             Numeric(image, "대비", "imageContrast", 0, -100, 100, active: () => Mode() == "image");
             Index(image, "그림 효과", "imageEffect", 0, 0, ["원래 그림", "회색조", "흑백", "워터마크"], () => Mode() == "image");
@@ -164,6 +165,7 @@ public sealed partial class DocumentEditor
         bool Read()
         {
             patch.Clear();
+            validation.Text = "";
             if (placement.Read() is not { } value)
                 return Fail("배치 위치를 확인하세요.");
             Add("treatAsChar", value.TreatAsChar, initialPlacement.TreatAsChar);
@@ -178,6 +180,7 @@ public sealed partial class DocumentEditor
             return inputs.All(read => read());
         }
 
+        string? CurrentFill() => currentValues().TryGetProperty("fillType", out var fill) ? fill.GetString() : null;
         bool Has(string key) => data.TryGetProperty(key, out _);
         bool Flag(string key) => data.TryGetProperty(key, out JsonElement v) && v.ValueKind == JsonValueKind.True;
         string Text(string key, string fallback) => data.TryGetProperty(key, out JsonElement v) &&
@@ -186,7 +189,9 @@ public sealed partial class DocumentEditor
             v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long initial) ? initial : fallback;
         bool Add<T>(string key, T value, T initial, bool always = false) where T : notnull
         {
-            if (always || !EqualityComparer<T>.Default.Equals(value, initial))
+            T previous = currentValues().TryGetProperty(key, out var current) && current.ValueKind is not JsonValueKind.Null
+                ? current.Deserialize<T>()! : initial;
+            if (always || !EqualityComparer<T>.Default.Equals(value, previous))
                 patch[key] = value;
             return true;
         }
@@ -215,8 +220,8 @@ public sealed partial class DocumentEditor
             {
                 if (active?.Invoke() == false)
                     return true;
-                if (hasInitial && field.Value == initial / unit && force?.Invoke() != true)
-                    return true;
+                if (hasInitial && field.Value == initial / unit)
+                    return Add(key, initial, initial, force?.Invoke() == true);
                 if (!double.IsFinite(field.Value) || field.Value < min / unit || field.Value > max / unit)
                     return Fail(title + " 값을 확인하세요.");
                 long value = (long)Math.Round(field.Value * unit, MidpointRounding.AwayFromZero);
@@ -270,9 +275,8 @@ public sealed partial class DocumentEditor
                 if (TryParseCharacterColor(text.Text, out var current))
                     picker.Color = current;
                 var flyout = new Flyout();
-                var ok = new Button { Content = "선택" };
-                ok.Click += (_, _) => { text.Text = FormatCharacterColor(picker.Color); flyout.Hide(); };
-                flyout.Content = new StackPanel { Spacing = 8, Children = { picker, ok } };
+                PropertyColourPicker.Connect(flyout, picker, next => { text.Text = FormatCharacterColor(next); changed(); });
+                flyout.Content = picker;
                 flyout.ShowAt(choose);
             };
             panel.Children.Add(text);
@@ -283,7 +287,13 @@ public sealed partial class DocumentEditor
                     return true;
                 if (!TryParseCharacterColor(text.Text, out Color value))
                     return Fail(title + " 값을 #RRGGBB 형식으로 입력하세요.");
-                return Add(key, value.R | value.G << 8 | value.B << 16, initial, force?.Invoke() == true);
+                int next = value.R | value.G << 8 | value.B << 16;
+                // HWP also uses high COLORREF bits (for example automatic colours).
+                // Editing another field must keep those original bits intact.
+                int previous = currentValues().TryGetProperty(key, out var raw) && raw.TryGetInt64(out long full)
+                    ? (int)(full & 0xffffff) : initial;
+                if (next != previous || force?.Invoke() == true) patch[key] = next;
+                return true;
             });
         }
     }

@@ -14,6 +14,23 @@ internal static partial class LocalAgentSmoke
         DirectoryInfo workspace = Directory.CreateTempSubdirectory("rhwp-agent-smoke-");
         try
         {
+            var scroll = new ChatScrollState();
+            scroll.Observe(540, 540);
+            scroll.Observe(540, 750);
+            Assert(scroll.FollowsEnd, "stream growth before a layout pass keeps following");
+            scroll.Observe(750, 750);
+            scroll.Observe(610, 750);
+            scroll.Observe(610, 950);
+            scroll.Observe(800, 950);
+            Assert(!scroll.FollowsEnd && scroll.LastOffset == 800, "history remains detached through streaming and partial return");
+            scroll.Observe(950, 950);
+            Assert(scroll.FollowsEnd, "only returning to the end restarts following");
+            scroll.PauseFollowing();
+            scroll.Observe(950, 1210);
+            Assert(!scroll.FollowsEnd, "opening an earlier proposal holds the review location while the comparison expands");
+            scroll.Observe(1210, 1210);
+            Assert(scroll.FollowsEnd, "returning to the newest message resumes streaming follow after a comparison");
+            CheckTranscriptOrder();
             CheckLauncherResolution(workspace.FullName);
             await CheckChatAndMcpAsync();
             await CheckPageProvidersAsync();
@@ -49,6 +66,36 @@ internal static partial class LocalAgentSmoke
         {
             workspace.Delete(recursive: true);
         }
+    }
+
+    private static void CheckTranscriptOrder()
+    {
+        var transcript = new LocalAgentTranscript();
+        var rows = new List<object>();
+        void Text(string message, int block, string value, bool append)
+        {
+            transcript.Update(new(message, block, value, append), span =>
+            {
+                if (!rows.Contains(span)) rows.Add(span);
+            });
+        }
+        void Tool(string name) { transcript.StartTool(); rows.Add(name); }
+        string[] Visible() => rows.Select(row => row is LocalAgentTranscript.Span span ? span.Content.ToString() : (string)row)
+            .Where(value => value.Length > 0).ToArray();
+
+        Text("msg", 0, "첫 문장", true);
+        Tool("수정안 1");
+        Text("msg", 0, " 다음", true);
+        Tool("수정안 2");
+        Text("msg", 2, " 셋째", true);
+        Text("msg", 0, "첫 문장 다음", false);
+        Assert(Visible().SequenceEqual(new[] { "첫 문장", "수정안 1", " 다음", "수정안 2", " 셋째" }),
+            "canonical Claude blocks and repeated Codex item IDs preserve both historical tool anchors");
+        Text("msg", 0, "첫 문장 다음 🌱", false);
+        Text("msg", 0, "첫 문장 다음 🌾", false);
+        Text("msg", 2, "", false);
+        Assert(Visible().SequenceEqual(new[] { "첫 문장", "수정안 1", " 다음", "수정안 2", " 🌾" }),
+            "canonical corrections preserve earlier rows, remove empty spans and keep surrogate pairs intact");
     }
 
     private static async Task CheckChatAndMcpAsync()
@@ -102,14 +149,27 @@ internal static partial class LocalAgentSmoke
             ProposalRequest(6, digest),
         ]));
         using var response = new StringWriter();
-        var proposals = new List<LocalAgentProposal>();
-        bool discovered = false;
-        LocalAgentMcpServer.Run(requests, response, context, proposals.Add, () => discovered = true);
+        var review = new LocalAgentReview(context);
+        var calls = new List<(LocalAgentToolCall Tool, bool Running)>();
+        review.ToolActivity += (tool, running) => calls.Add((tool, running));
+        await LocalAgentMcpServer.RunAsync(requests, response, review, CancellationToken.None);
+        var edit = review.Edits.Single();
+        Assert(calls.Count == 8 && calls.Chunk(2).All(pair => pair[0].Running && !pair[1].Running &&
+            ReferenceEquals(pair[0].Tool, pair[1].Tool)) && ReferenceEquals(edit.ToolCall, calls[4].Tool),
+            "even repeated or failed MCP invocations have distinct lifetimes and the proposal belongs to its actual call");
+        var otherTurn = new LocalAgentReview(context);
+        otherTurn.Read();
+        var laterEdit = otherTurn.Propose(edit.Proposal);
+        Assert(!otherTurn.Begin(edit) && !review.Begin(laterEdit), "an identically numbered approval from another turn is never actionable");
+        otherTurn.Finish(edit, LocalAgentEditStatus.Rejected);
+        Assert(edit.Status == LocalAgentEditStatus.Pending && laterEdit.Status == LocalAgentEditStatus.Pending,
+            "old callbacks cannot change either decision");
+        var proposals = review.Edits.Select(e => e.Proposal).ToArray();
         JsonElement[] replies = response.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(ParseLine).ToArray();
         JsonElement document = ParseLine(replies[2].GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!);
-        Assert(discovered && replies.Length == 6 &&
+        Assert(review.Discovered && replies.Length == 6 &&
             replies[0].GetProperty("result").GetProperty("protocolVersion").GetString() == "2025-06-18" &&
-            replies[1].GetProperty("result").GetProperty("tools").GetArrayLength() == 2 &&
+            replies[1].GetProperty("result").GetProperty("tools").GetArrayLength() == 3 &&
             document.GetProperty("text").GetString() == selection && document.GetProperty("sha256").GetString() == digest &&
             replies[3].GetProperty("result").GetProperty("isError").GetBoolean() &&
             !replies[4].GetProperty("result").GetProperty("isError").GetBoolean() &&
@@ -121,6 +181,18 @@ internal static partial class LocalAgentSmoke
         const string id = "12448574312c4a57a70fd6b5a46cff95";
         string[] codex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, context);
         string[] claude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, LocalAgentContext.NoDocument);
+        var selectedModel = new LocalAgentModelOptions("provider/model-v1", "high");
+        string[] customCodex = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Codex, app, id, context, selectedModel);
+        string[] customClaude = LocalAgentCli.ChatProviderArguments(LocalAgentProvider.Claude, app, id, context, selectedModel);
+        int modelIndex = Array.IndexOf(customCodex, "model=\"provider/model-v1\"");
+        Assert(!codex.Any(value => value.StartsWith("model=", StringComparison.Ordinal)) &&
+            !claude.Contains("--model") && !claude.Contains("--effort") &&
+            modelIndex > 0 &&
+            modelIndex < Array.IndexOf(customCodex, "app-server") && customCodex[modelIndex - 1] == "-c" &&
+            customCodex.Contains("model_reasoning_effort=\"high\"") &&
+            customClaude[Array.IndexOf(customClaude, "--model") + 1] == "provider/model-v1" &&
+            customClaude[Array.IndexOf(customClaude, "--effort") + 1] == "high",
+            "chat defaults inherit the CLI and explicit model/effort reach the selected provider");
         JsonElement claudeConfig = ParseLine(claude[Array.IndexOf(claude, "--mcp-config") + 1]);
         Assert(codex.Any(argument => argument.StartsWith("mcp_servers={rhwp=", StringComparison.Ordinal) &&
             argument.Contains(@"C:\\문서 도구\\Rhwp.WinUI.exe", StringComparison.Ordinal)) &&
@@ -176,12 +248,14 @@ internal static partial class LocalAgentSmoke
     public static async Task RunStubAsync(string[] args)
     {
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+        if (args is ["mcp-provider", var streamedProvider, .. var providerFlags])
+        {
+            await RunPageProviderAsync(Enum.Parse<LocalAgentProvider>(streamedProvider), providerFlags);
+            return;
+        }
         string input = await Console.In.ReadToEndAsync();
         switch (args)
         {
-            case ["mcp-provider", var provider, .. var flags]:
-                await RunPageProviderAsync(Enum.Parse<LocalAgentProvider>(provider), flags);
-                return;
             case ["echo", "", Literal]:
                 Assert(Path.GetFileName(Environment.CurrentDirectory).StartsWith("rhwp-agent-smoke-", StringComparison.Ordinal),
                     "injected scratch working directory");

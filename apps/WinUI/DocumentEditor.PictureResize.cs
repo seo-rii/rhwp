@@ -50,6 +50,7 @@ public sealed partial class DocumentEditor
         void Listen(PictureGrip grip)
         {
             Rectangle element = grip.Element;
+            element.Tag = grip;
             element.PointerPressed += (_, args) => BeginPictureResize(picture, outline, grip, grips, args);
             element.PointerMoved += OnPictureResizeMoved;
             element.PointerReleased += OnPictureResizeReleased;
@@ -86,6 +87,7 @@ public sealed partial class DocumentEditor
             pictureLimits is not { MaxDimension: > 0 } limits || !grip.Element.CapturePointer(args.Pointer))
             return;
 
+        SetPictureGripCursor(grip);
         PageClick? click = BeginPageClick(picture.Page, args.GetCurrentPoint(Root).Position, point.Timestamp);
         if (click is not null)
             click.Picture = picture;

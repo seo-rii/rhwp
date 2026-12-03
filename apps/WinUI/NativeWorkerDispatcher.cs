@@ -29,12 +29,11 @@ internal sealed partial class NativeWorkerDispatcher
     private readonly object gate = new();
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closing;
+    private bool tileSamplingAvailable;
 
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
     private DocumentTarget? target;
-    private ulong committedRevision;
-    private bool dirty;
     private bool workerWaitAvailable;
 
     public NativeWorkerDispatcher()
@@ -42,12 +41,23 @@ internal sealed partial class NativeWorkerDispatcher
         new Thread(Run) { IsBackground = true, Name = "RHWP ABI dispatcher" }.Start();
     }
 
+    internal async Task LoadStartupCapabilitiesAsync(params Func<Task>[] readGroups)
+    {
+        // Leave the bounded ABI queue available for creating or opening the first document
+        // while the native DLL and the optional command groups are loading.
+        foreach (var read in readGroups)
+        {
+            if (closing) return;
+            await read();
+        }
+    }
+
     public Task<PageInfo> OpenAsync(string path, CancellationToken cancellation, bool discardChanges = false) =>
         Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation);
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
-        bool discardChanges = false) =>
-        Dispatch(token => OpenFile(path, discardChanges, token), cancellation);
+        bool discardChanges = false, DocumentWorkProgress? progress = null) =>
+        Dispatch(token => OpenFile(path, discardChanges, token, progress), cancellation);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
@@ -55,6 +65,20 @@ internal sealed partial class NativeWorkerDispatcher
 
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation) =>
         Dispatch(token => Render(EnsureWorker(), info, viewport, token), cancellation);
+
+    internal Task<(PageInfo Page, PageFrame? Frame)> MeasureAndRenderTileAsync(PageInfo document,
+        PagePlacement placement, PageViewport viewport, CancellationToken cancellation) =>
+        Dispatch<(PageInfo, PageFrame?)>(token =>
+        {
+            ulong handle = EnsureWorker();
+            PageInfo measured = ReadPage(handle, document.Target, document.FontGeneration, placement.Index,
+                document.PageCount, token);
+            // The estimated placement can be wrong for mixed paper sizes.
+            // Let the UI reflow before using any pixels for that page.
+            if (measured.Width != placement.Width || measured.Height != placement.Height)
+                return (measured, null);
+            return (measured, Render(handle, measured, viewport, token));
+        }, cancellation);
 
     public Task CloseDocumentAsync(CancellationToken cancellation, bool discardChanges = false) =>
         Dispatch(token =>
@@ -64,8 +88,7 @@ internal sealed partial class NativeWorkerDispatcher
             {
                 Submit(handle, new { op = "closeDocument", target = current }, token);
                 target = null;
-                dirty = false;
-                newDocumentBaseline = null;
+                ResetSaveHistory(initiallyDirty: false);
             }
             return true;
         }, cancellation);
@@ -156,6 +179,7 @@ internal sealed partial class NativeWorkerDispatcher
 
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
+        tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
         ShapePropertiesAvailable = HasCapability(capabilities, "shapeObjectProperties");
         ShapeTextAvailable = HasCapability(capabilities, "shapeTextEditing");
@@ -163,12 +187,15 @@ internal sealed partial class NativeWorkerDispatcher
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 
-    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation)
+    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation, DocumentWorkProgress? progress = null)
     {
         CheckDirty(discardChanges);
-        ulong handle = EnsureWorker();
         string fullPath = Path.GetFullPath(path);
-        byte[] contents = ReadFile(fullPath);
+        byte[] contents;
+        using (var file = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
+            contents = ReadDocumentBytes(file, progress, cancellation);
+        progress?.SetStage("문서 여는 중…");
+        ulong handle = EnsureWorker();
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         using var submitted = Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
@@ -190,7 +217,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckDirty(bool discardChanges)
     {
-        if (dirty && !discardChanges)
+        if (IsDirty && !discardChanges)
             throw new InvalidOperationException("문서를 닫기 전에 변경 사항을 저장할지 확인해야 합니다.");
     }
 
@@ -201,16 +228,10 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("문서가 바뀌었습니다.");
 
         if (expected is null)
-        {
-            newDocumentBaseline = null;
-            committedRevision = info.Revision;
-            dirty = info.IsDirty;
-        }
+            ResetSaveHistory(info.IsDirty);
 
         target = info.Target;
-        // Native uses the render revision for its dirty flag. A canceled
-        // composition can advance that revision without keeping any change.
-        return info with { IsDirty = dirty };
+        return info with { IsDirty = IsDirty };
     }
 
     private PageInfo ReadPage(ulong handle, DocumentTarget current, ulong fontGeneration, uint page,
@@ -237,11 +258,15 @@ internal sealed partial class NativeWorkerDispatcher
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation)
     {
-        JsonElement frame = Submit(handle, new
-        {
-            op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
-            viewport.Region, viewport.Scale,
-        }, cancellation);
+        RasterWindow window = tileSamplingAvailable ? viewport.Pixels : viewport.UnpaddedPixels;
+        RenderRegion region = viewport.Region.Width > 0 && viewport.Region.Height > 0 && viewport.Scale > 0
+            ? window.ToNativeRegion(viewport.Scale) : viewport.Region;
+        object request = tileSamplingAvailable && viewport.TilePixels is not null
+            ? new { op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
+                region, viewport.Scale, samplingBorder = PageTile.SamplingBorder }
+            : new { op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
+                region, viewport.Scale };
+        JsonElement frame = Submit(handle, request, cancellation);
         ulong buffer = frame.GetProperty("buffer").GetUInt64();
         try
         {
@@ -258,15 +283,12 @@ internal sealed partial class NativeWorkerDispatcher
 
             int originX = frame.GetProperty("originX").GetInt32();
             int originY = frame.GetProperty("originY").GetInt32();
-            RenderRegion region = viewport.Region;
-            double scale = viewport.Scale;
             int pixelWidth = frame.GetProperty("width").GetInt32();
             int pixelHeight = frame.GetProperty("height").GetInt32();
             int stride = frame.GetProperty("stride").GetInt32();
             int length = frame.GetProperty("byteLength").GetInt32();
-            if (originX != Math.Floor(region.X * scale) || originY != Math.Floor(region.Y * scale) ||
-                originX + (double)pixelWidth != Math.Ceiling((region.X + region.Width) * scale) ||
-                originY + (double)pixelHeight != Math.Ceiling((region.Y + region.Height) * scale) ||
+            if (originX != window.Left || originY != window.Top ||
+                originX + (double)pixelWidth != window.Right || originY + (double)pixelHeight != window.Bottom ||
                 pixelWidth is <= 0 or > PageViewport.MaxRasterDimension ||
                 pixelHeight is <= 0 or > PageViewport.MaxRasterDimension ||
                 stride < pixelWidth * 4L || length <= 0 || length > MaxFrameBytes ||
@@ -285,15 +307,25 @@ internal sealed partial class NativeWorkerDispatcher
         }
     }
 
-    private static byte[] ReadFile(string path)
+    internal static byte[] ReadDocumentBytes(Stream file, DocumentWorkProgress? progress, CancellationToken cancellation)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        cancellation.ThrowIfCancellationRequested();
         long length = file.Length;
         if (length <= 0 || length > MaxDocumentBytes)
             throw new InvalidDataException("문서 크기는 1바이트부터 128MiB까지 지원합니다.");
 
         byte[] bytes = new byte[(int)length];
-        file.ReadExactly(bytes);
+        int read = 0;
+        progress?.ReportBytes(0, (uint)length);
+        while (read < bytes.Length)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int count = file.Read(bytes, read, Math.Min(256 * 1024, bytes.Length - read));
+            if (count == 0) throw new EndOfStreamException("문서를 읽는 중에 파일이 짧아졌습니다.");
+            read += count;
+            progress?.ReportBytes((uint)read, (uint)length);
+        }
+        cancellation.ThrowIfCancellationRequested();
         if (file.ReadByte() != -1)
             throw new IOException("파일을 읽는 중에 파일 크기가 바뀌었습니다.");
 
@@ -324,13 +356,14 @@ internal sealed partial class NativeWorkerDispatcher
         return bgra;
     }
 
-    private JsonElement Submit(ulong handle, object command, CancellationToken cancellation, bool interactive = false)
+    private JsonElement Submit(ulong handle, object command, CancellationToken cancellation, bool interactive = false,
+        PdfPageProgress? pageProgress = null)
     {
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         using var submitted = Send(new { op = "workerSubmit", worker = handle, command });
         return GetCompleted(Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation,
-            interactive));
+            interactive, pageProgress));
     }
 
     private static JsonElement GetCompleted(JsonElement completion)
@@ -341,7 +374,8 @@ internal sealed partial class NativeWorkerDispatcher
         return completion;
     }
 
-    private JsonElement Poll(ulong handle, ulong requestId, CancellationToken cancellation, bool interactive = false)
+    private JsonElement Poll(ulong handle, ulong requestId, CancellationToken cancellation, bool interactive = false,
+        PdfPageProgress? pageProgress = null)
     {
         bool cancelSent = false;
         // The first replies for caret and input usually arrive before the regular polling interval.
@@ -357,9 +391,11 @@ internal sealed partial class NativeWorkerDispatcher
                 cancelSent = true;
             }
 
-            using var polled = workerWaitAvailable
-                ? Send(new { op = "workerPoll", worker = handle, waitMs = PollIntervalMs })
-                : Send(new { op = "workerPoll", worker = handle });
+            using var polled = pageProgress is null
+                ? PollWorker(handle)
+                : ReadSuccess(RhwpNative.WorkerPollWithPageProgress(handle, requestId, workerWaitAvailable ? PollIntervalMs : 0u));
+            if (!cancelSent)
+                pageProgress?.Read(polled.RootElement, requestId);
             JsonElement completion = polled.RootElement.GetProperty("completion");
             if (completion.ValueKind == JsonValueKind.Null)
             {
@@ -387,6 +423,10 @@ internal sealed partial class NativeWorkerDispatcher
             return completion.Clone();
         }
     }
+
+    private JsonDocument PollWorker(ulong handle) => workerWaitAvailable
+        ? Send(new { op = "workerPoll", worker = handle, waitMs = PollIntervalMs })
+        : Send(new { op = "workerPoll", worker = handle });
 
     private void CheckClosing()
     {

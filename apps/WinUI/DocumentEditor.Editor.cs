@@ -42,11 +42,12 @@ public sealed partial class DocumentEditor
 
     private async Task RefreshEditedPageAsync(PageInfo previous, EditResult edit)
     {
-        uint? editedPage = directGeometry?.Caret?.Page;
+        PageCaret? editCaret = directGeometry?.Caret ?? (pendingEditPaint?.Target == previous.Target ? pendingEditPaint?.Caret : null);
         if (edit.Target != previous.Target)
         {
             // Keep the last good image while a new layout and raster are requested.
             // Any in-flight image or accessibility response belongs to the old revision.
+            pendingEditPaint = editCaret is null ? null : (edit.Target, editCaret);
             renderRequest?.Cancel();
             renderTimer.Stop();
             viewVersion++;
@@ -88,7 +89,7 @@ public sealed partial class DocumentEditor
 
         page = updated;
         SetPageSize(updated);
-        QueueRender(priorityPage: editedPage ?? updated.Page);
+        QueueRender(priorityPage: editCaret?.Page ?? updated.Page);
     }
 
     private void ScheduleCommittedRecovery()

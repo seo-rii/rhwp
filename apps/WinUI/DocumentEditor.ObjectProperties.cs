@@ -10,140 +10,115 @@ public sealed partial class DocumentEditor
 {
     private enum ObjectPropertiesAction { Cancel, Apply, PopOut }
     private sealed record ObjectPropertiesForm(FrameworkElement Fields, Func<bool>? Apply);
-    private sealed record NumberDraft(double Value, string Text);
+    private sealed record PropertyPresentation(string Title, Func<bool> Current,
+        CancellationTokenSource Cancellation, TaskCompletionSource Finished);
 
-    private bool objectPropertiesOpen;
+    private PropertyPresentation? propertyPresentation;
+    private long propertyRequest;
+    private bool refreshingPropertySelection;
+    private bool objectPropertiesOpen => propertyPresentation is not null;
     private (TaskCompletionSource<ObjectPropertiesAction> Result, Func<bool>? Apply)? objectPropertiesPane;
 
-    private async Task<bool> ShowObjectPropertiesAsync(string title, Func<ObjectPropertiesForm> makeForm,
-        int height, Func<bool> isCurrentSelection)
-    {
-        if (objectPropertiesOpen)
-            return false;
+    partial void ActivateDockedPropertiesPanel();
 
-        objectPropertiesOpen = true;
+    private async Task ShowLiveObjectPropertiesAsync(string title, FrameworkElement fields, int height, bool editable,
+        Func<bool> current, Func<Task> apply, Action<LivePropertyInputs>? bind = null, bool window = false)
+    {
+        var inputs = new LivePropertyInputs(fields, () => QueuePropertyEditAsync(current, apply));
+        if (editable)
+        {
+            if (bind is null) inputs.Watch(fields);
+            else bind(inputs);
+        }
+        try { await ShowObjectPropertiesAsync(title, new(fields, null), height, current, window); }
+        finally { await inputs.FinishAsync(); }
+    }
+
+    private Task QueuePropertyEditAsync(Func<bool> current, Func<Task> apply) => EnqueueDirectEdit(async () =>
+    {
+        if (closing) return;
+        if (!current())
+        {
+            if (propertyPresentation is { } opened && !opened.Current()) CancelObjectPropertiesForTabTransfer();
+            StatusText.Text = "선택이 변경되었습니다. 편집할 대상의 속성을 다시 여세요.";
+            return;
+        }
+        refreshingPropertySelection = true;
+        try { await apply(); }
+        catch (Exception error)
+        {
+            if (!closing)
+            {
+                // A rejected patch may leave the controls ahead of the document. A new
+                // property session reads the actual native values before the next edit.
+                CancelObjectPropertiesForTabTransfer();
+                StatusText.Text = "속성을 변경할 수 없습니다. " + error.Message;
+            }
+        }
+        finally { refreshingPropertySelection = false; }
+    });
+
+    private void CancelObjectPropertiesOnSelectionChange()
+    {
+        if (!refreshingPropertySelection) CancelObjectPropertiesForTabTransfer();
+    }
+
+    internal void CancelObjectPropertiesForTabTransfer()
+    {
+        propertyPresentation?.Cancellation.Cancel();
+        CancelObjectPropertiesPane();
+    }
+
+    private async Task ShowObjectPropertiesAsync(string title, ObjectPropertiesForm form, int height, Func<bool> current, bool window)
+    {
+        long request = ++propertyRequest;
+        if (propertyPresentation is { } previous)
+        {
+            if (title == previous.Title && previous.Current() && !previous.Cancellation.IsCancellationRequested)
+            {
+                if (objectPropertiesPane is not null) ActivateDockedPropertiesPanel();
+                return;
+            }
+            previous.Cancellation.Cancel();
+            CancelObjectPropertiesPane();
+            await previous.Finished.Task;
+            await pendingDirectEdits;
+        }
+        if (request != propertyRequest || !DocumentActionsAvailable || !current()) return;
+        using var cancel = new CancellationTokenSource();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        propertyPresentation = new(title, current, cancel, done);
         try
         {
-            object?[]? draft = null;
-            while (DocumentActionsAvailable && isCurrentSelection())
+            while (!closing && !cancel.IsCancellationRequested && current())
             {
-                ObjectPropertiesForm form = makeForm();
-                if (draft is not null)
-                    RestoreObjectPropertiesDraft(form.Fields, draft);
-                ObjectPropertiesPresentation presentation = preferences.ObjectProperties;
+                var presentation = window ? ObjectPropertiesPresentation.Window : preferences.ObjectProperties;
                 if (presentation == ObjectPropertiesPresentation.Window)
                 {
                     bool dock = false;
-                    editorBusy = true;
-                    RefreshButtons();
-                    try
-                    {
-                        if (await PropertyWindow.ShowAsync(OwnerWindow, title, form.Fields, form.Apply, height, dock: () => dock = true))
-                            return true;
-                    }
-                    finally
-                    {
-                        editorBusy = false;
-                        if (!closing)
-                            RefreshButtons();
-                    }
-                    if (!dock)
-                        return false;
+                    await PropertyWindow.ShowAsync(OwnerWindow, title, form.Fields, null, height,
+                        dock: window ? null : () => dock = true, cancellation: cancel.Token);
+                    if (!dock) break;
                 }
-                else
-                {
-                    ObjectPropertiesAction action = await ShowObjectPropertiesPaneAsync(title, form.Fields, form.Apply);
-                    if (action != ObjectPropertiesAction.PopOut)
-                        return action == ObjectPropertiesAction.Apply;
-                }
-
-                if (!DocumentActionsAvailable || !isCurrentSelection())
-                    return false;
-
-                draft = ObjectPropertyInputs(form.Fields).Select<Control, object?>(control => control switch
-                {
-                    NumberBox box => new NumberDraft(box.Value, box.Text),
-                    ComboBox box => box.SelectedIndex,
-                    CheckBox box => box.IsChecked,
-                    TextBox box => box.Text,
-                    Expander expander => expander.IsExpanded,
-                    _ => null,
-                }).ToArray();
-                ObjectPropertiesPresentation next = presentation == ObjectPropertiesPresentation.Window
+                else if (await ShowObjectPropertiesPaneAsync(title, form.Fields, null) != ObjectPropertiesAction.PopOut) break;
+                if (closing || cancel.IsCancellationRequested || !current()) break;
+                var next = presentation == ObjectPropertiesPresentation.Window
                     ? ObjectPropertiesPresentation.Side : ObjectPropertiesPresentation.Window;
-                editorBusy = true;
-                try
-                {
-                    await OwnerWindow.SavePreferencesAsync(current => current with { ObjectProperties = next });
-                }
-                catch (Exception error)
-                {
-                    if (!closing)
-                        StatusText.Text = "개체 속성 표시 위치를 저장할 수 없습니다. " + error.Message;
-                }
-                finally
-                {
-                    editorBusy = false;
-                    if (!closing)
-                        RefreshButtons();
-                }
+                try { await OwnerWindow.SavePreferencesAsync(p => p with { ObjectProperties = next }); }
+                catch (Exception error) { StatusText.Text = "개체 속성 표시 위치를 저장할 수 없습니다. " + error.Message; break; }
             }
-            return false;
         }
         finally
         {
-            objectPropertiesOpen = false;
-        }
-    }
-
-    private static IEnumerable<Control> ObjectPropertyInputs(FrameworkElement element)
-    {
-        if (element is Control and (NumberBox or ComboBox or CheckBox or TextBox or Expander))
-            yield return (Control)element;
-        IEnumerable<FrameworkElement> children = element switch
-        {
-            Panel panel => panel.Children.OfType<FrameworkElement>(),
-            Expander { Content: FrameworkElement content } => [content],
-            UserControl { Content: FrameworkElement content } => [content],
-            ScrollViewer { Content: FrameworkElement content } => [content],
-            _ => [],
-        };
-        foreach (FrameworkElement child in children)
-            foreach (Control input in ObjectPropertyInputs(child))
-                yield return input;
-    }
-
-    private static void RestoreObjectPropertiesDraft(FrameworkElement fields, object?[] draft)
-    {
-        var entries = ObjectPropertyInputs(fields).Zip(draft).ToArray();
-        // Aspect-ratio and inline controls update the other fields when checked.
-        foreach (var (control, value) in entries)
-            if (control is CheckBox check)
-                check.IsChecked = (bool?)value;
-        foreach (var (control, value) in entries)
-        {
-            switch (control)
-            {
-                case NumberBox box when value is NumberDraft number:
-                    box.Value = number.Value;
-                    box.Text = number.Text;
-                    break;
-                case ComboBox box when value is int index:
-                    box.SelectedIndex = index;
-                    break;
-                case TextBox box when value is string text:
-                    box.Text = text;
-                    break;
-                case Expander expander when value is bool expanded:
-                    expander.IsExpanded = expanded;
-                    break;
-            }
+            propertyPresentation = null;
+            done.TrySetResult();
         }
     }
 
     private async Task<ObjectPropertiesAction> ShowObjectPropertiesPaneAsync(string title,
         FrameworkElement fields, Func<bool>? apply)
     {
+        var focusBeforeOpening = FocusManager.GetFocusedElement(Root.XamlRoot);
         var result = new TaskCompletionSource<ObjectPropertiesAction>(TaskCreationOptions.RunContinuationsAsynchronously);
         objectPropertiesPane = (result, apply);
         ObjectPropertiesTitle.Text = title;
@@ -152,12 +127,11 @@ public sealed partial class DocumentEditor
         ObjectPropertiesFields.ChangeView(null, 0, null, disableAnimation: true);
         ApplyObjectPropertiesButton.Visibility = apply is null ? Visibility.Collapsed : Visibility.Visible;
         CloseObjectPropertiesButton.Content = apply is null ? "닫기" : "취소";
-        SetObjectPropertiesPaneWidth(EditorWorkspace.ActualWidth);
-        EditorWorkspace.SizeChanged += OnObjectPropertiesWorkspaceSizeChanged;
-        ObjectPropertiesPane.Visibility = Visibility.Visible;
+        ShowEditorSidePanel(EditorSidePanel.Properties);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (objectPropertiesPane?.Result == result && !closing)
+            if (!closing && objectPropertiesPane?.Result == result && activeSidePanel == EditorSidePanel.Properties &&
+                ReferenceEquals(focusBeforeOpening, FocusManager.GetFocusedElement(Root.XamlRoot)))
                 CloseObjectPropertiesButton.Focus(FocusState.Programmatic);
         });
         try
@@ -166,18 +140,12 @@ public sealed partial class DocumentEditor
         }
         finally
         {
-            EditorWorkspace.SizeChanged -= OnObjectPropertiesWorkspaceSizeChanged;
             objectPropertiesPane = null;
-            ObjectPropertiesFields.Content = null;
-            ObjectPropertiesPane.Visibility = Visibility.Collapsed;
+            CloseEditorSidePanel(EditorSidePanel.Properties);
+            if (panelSlide.Animation is null || panelSlide.Open)
+                ObjectPropertiesFields.Content = null;
         }
     }
-
-    private void OnObjectPropertiesWorkspaceSizeChanged(object? sender, SizeChangedEventArgs args) =>
-        SetObjectPropertiesPaneWidth(args.NewSize.Width);
-
-    private void SetObjectPropertiesPaneWidth(double workspaceWidth) =>
-        ObjectPropertiesPane.Width = Math.Min(Math.Clamp(workspaceWidth * 0.36, 344, 440), workspaceWidth * 0.54);
 
     private void OnApplyObjectPropertiesClicked(object sender, RoutedEventArgs args)
     {

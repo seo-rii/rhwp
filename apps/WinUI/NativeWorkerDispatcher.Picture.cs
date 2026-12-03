@@ -36,12 +36,26 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     public Task<EditResult> InsertPictureAsync(DocumentTarget expected, byte[] bytes, CancellationToken cancellation) =>
+        SendPictureAsync(expected, bytes, null, cancellation);
+
+    internal Task<EditResult> InsertAddressedPictureAsync(DocumentTarget expected, byte[] bytes, bool atEnd, TextPosition anchor,
+        double? widthMm, CancellationToken cancellation)
+    {
+        object placement = atEnd ? new { kind = "end" }
+            : anchor.CellPath.Length != 0 ? new { kind = "cell", position = anchor }
+            : new { kind = "after", anchor.Section, anchor.Paragraph, anchor.ScalarOffset };
+        return SendPictureAsync(expected, bytes, new { placement, widthMm }, cancellation);
+    }
+
+    private Task<EditResult> SendPictureAsync(DocumentTarget expected, byte[] bytes, object? options, CancellationToken cancellation) =>
         Dispatch(token =>
         {
             ulong handle = EnsureWorker();
-            using var submitted = Send(new { op = "workerInsertPicture", worker = handle, target = expected }, bytes);
-            ulong request = submitted.RootElement.GetProperty("requestId").GetUInt64();
-            JsonElement reply = GetCompleted(Poll(handle, request, token, interactive: true));
+            object request = options is null ? new { op = "workerInsertPicture", worker = handle, target = expected } :
+                new { op = "workerInsertPictureAt", worker = handle, target = expected, options };
+            using var submitted = Send(request, bytes);
+            ulong requestId = submitted.RootElement.GetProperty("requestId").GetUInt64();
+            JsonElement reply = GetCompleted(Poll(handle, requestId, token, interactive: true));
             if (reply.GetProperty("kind").GetString() != "edited")
                 throw new InvalidDataException("Native 그림 삽입 응답이 올바르지 않습니다.");
             return AdoptEditOutcome(expected, reply);

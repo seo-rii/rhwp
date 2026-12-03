@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record CellFormatTarget(TextSelection Selection, bool All);
+internal sealed record CellFormatTarget(TextSelection Selection, bool All, uint[]? Cells = null);
 internal sealed record NativeCellAppearance(int SelectedCellCount, bool Editable, JsonElement Values,
     NativeSelectionFormatting? Formatting, byte? StyleId, NativeParagraphStyleCatalog StyleCatalog);
 
@@ -17,10 +17,10 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<NativeCellAppearance> ReadCellAppearanceAsync(DocumentTarget expected, CellFormatTarget cells,
         CancellationToken cancellation) => Dispatch(token =>
     {
-        JsonElement reply = Submit(EnsureWorker(), new
+        JsonElement reply = Submit(EnsureWorker(), WithCellIndices(new
         {
             op = "tableCellAppearance", target = expected, selection = cells.Selection, all = cells.All,
-        }, token, interactive: true);
+        }, cells.Cells), token, interactive: true);
         if (reply.GetProperty("kind").GetString() != "tableCellAppearance" ||
             Read<DocumentTarget>(reply.GetProperty("target")) != expected)
             throw new InvalidDataException("셀 서식을 읽는 동안 문서가 바뀌었습니다.");
@@ -29,8 +29,8 @@ internal sealed partial class NativeWorkerDispatcher
 
     public Task<EditResult> SetCellAppearanceAsync(DocumentTarget expected, CellFormatTarget cells,
         string borderScope, Dictionary<string, object> properties, CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new
+        ApplyFormattingCommand(expected, WithCellIndices(new
         {
             command = "formatTableCells", selection = cells.Selection, all = cells.All, borderScope, properties,
-        }, cancellation);
+        }, cells.Cells), cancellation);
 }

@@ -68,149 +68,126 @@ public sealed partial class DocumentEditor
         await UpdateDirectGeometryAsync(followCaret: true);
     });
 
-    private async void OnPageColumnsClicked(object sender, RoutedEventArgs args)
+    private async void OnPageColumnsClicked(object sender, RoutedEventArgs args) => await ShowPageColumnsAsync((sender as FrameworkElement)?.Tag as string);
+
+    private async Task ShowPageColumnsAsync(string? preset, PageInfo? restorePage = null)
     {
         await SettleDirectInputAsync();
-        if (!pageLayoutCommandsAvailable || !DocumentActionsAvailable || page is not { } requested)
+        if (!pageLayoutCommandsAvailable || !DocumentActionsAvailable || (restorePage ?? page) is not { } requested)
             return;
 
-        editorBusy = true;
-        RefreshButtons();
         try
         {
-            CancellationToken token = CancellationToken.None;
+            var token = CancellationToken.None;
             NativePageSetup setup = await worker.GetPageSetupAsync(requested, token);
-            NativePageColumns original = setup.Columns ??
-                throw new InvalidDataException("Native 단 설정을 읽을 수 없습니다.");
-            NativePageColumns? columns = sender is FrameworkElement { Tag: string preset } &&
-                int.TryParse(preset, out int count)
-                ? new NativePageColumns(count, 0, true, 2268)
-                : await ChoosePageColumnsAsync(original);
-            if (columns is null || columns == original || closing ||
-                page is not { } active || active.Target != requested.Target)
-                return;
-            if (editorInfo is not { Editing: true } info || info.Target != requested.Target)
+            if (page?.Target != requested.Target || setup.Columns is not { } original) return;
+            if (int.TryParse(preset, out int count))
             {
-                if (setup.StartPosition is not { } start)
-                    throw new InvalidOperationException("현재 구역에 편집할 본문 위치가 없습니다.");
-                editorInfo = await worker.BeginEditAsync(requested.Target, new TextSelection(start, start), token);
+                var columns = new NativePageColumns(count, 0, true, 2268);
+                if (columns != original)
+                    await QueuePropertyEditAsync(() => page?.Target == requested.Target, async () =>
+                    {
+                        await EnsureSectionEditAsync(requested, setup.StartPosition);
+                        var edit = await worker.SetPageColumnsAsync(requested.Target, setup.Section, columns, token);
+                        await RefreshEditedPageAsync(requested, edit);
+                    });
+                return;
             }
-            EditResult edit = await worker.SetPageColumnsAsync(active.Target, setup.Section, columns, token);
-            await RefreshEditedPageAsync(active, edit);
-            await UpdateDirectGeometryAsync(followCaret: false, focus: directEditing);
+            const double unitsPerMm = 7200 / 25.4;
+            var number = new NumberBox { Header = "단 수", Minimum = 1, Maximum = 8, Value = original.Count,
+                SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
+            var gap = new NumberBox { Header = "단 간격 (mm)", Minimum = 0, Maximum = short.MaxValue / unitsPerMm,
+                Value = Math.Round(original.Gap / unitsPerMm, 2), SmallChange = .5, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
+            var kind = new ComboBox { Header = "단 종류", HorizontalAlignment = HorizontalAlignment.Stretch,
+                Items = { "일반", "배분", "평행" }, SelectedIndex = original.Kind };
+            var same = new CheckBox { Content = "모든 단을 같은 너비로", IsChecked = original.SameWidth };
+            var fields = new StackPanel { Spacing = 12, Children = { number, kind, gap, same } };
+            AutomationProperties.SetAutomationId(number, "PageColumnsCount");
+            AutomationProperties.SetAutomationId(gap, "PageColumnsGap");
+            var last = original;
+            await ShowLiveSectionAsync("다단 설정", fields, 340, requested, setup.Section, setup.StartPosition, async active =>
+            {
+                if (!double.IsFinite(number.Value) || number.Value != Math.Truncate(number.Value) ||
+                    !double.IsFinite(gap.Value) || kind.SelectedIndex < 0) return null;
+                int units = gap.Value == Math.Round(original.Gap / unitsPerMm, 2) ? original.Gap : (int)Math.Round(gap.Value * unitsPerMm);
+                var next = new NativePageColumns((int)number.Value, kind.SelectedIndex, same.IsChecked == true, units);
+                if (next == last) return null;
+                var edit = await worker.SetPageColumnsAsync(active.Target, setup.Section, next, token);
+                last = next;
+                return edit;
+            });
         }
-        catch (Exception error)
-        {
-            StatusText.Text = "다단 설정을 적용할 수 없습니다. " + error.Message;
-        }
-        finally
-        {
-            editorBusy = false;
-            RefreshButtons();
-        }
+        catch (Exception error) { if (!closing) StatusText.Text = "다단 설정을 열 수 없습니다. " + error.Message; }
     }
 
-    private async Task<NativePageColumns?> ChoosePageColumnsAsync(NativePageColumns initial)
-    {
-        const double unitsPerMillimeter = 7200 / 25.4;
-        var count = new NumberBox { Header = "단 수", Minimum = 1, Maximum = 8,
-            Value = Math.Clamp(initial.Count, 1, 8), SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
-        var gap = new NumberBox { Header = "단 간격(mm)", Minimum = 0, Maximum = short.MaxValue / unitsPerMillimeter,
-            Value = Math.Round(initial.Gap / unitsPerMillimeter, 2),
-            SmallChange = 0.5, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
-        var kind = new ComboBox { Header = "단 종류", HorizontalAlignment = HorizontalAlignment.Stretch,
-            Items = { "일반", "배분", "평행" }, SelectedIndex = initial.Kind };
-        var same = new CheckBox { Content = "모든 단을 같은 너비로", IsChecked = initial.SameWidth };
-        var panel = new StackPanel { Spacing = 12, Children = { count, kind, gap, same } };
-        AutomationProperties.SetAutomationId(count, "PageColumnsCount");
-        AutomationProperties.SetAutomationId(gap, "PageColumnsGap");
-        var dialog = new ContentDialog { Title = "다단 설정", Content = panel, XamlRoot = Root.XamlRoot,
-            PrimaryButtonText = "적용", CloseButtonText = "취소", DefaultButton = ContentDialogButton.Primary };
-        dialog.PrimaryButtonClick += (_, args) => args.Cancel =
-            !double.IsFinite(count.Value) || count.Value != Math.Truncate(count.Value) ||
-            !double.IsFinite(gap.Value) || kind.SelectedIndex < 0;
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-            return null;
-        return new NativePageColumns((int)count.Value, kind.SelectedIndex, same.IsChecked == true,
-            (int)Math.Round(gap.Value * unitsPerMillimeter));
-    }
+    private async void OnPageBorderFillClicked(object sender, RoutedEventArgs args) => await ShowPageBorderFillAsync();
 
-    private async void OnPageBorderFillClicked(object sender, RoutedEventArgs args)
+    private async Task ShowPageBorderFillAsync(PageInfo? restorePage = null)
     {
         await SettleDirectInputAsync();
-        if (!pageBorderFillAvailable || !DocumentActionsAvailable || page is not { } requested)
-            return;
-        editorBusy = true;
-        RefreshButtons();
+        if (!pageBorderFillAvailable || !DocumentActionsAvailable || (restorePage ?? page) is not { } requested) return;
         try
         {
-            CancellationToken token = CancellationToken.None;
-            NativePageBorderFill original = await worker.GetPageBorderFillAsync(requested, token);
-            var dialog = new PageBorderFillDialog(original);
-            if (!await PropertyWindow.ShowAsync(OwnerWindow, "쪽 테두리/배경", dialog, dialog.TryApply, height: 660) ||
-                dialog.Changes.Count == 0 || closing || page is not { } active || active.Target != requested.Target)
-                return;
-            if (editorInfo is not { Editing: true } editing || editing.Target != active.Target)
+            var token = CancellationToken.None;
+            var original = await worker.GetPageBorderFillAsync(requested, token);
+            var form = new PageBorderFillDialog(original);
+            var previous = original.Properties;
+            await ShowLiveSectionAsync("쪽 테두리/배경", form, 660, requested, original.Section, original.StartPosition, async active =>
             {
-                if (original.StartPosition is not { } start)
-                    throw new InvalidOperationException("현재 구역에 편집할 본문 위치가 없습니다.");
-                editorInfo = await worker.BeginEditAsync(active.Target, new TextSelection(start, start), token);
-            }
-            EditResult edit = await worker.SetPageBorderFillAsync(active.Target, original.Section, dialog.Changes, token);
-            await RefreshEditedPageAsync(active, edit);
-            await UpdateDirectGeometryAsync(followCaret: false, focus: directEditing);
+                if (!form.TryApply(previous) || form.Changes.Count == 0) return null;
+                var result = await worker.SetPageBorderFillAsync(active.Target, original.Section, form.Changes, token);
+                if (result.Outcome.DocumentChanged)
+                    previous = (await worker.GetPageBorderFillAsync(active with { Target = result.Target }, token)).Properties;
+                return result;
+            }, form.Bind);
         }
-        catch (Exception error)
-        {
-            StatusText.Text = "쪽 테두리/배경을 적용할 수 없습니다. " + error.Message;
-        }
-        finally
-        {
-            editorBusy = false;
-            RefreshButtons();
-        }
+        catch (Exception error) { if (!closing) StatusText.Text = "쪽 테두리/배경을 열 수 없습니다. " + error.Message; }
     }
 
-    private async void OnPageSetupClicked(object sender, RoutedEventArgs args)
+    private async void OnPageSetupClicked(object sender, RoutedEventArgs args) => await ShowPageSetupAsync();
+
+    private async Task ShowPageSetupAsync(PageInfo? restorePage = null)
     {
         await SettleDirectInputAsync();
-        if (!pageSetupAvailable || !DocumentActionsAvailable || page is not { } current)
-            return;
-
-        editorBusy = true;
-        RefreshButtons();
+        if (!pageSetupAvailable || !DocumentActionsAvailable || (restorePage ?? page) is not { } requested) return;
         try
         {
-            CancellationToken token = CancellationToken.None;
-            NativePageSetup setup = await worker.GetPageSetupAsync(current, token);
-            var dialog = new PageSetupDialog(setup.Settings);
-            if (!await PropertyWindow.ShowAsync(OwnerWindow, "쪽 설정", dialog, dialog.TryApply, height: 560) ||
-                dialog.Result is not { } settings || settings == setup.Settings || closing ||
-                page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
-                return;
-
-            if (editorInfo is not { Editing: true } info || info.Target != current.Target)
+            var token = CancellationToken.None;
+            var setup = await worker.GetPageSetupAsync(requested, token);
+            var form = new PageSetupDialog(setup.Settings);
+            var last = setup.Settings;
+            await ShowLiveSectionAsync("쪽 설정", form, 560, requested, setup.Section, setup.StartPosition, async active =>
             {
-                if (setup.StartPosition is not { } start)
-                {
-                    StatusText.Text = "현재 구역에서 편집할 수 있는 본문 위치를 찾지 못했습니다.";
-                    return;
-                }
-                editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
-            }
+                if (!form.TryApply() || form.Result is not { } next || next == last) return null;
+                var result = await worker.SetPageSetupAsync(active.Target, setup.Section, next, token);
+                last = next;
+                return result;
+            });
+        }
+        catch (Exception error) { if (!closing) StatusText.Text = "쪽 설정을 열 수 없습니다. " + error.Message; }
+    }
 
-            EditResult edit = await worker.SetPageSetupAsync(current.Target, setup.Section, settings, token);
-            await RefreshEditedPageAsync(active, edit);
-            await UpdateDirectGeometryAsync(followCaret: false, focus: directEditing);
-        }
-        catch (Exception error)
+    private async Task ShowLiveSectionAsync(string title, FrameworkElement fields, int height, PageInfo requested, uint section,
+        TextPosition? start, Func<PageInfo, Task<EditResult?>> commit, Action<LivePropertyInputs>? bind = null)
+    {
+        var expected = requested.Target;
+        bool Current() => page is { } active && active.Target == expected && active.FontGeneration == requested.FontGeneration &&
+            (active.Section is null || active.Section == section);
+        await ShowLiveObjectPropertiesAsync(title, fields, height, true, Current, async () =>
         {
-            StatusText.Text = "쪽 설정을 적용할 수 없습니다. " + error.Message;
-        }
-        finally
-        {
-            editorBusy = false;
-            RefreshButtons();
-        }
+            if (page is not { } current) return;
+            await EnsureSectionEditAsync(current, start);
+            if (await commit(current) is not { } edit || !edit.Outcome.DocumentChanged) return;
+            await RefreshEditedPageAsync(current, edit);
+            await UpdateDirectGeometryAsync(followCaret: false, focus: false);
+            expected = edit.Target;
+        }, bind, window: true);
+    }
+
+    private async Task EnsureSectionEditAsync(PageInfo current, TextPosition? start)
+    {
+        if (editorInfo is { Editing: true } info && info.Target == current.Target) return;
+        if (start is null) throw new InvalidOperationException("현재 구역에 편집할 본문 위치가 없습니다.");
+        editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), CancellationToken.None);
     }
 }

@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Windows.Foundation;
 using Windows.System;
 
 namespace Rhwp.WinUI;
@@ -14,6 +15,8 @@ public sealed partial class DocumentEditor
     private ulong zoomRequest;
     private readonly PinchZoomState pinchZoom = new();
     private float? requestedNativeZoom;
+    private PageViewAnchor? requestedZoomAnchor;
+    private Point? pinchFocalPoint;
     private double ViewZoom => zoom * pinchZoom.Scale;
     private bool PinchOwnsViewport => pinchZoom.OwnsViewport || PageScroll.ZoomFactor != pinchZoom.Scale ||
         (requestedNativeZoom is float requested && PageScroll.ZoomFactor != requested);
@@ -50,8 +53,24 @@ public sealed partial class DocumentEditor
         return true;
     }
 
-    private void OnViewChanging(object? sender, ScrollViewerViewChangingEventArgs args) =>
+    private void OnViewChanging(object? sender, ScrollViewerViewChangingEventArgs args)
+    {
+        // When the compositor scales about a point, its offsets change by that
+        // point's distance from the content origin times the change in scale.
+        var next = args.NextView;
+        double ratio = next.ZoomFactor / (double)PageScroll.ZoomFactor;
+        if (pinchFocalPoint is null && requestedNativeZoom is null && continuousPages is { } layout &&
+            suspendedView is null && Math.Abs(ratio - 1) > 0.001)
+        {
+            double width = PageScroll.ViewportWidth;
+            double before = layout.HorizontalInset(zoom * PageScroll.ZoomFactor, width);
+            double after = layout.HorizontalInset(zoom * next.ZoomFactor, width);
+            pinchFocalPoint = new Point(
+                Math.Clamp((next.HorizontalOffset - after - (PageScroll.HorizontalOffset - before) * ratio) / (ratio - 1), 0, width),
+                Math.Clamp((next.VerticalOffset - PageScroll.VerticalOffset * ratio) / (ratio - 1), 0, PageScroll.ViewportHeight));
+        }
         ObservePinchScale(args.NextView.ZoomFactor);
+    }
 
     private void ObservePinchScale(float factor)
     {
@@ -74,7 +93,10 @@ public sealed partial class DocumentEditor
         if (!pinchZoom.OwnsViewport)
         {
             if (!isIntermediate && requestedNativeZoom == factor)
+            {
                 requestedNativeZoom = null;
+                requestedZoomAnchor = null;
+            }
             return false;
         }
         if (isIntermediate)
@@ -83,13 +105,22 @@ public sealed partial class DocumentEditor
         bool changed = pinchZoom.Settle(factor);
         if (changed && requestedNativeZoom != factor)
             zoomFitMode = null;
+        PageViewAnchor? anchor = requestedNativeZoom == factor ? requestedZoomAnchor : null;
         requestedNativeZoom = null;
+        requestedZoomAnchor = null;
         if (changed)
         {
             UpdateNativeZoomLimits();
+            if (continuousPages is { } layout && layout.TryGet(0, out _))
+            {
+                if (anchor is null && pinchFocalPoint is { } focus)
+                    anchor = layout.CaptureAnchor(CurrentViewportOffset, ViewZoom, PageScroll.ViewportWidth, focus.X, focus.Y);
+                ReflowViewport(layout, anchor);
+            }
             RefreshViewportOverlays(page);
             RefreshButtons();
         }
+        pinchFocalPoint = null;
         // ViewChanged handles the final pan and schedules tiles at ViewZoom.
         // The page visuals and their compositor transform stay in place.
         return false;
@@ -97,6 +128,8 @@ public sealed partial class DocumentEditor
 
     private void ResetDocumentZoom(double documentZoom)
     {
+        pinchFocalPoint = null;
+        requestedZoomAnchor = null;
         zoom = documentZoom;
         pinchZoom.Settle(PageScroll.ZoomFactor);
         // A different document has its own canvas scale. Normalize the native
@@ -184,9 +217,14 @@ public sealed partial class DocumentEditor
     private void ApplyZoom(PageInfo current, ContinuousPageLayout layout, double nextZoom,
         PagePlacement? sheet = null, bool alignPageTop = false)
     {
-        double ratio = nextZoom / ViewZoom;
-        double left = PageScroll.HorizontalOffset * ratio;
-        double top = PageScroll.VerticalOffset * ratio;
+        var anchor = CaptureReadingAnchor(layout);
+        if (sheet is { } fit)
+        {
+            anchor = layout.CaptureAnchor(CurrentViewportOffset, ViewZoom, PageScroll.ViewportWidth,
+                PageScroll.ViewportWidth / 2, 0, fit) with { X = fit.Width / 2, ScreenX = PageScroll.ViewportWidth / 2 };
+            if (alignPageTop)
+                anchor = anchor with { Y = 0, ScreenY = 0 };
+        }
         float? native = null;
         if (nextZoom != ViewZoom)
         {
@@ -196,6 +234,7 @@ public sealed partial class DocumentEditor
             {
                 zoom = nextZoom;
                 UpdateNativeZoomLimits();
+                layout.SetAvailableWidth(PageScroll.ViewportWidth / nextZoom);
                 UpdatePageExtent(layout);
                 PageScroll.UpdateLayout();
             }
@@ -206,6 +245,7 @@ public sealed partial class DocumentEditor
                 native = (float)(nextZoom / zoom);
                 PageScroll.MinZoomFactor = Math.Min(PageScroll.MinZoomFactor, native.Value);
                 requestedNativeZoom = native;
+                requestedZoomAnchor = anchor;
             }
         }
         else if (sheet is null)
@@ -213,14 +253,12 @@ public sealed partial class DocumentEditor
             return;
         }
 
-        if (sheet is { } placement)
+        var offset = layout.RestoreAnchor(anchor, nextZoom, PageScroll.ViewportWidth);
+        if (!PageScroll.ChangeView(offset.Left, offset.Top, native, disableAnimation: true))
         {
-            left = Math.Max(0, (placement.Left + placement.Width / 2) * nextZoom - PageScroll.ViewportWidth / 2);
-            if (alignPageTop)
-                top = placement.Top * nextZoom;
-        }
-        if (!PageScroll.ChangeView(left, top, native, disableAnimation: true))
             requestedNativeZoom = null;
+            requestedZoomAnchor = null;
+        }
         RefreshViewportOverlays(current);
         RefreshButtons();
         QueueRender();
@@ -230,7 +268,7 @@ public sealed partial class DocumentEditor
     {
         CancelKeyboardNavigation();
         QueueRender();
-        if (zoomFitMode is null || fitResizeScheduled || PinchOwnsViewport)
+        if (fitResizeScheduled || PinchOwnsViewport || suspendedView is not null)
             return;
 
         // SizeChanged runs during layout. Read the actual viewport after that pass.
@@ -239,8 +277,15 @@ public sealed partial class DocumentEditor
         {
             try
             {
+                if (closing || suspendedView is not null || PinchOwnsViewport)
+                    return;
                 if (request == zoomRequest && zoomFitMode is { } mode)
                     await FitZoomAsync(mode, userInitiated: false);
+                if (continuousPages is { } layout && !PinchOwnsViewport)
+                {
+                    ReflowViewport(layout);
+                    UpdateDocumentEnd(layout);
+                }
             }
             finally
             {

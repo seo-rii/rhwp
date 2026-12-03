@@ -1,6 +1,70 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
+{
+    await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-objects-contract-only"] or ["--local-agent-objects-contract-only", _])
+{
+    await LocalAgentObjectSmoke.RunAsync(args.Length > 1 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-review-worker"] or ["--local-agent-review-worker", _])
+{
+    await LocalAgentBatchSmoke.RunWorkerAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-batch-contract-only"])
+{
+    await LocalAgentBatchSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--local-agent-conversation-contract-only"])
+{
+    await LocalAgentConversationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--explorer-preview-registration-contract-only"])
+{
+    ExplorerPreviewRegistrationSmoke.Run();
+    return;
+}
+
+if (args is ["--status-progress-contract-only"])
+{
+    StatusProgressSmoke.Run();
+    return;
+}
+
+if (args is ["--image-tile-seam-fixture", var imageFixture])
+{
+    await ResponsivePaintSmoke.WritePictureFixtureAsync(imageFixture);
+    return;
+}
+
+if (args is ["--typing-paint-contract-only"])
+{
+    await ResponsivePaintSmoke.RunAsync();
+    return;
+}
+
+// The interactive Windows probe copies this test host to a private PATH directory.
+if (Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_FIXTURE_APP") is { Length: > 0 } editorExe &&
+    Path.GetFileNameWithoutExtension(Environment.ProcessPath) is "codex" or "claude")
+{
+    Console.InputEncoding = Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+    var provider = args.Contains("app-server") ? LocalAgentProvider.Codex : LocalAgentProvider.Claude;
+    await LocalAgentSmoke.RunPageProviderAsync(provider, args, editorExe);
+    return;
+}
+
 if (args is ["--document-backup-contract-only"])
 {
     await DocumentBackupSmoke.RunAsync();
@@ -10,6 +74,36 @@ if (args is ["--document-backup-contract-only"])
 if (args is ["--status-navigation-contract-only"])
 {
     await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--document-recovery-contract-only"])
+{
+    await RecoverySmoke.RunAsync();
+    return;
+}
+
+if (args is ["--app-update-contract-only"])
+{
+    await AppUpdateSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--shortcut-settings-contract-only"])
+{
+    EditorShortcutSmoke.Run();
+    return;
+}
+
+if (args is ["--workspace-contract-only"])
+{
+    await WorkspaceSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--startup-capability-contract-only"])
+{
+    await StartupCapabilitySmoke.RunAsync();
     return;
 }
 
@@ -43,6 +137,18 @@ if (args is [LocalAgentMcpServer.Command, var sessionId])
     return;
 }
 
+if (args is ["--local-agent-picture-worker"] or ["--local-agent-picture-worker", _])
+{
+    await LocalAgentSmoke.CheckPictureToolAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
+if (args is ["--local-agent-table-worker"] or ["--local-agent-table-worker", _])
+{
+    await LocalAgentSmoke.CheckTableToolsAsync(args.Length == 2 ? args[1] : null);
+    return;
+}
+
 if (args is ["--local-agent-page-worker", var fixture])
 {
     await LocalAgentSmoke.CheckPageWorkerAsync(fixture);
@@ -73,6 +179,12 @@ if (args is ["--pdf-contract-only"])
     return;
 }
 
+if (args is ["--live-property-contract-only"])
+{
+    LivePropertySmoke.Run();
+    return;
+}
+
 if (args is ["--table-object-contract-only"])
 {
     await TableObjectSmoke.RunAsync();
@@ -88,6 +200,7 @@ if (args.Length != 2 && !testLivePdf)
 PinchZoomSmoke.Run();
 DrawingInteractionSmoke.Run();
 await StatusNavigationSmoke.RunAsync();
+await StartupCapabilitySmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
 try

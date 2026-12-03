@@ -87,6 +87,20 @@ public sealed partial class MainWindow
         try
         {
             destination.InsertTab(tab, Math.Clamp(index, 0, destination.tabs.TabItems.Count));
+            if (destination.createdForTabTearOut)
+            {
+                // The control shows the real torn-out window after this callback returns.
+                // Keep the existing transfer rollback if DWM cannot reveal the attached editor.
+                if (destination.reservedWindowCloaked)
+                {
+                    NativeTabDrop.RevealReservedWindow(destination.TabWindowHandle);
+                    destination.reservedWindowCloaked = false;
+                }
+                destination.AppWindow.IsShownInSwitchers = true;
+                // WinUI may have activated this HWND while it was still an empty host.
+                if (NativeTabDrop.IsForeground(destination.TabWindowHandle))
+                    app.RememberDocumentWindow(destination);
+            }
         }
         catch (Exception error) when (error is InvalidOperationException or COMException or ArgumentException)
         {

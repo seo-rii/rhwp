@@ -60,55 +60,80 @@ public partial class App : Application
         DispatcherQueue ui = DispatcherQueue.GetForCurrentThread();
         try
         {
-            launchRouter = await EditorLaunchRouter.StartAsync(path, (document, permit) =>
+            var routing = await EditorLaunchRouter.StartAsync(path, (request, cancellation) =>
             {
                 lock (launchGate)
                 {
-                    if (exiting) return false;
+                    if (exiting || updateHandoff) return Task.FromResult(false);
+                    var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     pendingLaunches++;
-                    if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(document, permit))) return true;
+                    if (ui.TryEnqueue(() => OpenRedirectedWindowAsync(request, accepted, cancellation))) return accepted.Task;
                     pendingLaunches--;
-                    return false;
+                    return Task.FromResult(false);
                 }
             });
-            if (launchRouter is null)
+            if (routing.Redirected)
             {
                 Exit();
                 return;
             }
+            launchRouter = routing.Router;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or System.Runtime.InteropServices.COMException)
         {
             Debug.WriteLine(ex);
         }
-        try { await OpenStartupWindowAsync(path, recover: launchRouter is not null); }
-        finally { launchOrder.Release(); }
-    }
-
-    private async void OpenRedirectedWindowAsync(string? path, Semaphore permit)
-    {
-        await launchOrder.WaitAsync();
         try
         {
-            if (exiting || !EditorLaunchRequest.Claim(permit)) return;
+            if (!await RestoreWorkspaceAsync(path))
+                await OpenStartupWindowAsync(path, recover: launchRouter is not null);
+            StartWorkspaceJournal();
+        }
+        finally { launchOrder.Release(); }
+        // A portable upgrade keeps an existing opt-in and installs the Details pane provider.
+        // Registry reads and copying the versioned payload must not block the first document.
+        try { await Task.Run(ExplorerPreviewWindows.UpgradeIfEnabled); }
+        catch (Exception ex) { Debug.WriteLine(ex); }
+    }
+
+    private async void OpenRedirectedWindowAsync(EditorLaunchRequest request, TaskCompletionSource<bool> accepted,
+        CancellationToken cancellation)
+    {
+        bool ordered = false;
+        try
+        {
+            await launchOrder.WaitAsync(cancellation);
+            ordered = true;
+            if (exiting || updateHandoff || cancellation.IsCancellationRequested) return;
+            try
+            {
+                if (!request.TryClaimForWindow()) return;
+            }
+            catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine(ex);
+                return;
+            }
+            accepted.SetResult(true);
+            string? path = request.Document;
             if (path is not null && Preferences.OpenDocumentsInTabs && recentWindow is { CanAcceptFileActivation: true } owner)
             {
                 owner.Activate();
-                await owner.OpenDocumentAsync(path);
+                if (await owner.OpenDocumentAsync(path)) return;
             }
-            else
-                await OpenStartupWindowAsync(path, recover: false);
+            await OpenStartupWindowAsync(path, recover: false);
         }
+        catch (OperationCanceledException) when (!ordered && cancellation.IsCancellationRequested) { }
         finally
         {
-            permit.Dispose();
-            launchOrder.Release();
+            accepted.TrySetResult(false);
+            if (ordered) launchOrder.Release();
             lock (launchGate) pendingLaunches--;
             ExitWhenEmpty();
         }
     }
 
-    private async Task OpenStartupWindowAsync(string? path, bool recover)
+    private async Task<MainWindow> OpenStartupWindowAsync(string? path, bool recover)
     {
         MainWindow current = CreateWindow();
         DocumentEditor editor = current.AddEditor();
@@ -117,6 +142,7 @@ public partial class App : Application
         if (recover) await editor.RestoreRecoveryAtStartupAsync();
         if (path is not null) await current.OpenDocumentAsync(path);
         await editor.OpenNewDocumentAtStartupAsync();
+        return current;
     }
 
     private void ExitWhenEmpty()
@@ -127,6 +153,8 @@ public partial class App : Application
             exiting = true;
         }
         launchRouter?.Dispose();
+        workspaceTimer?.Stop();
+        workspaceStore?.Dispose();
         // WinUI may reserve a hidden tear-out window without moving an editor into it.
         // Once every document window has closed, retire those empty hosts as well.
         moveSource = null;
@@ -141,15 +169,22 @@ public partial class App : Application
         windows.Add(window);
         window.Activated += (_, args) =>
         {
-            if (args.WindowActivationState != WindowActivationState.Deactivated) recentWindow = window;
+            if (args.WindowActivationState != WindowActivationState.Deactivated)
+                RememberDocumentWindow(window);
         };
         window.Closed += (_, _) =>
         {
             windows.Remove(window);
-            if (recentWindow == window) recentWindow = windows.LastOrDefault();
+            if (recentWindow == window)
+                recentWindow = windows.LastOrDefault(candidate => !candidate.IsEmptyTearOutWindow);
             ExitWhenEmpty();
         };
         return window;
+    }
+
+    internal void RememberDocumentWindow(MainWindow window)
+    {
+        if (!window.IsEmptyTearOutWindow) recentWindow = window;
     }
 
     internal void StartWindowMove(MainWindow source)
@@ -220,6 +255,10 @@ public partial class App : Application
         moveStartedWithPrimaryButton = false;
         moveSource = null;
         TabMoveWindow = null;
+        // A click with no transfer may have momentarily activated the reserved HWND.
+        if (windows.Contains(source) && !source.IsEmptyTearOutWindow && windows.Any(w =>
+            w.IsEmptyTearOutWindow && NativeTabDrop.IsForeground(w.TabWindowHandle)))
+            source.Activate();
         foreach (MainWindow window in windows.ToArray())
             window.FinishWindowMove();
     }
@@ -231,9 +270,15 @@ public partial class App : Application
         {
             EditorPreferences updated = change(Preferences);
             await updated.SaveAsync();
+            bool workspaceChanged = updated.RestoreWorkspaceOnStartup != Preferences.RestoreWorkspaceOnStartup;
             Preferences = updated;
             foreach (MainWindow window in windows)
                 window.ApplyPreferences(updated);
+            if (workspaceChanged)
+            {
+                StartWorkspaceJournal();
+                await SaveWorkspaceAsync();
+            }
         }
         finally
         {

@@ -430,7 +430,7 @@ impl DocumentCore {
     }
 
     /// Selection and geometry can still read protected cells.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-api"))]
     pub(crate) fn native_editable_text_paragraph<'a>(
         &'a self,
         position: &NativeTextPosition,

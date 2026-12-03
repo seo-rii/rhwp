@@ -55,7 +55,7 @@ public sealed partial class DocumentEditor
             // Let sustained typing and key repeats use the document worker first.
             await Task.Delay(FormattingReadDelay, request.Token);
             if (directQueueRunning || dragPointer is not null ||
-                !TryGetFormattingSelection(false, out PageInfo? current, out TextSelection? selection) ||
+                !TryGetFormattingSelection(false, out PageInfo? current, out TextSelection? selection, allowCharacterRange: true) ||
                 !context.Matches(current, selection, selectedTableCells))
                 return;
 
@@ -63,7 +63,7 @@ public sealed partial class DocumentEditor
                 context.FontGeneration, context.Selection, request.Token, CurrentCellFormatTarget);
             if (!request.IsCancellationRequested && !directQueueRunning && dragPointer is null &&
                 ReferenceEquals(lastFormattingContext, context) &&
-                TryGetFormattingSelection(false, out current, out selection) && context.Matches(current, selection, selectedTableCells))
+                TryGetFormattingSelection(false, out current, out selection, allowCharacterRange: true) && context.Matches(current, selection, selectedTableCells))
             {
                 DisplaySelectionFormatting(value);
                 displayed = true;
@@ -95,6 +95,10 @@ public sealed partial class DocumentEditor
         if (appearanceFormattingAvailable)
         {
             DisplayFormattingFont(value);
+            if (value?.TextColor is { Kind: "uniform", Value: string rgb } && TryParseCharacterColor(rgb, out var swatch))
+                TextColorSample.Background = new SolidColorBrush(swatch);
+            else
+                TextColorSample.Background = FormattingTextColorButton.Foreground;
             SetFormattingItemStatus(FormattingTextColorButton, value?.TextColor?.Kind == "mixed"
                 ? "글자색이 혼합되어 있음" : value?.TextColor?.Value ?? "");
         }
@@ -128,7 +132,7 @@ public sealed partial class DocumentEditor
                 FormattingFontSize.Text = text;
         }
 
-        string? alignment = value?.Alignment;
+        string? alignment = value?.MixedAlignment == true ? null : value?.Alignment;
         ShowAlignment(AlignLeftButton, alignment == "left");
         ShowAlignment(AlignCenterButton, alignment == "center");
         ShowAlignment(AlignRightButton, alignment == "right");

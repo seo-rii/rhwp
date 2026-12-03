@@ -6,6 +6,9 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
+    private bool CanUseParagraphStyle(TextSelection selection) =>
+        CurrentCellFormatTarget is not null || selection.Focus.CellPath.Length <= 1 || nestedCellParagraphStyles;
+
     private async void OnParagraphStyleFlyoutOpened(object sender, object args)
     {
         if (sender is not MenuFlyout flyout)
@@ -19,7 +22,7 @@ public sealed partial class DocumentEditor
             await SettleDirectInputAsync();
             if (!DocumentActionsAvailable || dragPointer is not null ||
                 !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
-                (CurrentCellFormatTarget is null && selection.Focus.CellPath.Length > 1))
+                !CanUseParagraphStyle(selection))
                 return;
 
             var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
@@ -63,7 +66,7 @@ public sealed partial class DocumentEditor
         if (ParagraphStyleButton.Visibility != Visibility.Visible || !DocumentActionsAvailable ||
             dragPointer is not null ||
             !TryGetFormattingSelection(false, out PageInfo? requested, out TextSelection? selection) ||
-            (CurrentCellFormatTarget is null && selection.Focus.CellPath.Length > 1))
+            !CanUseParagraphStyle(selection))
             return;
 
         var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
@@ -104,7 +107,7 @@ public sealed partial class DocumentEditor
     {
         var styles = new ListView
         {
-            ItemsSource = catalog.Styles.Select(style => style.DisplayName).ToArray(),
+            ItemsSource = catalog.Styles.Select(style => new ListViewItem { Content = style.DisplayName, Tag = style.Id }).ToArray(),
             SelectionMode = ListViewSelectionMode.Single,
             Height = 240,
         };
@@ -115,19 +118,27 @@ public sealed partial class DocumentEditor
             Title = "문단 양식",
             XamlRoot = Root.XamlRoot,
             Content = styles,
-            PrimaryButtonText = "적용",
-            CloseButtonText = "취소",
-            IsPrimaryButtonEnabled = false,
+            CloseButtonText = "닫기",
         };
-        styles.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = styles.SelectedIndex >= 0;
         styles.SelectedIndex = Array.FindIndex(catalog.Styles, style => style.Id == catalog.CurrentStyleId);
+        byte? picked = null;
+        styles.IsItemClickEnabled = true;
+        styles.ItemClick += (_, e) =>
+        {
+            if (e.ClickedItem is ListViewItem { Tag: byte id }) { picked = id; dialog.Hide(); }
+        };
+        styles.KeyDown += (_, e) =>
+        {
+            if (e.Key == Windows.System.VirtualKey.Enter && styles.SelectedIndex >= 0)
+            { picked = catalog.Styles[styles.SelectedIndex].Id; e.Handled = true; dialog.Hide(); }
+        };
         styles.Loaded += (_, _) =>
         {
-            if (styles.SelectedItem is string selected)
+            if (styles.SelectedItem is ListViewItem selected)
                 styles.ScrollIntoView(selected);
             styles.Focus(FocusState.Programmatic);
         };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary && styles.SelectedIndex >= 0
-            ? catalog.Styles[styles.SelectedIndex].Id : null;
+        await dialog.ShowAsync();
+        return picked;
     }
 }

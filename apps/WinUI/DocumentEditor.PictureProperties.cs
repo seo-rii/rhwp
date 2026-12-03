@@ -37,7 +37,7 @@ public sealed partial class DocumentEditor
             return;
 
         if (!ReferenceEquals(selectedPicture, context))
-            CancelObjectPropertiesPane();
+            CancelObjectPropertiesOnSelectionChange();
         ClearTableObjectSelection();
         DismissDirectEditor(preservePointer);
         selectedPicture = context;
@@ -89,7 +89,7 @@ public sealed partial class DocumentEditor
     {
         if (selectedPicture is null)
             return;
-        CancelObjectPropertiesPane();
+        CancelObjectPropertiesOnSelectionChange();
         selectedPicture = null;
         CancelPictureResize();
         PictureObjectOverlay.IsHitTestVisible = false;
@@ -106,34 +106,7 @@ public sealed partial class DocumentEditor
             pictureLimits is not { MaxDimension: > 0 } limits)
             return;
 
-        bool applying = false;
-        try
-        {
-            if (await ReadPictureSizeAsync(context, (uint)limits.MaxDimension) is not { } size ||
-                !DocumentActionsAvailable || !ReferenceEquals(selectedPicture, context) || !IsCurrentPicture(context) ||
-                page is not { } current)
-                return;
-
-            applying = true;
-            editorBusy = true;
-            RefreshButtons();
-            await ApplyPictureSizeAsync(context, current, size);
-        }
-        catch (Exception error)
-        {
-            StatusText.Text = "그림 속성을 적용할 수 없습니다. " + error.Message;
-        }
-        finally
-        {
-            if (applying)
-                editorBusy = false;
-            if (!closing)
-            {
-                RefreshButtons();
-                if (DocumentActionsAvailable && dragPointer is null)
-                    RestorePageEditFocus();
-            }
-        }
+        await EditPicturePropertiesAsync(context, (uint)limits.MaxDimension);
     }
 
     private sealed record PictureChange(uint Width, uint Height, NativeObjectPlacement? Placement, string? CaptionText);
@@ -176,17 +149,24 @@ public sealed partial class DocumentEditor
         return true;
     }
 
-    private async Task<PictureChange?> ReadPictureSizeAsync(PictureContext context, uint limit)
+    private async Task EditPicturePropertiesAsync(PictureContext context, uint limit)
     {
         NativePictureObject picture = context.Picture;
         NativePictureProperties properties = picture.Properties;
         double maximum = limit / PictureUnitsPerMillimeter;
         PictureChange? result = null;
         int height = properties.Placement is not null ? 580 : properties.Caption is not null ? 280 : 210;
-        if (!await ShowObjectPropertiesAsync("그림 속성", CreateForm, height,
-                isCurrentSelection: () => ReferenceEquals(selectedPicture, context) && IsCurrentPicture(context)))
-            return null;
-        return result;
+        bool Current() => ReferenceEquals(selectedPicture, context) && IsCurrentPicture(context);
+        var form = CreateForm();
+        await ShowLiveObjectPropertiesAsync("그림 속성", form.Fields, height, form.Apply is not null, Current, async () =>
+        {
+            if (page is not { } active || form.Apply?.Invoke() != true || result is not { } edit) return;
+            var previous = context.Picture.Properties;
+            if (edit.Width == previous.Width && edit.Height == previous.Height && edit.Placement is null && edit.CaptionText is null) return;
+            await ApplyPictureSizeAsync(context, active, edit);
+            if (selectedPicture is { } next && next.Page.Target == page?.Target && next.Picture.Address.Matches(context.Picture.Address))
+                context = next;
+        });
 
         ObjectPropertiesForm CreateForm()
         {
@@ -257,9 +237,9 @@ public sealed partial class DocumentEditor
                 }
                 if (!picture.CanResize || (w >= 1 && w <= limit && h >= 1 && h <= limit))
                 {
-                    NativeObjectPlacement? changed = position == properties.Placement ? null : position;
+                    NativeObjectPlacement? changed = position == context.Picture.Properties.Placement ? null : position;
                     string? captionText = !properties.Locked && captionBox is { Text: var text } &&
-                        text != properties.Caption?.Text ? text : null;
+                        text != context.Picture.Properties.Caption?.Text ? text : null;
                     if (captionText is not null && (captionText.Any(char.IsControl) ||
                         System.Text.Encoding.UTF8.GetByteCount(captionText) > 4096))
                     {

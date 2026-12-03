@@ -40,7 +40,7 @@ public sealed partial class DocumentEditor
                 throw new InvalidOperationException("글자 크기가 혼합되어 있습니다. 크기 입력란에서 새 크기를 지정하세요.");
             return await worker.FormatCharactersAsync(current.Target, bold: null,
                 fontSize: Math.Clamp(units + step, 1, 409600), CancellationToken.None, cells);
-        });
+        }, allowCharacterRange: true);
     }
 
     private async void OnSelectedObjectPropertiesClicked(object sender, RoutedEventArgs args)

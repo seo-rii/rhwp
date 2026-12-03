@@ -10,7 +10,7 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
-    private enum CellSelectionPhase { Cell, Range, WholeTable }
+    private enum CellSelectionPhase { Cell, Range, WholeTable, Set }
 
     private sealed class TableCellBlock(PageInfo sheet, NativeTableCellSelection selection, CellSelectionPhase phase)
     {
@@ -22,6 +22,54 @@ public sealed partial class DocumentEditor
     }
 
     private TableCellBlock? selectedTableCells;
+
+    private static uint[]? ExplicitCells(TableCellBlock? block) =>
+        block?.Phase == CellSelectionPhase.Set ? block.Selection.CellIndices : null;
+
+    private async Task ToggleTableCellAsync(PageInfo current, Point location)
+    {
+        if (!IsCurrentTablePage(current)) return;
+        NativeTableCellSelection? hit = null;
+        if (await worker.SupportsExplicitCellSelectionAsync(CancellationToken.None))
+            hit = await worker.SelectTableCellsAsync(current, CancellationToken.None, point: new(location.X, location.Y));
+        if (!IsCurrentTablePage(current)) return;
+        if (hit is null || hit.Focus.CellPath.Length == 0)
+        {
+            ClearTableCellBlock();
+            ClearTableObjectSelection();
+            ClearPictureObjectSelection();
+            ClearShapeObjectSelection();
+            await MovePointerSelectionAsync(current, location, extend: false, selectTableBorder: true);
+            return;
+        }
+        var active = selectedTableCells;
+        bool sameTable = active is not null && IsCurrentTablePage(active.Sheet) &&
+            SharesTableOwner(active.Selection.Focus, hit.Focus);
+        if (sameTable && active!.Selection.CellIndices is not { Length: > 0 })
+        {
+            StatusText.Text = "Ctrl+클릭 선택은 셀 16,384개까지 지원합니다.";
+            return;
+        }
+        HashSet<uint> indices = sameTable ? active!.Selection.CellIndices!.ToHashSet() : [];
+        uint index = hit.Focus.CellPath[^1].Cell;
+        if (!indices.Add(index)) indices.Remove(index);
+        if (indices.Count == 0) { await LeaveTableCellBlockAsync(); return; }
+        if (indices.Count > 16_384) { StatusText.Text = "선택할 셀 수를 줄여 주세요."; return; }
+        var cells = await worker.SelectTableCellsAsync(current, CancellationToken.None,
+            anchor: hit.Focus, focus: hit.Focus, cells: indices.Order().ToArray());
+        if (cells is not null && IsCurrentTablePage(current))
+        {
+            ClearTableObjectSelection();
+            ClearShapeObjectSelection();
+            SetTableCellBlock(current, cells, CellSelectionPhase.Set);
+        }
+    }
+
+    private static bool SharesTableOwner(TextPosition left, TextPosition right) =>
+        left.Section == right.Section && left.Paragraph == right.Paragraph &&
+        left.CellPath.Length > 0 && left.CellPath.Length == right.CellPath.Length &&
+        left.CellPath.AsSpan(0, left.CellPath.Length - 1).SequenceEqual(right.CellPath.AsSpan(0, right.CellPath.Length - 1)) &&
+        left.CellPath[^1].Control == right.CellPath[^1].Control;
 
     private bool TryHandleTableCellKey(KeyRoutedEventArgs args)
     {
@@ -128,7 +176,8 @@ public sealed partial class DocumentEditor
         if (!IsCurrentTablePage(current))
             return;
         if (selectedTableCells is { } active && active.Sheet.Target == current.Target && active.Sheet.Page == current.Page && active.Phase == phase &&
-            SamePosition(active.Selection.Anchor, cells.Anchor) && SamePosition(active.Selection.Focus, cells.Focus))
+            SamePosition(active.Selection.Anchor, cells.Anchor) && SamePosition(active.Selection.Focus, cells.Focus) &&
+            (active.Selection.CellIndices ?? []).SequenceEqual(cells.CellIndices ?? []))
             return;
 
         if (selectedTableCells is null)
@@ -145,7 +194,8 @@ public sealed partial class DocumentEditor
         StatusText.Text = CellBlockStatus(cells);
         RefreshFormattingActions();
         RefreshDocumentStatusBar(page);
-        PageCanvas.Focus(FocusState.Programmatic);
+        if (!refreshingPropertySelection)
+            PageCanvas.Focus(FocusState.Programmatic);
     }
 
     private async Task LeaveTableCellBlockAsync()
@@ -241,7 +291,7 @@ public sealed partial class DocumentEditor
             {
                 NativeTableCellSelection? cells = await worker.SelectTableCellsAsync(active.Sheet with { Page = index },
                     CancellationToken.None, anchor: active.Selection.Anchor, focus: active.Selection.Focus,
-                    all: active.Phase == CellSelectionPhase.WholeTable);
+                    all: active.Phase == CellSelectionPhase.WholeTable, cells: ExplicitCells(active));
                 if (!ReferenceEquals(active, selectedTableCells) || !IsCurrentTablePage(active.Sheet))
                     return;
                 active.Fragments[index] = cells?.Bounds ?? [];

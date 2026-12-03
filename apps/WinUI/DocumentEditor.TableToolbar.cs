@@ -23,11 +23,18 @@ public sealed partial class DocumentEditor
             ReferenceEquals(Block, other.Block) && ReferenceEquals(Object, other.Object) &&
             SameCell(Selection.Anchor, other.Selection.Anchor) && SameCell(Selection.Focus, other.Selection.Focus);
 
+        public bool SameCaretTable(TableToolbarContext other) =>
+            Block is null && Object is null && other.Block is null && other.Object is null &&
+            Page.Target.DocumentId == other.Page.Target.DocumentId && SameTable(Selection.Focus, other.Selection.Focus);
+
         private static bool SameCell(TextPosition left, TextPosition right) =>
+            SameTable(left, right) && left.CellPath[^1].Cell == right.CellPath[^1].Cell;
+
+        private static bool SameTable(TextPosition left, TextPosition right) =>
             left.Section == right.Section && left.Paragraph == right.Paragraph &&
             left.CellPath.Length == right.CellPath.Length && left.CellPath.Length > 0 &&
             left.CellPath.AsSpan(0, left.CellPath.Length - 1).SequenceEqual(right.CellPath.AsSpan(0, right.CellPath.Length - 1)) &&
-            left.CellPath[^1].Control == right.CellPath[^1].Control && left.CellPath[^1].Cell == right.CellPath[^1].Cell;
+            left.CellPath[^1].Control == right.CellPath[^1].Control;
     }
 
     private TableToolbarButtons? tableToolbar;
@@ -66,9 +73,9 @@ public sealed partial class DocumentEditor
             delete.Flyout = removals;
 
             var properties = AddTableToolbarButton("표 속성", "TableToolbarProperties", new SymbolIcon(Symbol.Setting),
-                () => ShowTableToolbarPropertiesAsync(resize: false));
+                () => ShowTableToolbarPropertiesAsync(resize: false), secondary: true);
             var size = AddTableToolbarButton("표 크기", "TableToolbarSize", new SymbolIcon(Symbol.FullScreen),
-                () => ShowTableToolbarPropertiesAsync(resize: true));
+                () => ShowTableToolbarPropertiesAsync(resize: true), secondary: true);
             var cellFormat = AddTableToolbarButton("셀 서식", "TableCellAppearance", new SymbolIcon(Symbol.Edit));
             var styles = new MenuFlyout();
             foreach (var (label, target, all) in new[] { ("셀 속성…", "cell", false), ("배경…", "fill", false),
@@ -99,14 +106,20 @@ public sealed partial class DocumentEditor
         return new PathIcon { Data = outline };
     }
 
-    private AppBarButton AddTableToolbarButton(string label, string id, IconElement icon, Func<Task>? action = null)
+    private AppBarButton AddTableToolbarButton(string label, string id, IconElement icon, Func<Task>? action = null, bool secondary = false)
     {
         var button = new AppBarButton { Label = label, Icon = icon, IsEnabled = false };
         AutomationProperties.SetAutomationId(button, id);
         ToolTipService.SetToolTip(button, label);
         if (action is not null)
             button.Click += async (_, _) => await action();
-        TableContextToolbar.PrimaryCommands.Add(button);
+        if (secondary)
+        {
+            button.Width = double.NaN;
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            TableContextToolbar.SecondaryCommands.Add(button);
+        }
+        else TableContextToolbar.PrimaryCommands.Add(button);
         return button;
     }
 
@@ -154,35 +167,54 @@ public sealed partial class DocumentEditor
             tableToolbarRead?.Cancel();
             tableToolbarContext = null;
             tableToolbarCells = null;
-            TableContextToolbar.Visibility = Visibility.Collapsed;
+            Show(TableContextToolbar, false);
             return;
         }
 
         if (tableToolbarContext?.Matches(context) != true)
         {
             tableToolbarRead?.Cancel();
+            // Single-cell capabilities remain visible while the next revision is inspected.
+            // Commands re-read that cell before they can use the retained presentation state.
+            tableToolbarCells = context.Block?.Selection ??
+                (tableToolbarContext?.SameCaretTable(context) == true ? tableToolbarCells : null);
             tableToolbarContext = context;
-            tableToolbarCells = context.Block?.Selection;
             if (context.Block is null && context.Object is null)
                 _ = ReadTableToolbarCellsAsync(context);
         }
 
-        TableContextToolbar.Visibility = Visibility.Visible;
+        Show(TableContextToolbar, true);
         bool enabled = DocumentActionsAvailable;
         bool editable = enabled && tableToolbarCells is { GridEditable: true };
         bool cellContext = context.Object is null;
-        foreach (AppBarButton button in new[] { buttons.Merge, buttons.Split, buttons.Insert, buttons.Delete })
-            button.Visibility = cellContext ? Visibility.Visible : Visibility.Collapsed;
-        buttons.Merge.IsEnabled = editable && tableToolbarCells is { SelectedCellCount: > 1 };
-        buttons.Split.IsEnabled = editable;
-        buttons.Insert.IsEnabled = editable;
-        buttons.DeleteRow.IsEnabled = editable && tableToolbarCells is { RowCount: > 1 };
-        buttons.DeleteColumn.IsEnabled = editable && tableToolbarCells is { ColumnCount: > 1 };
-        buttons.Delete.IsEnabled = buttons.DeleteRow.IsEnabled || buttons.DeleteColumn.IsEnabled;
-        buttons.CellFormat.Visibility = cellAppearanceAvailable ? Visibility.Visible : Visibility.Collapsed;
-        buttons.CellFormat.IsEnabled = enabled && cellAppearanceAvailable;
-        buttons.Properties.IsEnabled = enabled && context.Selection.Focus.CellPath.Length == 1;
-        buttons.Size.IsEnabled = buttons.Properties.IsEnabled && (context.Object is null || context.Object.Context.Table.CanResize);
+        Show(buttons.Merge, cellContext);
+        Show(buttons.Split, cellContext);
+        Show(buttons.Insert, cellContext);
+        Show(buttons.Delete, cellContext);
+        Enable(buttons.Merge, editable && tableToolbarCells is { SelectedCellCount: > 1 });
+        Enable(buttons.Split, editable);
+        Enable(buttons.Insert, editable);
+        bool deleteRow = editable && tableToolbarCells is { RowCount: > 1 };
+        bool deleteColumn = editable && tableToolbarCells is { ColumnCount: > 1 };
+        Enable(buttons.DeleteRow, deleteRow);
+        Enable(buttons.DeleteColumn, deleteColumn);
+        Enable(buttons.Delete, deleteRow || deleteColumn);
+        Show(buttons.CellFormat, cellAppearanceAvailable);
+        Enable(buttons.CellFormat, enabled && cellAppearanceAvailable);
+        bool properties = enabled && context.Selection.Focus.CellPath.Length == 1;
+        Enable(buttons.Properties, properties);
+        Enable(buttons.Size, properties && (context.Object is null || context.Object.Context.Table.CanResize));
+
+        static void Show(UIElement control, bool visible)
+        {
+            var value = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (control.Visibility != value) control.Visibility = value;
+        }
+
+        static void Enable(Control control, bool enabled)
+        {
+            if (control.IsEnabled != enabled) control.IsEnabled = enabled;
+        }
     }
 
     private async Task ReadTableToolbarCellsAsync(TableToolbarContext context)
@@ -206,6 +238,11 @@ public sealed partial class DocumentEditor
         catch (Exception error)
         {
             Debug.WriteLine(error);
+            if (ReferenceEquals(tableToolbarContext, context))
+            {
+                tableToolbarCells = null;
+                RefreshTableToolbar();
+            }
         }
         finally
         {
@@ -218,8 +255,19 @@ public sealed partial class DocumentEditor
     {
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || !TryGetTableToolbarContext(out TableToolbarContext? requested) ||
-            tableToolbarContext?.Matches(requested) != true || tableToolbarCells is not { GridEditable: true } cells)
-            return;
+            tableToolbarContext?.Matches(requested) != true || requested.Object is not null) return;
+        NativeTableCellSelection? cells = requested.Block?.Selection;
+        if (cells is null)
+        {
+            try { cells = await worker.SelectTableCellsAsync(requested.Page, CancellationToken.None, anchor: requested.Selection.Focus); }
+            catch (Exception error) when (error is InvalidOperationException or InvalidDataException)
+            {
+                if (!closing) StatusText.Text = error.Message;
+                return;
+            }
+        }
+        if (cells is not { GridEditable: true } || kind == "merge" && cells.SelectedCellCount < 2 ||
+            !TryGetTableToolbarContext(out var latest) || !requested.Matches(latest)) return;
 
         object? action = kind == "split" ? await ShowTableSplitDialogAsync(cells) : new { kind };
         if (action is null || !DocumentActionsAvailable)
@@ -241,7 +289,8 @@ public sealed partial class DocumentEditor
                     TextPosition focus = current.Selection.Focus;
                     editorInfo = await worker.BeginEditAsync(active.Target, new TextSelection(focus, focus), token);
                 }
-                var edit = await worker.EditTableGridAsync(active.Target, current.Selection, current.All, action, token);
+                var edit = await worker.EditTableGridAsync(active.Target, current.Selection, current.All, action, token,
+                    ExplicitCells(current.Block));
                 await RefreshEditedPageAsync(active, edit);
                 directEditing = true;
                 preferredX = null;

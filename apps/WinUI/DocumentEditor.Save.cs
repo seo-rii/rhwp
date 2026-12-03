@@ -68,6 +68,7 @@ public sealed partial class DocumentEditor
             if (explicitFormat is { } requested && format != requested)
                 throw new IOException($"파일 이름에 {SaveExtension(requested)} 확장자를 지정하세요.");
 
+            using var progress = BeginStatusProgress(autoSaveDocument.HasValue ? "자동 저장 중…" : "문서 저장 중…");
             StatusText.Text = "저장 중…";
             PreparedDocumentSave prepared = await worker.PrepareSaveAsync(target, format, CancellationToken.None);
             PublishedDocumentCopy? saved = await DocumentSaveCopy.PublishAsync(worker, prepared,
@@ -200,15 +201,21 @@ public sealed partial class DocumentEditor
 
     internal async Task<bool> IsDisposableBlankAsync()
     {
-        TextPosition? caret = editorInfo?.Selection?.Focus;
-        if (saveLocation is not null || page is not { PageCount: 1 } current ||
-            caret is not (null or { Section: 0, Paragraph: 0, ScalarOffset: 0, CellPath.Length: 0 }))
+        if (saveLocation is not null || page is not { PageCount: 1 } current)
             return false;
 
         try
         {
-            return await worker.IsBlankNewDocumentAsync(current.Target, CancellationToken.None) &&
-                page?.Target == current.Target && !directQueueRunning && !HasActiveComposition;
+            if (!await worker.IsBlankNewDocumentAsync(current.Target, CancellationToken.None) ||
+                page?.Target != current.Target || directQueueRunning || HasActiveComposition)
+                return false;
+
+            if (editorInfo is { IsDirty: true } info && info.Target == current.Target)
+            {
+                editorInfo = info with { IsDirty = false };
+                UpdateTitle();
+            }
+            return true;
         }
         catch (InvalidOperationException error)
         {
@@ -224,8 +231,7 @@ public sealed partial class DocumentEditor
         if (!DocumentActionsAvailable)
             return UnsavedDecision.Cancel;
 
-        bool dirty = editorInfo?.IsDirty == true;
-        if (!dirty && (closingWindow || saveLocation is not null))
+        if (SaveTarget is not DocumentTarget current)
             return UnsavedDecision.Proceed;
 
         ContentDialogResult result;
@@ -233,9 +239,15 @@ public sealed partial class DocumentEditor
         RefreshButtons();
         try
         {
+            // The last queued edit may have completed before its status reached the tab.
+            NativeDocumentInfo info = await worker.GetDocumentInfoAsync(current, CancellationToken.None);
+            editorInfo = info;
+            UpdateTitle();
+            if (!info.IsDirty && (closingWindow || saveLocation is not null))
+                return UnsavedDecision.Proceed;
             if (await IsDisposableBlankAsync())
                 return UnsavedDecision.Discard;
-            if (!dirty)
+            if (!info.IsDirty)
                 return UnsavedDecision.Proceed;
 
             var dialog = new ContentDialog

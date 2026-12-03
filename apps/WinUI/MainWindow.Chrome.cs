@@ -32,7 +32,7 @@ public sealed partial class MainWindow
         header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         menuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         menuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        menuRow.Height = 48;
+        menuRow.MinHeight = 36;
         menuScroller.Content = menuHost;
         menuRow.Children.Add(standaloneMenuSlot);
         menuDragRegion.Background = transparent;
@@ -101,7 +101,7 @@ public sealed partial class MainWindow
             menuRow.Visibility = inline ? Visibility.Collapsed : Visibility.Visible;
             tabDragRegion.Visibility = inline ? Visibility.Visible : Visibility.Collapsed;
             Grid.SetRow(tabs, inline ? 0 : 1);
-            tabs.Height = inline ? 48 : 44;
+            tabs.MinHeight = inline ? 36 : 32;
         }
         UpdateDragRegion();
     }

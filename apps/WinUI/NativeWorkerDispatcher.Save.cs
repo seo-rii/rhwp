@@ -35,26 +35,51 @@ internal sealed record DocumentSaveStatus(ulong Revision, ulong? SavedRevision, 
 
 internal sealed partial class NativeWorkerDispatcher
 {
-    private (DocumentTarget Target, byte[]? Bytes)? newDocumentBaseline;
+    private enum HistoryAction { Edit, Undo, Redo }
+
+    // The native render revision advances on undo and on IME preview. Only committed
+    // history transitions move this position. A new edit drops the native redo branch.
+    private long historyPosition;
+    private long? savedPosition = 0;
+    private long? preparedPosition;
+    private (ulong DocumentId, byte[]? Bytes)? newDocumentBaseline;
+    private bool IsDirty => historyPosition != savedPosition && (newDocumentBaseline is null || historyPosition != 0);
+
+    private void ResetSaveHistory(bool initiallyDirty)
+    {
+        historyPosition = 0;
+        savedPosition = initiallyDirty ? null : 0;
+        preparedPosition = null;
+        newDocumentBaseline = null;
+    }
+
+    private void AdvanceSaveHistory(HistoryAction action)
+    {
+        if (action == HistoryAction.Edit)
+        {
+            // A delayed acknowledgement can still refer to a state on the discarded branch.
+            if (savedPosition > historyPosition) savedPosition = null;
+            if (preparedPosition > historyPosition) preparedPosition = null;
+        }
+        historyPosition += action == HistoryAction.Undo ? -1 : 1;
+    }
 
     public Task<bool> IsBlankNewDocumentAsync(DocumentTarget expected, CancellationToken cancellation) =>
         Dispatch(token => IsBlankNewDocument(expected, token), cancellation);
 
     private bool IsBlankNewDocument(DocumentTarget expected, CancellationToken token)
     {
-        if (target != expected || newDocumentBaseline is not { } baseline ||
-            baseline.Target.DocumentId != expected.DocumentId)
+        if (target != expected || newDocumentBaseline is not { } baseline || baseline.DocumentId != expected.DocumentId)
             return false;
 
-        if (!dirty || baseline.Target == expected)
+        if (!IsDirty)
             return true;
 
         if (baseline.Bytes is not { } original || TryReadLosslessHwpx(expected, token) is not { } current ||
             !original.AsSpan().SequenceEqual(current))
             return false;
 
-        dirty = false;
-        newDocumentBaseline = (expected, original);
+        savedPosition = historyPosition;
         return true;
     }
 
@@ -62,15 +87,8 @@ internal sealed partial class NativeWorkerDispatcher
     {
         try
         {
-            PreparedDocumentSave prepared = PrepareSave(expected, DocumentFormat.Hwpx, cancellation);
-            try
-            {
-                return prepared.Report.Count == 0 ? prepared.Bytes : null;
-            }
-            finally
-            {
-                CompleteSave(EnsureWorker(), "cancelSave", expected.DocumentId, prepared.Token);
-            }
+            var snapshot = ExportRecoverySnapshot(expected, DocumentFormat.Hwpx, cancellation);
+            return snapshot.Report.Count == 0 ? snapshot.Bytes : null;
         }
         catch (Exception error)
         {
@@ -136,6 +154,7 @@ internal sealed partial class NativeWorkerDispatcher
 
                 byte[] bytes = CopyExactBuffer(buffer, length);
                 cancellation.ThrowIfCancellationRequested();
+                preparedPosition = historyPosition;
                 return new PreparedDocumentSave(expected, token, bytes, report);
             }
             finally
@@ -173,10 +192,10 @@ internal sealed partial class NativeWorkerDispatcher
         if (command == "acknowledgeSave")
         {
             newDocumentBaseline = null;
-            if (status.SavedRevision is ulong saved && saved >= committedRevision)
-                dirty = false;
+            savedPosition = preparedPosition;
         }
 
-        return status with { Dirty = dirty };
+        preparedPosition = null;
+        return status with { Dirty = IsDirty };
     }
 }

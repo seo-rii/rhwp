@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -9,6 +10,11 @@ internal sealed record HistoryParagraph(uint Section, uint Paragraph, string Ide
 internal sealed record HistoryEntry(Guid Id, string Label, string Source, DateTimeOffset Created)
 {
     public long Bytes { get; init; }
+    public int SchemaVersion { get; init; } = 1;
+    public DocumentFormat? SnapshotFormat { get; init; }
+    public int SnapshotBytes { get; init; }
+    public string? SnapshotSha256 { get; init; }
+    public bool CanRestore => SchemaVersion == 2 && SnapshotFormat is not null && SnapshotBytes > 0;
     public string Description => $"{Label} · {Source} · {Created.ToLocalTime():g} · {Bytes / 1024.0:N1} KB";
 }
 internal sealed record HistoryDifference(string Kind, string Change, string Before, string After, HistoryParagraph? Anchor, HistoryControl? CurrentObject = null)
@@ -20,7 +26,8 @@ internal sealed record HistoryDifference(string Kind, string Change, string Befo
 internal sealed class DocumentHistoryStore(string directory)
 {
     internal const int Capacity = 24;
-    private const long MaxEntryBytes = 128L * 1024 * 1024;
+    private const long MaxEntryBytes = 256L * 1024 * 1024;
+    private const int MaxPayloadBytes = 128 * 1024 * 1024;
     private string EntryPath(Guid id) => Path.Combine(directory, id.ToString("N") + ".history");
 
     private async Task<FileStream> AcquireAsync(CancellationToken token)
@@ -84,11 +91,23 @@ internal sealed class DocumentHistoryStore(string directory)
             ?? throw new InvalidDataException("문서 이력 정보를 읽을 수 없습니다.");
     }
 
-    internal async Task<HistoryEntry> SaveAsync(string label, string fileName, HistoryParagraph[] paragraphs, CancellationToken token)
+    internal async Task<HistoryEntry> SaveAsync(string label, string fileName, HistoryParagraph[] paragraphs, CancellationToken token,
+        DocumentSnapshot? snapshot = null)
     {
         var now = DateTimeOffset.Now;
         var entry = new HistoryEntry(Guid.NewGuid(), string.IsNullOrWhiteSpace(label) ? now.ToString("g") : label.Trim(),
-            Path.GetFileName(fileName), now);
+            Path.GetFileName(fileName), now)
+        {
+            SchemaVersion = 2,
+            SnapshotFormat = snapshot?.Format,
+            SnapshotBytes = snapshot?.Bytes.Length ?? 0,
+            SnapshotSha256 = snapshot is null ? null : Convert.ToHexString(SHA256.HashData(snapshot.Bytes)),
+        };
+        if (snapshot is { Bytes.Length: <= 0 or > MaxPayloadBytes })
+            throw new InvalidDataException("이력 문서의 크기가 허용 범위를 벗어났습니다.");
+        byte[] rows = JsonSerializer.SerializeToUtf8Bytes(paragraphs);
+        if (rows.Length > MaxPayloadBytes)
+            throw new InvalidDataException("이력 비교 자료의 크기가 허용 범위를 벗어났습니다.");
         if (entry.Label.Length > 160) throw new ArgumentException("이력 이름은 160자까지 입력할 수 있습니다.");
         using var lease = await AcquireAsync(token).ConfigureAwait(false);
         string temp = Path.Combine(directory, "." + entry.Id.ToString("N") + ".tmp");
@@ -100,7 +119,10 @@ internal sealed class DocumentHistoryStore(string directory)
                 using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
                 writer.Write(header.Length);
                 writer.Write(header);
-                await JsonSerializer.SerializeAsync(stream, paragraphs, cancellationToken: token).ConfigureAwait(false);
+                writer.Write(rows.Length);
+                await stream.WriteAsync(rows, token).ConfigureAwait(false);
+                if (snapshot is not null)
+                    await stream.WriteAsync(snapshot.Bytes, token).ConfigureAwait(false);
                 if (stream.Length > MaxEntryBytes) throw new IOException("이 버전은 이력 파일의 크기 한도를 초과했습니다.");
                 stream.Flush(flushToDisk: true);
             }
@@ -117,10 +139,49 @@ internal sealed class DocumentHistoryStore(string directory)
     {
         using var lease = await AcquireAsync(token).ConfigureAwait(false);
         using var stream = File.OpenRead(EntryPath(id));
-        if (stream.Length > MaxEntryBytes || ReadHeader(stream).Id != id)
-            throw new InvalidDataException("선택한 문서 이력을 확인할 수 없습니다.");
-        return await JsonSerializer.DeserializeAsync<HistoryParagraph[]>(stream, cancellationToken: token).ConfigureAwait(false)
+        HistoryEntry entry = ReadHeader(stream);
+        ValidateEntry(stream, entry, id);
+        if (entry.SchemaVersion == 1)
+            return await JsonSerializer.DeserializeAsync<HistoryParagraph[]>(stream, cancellationToken: token).ConfigureAwait(false)
+                ?? throw new InvalidDataException("문서 이력 본문을 읽을 수 없습니다.");
+        byte[] rows = await ReadRowsAsync(stream, entry, token).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<HistoryParagraph[]>(rows)
             ?? throw new InvalidDataException("문서 이력 본문을 읽을 수 없습니다.");
+    }
+
+    internal async Task<DocumentSnapshot> LoadSnapshotAsync(Guid id, CancellationToken token)
+    {
+        using var lease = await AcquireAsync(token).ConfigureAwait(false);
+        using var stream = File.OpenRead(EntryPath(id));
+        HistoryEntry entry = ReadHeader(stream);
+        ValidateEntry(stream, entry, id);
+        if (!entry.CanRestore)
+            throw new InvalidOperationException("이 버전에는 복원할 문서 사본이 없습니다.");
+        _ = await ReadRowsAsync(stream, entry, token).ConfigureAwait(false);
+        byte[] bytes = new byte[entry.SnapshotBytes];
+        await stream.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
+        if (!string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), entry.SnapshotSha256, StringComparison.Ordinal))
+            throw new InvalidDataException("문서 이력 사본의 내용이 손상되었습니다.");
+        return new(entry.SnapshotFormat!.Value, bytes);
+    }
+
+    private static void ValidateEntry(Stream stream, HistoryEntry entry, Guid id)
+    {
+        if (stream.Length > MaxEntryBytes || entry.Id != id || entry.SchemaVersion is not (1 or 2) ||
+            entry.SnapshotBytes is < 0 or > MaxPayloadBytes ||
+            entry.SnapshotFormat is { } format && !Enum.IsDefined(format))
+            throw new InvalidDataException("선택한 문서 이력을 확인할 수 없습니다.");
+    }
+
+    private static async Task<byte[]> ReadRowsAsync(Stream stream, HistoryEntry entry, CancellationToken token)
+    {
+        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+        int length = reader.ReadInt32();
+        if (length is < 1 or > MaxPayloadBytes || stream.Length - stream.Position != (long)length + entry.SnapshotBytes)
+            throw new InvalidDataException("문서 이력 본문의 길이가 올바르지 않습니다.");
+        byte[] rows = new byte[length];
+        await stream.ReadExactlyAsync(rows, token).ConfigureAwait(false);
+        return rows;
     }
 
     internal async Task DeleteAsync(Guid? id, CancellationToken token)

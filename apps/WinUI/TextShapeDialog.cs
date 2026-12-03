@@ -23,6 +23,9 @@ internal sealed class TextShapeDialog
     private readonly List<(string Name, StackPanel Panel)> pages = [];
     private readonly JsonObject changes = [];
     private readonly List<Func<bool>> validate = [];
+    private Action? completeChoices;
+    private Action? clearLanguageDraft;
+    private Action? changed;
     private static readonly string[] DecorationLines = ["실선", "긴 점선", "점선", "일점쇄선", "이점쇄선", "긴 파선",
         "원형 점선", "이중선", "가는 선 + 굵은 선", "굵은 선 + 가는 선", "삼중선"];
     private static readonly string[] BorderLines = ["없음", "실선", "파선", "점선", "일점쇄선", "이점쇄선", "긴 파선",
@@ -42,8 +45,7 @@ internal sealed class TextShapeDialog
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         dialog = new() { XamlRoot = owner.XamlRoot, RequestedTheme = owner.ActualTheme,
             Title = paragraph ? "문단 모양" : "글자 모양", Content = sections,
-            PrimaryButtonText = editable ? "적용" : "", CloseButtonText = editable ? "취소" : "닫기",
-            DefaultButton = editable ? ContentDialogButton.Primary : ContentDialogButton.Close };
+            CloseButtonText = "닫기" };
         AutomationProperties.SetAutomationId(dialog, paragraph ? "ParagraphShapeDialog" : "CharacterShapeDialog");
         AutomationProperties.SetName(navigation, "설정 영역");
         AutomationProperties.SetAutomationId(navigation, "TextShapeSections");
@@ -61,14 +63,27 @@ internal sealed class TextShapeDialog
             scroll.ChangeView(null, 0, null, true);
         };
         navigation.SelectedIndex = languages && !paragraph ? pages.FindIndex(p => p.Name == "언어별 글꼴 · 장평") : 0;
-        dialog.PrimaryButtonClick += (_, args) =>
-        {
-            if (validate.Any(commit => !commit())) args.Cancel = true;
-        };
     }
 
-    public async Task<JsonObject?> ShowAsync()
+    public JsonObject? TakeChanges()
     {
+        if (validate.Any(commit => !commit())) return null;
+        completeChoices?.Invoke();
+        if (changes.Count == 0) return null;
+        var patch = changes.DeepClone().AsObject();
+        TextShapePatch.Advance(values, patch);
+        changes.Clear();
+        clearLanguageDraft?.Invoke();
+        return patch;
+    }
+
+    public void Close() => dialog.Hide();
+
+    public async Task ShowAsync(Func<Task> apply)
+    {
+        var inputs = new LivePropertyInputs(owner, apply);
+        foreach (var (_, panel) in pages) inputs.Watch(panel);
+        changed = inputs.Changed;
         XamlRoot root = owner.XamlRoot;
         void Fit(XamlRoot _, XamlRootChangedEventArgs __) => FitToWindow();
         void FitToWindow()
@@ -79,8 +94,8 @@ internal sealed class TextShapeDialog
         }
         FitToWindow();
         root.Changed += Fit;
-        try { return await dialog.ShowAsync() == ContentDialogResult.Primary ? changes : null; }
-        finally { root.Changed -= Fit; }
+        try { await dialog.ShowAsync(); }
+        finally { root.Changed -= Fit; await inputs.FinishAsync(); changed = null; }
     }
 
     private StackPanel Page(string name)
@@ -167,6 +182,7 @@ internal sealed class TextShapeDialog
                 CultureInfo.CurrentCulture, out double input) || !double.IsFinite(input) || input < box.Minimum || input > box.Maximum)
             { box.Focus(FocusState.Programmatic); return false; }
             Put(key, JsonValue.Create(checked((int)Math.Round(input * scale(), MidpointRounding.AwayFromZero))));
+            touched = false;
             return true;
         }
         validate.Add(Commit);
@@ -196,20 +212,18 @@ internal sealed class TextShapeDialog
         var swatch = new Border { CornerRadius = new CornerRadius(2), Width = 16, Height = 16,
             Background = original is null ? null : new SolidColorBrush(initial) };
         var hex = new TextBlock { Text = original ?? "혼합" };
-        var choose = new Button { Content = "색 선택", HorizontalAlignment = HorizontalAlignment.Right };
-        var flyout = new Flyout { Content = new StackPanel { Spacing = 8, Children = { picker, choose } } };
+        var flyout = new Flyout { Content = picker };
         var button = new DropDownButton { Flyout = flyout, HorizontalAlignment = HorizontalAlignment.Stretch,
             Content = new StackPanel { Spacing = 8, Orientation = Orientation.Horizontal,
                 Children = { new TextBlock { Text = label }, swatch, hex } } };
         Identify(button, key, label);
-        choose.Click += (_, _) =>
+        PropertyColourPicker.Connect(flyout, picker, color =>
         {
-            Color c = picker.Color;
-            hex.Text = $"#{c.R:x2}{c.G:x2}{c.B:x2}";
-            swatch.Background = new SolidColorBrush(c);
+            hex.Text = DocumentEditor.FormatCharacterColor(color);
+            swatch.Background = new SolidColorBrush(color);
             Put(key, JsonValue.Create(hex.Text));
-            flyout.Hide();
-        };
+            changed?.Invoke();
+        }, () => hex.Text == "혼합");
         panel.Children.Add(button);
     }
 
@@ -285,7 +299,7 @@ internal sealed class TextShapeDialog
         Flag(lines, "strikethrough", "취소선");
         Choice(lines, "strikeShape", "취소선 모양", DecorationLines);
         Colour(lines, "strikeColor", "취소선 색");
-        dialog.PrimaryButtonClick += (_, _) =>
+        completeChoices = () =>
         {
             if ((changes.ContainsKey("underlineShape") || changes.ContainsKey("underlineColor")) &&
                 !changes.ContainsKey("underlineType") && position.SelectedIndex == 0)
@@ -406,6 +420,13 @@ internal sealed class TextShapeDialog
         };
         Display();
         validate.Add(SaveDraft);
+        clearLanguageDraft = () =>
+        {
+            for (int i = 0; i < 7; i++) { fontPatch[i] = null; metricPatch[i]!.AsObject().Clear(); }
+            originalFont = family.Text.Trim();
+            fontTouched = false;
+            for (int i = 0; i < boxes.Length; i++) { previous[i] = boxes[i].Value; numberTouched[i] = false; }
+        };
     }
 
     private void AppearancePage()
@@ -483,7 +504,7 @@ internal sealed class TextShapeDialog
         var add = new Button { Content = "추가 · 변경" };
         var remove = new Button { Content = "삭제" };
         var clear = new Button { Content = "전체 삭제" };
-        void Changed() { Display(); Put("tabStops", stops.DeepClone()); }
+        void Changed() { Display(); Put("tabStops", stops.DeepClone()); changed?.Invoke(); }
         add.Click += (_, _) =>
         {
             if (!double.IsFinite(position.Value) || alignment.SelectedIndex < 0 || leader.SelectedIndex < 0) return;

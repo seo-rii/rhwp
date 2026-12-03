@@ -169,8 +169,8 @@ internal sealed partial class NativeWorkerDispatcher
             boundsCount += bounds.Length;
             TextPosition? end = editRanges && node.End.ValueKind == JsonValueKind.Object ?
                 Read<TextPosition>(node.End) : null;
-            // Logical paragraphs can wrap only an inline table. Such an empty text span has
-            // valid structural endpoints, but the scalar editor cannot begin an edit there.
+            // An empty span may be the caret before an inline table or a cell within it.
+            // Keep its complete structural address, including affinity, for the editor.
             bool editable = expectedPage is null && node.TextComplete && node.Geometry is
                 { Status: "complete", StartCaret: { } first, EndCaret: { } last } &&
                 ValidPageCaret(first) && ValidPageCaret(last) &&

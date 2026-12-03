@@ -39,9 +39,6 @@ public sealed partial class DocumentEditor
         bool isBlock = requested.Block is not null;
         string key = paragraph ? "paragraph" : "character";
         var token = CancellationToken.None;
-        editorBusy = true;
-        RefreshButtons();
-        JsonObject? patch;
         try
         {
             if (isBlock && editorInfo is not { Editing: true })
@@ -49,49 +46,35 @@ public sealed partial class DocumentEditor
                 var focus = requested.Selection.Focus;
                 editorInfo = await worker.BeginEditAsync(context.Target, new(focus, focus), token);
             }
-            var (values, editable) = await worker.ReadTextShapeAsync(context.Target, requested.Selection, isBlock, token);
-            patch = await new TextShapeDialog(Root, values[key]!.AsObject(), paragraph, editable, languages,
-                systemFontChooserAvailable ? () => worker.GetSystemFontFamiliesAsync(context.Target, token) : null).ShowAsync();
-        }
-        catch (Exception error)
-        {
-            StatusText.Text = "서식을 열 수 없습니다. " + error.Message;
-            return;
-        }
-        finally
-        {
-            editorBusy = false;
-            RefreshButtons();
-        }
-        if (patch is not { Count: > 0 })
-            return;
-
-        await EnqueueDirectEdit(async () =>
-        {
-            if (TextShapeTarget() is not { } active || !ReferenceEquals(active.Block, requested.Block) ||
-                !context.Matches(active.Page, active.Selection, active.Block))
-                return;
-            EditResult edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token);
-            formattingRead?.Cancel();
-            lastFormattingContext = null;
-            if (edit.Outcome.DocumentChanged)
+            var (values, editable) = await worker.ReadTextShapeAsync(context.Target, requested.Selection, isBlock, token,
+                ExplicitCells(requested.Block));
+            var form = new TextShapeDialog(Root, values[key]!.AsObject(), paragraph, editable, languages,
+                systemFontChooserAvailable ? () => worker.GetSystemFontFamiliesAsync(context.Target, token) : null);
+            bool Current() => TextShapeTarget() is { } live && context.Matches(live.Page, live.Selection, live.Block);
+            if (!Current()) return;
+            await form.ShowAsync(() => QueuePropertyEditAsync(Current, async () =>
             {
-                await RefreshEditedPageAsync(active.Page, edit);
-                if (active.Block is { } selected && page is { } updated)
+                if (!editable || TextShapeTarget() is not { } active || form.TakeChanges() is not { Count: > 0 } patch) return;
+                EditResult edit;
+                try { edit = await worker.FormatTextShapeAsync(active.Page.Target, active.Selection, isBlock, paragraph, patch, token,
+                    ExplicitCells(active.Block)); }
+                catch { form.Close(); throw; }
+                formattingRead?.Cancel();
+                lastFormattingContext = null;
+                if (edit.Outcome.DocumentChanged)
                 {
-                    updated = updated with { Page = Math.Min(active.Page.Page, updated.PageCount - 1) };
-                    if (await worker.SelectTableCellsAsync(updated, token, anchor: active.Selection.Anchor,
-                        focus: active.Selection.Focus, all: selected.Phase == CellSelectionPhase.WholeTable) is { } cells)
-                        SetTableCellBlock(updated, cells, selected.Phase);
+                    await RefreshEditedPageAsync(active.Page, edit);
+                    if (active.Block is { } selected)
+                        await RestoreFormattedCellBlockAsync(selected, edit.Target);
+                    else await UpdateDirectGeometryAsync(followCaret: false, focus: false);
                 }
-                else
-                {
-                    await UpdateDirectGeometryAsync(followCaret: false, focus: true);
-                }
-            }
-            else if (!isBlock)
-                RestorePageEditFocus();
-            RefreshFormattingActions();
-        });
+                if (TextShapeTarget() is { } updated && updated.Page.Target == edit.Target &&
+                    SamePosition(updated.Selection.Anchor, active.Selection.Anchor) && SamePosition(updated.Selection.Focus, active.Selection.Focus))
+                    context = new(updated.Page.Target, updated.Page.FontGeneration, updated.Selection, updated.Block);
+                RefreshFormattingActions();
+            }));
+        }
+        catch (Exception error) { if (!closing) StatusText.Text = "서식을 편집할 수 없습니다. " + error.Message; }
+        finally { if (!closing) RefreshButtons(); }
     }
 }
