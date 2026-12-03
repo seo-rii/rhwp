@@ -626,9 +626,9 @@ class Review:
                                 or any(key.endswith('TcId') for key in run.attrs)):
                             return None
                         node = run.children[0]
-                        if node.name != PARA+'t' or node.children or node.empty:
+                        if node.name != PARA+'t' or node.children:
                             return None
-                        content = xml.data[node.body:node.close]
+                        content = b'' if node.empty else xml.data[node.body:node.close]
                         if b'<' in content or b'\r' in content:
                             return None
                         nodes.append((node,html.unescape(content.decode())))
@@ -649,7 +649,7 @@ class Review:
                 def skeleton(xml,p,nodes=()):
                     # Studio repaginates subsequent paragraphs after typing. Only
                     # native line-segment cache entries may differ in those rows.
-                    pieces=[(node.body,node.close) for node,_ in nodes]
+                    pieces=[(node.body,node.close) for node,_ in nodes if not node.empty]
                     pieces.extend((n.start,n.end) for n in p.children if n.name==PARA+'linesegarray'
                                   and all(c.name==PARA+'lineseg' and not c.children for c in n.children))
                     data=xml.data[p.start:p.end]
@@ -684,6 +684,8 @@ class Review:
                     for (node, old_value), new_value in zip(actual,new_runs):
                         if old_value == new_value:
                             continue
+                        if node.empty:
+                            raise ValueError("A self-closing source text run cannot be expanded in place")
                         raw = original.xml.data[node.body:node.close]
                         left, right = change_window(old_value,new_value)
                         stop = len(old_value)-right
@@ -704,7 +706,9 @@ class Review:
                         raise ValueError("The editor also changed formatting or paragraph controls")
                     source_edits.extend((n.start,n.end,b'') for n in orig.children if n.name==PARA+'linesegarray')
                     replacements.append((a.start,a.end,new[b.start:b.end]))
-                    changes.append((int(re.fullmatch(r'Contents/section(\d+)\.xml',part_name)[1]),index,old_text,new_text))
+                    styles = [node.parent.attrs.get('charPrIDRef') for node,_ in prev]
+                    changes.append((int(re.fullmatch(r'Contents/section(\d+)\.xml',part_name)[1]),index,
+                                    old_text,new_text,tuple(zip(styles,old_runs,new_runs))))
                 if old_xml.patch(replacements)!=new:
                     raise ValueError("The editor changed section metadata outside the verified paragraphs")
                 edits[part_name] = source_edits
@@ -985,11 +989,11 @@ def body_review_anchors(view, body, metadata):
     return {vp: final[window] for window, vp in source.items() if vp is not None and final.get(window) is not None}
 
 
-def text_records(frames, start, level):
+def text_records(frames, start, level, expected_runs=1):
     if start is None or start >= len(frames) or frames[start][:2] != (66, level):
         raise ValueError("This decision requires an unambiguous plain paragraph")
     header = frames[start][2]
-    if len(header) != 24 or int.from_bytes(header[4:8], "little") or header[12:14] != b"\1\0":
+    if len(header) != 24 or int.from_bytes(header[4:8], "little") or int.from_bytes(header[12:14], "little") != expected_runs:
         raise ValueError("The target has complex paragraph controls or multiple character runs")
     children = {}
     for i in range(start + 1, len(frames)):
@@ -1005,7 +1009,7 @@ def text_records(frames, start, level):
     value = text.decode("utf-16-le")
     if (not value.endswith("\r") or any(ord(c) < 32 for c in value[:-1]) or
             int.from_bytes(header[:4], "little") & 0x7fffffff != len(text) // 2 or
-            len(text) > 128 * 1024 or len(children[68][1]) != 8 or children[68][1][:4] != bytes(4)):
+            len(text) > 128 * 1024 or len(children[68][1]) != expected_runs*8 or children[68][1][:4] != bytes(4)):
         raise ValueError("Unsupported text, size or character offsets in the target paragraph")
     line = children.get(69, (None, b""))[1]
     if (int.from_bytes(header[16:18], "little") != bool(line) or
@@ -1258,7 +1262,7 @@ def binary_decision(data, flags, source_stream, decode, frames, raw_records, sec
     return encode_binary_changes(data, flags, before, new)
 
 
-def editable_binary_body(view, body, anchors, paragraph):
+def editable_binary_body(view, body, anchors, paragraph, expected_runs=1):
     body_paragraphs = [i for i, (tag, level, *_) in enumerate(body) if (tag, level) == (66, 0)]
     if paragraph >= len(body_paragraphs):
         raise ValueError("Missing HWP5 body paragraph")
@@ -1266,7 +1270,7 @@ def editable_binary_body(view, body, anchors, paragraph):
     vp = next((v for v, b in anchors.items() if b == bp), None)
     if vp is None:
         raise ValueError("No unique tracked source matches the selected paragraph and its neighbors")
-    src, final = text_records(view, vp, 0), text_records(body, bp, 0)
+    src, final = text_records(view, vp, 0, expected_runs), text_records(body, bp, 0, expected_runs)
     if (70 in src or 70 in final or view[vp][2][14:16] != bytes(2) or body[bp][2][14:16] != bytes(2)
             or src[67][1] != final[67][1] or src[68][1] != final[68][1] or view[vp][2][8:12] != body[bp][2][8:12]):
         raise ValueError("The target needs identical untracked source and final text and styles")
@@ -1281,16 +1285,35 @@ def preserve_binary_text(data,flags,section_count,stream,decode,frames,records,c
     view, body = [frames(decode(before[name])) for name in names]
     anchors = body_review_anchors(view,body,records)
     view_edits, body_edits = {}, {}
-    for section,paragraph,old,new in changes:
+    for section,paragraph,old,new,runs in changes:
         if section != 0 or not old or len(new.encode("utf-16-le"))>128*1024 or any(ord(c)<32 for c in new):
             raise ValueError("The binary editing target needs plain body text")
-        vp,bp,src,final = editable_binary_body(view,body,anchors,paragraph)
+        vp,bp,src,final = editable_binary_body(view,body,anchors,paragraph,len(runs))
         if src[67][1] != (old+"\r").encode("utf-16-le"):
             raise ValueError("The original binary paragraph does not match the editor projection")
+        shapes = None
+        if len(runs) > 1:
+            original_shapes, updated_shapes = bytearray(), bytearray()
+            old_offset = new_offset = 0
+            for index,(style,previous,updated) in enumerate(runs):
+                trailing_style = index == len(runs)-1 and previous == updated == ""
+                if (not style or not re.fullmatch(r'[0-9]{1,6}',style)
+                        or ((not previous or not updated) and not trailing_style)):
+                    raise ValueError("The formatted HWP5 run cannot be matched")
+                original_shapes.extend(struct.pack("<II",old_offset,int(style)))
+                updated_shapes.extend(struct.pack("<II",new_offset,int(style)))
+                old_offset += len(previous.encode("utf-16-le"))//2
+                new_offset += len(updated.encode("utf-16-le"))//2
+            if original_shapes != src[68][1]:
+                raise ValueError("Native character styles or their positions differ from the editor")
+            if original_shapes != updated_shapes:
+                shapes = bytes(updated_shapes)
         replacement = (new+"\r").encode("utf-16-le")
         for original,target,fields,edits in ((view,vp,src,view_edits),(body,bp,final,body_edits)):
             edits[target] = resize(original[target][2],len(replacement)//2)
             edits[fields[67][0]] = replacement
+            if shapes is not None:
+                edits[fields[68][0]] = shapes
     target = {names[0]:assemble(view,view_edits), names[1]:assemble(body,body_edits)}
     return encode_binary_changes(data,flags,before,target)
 
@@ -1537,7 +1560,7 @@ def schema(name, description, props, required):
 
 TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
-    schema("hwp_preserve_revision_text_edits", "Apply verified ordinary edits to untracked plain body paragraphs while preserving every pending HWPX or eligible HWP5 revision. Binary edits match the original BodyText and ViewText paragraphs with their neighbors. Supply the same editor's complete before and after HWPX projections.",
+    schema("hwp_preserve_revision_text_edits", "Apply ordinary text edits to untracked body paragraphs while preserving original HWPX or eligible HWP5 revisions and explicit character-style runs. Binary edits match the original BodyText and ViewText paragraphs with their neighbors. Supply the same editor's complete before and after HWPX projections.",
            {"path":TEXT,"before":TEXT,"after":TEXT,"expectedSha256":TEXT,"output":TEXT},
            ["path","before","after","expectedSha256","output"]),
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
