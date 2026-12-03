@@ -13,7 +13,7 @@ use crate::document_core::DocumentCore;
 use crate::error::HwpError;
 use crate::model::control::Control;
 use crate::model::document::Section;
-use crate::model::page::ColumnDef;
+use crate::model::page::{ColumnDef, PageAreas};
 use crate::model::paragraph::{ColumnBreakType, Paragraph};
 
 /// 구역 첫 문단의 문단 머리 나누기 바이트. 한/글은 구역(0x01)과 다단(0x02)을 함께 적는다.
@@ -160,9 +160,24 @@ impl DocumentCore {
             ));
         }
 
+        // Insertion before a local column break inherits the preceding layout. At
+        // section start, the section's original leading declarations stay in place.
+        let columns_at = |sec: &Section, index: usize| {
+            let col = Self::find_column_def_for_paragraph(&sec.paragraphs, index);
+            crate::renderer::page_layout::PageLayoutInfo::from_page_def(
+                &sec.section_def.page_def,
+                &col,
+                self.dpi,
+            )
+            .column_areas
+        };
+        let source_columns = columns_at(from, first);
+        let target_columns = columns_at(to, before.saturating_sub(1));
+        let rewrap = !source_columns
+            .iter()
+            .map(|area| area.width)
+            .eq(target_columns.iter().map(|area| area.width));
         self.flush_cell_format_vpos();
-        let rewrap =
-            (self.body_wrap_width(source) - self.body_wrap_width(target)).abs() > f64::EPSILON;
         let mut origin = std::mem::take(&mut self.document.sections[source].paragraphs);
         let mut destination = std::mem::take(&mut self.document.sections[target].paragraphs);
         let origin_header = source_start.map(|n| SectionStart::take(&mut origin[0], n));
@@ -214,6 +229,102 @@ impl DocumentCore {
             },
         );
         Ok(())
+    }
+
+    /// Start a same-page column layout at a body caret, keeping the page/section definition.
+    pub fn start_column_region_native(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        offset: usize,
+        columns: u16,
+        spacing: u16,
+    ) -> Result<String, HwpError> {
+        let host = self
+            .document
+            .sections
+            .get(section)
+            .and_then(|s| s.paragraphs.get(paragraph))
+            .ok_or_else(|| HwpError::InvalidField("다단을 시작할 본문 문단이 없습니다".into()))?;
+        let length = logical_paragraph_length(host);
+        let page = &self.document.sections[section].section_def.page_def;
+        let body = PageAreas::from_page_def(page).body_area;
+        let usable = i64::from(body.right) - i64::from(body.left);
+        if offset > length
+            || !(1..=255).contains(&columns)
+            || spacing > i16::MAX as u16
+            || usable <= i64::from(columns - 1) * i64::from(spacing) + i64::from(columns)
+        {
+            return Err(HwpError::InvalidField(
+                "문단 위치, 단 수와 단 사이 간격을 확인하세요".into(),
+            ));
+        }
+        let start = if offset == 0 {
+            paragraph
+        } else if offset == length
+            && paragraph + 1 < self.document.sections[section].paragraphs.len()
+        {
+            paragraph + 1
+        } else {
+            self.split_paragraph_native(section, paragraph, offset, None)?;
+            paragraph + 1
+        };
+        let paragraphs = &self.document.sections[section].paragraphs;
+        let mut column = Self::find_column_def_for_paragraph(paragraphs, start);
+        column.column_count = columns;
+        column.same_width = true;
+        column.spacing = spacing as i16;
+        column.widths.clear();
+        column.gaps.clear();
+        column.raw_attr = 0;
+        let end = paragraphs
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find(|(_, p)| {
+                p.controls
+                    .iter()
+                    .any(|c| matches!(c, Control::ColumnDef(_)))
+            })
+            .map_or(paragraphs.len(), |(i, _)| i);
+        let p = &mut self.document.sections[section].paragraphs[start];
+        if let Some(Control::ColumnDef(existing)) = p
+            .controls
+            .iter_mut()
+            .find(|c| matches!(c, Control::ColumnDef(_)))
+        {
+            *existing = column;
+        } else {
+            let index = p
+                .controls
+                .iter()
+                .take_while(|c| matches!(c, Control::SectionDef(_)))
+                .count();
+            insert_leading_control_at(p, index, Control::ColumnDef(column));
+        }
+        if start > 0 {
+            if p.raw_break_type == 0 {
+                p.raw_break_type = match p.column_type {
+                    ColumnBreakType::Section => 1,
+                    ColumnBreakType::Page if !p.page_break_synthesized => 4,
+                    ColumnBreakType::Column => 8,
+                    _ => 0,
+                };
+            }
+            p.raw_break_type |= 2;
+            if p.column_type == ColumnBreakType::None {
+                p.column_type = ColumnBreakType::MultiColumn;
+            }
+        }
+        p.invalidate_layout_inputs();
+        for i in start..end {
+            self.reflow_paragraph(section, i);
+        }
+        self.document.sections[section].raw_stream = None;
+        self.rebuild_section(section);
+        Ok(json_ok_with(&format!(
+            "\"paragraph\":{start},\"columns\":{columns},\"spacing\":{spacing}"
+        )))
     }
 
     /// 본문 캐럿 자리에서 구역을 나눈다. 돌려주는 `section`·`para`는 새 구역의 첫 문단이다.
