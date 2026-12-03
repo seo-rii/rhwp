@@ -104,3 +104,52 @@ fn style_borders_fills_and_spacing_reach_the_style_and_its_paragraph() {
         "HWPX 저장본",
     );
 }
+
+#[test]
+fn linked_style_preserves_overrides_and_inheritance_after_reopen() {
+    let mut doc = blank_with("서식");
+    let base = doc.create_style(r#"{"name":"부모"}"#);
+    let child = doc.create_style(&json!({"name":"자식","parentStyleId":base}).to_string());
+    let grandchild = doc.create_style(&json!({"name":"손자","parentStyleId":child}).to_string());
+    assert!(base >= 0 && child > base && grandchild > child);
+    assert!(doc.update_style_shapes(child as u32, r#"{"bold":true}"#, "{}"));
+    assert!(doc.update_style_shapes(
+        base as u32,
+        r##"{"bold":false,"textColor":"#dd2244"}"##,
+        r#"{"alignment":"center"}"#
+    ));
+    assert!(doc.update_style(base as u32, r#"{"name":"부모 개정"}"#));
+    for bytes in [doc.export_hwp().unwrap(), doc.export_hwpx().unwrap()] {
+        let mut opened = HwpDocument::new(&bytes).unwrap();
+        assert_eq!(
+            parse(&opened.get_style_detail(child as u32))["baseStyleId"],
+            base
+        );
+        assert_eq!(
+            parse(&opened.get_style_detail(grandchild as u32))["baseStyleId"],
+            child
+        );
+        assert!(opened.update_style_shapes(
+            base as u32,
+            r##"{"bold":false,"textColor":"#1155bb"}"##,
+            "{}"
+        ));
+        for id in [child, grandchild] {
+            let props = parse(&opened.get_style_detail(id as u32));
+            assert_eq!(props["charProps"]["bold"], true);
+            assert_eq!(
+                props["charProps"]["textColor"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase(),
+                "#1155bb"
+            );
+        }
+        assert!(opened.delete_style(base as u32));
+        assert!(parse(&opened.get_style_detail((child - 1) as u32))["baseStyleId"].is_null());
+        assert_eq!(
+            parse(&opened.get_style_detail((grandchild - 1) as u32))["baseStyleId"],
+            child - 1
+        );
+    }
+}
