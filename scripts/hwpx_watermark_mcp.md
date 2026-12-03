@@ -25,6 +25,8 @@ available after clearing. An embedded picture stays in the document if
 other objects still reference it. `hwp_get_watermark` returns the master ID
 and the managed text or embedded image ID.
 
-The tool supports HWPX with visible double-sided background masters and
+The tool supports HWPX and byte-reproducible HWP5 documents with visible double-sided background masters and
 explicit section references. Hidden, odd/even, foreground and optional masters
-and HWP5 require a different editing path.
+require a different editing path.
+
+For HWP5 writes, the companion verifies the managed print objects and compares every rendered SVG page before and after native serialization. A visually unchanged operation preserves the original HWP5 bytes. Reading uses the installed rhwp exporter.

@@ -86,6 +86,36 @@ class Watermark(unittest.TestCase):
             self.assertEqual(tool('hwp_set_watermark',cleared,action='clear',output=str(unchanged))['structuredContent']['changedCount'],0)
             self.assertEqual(cleared.read_bytes(),unchanged.read_bytes())
 
+    def test_binary_printed_text_picture_and_clear(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            raw, canonical, text, same, image, cleared = [work/(n+'.hwp') for n in
+                ('raw','canonical','text','same','image','cleared')]
+            def run(cmd,src,dst):
+                subprocess.run([BIN,cmd,src,dst],check=True,capture_output=True)
+            run('convert',SAMPLE,raw)
+            run('export-hwpx',raw,work/'projection.hwpx')
+            run('convert',work/'projection.hwpx',canonical)
+            def edit(src,dst,**args):
+                result = tool('hwp_set_watermark',src,output=str(dst),**args)
+                self.assertFalse(result.get('isError'),result)
+                self.assertEqual(result['structuredContent']['outputFormat'],'hwp5')
+                return result['structuredContent']['changedCount']
+            self.assertEqual(edit(canonical,text,action='set',text='DRAFT'),1)
+            self.assertEqual(edit(text,same,action='set',text='DRAFT'),0)
+            self.assertEqual(text.read_bytes(),same.read_bytes())
+            self.assertEqual(tool('hwp_get_watermark',text)['structuredContent']['watermarks'][0]['text'],'DRAFT')
+            png=work/'mark.png'
+            png.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABQAAAAKCAIAAAA7N+mxAAAAFUlEQVR4nGNoUEggGzGMah7VTAgBAHFUyAHOb4ODAAAAAElFTkSuQmCC'))
+            self.assertEqual(edit(text,image,action='set',image=str(png),widthMm=40),1)
+            pages=cli('export-svg',image,'-o',work/'pages')['pages']
+            self.assertEqual(len(pages),2)
+            for page in pages:
+                node=next(e for e in ElementTree.parse(page['path']).iter() if e.tag.endswith('}image'))
+                self.assertEqual(base64.b64decode(node.get('href').split(',')[1]),png.read_bytes())
+            self.assertEqual(edit(image,cleared,action='clear'),1)
+            self.assertEqual(tool('hwp_get_watermark',cleared)['structuredContent']['watermarks'],[])
+
     def test_embedded_images_across_pages_and_shared_resources(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)

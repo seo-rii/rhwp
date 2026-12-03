@@ -7,16 +7,14 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
-import struct
 import subprocess
 import tempfile
 from xml.parsers import expat
 import zipfile
 import zlib
 
-from hwp5_projection import edit_binary_projection
-from hwpx_revision_mcp import HEAD, PARA, MAX_EXPANDED, MAX_FILE, XmlPart, hwp_records, load_file, schema, serve
+from hwp5_projection import edit_binary_projection, recover_paragraph_ids, replace_part
+from hwpx_revision_mcp import HEAD, PARA, MAX_EXPANDED, MAX_FILE, XmlPart, load_file, schema, serve
 
 HP = PARA[:-1]
 OWNER = "rhwp:toc:v1"
@@ -149,16 +147,6 @@ def toc_xml(rows, pages, field_id, body_format, max_level, paragraph_ids=None):
     return ''.join(result).encode()
 
 
-def replace_part(data, path, value):
-    out = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out,'w') as dst:
-        dst.comment = src.comment
-        for info in src.infolist():
-            dst.writestr(info,value if info.filename == path else src.read(info))
-    if out.tell() > MAX_FILE: raise ValueError("The result exceeds 40 MiB.")
-    return out.getvalue()
-
-
 def page_refs(path, addresses, work):
     layout = work/'pagination.json'
     with layout.open('wb') as output:
@@ -242,52 +230,8 @@ def prepared(data, args, work):
 
 
 def recover_toc_paragraph_ids(source, original, baseline):
-    # HWPX export allocates fresh sequential paragraph IDs. Recover the stored
-    # IDs of a previous managed TOC, then require exact input reproduction.
     sections, _, pair, _ = source_parts(source)
-    executable = shutil.which('7zz') or shutil.which('7z')
-    if not pair or not executable:
-        return None
-    def paragraph_ids(path, section):
-        with tempfile.TemporaryFile() as stream:
-            cmd = [executable,'x','-so','-tCompound','--',str(path),f'BodyText/Section{section}']
-            result = subprocess.run(cmd,stdout=stream,stderr=subprocess.DEVNULL,timeout=20)
-            if result.returncode or stream.tell() > MAX_FILE:
-                raise ValueError("Could not read native paragraph identifiers.")
-            stream.seek(0)
-            decoder = zlib.decompressobj(-15)
-            raw = decoder.decompress(stream.read(), min(MAX_EXPANDED,40*1024*1024)+1)
-            if not decoder.eof or decoder.unconsumed_tail:
-                raise ValueError("Invalid or oversized paragraph record stream.")
-            return [struct.unpack_from('<I',payload,18)[0] for tag,_,payload in hwp_records(raw)
-                    if tag == 66 and len(payload) >= 22]
-    mapping = {}
-    for section in range(len(sections)):
-        old, new = paragraph_ids(original,section), paragraph_ids(baseline,section)
-        if len(old) != len(new):
-            return None
-        for x,y in zip(new,old):
-            if x in mapping and mapping[x] != y:
-                return None
-            mapping[x] = y
-    with zipfile.ZipFile(io.BytesIO(source)) as archive:
-        for item in archive.namelist():
-            if not (item.startswith(('Contents/section','Contents/masterpage')) and item.endswith('.xml')):
-                continue
-            xml = XmlPart(archive.read(item))
-            patches = []
-            for node in xml.elements:
-                if node.name != PARA+'p':
-                    continue
-                new = int(node.attrs['id'])
-                if mapping.get(new,new) == new:
-                    continue
-                opening = xml.data[node.start:node.body]
-                tag = re.sub(rb'(?<= id=")\d+(?=")', str(mapping[new]).encode(), opening)
-                patches.append((node.start,node.body,tag))
-            if patches:
-                source = replace_part(source,item,xml.patch(patches))
-    return source
+    return recover_paragraph_ids(source, original, baseline, len(sections)) if pair else None
 
 
 def edit_hwp(data, args, work):
