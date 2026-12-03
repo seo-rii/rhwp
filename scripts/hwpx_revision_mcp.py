@@ -451,13 +451,7 @@ class Review:
         if (any("charTcId" in c[3].attrs for c in match)
                 or any(a < match[-1][2] and b > match[0][1] for _, a, b in part.in_paragraph[p])):
             raise ValueError("Original text overlaps another tracked change")
-        prefix = 0
-        while prefix < min(len(original), len(replacement)) and original[prefix] == replacement[prefix]:
-            prefix += 1
-        suffix = 0
-        while (suffix < min(len(original), len(replacement)) - prefix
-               and original[-suffix - 1] == replacement[-suffix - 1]):
-            suffix += 1
+        prefix, suffix = change_window(original, replacement)
         changed = match[prefix:len(original) - suffix]
         # Pure insertion inherits the preceding character's style, or the
         # following character's style at the start of the anchor.
@@ -616,6 +610,17 @@ class Review:
                 if identifier in expected_records and len(nodes) != (len(after.formats.get(identifier, ())) if after else 0):
                     raise ValueError("An independent tracked formatting reference changed")
         return result, reviewed
+
+
+def change_window(original, replacement):
+    prefix = 0
+    while prefix < min(len(original), len(replacement)) and original[prefix] == replacement[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < min(len(original), len(replacement)) - prefix
+           and original[-suffix - 1] == replacement[-suffix - 1]):
+        suffix += 1
+    return prefix, suffix
 
 
 def text_ranges(part, p):
@@ -848,6 +853,72 @@ def body_review_anchors(view, body, metadata):
     return {vp: final[window] for window, vp in source.items() if vp is not None and final.get(window) is not None}
 
 
+def text_records(frames, start, level):
+    if start is None or start >= len(frames) or frames[start][:2] != (66, level):
+        raise ValueError("This decision requires an unambiguous plain paragraph")
+    header = frames[start][2]
+    if len(header) != 24 or int.from_bytes(header[4:8], "little") or header[12:14] != b"\1\0":
+        raise ValueError("The target has complex paragraph controls or multiple character runs")
+    children = {}
+    for i in range(start + 1, len(frames)):
+        tag, depth, raw, _ = frames[i]
+        if depth <= level:
+            break
+        if depth != level + 1 or tag not in (67, 68, 69, 70) or tag in children:
+            raise ValueError("Unsupported nested HWP5 paragraph records")
+        children[tag] = (i, raw)
+    if 67 not in children or 68 not in children:
+        raise ValueError("This decision requires a plain HWP5 paragraph")
+    text = children[67][1]
+    value = text.decode("utf-16-le")
+    if (not value.endswith("\r") or any(ord(c) < 32 for c in value[:-1]) or
+            int.from_bytes(header[:4], "little") & 0x7fffffff != len(text) // 2 or
+            len(text) > 128 * 1024 or len(children[68][1]) != 8 or children[68][1][:4] != bytes(4)):
+        raise ValueError("Unsupported text, size or character offsets in the target paragraph")
+    line = children.get(69, (None, b""))[1]
+    if (int.from_bytes(header[16:18], "little") != bool(line) or
+            line and (len(line) != 36 or line[:4] != bytes(4))):
+        raise ValueError("This decision requires a single line with no internal line positions")
+    return children
+
+def resize(header, units):
+    return struct.pack("<I", (int.from_bytes(header[:4], "little") & 0x80000000) | units) + header[4:]
+
+
+def assemble(records, replaced, additions=None):
+    result = bytearray()
+    for i, (tag, level, original, header) in enumerate(records):
+        if i not in replaced:
+            result.extend(header + original)
+        elif replaced[i] is not None:
+            new = replaced[i]
+            extended = len(header) == 8 or len(new) >= 4095
+            result.extend(struct.pack("<I", tag | level << 10 | (4095 if extended else len(new)) << 20))
+            if extended:
+                result.extend(struct.pack("<I", len(new)))
+            result.extend(new)
+        if additions and i in additions:
+            for tag, level, payload in additions[i]:
+                if len(payload) >= 4095:
+                    raise ValueError("The new HWP5 record exceeds the short-header limit")
+                result.extend(struct.pack("<I", tag | level << 10 | len(payload) << 20) + payload)
+    return bytes(result)
+
+
+def encode_binary_changes(data, flags, before, new):
+    changes = {}
+    for name, raw in new.items():
+        if flags & 1:
+            compressor = zlib.compressobj(6, wbits=-15)
+            encoded = compressor.compress(raw) + compressor.flush()
+        else:
+            encoded = raw
+        if len(encoded) < 4096:
+            raise ValueError("Resolved HWP5 stream would require mini-stream conversion")
+        changes[name] = (before[name], encoded)
+    return patch_regular_streams(data, changes)
+
+
 def resolve_plain_text(view, body, paragraphs, view_edits, records, target, decision, body_anchors):
     """Verify both stored paragraph coordinate axes before editing their texts."""
     kind = int.from_bytes(records[target - 1][:4], "little")
@@ -863,37 +934,6 @@ def resolve_plain_text(view, body, paragraphs, view_edits, records, target, deci
             if table and tag == 72 and level == 2 and len(raw) >= 34 and raw[:2] == b"\1\0":
                 cells[raw] = i + 1 if raw not in cells else None
         return cells
-
-    def text_records(frames, start, level):
-        if start is None or start >= len(frames) or frames[start][:2] != (66, level):
-            raise ValueError("This decision requires an unambiguous plain paragraph")
-        header = frames[start][2]
-        if len(header) != 24 or int.from_bytes(header[4:8], "little") or header[12:14] != b"\1\0":
-            raise ValueError("The target has complex paragraph controls or multiple character runs")
-        children = {}
-        for i in range(start + 1, len(frames)):
-            tag, depth, raw, _ = frames[i]
-            if depth <= level:
-                break
-            if depth != level + 1 or tag not in (67, 68, 69, 70) or tag in children:
-                raise ValueError("Unsupported nested HWP5 paragraph records")
-            children[tag] = (i, raw)
-        if 67 not in children or 68 not in children:
-            raise ValueError("This decision requires a plain HWP5 paragraph")
-        text = children[67][1]
-        value = text.decode("utf-16-le")
-        if (not value.endswith("\r") or any(ord(c) < 32 for c in value[:-1]) or
-                int.from_bytes(header[:4], "little") & 0x7fffffff != len(text) // 2 or
-                len(text) > 128 * 1024 or len(children[68][1]) != 8 or children[68][1][:4] != bytes(4)):
-            raise ValueError("Unsupported text, size or character offsets in the target paragraph")
-        line = children.get(69, (None, b""))[1]
-        if (int.from_bytes(header[16:18], "little") != bool(line) or
-                line and (len(line) != 36 or line[:4] != bytes(4))):
-            raise ValueError("This decision requires a single line with no internal line positions")
-        return children
-
-    def resize(header, units):
-        return struct.pack("<I", (int.from_bytes(header[:4], "little") & 0x80000000) | units) + header[4:]
 
     view_cells, body_cells = cell_headers(view), cell_headers(body)
     body_edits = {}
@@ -978,20 +1018,6 @@ def binary_decision(data, flags, source_stream, decode, frames, raw_records, sec
     elif len(target) != 26 or (kind, int.from_bytes(target[22:], "little")) not in ((16, 0), (17, 1)):
         raise ValueError("This decision requires a visible insertion or a hidden deletion")
     before = {n: source_stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
-
-    def assemble(records, replaced):
-        result = bytearray()
-        for i, (tag, level, original, header) in enumerate(records):
-            if i not in replaced:
-                result.extend(header + original)
-            elif replaced[i] is not None:
-                new = replaced[i]
-                extended = len(header) == 8 or len(new) >= 4095
-                result.extend(struct.pack("<I", tag | level << 10 | (4095 if extended else len(new)) << 20))
-                if extended:
-                    result.extend(struct.pack("<I", len(new)))
-                result.extend(new)
-        return bytes(result)
 
     docs = frames(decode(before["DocInfo"]))
     if formatting:
@@ -1097,20 +1123,94 @@ def binary_decision(data, flags, source_stream, decode, frames, raw_records, sec
         if projected != decode(before["BodyText/Section0"]):
             new["BodyText/Section0"] = projected
     new["ViewText/Section0"] = assemble(view, replacements)
-    changes = {}
-    for name, raw in new.items():
-        if flags & 1:
-            compressor = zlib.compressobj(6, wbits=-15)
-            encoded = compressor.compress(raw) + compressor.flush()
-        else:
-            encoded = raw
-        if len(encoded) < 4096:
-            raise ValueError("Resolved HWP5 stream would require mini-stream conversion")
-        changes[name] = (before[name], encoded)
-    return patch_regular_streams(data, changes)
+    return encode_binary_changes(data, flags, before, new)
 
 
-def binary_inventory(data, offset, decision_output=None, decision=None, include_capabilities=True):
+def propose_binary(data, flags, section_count, stream, decode, frames, records, authors, args):
+    if not records or len(records) > 65533 or section_count != 1 or flags & ~(1 | 0x4000):
+        raise ValueError("This HWP5 proposal needs an existing single-section revision document")
+    section, paragraph = args["section"], args["paragraph"]
+    if type(section) is not int or section != 0 or type(paragraph) is not int or paragraph < 0 or "cell" in args:
+        raise ValueError("This HWP5 proposal requires a top-level body paragraph")
+    original, replacement, author = args["original"], args["replacement"], args["author"]
+    if (not original or original == replacement or not author.strip() or len(author) > 100
+            or any(ord(ch) < 32 for ch in original + replacement + author)):
+        raise ValueError("Provide two distinct single-line strings and a reviewer")
+    before = {n: stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
+    docs, view, body = (frames(decode(before[n])) for n in before)
+    body_paragraphs = [i for i, (tag, level, *_) in enumerate(body) if (tag, level) == (66, 0)]
+    if paragraph >= len(body_paragraphs):
+        raise ValueError("Missing HWP5 body paragraph")
+    bp = body_paragraphs[paragraph]
+    vp = next((v for v, b in body_review_anchors(view, body, records).items() if b == bp), None)
+    if vp is None:
+        raise ValueError("No unique tracked source matches the selected paragraph and its neighbors")
+    src, final = text_records(view, vp, 0), text_records(body, bp, 0)
+    if (70 in src or 70 in final or view[vp][2][14:16] != bytes(2) or body[bp][2][14:16] != bytes(2)
+            or src[67][1] != final[67][1] or src[68][1] != final[68][1] or view[vp][2][8:12] != body[bp][2][8:12]):
+        raise ValueError("The target needs identical untracked source and final text and styles")
+    text = src[67][1].decode("utf-16-le")
+    match = text.find(original)
+    if match < 0 or text.find(original, match + 1) >= 0:
+        raise ValueError("Original text must match a unique substring of the selected HWP5 paragraph")
+    prefix, suffix = change_window(original, replacement)
+    removed = original[prefix:len(original) - suffix].encode("utf-16-le")
+    added = replacement[prefix:len(replacement) - suffix].encode("utf-16-le")
+    left = len(text[:match + prefix].encode("utf-16-le"))
+    right = left + len(removed)
+    raw = src[67][1]
+    new_view, new_body = raw[:right] + added + raw[right:], raw[:left] + added + raw[right:]
+    maps = [i for i, (tag, *_) in enumerate(docs) if tag == 17]
+    changes = [i for i, (tag, *_) in enumerate(docs) if tag == 96]
+    names = [i for i, (tag, *_) in enumerate(docs) if tag == 97]
+    if len(maps) != 1 or not names:
+        raise ValueError("Missing HWP5 reviewer metadata or ID mappings")
+    table = docs[maps[0]][2]
+    if len(table) != 72 or struct.unpack_from("<II", table, 64) != (len(changes), len(names)):
+        raise ValueError("Inconsistent HWP5 change or author count")
+    additions = {}
+    if author in authors:
+        author_id = authors.index(author)
+    else:
+        author_id = len(authors)
+        if author_id > 65535 or len(names) + 1 != author_id:
+            raise ValueError("Invalid HWP5 author table")
+        name = author.encode("utf-16-le")
+        # Name length in UTF-16 units, visible mark, automatic color.
+        additions[names[-1]] = [(97, docs[names[-1]][1], struct.pack("<I", len(name) // 2) + name + struct.pack("<II", 1, 0))]
+    now = datetime.now(timezone.utc)
+    added_records = []
+    tags = bytearray()
+    ids = {}
+    for kind, label, start, end in ((17, "deleteId", left, right), (16, "insertId", right, right + len(added))):
+        if start == end:
+            ids[label] = None
+            continue
+        ident = len(changes) + 1 + len(added_records)
+        ids[label] = str(ident)
+        payload = struct.pack("<I6HHII", kind, now.year, now.month, now.day, now.hour, now.minute, author_id, 0, 0, int(kind == 17))
+        added_records.append((96, docs[changes[-1]][1], payload))
+        tags.extend(struct.pack("<III", start // 2, end // 2, kind << 24 | ident))
+    additions[changes[-1]] = added_records
+    count = len(changes) + len(added_records)
+    doc_changes = {maps[0]: table[:64] + struct.pack("<II", count, max(len(names), author_id))}
+    v_header = resize(view[vp][2], len(new_view) // 2)
+    v_header = v_header[:14] + struct.pack("<H", len(added_records)) + v_header[16:]
+    end_child = max(i for i, _ in src.values())
+    new = {"DocInfo": assemble(docs, doc_changes, additions),
+           "ViewText/Section0": assemble(view, {vp: v_header, src[67][0]: new_view}, {end_child: [(70, 1, tags)]}),
+           "BodyText/Section0": assemble(body, {bp: resize(body[bp][2], len(new_body) // 2), final[67][0]: new_body})}
+    edited = encode_binary_changes(data, flags, before, new)
+    inventory = binary_inventory(edited, len(changes))
+    if (inventory["total"] != count or len(inventory["revisions"]) != len(added_records) or
+            not all(r["author"] == author and r["canAccept"] and r["canReject"] for r in inventory["revisions"])):
+        raise ValueError("The HWP5 proposal did not reopen with independently resolvable changes")
+    publish(edited, args["output"], ".hwp")
+    return {"written": True, "sha256": inventory["sha256"], "sourceSha256": hashlib.sha256(data).hexdigest(),
+            "section": section, "paragraph": paragraph, "remaining": count, **ids}
+
+
+def binary_inventory(data, offset, decision_output=None, decision=None, include_capabilities=True, proposal=None):
     # 7-Zip supplies the CFB envelope only. The record axes and stored ranges
     # follow src/parser/tracked_viewtext.rs, before its visibility projection.
     executable = shutil.which("7zz") or shutil.which("7z")
@@ -1181,6 +1281,8 @@ def binary_inventory(data, offset, decision_output=None, decision=None, include_
                 if len(raw) < 26 or len(records) >= 65536:
                     raise ValueError("Invalid HWP5 tracked change record")
                 records.append(raw)
+        if proposal is not None:
+            return propose_binary(data, flags, section_count, stream, decode, frames, records, authors, proposal)
         if type(offset) is not int or not 0 <= offset <= len(records):
             raise ValueError("Invalid revision offset")
         result = {"sha256": sha, "total": len(records), "revisions": []}
@@ -1276,7 +1378,7 @@ TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
-    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one body paragraph or a paragraph in its table cell. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text. To split or join paragraphs, add or remove one newline between matching adjacent text anchors.",
+    schema("hwp_track_text_replacement", "Record tracked text in an HWPX paragraph or cell, or a matching untracked plain body paragraph in an existing HWP5 revision document. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text. To split or join paragraphs, add or remove one newline between matching adjacent text anchors.",
            {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
             "cell": {"type": "object", "properties": {k: {"type": "integer", "minimum": 0}
                      for k in ("table", "row", "column", "paragraph")}, "additionalProperties": False,
@@ -1332,7 +1434,9 @@ def reply(request):
                 result = {"sha256": hashlib.sha256(proposed[0]).hexdigest(), "sourceSha256": listed["sha256"], "id": args["id"],
                           "decision": args["decision"], "remaining": remaining, "written": True}
             else:
-                raise ValueError("Recording new tracked text requires an HWPX source")
+                if args["expectedSha256"] != hashlib.sha256(data).hexdigest():
+                    raise ValueError("Source changed; read the current revision inventory")
+                result = binary_inventory(data, 0, proposal=args)
         else:
             review = Review(data)
             if name == "hwp_list_revisions":

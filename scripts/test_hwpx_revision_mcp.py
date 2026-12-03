@@ -425,6 +425,56 @@ class Revisions(unittest.TestCase):
                 else:
                     self.assertEqual(sum(a != b for a, b in zip(pages, baseline, strict=True)), 1)
 
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_record_native_hwp5_replacement_and_resolve_both_outcomes(self):
+        source = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
+        original = source.read_bytes()
+        def tool(name, **args):
+            return reply({"method": "tools/call", "params": {"name": name, "arguments": args}})
+        def contents(result):
+            self.assertFalse(result.get("isError"), result)
+            return json.loads(result["content"][0]["text"])
+        proposal = self.root / "proposal.hwp"
+        args = {"path": str(source), "output": str(proposal), "section": 0, "paragraph": 21,
+                "original": "연구의 필요성", "replacement": "조사의 필요성", "author": "교정팀",
+                "expectedSha256": hashlib.sha256(original).hexdigest()}
+        for overrides in ({"expectedSha256": "stale"}, {"paragraph": 0}, {"original": "없는 문구"},
+                          {"cell": {"table": 0, "row": 0, "column": 0, "paragraph": 0}}):
+            self.assertTrue(tool("hwp_track_text_replacement", **(args | overrides))["isError"])
+            self.assertFalse(proposal.exists())
+        result = contents(tool("hwp_track_text_replacement", **args))
+        self.assertEqual((result["remaining"], result["deleteId"], result["insertId"]), (231, "230", "231"))
+        proposed = proposal.read_bytes()
+        fresh = binary_inventory(proposed, 229)
+        self.assertEqual([(item["kind"], item["preview"], item["author"]) for item in fresh["revisions"]],
+                         [("Delete", "연구", "교정팀"), ("Insert", "조사", "교정팀")])
+        before = compound_streams(source)
+        after = compound_streams(proposal)
+        self.assertEqual({k for k in before if before[k] != after[k]}, {"BodyText/Section0", "ViewText/Section0", "DocInfo"})
+        self.assertEqual(source.read_bytes(), original)
+        def final_paragraph(file):
+            raw = zlib.decompress(compound_streams(file)["BodyText/Section0"], -15)
+            return [r for t, l, r in hwp_records(raw) if (t, l) == (67, 1)]
+        base = final_paragraph(source)
+        for decision in ("accept", "reject"):
+            current, digest = proposal, result["sha256"]
+            for ident in ("231", "230"):
+                out = self.root / f"{decision}-{ident}.hwp"
+                receipt = contents(tool("hwp_decide_revision", path=str(current), output=str(out), id=ident,
+                                        expectedSha256=digest, decision=decision))
+                current, digest = out, receipt["sha256"]
+            self.assertEqual(receipt["remaining"], 229)
+            outcome = final_paragraph(current)
+            if decision == "reject":
+                self.assertEqual(outcome, base)
+            else:
+                [(prior, accepted)] = [(a, b) for a, b in zip(base, outcome, strict=True) if a != b]
+                self.assertEqual(accepted, prior.replace("연구".encode("utf-16-le"), "조사".encode("utf-16-le")))
+            for offset in range(0, 229, 20):
+                old = binary_inventory(original, offset, include_capabilities=False)["revisions"]
+                new = binary_inventory(current.read_bytes(), offset, include_capabilities=False)["revisions"]
+                self.assertEqual(old, new)
+
     def test_unique_three_paragraph_context_for_body_edits(self):
         def frames(words):
             values = []
