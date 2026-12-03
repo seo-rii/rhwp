@@ -81,6 +81,17 @@ python3 /path/to/rhwp/bindings/Native/tests/native_host_smoke.py \
 mock 통과와 실제 라이브러리·대상 플랫폼 실행은 구분해 보고한다.
 실행하지 않은 macOS/Windows SDK·OS UI·한컴 시각 검증을 완료로 해석하지 않는다.
 
+수식 재편집을 지원하는 Native는 `equationObjectProperties`를 알린다.
+`pictureObjectAt`에 `includeEquations: true`를 전달하면 본문 수식의 주소와 속성을 조회할 수 있다.
+편집 가능한 수식은 `updateEquationObject`의 `properties`에 `script`, `fontSize` 중 바꿀 항목을 전달한다.
+표 셀과 각주 안의 수식은 이 경로에서 선택하지 않으며, 기존 색상은 유지된다.
+기존 그림·도형 조회 요청은 `includeEquations` 생략 시 같은 응답을 유지한다.
+
+```sh
+python3 /path/to/rhwp/bindings/Native/tests/native_equation_contract.py \
+  --library /path/to/librhwp_native_ffi.so
+```
+
 ## 지원 범위
 
 이 예제의 편집 데모는 지원되는 본문 텍스트 범위다. cell 편집·inline control affinity,

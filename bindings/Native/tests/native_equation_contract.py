@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise displayed equation insertion and file round trips through the native ABI."""
+"""Exercise displayed equation insertion, updates and file round trips through the native ABI."""
 
 import argparse
 from io import BytesIO
@@ -104,6 +104,7 @@ def run(library):
         accepted(op="cancelComposition", target=target, compositionId=composing["compositionId"])
         assert accepted(op="info")["info"] == before
 
+        equation_origin = accepted(op="caretRect", target=target, position=point(0, len(prefix)))["caret"]
         inserted = insert(script.replace("\n", "\r\n"), fontSize=1350, color=0x563412)
         assert inserted["ok"] and inserted["kind"] == "command", inserted
         outcome = inserted["outcome"]
@@ -150,6 +151,87 @@ def run(library):
             inspect_hwpx(session_save(handle), ["", ""], "x_2", 0, 1000)
         finally:
             worker.host.call("close", handle)
+
+        # Exercise the same viewer -> editor path as the integrated Mobile host.
+        reopened = worker.wait(worker.open_bytes(hwp, replace=target["documentId"]))
+        assert reopened["ok"], reopened
+        opened = reopened["info"]
+        target = {"documentId": opened["documentId"], "revision": opened["revision"]}
+        assert capabilities["equationObjectProperties"]
+        assert capabilities["shapeObjectProperties"] and capabilities["picturePlacement"]
+        assert not capabilities.get("editableObjectAt", False)
+        page = equation_origin["page"]
+        for dy in range(0, 161, 4):
+            for dx in range(-96, 65, 8):
+                location = {"page": page, "x": equation_origin["x"] + dx, "y": equation_origin["y"] + dy}
+                hit = accepted(op="pictureObjectAt", target=target, includeShapes=True,
+                               includeEquations=True, **location)
+                if hit.get("equation"):
+                    break
+            else:
+                continue
+            break
+        else:
+            raise AssertionError("equation could not be located near its paragraph caret")
+        equation = hit["equation"]
+        assert hit["picture"] is None and hit["shape"] is None
+        assert equation["editable"] and equation["address"]["paragraph"] == 1, equation
+        assert equation["properties"]["script"] == script, equation
+        assert equation["properties"]["fontSize"] == 1350, equation
+        old_hit = accepted(op="pictureObjectAt", target=target, includeShapes=True, **location)
+        plain_hit = accepted(op="pictureObjectAt", target=target, **location)
+        assert old_hit == plain_hit and "equation" not in old_hit, (old_hit, plain_hit)
+
+        accepted(op="beginEdit", target=target, selection=caret(2))
+        original = accepted(op="info")["info"]
+
+        def update(properties, checkpoint=None, address=None):
+            return send(op="executeCommand", target=checkpoint or target,
+                        command={"command": "updateEquationObject",
+                                 "equation": address or equation["address"], "properties": properties})
+
+        for properties, code in (
+            ({"script": "  "}, "invalidArgument"),
+            ({"script": "x\x00"}, "invalidArgument"),
+            ({"script": "가" * 1366}, "limitExceeded"),
+            ({"fontSize": 199}, "invalidArgument"),
+            ({"fontSize": 40001}, "invalidArgument"),
+        ):
+            rejected = update(properties)
+            assert not rejected["ok"] and rejected["code"] == code, rejected
+        rejected = update({"script": "x"}, address={**equation["address"], "control": 999})
+        assert not rejected["ok"] and rejected["code"] == "invalidArgument", rejected
+        no_op = update({"script": script.replace("\n", "\r\n"), "fontSize": 1350})["outcome"]
+        assert not no_op["documentChanged"] and not no_op["historyChanged"], no_op
+        assert accepted(op="info")["info"] == original
+
+        updated_script = "a over b\n+ c"
+        original_target = target.copy()
+        result = update({"script": "a over b\r+ c", "fontSize": 1800})
+        assert result["ok"], result
+        changed = result["outcome"]
+        assert changed["documentChanged"] and changed["historyChanged"], changed
+        assert changed["revision"] == original_target["revision"] + 1, changed
+        assert changed["selection"] == original["selection"], changed
+        target["revision"] = changed["revision"]
+        rejected = update({"script": "x"}, checkpoint=original_target)
+        assert not rejected["ok"] and rejected["code"] == "staleRevision", rejected
+        inspect_hwpx(worker_save("hwpx"), [prefix, "", tail], updated_script, 1, 1800, "#123456")
+        for file_format in ("hwp", "hwpx"):
+            handle = worker.host.open_bytes(worker_save(file_format))
+            try:
+                inspect_hwpx(session_save(handle), [prefix, "", tail], updated_script, 1, 1800,
+                             "#123456")
+            finally:
+                worker.host.call("close", handle)
+        undone = accepted(op="undo", target=target)["outcome"]
+        target["revision"] = undone["revision"]
+        assert undone["selection"] == original["selection"], undone
+        inspect_hwpx(worker_save("hwpx"), [prefix, "", tail], script, 1, 1350, "#123456")
+        redone = accepted(op="redo", target=target)["outcome"]
+        target["revision"] = redone["revision"]
+        assert redone["selection"] == original["selection"], redone
+        inspect_hwpx(worker_save("hwpx"), [prefix, "", tail], updated_script, 1, 1800, "#123456")
 
 
 if __name__ == "__main__":

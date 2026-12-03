@@ -26,6 +26,10 @@ use crate::model::{
 };
 
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::equation_object::{
+    normalize_equation_script, validate_equation_font_size, NativeEquationAddress,
+    NativeEquationPatch,
+};
 use super::header_footer_edit::NativeHeaderFooterTextEdit;
 use super::page_setup::{NativePageColumnSettings, NativePageSetupSettings};
 use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
@@ -404,6 +408,11 @@ pub enum NativeEditCommand {
         font_size: Option<u32>,
         color: Option<u32>,
     },
+    /// Update an equation in a body paragraph. Unspecified fields keep their values.
+    UpdateEquationObject {
+        equation: NativeEquationAddress,
+        properties: NativeEquationPatch,
+    },
     /// Insert a native drawing object in the body. Sizes are HWPUNIT.
     InsertShape {
         shape: NativeSimpleShape,
@@ -684,6 +693,10 @@ impl NativeEditor {
                 font_size,
                 color,
             } => self.insert_equation(expected_revision, script, font_size, color)?,
+            NativeEditCommand::UpdateEquationObject {
+                equation,
+                properties,
+            } => self.update_equation_object(expected_revision, equation, properties)?,
             NativeEditCommand::InsertShape {
                 shape,
                 width,
@@ -1371,28 +1384,9 @@ impl NativeEditor {
         font_size: Option<u32>,
         color: Option<u32>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        if script.len() > MAX_EQUATION_SCRIPT_BYTES {
-            return Err(NativeHostError::LimitExceeded(format!(
-                "equation script exceeds {MAX_EQUATION_SCRIPT_BYTES} UTF-8 bytes"
-            )));
-        }
-        if script.trim().is_empty()
-            || script.chars().any(|c| {
-                (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                    || matches!(c, '\u{fffe}' | '\u{ffff}')
-            })
-        {
-            return Err(NativeHostError::InvalidArgument(
-                "equation script is empty or contains unsupported characters".into(),
-            ));
-        }
+        let script = normalize_equation_script(script)?;
         let font_size = font_size.unwrap_or(DEFAULT_EQUATION_FONT_SIZE);
-        if !(MIN_EQUATION_FONT_SIZE..=MAX_EQUATION_FONT_SIZE).contains(&font_size) {
-            return Err(NativeHostError::InvalidArgument(format!(
-                "equation font size must be {MIN_EQUATION_FONT_SIZE}..={MAX_EQUATION_FONT_SIZE} HWPUNIT"
-            )));
-        }
-
+        validate_equation_font_size(font_size)?;
         let color = color.unwrap_or_default();
         if color > 0x00ff_ffff {
             return Err(NativeHostError::InvalidArgument(
@@ -1400,11 +1394,6 @@ impl NativeEditor {
             ));
         }
 
-        let script = if script.contains('\r') {
-            script.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            script
-        };
         self.require_body_selection("insertEquation")?;
         self.insert_display_object(revision, "insertEquation", |core, position| {
             core.insert_equation_native(

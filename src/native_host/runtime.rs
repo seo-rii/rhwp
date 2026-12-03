@@ -29,12 +29,14 @@ use super::accessibility::{NativeAccessibilityRequest, NativeAccessibilitySnapsh
 use super::clipboard::{
     NativeClipboardPayload, NativeClipboardSource, MAX_CLIPBOARD_BYTES, MAX_FRAGMENT_BYTES,
 };
+use super::commands::MAX_EQUATION_SCRIPT_BYTES;
 use super::commands::{
     NativeCommandOutcome, NativeEditCommand, NativeImeContext, NativeSelectionFormatting,
 };
 use super::document_snapshot::{NativeDocumentSnapshot, NativeSnapshotOrigin};
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::equation_object::{NativeEquationObject, NativeEquationPatch};
 use super::header_footer_edit::NativeHeaderFooter;
 use super::page_border_fill::NativePageBorderFill;
 use super::page_setup::NativePageSetup;
@@ -228,6 +230,8 @@ pub enum NativeRuntimeCommand {
         y: f64,
         #[serde(default)]
         include_shapes: bool,
+        #[serde(default)]
+        include_equations: bool,
     },
     PictureObject {
         target: NativeRuntimeTarget,
@@ -731,9 +735,22 @@ impl NativeRuntimeCommand {
                     })
             }
             Self::ExecuteCommand {
-                command: NativeEditCommand::InsertEquation { script, .. },
+                command:
+                    NativeEditCommand::InsertEquation { script, .. }
+                    | NativeEditCommand::UpdateEquationObject {
+                        properties:
+                            NativeEquationPatch {
+                                script: Some(script),
+                                ..
+                            },
+                        ..
+                    },
                 ..
             } => Some(script.capacity()),
+            Self::PictureObjectAt {
+                include_equations: true,
+                ..
+            } => Some(MAX_EQUATION_SCRIPT_BYTES),
             Self::Replace { text, .. }
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),
@@ -1117,6 +1134,7 @@ pub enum NativeRuntimeOutput {
         page: u32,
         picture: Option<NativePictureObject>,
         shape: Option<NativeDrawingObject>,
+        equation: Option<NativeEquationObject>,
     },
     SystemFontFamilies {
         target: NativeRuntimeTarget,

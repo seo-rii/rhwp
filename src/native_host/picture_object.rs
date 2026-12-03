@@ -181,6 +181,7 @@ pub struct NativePictureOriginal {
 }
 
 pub(super) enum DrawingObjectHit {
+    Equation(super::equation_object::NativeEquationObject),
     Picture(NativePictureObject),
     Shape(NativeDrawingObject),
 }
@@ -255,6 +256,8 @@ impl NativeDocumentSession {
         page: u32,
         x: f64,
         y: f64,
+        include_shapes: bool,
+        include_equations: bool,
     ) -> Result<Option<DrawingObjectHit>, NativeHostError> {
         self.check_revision(revision)?;
         self.check_page(page)?;
@@ -267,12 +270,20 @@ impl NativeDocumentSession {
         let point = BoundingBox::new(x, y, 0.0, 0.0);
         Ok(core.with_page_tree_cached(page, |tree| {
             Ok(find_drawn_object(&tree.root, None, &|node, enclosing| {
-                drawing_shape(core, node, enclosing, x, y)
-                    .map(DrawingObjectHit::Shape)
-                    .or_else(|| {
-                        picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
-                            .map(DrawingObjectHit::Picture)
-                    })
+                if include_equations && enclosing.is_none() {
+                    if let Some(equation) =
+                        super::equation_object::equation_from_node(core, node, &point)
+                    {
+                        return Some(DrawingObjectHit::Equation(equation));
+                    }
+                }
+                if include_shapes {
+                    if let Some(shape) = drawing_shape(core, node, enclosing, x, y) {
+                        return Some(DrawingObjectHit::Shape(shape));
+                    }
+                }
+                picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
+                    .map(DrawingObjectHit::Picture)
             }))
         })?)
     }

@@ -304,20 +304,38 @@ fn execute(
             x,
             y,
             include_shapes,
+            include_equations,
         } => {
             let doc = document(owner)?;
             doc.check(target)?;
             let session = doc.session();
             use crate::native_host::picture_object::DrawingObjectHit;
-            let (picture, shape) = if include_shapes {
-                match session.drawing_object_at(target.revision, page, x, y)? {
-                    Some(DrawingObjectHit::Picture(picture)) => (Some(picture), None),
-                    Some(DrawingObjectHit::Shape(shape)) => (None, Some(shape)),
-                    None => (None, None),
+            let (picture, shape, equation) = if include_shapes || include_equations {
+                match session.drawing_object_at(
+                    target.revision,
+                    page,
+                    x,
+                    y,
+                    include_shapes,
+                    include_equations,
+                )? {
+                    Some(DrawingObjectHit::Picture(picture)) => (Some(picture), None, None),
+                    Some(DrawingObjectHit::Shape(shape)) => (None, Some(shape), None),
+                    Some(DrawingObjectHit::Equation(mut equation)) => {
+                        if equation.editable && matches!(&doc.owner, DocumentOwner::Viewer(_)) {
+                            equation.editable = session
+                                .page_setup(target.revision, None, Some(equation.address.section))?
+                                .start_position
+                                .is_some();
+                        }
+                        (None, None, Some(equation))
+                    }
+                    None => (None, None, None),
                 }
             } else {
                 (
                     session.picture_object_at(target.revision, page, x, y)?,
+                    None,
                     None,
                 )
             };
@@ -327,6 +345,7 @@ fn execute(
                 page,
                 picture,
                 shape,
+                equation,
             })
         }
         C::PictureObject {
@@ -343,6 +362,7 @@ fn execute(
                 page,
                 picture: session.picture_object(target.revision, page, address)?,
                 shape: None,
+                equation: None,
             })
         }
         C::SelectionFormatting {
@@ -1224,6 +1244,10 @@ pub(super) fn worker_loop(
                 .capacity()
                 .saturating_add(context.context.selected_text.capacity()),
             Ok(NativeRuntimeOutput::ShapeObject { shape, .. }) => shape.retained_bytes(),
+            Ok(NativeRuntimeOutput::PictureObject {
+                equation: Some(equation),
+                ..
+            }) => equation.retained_bytes(),
             Ok(NativeRuntimeOutput::ClipboardFragment { bytes, payload, .. }) => bytes
                 .len()
                 .saturating_add(payload.plain_text.capacity())

@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod document_snapshot;
 pub mod editor;
+pub mod equation_object;
 pub mod fonts;
 #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]
 pub mod gpu_d3d;

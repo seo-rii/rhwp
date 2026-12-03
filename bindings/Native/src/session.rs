@@ -867,9 +867,14 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 page,
                 picture,
                 shape,
+                equation,
             } => {
-                json!({"ok":true,"kind":"pictureObject","target":target,
-                    "fontGeneration":font_generation,"page":page,"picture":picture,"shape":shape})
+                let mut reply = json!({"ok":true,"kind":"pictureObject","target":target,
+                    "fontGeneration":font_generation,"page":page,"picture":picture,"shape":shape});
+                if let Some(equation) = equation {
+                    reply["equation"] = json!(equation);
+                }
+                reply
             }
             NativeRuntimeOutput::SystemFontFamilies { target, families } => {
                 json!({"ok":true,"kind":"systemFontFamilies","target":target,"families":families})
@@ -1221,6 +1226,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
         capabilities["shapeObjectProperties"] = true.into();
+        capabilities["equationObjectProperties"] = true.into();
         capabilities["shapeFillRemoval"] = true.into();
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
