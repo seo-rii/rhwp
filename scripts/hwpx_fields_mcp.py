@@ -19,6 +19,7 @@ import zipfile
 import zlib
 
 from hwpx_revision_mcp import MAX_EXPANDED, MAX_FILE, PARA, XmlPart, load_file, schema, serve
+from hwp5_projection import edit_binary_projection
 from hwpx_toc_mcp import text_content
 
 HP = PARA[:-1]
@@ -545,27 +546,8 @@ def field_projection(data):
 
 
 def edit_hwp(data, args, work):
-    original = work / "original.hwp"
-    original.write_bytes(data)
-    def convert(command, src, dest):
-        run = subprocess.run([os.environ.get("RHWP_BIN", "rhwp"), command, str(src), str(dest)],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
-        if run.returncode or not dest.is_file():
-            raise ValueError("Could not reopen the document with the installed rhwp runtime")
-        return load_file(dest)
-    projected = work / "source.hwpx"
-    source = convert("export-hwpx", original, projected)
-    if convert("convert", projected, work / "baseline.hwp") != data:
-        raise ValueError("The HWP5 source cannot be reproduced byte for byte for this field edit")
-    candidate, report = edit(source, args, work, binary=True)
-    if not report["changedCount"]:
-        return original, report
-    output = work / "edited.hwp"
-    convert("convert", candidate, output)
-    reopened = convert("export-hwpx", output, work / "reopened.hwpx")
-    if field_projection(load_file(candidate)) != field_projection(reopened):
-        raise ValueError("The native field commands, anchors or displayed values changed during HWP5 save")
-    return output, report
+    return edit_binary_projection(data, work, lambda source: edit(source, args, work, binary=True),
+                                  lambda source, _: field_projection(source))
 
 
 def reply(request):

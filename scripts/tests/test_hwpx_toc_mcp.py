@@ -126,6 +126,34 @@ class Toc(unittest.TestCase):
             self.assertEqual(tool(created,refreshed,'update')['structuredContent']['changedCount'],0)
             self.assertEqual(field(refreshed)[0],identifier)
 
+    def test_binary_insert_refresh_depth_and_unchanged_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source, projected, reopened = [work/(n+'.hwpx') for n in ('src','proj','opened')]
+            raw, canonical, inserted, refreshed, unchanged = [
+                work/(n+'.hwp') for n in ('raw','canonical','inserted','refreshed','unchanged')]
+            fixture(source)
+            def convert(cmd, src, dst):
+                subprocess.run([BIN,cmd,str(src),str(dst)],capture_output=True,check=True)
+            convert('convert',source,raw)
+            self.assertTrue(tool(raw,inserted,'insert')['isError'])
+            self.assertFalse(inserted.exists())
+            convert('export-hwpx',raw,projected)
+            convert('convert',projected,canonical)
+            first = tool(canonical,inserted,'insert',maxLevel=1)['structuredContent']
+            self.assertEqual((first['headingCount'],first['outputFormat']),(15,'hwp5'))
+            second = tool(inserted,refreshed,'update',maxLevel=2)['structuredContent']
+            self.assertEqual((second['fieldId'],second['headingCount']),(first['fieldId'],30))
+            convert('export-hwpx',refreshed,reopened)
+            identifier, lines, body = field(reopened)
+            self.assertEqual(identifier,str(first['fieldId']))
+            pages = {(p['section'],item['paraIndex']):p['pageNumber'] for p in reversed(cli('dump-pages',refreshed)['pages'])
+                     for col in p['columns'] for item in col['items'] if item.get('paraIndex') is not None}
+            for i,line in enumerate(lines):
+                self.assertEqual(line, f'Heading {i+1:02}  ···  {pages[0,body+i]}')
+            self.assertEqual(tool(refreshed,unchanged,'update')['structuredContent']['changedCount'],0)
+            self.assertEqual(unchanged.read_bytes(),refreshed.read_bytes())
+
     def test_missing_headings_reject_without_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/'new.hwpx'
