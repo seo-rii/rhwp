@@ -16,6 +16,7 @@ const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ObjectCapabilities {
+    pub page_setup: bool,
     pub create_table: bool,
     pub table_grid_editing: bool,
     pub table_object_properties: bool,
@@ -354,7 +355,7 @@ impl Worker {
             "잠긴 그림은 삭제할 수 없습니다."
         );
         let info = self.feature_document(page, stop)?;
-        self.begin_object_edit_at(&info, context.edit_start.as_ref(), stop)?;
+        self.begin_edit_at(&info, context.edit_start.as_ref(), stop)?;
         self.edit_command(json!({"op":"executeCommand","command":{"command":"deletePictureObject","picture":context.picture.address}}), stop)?;
         self.preferred_x = None;
         self.editor_receipt(page.index, false, stop)
@@ -395,7 +396,7 @@ impl Worker {
         if width == old.width && height == old.height {
             return self.editor_receipt(displayed.index, false, stop);
         }
-        self.begin_object_edit_at(&info, context.edit_start.as_ref(), stop)?;
+        self.begin_edit_at(&info, context.edit_start.as_ref(), stop)?;
         self.edit_object_command(displayed, json!({"command":"resizePictureObject","picture":context.picture.address,"width":width,"height":height}), stop)
     }
 
@@ -411,23 +412,7 @@ impl Worker {
             let start: super::Position =
                 serde_json::from_value(setup["pageSetup"]["startPosition"].clone())
                     .context("개체를 편집할 본문 위치를 찾을 수 없습니다.")?;
-            self.begin_object_edit_at(info, Some(&start), stop)?;
-        }
-        Ok(())
-    }
-
-    fn begin_object_edit_at(
-        &mut self,
-        info: &EditorInfo,
-        start: Option<&super::Position>,
-        stop: &AtomicBool,
-    ) -> Result<()> {
-        if info.selection.is_none() {
-            let start = start.context("개체를 편집할 본문 위치가 없습니다.")?;
-            self.edit_command(
-                json!({"op":"beginEdit","selection":{"anchor":start,"focus":start}}),
-                stop,
-            )?;
+            self.begin_edit_at(info, Some(&start), stop)?;
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ mod thumbnail;
 mod ui_editing;
 mod ui_features;
 mod ui_objects;
+mod ui_page_margins;
 mod ui_print;
 mod ui_reading;
 mod ui_recent;

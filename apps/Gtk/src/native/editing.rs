@@ -1,6 +1,7 @@
 pub mod accessibility;
 pub(super) mod features;
 pub(super) mod objects;
+pub(super) mod page_margins;
 pub(super) mod recovery;
 
 use super::{Document, Page, Worker};
@@ -195,6 +196,22 @@ impl Worker {
         let response = self.current(command, stop)?;
         self.apply_outcome(&response)?;
         Ok(response)
+    }
+
+    fn begin_edit_at(
+        &mut self,
+        info: &EditorInfo,
+        start: Option<&Position>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        if info.selection.is_none() {
+            let start = start.context("편집을 시작할 본문 위치가 없습니다.")?;
+            self.edit_command(
+                json!({"op":"beginEdit","selection":{"anchor":start,"focus":start}}),
+                stop,
+            )?;
+        }
+        Ok(())
     }
 
     fn finish_composition(

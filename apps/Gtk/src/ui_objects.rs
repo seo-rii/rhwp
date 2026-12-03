@@ -94,12 +94,12 @@ impl ObjectFeature {
             Self::DeletePicture(context) => {
                 return worker
                     .delete_picture(page, &context, stop)
-                    .map(FeatureReply::ObjectEditInPlace);
+                    .map(FeatureReply::EditInPlace);
             }
             Self::DeleteTable => {
                 return worker
                     .delete_table(page, stop)
-                    .map(FeatureReply::ObjectEditInPlace);
+                    .map(FeatureReply::EditInPlace);
             }
             Self::TableProperties => {
                 return worker
@@ -127,7 +127,7 @@ impl ObjectFeature {
             Self::FormatCells(context, change) => {
                 return worker
                     .format_cells(page, &context, &change, stop)
-                    .map(FeatureReply::ObjectEditInPlace);
+                    .map(FeatureReply::EditInPlace);
             }
             Self::InspectTable => {
                 let table = worker.table_grid(page, stop)?;
@@ -310,6 +310,10 @@ impl Viewer {
     pub(super) fn refresh_object_actions(&self) {
         let state = self.state.borrow();
         let capabilities = state.object_capabilities;
+        self.enable_object_action(
+            "page-margins",
+            capabilities.page_setup && state.page.is_some() && !state.file_busy(),
+        );
         let editable = state.page.is_some() && state.editor.has_selection && !state.file_busy();
         self.enable_object_action(
             "delete-table",
@@ -366,7 +370,7 @@ impl Viewer {
         }
     }
 
-    fn input_dialog(&self, title: &str, confirm: &str) -> gtk::Dialog {
+    pub(super) fn input_dialog(&self, title: &str, confirm: &str) -> gtk::Dialog {
         let dialog = gtk::Dialog::builder()
             .title(title)
             .modal(true)
@@ -823,7 +827,7 @@ fn proportional_picture_size(
 
 const MM_PER_HWPUNIT: f64 = 25.4 / 7200.0;
 
-fn object_measurement(
+pub(super) fn object_measurement(
     grid: &gtk::Grid,
     row: i32,
     label: &str,
@@ -846,7 +850,7 @@ fn object_measurement(
     spin
 }
 
-fn measurement_units(spin: &gtk::SpinButton) -> i64 {
+pub(super) fn measurement_units(spin: &gtk::SpinButton) -> i64 {
     spin.update();
     (spin.value() / MM_PER_HWPUNIT).round() as i64
 }

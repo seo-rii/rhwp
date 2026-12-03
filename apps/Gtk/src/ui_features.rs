@@ -33,6 +33,8 @@ pub enum Feature {
     FontSize(i32),
     Alignment(ParagraphAlignment),
     InspectStyle,
+    InspectPageMargins,
+    SetPageMargins(crate::native::PageMarginContext, crate::native::PageMargins),
     Object(crate::ui_objects::ObjectFeature),
     Print {
         path: PathBuf,
@@ -46,7 +48,8 @@ pub enum Feature {
 
 pub enum FeatureReply {
     Edit(EditReceipt),
-    ObjectEditInPlace(EditReceipt),
+    EditInPlace(EditReceipt),
+    PageMargins(crate::native::PageMarginContext),
     CellRange(crate::native::CellBlockContext),
     CellAppearance(
         crate::native::CellBlockContext,
@@ -164,6 +167,12 @@ pub fn execute(
                 "{weight}, {size}, {alignment}"
             )))
         }
+        Feature::InspectPageMargins => worker
+            .page_margins(page, stop)
+            .map(FeatureReply::PageMargins),
+        Feature::SetPageMargins(context, margins) => worker
+            .set_page_margins(page, &context, margins, stop)
+            .map(FeatureReply::EditInPlace),
         Feature::Object(action) => action.execute(worker, page, stop),
         Feature::Print {
             path,
@@ -235,6 +244,13 @@ impl FindPanel {
 
 impl Viewer {
     pub(super) fn attach_features(self: &Rc<Self>, app: &gtk::Application, menu: &gio::Menu) {
+        self.action(app, "page-margins", &[], |ui| {
+            ui.queue_feature(Feature::InspectPageMargins)
+        });
+        let page_menu = gio::Menu::new();
+        page_menu.append(Some("쪽 여백…"), Some("win.page-margins"));
+        menu.append_section(None, &page_menu);
+
         let pane = &self.find_panel;
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 6);
         layout.set_margin_start(12);
@@ -499,7 +515,8 @@ impl Viewer {
     pub(super) fn apply_feature_reply(self: &Rc<Self>, reply: FeatureReply) {
         match reply {
             FeatureReply::OriginalPicture(original) => self.choose_original_destination(original),
-            FeatureReply::ObjectEditInPlace(edit) => {
+            FeatureReply::PageMargins(context) => self.show_page_margins(context),
+            FeatureReply::EditInPlace(edit) => {
                 self.find_panel.clear();
                 self.update_edit_receipt(edit, false, false);
             }

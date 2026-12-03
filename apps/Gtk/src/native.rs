@@ -17,6 +17,7 @@ pub use editing::objects::{
     CharacterAppearance, ObjectCapabilities, OriginalPicture, PictureContext, TableChange,
     TableGridAction, TableLayout, TablePropertyContext,
 };
+pub use editing::page_margins::{PageMarginContext, PageMargins};
 pub use editing::recovery::RecoveryFile;
 pub use editing::{Edit, EditReceipt, EditorView, Overlay, PointSelection, Selection};
 use libloading::Library;
