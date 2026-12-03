@@ -5,6 +5,21 @@ internal readonly record struct PagePlacement(uint Index, double Left, double To
     public double Right => Left + Width;
     public double Bottom => Top + Height;
 
+    internal RenderRegion? ClipToViewport(ViewportOffset offset, double width, double height, double zoom,
+        double horizontalInset, double margin)
+    {
+        double pageX = Left * zoom + horizontalInset;
+        double pageY = Top * zoom;
+        double horizontal = Math.Min(margin, 192);
+        double left = Math.Max(offset.Left - horizontal, pageX);
+        double top = Math.Max(offset.Top - margin, pageY);
+        double right = Math.Min(offset.Left + width + horizontal, pageX + Width * zoom);
+        double bottom = Math.Min(offset.Top + height + margin, pageY + Height * zoom);
+        return right > left && bottom > top
+            ? new RenderRegion((left - pageX) / zoom, (top - pageY) / zoom, (right - left) / zoom, (bottom - top) / zoom)
+            : null;
+    }
+
     public double ScrollLeft(double offset, double viewport, double scale)
     {
         double start = Left * scale;

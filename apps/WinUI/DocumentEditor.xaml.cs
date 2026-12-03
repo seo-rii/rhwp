@@ -135,6 +135,7 @@ public sealed partial class DocumentEditor : UserControl
                 requestedNativeZoom = null;
         }
         suspendedView = null;
+        viewportMoving = false;
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = true;
         if (restoreFocus)
