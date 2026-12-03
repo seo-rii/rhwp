@@ -118,6 +118,7 @@ def run(library):
             assert insert(image, stale)["code"] == "staleRevision"
             picture = query()
             assert picture["address"] == address and picture["canResize"], picture
+            assert picture["canDelete"], picture
             assert picture["properties"]["treatAsChar"]
             assert (picture["properties"]["width"], picture["properties"]["height"]) == (300, 150)
             bounds = picture["bounds"]
@@ -502,6 +503,8 @@ def cell_insertion(library):
                 assert query()["properties"]["width"] == 900
 
                 table_position = inner if nested else left
+                table = accepted("tableObject", position=left, page=0)["table"]
+                assert table["canDelete"], table
                 table_delete = {"command": "deleteTableObject", "position": table_position}
                 assert call("executeCommand",
                             command={**table_delete, "position": point(0)})["code"] == "invalidArgument"
@@ -526,6 +529,8 @@ def cell_insertion(library):
                     inspect = {"kind": "tableObjectDeletion", "position": right}
                     denied = call("agentInspect", query=inspect)
                     assert denied["code"] == "unsupported", denied
+                    table = accepted("tableObject", position=right, page=0)["table"]
+                    assert not table["canDelete"], table
                     inner_check = call("agentInspect", query={**inspect, "position": inner})
                     if can_remove_inner:
                         assert inner_check["data"] == {"canDelete": True}, inner_check
@@ -554,6 +559,7 @@ def cell_insertion(library):
                 assert accepted("info")["info"]["revision"] == target["revision"]
                 protected = query()
                 assert protected["properties"]["locked"] and not protected["canResize"], protected
+                assert not protected["canDelete"], protected
                 assert call("executeCommand", command=update)["code"] == "unsupported"
                 assert worker.copy_buffer(accepted("exportPictureOriginal", address=address)) == image
                 assert resize(width=1_200)["code"] == "unsupported"

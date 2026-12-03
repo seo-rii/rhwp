@@ -161,6 +161,7 @@ pub struct NativePictureObject {
     pub address: NativePictureObjectAddress,
     pub bounds: NativeInteractionBounds,
     pub properties: NativePictureObjectProperties,
+    pub can_delete: bool,
     pub can_resize: bool,
 }
 
@@ -425,6 +426,7 @@ fn picture_from_node(
     let (picture, owner_editable) = address.resolve(core)?;
     let placement = Some(NativePicturePlacement::from_common(&picture.common));
     let caption = read_picture_caption(picture);
+    let locked = picture.common.locked || picture.lock || !owner_editable;
     Some(NativePictureObject {
         address,
         bounds: NativeInteractionBounds {
@@ -440,10 +442,11 @@ fn picture_from_node(
             original_height: picture.shape_attr.original_height,
             treat_as_char: picture.common.treat_as_char,
             size_protect: picture.common.size_protect,
-            locked: picture.common.locked || picture.lock || !owner_editable,
+            locked,
             placement,
             caption,
         },
+        can_delete: !locked,
         can_resize: owner_editable && can_resize(picture),
     })
 }

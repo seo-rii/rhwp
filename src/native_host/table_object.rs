@@ -198,6 +198,7 @@ pub struct NativeTableObject {
     pub bounds: Option<NativeInteractionBounds>,
     pub properties: NativeTableObjectProperties,
     pub editable: bool,
+    pub can_delete: bool,
     pub can_resize: bool,
 }
 
@@ -233,6 +234,7 @@ impl NativeDocumentSession {
             bounds,
             properties: table_properties(core, address)?,
             editable,
+            can_delete: editable && table_deletion_target(core, position.clone()).is_ok(),
             can_resize: editable && fixed_grid(table).is_some(),
         })
     }
