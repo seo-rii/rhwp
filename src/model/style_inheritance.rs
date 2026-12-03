@@ -62,14 +62,16 @@ impl Links {
             .unwrap_or_default()
     }
 
-    pub(crate) fn write(&self, doc: &mut Document) {
+    pub(crate) fn write(&self, doc: &mut Document) -> bool {
+        let bytes = serde_json::to_vec(self).expect("style links are JSON strings");
+        if bytes.len() > LIMIT {
+            return false;
+        }
         doc.extra_streams.retain(|(path, _)| path != STREAM);
         if !self.0.is_empty() {
-            doc.extra_streams.push((
-                STREAM.into(),
-                serde_json::to_vec(self).expect("style links are JSON strings"),
-            ));
+            doc.extra_streams.push((STREAM.into(), bytes));
         }
+        true
     }
 
     pub(crate) fn link(&mut self, child: &str, parent: &str) {
