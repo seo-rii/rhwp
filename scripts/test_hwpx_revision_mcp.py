@@ -83,6 +83,24 @@ class Revisions(unittest.TestCase):
                     self.assertEqual(z.read(name), entry(content, name))
         return content
 
+    def test_preserve_manual_text_in_pending_source(self):
+        tracked = body(span("insert",1,"변경"))
+        source = package(tracked+body("일반 원본"),[R1])
+        before = package(body("변경")+body("일반 원본"),[])
+        after = package(body("변경")+body("새 &amp; 내용"),[])
+        model, out = Review(source), self.root/"preserved.hwpx"
+        r = model.preserve_edits(before,after,model.sha,out)
+        self.assertEqual((r["count"],r["remaining"]),(1,1))
+        self.assertEqual(entry(out.read_bytes(),SECTION),entry(source,SECTION).replace("일반 원본".encode(),"새 &amp; 내용".encode()))
+        self.assertEqual(entry(out.read_bytes(),HEADER),entry(source,HEADER))
+        self.assertEqual(Review(out.read_bytes()).list(0)["revisions"][0]["preview"],"변경")
+        for invalid in [package(body("다른 제안")+body("일반 원본"),[]),
+                        package(body("변경")+body("원본")+body("추가"),[]),
+                        package(body("변경")+body("일반 원본"),[R1])]:
+            with self.assertRaises(ValueError):
+                model.preserve_edits(before,invalid,model.sha,self.root/"invalid.hwpx")
+        self.assertFalse((self.root/"invalid.hwpx").exists())
+
     def test_track_text_roundtrip_preserves_independent_changes_and_source_entities(self):
         source = package(body("원문 &#x26; 😀" + self.independent), [R2])
         model = Review(source)
@@ -586,7 +604,8 @@ class Revisions(unittest.TestCase):
                                  input="".join(json.dumps(c) + "\n" for c in commands), text=True, capture_output=True, check=True)
         init, tools, result = (json.loads(line) for line in process.stdout.splitlines())
         self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(len(tools["result"]["tools"]), 3)
+        self.assertEqual({t["name"] for t in tools["result"]["tools"]}, {"hwp_list_revisions", "hwp_decide_revision",
+                         "hwp_track_text_replacement", "hwp_preserve_revision_text_edits"})
         inventory = json.loads(result["result"]["content"][0]["text"])
         self.assertEqual((inventory["total"], inventory["nextOffset"]), (229, 20))
         self.assertEqual(inventory["revisions"][0]["preview"], "제도")
