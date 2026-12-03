@@ -799,6 +799,15 @@ fn preserves_table_shape_outside_margins_through_hwpx_export() {
                 [margin.left, margin.right, margin.top, margin.bottom],
                 expected
             );
+            assert_eq!(
+                [
+                    table.outer_margin_left,
+                    table.outer_margin_right,
+                    table.outer_margin_top,
+                    table.outer_margin_bottom
+                ],
+                expected
+            );
             assert_eq!(table.padding.left, 510);
             assert_eq!(table.cells[0].padding.bottom, 141);
         }
