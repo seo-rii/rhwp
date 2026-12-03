@@ -225,7 +225,7 @@ def check_inline_affinity(library):
             original = context(worker, current)
             assert original["context"]["startInlineAffinity"] == side, original
             outcome = edit("applyImeEdit", expected=original, edit={
-                "kind": "commit", "replacement": {"range": {"start": 0, "end": 0}, "text": "\n"},
+                "kind": "commit", "replacement": {"range": {"start": 0, "end": 0}, "text": "\t\r\n"},
             })
             assert outcome["selection"]["focus"]["paragraph"] == 1, outcome
             assert outcome["selection"]["focus"].get("inlineAffinity", 0) == 0, outcome
@@ -238,6 +238,7 @@ def check_inline_affinity(library):
             owners = [index for index, para in enumerate(paragraphs)
                       if para.find(".//hp:equation", ns) is not None]
             assert owners == [1 - side], (side, owners)
+            assert paragraphs[0].find(".//hp:tab", ns) is not None
             edit("undo")
             assert context(worker, current)["selection"] == original["selection"]
     print("atomic IME splits before and after an inline equation at the same scalar offset")

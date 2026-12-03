@@ -7,7 +7,7 @@ last_verified: 2026-11-29
 
 # 원자적 Native IME 범위 치환
 
-`native_host::editor::ime_edit`는 본문 또는 편집 가능한 표 셀 문단의 bounded UTF-16 delta를 처리한다.
+`native_host::editor::ime_edit`는 본문 또는 편집 가능한 표 셀과 글상자 문단의 bounded UTF-16 delta를 처리한다.
 Qt·Flutter UI나 runtime/C ABI transport는 포함하지 않는다. 기존 NativeEditor의 조합·undo·저장
 계약을 이용하며 실제 OS 입력기·재변환 검증을 완료했다고 주장하지 않는다.
 
@@ -38,10 +38,11 @@ preedit replacement는 commit 결과를, 새 preedit selection은 최종 결과�
 세기 전에 byte 상한으로 거절한다.
 
 `imeParagraphBreaks`를 제공하는 엔진은 IME에 입력된 탭을 보존한다. `Commit`에 들어온
-LF·CR·CRLF·U+2028·U+2029는 본문 또는 같은 표 셀의 새 문단을 만든다. CRLF는 한 번 줄을
+LF·CR·CRLF·U+2028·U+2029는 본문, 표 셀, 글상자 내부에서 새 문단을 만든다. CRLF는 한 번 줄을
 바꾸며 두 문자 사이의 커서 위치는 거절한다. 한 번에 생성할 수 있는 줄은 첫 줄을 포함해 최대 256개다.
 확정 후 선택과 새 조합의 위치는 플랫폼이 보낸 UTF-16 문자열 기준이며 엔진이 새 문단 주소로 환산한다.
 새 조합과 그 선택은 한 문단에 있어야 한다. 한 번의 실행 취소로 해당 확정 전체를 되돌린다.
+입력 서식과 인라인 개체 앞뒤의 편집 위치를 유지한다.
 
 ## 조합과 history
 
