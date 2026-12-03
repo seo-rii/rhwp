@@ -355,7 +355,7 @@ private enum DocumentFiles {
   static func exportSource(path: String, name: String) throws -> (URL, URL?) {
     let source = try privateFile(path)
     guard !name.contains("/"), !name.contains("\\"), !name.utf8.contains(0),
-          ["hwp", "hwpx", "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff",
+          ["hwp", "hwpx", "pdf", "html", "doc", "docx", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff",
            "svg", "wmf", "emf", "pcx", "eps", "ai", "bin"].contains((name as NSString).pathExtension.lowercased()) else {
       throw DocumentPickerError("지원되는 내보내기 파일 이름을 입력하세요.")
     }
