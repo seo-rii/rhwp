@@ -22,6 +22,7 @@ internal static class PinchZoomSmoke
 
         ResponsivePaintSmoke.CheckPixelWindows();
         ContinuousPageLayoutSmoke.Run();
+        ViewportTilePlanSmoke.Run();
 
         var at = new ViewportOffset(110, 240);
         Check(at.Reveal(125, 300, 20, 320, 200) == at, "a visible caret never moves the viewport");
