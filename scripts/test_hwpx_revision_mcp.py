@@ -723,6 +723,40 @@ class Revisions(unittest.TestCase):
                     self.assertIn("참여😀가나다라별 이력사항".encode("utf-16-le"),edited)
                     self.assertIn(struct.pack("<IIII",0,62,6,48),edited)
 
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_propose_and_resolve_real_binary_table_cell(self):
+        source = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        proposed = self.root/"cell-proposal.hwp"
+        cell = dict(table=0,row=1,column=3,paragraph=0)
+        args = dict(path=str(source),output=str(proposed),section=0,paragraph=89,cell=cell,original="경제학",
+                    replacement="통계학",author="검토",expectedSha256=hashlib.sha256(source.read_bytes()).hexdigest())
+        def call(name,**args):
+            return reply({"method":"tools/call","params":{"name":name,"arguments":args}})
+        def result(response):
+            self.assertFalse(response.get("isError"),response)
+            return json.loads(response["content"][0]["text"])
+        for incorrect in ({"paragraph":1},{"column":777},{"row":0},{"table":1}):
+            self.assertTrue(call("hwp_track_text_replacement",**(args|{"cell":cell|incorrect}))["isError"])
+            self.assertFalse(proposed.exists())
+        change = result(call("hwp_track_text_replacement",**args))
+        self.assertEqual(change["cell"],cell)
+        before = compound_streams(source)
+        for decision in ("accept","reject"):
+            path,sha = proposed,change["sha256"]
+            for key in ("insertId","deleteId"):
+                target = self.root/f"cell-{decision}-{key}.hwp"
+                review = result(call("hwp_decide_revision",path=str(path),output=str(target),id=change[key],
+                                     decision=decision,expectedSha256=sha))
+                path,sha = target,review["sha256"]
+            self.assertEqual(review["remaining"],229)
+            after = compound_streams(path)
+            for name in ("BodyText/Section0","ViewText/Section0"):
+                original,edited = [zlib.decompress(st[name],-15) for st in (before,after)]
+                if decision=="reject":
+                    self.assertEqual(edited,original)
+                else:
+                    self.assertEqual(edited.count("통계학".encode("utf-16-le")),original.count("통계학".encode("utf-16-le"))+1)
+
     def test_unique_three_paragraph_context_for_body_edits(self):
         def frames(words):
             values = []
