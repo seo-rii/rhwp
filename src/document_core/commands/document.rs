@@ -453,6 +453,7 @@ impl DocumentCore {
             native_pua_fonts: Default::default(),
             document,
             pagination: Vec::new(),
+            reflow_cache: Vec::new(),
             styles,
             canvas_metrics: None,
             legacy_font_outlines: Default::default(),
@@ -2830,6 +2831,7 @@ impl DocumentCore {
         self.dirty_sections = vec![true; sec_count];
         self.measured_tables = Vec::new();
         self.measured_sections = Vec::new();
+        self.reflow_cache.clear();
         self.dirty_paragraphs = Vec::new();
         self.para_column_map = Vec::new();
         self.invalidate_page_tree_cache();

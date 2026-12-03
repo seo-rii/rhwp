@@ -1,10 +1,12 @@
 //! Bounded body and cell text clipboard adapters; the OS clipboard belongs to the host.
 //!
 //! HTML uses the core's existing formatting importer/exporter, not a browser or
-//! a general HTML sanitizer. Objects/tables and scalar/logical inline affinity
-//! are outside this surface. Cells support plain text copy and cut across
-//! paragraphs, and paste accepts a single line.
+//! a general HTML sanitizer. Plain-text paste uses the editor's inline edges when
+//! splitting body paragraphs. An explicit cell range may also insert paragraphs.
 //! Empty body HTML and empty text preserve selection/history.
+
+mod fragment;
+pub use fragment::{NativeClipboardSource, MAX_FRAGMENT_BYTES};
 
 use std::borrow::Cow;
 
@@ -12,7 +14,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
+use crate::document_core::native_interaction::{
+    legacy_cell_path, NativeTextPosition, NativeTextSelection,
+};
 use crate::DocumentCore;
 
 use super::editor::{NativeEditOutcome, NativeEditor};
@@ -102,21 +106,57 @@ impl NativeEditor {
         expected_revision: u64,
         text: &str,
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.paste_plain_text(expected_revision, None, text)
+    }
+
+    /// Paste into an explicit scalar range. Undo restores the editor selection
+    /// from before the operation, including when it was in a different paragraph.
+    pub fn paste_text_range(
+        &mut self,
+        expected_revision: u64,
+        selection: &NativeTextSelection,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.paste_plain_text(expected_revision, Some(selection), text)
+    }
+
+    fn paste_plain_text(
+        &mut self,
+        expected_revision: u64,
+        explicit: Option<&NativeTextSelection>,
+        text: &str,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(expected_revision)?;
         check_input_size(text)?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         check_text_controls(&text)?;
-        if text.is_empty() {
+        if text.is_empty() && explicit.is_none() {
             return self.set_selection(expected_revision, self.selection().clone());
         }
-        let selection = self.selection().clone();
+        let selection = explicit
+            .cloned()
+            .unwrap_or_else(|| self.selection().clone());
+        if explicit.is_some() {
+            Self::validate_selection(self.session().document(), &selection)?;
+        }
         if !text.contains('\n') {
             return self.replace_range(expected_revision, &selection, &text);
         }
-        if !selection.anchor.cell_path.is_empty() {
-            return Err(NativeHostError::Unsupported(
-                "clipboard paste into a table cell requires a single paragraph".into(),
-            ));
+        let (start, end) = selection.ordered();
+        if !start.cell_path.is_empty() {
+            if explicit.is_none() {
+                return Err(NativeHostError::Unsupported(
+                    "clipboard paste into a table cell requires a single paragraph".into(),
+                ));
+            }
+            if start.leaf_paragraph() != end.leaf_paragraph()
+                || self.session().document().native_is_shape_text(start)
+            {
+                return Err(NativeHostError::Unsupported(
+                    "inserting cell paragraphs requires a range in one table-cell paragraph".into(),
+                ));
+            }
+            super::commands::check_structural_cell_paragraph(self.session().document(), start)?;
         }
         let lines: Vec<&str> = text
             .split('\n')
@@ -127,7 +167,6 @@ impl NativeEditor {
                 "clipboard paragraph limit exceeded".into(),
             ));
         }
-        let (start, end) = selection.ordered();
         // The comparison allocates selected text only after its byte bound is
         // known; replacing a larger selection with a small payload is allowed.
         if clipboard_selection_size(self.session().document(), &selection)
@@ -143,37 +182,49 @@ impl NativeEditor {
                 },
             );
         }
-        self.edit_transaction(expected_revision, |core| {
+        let paste = |core: &mut DocumentCore| {
+            let mut caret = Self::replacement_end(&selection, lines[0])?;
             Self::apply_replacement(core, &selection, lines[0])?;
-            let mut focus = start.clone();
-            focus.scalar_offset = focus
-                .scalar_offset
-                .checked_add(lines[0].chars().count() as u32)
-                .ok_or_else(clipboard_limit)?;
             for line in &lines[1..] {
-                core.split_paragraph_native(
-                    focus.section as usize,
-                    focus.paragraph as usize,
-                    focus.scalar_offset as usize,
-                    None,
-                )?;
-                focus.paragraph = focus.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
-                focus.scalar_offset = 0;
-                if !line.is_empty() {
-                    core.insert_text_native(
-                        focus.section as usize,
-                        focus.paragraph as usize,
-                        0,
-                        line,
+                let mut next = caret.focus;
+                let section = next.section as usize;
+                let paragraph = next.paragraph as usize;
+                let offset = core.native_layout_offset(&next)?;
+                if next.cell_path.is_empty() {
+                    core.split_paragraph_native(section, paragraph, offset, None)?;
+                } else {
+                    core.split_paragraph_in_cell_by_path(
+                        section,
+                        paragraph,
+                        &legacy_cell_path(&next.cell_path),
+                        offset,
+                        None,
                     )?;
                 }
-                focus.scalar_offset = line.chars().count() as u32;
+                next.set_leaf_paragraph(
+                    next.leaf_paragraph()
+                        .checked_add(1)
+                        .ok_or_else(clipboard_limit)?,
+                );
+                // The following line is inserted before any objects carried into the new paragraph.
+                next.scalar_offset = 0;
+                next.inline_affinity = 0;
+                caret = NativeTextSelection {
+                    anchor: next.clone(),
+                    focus: next,
+                };
+                if !line.is_empty() {
+                    Self::apply_replacement(core, &caret, line)?;
+                    caret = Self::replacement_end(&caret, line)?;
+                }
             }
-            Ok(NativeTextSelection {
-                anchor: focus.clone(),
-                focus,
-            })
-        })
+            Ok(caret)
+        };
+        if explicit.is_some() {
+            self.edit_explicit_ranges_transaction(expected_revision, paste)
+        } else {
+            self.edit_transaction(expected_revision, paste)
+        }
     }
 
     pub fn paste_html(

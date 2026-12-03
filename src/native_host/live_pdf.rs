@@ -20,6 +20,7 @@ impl NativeDocumentSession {
         page_count: u32,
         max_output_bytes: usize,
         is_active: impl Fn() -> bool,
+        mut progress: impl FnMut(u32, u32),
     ) -> Result<Option<Box<[u8]>>, NativeHostError> {
         let end = first_page
             .checked_add(page_count)
@@ -43,12 +44,20 @@ impl NativeDocumentSession {
         // Replay bounded snapshots one at a time into the same PDF document.
         let pages = (first_page..end)
             .map_while(|page| (is_active() && !failed.get()).then(|| self.prepare_pdf_page(page)));
+        let mut completed = 0;
+        progress(completed, page_count);
         let result = write_pdf_pages(
             pages,
             &DirectPdfExportOptions::default(),
             &mut output,
             || renderer,
             |error| HwpError::RenderError(error).into(),
+            || {
+                if !failed.get() && is_active() {
+                    completed += 1;
+                    progress(completed, page_count);
+                }
+            },
         );
         if !is_active() {
             return Ok(None);

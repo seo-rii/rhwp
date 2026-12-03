@@ -4518,6 +4518,31 @@ impl LayoutEngine {
         self.exact_font_sources.handle_for_slot(slot)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn native_font_inputs(
+        &self,
+    ) -> (
+        crate::renderer::kerning::ExactFontSourceRegistry,
+        crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
+        f64,
+    ) {
+        (
+            self.exact_font_sources.clone(),
+            self.horizontal_shaping_instance_requests.clone(),
+            self.dpi,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn restore_native_font_inputs(
+        &mut self,
+        sources: crate::renderer::kerning::ExactFontSourceRegistry,
+        requests: crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
+    ) {
+        self.exact_font_sources = sources;
+        self.horizontal_shaping_instance_requests = requests;
+    }
+
     pub(crate) fn exact_font_source_session(
         &self,
     ) -> crate::renderer::kerning::KerningSourceSession<'_> {

@@ -487,12 +487,23 @@ fn snapshot_restore_discards_pending_format_positions() {
 #[test]
 fn mixed_batch_insertion_keeps_pending_cell_format() {
     let (mut core, para, ctrl) = stored_cell(&[0, 1600, 3200]);
+    let Control::Table(original) = &core.document().sections[0].paragraphs[para].controls[ctrl]
+    else {
+        panic!("원래 표가 있어야 한다");
+    };
+    let instance_id = original.common.instance_id;
     core.begin_batch_native().unwrap();
     core.apply_para_format_in_cell_native(0, para, ctrl, 0, 0, r#"{"spacingAfter":200}"#)
         .unwrap();
     core.insert_paragraph_native(0, para).unwrap();
     core.end_batch_native().unwrap();
-    assert_eq!(cell_vpos(&core, para + 1, ctrl), [0, 1700, 3300]);
+    // 첫 문단의 구역·단 정의는 새 문단을 따라간다. 밀려난 표는 같은 인스턴스다.
+    let moved = core.document().sections[0].paragraphs[para + 1]
+        .controls
+        .iter()
+        .position(|c| matches!(c, Control::Table(t) if t.common.instance_id == instance_id))
+        .expect("밀려난 문단에 원래 표가 있어야 한다");
+    assert_eq!(cell_vpos(&core, para + 1, moved), [0, 1700, 3300]);
 }
 
 #[test]

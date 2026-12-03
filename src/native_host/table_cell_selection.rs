@@ -7,7 +7,7 @@ use crate::document_core::native_interaction::{
     NATIVE_CELL_PATH_MAX_DEPTH,
 };
 use crate::model::table::{Cell, Table};
-use crate::renderer::layout::{CellContext, CellPathEntry};
+use crate::renderer::layout::CellPathEntry;
 use crate::renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType, TableNode};
 use crate::DocumentCore;
 
@@ -45,6 +45,9 @@ pub struct NativeTableCellQuery {
     pub movement: Option<NativeTableCellMove>,
     pub extend: bool,
     pub all: bool,
+    /// Optional physical cell set, in the table addressed by anchor/focus.
+    /// Empty preserves the rectangular legacy request.
+    pub cells: Vec<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +61,8 @@ pub struct NativeTableCellSelection {
     pub selected_cell_count: usize,
     pub grid_editable: bool,
     pub focus_merged: bool,
+    pub cell_indices: Vec<u32>,
+    pub rectangular: bool,
 }
 
 impl NativeDocumentSession {
@@ -79,6 +84,8 @@ impl NativeDocumentSession {
             .is_some_and(|point| !point.x.is_finite() || !point.y.is_finite())
             || (query.point.is_some() && (query.focus.is_some() || query.movement.is_some()))
             || (query.all && query.movement.is_some())
+            || (!query.cells.is_empty()
+                && (query.point.is_some() || query.movement.is_some() || query.all || query.extend))
         {
             return Err(invalid("invalid table cell selection operation"));
         }
@@ -89,6 +96,7 @@ impl NativeDocumentSession {
                 || query.movement.is_some()
                 || query.extend
                 || query.all
+                || !query.cells.is_empty()
             {
                 return Err(invalid("invalid table border hit test"));
             }
@@ -134,9 +142,7 @@ impl NativeDocumentSession {
             ));
         }
         let table = resolve_table(core, &anchor)?;
-        let range = if query.all {
-            let range =
-                CellRange::selection(table, cell_index(&anchor)?, cell_index(&focus)?, true)?;
+        if query.all {
             if let Some(first) = table.cell_index_at(0, 0) {
                 if let Some(position) = position_in_cell(core, &anchor, table, first) {
                     anchor = position;
@@ -147,33 +153,42 @@ impl NativeDocumentSession {
                     focus = position;
                 }
             }
-            range
-        } else {
-            if let Some(direction) = query.movement {
-                let cell = table
-                    .cells
-                    .get(cell_index(&focus)?)
-                    .ok_or_else(|| invalid("invalid focus cell"))?;
-                if let Some(next) = adjacent_cell(table, cell, direction) {
-                    if let Some(position) = position_in_cell(core, &focus, table, next) {
-                        focus = position;
-                    }
-                }
-                if !query.extend {
-                    anchor = focus.clone();
+        } else if let Some(direction) = query.movement {
+            let cell = table
+                .cells
+                .get(cell_index(&focus)?)
+                .ok_or_else(|| invalid("invalid focus cell"))?;
+            if let Some(next) = adjacent_cell(table, cell, direction) {
+                if let Some(position) = position_in_cell(core, &focus, table, next) {
+                    focus = position;
                 }
             }
-            CellRange::selection(table, cell_index(&anchor)?, cell_index(&focus)?, false)?
-        };
+            if !query.extend {
+                anchor = focus.clone();
+            }
+        }
+        let selected = SelectedCells::new(
+            table,
+            cell_index(&anchor)?,
+            cell_index(&focus)?,
+            query.all,
+            &query.cells,
+        )?;
+        if let Some(indices) = &selected.explicit {
+            for (endpoint, fallback) in [
+                (&mut anchor, indices[0]),
+                (&mut focus, indices[indices.len() - 1]),
+            ] {
+                if indices.binary_search(&cell_index(endpoint)?).is_err() {
+                    *endpoint = position_in_cell(core, endpoint, table, fallback)
+                        .ok_or_else(|| invalid("selected cell has no text address"))?;
+                }
+            }
+        }
         let bounds = core.with_page_tree_cached(query.page, |tree| {
             let mut bounds = Vec::new();
-            walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip| {
-                if owner.matches(&anchor)
-                    && table
-                        .cells
-                        .get(index)
-                        .is_some_and(|cell| range.intersects(cell))
-                {
+            walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip, _| {
+                if owner.matches(&anchor) && selected.contains(table, index) {
                     bounds.push(NativeInteractionBounds {
                         x: clip.x,
                         y: clip.y,
@@ -185,9 +200,11 @@ impl NativeDocumentSession {
             });
             Ok(bounds)
         })?;
-        let selected_cell_count = range.count_cells(table);
+        let selected_cell_count = selected.count(table);
         let focus_merged = is_merged(&table.cells[cell_index(&focus)?]);
-        let grid_editable = focus.cell_path.len() == 1 && can_edit_table(table);
+        let grid_editable = selected.rectangular
+            && can_edit_table(table)
+            && core.native_editable_text_paragraph(&focus).is_ok();
         Ok(Some(NativeTableCellSelection {
             anchor,
             focus,
@@ -197,6 +214,15 @@ impl NativeDocumentSession {
             selected_cell_count,
             grid_editable,
             focus_merged,
+            cell_indices: if selected_cell_count <= MAX_PAGE_CELL_RECTS {
+                selected
+                    .cells(table)
+                    .map(|(index, _)| index as u32)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            rectangular: selected.rectangular,
         }))
     }
 }
@@ -245,6 +271,7 @@ pub(super) fn position_in_cell(
     let cell = table.cells.get(index)?;
     let mut position = template.clone();
     position.scalar_offset = 0;
+    position.inline_affinity = 0;
     let mut first = None;
     for paragraph in 0..cell.paragraphs.len() {
         let leaf = position.cell_path.last_mut()?;
@@ -279,6 +306,102 @@ pub(super) struct CellRange {
     pub(super) left: u16,
     pub(super) bottom: u16,
     pub(super) right: u16,
+}
+
+/// Physical cell membership shared by page highlights, property reads and edits.
+/// Rectangular selections need only their bounds, including for very large tables.
+pub(super) struct SelectedCells {
+    pub(super) range: CellRange,
+    explicit: Option<Vec<usize>>,
+    pub(super) rectangular: bool,
+}
+
+impl SelectedCells {
+    pub(super) fn new(
+        table: &Table,
+        anchor: usize,
+        focus: usize,
+        all: bool,
+        cells: &[u32],
+    ) -> Result<Self, NativeHostError> {
+        if cells.is_empty() {
+            return Ok(Self {
+                range: CellRange::selection(table, anchor, focus, all)?,
+                explicit: None,
+                rectangular: true,
+            });
+        }
+        if all || cells.len() > MAX_PAGE_CELL_RECTS {
+            return Err(invalid(
+                "explicit cell set is too large or conflicts with whole-table selection",
+            ));
+        }
+        let mut indices: Vec<_> = cells.iter().map(|&index| index as usize).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let mut range = CellRange::between(table, indices[0], indices[0])?;
+        let mut covered = 0u64;
+        for &index in &indices {
+            let cell = table
+                .cells
+                .get(index)
+                .filter(|cell| {
+                    cell.row_span != 0
+                        && cell.col_span != 0
+                        && cell
+                            .row
+                            .checked_add(cell.row_span)
+                            .is_some_and(|end| end <= table.row_count)
+                        && cell
+                            .col
+                            .checked_add(cell.col_span)
+                            .is_some_and(|end| end <= table.col_count)
+                        && table.cell_index_at(cell.row, cell.col) == Some(index)
+                })
+                .ok_or_else(|| invalid("explicit cell index is outside the table grid"))?;
+            range.include(cell, table);
+            covered += u64::from(cell.row_span) * u64::from(cell.col_span);
+        }
+        let area = u64::from(range.bottom - range.top) * u64::from(range.right - range.left);
+        let rectangular = area == covered
+            && range.count_cells(table) == indices.len()
+            && (range.top..range.bottom).all(|row| {
+                (range.left..range.right).all(|col| {
+                    table
+                        .cell_index_at(row, col)
+                        .is_some_and(|index| indices.binary_search(&index).is_ok())
+                })
+            });
+        Ok(Self {
+            range,
+            explicit: Some(indices),
+            rectangular,
+        })
+    }
+
+    pub(super) fn contains(&self, table: &Table, index: usize) -> bool {
+        match &self.explicit {
+            Some(indices) => indices.binary_search(&index).is_ok(),
+            None => table
+                .cells
+                .get(index)
+                .is_some_and(|cell| self.range.intersects(cell)),
+        }
+    }
+
+    pub(super) fn cells<'a>(&'a self, table: &'a Table) -> impl Iterator<Item = (usize, &'a Cell)> {
+        table
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.contains(table, *index))
+    }
+
+    pub(super) fn count(&self, table: &Table) -> usize {
+        self.explicit
+            .as_ref()
+            .map_or_else(|| self.range.count_cells(table), Vec::len)
+    }
 }
 
 impl CellRange {
@@ -402,41 +525,16 @@ pub(super) struct LayoutTableAddress<'a> {
 
 impl<'a> LayoutTableAddress<'a> {
     pub(super) fn from_node(node: &'a RenderNode, table: &'a TableNode) -> Option<Self> {
-        let section = table.section_index?;
-        let paragraph = table.para_index?;
-        let control = table.control_index?;
-        let Some(context) = &table.cell_context else {
-            return Some(Self {
-                section,
-                paragraph,
-                control,
-                parents: &[],
-            });
-        };
-        if context.in_textbox || context.path.is_empty() {
-            return None;
-        }
-        let (entry, preceding) = context.path.split_last()?;
-        // Recursive block layout adds a placeholder for the nested table itself.
-        // Inline layout keeps the host cell path, even when its indices happen
-        // to equal the placeholder. A direct text run disambiguates that case.
-        let recursive = entry.cell_index == 0
-            && entry.cell_para_index == 0
-            && context.nested_table_meta() == Some((paragraph, control))
-            && !node
-                .children
-                .iter()
-                .filter(|child| matches!(child.node_type, RenderNodeType::TableCell(_)))
-                .any(|cell| has_inline_table_text(cell, context, control));
+        let (section, paragraph, control, parents) = table.model_address(node)?;
         Some(Self {
             section,
-            paragraph: context.parent_para_index,
+            paragraph,
             control,
-            parents: if recursive { preceding } else { &context.path },
+            parents,
         })
     }
 
-    fn matches(&self, position: &NativeTextPosition) -> bool {
+    pub(super) fn matches(&self, position: &NativeTextPosition) -> bool {
         let Some((leaf, parents)) = position.cell_path.split_last() else {
             return false;
         };
@@ -473,24 +571,8 @@ impl<'a> LayoutTableAddress<'a> {
             paragraph: self.paragraph.try_into().ok()?,
             scalar_offset: 0,
             cell_path: path,
+            inline_affinity: 0,
         })
-    }
-}
-
-fn has_inline_table_text(node: &RenderNode, host: &CellContext, control: usize) -> bool {
-    match &node.node_type {
-        RenderNodeType::Table(_) | RenderNodeType::TextBox => false,
-        RenderNodeType::TextRun(run) => run.cell_context.as_ref().is_some_and(|context| {
-            !context.in_textbox
-                && context.parent_para_index == host.parent_para_index
-                && context.path.split_last().is_some_and(|(leaf, parents)| {
-                    parents == host.path && leaf.control_index == control
-                })
-        }),
-        _ => node
-            .children
-            .iter()
-            .any(|child| has_inline_table_text(child, host, control)),
     }
 }
 
@@ -501,7 +583,7 @@ pub(super) fn cell_at_point(
     anchor: Option<&NativeTextPosition>,
 ) -> Option<NativeTextPosition> {
     let mut hit: Option<NativeTextPosition> = None;
-    walk_table_cells(root, root.bbox, &mut |owner, index, clip| {
+    walk_table_cells(root, root.bbox, &mut |owner, index, clip, _| {
         if point.x >= clip.x
             && point.y >= clip.y
             && point.x < clip.x + clip.width
@@ -599,6 +681,8 @@ fn table_border_at_point(
                 selected_cell_count: 1,
                 grid_editable: can_edit_table(model),
                 focus_merged: is_merged(model.cells.get(index)?),
+                cell_indices: vec![index as u32],
+                rectangular: true,
             })
         });
     }
@@ -608,10 +692,10 @@ fn table_border_at_point(
         .find_map(|child| table_border_at_point(core, child, clip, point, tolerance))
 }
 
-fn walk_table_cells(
+pub(super) fn walk_table_cells(
     node: &RenderNode,
     clip: BoundingBox,
-    visitor: &mut impl FnMut(&LayoutTableAddress<'_>, usize, BoundingBox) -> bool,
+    visitor: &mut impl FnMut(&LayoutTableAddress<'_>, usize, BoundingBox, &RenderNode) -> bool,
 ) -> bool {
     use RenderNodeType as Node;
     if !node.visible || node.editor_only || node.node_type.is_page_area() {
@@ -636,7 +720,7 @@ fn walk_table_cells(
                     if let (Some(index), Some(bounds)) =
                         (cell.model_cell_index, clip_box(child.bbox, clip))
                     {
-                        if !visitor(&owner, index as usize, bounds) {
+                        if !visitor(&owner, index as usize, bounds, child) {
                             return false;
                         }
                     }

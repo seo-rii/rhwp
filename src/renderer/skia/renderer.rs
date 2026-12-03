@@ -1380,6 +1380,7 @@ impl SkiaLayerRenderer {
                         cache_context.page_extent.1,
                         f64::from(fallback_raster_scale),
                     ))),
+                self.pdf_fonts.is_some().then_some(fallback_raster_scale),
             )
         };
         let equation_fonts = EquationFonts {
@@ -3771,6 +3772,7 @@ mod tests {
                 0,
                 0,
                 ImageSampling::linear(),
+                None,
             )
         };
         assert!(!image(&vec![b' '; 16 * 1024 * 1024 + 1], 8.0, 8.0));

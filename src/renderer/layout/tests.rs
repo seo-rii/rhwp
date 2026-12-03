@@ -719,6 +719,7 @@ fn test_layout_with_composed_styles() {
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -888,6 +889,7 @@ fn test_layout_multi_run_x_position() {
 
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -1007,6 +1009,7 @@ fn test_resolved_to_text_style() {
     use crate::renderer::style_resolver::ResolvedCharStyle;
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -1063,6 +1066,7 @@ fn test_resolved_to_text_style_with_ratio() {
     use crate::renderer::style_resolver::ResolvedCharStyle;
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         source_hwp3_native: false,
         legacy_body_symbols: false,
@@ -1356,6 +1360,7 @@ fn test_layout_table_basic() {
     let composed: Vec<_> = paragraphs.iter().map(|p| compose_paragraph(p)).collect();
     // border_fill_id=1은 styles.border_styles[0]을 참조 (1-indexed)
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),
@@ -2114,6 +2119,7 @@ fn test_tac_leading_width_block_table_full_line() {
         frame_geometry: None,
     };
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),
@@ -2216,6 +2222,7 @@ fn test_tac_leading_width_inline_table_partial() {
         frame_geometry: None,
     };
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),
@@ -3029,6 +3036,7 @@ fn page_bg_color_and_image_present(
     };
 
     let styles = ResolvedStyleSet {
+        composed_run_widths: None,
         section_tab_width_bits: Default::default(),
         page_number_char_style_id: None,
         style_char_shapes: Vec::new(),

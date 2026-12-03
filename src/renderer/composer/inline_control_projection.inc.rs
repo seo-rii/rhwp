@@ -104,10 +104,12 @@ fn try_inject_char_overlap_text<S: crate::storage::Storage>(
     storage: &S,
 ) -> Result<(), S::Error> {
     // CharOverlap·Ruby 컨트롤과 인덱스 수집. 덧말도 제어 문자 한 칸에 본말을 그린다.
-    let char_overlap_indices: Vec<(usize, &Control)> =
-        storage.collect(para.controls.iter().enumerate().filter(|(_, c)| {
-            matches!(c, Control::CharOverlap(_) | Control::Ruby(_))
-        }))?;
+    let char_overlap_indices: Vec<(usize, &Control)> = storage.collect(
+        para.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Control::CharOverlap(_) | Control::Ruby(_))),
+    )?;
 
     if char_overlap_indices.is_empty() {
         return Ok(());
@@ -386,19 +388,32 @@ pub fn estimate_composed_line_width(line: &ComposedLine, styles: &ResolvedStyleS
     }
 }
 
+include!("composed_run_widths.inc.rs");
+
 pub(crate) fn estimate_composed_line_width_with_storage<S: crate::storage::Storage>(
     line: &ComposedLine,
     styles: &ResolvedStyleSet,
     storage: &S,
 ) -> Result<f64, S::Error> {
-    // Retain the original sum, stopping immediately at the first storage error.
+    // Audited imports use their original storage accounting on every run.
+    let mut cache = styles
+        .composed_run_widths
+        .as_deref()
+        .filter(|_| S::UNBOUNDED)
+        .map(|cache| cache.lock().unwrap_or_else(|error| error.into_inner()));
     let mut error = None;
     let width = line
         .runs
         .iter()
         .scan(&mut error, |error, run| {
             match run.try_text_style(styles, storage) {
-                Ok(ts) => Some(estimate_text_width(effective_text_for_metrics(run), &ts)),
+                Ok(ts) => {
+                    let text = effective_text_for_metrics(run);
+                    Some(match cache.as_deref_mut() {
+                        Some(widths) => widths.measure(run, text, ts),
+                        None => estimate_text_width(text, &ts),
+                    })
+                }
                 Err(e) => {
                     **error = Some(e);
                     None

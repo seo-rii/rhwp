@@ -827,6 +827,9 @@ mod direct_pdf_validation {
         decode: bool,
     ) -> Result<(), Failure> {
         let format = match crate::renderer::image_resolver::detect_image_mime_type(data) {
+            // Embedded SVG uses the bounded SVG document decoder during strict Skia replay.
+            // Only bitmap formats go through the image crate's decoder here.
+            "image/svg+xml" => return Ok(()),
             "image/png" => image::ImageFormat::Png,
             "image/jpeg" => image::ImageFormat::Jpeg,
             "image/gif" => image::ImageFormat::Gif,
@@ -841,6 +844,27 @@ mod direct_pdf_validation {
         };
         if !decode {
             return Ok(());
+        }
+        if format == image::ImageFormat::Jpeg {
+            use crate::renderer::image_header::{
+                canvaskit_encoded_image_header, is_large_print_jpeg,
+            };
+            if canvaskit_encoded_image_header(data).is_some_and(|h| !h.is_within_decode_limits()) {
+                // Strict Skia replay validates all scanlines before embedding the encoded data.
+                return if data.len() <= crate::model::bin_data::MAX_BIN_DATA_BYTES
+                    && is_large_print_jpeg(data)
+                {
+                    Ok(())
+                } else {
+                    Err(failure(
+                        Reason::InvalidImagePayload,
+                        format!(
+                            "direct PDF page {} has a JPEG outside the supported decode limits",
+                            page_index + 1
+                        ),
+                    ))
+                };
+            }
         }
         image::load_from_memory_with_format(data, format)
             .map(|_| ())
@@ -2523,7 +2547,14 @@ pub(crate) fn write_layer_trees_pdf_with_annotations(
                 destinations.get(index).map_or(&[][..], Vec::as_slice),
             ))
         });
-    write_pdf_pages(pages, options, output, create_renderer, |error| error)
+    write_pdf_pages(
+        pages,
+        options,
+        output,
+        create_renderer,
+        |error| error,
+        || {},
+    )
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
@@ -2533,6 +2564,7 @@ pub(crate) fn write_pdf_pages<Tree, Links, Destinations, Error>(
     output: &mut impl std::io::Write,
     create_renderer: impl FnOnce() -> crate::renderer::skia::SkiaLayerRenderer,
     render_error: impl Fn(String) -> Error,
+    mut page_completed: impl FnMut(),
 ) -> Result<(), Error>
 where
     Tree: std::borrow::Borrow<crate::paint::PageLayerTree>,
@@ -2617,6 +2649,7 @@ where
                 }
             }
             document = page.end_page();
+            page_completed();
         }
         document.close();
     }

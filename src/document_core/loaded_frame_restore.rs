@@ -9,6 +9,7 @@ use crate::model::raw_provenance::{
 };
 use crate::model::shape::{Caption, ShapeObject};
 
+#[derive(Clone)]
 struct LoadedSection {
     model: [u8; 32],
     persistence: [u8; 32],
@@ -21,9 +22,29 @@ struct LoadedSection {
     restore_pending: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct LoadedFrames {
     doc_info: [u8; 32],
     sections: Vec<LoadedSection>,
+}
+
+impl LoadedFrames {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.sections
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LoadedSection>())
+            .saturating_add(
+                self.sections
+                    .iter()
+                    .map(|section| {
+                        section
+                            .source_stream
+                            .as_ref()
+                            .map_or(0, |(bytes, _)| bytes.capacity())
+                    })
+                    .sum::<usize>(),
+            )
+    }
 }
 
 #[derive(Default)]

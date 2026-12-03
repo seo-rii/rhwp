@@ -57,6 +57,8 @@ fn allowed(key: &str, shape: Shape) -> bool {
                     | "underlineShape"
                     | "underlineColor"
                     | "strikethrough"
+                    | "emboss"
+                    | "engrave"
                     | "strikeShape"
                     | "strikeColor"
                     | "superscript"
@@ -193,6 +195,11 @@ fn validate(props: &mut Props, shape: Shape) -> Result<(), NativeHostError> {
             }
         }
     }
+    if props.get("emboss") == Some(&Value::Bool(true))
+        && props.get("engrave") == Some(&Value::Bool(true))
+    {
+        return Err(invalid("emboss and engrave are mutually exclusive"));
+    }
     if props.get("superscript") == Some(&Value::Bool(true))
         && props.get("subscript") == Some(&Value::Bool(true))
     {
@@ -235,6 +242,7 @@ fn read(
         serde_json::from_str(&source).map_err(|_| invalid("invalid core text shape"))?;
     props.retain(|key, _| {
         key == "borderFillId"
+            || (shape == Shape::Paragraph && key == "numberingId")
             || allowed(key, shape)
             || shape == Shape::Character && is_slot_array(key)
     });
@@ -400,19 +408,23 @@ fn prepare(base: &Props, patch: &Props) -> Option<String> {
     Some(Value::Object(changes).to_string())
 }
 
-struct Span {
-    position: NativeTextPosition,
-    range: Range<usize>,
+pub(super) struct Span {
+    pub(super) position: NativeTextPosition,
+    pub(super) range: Range<usize>,
 }
 
 fn spans(
     core: &DocumentCore,
     selection: &NativeTextSelection,
     cell_block: bool,
+    cells: &[u32],
 ) -> Result<(Vec<Span>, bool), NativeHostError> {
+    if !cell_block && !cells.is_empty() {
+        return Err(invalid("explicit cells require a cell text-shape request"));
+    }
     let mut spans = Vec::new();
     if cell_block {
-        let block = CellBlock::resolve(core, selection, false)?;
+        let block = CellBlock::resolve_cells(core, selection, false, cells)?;
         let mut editable = block.editable;
         for (index, cell) in block.cells() {
             editable &= !cell.cell_protect();
@@ -425,6 +437,7 @@ fn spans(
                 leaf.cell = index.try_into().map_err(|_| invalid("too many cells"))?;
                 leaf.paragraph = i.try_into().map_err(|_| invalid("too many paragraphs"))?;
                 position.scalar_offset = 0;
+                position.inline_affinity = 0;
                 spans.push(Span {
                     position,
                     range: 0..para.char_offsets.len(),
@@ -433,13 +446,24 @@ fn spans(
         }
         return Ok((spans, editable));
     }
+    let spans = scalar_spans(core, selection)?;
+    let editable = core
+        .native_editable_text_paragraph(&selection.anchor)
+        .is_ok();
+    Ok((spans, editable))
+}
+
+pub(super) fn scalar_spans(
+    core: &DocumentCore,
+    selection: &NativeTextSelection,
+) -> Result<Vec<Span>, NativeHostError> {
     let (first, last) = selection.ordered();
     if !super::same_container(first, last) {
         return Err(invalid("text selection crosses a container"));
     }
     core.validate_native_text_position(first)?;
     core.validate_native_text_position(last)?;
-    let editable = core.native_editable_text_paragraph(first).is_ok();
+    let mut spans = Vec::new();
     let paragraphs = core.native_text_container(first)?;
     for idx in first.leaf_paragraph()..=last.leaf_paragraph() {
         let para = &paragraphs[idx as usize];
@@ -469,7 +493,7 @@ fn spans(
             range: from..to,
         });
     }
-    Ok((spans, editable))
+    Ok(spans)
 }
 
 fn runs(para: &Paragraph, range: Range<usize>) -> Vec<(Range<usize>, u32)> {
@@ -504,7 +528,12 @@ fn normalized_character(props: &mut Props) {
             json!(if active { "Bottom" } else { "None" }),
         );
     }
-    for (a, b) in [("superscript", "subscript"), ("subscript", "superscript")] {
+    for (a, b) in [
+        ("superscript", "subscript"),
+        ("subscript", "superscript"),
+        ("emboss", "engrave"),
+        ("engrave", "emboss"),
+    ] {
         if props.get(a) == Some(&Value::Bool(true)) {
             props.insert(b.into(), Value::Bool(false));
         }
@@ -518,12 +547,22 @@ impl NativeEditor {
         selection: &NativeTextSelection,
         cell_block: bool,
     ) -> Result<(NativeTextShape, bool), NativeHostError> {
+        self.text_shape_for_cells(revision, selection, cell_block, &[])
+    }
+
+    pub fn text_shape_for_cells(
+        &self,
+        revision: u64,
+        selection: &NativeTextSelection,
+        cell_block: bool,
+        cells: &[u32],
+    ) -> Result<(NativeTextShape, bool), NativeHostError> {
         self.check_edit_ready(revision)?;
         if !cell_block && selection != self.selection() {
             return Err(invalid("stale text selection"));
         }
         let core = self.session().document();
-        let (spans, editable) = spans(core, selection, cell_block)?;
+        let (spans, editable) = spans(core, selection, cell_block, cells)?;
         let (mut para_seen, mut char_seen) = (BTreeSet::new(), BTreeSet::new());
         let (mut paragraphs, mut characters) = (None, None);
         for span in spans {
@@ -599,6 +638,7 @@ impl NativeEditor {
         cell_block: bool,
         mut paragraph: Props,
         mut character: Props,
+        cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
         if !cell_block && selection != *self.selection() {
@@ -611,11 +651,28 @@ impl NativeEditor {
         }
         normalized_character(&mut character);
         let core = self.session().document();
-        let (spans, editable) = spans(core, &selection, cell_block)?;
+        let (spans, editable) = spans(core, &selection, cell_block, cells)?;
         if !editable {
             return Err(NativeHostError::Unsupported(
                 "the selected text is protected".into(),
             ));
+        }
+        // A heading type alone has no visible list marker without a 1-based DocInfo
+        // definition. Resolve its ID before comparing patches and create it only upon commit.
+        let heading = paragraph.get("headType").and_then(Value::as_str);
+        let numbering = match heading {
+            Some("None") => Some(0),
+            Some("Number") => Some(1),
+            Some("Bullet") => Some(
+                core.default_bullet_id('●')
+                    .ok_or_else(|| invalid("too many bullet definitions"))?,
+            ),
+            _ => None,
+        };
+        let default_bullet = heading == Some("Bullet");
+        let default_number = heading == Some("Number");
+        if let Some(id) = numbering {
+            paragraph.insert("numberingId".into(), json!(id));
         }
         let caret = !cell_block && selection.anchor == selection.focus;
         let mut edits = Vec::new();
@@ -650,6 +707,12 @@ impl NativeEditor {
             let retained = self.selection().clone();
             self.edit_explicit_ranges_transaction(revision, move |core| {
                 with_batch(core, |core| {
+                    if default_bullet {
+                        core.ensure_default_bullet_native('●')
+                            .ok_or_else(|| invalid("too many bullet definitions"))?;
+                    } else if default_number {
+                        core.ensure_default_numbering_native();
+                    }
                     for (position, p, chars) in edits {
                         let (sec, index) = (position.section as usize, position.paragraph as usize);
                         if let Some(p) = p {

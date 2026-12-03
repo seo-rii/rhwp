@@ -403,6 +403,15 @@ pub(crate) fn trim_leader_fill_overflow_with_storage<S: crate::storage::Storage>
             return Ok(());
         }
         for line in &mut composed.lines {
+            // Only a leader span inside one run can be trimmed. Checking the
+            // characters first avoids measuring ordinary table-cell text.
+            if !line.runs.iter().any(|run| {
+                effective_text_for_metrics(run)
+                    .split(|ch| !is_leader_char(ch))
+                    .any(|span| span.chars().nth(MIN_LEADER_RUN - 1).is_some())
+            }) {
+                continue;
+            }
             let mut width = estimate_composed_line_width_with_storage(line, styles, storage)?;
             if width <= inner_width_px
                 || !line_overflow_is_leader_fill_with_storage(

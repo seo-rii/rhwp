@@ -1728,12 +1728,14 @@ mod footnote_frames;
 mod mixed_host_line;
 mod notes;
 mod paragraph_fragment;
+mod reflow;
 mod stored_tac;
 mod transition;
 mod whole_float_successor;
 
 pub(super) struct TypesetState {
     data: Revised<data::StateView>,
+    reflow: Option<super::reflow::Trace>,
 }
 
 impl std::ops::Deref for TypesetState {

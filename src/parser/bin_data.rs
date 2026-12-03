@@ -2,6 +2,9 @@
 //!
 //! CFB 컨테이너의 BinData/ 스토리지에서 이미지 등 바이너리 데이터를 추출한다.
 //! DocInfo의 BinData 목록과 매칭하여 실제 바이트 데이터를 제공한다.
+//!
+//! 구버전 혼합 클립보드 산출물 검사 갱신 2026-12-01T05:48:32+09:00.
+//! 직전 파일 변경 2026-11-19T23:24:38+09:00 (b68e334c2edbbea22ddfb3d5e13db74a3836282b).
 
 use super::cfb_reader::CfbReader;
 
@@ -47,6 +50,121 @@ pub fn extract_all_bin_data(cfb_reader: &mut CfbReader) -> Vec<BinDataContent> {
     }
 
     contents
+}
+
+/// Previous clipboard imports into an HWP5 source could retain HWPX's zero attribute
+/// word while writing the embedded storage ID and extension instead of two link paths.
+pub(super) fn recover_mislabeled_images(
+    info: &mut crate::model::document::DocInfo,
+    cfb: &mut CfbReader,
+    compressed: bool,
+    sections: &[crate::model::document::Section],
+    rhwp_section_digests: &[[u8; 32]],
+) {
+    use crate::model::{
+        bin_data::BinDataType,
+        control::Control,
+        identity::walk::{walk_ref, RefNode},
+        shape::ShapeObject,
+    };
+    use std::collections::HashSet;
+
+    if rhwp_section_digests.is_empty() {
+        return;
+    }
+    let candidates: Vec<_> = info
+        .bin_data_list
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            if record.attr != 0
+                || record.data_type != BinDataType::Link
+                || (record.abs_path.is_some() && record.rel_path.is_some())
+            {
+                return None;
+            }
+            let raw = record.raw_data.as_deref()?;
+            let body = raw.get(2..)?;
+            let mut fields = super::byte_reader::ByteReader::new(body);
+            let id = fields.read_u16().ok()?;
+            let length = fields.read_u16().ok()? as usize;
+            // The old importer assigned each new storage ID its 1-based picture ordinal.
+            // Reject ambiguous payloads, trailing bytes, and anything resembling a path.
+            if usize::from(id) != index + 1
+                || length == 0
+                || length > 8
+                || fields.remaining() != length * 2
+            {
+                return None;
+            }
+            let extension = fields.read_utf16_string(length).ok()?;
+            if !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let format = image::ImageFormat::from_extension(&extension)?;
+            Some((index, id, extension, format))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    // An external picture bullet and an orphan BMP in genuine HWP5 files can have
+    // exactly the same malformed bytes and matching internal stream as a clipboard
+    // image. The clipboard writer rewrote the owning body section, leaving its digest.
+    let mut picture_slots = HashSet::new();
+    for section in sections {
+        let Some(bytes) = section.raw_stream.as_deref() else {
+            continue;
+        };
+        if !rhwp_section_digests.contains(&crate::model::line_seg_tags::section_digest(bytes)) {
+            continue;
+        }
+        walk_ref(
+            RefNode::Paragraphs(&section.paragraphs),
+            &crate::storage::Unbounded,
+            |node| {
+                let picture = match node {
+                    RefNode::Control(Control::Picture(picture)) => picture,
+                    RefNode::Shape(ShapeObject::Picture(picture)) => picture,
+                    _ => return Ok(()),
+                };
+                if picture.image_attr.external_path.is_none() {
+                    picture_slots.insert(picture.image_attr.bin_data_id);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|never| match never {});
+    }
+    let owned: HashSet<_> = info
+        .bin_data_list
+        .iter()
+        .filter(|record| record.data_type != BinDataType::Link)
+        .map(|record| record.storage_id)
+        .chain(
+            info.bullets
+                .iter()
+                .filter_map(|bullet| bullet.image_reference()),
+        )
+        .collect();
+    for (index, id, extension, format) in candidates {
+        let path = format!("/BinData/BIN{id:04X}.{extension}");
+        if !picture_slots.contains(&id)
+            || owned.contains(&id)
+            || cfb.embedded_image_format(&path, compressed) != Some(format)
+        {
+            continue;
+        }
+        let record = &mut info.bin_data_list[index];
+        record.data_type = BinDataType::Embedding;
+        record.attr = 1;
+        record.storage_id = id;
+        record.extension = Some(extension);
+        record.abs_path = None;
+        record.rel_path = None;
+        record.raw_data = None;
+        info.raw_stream_dirty = true;
+    }
 }
 
 /// 특정 BinData ID에 해당하는 스토리지명 생성

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Actual worker ABI: atomic UTF-16 edits reject stale/surrogate deltas."""
 import argparse
+import io
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 import sys
@@ -33,6 +35,77 @@ def presentation_snapshot(worker, info):
         yield snapshot
     finally:
         worker.host.presentation_request(op="snapshotRelease", snapshot=snapshot)
+
+
+def check_live_preedit(worker, current):
+    def edit(op, **arguments):
+        outcome = run(worker, {"op": op, "target": current, **arguments})["outcome"]
+        current["revision"] = outcome["revision"]
+        return outcome
+
+    def selection(a, b):
+        def at(offset):
+            return {"section": 0, "paragraph": 0, "scalarOffset": offset, "cellPath": []}
+        return {"anchor": at(a), "focus": at(b)}
+
+    def saved_styles_and_body():
+        prepared = run(worker, {"op": "prepareSave", "format": "hwpx", "target": current})
+        data = worker.copy_buffer(prepared)
+        run(worker, {"op": "cancelSave", "documentId": current["documentId"],
+                     "token": prepared["token"]})
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return archive.read("Contents/header.xml"), archive.read("Contents/section0.xml")
+
+    caret = selection(2, 2)  # after the non-BMP character in 가😀나
+    edit("setSelection", selection=caret)
+    original = saved_styles_and_body()
+    # A single direct insertion is the reference for the committed character and its style.
+    edit("executeCommand", command={"command": "formatCharacters", "textColor": "#9a2255", "bold": True})
+    edit("replace", text="한")
+    reference = saved_styles_and_body()
+    assert edit("undo")["selection"] == caret
+    assert saved_styles_and_body() == original
+    edit("executeCommand", command={"command": "formatCharacters", "textColor": "#9a2255", "bold": True})
+
+    composition = edit("beginComposition")["compositionId"]
+    for text in ("ㅎ", "하"):
+        updated = edit("updateComposition", compositionId=composition, text=text)
+        assert updated["documentChanged"] and not updated["historyChanged"]
+        assert updated["selection"] == selection(3, 3)
+    expected = context(worker, current)
+    assert expected["preedit"] == {"start": 3, "end": 4}
+    # A selection-only update inside the live syllable must keep the revision.
+    state = edit("applyImeEdit", expected=expected, edit={"kind": "continue",
+                 "replacement": {"range": expected["preedit"], "text": "하"},
+                 "selection": {"anchor": 4, "focus": 3}})
+    assert not state["documentChanged"] and state["selection"] == selection(3, 2)
+    expected = context(worker, current)
+    state = edit("applyImeEdit", expected=expected, edit={"kind": "continue",
+                 "replacement": {"range": expected["preedit"], "text": "한"},
+                 "selection": {"anchor": 4, "focus": 4}})
+    assert state["documentChanged"] and not state["historyChanged"]
+    assert state["selection"] == selection(3, 3)
+    assert edit("commitComposition", compositionId=composition)["historyChanged"]
+    assert context(worker, current)["context"]["text"] == "가😀한나"
+    assert saved_styles_and_body() == reference
+    assert edit("undo")["selection"] == caret
+    assert saved_styles_and_body() == original
+    assert edit("redo")["selection"] == selection(3, 3)
+    assert saved_styles_and_body() == reference
+
+    # A reversed selection spans original mixed formatting and a surrogate pair.
+    selected = selection(3, 1)
+    edit("setSelection", selection=selected)
+    composition = edit("beginComposition")["compositionId"]
+    for text in ("ㅎ", "하", "😀한"):
+        edit("updateComposition", compositionId=composition, text=text)
+    assert not edit("cancelComposition", compositionId=composition)["documentChanged"]
+    assert context(worker, current)["selection"] == selected
+    assert saved_styles_and_body() == reference
+
+    composition = edit("beginComposition")["compositionId"]
+    assert not edit("cancelComposition", compositionId=composition)["documentChanged"]
+    assert saved_styles_and_body() == reference
 
 
 def main(library):
@@ -70,7 +143,8 @@ def main(library):
         outcome = run(worker, {"op": "undo", "target": current})["outcome"]
         current["revision"] = outcome["revision"]
         assert context(worker, current)["context"]["text"] == "가😀나"
-        print("atomic IME ABI: non-BMP, stale identity, rollback, undo and presentation invalidation passed")
+        check_live_preedit(worker, current)
+        print("atomic IME ABI: UTF-16 context, live syllables, saved styles, undo/redo, cancel and presentation passed")
 
 
 if __name__ == "__main__":

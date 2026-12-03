@@ -11,7 +11,9 @@ use crate::model::{
     table::{Cell, Table},
 };
 use crate::native_host::paragraph_style::is_applicable_style;
-use crate::native_host::table_cell_selection::{cell_index, resolve_table, same_table, CellRange};
+use crate::native_host::table_cell_selection::{
+    cell_index, resolve_table, same_table, CellRange, SelectedCells,
+};
 use crate::native_host::NativeDocumentSession;
 
 use super::{
@@ -82,7 +84,7 @@ fn invalid(message: impl Into<String>) -> NativeHostError {
 
 pub(super) struct CellBlock<'a> {
     table: &'a Table,
-    range: CellRange,
+    selected: SelectedCells,
     pub(super) editable: bool,
     section: usize,
     paragraph: usize,
@@ -95,6 +97,15 @@ impl<'a> CellBlock<'a> {
         selection: &NativeTextSelection,
         all: bool,
     ) -> Result<Self, NativeHostError> {
+        Self::resolve_cells(core, selection, all, &[])
+    }
+
+    pub(super) fn resolve_cells(
+        core: &'a DocumentCore,
+        selection: &NativeTextSelection,
+        all: bool,
+        cells: &[u32],
+    ) -> Result<Self, NativeHostError> {
         let focus = &selection.focus;
         if !same_table(&selection.anchor, focus) {
             return Err(invalid(
@@ -104,11 +115,12 @@ impl<'a> CellBlock<'a> {
         core.validate_native_text_position(&selection.anchor)?;
         core.validate_native_text_position(focus)?;
         let table = resolve_table(core, focus)?;
-        let range = CellRange::selection(
+        let selected = SelectedCells::new(
             table,
             cell_index(&selection.anchor)?,
             cell_index(focus)?,
             all,
+            cells,
         )?;
         let section = focus.section as usize;
         let paragraph = focus.paragraph as usize;
@@ -131,7 +143,7 @@ impl<'a> CellBlock<'a> {
         }
         Ok(Self {
             table,
-            range,
+            selected,
             editable,
             section,
             paragraph,
@@ -140,11 +152,73 @@ impl<'a> CellBlock<'a> {
     }
 
     pub(super) fn cells(&self) -> impl Iterator<Item = (usize, &Cell)> {
-        self.table
-            .cells
-            .iter()
-            .enumerate()
-            .filter(|(_, cell)| self.range.intersects(cell))
+        self.selected.cells(self.table)
+    }
+
+    fn border_mask(
+        &self,
+        cell: &Cell,
+        scope: NativeCellBorderScope,
+    ) -> Result<[bool; 4], NativeHostError> {
+        if self.selected.rectangular
+            || !matches!(
+                scope,
+                NativeCellBorderScope::Inner | NativeCellBorderScope::Outer
+            )
+        {
+            return Ok(edge_mask(cell, self.selected.range, scope));
+        }
+        let mut masks = [false; 4];
+        for (side, mask) in masks.iter_mut().enumerate() {
+            let horizontal = side >= 2;
+            let from = if horizontal { cell.col } else { cell.row };
+            let to = from
+                + if horizontal {
+                    cell.col_span
+                } else {
+                    cell.row_span
+                };
+            let adjacent = match side {
+                0 => cell.col.checked_sub(1),
+                1 => cell
+                    .col
+                    .checked_add(cell.col_span)
+                    .filter(|&col| col < self.table.col_count),
+                2 => cell.row.checked_sub(1),
+                _ => cell
+                    .row
+                    .checked_add(cell.row_span)
+                    .filter(|&row| row < self.table.row_count),
+            };
+            let mut covered = 0u16;
+            if let Some(adjacent) = adjacent {
+                for slot in from..to {
+                    let (row, col) = if horizontal {
+                        (adjacent, slot)
+                    } else {
+                        (slot, adjacent)
+                    };
+                    if self
+                        .table
+                        .cell_index_at(row, col)
+                        .is_some_and(|index| self.selected.contains(self.table, index))
+                    {
+                        covered += 1;
+                    }
+                }
+            }
+            if covered != 0 && covered != to - from {
+                return Err(NativeHostError::Unsupported(
+                    "a partially adjacent merged-cell edge requires per-cell borders".into(),
+                ));
+            }
+            *mask = if scope == NativeCellBorderScope::Inner {
+                covered != 0
+            } else {
+                covered == 0
+            };
+        }
+        Ok(masks)
     }
 
     fn properties(&self, core: &DocumentCore, index: usize) -> Result<Properties, NativeHostError> {
@@ -218,9 +292,19 @@ impl NativeDocumentSession {
         selection: &NativeTextSelection,
         all: bool,
     ) -> Result<NativeTableCellAppearance, NativeHostError> {
+        self.table_cell_appearance_for_cells(revision, selection, all, &[])
+    }
+
+    pub fn table_cell_appearance_for_cells(
+        &self,
+        revision: u64,
+        selection: &NativeTextSelection,
+        all: bool,
+        cells: &[u32],
+    ) -> Result<NativeTableCellAppearance, NativeHostError> {
         self.check_revision(revision)?;
         let core = self.document();
-        let block = CellBlock::resolve(core, selection, all)?;
+        let block = CellBlock::resolve_cells(core, selection, all, cells)?;
         let info = &core.document().doc_info;
         let mut values: Properties = Map::new();
         let mut count = 0;
@@ -446,7 +530,7 @@ fn edge_mask(cell: &Cell, range: CellRange, scope: NativeCellBorderScope) -> [bo
     }
 }
 
-pub(super) fn with_batch(
+pub(in crate::native_host) fn with_batch(
     core: &mut DocumentCore,
     edit: impl FnOnce(&mut DocumentCore) -> Result<(), NativeHostError>,
 ) -> Result<(), NativeHostError> {
@@ -479,18 +563,58 @@ impl NativeEditor {
         selection: NativeTextSelection,
         all: bool,
         scope: NativeCellBorderScope,
+        changes: Properties,
+        cells: &[u32],
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.format_matching_table_cell_set(
+            revision,
+            selection,
+            all,
+            scope,
+            changes,
+            |_| true,
+            cells,
+        )
+    }
+
+    pub(super) fn format_matching_table_cells(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        scope: NativeCellBorderScope,
+        changes: Properties,
+        include: impl Fn(&Cell) -> bool,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.format_matching_table_cell_set(revision, selection, all, scope, changes, include, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_matching_table_cell_set(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        all: bool,
+        scope: NativeCellBorderScope,
         mut changes: Properties,
+        include: impl Fn(&Cell) -> bool,
+        cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
         validate_patch(&mut changes, scope)?;
         let core = self.session().document();
-        let block = CellBlock::resolve(core, &selection, all)?;
+        let block = CellBlock::resolve_cells(core, &selection, all, cells)?;
+        if scope == NativeCellBorderScope::AsOne && !block.selected.rectangular {
+            return Err(NativeHostError::Unsupported(
+                "one border zone requires a rectangular cell selection".into(),
+            ));
+        }
         if !block.editable {
             return Err(NativeHostError::Unsupported(
                 "the table or its container is locked".into(),
             ));
         }
-        let range = block.range;
+        let range = block.selected.range;
         let geometry: Properties = changes
             .iter()
             .filter(|(k, _)| is_geometry(k))
@@ -504,17 +628,16 @@ impl NativeEditor {
         let mut zone = None;
         let mut any_visual_difference = false;
         let mut zone_edges: [Option<Value>; 4] = Default::default();
-        for (index, cell) in block.cells() {
+        for (index, cell) in block.cells().filter(|(_, c)| include(c)) {
             let current = block.properties(core, index)?;
-            let mask = edge_mask(
+            let mask = block.border_mask(
                 cell,
-                range,
                 if scope == NativeCellBorderScope::AsOne {
                     NativeCellBorderScope::Outer
                 } else {
                     scope
                 },
-            );
+            )?;
             let mut visual = cell_patch(&current, &appearance, mask);
             any_visual_difference |= !visual.is_empty();
             let cell_zone = if visual.is_empty() || scope == NativeCellBorderScope::AsOne {
@@ -679,6 +802,7 @@ impl NativeEditor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn format_table_cell_text(
         &mut self,
         revision: u64,
@@ -687,6 +811,7 @@ impl NativeEditor {
         mut characters: Option<NativeCharacterFormatting>,
         alignment: Option<NativeParagraphAlignment>,
         style_id: Option<u8>,
+        cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
         self.check_edit_ready(revision)?;
         if characters.is_none() && alignment.is_none() && style_id.is_none() {
@@ -698,7 +823,7 @@ impl NativeEditor {
             validate_character_formatting(formatting)?;
         }
         let core = self.session().document();
-        let block = CellBlock::resolve(core, &selection, all)?;
+        let block = CellBlock::resolve_cells(core, &selection, all, cells)?;
         if !block.editable {
             return Err(NativeHostError::Unsupported(
                 "the table or its container is locked".into(),
@@ -746,6 +871,7 @@ impl NativeEditor {
                         .try_into()
                         .map_err(|_| invalid("cell paragraph index overflow"))?;
                     position.scalar_offset = 0;
+                    position.inline_affinity = 0;
                     targets.push((position, len, apply_style, apply_align, apply_char));
                 }
             }

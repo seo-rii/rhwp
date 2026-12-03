@@ -853,7 +853,7 @@ fn is_chart_container(bytes: &[u8]) -> bool {
         .ok()
         .is_some_and(|cfb| {
             cfb.read_root_storage()
-                .any(|e| e.is_stream() && e.name() == "OOXMLChartContents" && e.len() > 0)
+                .any(|e| e.is_stream() && e.name() == "OOXMLChartContents" && !e.is_empty())
         })
 }
 

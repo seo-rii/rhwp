@@ -97,14 +97,18 @@ pub fn encode_hwpx(links: &[(u32, u32)]) -> String {
 pub fn memo_field_ids(doc: &Document) -> HashSet<u32> {
     let mut ids = HashSet::new();
     for section in &doc.sections {
-        let Ok(()) = walk_ref(&section.paragraphs, &crate::storage::Unbounded, |node| {
-            if let RefNode::Control(Control::Field(field)) = node {
-                if field.field_type == FieldType::Memo || field.command.starts_with("MEMO/") {
-                    ids.insert(field.field_id);
+        let Ok(()) = walk_ref(
+            RefNode::Paragraphs(&section.paragraphs),
+            &crate::storage::Unbounded,
+            |node| {
+                if let RefNode::Control(Control::Field(field)) = node {
+                    if field.field_type == FieldType::Memo || field.command.starts_with("MEMO/") {
+                        ids.insert(field.field_id);
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
     }
     ids
 }

@@ -5,7 +5,7 @@
 //! SelectAll selects the current body section or the current cell paragraph.
 //! Hosts must commit/cancel composition before issuing these commands.
 
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -32,6 +32,13 @@ use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
+#[path = "authored_page.rs"]
+pub mod authored_page;
+
+#[path = "body_paragraph_writing.rs"]
+mod body_paragraph_writing;
+pub use body_paragraph_writing::NativeBodyParagraphPlacement;
+
 #[path = "cell_appearance.rs"]
 pub(super) mod cell_appearance;
 #[path = "text_shape.rs"]
@@ -39,11 +46,15 @@ pub(crate) mod text_shape;
 pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 #[path = "cell_paragraph_commands.rs"]
 mod cell_paragraph_commands;
+pub(super) use cell_paragraph_commands::check_structural_cell_paragraph;
 #[path = "table_grid.rs"]
 mod table_grid;
 #[path = "table_navigation.rs"]
 mod table_navigation;
 pub use table_grid::NativeTableGridAction;
+#[path = "addressed_table.rs"]
+pub mod addressed_table;
+use addressed_table::{NativeAddressedTableAction, NativeTablePlacement};
 
 pub const MAX_CREATE_TABLE_ROWS: u16 = 256;
 pub const MAX_CREATE_TABLE_COLUMNS: u16 = 256;
@@ -196,8 +207,10 @@ pub struct NativeSelectionFormatting {
     pub text_color: NativeFormattingValue<Option<String>>,
     /// The Studio highlight (character shade) color. White clears the shade.
     pub shade_color: NativeFormattingValue<Option<String>>,
-    /// Always uniform because the selection belongs to one editable paragraph.
+    /// Alignment of the first included paragraph. Mixed selections mark this below.
     pub alignment: NativeParagraphAlignment,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_alignment: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -225,6 +238,9 @@ pub(super) struct NativeTypingFormat {
 }
 
 impl NativeTypingFormat {
+    pub(super) fn is_empty(&self) -> bool {
+        self.basic.is_empty() && self.effects.is_empty()
+    }
     fn merge(&mut self, changes: NativeCharacterFormatting) {
         if changes.underline.is_some() {
             self.effects.remove("underlineType");
@@ -359,6 +375,27 @@ pub enum NativeEditCommand {
     DeleteForward {},
     /// Replace the scalar selection with a paragraph boundary as one action.
     SplitParagraph {},
+    /// Append new page content after the document's last paragraph, independent of the caret.
+    AppendPage {
+        blocks: Vec<authored_page::NativePageBlock>,
+    },
+    /// Add real body paragraphs before or after their owning controls in one history entry.
+    InsertBodyParagraphs {
+        position: NativeBodyParagraphPlacement,
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
+    /// Insert sibling paragraphs after an addressed table-cell paragraph in a single edit.
+    InsertCellParagraphs {
+        anchor: NativeTextPosition,
+        paragraphs: Vec<String>,
+        style: Option<String>,
+    },
+    /// Remove one complete plain body paragraph. Preserve controls in their owning paragraph.
+    DeleteBodyParagraph {
+        selection: NativeTextSelection,
+    },
     /// Insert a displayed HWP equation at a collapsed body caret. Font size
     /// uses HWPUNIT (100 per point), with a default of 10 points. Color
     /// is a 24-bit COLORREF (0x00BBGGRR), with black as the default.
@@ -399,6 +436,8 @@ pub enum NativeEditCommand {
         #[serde(default)]
         cell_block: bool,
         #[serde(default)]
+        cells: Vec<u32>,
+        #[serde(default)]
         paragraph: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         character: serde_json::Map<String, serde_json::Value>,
@@ -416,10 +455,22 @@ pub enum NativeEditCommand {
         rows: u16,
         columns: u16,
     },
+    CreatePopulatedTable {
+        placement: NativeTablePlacement,
+        anchor: Option<NativeTextPosition>,
+        columns: u16,
+        cells: Vec<String>,
+    },
+    EditAddressedTable {
+        position: NativeTextPosition,
+        action: NativeAddressedTableAction,
+    },
     FormatTableCells {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
         #[serde(default)]
         border_scope: NativeCellBorderScope,
         properties: serde_json::Map<String, serde_json::Value>,
@@ -428,6 +479,8 @@ pub enum NativeEditCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
         characters: Option<NativeCharacterFormatting>,
         alignment: Option<NativeParagraphAlignment>,
         style_id: Option<u8>,
@@ -436,12 +489,18 @@ pub enum NativeEditCommand {
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
         action: NativeTableGridAction,
     },
     /// Apply full paper settings to one explicit, zero-based section.
     SetPageSetup {
         section: u32,
         settings: NativePageSetupSettings,
+    },
+    /// Apply the same sparse Studio layout change to every document section in one undo step.
+    SetDocumentPageLayout {
+        change: super::page_layout::NativeDocumentPageLayout,
     },
     SetPageBorderFill {
         section: u32,
@@ -466,6 +525,18 @@ pub enum NativeEditCommand {
     },
     DeleteTableObject {
         position: NativeTextPosition,
+    },
+    DocumentObjectAction {
+        selection: NativeTextSelection,
+        action: super::agent_document::NativeDocumentObjectAction,
+    },
+    ResizeTableEdge {
+        page: u32,
+        font_generation: u64,
+        position: NativeTextPosition,
+        axis: super::table_resize::NativeTableAxis,
+        boundary: u16,
+        delta: i32,
     },
     ResizeTableObject {
         table: NativeTableObjectAddress,
@@ -538,11 +609,14 @@ impl NativeEditor {
             NativeEditCommand::Home { extend_selection } => {
                 let mut target = self.selection().focus.clone();
                 target.scalar_offset = 0;
+                target.inline_affinity = 0;
                 self.move_focus(expected_revision, target, extend_selection)?
             }
             NativeEditCommand::End { extend_selection } => {
                 let mut target = self.selection().focus.clone();
                 target.scalar_offset = scalar_len(self.command_text(&target)?)?;
+                target.inline_affinity = 0;
+                target.inline_affinity = self.session().document().native_inline_slots(&target)?;
                 self.move_focus(expected_revision, target, extend_selection)?
             }
             NativeEditCommand::MoveUp {
@@ -577,6 +651,34 @@ impl NativeEditor {
                 self.delete_grapheme(expected_revision, false)?
             }
             NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
+            NativeEditCommand::AppendPage { blocks } => {
+                self.append_page(expected_revision, &blocks)?
+            }
+            NativeEditCommand::InsertBodyParagraphs {
+                position,
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_body_paragraphs(
+                expected_revision,
+                &anchor,
+                position,
+                &paragraphs,
+                style.as_deref(),
+            )?,
+            NativeEditCommand::InsertCellParagraphs {
+                anchor,
+                paragraphs,
+                style,
+            } => self.insert_cell_paragraphs(
+                expected_revision,
+                &anchor,
+                &paragraphs,
+                style.as_deref(),
+            )?,
+            NativeEditCommand::DeleteBodyParagraph { selection } => {
+                self.delete_body_paragraph(expected_revision, &selection)?
+            }
             NativeEditCommand::InsertEquation {
                 script,
                 font_size,
@@ -610,6 +712,7 @@ impl NativeEditor {
             NativeEditCommand::FormatTextShape {
                 selection,
                 cell_block,
+                cells,
                 paragraph,
                 character,
             } => self.format_text_shape(
@@ -618,6 +721,7 @@ impl NativeEditor {
                 cell_block,
                 paragraph,
                 character,
+                &cells,
             )?,
             NativeEditCommand::FormatCharacters(formatting) => {
                 self.format_characters(expected_revision, formatting)?
@@ -631,9 +735,21 @@ impl NativeEditor {
             NativeEditCommand::CreateTable { rows, columns } => {
                 self.create_table(expected_revision, rows, columns)?
             }
+            NativeEditCommand::CreatePopulatedTable {
+                placement,
+                anchor,
+                columns,
+                cells,
+            } => {
+                self.create_populated_table(expected_revision, placement, anchor, columns, cells)?
+            }
+            NativeEditCommand::EditAddressedTable { position, action } => {
+                self.edit_addressed_table(expected_revision, position, action)?
+            }
             NativeEditCommand::FormatTableCells {
                 selection,
                 all,
+                cells,
                 border_scope,
                 properties,
             } => self.format_table_cells(
@@ -642,10 +758,12 @@ impl NativeEditor {
                 all,
                 border_scope,
                 properties,
+                &cells,
             )?,
             NativeEditCommand::FormatTableCellText {
                 selection,
                 all,
+                cells,
                 characters,
                 alignment,
                 style_id,
@@ -656,12 +774,17 @@ impl NativeEditor {
                 characters,
                 alignment,
                 style_id,
+                &cells,
             )?,
             NativeEditCommand::EditTableGrid {
                 selection,
                 all,
+                cells,
                 action,
-            } => self.edit_table_grid(expected_revision, selection, all, action)?,
+            } => self.edit_table_grid(expected_revision, selection, all, action, &cells)?,
+            NativeEditCommand::SetDocumentPageLayout { change } => {
+                self.set_document_page_layout(expected_revision, change)?
+            }
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
             }
@@ -733,6 +856,24 @@ impl NativeEditor {
             NativeEditCommand::DeleteTableObject { position } => {
                 self.delete_table_object(expected_revision, position)?
             }
+            NativeEditCommand::DocumentObjectAction { selection, action } => {
+                self.document_object_action(expected_revision, selection, action)?
+            }
+            NativeEditCommand::ResizeTableEdge {
+                page,
+                font_generation,
+                position,
+                axis,
+                boundary,
+                delta,
+            } => self.resize_table_edge(
+                expected_revision,
+                (page, font_generation),
+                position,
+                axis,
+                boundary,
+                delta,
+            )?,
             NativeEditCommand::ResizeTableObject {
                 table,
                 width,
@@ -778,50 +919,61 @@ impl NativeEditor {
         }
 
         self.edit_explicit_ranges_transaction(revision, |core| {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct TableLocation {
-                #[serde(rename = "paraIdx", alias = "cellParaIdx")]
-                paragraph: u32,
-                control_idx: u32,
-            }
-
-            // With semantic controls excluded, the scalar caret is also the
-            // logical caret used by both core table constructors.
-            let section = caret.section as usize;
-            let paragraph = caret.paragraph as usize;
-            let offset = caret.scalar_offset as usize;
-            let created = if caret.cell_path.is_empty() {
-                core.create_table_native(section, paragraph, offset, rows, columns)?
-            } else {
-                core.create_table_in_cell_by_path_native(
-                    section,
-                    paragraph,
-                    &legacy_cell_path(&caret.cell_path),
-                    offset,
-                    rows,
-                    columns,
-                    None,
-                    None,
-                    true,
-                )?
-            };
-            let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
-                HwpError::RenderError(format!("invalid table creation location: {error}"))
-            })?;
-            let mut first_cell = caret;
-            first_cell.set_leaf_paragraph(location.paragraph);
-            first_cell.scalar_offset = 0;
-            first_cell.cell_path.push(NativeCellPathEntry {
-                control: location.control_idx,
-                cell: 0,
-                paragraph: 0,
-            });
+            let first_cell = Self::create_table_at(core, caret, rows, columns)?;
             Ok(NativeTextSelection {
                 anchor: first_cell.clone(),
                 focus: first_cell,
             })
         })
+    }
+
+    fn create_table_at(
+        core: &mut DocumentCore,
+        caret: NativeTextPosition,
+        rows: u16,
+        columns: u16,
+    ) -> Result<NativeTextPosition, NativeHostError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TableLocation {
+            #[serde(rename = "paraIdx", alias = "cellParaIdx")]
+            paragraph: u32,
+            control_idx: u32,
+        }
+
+        // With semantic controls excluded, the scalar caret is also the
+        // logical caret used by both core table constructors.
+        let section = caret.section as usize;
+        let paragraph = caret.paragraph as usize;
+        let offset = caret.scalar_offset as usize;
+        let created = if caret.cell_path.is_empty() {
+            core.create_table_native(section, paragraph, offset, rows, columns)?
+        } else {
+            core.create_table_in_cell_by_path_native(
+                section,
+                paragraph,
+                &legacy_cell_path(&caret.cell_path),
+                offset,
+                rows,
+                columns,
+                None,
+                None,
+                true,
+            )?
+        };
+        let location: TableLocation = serde_json::from_str(&created).map_err(|error| {
+            HwpError::RenderError(format!("invalid table creation location: {error}"))
+        })?;
+        let mut first_cell = caret;
+        first_cell.set_leaf_paragraph(location.paragraph);
+        first_cell.scalar_offset = 0;
+        first_cell.inline_affinity = 0;
+        first_cell.cell_path.push(NativeCellPathEntry {
+            control: location.control_idx,
+            cell: 0,
+            paragraph: 0,
+        });
+        Ok(first_cell)
     }
 
     pub(super) fn formatting_paragraph(&self) -> Result<&Paragraph, NativeHostError> {
@@ -836,7 +988,22 @@ impl NativeEditor {
         Ok(core.native_text_paragraph(&selection.focus)?)
     }
 
-    /// Read the current editable leaf without changing selection or history.
+    fn character_format_spans(&self) -> Result<Vec<text_shape::Span>, NativeHostError> {
+        let core = self.session().document();
+        let selection = self.selection();
+        let (start, end) = selection.ordered();
+        if !same_container(start, end)
+            || (start.leaf_paragraph() != end.leaf_paragraph() && core.native_is_shape_text(start))
+        {
+            return Err(NativeHostError::Unsupported(
+                "character formatting requires one body or table-cell text container".into(),
+            ));
+        }
+        Self::check_editable_text_span(core, selection)?;
+        text_shape::scalar_spans(core, selection)
+    }
+
+    /// Read the selected runs without changing selection or history.
     pub fn selection_formatting(
         &self,
         revision: u64,
@@ -852,33 +1019,58 @@ impl NativeEditor {
         if selection != self.selection() {
             return Err(NativeHostError::InvalidArgument("stale selection".into()));
         }
-
-        let paragraph = self.formatting_paragraph()?;
-        let doc_info = &self.session().document().document().doc_info;
-        let (from, to) = selection.ordered();
-        let start = from.scalar_offset as usize;
-        let end = to.scalar_offset as usize;
-        if end > paragraph.char_offsets.len() {
-            return Err(NativeHostError::InvalidArgument(
-                "invalid character format range".into(),
-            ));
-        }
-
-        // At a caret use the shape at the insertion offset, including the
-        // paragraph-end shape. Otherwise read only actual selected text runs.
-        let ids = if start == end {
-            vec![paragraph.char_shape_id_at(start).unwrap_or(0)]
-        } else {
-            paragraph
-                .char_shape_runs(start, end)
-                .into_iter()
-                .map(|run| run.char_shape_id)
-                .collect()
-        };
-        let mut result = shape_formatting(doc_info, paragraph, ids)?;
-        if start == end {
+        let core = self.session().document();
+        let doc_info = &core.document().doc_info;
+        if selection.anchor == selection.focus {
+            let paragraph = self.formatting_paragraph()?;
+            let id = paragraph
+                .char_shape_id_at(selection.focus.scalar_offset as usize)
+                .unwrap_or(0);
+            let mut result = shape_formatting(doc_info, paragraph, [id])?;
             self.typing_format.basic.overlay(&mut result);
+            return Ok(result);
         }
+        let (first, _) = selection.ordered();
+        let first_paragraph = core.native_text_paragraph(first)?;
+        let mut base = None;
+        let mut ids = BTreeSet::new();
+        let mut mixed_style = false;
+        let mut mixed_alignment = false;
+        for span in self.character_format_spans()? {
+            let paragraph = core.native_text_paragraph(&span.position)?;
+            if span.range.is_empty() {
+                if !paragraph.text.is_empty() {
+                    continue;
+                }
+                ids.insert(paragraph.char_shape_id_at(span.range.start).unwrap_or(0));
+            } else {
+                ids.extend(paragraph.char_shape_ids_in_range(span.range.start, span.range.end));
+            }
+            let alignment = doc_info
+                .para_shapes
+                .get(paragraph.para_shape_id as usize)
+                .ok_or_else(|| {
+                    NativeHostError::InvalidArgument("unknown paragraph shape in selection".into())
+                })?
+                .alignment;
+            let (first, initial_alignment) = base.get_or_insert((paragraph, alignment));
+            mixed_style |= first.style_id != paragraph.style_id;
+            mixed_alignment |= *initial_alignment != alignment;
+        }
+        // A selection consisting only of a paragraph separator has no character run.
+        let paragraph = base.map_or(first_paragraph, |(paragraph, _)| paragraph);
+        if ids.is_empty() {
+            ids.insert(
+                paragraph
+                    .char_shape_id_at(first.scalar_offset as usize)
+                    .unwrap_or(0),
+            );
+        }
+        let mut result = shape_formatting(doc_info, paragraph, ids)?;
+        if mixed_style {
+            result.paragraph_style_name = None;
+        }
+        result.mixed_alignment = mixed_alignment;
         Ok(result)
     }
 
@@ -888,20 +1080,45 @@ impl NativeEditor {
         mut formatting: NativeCharacterFormatting,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         validate_character_formatting(&mut formatting)?;
-        let paragraph = self.formatting_paragraph()?;
-        let (start, end) = self.selection().ordered();
-        let range = start.scalar_offset as usize..end.scalar_offset as usize;
-        if range.is_empty() {
+        let selection = self.selection().clone();
+        if selection.anchor == selection.focus {
+            self.formatting_paragraph()?;
             self.typing_format.merge(formatting);
             return Ok(self.outcome(false, false));
         }
-        let doc_info = &self.session().document().document().doc_info;
-        if !changes_character_runs(paragraph, doc_info, &range, &formatting)? {
+        let core = self.session().document();
+        let mut changed = Vec::new();
+        for span in self.character_format_spans()? {
+            let paragraph = core.native_text_paragraph(&span.position)?;
+            if (!span.range.is_empty() || paragraph.text.is_empty())
+                && changes_character_runs(
+                    paragraph,
+                    &core.document().doc_info,
+                    &span.range,
+                    &formatting,
+                )?
+            {
+                changed.push(span);
+            }
+        }
+        if changed.is_empty() {
             return Ok(self.outcome(false, false));
         }
-        let selection = self.selection().clone();
-        self.edit_transaction(revision, |core| {
-            apply_character_runs(core, &selection.focus, range, &formatting)?;
+        let properties = serde_json::to_string(&formatting)
+            .map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?;
+        let batch = changed.len() > 1;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            let apply = |core: &mut DocumentCore| {
+                for span in changed {
+                    apply_character_run_properties(core, &span.position, span.range, &properties)?;
+                }
+                Ok(())
+            };
+            if batch {
+                cell_appearance::with_batch(core, apply)?;
+            } else {
+                apply(core)?;
+            }
             Ok(selection)
         })
     }
@@ -966,7 +1183,9 @@ impl NativeEditor {
     fn select_all(&mut self, revision: u64) -> Result<NativeEditOutcome, NativeHostError> {
         let mut start = self.selection().focus.clone();
         let mut end = start.clone();
+        end.inline_affinity = 0;
         start.scalar_offset = 0;
+        start.inline_affinity = 0;
         if start.cell_path.is_empty() {
             start.paragraph = 0;
             let paragraphs =
@@ -975,8 +1194,10 @@ impl NativeEditor {
                 NativeHostError::LimitExceeded("paragraph address range exhausted".into())
             })?;
             end.scalar_offset = 0;
+            end.inline_affinity = 0;
         }
         end.scalar_offset = scalar_len(self.command_text(&end)?)?;
+        end.inline_affinity = self.session().document().native_inline_slots(&end)?;
         self.set_selection(
             revision,
             NativeTextSelection {
@@ -1014,10 +1235,12 @@ impl NativeEditor {
         };
         let anchor = NativeTextPosition {
             scalar_offset: from,
+            inline_affinity: 0,
             ..position.clone()
         };
         let focus = NativeTextPosition {
             scalar_offset: to,
+            inline_affinity: 0,
             ..position
         };
         self.set_selection(revision, NativeTextSelection { anchor, focus })
@@ -1033,13 +1256,24 @@ impl NativeEditor {
             return Ok(if backward { start } else { end }.clone());
         }
         let mut target = self.selection().focus.clone();
+        let slots = self.session().document().native_inline_slots(&target)?;
+        if backward && target.inline_affinity > 0 {
+            target.inline_affinity -= 1;
+            return Ok(target);
+        }
+        if !backward && target.inline_affinity < slots {
+            target.inline_affinity += 1;
+            return Ok(target);
+        }
         let text = self.command_text(&target)?;
         let length = scalar_len(text)?;
         let paragraph = target.leaf_paragraph();
         if backward && target.scalar_offset == 0 {
             if paragraph > 0 {
                 target.set_leaf_paragraph(paragraph - 1);
+                target.inline_affinity = 0;
                 target.scalar_offset = scalar_len(self.command_text(&target)?)?;
+                target.inline_affinity = self.session().document().native_inline_slots(&target)?;
             }
         } else if !backward && target.scalar_offset == length {
             let count = self
@@ -1053,10 +1287,15 @@ impl NativeEditor {
                 })?;
                 target.set_leaf_paragraph(next);
                 target.scalar_offset = 0;
+                target.inline_affinity = 0;
             }
         } else {
             let (from, to) = grapheme_span(text, target.scalar_offset, backward);
             target.scalar_offset = if backward { from } else { to };
+            target.inline_affinity = 0;
+            if backward {
+                target.inline_affinity = self.session().document().native_inline_slots(&target)?;
+            }
         }
         Ok(target)
     }
@@ -1070,6 +1309,23 @@ impl NativeEditor {
             return self.replace_selection(revision, "");
         }
         let focus = self.selection().focus.clone();
+        let slots = self.session().document().native_inline_slots(&focus)?;
+        if (backward && focus.inline_affinity > 0) || (!backward && focus.inline_affinity < slots) {
+            let mut edge = focus.clone();
+            if backward {
+                edge.inline_affinity -= 1;
+            } else {
+                edge.inline_affinity += 1;
+            }
+            return self.replace_range(
+                revision,
+                &NativeTextSelection {
+                    anchor: focus,
+                    focus: edge,
+                },
+                "",
+            );
+        }
         let text = self.command_text(&focus)?;
         let length = scalar_len(text)?;
         if backward && focus.scalar_offset == 0 {
@@ -1096,8 +1352,15 @@ impl NativeEditor {
         let (from, to) = grapheme_span(text, focus.scalar_offset, backward);
         let mut anchor = focus.clone();
         anchor.scalar_offset = from;
+        if from != focus.scalar_offset {
+            anchor.inline_affinity = 0;
+            anchor.inline_affinity = self.session().document().native_inline_slots(&anchor)?;
+        }
         let mut focus = focus;
         focus.scalar_offset = to;
+        if to != anchor.scalar_offset {
+            focus.inline_affinity = 0;
+        }
         self.replace_range(revision, &NativeTextSelection { anchor, focus }, "")
     }
 
@@ -1225,7 +1488,8 @@ impl NativeEditor {
         insert: impl FnOnce(&mut DocumentCore, &NativeTextPosition) -> Result<(), HwpError>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let caret = self.object_insertion_caret(command)?;
-        let paragraphs_added = 1 + u32::from(caret.scalar_offset != 0);
+        let paragraphs_added =
+            1 + u32::from(self.session().document().native_layout_offset(&caret)? != 0);
         let after_paragraph = caret
             .leaf_paragraph()
             .checked_add(paragraphs_added)
@@ -1235,6 +1499,7 @@ impl NativeEditor {
         let mut object = caret.clone();
         object.set_leaf_paragraph(after_paragraph - 1);
         object.scalar_offset = 0;
+        object.inline_affinity = 0;
         let mut after = object.clone();
         after.set_leaf_paragraph(after_paragraph);
         self.edit_explicit_ranges_transaction(revision, |core| {
@@ -1251,6 +1516,54 @@ impl NativeEditor {
         })
     }
 
+    fn delete_body_paragraph(
+        &mut self,
+        revision: u64,
+        selection: &NativeTextSelection,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        Self::validate_selection(self.session().document(), selection)?;
+        let (start, end) = selection.ordered();
+        if start.section != end.section
+            || start.paragraph != end.paragraph
+            || !start.cell_path.is_empty()
+            || !end.cell_path.is_empty()
+            || start.scalar_offset != 0
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete body paragraph".into(),
+            ));
+        }
+        let s = start.section as usize;
+        let p = start.paragraph as usize;
+        let paragraphs = &self.session().document().document().sections[s].paragraphs;
+        let item = &paragraphs[p];
+        if end.scalar_offset as usize != item.text.chars().count() || paragraphs.len() <= 1 {
+            return Err(NativeHostError::InvalidArgument(
+                "expected a complete paragraph in a section with at least two paragraphs".into(),
+            ));
+        }
+        // A section definition, table, footnote or header/footer belongs to its paragraph.
+        // The scalar replacement adapter checks inline controls and preserves their structures.
+        Self::check_editable_text_span(self.session().document(), selection)?;
+        if !item.controls.is_empty()
+            || !item.field_ranges.is_empty()
+            || !item.orphan_field_ends.is_empty()
+        {
+            return self.replace_range(revision, selection, "");
+        }
+        let survivor = p.min(paragraphs.len() - 2);
+        let mut caret = start.clone();
+        caret.paragraph = survivor as u32;
+        self.edit_explicit_ranges_transaction(revision, move |core| {
+            core.delete_paragraph_native(s, p)?;
+            Ok(NativeTextSelection {
+                anchor: caret.clone(),
+                focus: caret,
+            })
+        })
+    }
+
     fn split_selection(&mut self, revision: u64) -> Result<NativeEditOutcome, NativeHostError> {
         let selection = self.selection().clone();
         if !selection.focus.cell_path.is_empty() {
@@ -1262,16 +1575,12 @@ impl NativeEditor {
             NativeHostError::LimitExceeded("paragraph address range exhausted".into())
         })?;
         after.scalar_offset = 0;
+        after.inline_affinity = 0;
         self.edit_transaction(revision, |core| {
             if start != end {
                 Self::apply_replacement(core, &selection, "")?;
             }
-            core.split_paragraph_native(
-                start.section as usize,
-                start.paragraph as usize,
-                start.scalar_offset as usize,
-                None,
-            )?;
+            split_at_position(core, start)?;
             Ok(NativeTextSelection {
                 anchor: after.clone(),
                 focus: after,
@@ -1290,9 +1599,12 @@ impl NativeEditor {
         let mut next = self.selection().focus.clone();
         next.paragraph = paragraph;
         next.scalar_offset = 0;
+        next.inline_affinity = 0;
         let mut previous = next.clone();
         previous.paragraph -= 1;
         previous.scalar_offset = scalar_len(self.command_text(&previous)?)?;
+        previous.inline_affinity = 0;
+        previous.inline_affinity = self.session().document().native_inline_slots(&previous)?;
         let span = NativeTextSelection {
             anchor: previous.clone(),
             focus: next.clone(),
@@ -1314,10 +1626,10 @@ impl NativeEditor {
 fn split_at_position(
     core: &mut DocumentCore,
     position: &NativeTextPosition,
-) -> Result<(), HwpError> {
+) -> Result<(), NativeHostError> {
     let section = position.section as usize;
     let paragraph = position.paragraph as usize;
-    let offset = position.scalar_offset as usize;
+    let offset = core.native_layout_offset(position)?;
     if position.cell_path.is_empty() {
         core.split_paragraph_native(section, paragraph, offset, None)?;
     } else {
@@ -1494,6 +1806,7 @@ fn shape_formatting(
             NativeFormattingValue::Mixed => NativeFormattingValue::Mixed,
         },
         alignment,
+        mixed_alignment: false,
     })
 }
 
@@ -1688,7 +2001,7 @@ fn text_segment_at<'a>(segments: impl Iterator<Item = &'a str>, offset: u32) -> 
 }
 
 /// Called only after scalar_len proved that the paragraph fits the public range.
-fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
+pub(super) fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
     let mut start = 0;
     for grapheme in text.graphemes(true) {
         let end = start + grapheme.chars().count() as u32;
@@ -1713,6 +2026,10 @@ pub struct NativeImeContext {
     pub anchor_scalar: Option<u32>,
     pub selected_text: String,
     pub absolute_start_scalar: u32,
+    /// The first surrounding-text boundary may follow an inline object. The
+    /// context stops at objects so UTF-16 IME deltas cannot consume their slots.
+    #[serde(default)]
+    pub start_inline_affinity: u32,
     pub position: NativeTextPosition,
     pub text_truncated: bool,
     pub selection_truncated: bool,
@@ -1731,8 +2048,39 @@ impl NativeEditor {
         }
         let paragraph = core.native_text_paragraph(focus)?;
         let length = paragraph.text.chars().count();
-        let start = (focus.scalar_offset as usize).saturating_sub(NATIVE_IME_CONTEXT_SCALARS / 2);
-        let end = length.min(start.saturating_add(NATIVE_IME_CONTEXT_SCALARS));
+        let logical = core.native_layout_offset(focus)?;
+        let slots: Vec<usize> = paragraph
+            .controls
+            .iter()
+            .zip(paragraph.logical_control_positions())
+            .filter_map(|(control, slot)| control.is_logical_inline().then_some(slot))
+            .collect();
+        let left_logical = slots
+            .iter()
+            .filter(|&&slot| slot < logical)
+            .max()
+            .map_or(0, |slot| slot + 1);
+        let right_logical = slots
+            .iter()
+            .filter(|&&slot| slot >= logical)
+            .min()
+            .copied()
+            .unwrap_or_else(|| crate::document_core::helpers::logical_paragraph_length(paragraph));
+        let left = crate::document_core::helpers::logical_to_text_offset(paragraph, left_logical).0;
+        let right =
+            crate::document_core::helpers::logical_to_text_offset(paragraph, right_logical).0;
+        let start =
+            left.max((focus.scalar_offset as usize).saturating_sub(NATIVE_IME_CONTEXT_SCALARS / 2));
+        let end = length
+            .min(right)
+            .min(start.saturating_add(NATIVE_IME_CONTEXT_SCALARS));
+        let start_inline_affinity = if start == left {
+            left_logical.saturating_sub(crate::document_core::helpers::text_to_logical_offset(
+                paragraph, left,
+            )) as u32
+        } else {
+            0
+        };
         let text = paragraph
             .text
             .chars()
@@ -1742,8 +2090,11 @@ impl NativeEditor {
         let anchor = &selection.anchor;
         let anchor_scalar = (anchor.leaf_paragraph() == focus.leaf_paragraph()
             && (anchor.scalar_offset as usize) >= start
-            && (anchor.scalar_offset as usize) <= end)
-            .then(|| anchor.scalar_offset - start as u32);
+            && (anchor.scalar_offset as usize) <= end
+            && core
+                .native_layout_offset(anchor)
+                .is_ok_and(|offset| (left_logical..=right_logical).contains(&offset)))
+        .then(|| anchor.scalar_offset - start as u32);
         let (from, to) = selection.ordered();
         let paragraphs = core.native_text_container(from)?;
         let first = from.leaf_paragraph() as usize;
@@ -1787,9 +2138,10 @@ impl NativeEditor {
             anchor_scalar,
             selected_text: selected,
             absolute_start_scalar: start as u32,
+            start_inline_affinity,
             position: focus.clone(),
             text_truncated: start > 0 || end < length,
-            selection_truncated: truncated,
+            selection_truncated: truncated || anchor_scalar.is_none(),
         })
     }
 }

@@ -989,6 +989,191 @@ def table_object_properties(library):
     print("PASS: whole-table bounds, protected properties, resize, undo/redo and HWP/HWPX reopen")
 
 
+def table_edge_drag(library):
+    from tempfile import TemporaryDirectory
+    import xml.etree.ElementTree as ET
+
+    fixture = Path(__file__).resolve().parents[3] / 'samples/hwpx/basic-table-01.hwpx'
+    def sizes(data):
+        with ZipFile(BytesIO(data)) as archive:
+            xml = ET.fromstring(archive.read('Contents/section0.xml'))
+        return {(int(cell.find('{*}cellAddr').get('rowAddr')), int(cell.find('{*}cellAddr').get('colAddr'))):
+                (int(cell.find('{*}cellSz').get('width')), int(cell.find('{*}cellSz').get('height')))
+                for cell in xml.find('.//{*}tbl').findall('./{*}tr/{*}tc')}
+
+    with NativeWorker(library) as worker, TemporaryDirectory() as directory:
+        assert worker.host.call('capabilities')['tableEdgeResize']
+        def call(**command):
+            reply=worker.wait(worker.submit(command))
+            assert reply['ok'], reply
+            return reply
+        info=worker.wait(worker.open_bytes(fixture.read_bytes()))['info']
+        target={key:info[key] for key in ('documentId','revision')}
+        fonts=info['fontGeneration']
+        nodes=call(op='accessibility', target=target, request={})['snapshot']['nodes']
+        first=next(n['start'] for n in nodes if n.get('start') and n['start'].get('cellPath'))
+        def position(index):
+            return {**first,'scalarOffset':0,'cellPath':[{**first['cellPath'][0],'cell':index,'paragraph':0}]}
+        def rect(index):
+            selection=call(op='tableCellSelection',target=target,fontGeneration=fonts,page=0,anchor=position(index))['selection']
+            return selection['bounds'][0]
+        def hit(x,y):
+            return call(op='tableResizeEdge',target=target,fontGeneration=fonts,page=0,point=dict(x=x,y=y),tolerance=2)['edge']
+        def edge(index,side):
+            r=rect(index)
+            x=r['x']+(0 if side=='left' else r['width'] if side=='right' else r['width']/2)
+            y=r['y']+(0 if side=='top' else r['height'] if side=='bottom' else r['height']/2)
+            result=hit(x,y)
+            assert result and result['axis']==('column' if side in ('left','right') else 'row'), (result,side,r)
+            return result
+        def drag(e,delta):
+            outcome=call(op='executeCommand',target=target,command=dict(command='resizeTableEdge',page=0,fontGeneration=fonts,
+                position=e['position'],axis=e['axis'],boundary=e['boundary'],delta=delta))['outcome']
+            assert outcome['documentChanged']==(delta!=0),outcome
+            target['revision']=outcome['revision']
+        def undo():
+            target['revision']=call(op='undo',target=target)['outcome']['revision']
+        def save():
+            out=call(op='prepareSave',target=target,format='hwpx')
+            data=worker.copy_buffer(out)
+            call(op='cancelSave',documentId=target['documentId'],token=out['token'])
+            return data
+        p=position(0)
+        call(op='beginEdit',target=target,selection=dict(anchor=p,focus=p))
+        original=sizes(save())
+        r=rect(0)
+        assert hit(r['x']+r['width']/2,r['y']+r['height']/2) is None
+        for index,side in ((0,'right'),(0,'bottom'),(0,'left'),(0,'top'),(3,'right'),(8,'bottom')):
+            e=edge(index,side)
+            drag(e,0)
+            delta=min(375,e['maxDelta']); assert delta>75, (side,e)
+            drag(e,delta)
+            saved=save(); changed=sizes(saved)
+            hit_cell = list(original)[e['position']['cellPath'][-1]['cell']]
+            axis = 0 if e['axis'] == 'column' else 1
+            expected_extent = e['cellExtent'] + (delta if e['trailingEdge'] else -delta)
+            assert changed[hit_cell][axis] == expected_extent, (side, hit_cell, changed[hit_cell], e)
+            filename=Path(directory)/(side+'.hwpx'); filename.write_bytes(saved)
+            with NativeWorker(library) as reopened:
+                assert reopened.wait(reopened.open_bytes(filename.read_bytes()))['ok']
+            if side in ('left','right'):
+                for (row,col),(width,height) in original.items():
+                    change=delta if col+1==e['boundary'] else -delta if col==e['boundary'] else 0
+                    assert changed[row,col]==(width+change,height), (side,row,col,changed[row,col],change)
+            else:
+                assert all(changed[key][0]==original[key][0] for key in original)
+                assert changed!=original and any(changed[key][1]!=original[key][1] for key in original)
+            undo(); assert sizes(save())==original, side
+        # The merged cell has no vertical seam. The same logical boundary on the next row moves
+        # its neighbors without changing the spanning cell's width.
+        old=rect(0)
+        merge=call(op='executeCommand',target=target,command=dict(command='editTableGrid',
+            selection=dict(anchor=position(0),focus=position(1)),all=False,action=dict(kind='merge')))['outcome']
+        target['revision']=merge['revision']
+        assert hit(old['x']+old['width'],old['y']+old['height']/2) is None
+        merged=sizes(save()); seam=rect(0)
+        e=hit(old['x']+old['width'],seam['y']+seam['height']+rect(3)['height']/2)
+        assert e and e['boundary']==1,e
+        drag(e,300); after=sizes(save()); assert after[0,0][0]==merged[0,0][0] and after[1,0][0]==merged[1,0][0]+300
+        undo(); assert sizes(save())==merged
+
+
+
+def addressed_table_edits(library):
+    import xml.etree.ElementTree as ET
+
+    with NativeWorker(library) as worker:
+        def call(**command):
+            reply = worker.wait(worker.submit(command))
+            assert reply['ok'], reply
+            return reply
+
+        assert worker.host.call('capabilities')['addressedTableEdits']
+        info = call(op='new', replace=None)['info']
+        target = {key: info[key] for key in ('documentId', 'revision')}
+        body = dict(section=0, paragraph=0, scalarOffset=0, cellPath=[])
+        call(op='beginEdit', target=target, selection=dict(anchor=body, focus=body))
+
+        def edit(**command):
+            result = call(op='executeCommand', target=target, command=command)['outcome']
+            assert result['documentChanged'], result
+            target['revision'] = result['revision']
+            return result['selection']['focus']
+
+        def undo():
+            target['revision'] = call(op='undo', target=target)['outcome']['revision']
+
+        def section(name='Contents/section0.xml'):
+            out = call(op='prepareSave', target=target, format='hwpx')
+            data = worker.copy_buffer(out)
+            call(op='cancelSave', documentId=target['documentId'], token=out['token'])
+            with ZipFile(BytesIO(data)) as archive:
+                return ET.fromstring(archive.read(name))
+
+        def cells():
+            return section().findall('.//{*}tbl/{*}tr/{*}tc')
+
+        def text_grid():
+            return [''.join(n.text or '' for n in c.iterfind('.//{*}t')) for c in cells()]
+
+        def table_xml_sizes():
+            return [(int(e.get('width')), int(e.get('height'))) for c in cells()
+                    for e in [c.find('{*}cellSz')]]
+
+        original = ['항목', '분류', '우유🥛', '2개', '귤', '3개']
+        ref = edit(command='createPopulatedTable', placement='end', columns=2, cells=original)
+        assert text_grid() == original
+        undo()
+        assert not cells(), 'one undo must remove all six populated cells'
+        ref = edit(command='createPopulatedTable', placement='start', columns=2, cells=original)
+
+        def at(**action):
+            return edit(command='editAddressedTable', position=ref, action=action)
+
+        check = call(op='agentInspect', target=target, query=dict(kind='tableCell', position=ref, row=2, column=1))
+        assert check['data']['text'] == '3개' and check['data']['selection']['anchor']['cellPath'][-1]['cell'] == 5, check
+        at(kind='setText', row=2, column=1, text='네 개🍊')
+        assert text_grid() == original[:-1] + ['네 개🍊']
+        undo()
+        assert text_grid() == original
+        old = table_xml_sizes()
+        at(kind='setSize', columnWidth=7287, rowHeight=3210)
+        expected = [(7287 if i % 2 == 0 else w, 3210 if i // 2 == 0 else h) for i, (w,h) in enumerate(old)]
+        assert table_xml_sizes() == expected, (table_xml_sizes(), expected)
+        undo()
+        assert table_xml_sizes() == old
+
+        at(kind='format', scope='column', properties={'fillType':'solid','fillColor':'#ae2233','verticalAlign':2})
+        ids = [c.get('borderFillIDRef') for c in cells()]
+        assert len(set(ids[::2])) == len(set(ids[1::2])) == 1 and ids[0] != ids[1], ids
+        assert all(c.find('{*}subList').get('vertAlign') == 'BOTTOM' for c in cells()[::2])
+        undo()
+        assert len(set(c.get('borderFillIDRef') for c in cells())) == 1
+
+        line = dict(type=3, width=7, color='#3366ff')
+        at(kind='format', scope='row', properties={side:line for side in ['borderTop','borderLeft','borderRight','borderBottom']})
+        ids = [c.get('borderFillIDRef') for c in cells()]
+        styles = {border.get('id'): border for border in section('Contents/header.xml').findall('.//{*}borderFill')}
+        requested = {'type': 'DASH', 'width': '0.5 mm', 'color': '#3366FF'}  # HWPX spelling of HWP5 style 3.
+        for index, style in enumerate(ids):
+            for side in ['leftBorder','rightBorder','topBorder','bottomBorder']:
+                attrs = styles[style].find('{*}' + side).attrib
+                # The next row shares the edited row's bottom edge.
+                if index < 2 or (index < 4 and side == 'topBorder'):
+                    assert attrs == requested, (index, side, attrs)
+                else:
+                    assert attrs == {'type':'SOLID','width':'0.12 mm','color':'#000000'}, (index, side, attrs)
+        undo()
+        at(kind='merge', direction='right', span=2)
+        assert len(cells()) == 5 and cells()[0].find('{*}cellSpan').get('colSpan') == '2'
+        denied = worker.wait(worker.submit(dict(op='executeCommand',target=target,command=dict(
+            command='editAddressedTable', position=ref, action=dict(kind='setText', row=0, column=1, text='wrong')))))
+        assert not denied['ok'], denied
+        assert len(cells()) == 5
+        undo()
+        assert text_grid() == original
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True)
@@ -1002,3 +1187,5 @@ if __name__ == "__main__":
     table_creation(library)
     page_setup(library)
     table_object_properties(library)
+    table_edge_drag(library)
+    addressed_table_edits(library)

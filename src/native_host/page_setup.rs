@@ -54,7 +54,7 @@ impl From<&PageDef> for NativePageSetupSettings {
 }
 
 impl NativePageSetupSettings {
-    fn validate(&self) -> Result<(), NativeHostError> {
+    pub(super) fn validate(&self) -> Result<(), NativeHostError> {
         if !(MIN_PAPER_SIZE..=MAX_PAPER_SIZE).contains(&self.width)
             || !(MIN_PAPER_SIZE..=MAX_PAPER_SIZE).contains(&self.height)
         {
@@ -111,7 +111,31 @@ pub struct NativePageColumnSettings {
 }
 
 impl NativePageColumnSettings {
-    fn from_section(section: &Section) -> Self {
+    pub(super) fn validate(self, model: &Section) -> Result<(), NativeHostError> {
+        let paper = &model.section_def.page_def;
+        let width = if paper.landscape {
+            paper.height
+        } else {
+            paper.width
+        };
+        let margins = u64::from(paper.margin_left)
+            + u64::from(paper.margin_right)
+            + u64::from(paper.margin_gutter);
+        if !(1..=8).contains(&self.count)
+            || self.kind > 2
+            || self.gap < 0
+            || (self.count > 1
+                && margins + u64::from(self.gap as u16) * u64::from(self.count - 1)
+                    >= u64::from(width))
+        {
+            return Err(NativeHostError::InvalidArgument(
+                "column count, kind or gap does not fit the page".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn from_section(section: &Section) -> Self {
         let columns = DocumentCore::find_initial_column_def(&section.paragraphs);
         Self {
             count: columns.column_count.max(1),
@@ -154,6 +178,7 @@ impl NativeDocumentSession {
                 paragraph: u32::try_from(index).ok()?,
                 scalar_offset: 0,
                 cell_path: Vec::new(),
+                inline_affinity: 0,
             };
             self.core
                 .check_native_interaction_support(&position)
@@ -213,26 +238,7 @@ impl NativeEditor {
         columns: NativePageColumnSettings,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let model = self.session().page_setup_section(section)?;
-        let paper = &model.section_def.page_def;
-        let width = if paper.landscape {
-            paper.height
-        } else {
-            paper.width
-        };
-        let margins = u64::from(paper.margin_left)
-            + u64::from(paper.margin_right)
-            + u64::from(paper.margin_gutter);
-        if !(1..=8).contains(&columns.count)
-            || columns.kind > 2
-            || columns.gap < 0
-            || (columns.count > 1
-                && margins + u64::from(columns.gap as u16) * u64::from(columns.count - 1)
-                    >= u64::from(width))
-        {
-            return Err(NativeHostError::InvalidArgument(
-                "column count, kind or gap does not fit the page".into(),
-            ));
-        }
+        columns.validate(model)?;
         if columns == NativePageColumnSettings::from_section(model) {
             return Ok(self.outcome(false, false));
         }

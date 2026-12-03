@@ -7,6 +7,56 @@ use crate::DocumentCore;
 use super::{scalar_len, NativeEditOutcome, NativeEditor, NativeHostError};
 
 impl NativeEditor {
+    pub(super) fn insert_cell_paragraphs(
+        &mut self,
+        revision: u64,
+        anchor: &NativeTextPosition,
+        lines: &[String],
+        style: Option<&str>,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.check_edit_ready(revision)?;
+        super::body_paragraph_writing::check_plain_paragraphs(lines)?;
+        let core = self.session().document();
+        // This validates the scalar address and protection of every enclosing cell/shape.
+        // Insertion is structural, so an existing anchor may itself contain controls.
+        core.native_editable_text_paragraph(anchor)?;
+        if anchor.cell_path.is_empty() || core.native_is_shape_text(anchor) {
+            return Err(cell_required());
+        }
+        let named = style
+            .map(|name| {
+                crate::native_host::paragraph_style::named_paragraph_style(
+                    &core.document().doc_info,
+                    name,
+                )
+                .map(|(id, style)| (id, style.para_shape_id, u32::from(style.char_shape_id)))
+            })
+            .transpose()?;
+        let mut last = anchor.clone();
+        let leaf = last.cell_path.last_mut().ok_or_else(cell_required)?;
+        leaf.paragraph = leaf
+            .paragraph
+            .checked_add(lines.len() as u32)
+            .ok_or_else(|| {
+                NativeHostError::LimitExceeded("cell paragraph address range exhausted".into())
+            })?;
+        last.scalar_offset = scalar_len(lines.last().expect("validated nonempty paragraph list"))?;
+        let path = legacy_cell_path(&anchor.cell_path);
+        self.edit_explicit_ranges_transaction(revision, |core| {
+            core.insert_paragraphs_after_cell_by_path(
+                anchor.section as usize,
+                anchor.paragraph as usize,
+                &path,
+                lines,
+                named,
+            )?;
+            Ok(NativeTextSelection {
+                anchor: last.clone(),
+                focus: last,
+            })
+        })
+    }
+
     pub(super) fn split_cell_selection(
         &mut self,
         revision: u64,
@@ -79,7 +129,7 @@ fn cell_required() -> NativeHostError {
     NativeHostError::Unsupported("cell paragraph commands require a table-cell position".into())
 }
 
-fn check_structural_cell_paragraph<'a>(
+pub(in crate::native_host) fn check_structural_cell_paragraph<'a>(
     core: &'a DocumentCore,
     position: &NativeTextPosition,
 ) -> Result<&'a Paragraph, NativeHostError> {

@@ -530,6 +530,18 @@ pub(crate) fn is_cell_frame_paint(c: &Control) -> bool {
 pub(crate) fn is_cell_frame_attributes(a: &CommonObjAttr) -> bool {
     a.cell_frame_paint && frame_attributes(a)
 }
+/// Recheck the producer's cell-frame role, physical extent and current drawing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn cell_frame_digest(
+    table_id: u32,
+    cell: &super::table::Cell,
+    paint: PaintRef<'_>,
+    resources: &mut Resources<'_>,
+) -> Option<[u8; 32]> {
+    paint.common().cell_frame_paint.then_some(())?;
+    frame_fingerprint(paint, Owner::new(table_id, cell), resources)
+}
+
 fn frame_fingerprint(p: PaintRef<'_>, o: Owner, resources: &mut Resources<'_>) -> Option<[u8; 32]> {
     let a = p.common();
     if !frame_attributes(a) {

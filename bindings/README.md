@@ -101,6 +101,10 @@ python3 bindings/Native/tests/session_contract.py /path/to/librhwp_native_ffi.so
 
 이 프로브의 Linux 통과는 Apple/Windows 패키지 실행이나 한컴 시각 정합 검증을 대신하지 않는다.
 
+## Windows 탐색기 미리 보기
+
+Windows x64의 `native-skia` 빌드는 `rhwp_native_ffi.dll`에서 COM 클래스 `{E9B092C1-CAFB-4F07-8F2E-9058990E8526}`을 제공합니다. Windows의 미리 보기 호스트가 `IInitializeWithStream`으로 HWP/HWPX 읽기 스트림을 전달하고 `IPreviewHandler::DoPreview`를 호출하면 워커가 네이티브 세션으로 첫 쪽을 렌더링합니다. 입력은 기존 문서 열기와 같은 128 MiB까지 받고, 화면용 비트맵은 가로·세로 최대 2,048픽셀입니다. 현재 사용자 등록과 해제는 WinUI의 파일 설정에서 제어합니다. [Windows 미리 보기 핸들러](https://learn.microsoft.com/en-us/windows/win32/shell/preview-handlers)
+
 ## 화면 영역 출력 (P52)
 
 `{"op":"renderRegion","page":0,"x":20.5,"y":40,"width":320,"height":240,"scale":1.5}`는
@@ -245,8 +249,8 @@ core/renderer를 스레드 사이로 이동하지 않는다. 요청과 읽지 �
 
 호스트 JSON 요청은 workerCreate{config}, workerSubmit{worker,command},
 workerOpen{worker,replace,password}, workerPoll{worker}, workerCancel{worker,requestId},
-workerClose{worker}, workerStatus{worker}, workerRelease{worker}다. workerOpen만 별도 binary data
-span으로 문서 바이트를 받는다. worker handle은 생성한 OS 스레드의 소유다.
+workerClose{worker}, workerStatus{worker}, workerRelease{worker}다. 문서 열기, 그림 삽입,
+문서 조각 붙여넣기는 별도 바이너리 입력을 받는다. worker handle은 생성한 OS 스레드의 소유다.
 command는 `{op:"new",replace:null}`, `{op:"info"}`, target을 받는 renderRegion/pageSize/caretRect/
 hitTest/selectionRects/beginEdit/setSelection/replace/IME/undo/redo/prepareSave와 documentId/token을
 받는 acknowledgeSave/cancelSave다. target은 `{documentId,revision}`으로 재열기의 revision0을
@@ -273,6 +277,14 @@ moveUp/moveDown, deleteBackward/deleteForward, splitParagraph/joinPreviousParagr
 Home/End는 현재 문단 경계, selectAll은 현재 본문 구역이다. 좌우는 논리 문자열 순서다.
 `tableCellParagraphCommands`가 활성화되어 있으면 표 셀에서도 `splitParagraph`와
 `joinPreviousParagraph`를 사용할 수 있다. 중첩 표에서는 가장 안쪽 셀 안에서 처리한다.
+
+`insertCellParagraphs` 기능이 있으면 임의의 셀 문단 바로 뒤에 새 문단들을 삽입할 수 있다.
+`executeCommand`의 명령 객체는 `{command:"insertCellParagraphs",anchor,paragraphs:["첫 문단","","끝 문단"],style:"바탕글"}` 형식이다.
+`anchor`는 기존 문단의 유효한 scalar 위치이며, 중첩 표는 바깥에서 안쪽까지의 `cellPath`를 모두 보낸다.
+배열의 빈 문자열도 하나의 새 문단이 된다. 한 요청은 1–128개 문단, 텍스트 합계 128 KiB까지 받으며 제어 문자는 거절한다.
+`style`을 생략하면 앵커의 문단 스타일·문단 모양·마지막 글자 모양을 상속한다. 이름을 지정하면 그 스타일의 문단·글자 모양을 적용한다.
+존재하지 않거나 여러 문단 스타일에 해당하는 이름과 보호된 셀은 편집 전에 거절한다.
+성공하면 선택은 마지막 새 문단의 끝에 놓인다. 한 번의 실행 취소로 새 문단 전체와 작업 전 선택을 복원한다.
 
 문단 split/join과 선택 삭제는 한 revision/한 undo 단위이며 실패하면 문서·선택·history를 복원한다.
 IME 조합 중 일반 명령은 commit/cancel을 먼저 요구한다. vertical 응답의 preferredX를 다음
@@ -325,9 +337,58 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 `paragraphStyles` 기능은 현재 편집 선택에 적용할 수 있는 문단 스타일을 조회하고 적용한다.
 worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으며 둘 다 현재 `selection`이 필요하다.
 응답은 `currentStyleId`와 `styles: [{id, name}]`를 반환한다. `currentStyleId`는 현재 스타일을
-목록에서 찾을 수 없으면 null이다. `{command:"applyParagraphStyle",styleId:1}`은 본문 또는
-최상위 표 셀의 단일 문단에 스타일을 적용한다. 직접 지정한 글자 및 문단 모양과 선택은 유지하며,
-변경은 한 번의 undo로 되돌릴 수 있다. 현재 스타일을 다시 적용해도 revision은 바뀌지 않는다.
+목록에서 찾을 수 없으면 null이다. `{command:"applyParagraphStyle",styleId:1}`은 본문이나 표 셀의 단일 문단에 적용한다.
+`nestedCellParagraphStyles` 기능이 있으면 조회와 적용 모두 중첩 셀의 전체 경로를 사용한다.
+직접 지정한 글자 및 문단 모양과 선택은 유지하며, 변경은 한 번의 undo로 되돌릴 수 있다.
+현재 스타일을 다시 적용해도 revision은 바뀌지 않는다.
+
+`insertTableAtCell`은 `createPopulatedTable`의 `placement: "afterCell"`과 전체 `anchor.cellPath`를 사용한다.
+대상 셀의 기준 문단 바로 다음에 표를 만들고, 모든 셀 값을 한 작업으로 기록한다. `insertPictureAtCell`은
+`insertPictureAt`에 `placement: {kind: "cell", position}`을 보낸다. `position`은 안쪽 셀까지 포함한
+`NativeTextPosition`이다. 그림은 지정한 글자 위치에 들어가며 셀 폭에 맞게 원래 비율을 유지한다.
+
+`nestedTableGridEditing`이 있으면 `editTableGrid`와 `editAddressedTable`의 병합 명령은 기준 셀을
+직접 포함하는 표에서 동작한다. `tableCellSelection.gridEditable`로 잠긴 표나 상위 셀의 쓰기 보호를
+확인할 수 있다. 가져온 문서의 테두리가 별도 벡터 개체로 저장된 중첩 표는 원본을 보존할 수 있는
+경우에만 구조를 변경한다. 새 기능은 세션의 capability 응답에서 각각 확인한다.
+
+`nestedTableObjectDeletion`은 전체 셀 경로로 지정한 표를 한 번의 undo로 삭제한다.
+`agentInspect`의 `{kind:"tableObjectDeletion",position}` 조회는 편집 세션이나 선택을 변경하지 않고
+삭제 가능한 대상에 `data: {canDelete:true}`를 반환한다. 상위 셀이 보호되었거나 삭제될 표 안에
+잠긴 표 또는 보호 셀이 있으면 조회와 `deleteTableObject` 모두 `unsupported`를 반환한다.
+
+`agentParagraphStyles` 기능이 있는 worker에서는 `{op:"agentInspect",target,query:{kind:"paragraphStyles",position}}`으로
+편집 세션을 열기 전이나 다른 문단을 선택한 상태에서도 해당 주소의 스타일을 읽을 수 있다.
+성공 응답의 `kind`는 `agentInspection`이며 `data`에 `currentStyleId`와 `styles`가 있다.
+동기 session에서는 `target` 자리에 `expectedRevision`을 사용한다.
+
+### 문서 스냅샷과 수정안 승인
+
+`documentSnapshots` capability가 있으면 `exportDocumentSnapshot` worker 명령에 현재
+`target`을 보내 편집 모델, 레이아웃 입력 및 글꼴 세대를 고정한다. 반환된 `snapshot`을
+별도 worker의 호스트 요청 `workerOpenSnapshot {worker,snapshot,replace}`에 전달하면
+해당 worker에서 일반 편집 및 Skia 렌더링 명령을 사용할 수 있다. 수정된 사본에서 다시
+스냅샷을 얻어 원본 worker에 `workerCommitSnapshot {worker,target,snapshot,selection}`을
+보내면 여러 편집이 원본의 실행 취소 한 건으로 기록된다. 원본 문서, revision 또는
+글꼴 세대가 관찰 당시 값에서 바뀌면 승인 요청이 실패한다. 각 스냅샷 handle은
+`releaseDocumentSnapshot {snapshot}`으로 해제한다. `exportRecoverySnapshot`은
+`target`과 `format`에 맞는 저장 결과를 버퍼로 반환하면서 진행 중인 사용자 저장 토큰을 보존한다.
+
+### 문서 사이의 클립보드
+
+`richClipboardFragments`가 있는 worker에서 다음 순서로 본문, 표 셀, 그림을 옮긴다.
+
+1. `copyFragment {target,source}`를 제출한다. 본문이나 한 셀 안의 범위는
+   `{"kind":"text","selection":...}`, 표 전체는 `{"kind":"table","position":...}`,
+   그림은 `{"kind":"picture","address":...}`로 지정한다. 표의 position은 내부 셀을 가리킨다.
+2. `kind:"clipboardFragment"` 완료의 `buffer`에서 `byteLength`만큼 복사하고
+   버퍼를 해제한다. 이 HWPX 조각에는 선택한 문단·표·그림과 참조하는 서식·이미지가
+   들어 있다. Windows 등록 형식은 `application/vnd.rhwp.fragment.v1+hwpx`다.
+   `payload.plainText`와 선택적인 `payload.html`도 표준 클립보드 형식으로 제공할 수 있다.
+3. 잘라내기는 OS 클립보드 게시가 성공한 후 원래의 `target`과 `source`로
+   `removeFragment`를 제출한다. 붙여넣기는 호스트 요청
+   `workerPasteFragment {worker,target}`에 별도 바이너리 입력으로 조각을 전달한다.
+   한 번의 붙여넣기가 실행 취소 한 건이며, 입력 크기 상한은 `maxClipboardFragmentBytes`다.
 
 ### Native clipboard (P61)
 

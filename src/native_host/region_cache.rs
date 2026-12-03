@@ -364,6 +364,24 @@ impl NativeDocumentSession {
         scale: f64,
         should_continue: impl FnMut() -> bool,
     ) -> Result<Option<NativeFrame>, NativeHostError> {
+        self.render_display_tile_cancellable(page, region, scale, 0, should_continue)
+    }
+
+    /// Expose one fixed tile's existing two-pixel sampling margin for UI composition.
+    /// A zero border retains the standard tiled-region pixel ownership contract.
+    pub fn render_display_tile_cancellable(
+        &self,
+        page: u32,
+        region: RasterRegion,
+        scale: f64,
+        sampling_border: u8,
+        should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<NativeFrame>, NativeHostError> {
+        if !matches!(sampling_border, 0 | 2) {
+            return Err(NativeHostError::InvalidArgument(
+                "unsupported tile sampling margin".into(),
+            ));
+        }
         self.check_page(page)?;
         Self::check_scale(scale)?;
         let options = RasterRenderOptions {
@@ -393,6 +411,7 @@ impl NativeDocumentSession {
                 &tree,
                 region,
                 options,
+                sampling_border,
                 |bounds| {
                     cache.tile(key, bounds, plan.output_bytes(), || {
                         renderer.prepare_tile(&tree, bounds, options)

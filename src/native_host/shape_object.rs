@@ -65,6 +65,7 @@ fn owner(address: &NativePictureObjectAddress) -> NativeTextPosition {
         paragraph: address.paragraph,
         scalar_offset: 0,
         cell_path: address.cell_path.clone(),
+        inline_affinity: 0,
     }
 }
 
@@ -316,7 +317,7 @@ impl NativeEditor {
             if Self::validate_selection(core, &retained).is_ok() {
                 Ok(retained)
             } else {
-                super::object_deletion::selection_after_delete(core, owner(&address))
+                super::object_deletion::editable_selection_near_object(core, owner(&address))
             }
         })
     }

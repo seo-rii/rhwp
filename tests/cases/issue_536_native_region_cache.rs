@@ -1232,6 +1232,7 @@ fn edits_undo_and_redo_invalidate_region_snapshots_and_stamp_new_revision() {
         paragraph: 0,
         scalar_offset: 0,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     };
     let mut editor = NativeEditor::new(
         session,
@@ -1309,6 +1310,7 @@ fn composition_preview_and_cancel_invalidate_without_leaving_a_stale_cached_page
         paragraph: 0,
         scalar_offset: 0,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     };
     let mut editor = NativeEditor::new(
         session,
@@ -1930,6 +1932,7 @@ mod runtime_contracts {
     fn tiled(target: NativeRuntimeTarget) -> Command {
         Command::RenderTiledRegion {
             target,
+            sampling_border: 0,
             font_generation: 0,
             page: 0,
             region: NativeRuntimeRegion {
@@ -2030,6 +2033,7 @@ mod runtime_contracts {
                 if use_tiles {
                     Command::RenderTiledRegion {
                         target,
+                        sampling_border: 0,
                         font_generation: 0,
                         page: 0,
                         region,

@@ -19,6 +19,7 @@ fn body(paragraph: u32, scalar_offset: u32) -> NativeTextPosition {
         paragraph,
         scalar_offset,
         cell_path: Vec::new(),
+        inline_affinity: 0,
     }
 }
 
@@ -63,6 +64,7 @@ fn find_text(core: &DocumentCore, text: &str) -> NativeTextPosition {
                     paragraph: paragraph as u32,
                     scalar_offset: 0,
                     cell_path,
+                    inline_affinity: 0,
                 };
             }
         }
@@ -216,36 +218,83 @@ fn malformed_cell_paths_are_not_flattened_or_defaulted() {
 }
 
 #[test]
-fn inline_object_affinity_is_explicitly_unsupported() {
+fn inline_object_affinity_addresses_both_sides_and_rejects_missing_slots() {
     let mut core = blank();
     core.create_table_native(0, 0, 0, 1, 1).unwrap();
     let mut document = core.document().clone();
-    let (paragraph, table) = document.sections[0]
+    let (paragraph, control_index, table) = document.sections[0]
         .paragraphs
         .iter_mut()
         .enumerate()
         .find_map(|(index, paragraph)| {
-            paragraph.controls.iter_mut().find_map(|control| {
-                if let Control::Table(table) = control {
-                    Some((index as u32, table))
-                } else {
-                    None
-                }
-            })
+            paragraph
+                .controls
+                .iter_mut()
+                .enumerate()
+                .find_map(|(control_index, control)| {
+                    if let Control::Table(table) = control {
+                        Some((index as u32, control_index, table))
+                    } else {
+                        None
+                    }
+                })
         })
         .unwrap();
     table.common.treat_as_char = true;
     core.set_document(document);
     let position = body(paragraph, 0);
     core.validate_native_text_position(&position).unwrap();
-    assert!(matches!(
-        core.check_native_interaction_support(&position),
-        Err(NativeInteractionError::Unsupported(_))
-    ));
-    assert!(matches!(
-        core.native_caret_rect(&position),
-        Err(NativeInteractionError::Unsupported(_))
-    ));
+    core.check_native_interaction_support(&position).unwrap();
+    let before = core.native_caret_rect(&position).unwrap();
+    let mut after = position.clone();
+    after.inline_affinity = 1;
+    core.validate_native_text_position(&after).unwrap();
+    let trailing = core.native_caret_rect(&after).unwrap();
+    assert_ne!(before, trailing);
+    let selected = core
+        .native_selection_rects(&NativeTextSelection {
+            anchor: position.clone(),
+            focus: after.clone(),
+        })
+        .unwrap();
+    // The inline table is beside its TextLine. Its only body run is an empty
+    // caret after the table. Selection must cover the physical cell frame.
+    let cells: serde_json::Value = serde_json::from_str(
+        &core
+            .get_table_cell_bboxes_at_page_native(0, paragraph as usize, control_index, 0)
+            .unwrap(),
+    )
+    .unwrap();
+    let frame = cells.as_array().unwrap().first().unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].page, 0);
+    let bounds = selected[0].bounds;
+    for (name, actual) in [
+        ("x", bounds.x),
+        ("y", bounds.y),
+        ("w", bounds.width),
+        ("h", bounds.height),
+    ] {
+        assert!(
+            (actual - frame[name].as_f64().unwrap()).abs() < 0.2,
+            "{name} {actual} {frame}"
+        );
+    }
+    assert_eq!(
+        selected,
+        core.native_selection_rects(&NativeTextSelection {
+            anchor: after.clone(),
+            focus: position.clone(),
+        })
+        .unwrap()
+    );
+    after.inline_affinity = 2;
+    assert!(core.validate_native_text_position(&after).is_err());
+    let wire = serde_json::to_value(position).unwrap();
+    assert!(
+        wire.get("inlineAffinity").is_none(),
+        "legacy scalar requests keep their wire representation"
+    );
 }
 
 #[test]
