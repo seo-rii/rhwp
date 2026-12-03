@@ -101,6 +101,23 @@ class Revisions(unittest.TestCase):
                 model.preserve_edits(before,invalid,model.sha,self.root/"invalid.hwpx")
         self.assertFalse((self.root/"invalid.hwpx").exists())
 
+    def test_preserve_identical_or_repaginated_projection_without_rewriting_source(self):
+        tracked = body(span("insert",1,"변경"))
+        line = '<hp:linesegarray><hp:lineseg vertpos="6840"/></hp:linesegarray>'
+        original_p = body("별도 문단").replace('</hp:p>',line+'</hp:p>')
+        before = package(body("변경")+original_p,[])
+        self.assertNotEqual(before,self.source)
+        after = package(body("변경")+original_p.replace('6840','6850'),[])
+        model = Review(package(tracked+original_p,[R1]))
+        for i,projection in enumerate((before,after)):
+            out=self.root/f"untouched-{i}.hwpx"
+            result=model.preserve_edits(before,projection,model.sha,out)
+            self.assertEqual((result["count"],result["remaining"],result["sha256"]),(0,1,model.sha))
+            self.assertEqual(out.read_bytes(),model.data)
+        invalid = package(body("변경")+original_p.replace('<hp:run>','<hp:run charPrIDRef="9">'),[])
+        with self.assertRaises(ValueError):
+            model.preserve_edits(before,invalid,model.sha,self.root/"invalid.hwpx")
+
     def test_preserve_text_in_independent_formatted_runs(self):
         tracked = body(span("insert",1,"보류"))
         def paragraph(first,second):
@@ -519,6 +536,13 @@ class Revisions(unittest.TestCase):
         before, after = self.root/"before.hwpx", self.root/"after.hwpx"
         out = self.root/"manual.hwp"
         subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],capture_output=True,check=True)
+        untouched = self.root/"untouched.hwp"
+        check = reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":{
+            "path":str(source),"before":str(before),"after":str(before),"output":str(untouched),
+            "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}}})
+        self.assertFalse(check.get("isError"),check)
+        self.assertEqual(json.loads(check["content"][0]["text"])["count"],0)
+        self.assertEqual(untouched.read_bytes(),source.read_bytes())
         def edit(old,new):
             with zipfile.ZipFile(before) as src, zipfile.ZipFile(after,"w") as dst:
                 for item in src.infolist():

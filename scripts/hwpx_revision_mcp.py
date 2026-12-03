@@ -584,7 +584,7 @@ class Review:
         if self.sha != expected or not self.records:
             raise ValueError("Expected the original pending revision source")
         edits, changes = self.projected_text_changes(before,after)
-        result, reviewed = self.rebuild(edits,set(self.records))
+        result, reviewed = self.rebuild(edits,set(self.records)) if changes else (self.data,self)
         publish(result,output,'.hwpx')
         return {"written":True,"sourceSha256":self.sha,"sha256":reviewed.sha,"remaining":len(reviewed.records),"count":len(changes)}
 
@@ -712,8 +712,6 @@ class Review:
                 if old_xml.patch(replacements)!=new:
                     raise ValueError("The editor changed section metadata outside the verified paragraphs")
                 edits[part_name] = source_edits
-        if not changes:
-            raise ValueError("No ordinary text edit to preserve")
         return edits, changes
 
     def rebuild(self, edits, expected_records):
@@ -1607,8 +1605,10 @@ def reply(request):
                     raise ValueError("The original revision-bearing HWP5 source changed")
                 before = load_file(args["before"])
                 _, changes = Review(before).projected_text_changes(before,load_file(args["after"]))
-                edited = binary_inventory(data,0,ordinary=changes)
+                edited = binary_inventory(data,0,ordinary=changes) if changes else data
                 remaining = binary_inventory(edited,0,include_capabilities=False)["total"]
+                if not remaining:
+                    raise ValueError("Expected the original pending revision source")
                 publish(edited,args["output"],".hwp")
                 result = {"written":True,"sourceSha256":args["expectedSha256"],"sha256":hashlib.sha256(edited).hexdigest(),
                           "remaining":remaining,"count":len(changes)}
