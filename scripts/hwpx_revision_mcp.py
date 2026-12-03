@@ -383,21 +383,25 @@ class Review:
         if any(ancestor(n, PARA + "p") is p for tc in part.incomplete for n in part.markers[tc]):
             raise ValueError("Paragraph has incomplete tracked changes")
 
-        # Retain the exact encoding of the original text (e.g. numeric entities).
-        # XML markup and run boundaries cannot be part of a plain-text match.
-        hits = []
+        # Collect characters from consecutive text nodes, keeping byte offsets and
+        # their owning runs. Controls (including existing revision markers)
+        # divide the paragraph into independent searchable ranges.
+        ranges = [[]]
         for run in p.children:
             if run.name != PARA + "run":
+                ranges.append([])
                 continue
             for node in run.children:
                 if node.name != PARA + "t":
+                    ranges.append([])
                     continue
                 left = node.body
-                for right, next_left in [(c.start, c.end) for c in node.children] + [(node.close, node.close)]:
+                for child in [*node.children, None]:
+                    right = child.start if child else node.close
                     raw = part.xml.data[left:right].decode("utf-8")
-                    if "<" not in raw and "\r" not in raw:
-                        chars = []
-                        boundaries = [left]
+                    if "<" in raw or "\r" in raw:
+                        ranges.append([])
+                    else:
                         for token in re.finditer(r"&[^;]+;|[^&]", raw, re.S):
                             entity = token[0]
                             if entity.startswith("&#x"):
@@ -406,20 +410,24 @@ class Review:
                                 value = chr(int(entity[2:-1]))
                             else:
                                 value = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&apos;": "'", "&quot;": '"'}.get(entity, entity)
-                            chars.append(value)
-                            boundaries.append(boundaries[-1] + len(token[0].encode()))
-                        decoded = "".join(chars)
-                        pos = decoded.find(original)
-                        while pos != -1:
-                            hits.append((run, node, boundaries[pos:pos + len(original) + 1]))
-                            if len(hits) > 1:
-                                raise ValueError("Original text occurs more than once in the paragraph")
-                            pos = decoded.find(original, pos + 1)
-                    left = next_left
-        if len(hits) != 1:
-            raise ValueError("Original text must match within one plain text run")
-        run, text_node, positions = hits[0]
-        if "charTcId" in run.attrs or any(a < positions[-1] and b > positions[0] for _, a, b in part.in_paragraph[p]):
+                            end = left + len(entity.encode())
+                            ranges[-1].append((value, left, end, run, node))
+                            left = end
+                    if child:
+                        ranges.append([])
+                        left = child.end
+        match = None
+        for chars in ranges:
+            decoded = "".join(c[0] for c in chars)
+            pos = decoded.find(original)
+            if pos >= 0:
+                if match is not None or decoded.find(original, pos + 1) >= 0:
+                    raise ValueError("Original text occurs more than once in the paragraph")
+                match = chars[pos:pos + len(original)]
+        if not match:
+            raise ValueError("Original text must match contiguous text in the paragraph")
+        if (any("charTcId" in c[3].attrs for c in match)
+                or any(a < match[-1][2] and b > match[0][1] for _, a, b in part.in_paragraph[p])):
             raise ValueError("Original text overlaps another tracked change")
         prefix = 0
         while prefix < min(len(original), len(replacement)) and original[prefix] == replacement[prefix]:
@@ -428,14 +436,21 @@ class Review:
         while (suffix < min(len(original), len(replacement)) - prefix
                and original[-suffix - 1] == replacement[-suffix - 1]):
             suffix += 1
-        left, right = positions[prefix], positions[len(original) - suffix]
+        changed = match[prefix:len(original) - suffix]
+        # Pure insertion inherits the preceding character's style, or the
+        # following character's style at the start of the anchor.
+        first = changed[0] if changed else match[max(0, prefix - 1)]
+        left = first[2] if not changed and prefix else first[1]
+        right = changed[-1][2] if changed else left
+        last = changed[-1] if changed else first
         new_text = replacement[prefix:len(replacement) - suffix]
         refs = [n for n in self.header.elements if n.name == HEAD + "refList"]
         if len(refs) != 1 or refs[0].empty:
             raise ValueError("Expected a single populated header reference list")
         ref = refs[0]
         head_prefix = xml_prefix(self.header, ref)
-        para_prefix = xml_prefix(part.xml, text_node)
+        start_prefix = xml_prefix(part.xml, first[4])
+        end_prefix = xml_prefix(part.xml, last[4])
         groups = {}
         for group_name, item_name in (("trackChanges", "trackChange"), ("trackChangeAuthors", "trackChangeAuthor")):
             groups_found = [n for n in ref.children if n.name == HEAD + group_name]
@@ -456,18 +471,27 @@ class Review:
                                 for markers in sec.markers.values() for n in markers)
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         inserted = []
-        markers = bytearray()
+        text_edits = defaultdict(bytearray)
         records = []
-        for kind, content in (("Delete", part.xml.data[left:right]), ("Insert", html.escape(new_text, quote=False).encode())):
-            if not content:
+        for kind, needed in (("Delete", bool(changed)), ("Insert", bool(new_text))):
+            if not needed:
                 continue
             identifier = str(tc + len(inserted))
             marker = marker_id + len(inserted)
             inserted.append((kind, identifier))
-            prefix_name = para_prefix + kind.lower()
-            markers.extend(f'<{prefix_name}Begin Id="{marker}" TcId="{identifier}"/>'.encode())
-            markers.extend(content)
-            markers.extend(f'<{prefix_name}End Id="{marker}" TcId="{identifier}" paraend="0"/>'.encode())
+            if kind == "Delete":
+                text_edits[left].extend(f'<{start_prefix}deleteBegin Id="{marker}" TcId="{identifier}"/>'.encode())
+                text_edits[right].extend(f'<{end_prefix}deleteEnd Id="{marker}" TcId="{identifier}" paraend="0"/>'.encode())
+            else:
+                # Keep inserted text in the first changed run. Adjacent markers
+                # at the same byte offset must be emitted in document order.
+                fragment = (f'<{start_prefix}insertBegin Id="{marker}" TcId="{identifier}"/>'
+                            + html.escape(new_text, quote=False)
+                            + f'<{start_prefix}insertEnd Id="{marker}" TcId="{identifier}" paraend="0"/>').encode()
+                if first[4] is last[4]:
+                    text_edits[right].extend(fragment)
+                else:
+                    text_edits[left][:0] = fragment
             records.append(f'<{head_prefix}trackChange type="{kind}" date="{timestamp}" authorID="{author_id}" hide="{int(kind == "Delete")}" id="{identifier}"/>')
 
         def container_edits(group_name, fragments):
@@ -495,7 +519,7 @@ class Review:
                 metadata = [(a, b, changes + authors[0][2])]
             else:
                 metadata += authors
-        edits = {name: [(left, right, bytes(markers))] + [erase(n) for n in p.children if n.name == PARA + "linesegarray"],
+        edits = {name: [(pos, pos, bytes(markers)) for pos, markers in text_edits.items()] + [erase(n) for n in p.children if n.name == PARA + "linesegarray"],
                  "Contents/header.xml": metadata}
         expected_ids = set(self.records) | {i for _, i in inserted}
         data, reopened = self.rebuild(edits, expected_ids)
@@ -1048,7 +1072,7 @@ TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
-    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one top-level paragraph. Original must be unique in one untracked text run. An empty replacement deletes the text.",
+    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one top-level paragraph. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text.",
            {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
             "original": TEXT, "replacement": {"type": "string"}, "author": TEXT, "expectedSha256": TEXT, "output": TEXT},
            ["path", "section", "paragraph", "original", "replacement", "author", "expectedSha256", "output"]),
