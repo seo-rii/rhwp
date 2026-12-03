@@ -66,6 +66,20 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation) =>
         Dispatch(token => Render(EnsureWorker(), info, viewport, token), cancellation);
 
+    internal Task<(PageInfo Page, PageFrame? Frame)> MeasureAndRenderTileAsync(PageInfo document,
+        PagePlacement placement, PageViewport viewport, CancellationToken cancellation) =>
+        Dispatch<(PageInfo, PageFrame?)>(token =>
+        {
+            ulong handle = EnsureWorker();
+            PageInfo measured = ReadPage(handle, document.Target, document.FontGeneration, placement.Index,
+                document.PageCount, token);
+            // The estimated placement can be wrong for mixed paper sizes.
+            // Let the UI reflow before using any pixels for that page.
+            if (measured.Width != placement.Width || measured.Height != placement.Height)
+                return (measured, null);
+            return (measured, Render(handle, measured, viewport, token));
+        }, cancellation);
+
     public Task CloseDocumentAsync(CancellationToken cancellation, bool discardChanges = false) =>
         Dispatch(token =>
         {
