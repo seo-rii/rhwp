@@ -232,7 +232,7 @@ final class ViewerWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSM
         addItem("문서 닫기", #selector(closeDocument(_:)), "w", to: file)
         if (try? owner.performAndWait({ try $0.requireCapability("pageSetup") })) != nil {
             let docMenu = addMenu("문서")
-            addItem("쪽 여백…", #selector(showSectionMargins(_:)), "", to: docMenu)
+            addItem("쪽 설정…", #selector(showSectionPageSetup(_:)), "", to: docMenu)
         }
         let edit = addMenu("편집")
         addItem("실행 취소", #selector(undoEdit(_:)), "z", to: edit)
@@ -322,7 +322,7 @@ final class ViewerWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSM
                 selection.anchor == selection.focus && selection.focus.cellPath.isEmpty
         case #selector(insertDocumentSymbol(_:)):
             return !terminating && !busy && window.attachedSheet == nil && editor?.selection != nil
-        case #selector(showSectionMargins(_:)):
+        case #selector(showSectionPageSetup(_:)):
             return !terminating && !busy && window.attachedSheet == nil && page != nil
         case #selector(undoEdit(_:)): return !busy && editor?.canUndo == true
         case #selector(redoEdit(_:)): return !busy && editor?.canRedo == true

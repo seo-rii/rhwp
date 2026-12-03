@@ -1,11 +1,11 @@
 import Foundation
 
 struct SectionPageSettings: Codable, Equatable {
-    let width, height: UInt32
+    var width, height: UInt32
     var marginLeft, marginRight, marginTop, marginBottom: UInt32
     var marginHeader, marginFooter, marginGutter: UInt32
-    let landscape: Bool
-    let binding: UInt8
+    var landscape: Bool
+    var binding: UInt8
 
     enum Margin: CaseIterable {
         case top, bottom, left, right, header, footer, gutter
@@ -54,6 +54,80 @@ struct SectionPageSettings: Codable, Equatable {
     }
 }
 
+enum SectionPaperPreset: String, CaseIterable {
+    case custom = "사용자 지정", a4 = "A4", a5 = "A5", b5 = "B5 (JIS)", letter = "Letter", legal = "Legal"
+
+    // Hundredths of a millimetre, in the unrotated order used by the Native API.
+    var size: (width: Int, height: Int)? {
+        switch self {
+        case .custom: return nil
+        case .a4: return (21_000, 29_700)
+        case .a5: return (14_800, 21_000)
+        case .b5: return (18_200, 25_700)
+        case .letter: return (21_590, 27_940)
+        case .legal: return (21_590, 35_560)
+        }
+    }
+
+    init(settings: SectionPageSettings) {
+        func hundredths(_ units: UInt32) -> Int { Int((Double(units) * 2540 / 7200).rounded()) }
+        let dimensions = (hundredths(settings.width), hundredths(settings.height))
+        self = Self.allCases.first { $0.size.map { ($0.width, $0.height) == dimensions } ?? false } ?? .custom
+    }
+}
+
+struct SectionPaperDraft {
+    let original: SectionPageSettings
+    var width, height: String
+    private(set) var landscape: Bool
+    var binding: UInt8
+
+    init(_ original: SectionPageSettings) {
+        self.original = original
+        landscape = original.landscape
+        binding = original.binding
+        width = DocumentMeasurement.display(Int(landscape ? original.height : original.width))
+        height = DocumentMeasurement.display(Int(landscape ? original.width : original.height))
+        select(SectionPaperPreset(settings: original))
+    }
+
+    mutating func select(_ preset: SectionPaperPreset) {
+        guard let size = preset.size else { return }
+        width = DocumentMeasurement.display(landscape ? size.height : size.width, unitsPerDisplayUnit: 100)
+        height = DocumentMeasurement.display(landscape ? size.width : size.height, unitsPerDisplayUnit: 100)
+    }
+
+    mutating func orient(landscape newValue: Bool) {
+        guard landscape != newValue else { return }
+        (width, height) = (height, width)
+        landscape = newValue
+    }
+
+    func settings(margins: [SectionPageSettings.Margin: String]) throws -> SectionPageSettings {
+        let nominal = SectionPaperPreset(settings: original).size
+        func dimension(_ input: String, previous: UInt32, nominal: Int?) throws -> UInt32 {
+            let scanner = Scanner(string: input.trimmingCharacters(in: .whitespacesAndNewlines))
+            scanner.locale = Locale.current
+            guard let mm = scanner.scanDouble(), scanner.isAtEnd, (2.54...1016.0).contains(mm) else {
+                throw ViewerError.native("용지의 너비와 높이는 2.54~1016 mm로 입력해 주세요.")
+            }
+            // A standard sheet can differ from the nominal dimensions by one HWP unit.
+            if let nominal, mm == Double(nominal) / 100, (720...288_000).contains(previous) {
+                return previous
+            }
+            return UInt32((mm * 7200 / 25.4).rounded())
+        }
+
+        var updated = original
+        updated.width = try dimension(landscape ? height : width, previous: original.width, nominal: nominal?.width)
+        updated.height = try dimension(landscape ? width : height, previous: original.height, nominal: nominal?.height)
+        updated.landscape = landscape
+        guard binding <= 2 else { throw ViewerError.native("제본 방식을 선택해 주세요.") }
+        updated.binding = binding
+        return try updated.replacingMargins(margins)
+    }
+}
+
 struct SectionPageSetup: Decodable {
     let section: UInt32
     let settings: SectionPageSettings
@@ -75,10 +149,10 @@ extension NativeViewer {
         return setup
     }
 
-    func applySectionMargins(on page: ViewerPage, original: SectionPageSetup, settings: SectionPageSettings) throws -> ViewerEditorState {
+    func applySectionPageSetup(on page: ViewerPage, original: SectionPageSetup, settings: SectionPageSettings) throws -> ViewerEditorState {
         let info = try currentInfo()
         guard document?.matchesEditingContext(page.document) == true else {
-            throw ViewerError.native("문서가 바뀌었습니다. 쪽 여백을 다시 열어 주세요.")
+            throw ViewerError.native("문서가 바뀌었습니다. 쪽 설정을 다시 열어 주세요.")
         }
         guard settings != original.settings else { return try editorState(committedEdit: false) }
         if info["editing"] as? Bool != true {
@@ -93,40 +167,99 @@ extension NativeViewer {
 import AppKit
 
 @MainActor
-private final class SectionMarginsForm: NSObject, NSTextFieldDelegate {
-    private let original: SectionPageSettings
+private final class SectionPageForm: NSObject, NSTextFieldDelegate {
+    private var paper: SectionPaperDraft
     let grid = NSGridView()
     let message = NSTextField(labelWithString: "")
     let apply: NSButton
+    private let preset = NSPopUpButton()
+    private let orientation = NSPopUpButton()
+    private let binding = NSPopUpButton()
+    private let width = NSTextField()
+    private let height = NSTextField()
     private var fields = [SectionPageSettings.Margin: NSTextField]()
     private(set) var settings: SectionPageSettings?
 
     init(original: SectionPageSettings, editable: Bool, apply: NSButton) {
-        self.original = original
+        self.paper = SectionPaperDraft(original)
         self.apply = apply
         super.init()
         grid.columnSpacing = 12
         grid.rowSpacing = 6
-        for margin in SectionPageSettings.Margin.allCases {
-            let title = "\(margin.title) 여백 (mm)"
-            let field = NSTextField(string: DocumentMeasurement.display(Int(original[keyPath: margin.value])))
+        func addMenu(_ menu: NSPopUpButton, _ title: String, choices: [String], selected: Int, action: Selector) {
+            menu.addItems(withTitles: choices)
+            menu.selectItem(at: selected)
+            menu.setAccessibilityLabel(title)
+            menu.target = self
+            menu.action = action
+            menu.isEnabled = editable
+            grid.addRow(with: [NSTextField(labelWithString: title), menu])
+        }
+        func addLength(_ field: NSTextField, _ title: String, value: String) {
+            field.stringValue = value
             field.widthAnchor.constraint(equalToConstant: 110).isActive = true
-            field.setAccessibilityLabel("\(margin.title) 여백 (밀리미터)")
+            field.setAccessibilityLabel("\(title) (밀리미터)")
             field.isEditable = editable
             field.delegate = self
+            grid.addRow(with: [NSTextField(labelWithString: "\(title) (mm)"), field])
+        }
+        let presets = SectionPaperPreset.allCases
+        addMenu(preset, "용지 종류", choices: presets.map(\.rawValue),
+                selected: presets.firstIndex(of: SectionPaperPreset(settings: original)) ?? 0, action: #selector(changePreset))
+        addMenu(orientation, "용지 방향", choices: ["세로", "가로"], selected: original.landscape ? 1 : 0,
+                action: #selector(changeOrientation))
+        addLength(width, "용지 너비", value: paper.width)
+        addLength(height, "용지 높이", value: paper.height)
+        addMenu(binding, "제본 방식", choices: ["한쪽 편집", "맞쪽 편집", "위로 넘기기"], selected: Int(original.binding),
+                action: #selector(changeBinding))
+        for margin in SectionPageSettings.Margin.allCases {
+            let field = NSTextField()
             fields[margin] = field
-            grid.addRow(with: [NSTextField(labelWithString: title), field])
+            addLength(field, "\(margin.title) 여백", value: DocumentMeasurement.display(Int(original[keyPath: margin.value])))
         }
         message.textColor = .secondaryLabelColor
         message.stringValue = editable ? " " : "이 구역에 편집할 본문 위치가 없습니다."
         apply.isEnabled = false
     }
 
+    @objc private func changePreset() {
+        let index = preset.indexOfSelectedItem
+        guard SectionPaperPreset.allCases.indices.contains(index) else { return }
+        paper.select(SectionPaperPreset.allCases[index])
+        showDimensions()
+    }
+
+    @objc private func changeOrientation() {
+        paper.orient(landscape: orientation.indexOfSelectedItem == 1)
+        showDimensions()
+    }
+
+    @objc private func changeBinding() {
+        guard let value = UInt8(exactly: binding.indexOfSelectedItem) else { return }
+        paper.binding = value
+        validate()
+    }
+
+    private func showDimensions() {
+        width.stringValue = paper.width
+        height.stringValue = paper.height
+        validate()
+    }
+
     func controlTextDidChange(_ notification: Notification) {
+        if let field = notification.object as? NSTextField, field === width || field === height {
+            paper.width = width.stringValue
+            paper.height = height.stringValue
+            preset.selectItem(at: 0)
+        }
+        validate()
+    }
+
+    private func validate() {
         do {
-            let updated = try original.replacingMargins(fields.mapValues(\.stringValue))
+            let updated = try paper.settings(margins: fields.mapValues(\.stringValue))
             settings = updated
-            apply.isEnabled = updated != original
+            apply.isEnabled = updated != paper.original
             message.stringValue = " "
         } catch {
             settings = nil
@@ -137,14 +270,14 @@ private final class SectionMarginsForm: NSObject, NSTextFieldDelegate {
 }
 
 extension ViewerWindow {
-    @objc func showSectionMargins(_ sender: Any?) {
+    @objc func showSectionPageSetup(_ sender: Any?) {
         guard window.attachedSheet == nil, settleComposition(), let page else { return }
         do {
             let original = try owner.performAndWait { try $0.sectionPageSetup(on: page) }
             let alert = NSAlert()
-            alert.messageText = "쪽 여백"
+            alert.messageText = "쪽 설정"
             alert.informativeText = "현재 \(page.index + 1)쪽이 속한 \(original.section + 1)구역에 적용합니다."
-            let form = SectionMarginsForm(original: original.settings, editable: editor?.selection != nil || original.startPosition != nil,
+            let form = SectionPageForm(original: original.settings, editable: editor?.selection != nil || original.startPosition != nil,
                                           apply: alert.addButton(withTitle: "적용"))
             alert.addButton(withTitle: "취소")
             let stack = NSStackView(views: [form.grid, form.message])
@@ -156,10 +289,10 @@ extension ViewerWindow {
             alert.beginSheetModal(for: window) { [weak self] response in
                 guard let self, response == .alertFirstButtonReturn, let settings = form.settings else { return }
                 guard let current = self.page, current.index == page.index, current.document.matchesEditingContext(page.document) else {
-                    self.showEditorError(ViewerError.native("현재 쪽이 바뀌었습니다. 쪽 여백을 다시 열어 주세요."))
+                    self.showEditorError(ViewerError.native("현재 쪽이 바뀌었습니다. 쪽 설정을 다시 열어 주세요."))
                     return
                 }
-                self.performEdit(followCaret: false) { try $0.applySectionMargins(on: page, original: original, settings: settings) }
+                self.performEdit(followCaret: false) { try $0.applySectionPageSetup(on: page, original: original, settings: settings) }
             }
         } catch { showEditorError(error) }
     }
