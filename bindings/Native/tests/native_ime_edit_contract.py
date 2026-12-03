@@ -5,6 +5,7 @@ import io
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
+from xml.etree import ElementTree
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from native_worker import NativeWorker
@@ -108,8 +109,9 @@ def check_live_preedit(worker, current):
     assert saved_styles_and_body() == reference
 
 
-def check_structured_input(library, cell):
+def check_structured_input(library, container):
     with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities")["imeParagraphBreaks"]
         current = target(run(worker, {"op": "new", "replace": None})["info"])
 
         def call(op, **fields):
@@ -125,9 +127,21 @@ def check_structured_input(library, cell):
 
         point = {"section": 0, "paragraph": 0, "cellPath": [], "scalarOffset": 0}
         call("beginEdit", selection={"anchor": point, "focus": point})
-        if cell:
+        if container == "cell":
             call("executeCommand", command={"command": "createTable", "rows": 1, "columns": 1})
+        elif container == "text box":
+            call("replace", text="앞뒤")
+            owner = {**point, "scalarOffset": 1}
+            call("setSelection", selection={"anchor": owner, "focus": owner})
+            call("executeCommand", command={"command": "insertShape", "shape": "rectangle",
+                                            "width": 9200, "height": 5600})
+            call("executeCommand", command={"command": "editShapeText",
+                                            "shape": {"section": 0, "paragraph": 1, "control": 0}})
         call("replace", text="가😀나")
+        insertion = {**context(worker, current)["selection"]["focus"], "scalarOffset": 2}
+        call("setSelection", selection={"anchor": insertion, "focus": insertion})
+        call("executeCommand", command={"command": "formatCharacters", "bold": True,
+                                        "textColor": "#9a2255"})
         original = context(worker, current)
         before = current["revision"]
         # Replace a supplementary character, leave the suffix intact, and start
@@ -145,13 +159,15 @@ def check_structured_input(library, cell):
         assert context(worker, current)["selection"] == original["selection"]
         call("redo")
         caret = context(worker, current)["selection"]["focus"]
-        assert (caret["cellPath"][-1]["paragraph"] if cell else caret["paragraph"]) == 3
+        nested = container != "body"
+        assert (caret["cellPath"][-1]["paragraph"] if nested else caret["paragraph"]) == 3
 
         def check_paragraphs(reader, stamp):
-            editing = run(reader, {"op": "info"})["info"]["editing"]
+            info = run(reader, {"op": "info"})["info"]
+            editing = info["editing"]
             for i, text in enumerate(["가한", "탭\t끝", "", "나"]):
                 position = {**caret, "scalarOffset": 0}
-                if cell:
+                if nested:
                     position["cellPath"] = [{**caret["cellPath"][0], "paragraph": i}]
                 else:
                     position["paragraph"] = i
@@ -159,6 +175,15 @@ def check_structured_input(library, cell):
                              "selection": {"anchor": position, "focus": position}})
                 editing = True
                 assert context(reader, stamp)["context"]["text"] == text
+                if i <= 1:
+                    start = 1 if i == 0 else 0
+                    selected = {"anchor": {**position, "scalarOffset": start},
+                                "focus": {**position, "scalarOffset": len(text)}}
+                    formatting = run(reader, {"op": "selectionFormatting", "target": stamp,
+                                              "fontGeneration": info["fontGeneration"],
+                                              "selection": selected})["formatting"]
+                    assert formatting["bold"] == {"kind": "uniform", "value": True}, formatting
+                    assert formatting["textColor"] == {"kind": "uniform", "value": "#9a2255"}, formatting
 
         check_paragraphs(worker, current)
         for file_format in ("hwp", "hwpx"):
@@ -176,7 +201,46 @@ def check_structured_input(library, cell):
                     "range": {"start": 0, "end": 0}, "text": text},
                     "selection": {"anchor": offset, "focus": offset}}}))
             assert not result["ok"] and context(worker, current) == old, result
-        print("atomic structural IME, tab, active preview, undo, redo and HWP/HWPX round trip passed", "cell" if cell else "body")
+        print("atomic structural IME, tab, style, undo, redo and HWP/HWPX round trip passed", container)
+
+
+def check_inline_affinity(library):
+    ns = {"hp": "http://www.hancom.co.kr/hwpml/2011/paragraph"}
+    with NativeWorker(library) as worker:
+        current = None
+        for side in (0, 1):
+            current = target(run(worker, {"op": "new", "replace": current})["info"])
+
+            def edit(op, **fields):
+                outcome = run(worker, {"op": op, "target": current, **fields})["outcome"]
+                current["revision"] = outcome["revision"]
+                return outcome
+
+            point = {"section": 0, "paragraph": 0, "cellPath": [], "scalarOffset": 0}
+            edit("beginEdit", selection={"anchor": point, "focus": point})
+            edit("executeCommand", command={"command": "insertEquation", "script": "x + y"})
+            if side:
+                point["inlineAffinity"] = side
+            edit("setSelection", selection={"anchor": point, "focus": point})
+            original = context(worker, current)
+            assert original["context"]["startInlineAffinity"] == side, original
+            outcome = edit("applyImeEdit", expected=original, edit={
+                "kind": "commit", "replacement": {"range": {"start": 0, "end": 0}, "text": "\n"},
+            })
+            assert outcome["selection"]["focus"]["paragraph"] == 1, outcome
+            assert outcome["selection"]["focus"].get("inlineAffinity", 0) == 0, outcome
+            prepared = run(worker, {"op": "prepareSave", "format": "hwpx", "target": current})
+            with zipfile.ZipFile(io.BytesIO(worker.copy_buffer(prepared))) as archive:
+                section = ElementTree.fromstring(archive.read("Contents/section0.xml"))
+            run(worker, {"op": "cancelSave", "documentId": current["documentId"],
+                         "token": prepared["token"]})
+            paragraphs = section.findall("hp:p", ns)
+            owners = [index for index, para in enumerate(paragraphs)
+                      if para.find(".//hp:equation", ns) is not None]
+            assert owners == [1 - side], (side, owners)
+            edit("undo")
+            assert context(worker, current)["selection"] == original["selection"]
+    print("atomic IME splits before and after an inline equation at the same scalar offset")
 
 
 def main(library):
@@ -223,5 +287,6 @@ if __name__ == "__main__":
     parser.add_argument("--library", required=True)
     library = parser.parse_args().library
     main(library)
-    check_structured_input(library, False)
-    check_structured_input(library, True)
+    for container in ("body", "cell", "text box"):
+        check_structured_input(library, container)
+    check_inline_affinity(library)
