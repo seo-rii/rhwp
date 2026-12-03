@@ -195,7 +195,7 @@ function Wait-WhiteBaseline($recorder,[switch]$pump) {
     } while ($watch.ElapsedMilliseconds -lt 6000)
     throw 'Could not observe a stable white baseline for 350 ms with the correct five screen owners.'
 }
-function Set-InitialPaintForeground([IntPtr]$target) {
+function Set-InitialTabForeground([IntPtr]$target) {
     if ([RhwpPhysicalProbeWindow]::Owner($target) -ne $app.Id) { throw 'Initial editor HWND does not match the launched process.' }
     if ([RhwpAcceptanceInput]::GetForegroundWindow() -eq $target) { return }
     # The worker may start the PowerShell probe behind another window. Receive a real click on
@@ -302,7 +302,7 @@ try {
         $page -and $page.Current.Name -match '^1\s*/\s*1' -and $new -and $new.Current.IsEnabled
     }
     $ownerWindow=[IntPtr]$win.Current.NativeWindowHandle
-    if ($Scenario -eq 'Paint') { Set-InitialPaintForeground $ownerWindow }
+    Set-InitialTabForeground $ownerWindow
     Set-RhwpForeground $app $ownerWindow
     $result.originHwnd=$ownerWindow.ToInt64()
     $result.newTabCommand = [ordered]@{ before = Get-NewTabCommandState $ownerWindow }
