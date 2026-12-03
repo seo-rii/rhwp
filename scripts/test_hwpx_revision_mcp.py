@@ -14,7 +14,7 @@ import unittest
 import zipfile
 from xml.etree import ElementTree as ET
 
-from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory, hwp_records, patch_regular_streams, reply
+from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory, body_review_anchors, hwp_records, patch_regular_streams, reply
 
 HEADER = "Contents/header.xml"
 SECTION = "Contents/section0.xml"
@@ -424,6 +424,42 @@ class Revisions(unittest.TestCase):
                     self.assertEqual(pages, baseline)
                 else:
                     self.assertEqual(sum(a != b for a, b in zip(pages, baseline, strict=True)), 1)
+
+    def test_unique_three_paragraph_context_for_body_edits(self):
+        def frames(words):
+            values = []
+            for text in words:
+                raw = (text + "\r").encode("utf-16-le")
+                values.append((66, 0, struct.pack("<I", len(raw) // 2), b""))
+                if text:  # Empty HWP5 paragraphs have an implicit terminator.
+                    values.append((67, 1, raw, b""))
+            return values
+        window = ["앞", "같은 문구", "뒤"]
+        source = frames(window)
+        self.assertEqual(body_review_anchors(source, source, []), {2: 2})
+        self.assertEqual(body_review_anchors(source, frames(window + window), []), {})
+        self.assertEqual(body_review_anchors(frames(window + window), source, []), {})
+        self.assertEqual(body_review_anchors(source, frames(["다름", *window[1:]]), []), {})
+        blanks = frames(["", "같은 문구", ""])
+        self.assertEqual(body_review_anchors(blanks, blanks, []), {1: 1})
+
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_reject_body_insertion_in_real_hwp5(self):
+        source = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
+        data = source.read_bytes()
+        out = self.root / "body-rejected.hwp"
+        args = {"path": str(source), "id": "5", "decision": "reject", "output": str(out),
+                "expectedSha256": hashlib.sha256(data).hexdigest()}
+        result = reply({"method": "tools/call", "params": {"name": "hwp_decide_revision", "arguments": args}})
+        self.assertEqual(json.loads(result["content"][0]["text"])["remaining"], 228)
+        def body_paragraphs(file):
+            raw = compound_streams(file)["BodyText/Section0"]
+            return [text for tag, level, text in hwp_records(zlib.decompress(raw, -15)) if (tag, level) == (67, 1)]
+        old, new = body_paragraphs(source), body_paragraphs(out)
+        [(before, after)] = [(a, b) for a, b in zip(old, new, strict=True) if a != b]
+        proposal = "(안)".encode("utf-16-le")
+        self.assertEqual(before.count(proposal), 1)
+        self.assertEqual(after, before.replace(proposal, b""))
 
     @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
     def test_hwp5_rejects_checked_final_cell_insert_and_preserves_both_axes(self):
