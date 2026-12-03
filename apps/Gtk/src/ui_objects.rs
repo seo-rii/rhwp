@@ -376,8 +376,9 @@ impl Viewer {
             .modal(true)
             .transient_for(&self.window)
             .build();
-        dialog.add_button("취소", gtk::ResponseType::Cancel);
-        dialog.add_button(confirm, gtk::ResponseType::Accept);
+        // GtkDialog's mnemonic buttons expose the same caption twice over AT-SPI.
+        dialog.add_action_widget(&gtk::Button::with_label("취소"), gtk::ResponseType::Cancel);
+        dialog.add_action_widget(&gtk::Button::with_label(confirm), gtk::ResponseType::Accept);
         dialog.set_default_response(gtk::ResponseType::Accept);
         dialog.content_area().set_spacing(8);
         dialog.content_area().set_margin_start(16);
