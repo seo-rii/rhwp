@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Set, update and clear native printed HWPX watermarks over MCP stdio."""
 
+import hashlib
 import html
 import io
 import json
@@ -8,6 +9,7 @@ import os
 import re
 import secrets
 import struct
+import subprocess
 import tempfile
 import unicodedata
 import zipfile
@@ -15,6 +17,7 @@ import zlib
 from pathlib import Path
 from xml.parsers import expat
 
+from hwp5_projection import edit_binary_projection, recover_paragraph_ids
 from hwpx_revision_mcp import HEAD, PARA, MAX_FILE, MAX_EXPANDED, XmlPart, load_file, schema, serve
 
 HP = PARA[:-1]
@@ -23,14 +26,14 @@ OPF = "http://www.idpf.org/2007/opf/"
 MARK = "rhwp:print-watermark:v1:"
 SCOPE = "This operation supports HWPX with visible, double-sided background master pages."
 FILE = {"type": "string", "minLength": 1}
-SET = schema("hwp_set_watermark", "Set, replace, or clear a printed text or image watermark across all pages of the current HWPX. Preserves other background objects. Use action=set with exactly one of text or image (a PNG/JPEG file). widthMm sets image width; aspect ratio is preserved. Use action=clear to remove.",
+SET = schema("hwp_set_watermark", "Set, replace, or clear a printed text or image watermark across all pages of the current HWPX or losslessly convertible HWP5. Preserves other background objects. Use action=set with exactly one of text or image (a PNG/JPEG file). widthMm sets image width; aspect ratio is preserved. Use action=clear to remove.",
              {"path": FILE, "output": FILE, "action": {"type": "string", "enum": ["set", "clear"]},
               "text": {"type": "string", "minLength": 1, "maxLength": 64},
               "image": FILE, "widthMm": {"type": "integer", "minimum": 10, "maximum": 160},
               "pointSize": {"type": "integer", "minimum": 8, "maximum": 64},
               "color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}},
              ["path", "output", "action"])
-READ = schema("hwp_get_watermark", "Read managed printed HWPX watermark text or image IDs, independent of the body or any hidden tracking marks.",
+READ = schema("hwp_get_watermark", "Read managed printed HWPX or HWP5 watermark text or image IDs, independent of the body or any hidden tracking marks.",
               {"path": FILE}, ["path"])
 
 
@@ -205,7 +208,7 @@ def load_picture(path):
     return data, ext, pixels
 
 
-def process(data, args, read=False):
+def process(data, args, read=False, binary=False):
     if not data.startswith(b'PK'):
         raise ValueError(SCOPE)
     with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -310,6 +313,29 @@ def process(data, args, read=False):
             parsed.append((section, xml, props, refs, area))
         if referenced != set(masters):
             raise ValueError("A master page has no explicit section reference")
+        if binary and set_mark:
+            next_id = max((int(n.attrs['id']) for part in z.namelist() if part.endswith('.xml')
+                           and part.startswith(('Contents/section','Contents/masterpage'))
+                           for n in XmlPart(z.read(part)).elements if n.name == PARA+'p'), default=0) + 1
+            original_box = getbox
+            def getbox(created, previous=None):
+                nonlocal next_id
+                new = XmlPart(original_box(created, previous))
+                paragraphs = [n for n in reversed(new.elements) if n.name == PARA+'p']
+                old = []
+                if previous is not None:
+                    anchor = previous.parent.parent
+                    old = [n.attrs['id'] for n in reversed(xml.elements)
+                           if n.name == PARA+'p' and anchor.start <= n.start < anchor.end]
+                # Preserve the anchor ID when switching between a picture and
+                # a text box; only the latter has a nested text paragraph.
+                ids = old[-len(paragraphs):] if old else []
+                missing = len(paragraphs)-len(ids)
+                ids = [str(i) for i in range(next_id,next_id+missing)] + ids
+                next_id += missing
+                if next_id > 2**32:
+                    raise ValueError("No paragraph identifiers available for the watermark")
+                return new.patch([new.attribute_edit(n,'id',v) for n,v in zip(paragraphs,ids)])
         for key, (item, xml, marks) in masters.items():
             path = item.attrs['href']
             root = xml.elements[0]
@@ -375,12 +401,48 @@ def process(data, args, read=False):
         return buffer.getvalue(), {"changedCount": 1, "sectionCount": len(parsed)}
 
 
+def binary_watermark(data, args, read):
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        runtime = os.environ.get('RHWP_BIN','rhwp')
+        if read:
+            source, projection = work/'source.hwp', work/'source.hwpx'
+            source.write_bytes(data)
+            subprocess.run([runtime,'export-hwpx',source,projection],check=True,timeout=40,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            return process(load_file(projection),args,True)
+        def signature(source, path):
+            marks = process(source,{},True)[1]
+            with tempfile.TemporaryDirectory(dir=work) as output:
+                subprocess.run([runtime,'export-svg',path,'-o',output],check=True,timeout=60,
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                pages = sorted(Path(output).glob('*.svg'))
+                if not pages or sum(p.stat().st_size for p in pages) > MAX_EXPANDED:
+                    raise ValueError("The printed pages could not be verified within the document limit")
+                return marks, [hashlib.sha256(p.read_bytes()).digest() for p in pages]
+        def edit(source):
+            result, report = process(source,args,binary=True)
+            candidate = work/'edited.hwpx'
+            candidate.write_bytes(result)
+            if report['changedCount'] and signature(source,work/'source.hwpx') == signature(result,candidate):
+                report['changedCount'] = 0
+            return candidate,report
+        def recover_ids(source, original, baseline):
+            if not process(source,{},True)[1]['watermarks']:
+                return None
+            with zipfile.ZipFile(io.BytesIO(source)) as archive:
+                sections = sum(bool(re.fullmatch(r'Contents/section\d+\.xml',item)) for item in archive.namelist())
+            return recover_paragraph_ids(source,original,baseline,sections)
+        output, report = edit_binary_projection(data,work,edit,signature,recover_ids)
+        return load_file(output),report
+
+
 def reply(request):
     params = request.get('params', {})
     if request['method'] == 'initialize':
         from hwpx_revision_mcp import reply as shared_reply
         info = shared_reply(request)
-        info['serverInfo'] = {'name': 'rhwp-watermark', 'version': '1.0.0'}
+        info['serverInfo'] = {'name': 'rhwp-watermark', 'version': '1.1.0'}
         return info
     if request['method'] == 'tools/list': return {'tools': [READ, SET]}
     if request['method'] == 'ping': return {}
@@ -391,11 +453,15 @@ def reply(request):
         if not isinstance(args, dict) or not set(tool['required']) <= args.keys() <= tool['properties'].keys():
             raise ValueError("Invalid watermark arguments")
         src = Path(args['path'])
-        data, result = process(load_file(src), args, name == READ['name'])
+        source = load_file(src)
+        binary = source.startswith(bytes.fromhex('d0cf11e0a1b11ae1'))
+        operation = binary_watermark if binary else process
+        data, result = operation(source, args, name == READ['name'])
         if data is not None:
             output = Path(args['output'])
-            if output.resolve() == src.resolve() or output.exists() or output.suffix.lower() != '.hwpx':
-                raise ValueError("Specify a new .hwpx output path")
+            suffix = '.hwp' if binary else '.hwpx'
+            if output.resolve() == src.resolve() or output.exists() or output.suffix.lower() != suffix:
+                raise ValueError("Specify a new " + suffix + " output path")
             # Publish only a complete ZIP, without replacing an existing destination.
             with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
                 temporary = tmp.name
@@ -403,9 +469,9 @@ def reply(request):
                 Path(temporary).write_bytes(data)
                 os.link(temporary, output)
             finally: os.unlink(temporary)
-            result.update(output=str(output), outputFormat='hwpx')
+            result.update(output=str(output), outputFormat='hwp5' if binary else 'hwpx')
         return {'content': [{'type':'text','text':json.dumps(result,ensure_ascii=False)}], 'structuredContent': result}
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError, expat.ExpatError, zipfile.BadZipFile, zlib.error) as err:
+    except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError, RuntimeError, expat.ExpatError, zipfile.BadZipFile, zlib.error) as err:
         return {'isError': True, 'content': [{'type':'text','text':str(err)}]}
 
 
