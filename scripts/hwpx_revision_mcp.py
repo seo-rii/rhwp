@@ -581,7 +581,7 @@ def reply(request):
         return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
 
 
-def serve():
+def serve(handler=reply):
     for line in sys.stdin:
         request = {}
         try:
@@ -590,7 +590,7 @@ def serve():
                 raise ValueError("Expected JSON-RPC object")
             if "id" not in request:
                 continue
-            response = {"result": reply(request)}
+            response = {"result": handler(request)}
         except (ValueError, LookupError, TypeError, AttributeError) as e:
             response = {"error": {"code": -32601 if isinstance(e, LookupError) else -32600, "message": str(e)}}
         identifier = request.get("id") if isinstance(request, dict) else None
