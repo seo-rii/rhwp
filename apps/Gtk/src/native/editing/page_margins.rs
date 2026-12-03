@@ -58,12 +58,17 @@ struct SectionSetup {
 
 #[derive(Clone)]
 pub struct PageMarginContext {
-    pub source: Page,
+    source: Page,
+    pub index: u32,
     setup: SectionSetup,
     pub editable: bool,
 }
 
 impl PageMarginContext {
+    pub fn matches(&self, page: Page, visible_index: u32) -> bool {
+        page.same_document_revision(self.source) && visible_index == self.index
+    }
+
     pub fn section(&self) -> u32 {
         self.setup.section
     }
@@ -78,9 +83,14 @@ impl PageMarginContext {
 }
 
 impl Worker {
-    pub fn page_margins(&mut self, page: Page, stop: &AtomicBool) -> Result<PageMarginContext> {
+    pub fn page_margins(
+        &mut self,
+        page: Page,
+        index: u32,
+        stop: &AtomicBool,
+    ) -> Result<PageMarginContext> {
         let info = self.feature_document(page, stop)?;
-        let mut reply = self.current(json!({"op":"pageSetup", "page":page.index}), stop)?;
+        let mut reply = self.current(json!({"op":"pageSetup", "page":index}), stop)?;
         check_target(&reply, "pageSetup", info.document.target)?;
         let setup: SectionSetup = serde_json::from_value(reply["pageSetup"].take())?;
         ensure!(
@@ -91,6 +101,7 @@ impl Worker {
         );
         Ok(PageMarginContext {
             source: page,
+            index,
             editable: info.selection.is_some() || setup.start_position.is_some(),
             setup,
         })
@@ -104,7 +115,7 @@ impl Worker {
         stop: &AtomicBool,
     ) -> Result<EditReceipt> {
         ensure!(
-            page.same_content(context.source),
+            page.same_document_revision(context.source),
             "현재 쪽이 바뀌었습니다. 여백을 다시 열어 주세요."
         );
         let info = self.feature_document(page, stop)?;
@@ -126,7 +137,7 @@ impl Worker {
             )?;
             self.preferred_x = None;
         }
-        self.editor_receipt(page.index, false, stop)
+        self.editor_receipt(context.index, false, stop)
     }
 }
 

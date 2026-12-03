@@ -33,7 +33,7 @@ pub enum Feature {
     FontSize(i32),
     Alignment(ParagraphAlignment),
     InspectStyle,
-    InspectPageMargins,
+    InspectPageMargins(u32),
     SetPageMargins(crate::native::PageMarginContext, crate::native::PageMargins),
     Object(crate::ui_objects::ObjectFeature),
     Print {
@@ -167,8 +167,8 @@ pub fn execute(
                 "{weight}, {size}, {alignment}"
             )))
         }
-        Feature::InspectPageMargins => worker
-            .page_margins(page, stop)
+        Feature::InspectPageMargins(index) => worker
+            .page_margins(page, index, stop)
             .map(FeatureReply::PageMargins),
         Feature::SetPageMargins(context, margins) => worker
             .set_page_margins(page, &context, margins, stop)
@@ -245,7 +245,8 @@ impl FindPanel {
 impl Viewer {
     pub(super) fn attach_features(self: &Rc<Self>, app: &gtk::Application, menu: &gio::Menu) {
         self.action(app, "page-margins", &[], |ui| {
-            ui.queue_feature(Feature::InspectPageMargins)
+            let index = ui.state.borrow().requested_page;
+            ui.queue_feature(Feature::InspectPageMargins(index))
         });
         let page_menu = gio::Menu::new();
         page_menu.append(Some("쪽 여백…"), Some("win.page-margins"));

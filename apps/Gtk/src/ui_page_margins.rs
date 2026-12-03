@@ -6,13 +6,15 @@ use gtk::prelude::*;
 use std::rc::Rc;
 
 impl Viewer {
-    pub(super) fn show_page_margins(self: &Rc<Self>, context: PageMarginContext) {
-        if !self
-            .state
-            .borrow()
+    fn shows_margin_section(&self, context: &PageMarginContext) -> bool {
+        let state = self.state.borrow();
+        state
             .page
-            .is_some_and(|p| p.same_content(context.source))
-        {
+            .is_some_and(|page| context.matches(page, state.requested_page))
+    }
+
+    pub(super) fn show_page_margins(self: &Rc<Self>, context: PageMarginContext) {
+        if !self.shows_margin_section(&context) {
             return;
         }
         let editable = context.editable;
@@ -72,7 +74,11 @@ impl Viewer {
                         return;
                     }
                     if let Some(ui) = weak.upgrade() {
-                        ui.queue_feature(Feature::SetPageMargins(context.clone(), margins));
+                        if ui.shows_margin_section(&context) {
+                            ui.queue_feature(Feature::SetPageMargins(context.clone(), margins));
+                        } else {
+                            ui.show_status("현재 쪽이 바뀌었습니다. 여백을 다시 열어 주세요.");
+                        }
                     }
                 }
             }
