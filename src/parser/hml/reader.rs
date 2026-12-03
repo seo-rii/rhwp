@@ -469,6 +469,15 @@ impl<'a> ReadState<'a> {
             "PARALIST" => self.capture_paralist(element),
             "SIZE" => self.capture_object_size(element),
             "POSITION" => self.capture_object_position(element),
+            "OUTSIDEMARGIN"
+                if matches!(self.stack.as_slice(), [.., owner, shape, _]
+                    if owner == "TABLE" && shape == "SHAPEOBJECT") =>
+            {
+                if let Some(table) = self.tables.last_mut() {
+                    table.common.margin = parse_padding(element)?;
+                }
+                Ok(())
+            }
             "INSIDEMARGIN" => self.capture_table_padding(element),
             "CELLMARGIN" => self.capture_cell_padding(element),
             "BINDATA" => {

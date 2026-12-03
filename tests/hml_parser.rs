@@ -772,6 +772,40 @@ fn maps_real_hwpml_291_formatting_table_fixture_without_losing_inline_order() {
 }
 
 #[test]
+fn preserves_table_shape_outside_margins_through_hwpx_export() {
+    let fixture = std::fs::read_to_string("samples/hml/formatting_table.hml").unwrap();
+    let original = r#"<OUTSIDEMARGIN Bottom="283" Left="283" Right="283" Top="283"/>"#;
+    assert_eq!(fixture.matches(original).count(), 1);
+    for (replacement, expected) in [
+        (original, [283, 283, 283, 283]),
+        (
+            r#"<OUTSIDEMARGIN Left="0" Right="1000" Top="283" Bottom="7"/>"#,
+            [0, 1000, 283, 7],
+        ),
+        ("", [0, 0, 0, 0]),
+    ] {
+        let xml = fixture.replace(original, replacement).replace(
+            "<CHAR>table</CHAR>",
+            r#"<EQUATION><SHAPEOBJECT><OUTSIDEMARGIN Left="99"/></SHAPEOBJECT><SCRIPT>x</SCRIPT></EQUATION><CHAR>table</CHAR>"#,
+        );
+        let document = parse_hml(xml.as_bytes()).unwrap().document;
+        let hwpx = rhwp::serializer::hwpx::serialize_hwpx(&document).unwrap();
+        for reopened in [&document, &parse_document(&hwpx).unwrap()] {
+            let Control::Table(table) = &reopened.sections[0].paragraphs[1].controls[0] else {
+                panic!("expected the fixture table");
+            };
+            let margin = &table.common.margin;
+            assert_eq!(
+                [margin.left, margin.right, margin.top, margin.bottom],
+                expected
+            );
+            assert_eq!(table.padding.left, 510);
+            assert_eq!(table.cells[0].padding.bottom, 141);
+        }
+    }
+}
+
+#[test]
 fn maps_real_border_fill_edges_into_shared_ir() {
     let aligns = std::fs::read("samples/hml/aligns.hml").expect("real HML fixture should exist");
     let aligns = parse_hml(&aligns).expect("alignment fixture should parse");
