@@ -146,6 +146,48 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires RHWP_NATIVE_LIBRARY with Native Skia"]
+    fn visible_section_is_edited_before_its_page_size_reply_arrives() -> Result<()> {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../samples/semanticist21-20261124-rework/two-sections-2020.hwp");
+        let stop = AtomicBool::new(false);
+        let mut worker = Worker::create()?;
+        let first = worker.open(&fixture, &stop)?;
+        let last_index = first.count() - 1;
+        let first_section = worker.page_margins(first, first.index, &stop)?;
+        let visible = worker.page_margins(first, last_index, &stop)?;
+        assert_ne!(visible.section(), first_section.section());
+        assert!(visible.matches(first, last_index));
+        assert!(!visible.matches(first, first.index));
+        let mut margins = visible.margins();
+        margins.margin_bottom += 300;
+        let changed = worker
+            .set_page_margins(first, &visible, margins, &stop)?
+            .page;
+        assert_eq!(changed.index, last_index);
+        assert_eq!(
+            worker
+                .page_margins(changed, first.index, &stop)?
+                .margins()
+                .margin_bottom,
+            first_section.margins().margin_bottom
+        );
+        assert_eq!(
+            worker
+                .page_margins(changed, last_index, &stop)?
+                .margins()
+                .margin_bottom,
+            margins.margin_bottom
+        );
+        assert!(
+            worker
+                .set_page_margins(changed, &visible, margins, &stop)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn landscape_margins_preserve_other_native_fields_and_leave_space_for_text() {
         let original = json!({"width":9000,"height":12000,"landscape":true,"binding":2,
             "marginLeft":1000,"marginRight":250,"marginGutter":10,"marginTop":500,
