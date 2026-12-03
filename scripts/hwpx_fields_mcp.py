@@ -29,12 +29,14 @@ BINARY_SEQUENCE = re.compile(r"RHWP_SEQ2_([0-9a-f]{64})_[0-9a-f]{24}")
 SEQUENCE_BOOKMARK = re.compile(r"RHWP_SEQ_[0-9a-f]{24}")
 TOOL = schema(
     "hwp_document_fields",
-    "Insert or refresh HWPX or losslessly convertible HWP5 DATE, bookmark CROSSREF and named sequences. A sequence wraps an Arabic number in a regular block bookmark. Set kind=sequence and sequenceName when inserting. Refresh after reordering body paragraphs; each name counts independently in document order. Dates use the Korean long date format. Bookmark text needs a block bookmark; page references also accept point bookmarks.",
+    "Insert or refresh HWPX or losslessly convertible HWP5 DATE, bookmark CROSSREF and named sequences. A sequence wraps an Arabic number in a regular block bookmark. Set kind=sequence and sequenceName when inserting. Refresh after reordering body paragraphs; each name counts independently in document order. For an index, insert kind=index with term and optional subterm on a body paragraph, then use action=generateIndex to append a printable alphabetical index of the marked terms. Dates use the Korean long date format. Bookmark text needs a block bookmark; page references also accept point bookmarks.",
     {
         "path": FILE,
         "output": FILE,
-        "action": {"type": "string", "enum": ["insert", "refresh"]},
-        "kind": {"type": "string", "enum": ["date", "ref", "sequence"]},
+        "action": {"type": "string", "enum": ["insert", "refresh", "generateIndex"]},
+        "kind": {"type": "string", "enum": ["date", "ref", "sequence", "index"]},
+        "term": {"type": "string", "minLength": 1, "maxLength": 128},
+        "subterm": {"type": "string", "minLength": 1, "maxLength": 128},
         "sequenceName": {"type": "string", "minLength": 1, "maxLength": 64,
                          "description": "Case-sensitive name. Required on sequence insertion; optionally select one series on sequence refresh."},
         "bookmark": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -299,12 +301,28 @@ def insert(package, args, binary=False):
         bookmark = prefix + secrets.token_hex(12)
         while bookmark in package.bookmark_names:
             bookmark = prefix + secrets.token_hex(12)
+    elif kind == "index":
+        for key in ("term", "subterm"):
+            if key == "subterm" and key not in args:
+                continue
+            value = args.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value) > 128 or not all(c.isprintable() for c in value):
+                raise ValueError("Choose a printable index term of 1–128 characters.")
+        if set(args) & {"bookmark", "display", "sequenceName", "asOf"}:
+            raise ValueError("Index marks only take a term and optional subterm.")
     elif kind != "date" or "bookmark" in args or "display" in args:
         raise ValueError("Choose date, ref or sequence and its corresponding options.")
     identifier = secrets.randbelow(2**31 - 1) + 1
     while str(identifier) in package.ids:
         identifier = secrets.randbelow(2**31 - 1) + 1
-    field = wrap_field(kind, identifier, bookmark, display, series)
+    if kind == "index":
+        primary = html.escape(args["term"].strip())
+        secondary = html.escape(args.get("subterm", "").strip())
+        sub = f"<hp:secondKey>{secondary}</hp:secondKey>" if secondary else ""
+        field = (f'<hp:ctrl xmlns:hp="{HP}"><hp:indexmark><hp:firstKey>{primary}</hp:firstKey>'
+                 f'{sub}</hp:indexmark></hp:ctrl>').encode()
+    else:
+        field = wrap_field(kind, identifier, bookmark, display, series)
     runs = [n for n in paragraph.children if n.name == PARA + "run"]
     offset = args.get("offset")
     if offset is None:
@@ -482,7 +500,67 @@ def refresh(package, args, path, work, identifier, day):
     return package.write(patches), changed, skipped, len(targets)
 
 
+def index_marks(package):
+    marks = []
+    for section, (_, xml, paragraphs) in enumerate(package.sections):
+        for paragraph, element in enumerate(paragraphs):
+            for run in element.children:
+                if run.name != PARA + "run":
+                    continue
+                for ctrl in run.children:
+                    if ctrl.name != PARA + "ctrl":
+                        continue
+                    for mark in ctrl.children:
+                        if mark.name != PARA + "indexmark":
+                            continue
+                        keys = {n.name: text_content(xml, n) for n in mark.children}
+                        term = keys.get(PARA + "firstKey")
+                        if term:
+                            marks.append((section, paragraph, term, keys.get(PARA + "secondKey", "")))
+    return marks
+
+
+def document_index(data, args, work, binary):
+    package = Package(data)
+    marks = index_marks(package)
+    candidate = work / "index.hwpx"
+    if args["action"] == "insert":
+        updated, _ = insert(package, args, binary)
+        actual = index_marks(Package(updated))
+        expected = (args.get("section", 0), args.get("paragraph", 0), args["term"].strip(), args.get("subterm", "").strip())
+        if Counter(actual) != Counter([*marks, expected]):
+            raise ValueError("The new index mark could not be verified.")
+    elif args["action"] == "generateIndex" and not set(args) & {"term", "subterm", "offset", "section", "paragraph", "bookmark", "display", "sequenceName", "asOf"}:
+        if not marks:
+            raise ValueError("Mark a body paragraph before generating the index.")
+        candidate.write_bytes(data)
+        pages = page_numbers(candidate, {(s, p) for s, p, _, _ in marks}, work)
+        groups = {}
+        for s, p, term, subterm in marks:
+            groups.setdefault((term, subterm), set()).add(int(pages[(s, p)]))
+        rows = ["찾아보기"]
+        for (term, subterm), numbers in sorted(groups.items()):
+            label = term + (" — " + subterm if subterm else "")
+            rows.append(label + "  " + ", ".join(str(n) for n in sorted(numbers)))
+        section = len(package.sections) - 1
+        _, xml, paragraphs = package.sections[section]
+        if not paragraphs:
+            raise ValueError("The last section has no body paragraph.")
+        at = paragraphs[-1].end
+        fragment = "".join(f'<hp:p xmlns:hp="{HP}" id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="{int(i == 0)}" columnBreak="0" merged="0">'
+                           f'<hp:run charPrIDRef="0"><hp:t>{html.escape(row)}</hp:t></hp:run></hp:p>' for i, row in enumerate(rows))
+        updated = package.write({section: [(at, at, fragment.encode())]})
+    else:
+        raise ValueError("Choose insert or generateIndex for index marks.")
+    candidate.write_bytes(updated)
+    return candidate, {"changedCount": 1, "indexMarkCount": len(index_marks(Package(updated)))}
+
+
 def edit(data, args, work, binary=False):
+    if args.get("kind") == "index":
+        return document_index(data, args, work, binary)
+    if set(args) & {"term", "subterm"}:
+        raise ValueError("Terms require kind=index.")
     try:
         value = args.get("asOf")
         if value is not None and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
@@ -563,6 +641,8 @@ def edit_hwp(data, args, work):
     output = work / "edited.hwp"
     convert("convert", candidate, output)
     reopened = convert("export-hwpx", output, work / "reopened.hwpx")
+    if index_marks(Package(load_file(candidate))) != index_marks(Package(reopened)):
+        raise ValueError("Native index marks changed during HWP5 save")
     if field_projection(load_file(candidate)) != field_projection(reopened):
         raise ValueError("The native field commands, anchors or displayed values changed during HWP5 save")
     return output, report
@@ -574,7 +654,7 @@ def reply(request):
         from hwpx_revision_mcp import reply as shared
 
         result = shared(request)
-        result["serverInfo"] = {"name": "rhwp-fields", "version": "1.2.0"}
+        result["serverInfo"] = {"name": "rhwp-fields", "version": "1.3.0"}
         return result
     if method == "tools/list":
         return {"tools": [TOOL]}
