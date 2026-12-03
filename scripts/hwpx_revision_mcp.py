@@ -790,8 +790,66 @@ def patch_regular_streams(source, changes):
     return bytes(result)
 
 
-def resolve_cell_text(view, body, paragraphs, view_edits, records, target, decision):
-    """Verify both stored coordinate axes before editing one or both cell texts."""
+def body_review_anchors(view, body, metadata):
+    """Match the complete text of three adjacent top-level paragraphs on both axes."""
+    def windows(frames, project):
+        paragraphs = []
+        for index, (tag, level, raw, _) in enumerate(frames):
+            if tag == 66 and level == 0:
+                paragraphs.append([index, None, [], True])
+            elif level == 1 and paragraphs:
+                item = paragraphs[-1]
+                if tag == 67:
+                    if item[1] is not None:
+                        item[3] = False
+                    item[1] = raw
+                elif tag == 70 and project:
+                    if len(raw) % 12:
+                        item[3] = False
+                        continue
+                    for left, right, key in struct.iter_unpack("<III", raw):
+                        ident, kind = key & 0xffffff, key >> 24
+                        if kind not in (16, 17):
+                            continue
+                        if not 1 <= ident <= len(metadata):
+                            item[3] = False
+                            continue
+                        change = metadata[ident - 1]
+                        if len(change) != 26 or int.from_bytes(change[:4], "little") != kind or change[22:] not in (bytes(4), b"\1\0\0\0"):
+                            item[3] = False
+                        elif change[22]:
+                            item[2].append((left * 2, right * 2))
+        texts = []
+        for index, raw, hidden, valid in paragraphs:
+            header = frames[index][2]
+            if raw is None and len(header) >= 4 and int.from_bytes(header[:4], "little") & 0x7fffffff == 1:
+                raw = b"\r\0"  # implicit terminator of an actual empty paragraph
+            if not valid or not raw or len(raw) > 128 * 1024 or len(raw) % 2:
+                texts.append(None)
+                continue
+            parts, start = [], 0
+            for left, right in sorted(hidden):
+                if not 0 <= left < right <= len(raw):
+                    valid = False
+                    break
+                if left > start:
+                    parts.append(raw[start:left])
+                start = max(start, right)
+            parts.append(raw[start:])
+            text = b"".join(parts)
+            texts.append(text if valid and text.endswith(b"\r\0") else None)
+        unique = {}
+        for i in range(1, len(texts) - 1):
+            window = tuple(texts[i - 1:i + 2])
+            if None not in window and len(window[1]) > 2:
+                unique[window] = paragraphs[i][0] if window not in unique else None
+        return unique
+    source, final = windows(view, True), windows(body, False)
+    return {vp: final[window] for window, vp in source.items() if vp is not None and final.get(window) is not None}
+
+
+def resolve_plain_text(view, body, paragraphs, view_edits, records, target, decision, body_anchors):
+    """Verify both stored paragraph coordinate axes before editing their texts."""
     kind = int.from_bytes(records[target - 1][:4], "little")
     drop_text = (kind, decision) in ((16, "reject"), (17, "accept"))
     def cell_headers(frames):
@@ -806,28 +864,28 @@ def resolve_cell_text(view, body, paragraphs, view_edits, records, target, decis
                 cells[raw] = i + 1 if raw not in cells else None
         return cells
 
-    def text_records(frames, start):
-        if start is None or start >= len(frames) or frames[start][:2] != (66, 2):
-            raise ValueError("This decision requires an unambiguous one-paragraph table cell")
+    def text_records(frames, start, level):
+        if start is None or start >= len(frames) or frames[start][:2] != (66, level):
+            raise ValueError("This decision requires an unambiguous plain paragraph")
         header = frames[start][2]
         if len(header) != 24 or int.from_bytes(header[4:8], "little") or header[12:14] != b"\1\0":
-            raise ValueError("The target has complex cell controls or multiple character runs")
+            raise ValueError("The target has complex paragraph controls or multiple character runs")
         children = {}
         for i in range(start + 1, len(frames)):
-            tag, level, raw, _ = frames[i]
-            if level <= 2:
+            tag, depth, raw, _ = frames[i]
+            if depth <= level:
                 break
-            if level != 3 or tag not in (67, 68, 69, 70) or tag in children:
-                raise ValueError("Unsupported nested HWP5 cell records")
+            if depth != level + 1 or tag not in (67, 68, 69, 70) or tag in children:
+                raise ValueError("Unsupported nested HWP5 paragraph records")
             children[tag] = (i, raw)
         if 67 not in children or 68 not in children:
-            raise ValueError("This decision requires a plain HWP5 cell paragraph")
+            raise ValueError("This decision requires a plain HWP5 paragraph")
         text = children[67][1]
         value = text.decode("utf-16-le")
         if (not value.endswith("\r") or any(ord(c) < 32 for c in value[:-1]) or
                 int.from_bytes(header[:4], "little") & 0x7fffffff != len(text) // 2 or
                 len(text) > 128 * 1024 or len(children[68][1]) != 8 or children[68][1][:4] != bytes(4)):
-            raise ValueError("Unsupported text, size or character offsets in target cell")
+            raise ValueError("Unsupported text, size or character offsets in the target paragraph")
         line = children.get(69, (None, b""))[1]
         if (int.from_bytes(header[16:18], "little") != bool(line) or
                 line and (len(line) != 36 or line[:4] != bytes(4))):
@@ -842,14 +900,20 @@ def resolve_cell_text(view, body, paragraphs, view_edits, records, target, decis
     for vp, paragraph in paragraphs.items():
         if not paragraph["removed"]:
             continue
-        cell = view[vp - 1][2]
-        if view_cells.get(cell) != vp or body_cells.get(cell) is None:
-            raise ValueError("Cannot locate the same unique table cell in ViewText and BodyText")
-        bp = body_cells[cell]
-        source, final = text_records(view, vp), text_records(body, bp)
+        level = view[vp][1]
+        if level == 0:
+            bp = body_anchors().get(vp)
+            if bp is None:
+                raise ValueError("The body paragraph lacks a unique matching three-paragraph context")
+        else:
+            cell = view[vp - 1][2]
+            if level != 2 or view_cells.get(cell) != vp or body_cells.get(cell) is None:
+                raise ValueError("Cannot locate the same unique table cell in ViewText and BodyText")
+            bp = body_cells[cell]
+        source, final = text_records(view, vp, level), text_records(body, bp, level)
         if (70 not in source or 70 in final or source[68][1] != final[68][1] or
                 view[vp][2][8:12] != body[bp][2][8:12] or body[bp][2][14:16] != bytes(2)):
-            raise ValueError("The source and final cells have different formatting or tracking")
+            raise ValueError("The source and final paragraphs have different formatting or tracking")
         raw = source[67][1]
         units = len(raw) // 2
         hidden, selected = bytearray(units), bytearray(units)
@@ -857,7 +921,7 @@ def resolve_cell_text(view, body, paragraphs, view_edits, records, target, decis
             kind, tc = key >> 24, key & 0xffffff
             if not (0 <= left < right <= units and kind in (16, 17, 18, 19) and 1 <= tc <= len(records)
                     and int.from_bytes(records[tc - 1][:4], "little") == kind):
-                raise ValueError("Unsupported independent tracking range in target cell")
+                raise ValueError("Unsupported independent tracking range in the target paragraph")
             if kind in (16, 17):
                 state = int.from_bytes(records[tc - 1][22:26], "little")
                 if state not in (0, 1) or right == units:
@@ -899,7 +963,7 @@ def resolve_cell_text(view, body, paragraphs, view_edits, records, target, decis
     return body_edits
 
 
-def binary_decision(data, flags, source_stream, decode, frames, raw_records, section_count, tc, decision):
+def binary_decision(data, flags, source_stream, decode, frames, raw_records, section_count, tc, decision, body_anchors):
     if section_count != 1 or flags & ~(1 | 0x4000):
         raise ValueError("Only a single unrestricted binary section supports this decision")
     if len(raw_records) < 2:
@@ -1028,7 +1092,7 @@ def binary_decision(data, flags, source_stream, decode, frames, raw_records, sec
             replacements[i] = raw[:14] + struct.pack("<H", len(p["ranges"]) - p["removed"]) + raw[16:]
     new = {"DocInfo": doc_info}
     if decision == "reject" or kind == 17:
-        body_edits = resolve_cell_text(view, body, paragraphs, replacements, raw_records, tc, decision)
+        body_edits = resolve_plain_text(view, body, paragraphs, replacements, raw_records, tc, decision, body_anchors)
         projected = assemble(body, body_edits)
         if projected != decode(before["BodyText/Section0"]):
             new["BodyText/Section0"] = projected
@@ -1131,7 +1195,7 @@ def binary_inventory(data, offset, decision_output=None, decision=None, include_
             items[index] = {"id": str(index), "kind": kinds.get(kind, "Unknown"), "author": authors[author] if author < len(authors) else "",
                             "date": f"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}", "hidden": int.from_bytes(raw[-4:], "little") == 1,
                             "spanCount": 0, "locations": [], "preview": "", "canAccept": False, "canReject": False,
-                            "acceptReason": "This text change needs verifiable HWP5 source and final projections", "rejectReason": "Only verified text changes in matching plain table cells can be rejected"}
+                            "acceptReason": "This text change needs verifiable HWP5 source and final projections", "rejectReason": "This decision needs matching plain body paragraphs or table cells"}
         for section in range(section_count):
             part = f"ViewText/Section{section}"
             try:
@@ -1174,6 +1238,11 @@ def binary_inventory(data, offset, decision_output=None, decision=None, include_
                                         chars.extend(b" \0")
                                     i += 8 if (1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23) else 1
                                 item["preview"] = chars.decode("utf-16-le", "replace")[:150]
+        @lru_cache(maxsize=1)
+        def body_anchors():
+            return body_review_anchors(frames(decode(stream("ViewText/Section0"))),
+                                       frames(decode(stream("BodyText/Section0"))), records)
+
         for tc, item in items.items():
             if (not include_capabilities or (item["kind"], item["hidden"]) not in (("Insert", False), ("Delete", True), ("CharShape", False), ("ParaShape", False))
                     or (decision and tc != offset + 1)):
@@ -1185,7 +1254,7 @@ def binary_inventory(data, offset, decision_output=None, decision=None, include_
                     item[reason] = "Restoring the prior HWP5 character or paragraph style is unsupported"
                     continue
                 try:
-                    candidate = binary_decision(data, flags, stream, decode, frames, records, section_count, tc, which)
+                    candidate = binary_decision(data, flags, stream, decode, frames, records, section_count, tc, which, body_anchors)
                     item[capability] = True
                     del item[reason]
                     if decision_output is not None:
