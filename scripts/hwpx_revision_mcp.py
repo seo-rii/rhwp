@@ -583,8 +583,14 @@ class Review:
     def preserve_edits(self, before, after, expected, output):
         if self.sha != expected or not self.records:
             raise ValueError("Expected the original pending revision source")
+        edits, changes = self.projected_text_changes(before,after)
+        result, reviewed = self.rebuild(edits,set(self.records))
+        publish(result,output,'.hwpx')
+        return {"written":True,"sourceSha256":self.sha,"sha256":reviewed.sha,"remaining":len(reviewed.records),"count":len(changes)}
+
+    def projected_text_changes(self, before, after):
         edits = {}
-        count = 0
+        changes = []
         with zipfile.ZipFile(io.BytesIO(self.data)) as source, zipfile.ZipFile(io.BytesIO(before)) as previous, zipfile.ZipFile(io.BytesIO(after)) as edited:
             for archive in (previous,edited):
                 parts = archive.infolist()
@@ -632,8 +638,21 @@ class Review:
                         key = (kind,n.attrs.get('Id'),n.attrs.get('TcId'))
                         if side=='Begin': opened.add(key)
                         else: opened.discard(key)
+                def skeleton(xml,p,text=None):
+                    # Studio repaginates subsequent paragraphs after typing. Only
+                    # native line-segment cache entries may differ in those rows.
+                    pieces=[(text.body,text.close)] if text is not None else []
+                    pieces.extend((n.start,n.end) for n in p.children if n.name==PARA+'linesegarray'
+                                  and all(c.name==PARA+'lineseg' and not c.children for c in n.children))
+                    data=xml.data[p.start:p.end]
+                    for start,end in sorted(pieces,reverse=True):
+                        data=data[:start-p.start]+data[end-p.start:]
+                    return data
                 for index,(a,b) in enumerate(zip(old_paras,new_paras)):
                     if old[a.start:a.end]==new[b.start:b.end]:
+                        continue
+                    if skeleton(old_xml,a)==skeleton(new_xml,b):
+                        replacements.append((a.start,a.end,new[b.start:b.end]))
                         continue
                     actual = source_values[index]
                     prev, curr = plain(old_xml,a), plain(new_xml,b)
@@ -649,26 +668,17 @@ class Review:
                         raise ValueError("A pending control or paragraph boundary spans the edited paragraph")
                     source_edits.append((actual[0].body,actual[0].close,html.escape(curr[1],quote=False).encode()))
                     # Only permit changed text and its derived line segments in the projection.
-                    def skeleton(xml,p,t):
-                        pieces=[(t.body,t.close,b'')]
-                        pieces.extend((n.start,n.end,b'') for n in p.children if n.name==PARA+'linesegarray')
-                        data=xml.data[p.start:p.end]
-                        for start,end,value in sorted(pieces,reverse=True):
-                            data=data[:start-p.start]+value+data[end-p.start:]
-                        return data
                     if skeleton(old_xml,a,prev[0])!=skeleton(new_xml,b,curr[0]):
                         raise ValueError("The editor also changed formatting or paragraph controls")
                     source_edits.extend((n.start,n.end,b'') for n in orig.children if n.name==PARA+'linesegarray')
                     replacements.append((a.start,a.end,new[b.start:b.end]))
-                    count += 1
+                    changes.append((int(re.fullmatch(r'Contents/section(\d+)\.xml',part_name)[1]),index,prev[1],curr[1]))
                 if old_xml.patch(replacements)!=new:
                     raise ValueError("The editor changed section metadata outside the verified paragraphs")
                 edits[part_name] = source_edits
-        if not count:
+        if not changes:
             raise ValueError("No ordinary text edit to preserve")
-        result, reviewed = self.rebuild(edits,set(self.records))
-        publish(result,output,'.hwpx')
-        return {"written":True,"sourceSha256":self.sha,"sha256":reviewed.sha,"remaining":len(reviewed.records),"count":count}
+        return edits, changes
 
     def rebuild(self, edits, expected_records):
         # Build and reopen the full result before publishing any output path.
@@ -1216,6 +1226,43 @@ def binary_decision(data, flags, source_stream, decode, frames, raw_records, sec
     return encode_binary_changes(data, flags, before, new)
 
 
+def editable_binary_body(view, body, anchors, paragraph):
+    body_paragraphs = [i for i, (tag, level, *_) in enumerate(body) if (tag, level) == (66, 0)]
+    if paragraph >= len(body_paragraphs):
+        raise ValueError("Missing HWP5 body paragraph")
+    bp = body_paragraphs[paragraph]
+    vp = next((v for v, b in anchors.items() if b == bp), None)
+    if vp is None:
+        raise ValueError("No unique tracked source matches the selected paragraph and its neighbors")
+    src, final = text_records(view, vp, 0), text_records(body, bp, 0)
+    if (70 in src or 70 in final or view[vp][2][14:16] != bytes(2) or body[bp][2][14:16] != bytes(2)
+            or src[67][1] != final[67][1] or src[68][1] != final[68][1] or view[vp][2][8:12] != body[bp][2][8:12]):
+        raise ValueError("The target needs identical untracked source and final text and styles")
+    return vp, bp, src, final
+
+
+def preserve_binary_text(data,flags,section_count,stream,decode,frames,records,changes):
+    if not records or section_count != 1 or flags & ~(1 | 0x4000):
+        raise ValueError("Ordinary edits need a single-section binary revision document")
+    names = ("ViewText/Section0","BodyText/Section0")
+    before = {name:stream(name) for name in names}
+    view, body = [frames(decode(before[name])) for name in names]
+    anchors = body_review_anchors(view,body,records)
+    view_edits, body_edits = {}, {}
+    for section,paragraph,old,new in changes:
+        if section != 0 or not old or len(new.encode("utf-16-le"))>128*1024 or any(ord(c)<32 for c in new):
+            raise ValueError("The binary editing target needs plain body text")
+        vp,bp,src,final = editable_binary_body(view,body,anchors,paragraph)
+        if src[67][1] != (old+"\r").encode("utf-16-le"):
+            raise ValueError("The original binary paragraph does not match the editor projection")
+        replacement = (new+"\r").encode("utf-16-le")
+        for original,target,fields,edits in ((view,vp,src,view_edits),(body,bp,final,body_edits)):
+            edits[target] = resize(original[target][2],len(replacement)//2)
+            edits[fields[67][0]] = replacement
+    target = {names[0]:assemble(view,view_edits), names[1]:assemble(body,body_edits)}
+    return encode_binary_changes(data,flags,before,target)
+
+
 def propose_binary(data, flags, section_count, stream, decode, frames, records, authors, args):
     if not records or len(records) > 65533 or section_count != 1 or flags & ~(1 | 0x4000):
         raise ValueError("This HWP5 proposal needs an existing single-section revision document")
@@ -1228,17 +1275,7 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
         raise ValueError("Provide two distinct single-line strings and a reviewer")
     before = {n: stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
     docs, view, body = (frames(decode(before[n])) for n in before)
-    body_paragraphs = [i for i, (tag, level, *_) in enumerate(body) if (tag, level) == (66, 0)]
-    if paragraph >= len(body_paragraphs):
-        raise ValueError("Missing HWP5 body paragraph")
-    bp = body_paragraphs[paragraph]
-    vp = next((v for v, b in body_review_anchors(view, body, records).items() if b == bp), None)
-    if vp is None:
-        raise ValueError("No unique tracked source matches the selected paragraph and its neighbors")
-    src, final = text_records(view, vp, 0), text_records(body, bp, 0)
-    if (70 in src or 70 in final or view[vp][2][14:16] != bytes(2) or body[bp][2][14:16] != bytes(2)
-            or src[67][1] != final[67][1] or src[68][1] != final[68][1] or view[vp][2][8:12] != body[bp][2][8:12]):
-        raise ValueError("The target needs identical untracked source and final text and styles")
+    vp,bp,src,final = editable_binary_body(view,body,body_review_anchors(view,body,records),paragraph)
     text = src[67][1].decode("utf-16-le")
     match = text.find(original)
     if match < 0 or text.find(original, match + 1) >= 0:
@@ -1300,7 +1337,7 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
             "section": section, "paragraph": paragraph, "remaining": count, **ids}
 
 
-def binary_inventory(data, offset, decision_output=None, decision=None, include_capabilities=True, proposal=None):
+def binary_inventory(data, offset, decision_output=None, decision=None, include_capabilities=True, proposal=None, ordinary=None):
     # 7-Zip supplies the CFB envelope only. The record axes and stored ranges
     # follow src/parser/tracked_viewtext.rs, before its visibility projection.
     executable = shutil.which("7zz") or shutil.which("7z")
@@ -1371,6 +1408,8 @@ def binary_inventory(data, offset, decision_output=None, decision=None, include_
                 if len(raw) < 26 or len(records) >= 65536:
                     raise ValueError("Invalid HWP5 tracked change record")
                 records.append(raw)
+        if ordinary is not None:
+            return preserve_binary_text(data,flags,section_count,stream,decode,frames,records,ordinary)
         if proposal is not None:
             return propose_binary(data, flags, section_count, stream, decode, frames, records, authors, proposal)
         if type(offset) is not int or not 0 <= offset <= len(records):
@@ -1466,7 +1505,7 @@ def schema(name, description, props, required):
 
 TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
-    schema("hwp_preserve_revision_text_edits", "Apply verified ordinary edits to untracked plain body paragraphs while preserving every pending HWPX revision. Supply the same editor's complete before and after HWPX projections.",
+    schema("hwp_preserve_revision_text_edits", "Apply verified ordinary edits to untracked plain body paragraphs while preserving every pending HWPX or eligible HWP5 revision. Binary edits match the original BodyText and ViewText paragraphs with their neighbors. Supply the same editor's complete before and after HWPX projections.",
            {"path":TEXT,"before":TEXT,"after":TEXT,"expectedSha256":TEXT,"output":TEXT},
            ["path","before","after","expectedSha256","output"]),
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
@@ -1509,8 +1548,16 @@ def reply(request):
         data = load_file(args["path"])
         if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
             if name == "hwp_preserve_revision_text_edits":
-                raise ValueError("Projected text replay currently requires HWPX")
-            if name == "hwp_list_revisions":
+                if hashlib.sha256(data).hexdigest() != args["expectedSha256"]:
+                    raise ValueError("The original revision-bearing HWP5 source changed")
+                before = load_file(args["before"])
+                _, changes = Review(before).projected_text_changes(before,load_file(args["after"]))
+                edited = binary_inventory(data,0,ordinary=changes)
+                remaining = binary_inventory(edited,0,include_capabilities=False)["total"]
+                publish(edited,args["output"],".hwp")
+                result = {"written":True,"sourceSha256":args["expectedSha256"],"sha256":hashlib.sha256(edited).hexdigest(),
+                          "remaining":remaining,"count":len(changes)}
+            elif name == "hwp_list_revisions":
                 result = binary_inventory(data, args.get("offset", 0))
             elif name == "hwp_decide_revision":
                 if hashlib.sha256(data).hexdigest() != args["expectedSha256"]:

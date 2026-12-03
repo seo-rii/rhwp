@@ -493,6 +493,40 @@ class Revisions(unittest.TestCase):
                 new = binary_inventory(current.read_bytes(), offset, include_capabilities=False)["revisions"]
                 self.assertEqual(old, new)
 
+    @unittest.skipUnless(os.environ.get("RHWP_BIN"), "Binary projection test requires the native CLI")
+    def test_preserve_binary_manual_edit_without_changing_author_or_revision_streams(self):
+        source = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        before, after = self.root/"before.hwpx", self.root/"after.hwpx"
+        out = self.root/"manual.hwp"
+        subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",source,before],capture_output=True,check=True)
+        def edit(old,new):
+            with zipfile.ZipFile(before) as src, zipfile.ZipFile(after,"w") as dst:
+                for item in src.infolist():
+                    data = src.read(item)
+                    if item.filename==SECTION:
+                        self.assertEqual(data.count(old.encode()),1)
+                        data=data.replace(old.encode(),new.encode())
+                        # Studio refreshes cached line positions in unchanged paragraphs too.
+                        data=data.replace(b'vertpos="6840"',b'vertpos="6841"')
+                    dst.writestr(item,data)
+        edit("1. 연구의 필요성 및 목적","1. 조사의 필요성 및 목적")
+        args={"path":str(source),"before":str(before),"after":str(after),"output":str(out),
+              "expectedSha256":hashlib.sha256(source.read_bytes()).hexdigest()}
+        result=reply({"method":"tools/call","params":{"name":"hwp_preserve_revision_text_edits","arguments":args}})
+        self.assertFalse(result.get("isError"),result)
+        self.assertEqual(json.loads(result["content"][0]["text"])["remaining"],229)
+        original, modified = compound_streams(source),compound_streams(out)
+        self.assertEqual({n for n in original if original[n]!=modified[n]},{"BodyText/Section0","ViewText/Section0"})
+        for name in ("BodyText/Section0","ViewText/Section0"):
+            old=list(hwp_records(zlib.decompress(original[name],-15)))
+            new=list(hwp_records(zlib.decompress(modified[name],-15)))
+            self.assertEqual(len(old),len(new))
+            changed=[(a,b) for a,b in zip(old,new) if a!=b]
+            self.assertEqual(len(changed),1)
+            a,b=changed[0]
+            self.assertEqual(a[:2],b[:2])
+            self.assertEqual(b[2],a[2].replace("연구".encode("utf-16-le"),"조사".encode("utf-16-le")))
+
     def test_unique_three_paragraph_context_for_body_edits(self):
         def frames(words):
             values = []
