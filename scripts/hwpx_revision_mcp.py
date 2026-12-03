@@ -1082,22 +1082,23 @@ def encode_binary_changes(data, flags, before, new):
     return patch_regular_streams(data, changes)
 
 
+def cell_headers(frames):
+    # A single-paragraph cell's complete native LIST_HEADER identifies its
+    # row, column, span, size, margins and formatting in both streams.
+    cells = {}
+    table = False
+    for i, (tag, level, raw, _) in enumerate(frames):
+        if level <= 1:
+            table = tag == 71 and level == 1 and raw[:4] == b" lbt"
+        if table and tag == 72 and level == 2 and len(raw) >= 34 and raw[:2] == b"\1\0":
+            cells[raw] = i + 1 if raw not in cells else None
+    return cells
+
+
 def resolve_plain_text(view, body, paragraphs, view_edits, records, target, decision, body_anchors):
     """Verify both stored paragraph coordinate axes before editing their texts."""
     kind = int.from_bytes(records[target - 1][:4], "little")
     drop_text = (kind, decision) in ((16, "reject"), (17, "accept"))
-    def cell_headers(frames):
-        # A single-paragraph cell's complete native LIST_HEADER identifies its
-        # row, column, span, size, margins and formatting in both streams.
-        cells = {}
-        table = False
-        for i, (tag, level, raw, _) in enumerate(frames):
-            if level <= 1:
-                table = tag == 71 and level == 1 and raw[:4] == b" lbt"
-            if table and tag == 72 and level == 2 and len(raw) >= 34 and raw[:2] == b"\1\0":
-                cells[raw] = i + 1 if raw not in cells else None
-        return cells
-
     view_cells, body_cells = cell_headers(view), cell_headers(body)
     body_edits = {}
     for vp, paragraph in paragraphs.items():
@@ -1300,7 +1301,39 @@ def editable_binary_body(view, body, anchors, paragraph, expected_runs=1):
     vp = next((v for v, b in anchors.items() if b == bp), None)
     if vp is None:
         raise ValueError("No unique tracked source matches the selected paragraph and its neighbors")
-    src, final = text_records(view, vp, 0, expected_runs), text_records(body, bp, 0, expected_runs)
+    return editable_binary_pair(view, body, vp, bp, 0, expected_runs)
+
+
+def editable_binary_cell(view, body, paragraph, cell):
+    if (not isinstance(cell, dict) or set(cell) != {"table", "row", "column", "paragraph"}
+            or any(type(v) is not int or v < 0 for v in cell.values()) or cell["paragraph"] != 0):
+        raise ValueError("A HWP5 proposal needs a directly addressed single-paragraph cell")
+    owners = [i for i, frame in enumerate(body) if frame[:2] == (66, 0)]
+    if paragraph >= len(owners):
+        raise ValueError("Missing HWP5 table owner")
+    current_table = -1
+    inside = False
+    matches = []
+    for i in range(owners[paragraph]+1, owners[paragraph+1] if paragraph+1<len(owners) else len(body)):
+        tag, depth, raw, _ = body[i]
+        if depth <= 1:
+            inside = (tag,depth) == (71,1) and raw[:4] == b" lbt"
+            if inside:
+                current_table += 1
+        if (inside and current_table == cell["table"] and (tag,depth) == (72,2) and len(raw) >= 34
+                and struct.unpack_from("<HH",raw,8) == (cell["column"],cell["row"])):
+            matches.append((raw,i+1))
+    if len(matches) != 1:
+        raise ValueError("No unique cell at the requested HWP5 table position")
+    header, bp = matches[0]
+    vp = cell_headers(view).get(header)
+    if vp is None or cell_headers(body).get(header) != bp:
+        raise ValueError("No unique matching single-paragraph cell in both HWP5 streams")
+    return editable_binary_pair(view,body,vp,bp,2,None)
+
+
+def editable_binary_pair(view, body, vp, bp, level, expected_runs):
+    src, final = text_records(view, vp, level, expected_runs), text_records(body, bp, level, expected_runs)
     if (70 in src or 70 in final or view[vp][2][14:16] != bytes(2) or body[bp][2][14:16] != bytes(2)
             or src[67][1] != final[67][1] or src[68][1] != final[68][1] or view[vp][2][8:12] != body[bp][2][8:12]):
         raise ValueError("The target needs identical untracked source and final text and styles")
@@ -1352,7 +1385,7 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
     if not records or len(records) > 65533 or section_count != 1 or flags & ~(1 | 0x4000):
         raise ValueError("This HWP5 proposal needs an existing single-section revision document")
     section, paragraph = args["section"], args["paragraph"]
-    if type(section) is not int or section != 0 or type(paragraph) is not int or paragraph < 0 or "cell" in args:
+    if type(section) is not int or section != 0 or type(paragraph) is not int or paragraph < 0:
         raise ValueError("This HWP5 proposal requires a top-level body paragraph")
     original, replacement, author = args["original"], args["replacement"], args["author"]
     if (not original or original == replacement or not author.strip() or len(author) > 100
@@ -1360,7 +1393,11 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
         raise ValueError("Provide two distinct single-line strings and a reviewer")
     before = {n: stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
     docs, view, body = (frames(decode(before[n])) for n in before)
-    vp,bp,src,final = editable_binary_body(view,body,body_review_anchors(view,body,records),paragraph,None)
+    cell = args.get("cell")
+    if cell is None:
+        vp,bp,src,final = editable_binary_body(view,body,body_review_anchors(view,body,records),paragraph,None)
+    else:
+        vp,bp,src,final = editable_binary_cell(view,body,paragraph,cell)
     text = src[67][1].decode("utf-16-le")
     match = text.find(original)
     if match < 0 or text.find(original, match + 1) >= 0:
@@ -1433,7 +1470,7 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
     set_text_and_styles(body_edits,bp,body[bp][2],final,new_body,body_styles)
     end_child = max(i for i, _ in src.values())
     new = {"DocInfo": assemble(docs, doc_changes, additions),
-           "ViewText/Section0": assemble(view, view_edits, {end_child: [(70, 1, tags)]}),
+           "ViewText/Section0": assemble(view, view_edits, {end_child: [(70, view[vp][1]+1, tags)]}),
            "BodyText/Section0": assemble(body, body_edits)}
     edited = encode_binary_changes(data, flags, before, new)
     inventory = binary_inventory(edited, len(changes))
@@ -1442,7 +1479,7 @@ def propose_binary(data, flags, section_count, stream, decode, frames, records, 
         raise ValueError("The HWP5 proposal did not reopen with independently resolvable changes")
     publish(edited, args["output"], ".hwp")
     return {"written": True, "sha256": inventory["sha256"], "sourceSha256": hashlib.sha256(data).hexdigest(),
-            "section": section, "paragraph": paragraph, "remaining": count, **ids}
+            "section": section, "paragraph": paragraph, **({"cell":cell} if cell is not None else {}), "remaining": count, **ids}
 
 
 def binary_inventory(data, offset, decision_output=None, decision=None, include_capabilities=True, proposal=None, ordinary=None):
@@ -1618,7 +1655,7 @@ TOOLS = [
            ["path","before","after","expectedSha256","output"]),
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
-    schema("hwp_track_text_replacement", "Record tracked text in an HWPX paragraph or cell, or a matching untracked plain body paragraph in an existing HWP5 revision document. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text. To split or join paragraphs, add or remove one newline between matching adjacent text anchors.",
+    schema("hwp_track_text_replacement", "Record tracked text in an HWPX paragraph or cell, or an untracked single-line body paragraph or uniquely matching single-paragraph table cell in an existing HWP5 revision document. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text. To split or join paragraphs, add or remove one newline between matching adjacent text anchors.",
            {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
             "cell": {"type": "object", "properties": {k: {"type": "integer", "minimum": 0}
                      for k in ("table", "row", "column", "paragraph")}, "additionalProperties": False,
