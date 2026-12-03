@@ -74,6 +74,120 @@ def fields(src):
 
 
 class Fields(unittest.TestCase):
+    def test_sequence_refresh_across_sections_keeps_two_digit_run_styles(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            source, output = w / "source.hwpx", w / "output.hwpx"
+            with ZipFile(SAMPLE) as a, ZipFile(source, "w") as b:
+                for entry in a.infolist():
+                    data = a.read(entry)
+                    if entry.filename in ("Contents/section0.xml", "Contents/section1.xml"):
+                        members = range(1, 10) if entry.filename.endswith("0.xml") else [10]
+                        extras = []
+                        for i in members:
+                            identifier = 1234000 + i
+                            start = (f'<hp:ctrl><hp:fieldBegin type="BOOKMARK" name="RHWP_SEQ_{i:024x}" id="{identifier}" editable="0" dirty="1">'
+                                     '<hp:parameters cnt="2" name=""><hp:integerParam name="Prop">2</hp:integerParam>'
+                                     '<hp:stringParam name="rhwp.Sequence.v1">도면</hp:stringParam></hp:parameters></hp:fieldBegin></hp:ctrl>')
+                            cached = '<hp:t>9</hp:t></hp:run><hp:run charPrIDRef="1"><hp:t>9</hp:t>' if i == 10 else f'<hp:t>{i}</hp:t>'
+                            extras.append(f'<hp:p id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
+                                          f'<hp:run charPrIDRef="0">{start}{cached}<hp:ctrl><hp:fieldEnd beginIDRef="{identifier}"/></hp:ctrl></hp:run></hp:p>')
+                        data = data.replace(b'</hs:sec>', ''.join(extras).encode() + b'</hs:sec>')
+                    b.writestr(entry, data)
+            self.assertEqual(call(source, output, action="refresh", kind="sequence")["structuredContent"]["refreshedCount"], 1)
+            with ZipFile(source) as a, ZipFile(output) as b:
+                for path in a.namelist():
+                    if path != "Contents/section1.xml":
+                        self.assertEqual(a.read(path), b.read(path))
+                expected = a.read("Contents/section1.xml").replace(
+                    b'<hp:t>9</hp:t></hp:run><hp:run charPrIDRef="1"><hp:t>9</hp:t>',
+                    b'<hp:t>1</hp:t></hp:run><hp:run charPrIDRef="1"><hp:t>0</hp:t>')
+                self.assertEqual(b.read("Contents/section1.xml"), expected)
+
+    def test_named_sequences_follow_body_order_and_keep_unrelated_bookmarks(self):
+        def replace_section(src, dst, mutate):
+            with ZipFile(src) as a, ZipFile(dst, "w") as b:
+                for entry in a.infolist():
+                    data = a.read(entry)
+                    if entry.filename == "Contents/section0.xml":
+                        data = mutate(data.decode()).encode()
+                    b.writestr(entry, data)
+
+        def para(label):
+            return (f'<hp:p id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
+                    f'<hp:run charPrIDRef="1"><hp:t>{label}</hp:t></hp:run></hp:p>')
+
+        def rows(path):
+            with ZipFile(path) as z:
+                root = ET.fromstring(z.read("Contents/section0.xml"))
+            entries = []
+            for p in root.findall(HP + "p"):
+                for run_node in p.findall(HP + "run"):
+                    begin = run_node.find(".//" + HP + "fieldBegin")
+                    if begin is None: continue
+                    name = begin.find(f".//{HP}stringParam[@name='rhwp.Sequence.v1']")
+                    if name is None: continue
+                    entries.append((name.text, begin.get("name"), begin.get("id"), run_node.get("charPrIDRef"),
+                                    "".join(n.text or "" for n in run_node.findall(HP + "t"))))
+            return entries
+
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            user = ('<hp:ctrl><hp:bookmark name="사례"/></hp:ctrl>'
+                    '<hp:ctrl><hp:fieldBegin id="21" type="BOOKMARK" name="RHWP_SEQ_aaaaaaaaaaaaaaaaaaaaaaaa" editable="0" dirty="1"/></hp:ctrl>'
+                    '<hp:t>77</hp:t><hp:ctrl><hp:fieldEnd beginIDRef="21"/></hp:ctrl>')
+            src = w / "source.hwpx"
+            labels = ["Alpha", "Photo", "Beta", "Gamma"]
+            extras = "".join(para(label) for label in labels) + para("일반").replace("</hp:run>", user + "</hp:run>")
+            replace_section(DATE, src, lambda xml: xml.replace("</hs:sec>", extras + "</hs:sec>"))
+            ordinary = fields(src)
+            for idx, (label, series) in enumerate([("Beta", "사례"), ("Gamma", "사례"), ("Photo", "사진"), ("Alpha", "사례")]):
+                out = w / f"insert-{idx}.hwpx"
+                result = call(src, out, action="insert", kind="sequence", sequenceName=series, paragraph=2+labels.index(label))
+                self.assertFalse(result.get("isError"), result)
+                src = out
+            initial = rows(src)
+            self.assertEqual([(r[0], r[3], r[4]) for r in initial],
+                             [("사례", "1", "1"), ("사진", "1", "1"), ("사례", "1", "2"), ("사례", "1", "3")])
+            self.assertEqual(len({r[1] for r in initial}), 4)
+            self.assertEqual([f for f in fields(src) if "rhwp.Sequence.v1" not in f[2]], ordinary)
+
+            # Move a whole paragraph. The bookmark travels with its original number.
+            reordered = w / "reordered.hwpx"
+            def move(xml):
+                first = xml.index(para("Alpha").split("<hp:t>")[0] + "<hp:t>Alpha")
+                label = xml.index("<hp:t>Gamma</hp:t>")
+                start, end = xml.rindex("<hp:p ", 0, label), xml.index("</hp:p>", label) + len("</hp:p>")
+                return xml[:first] + xml[start:end] + xml[first:start] + xml[end:]
+            replace_section(src, reordered, move)
+            self.assertEqual([r[-1] for r in rows(reordered)], ["3", "1", "1", "2"])
+            refreshed = w / "refreshed.hwpx"
+            result = call(reordered, refreshed, action="refresh", kind="sequence", sequenceName="사례")
+            self.assertEqual(result["structuredContent"]["refreshedCount"], 3)
+            final = rows(refreshed)
+            order = [3, 0, 1, 2]
+            self.assertEqual([r[:4] for r in final], [initial[i][:4] for i in order])
+            self.assertEqual([r[-1] for r in final], ["1", "2", "1", "3"])
+            self.assertEqual([f for f in fields(refreshed) if "rhwp.Sequence.v1" not in f[2]], ordinary)
+            with ZipFile(refreshed) as z:
+                self.assertIn('<hp:bookmark name="사례"/>'.encode(), z.read("Contents/section0.xml"))
+            roundtrip, stable = w / "native.hwpx", w / "stable.hwpx"
+            run("edit", "insert-text", refreshed, "--section", "0", "--para", "0", "--offset", "0", "--text", "앞", "-o", roundtrip)
+            self.assertEqual(call(roundtrip, stable, action="refresh", kind="sequence")["structuredContent"]["changedCount"], 0)
+            self.assertEqual(stable.read_bytes(), roundtrip.read_bytes())
+            svg = json.loads(run("export-svg", stable, "-o", w / "svg", "--json").stdout)
+            visible = "".join(n.text or "" for p in svg["pages"] for n in ET.parse(p["path"]).iter() if n.tag.endswith("}text"))
+            self.assertIn("Gamma1Alpha2Photo1Beta3", re.sub(r"\s", "", visible))
+            for broken, mutate in [
+                ("duplicate", lambda xml: xml.replace(final[0][1], final[1][1])),
+                ("edited", lambda xml: xml.replace('<hp:t xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">1</hp:t>', '<hp:t>보존할 글</hp:t>', 1)),
+            ]:
+                damaged, output = w / (broken + ".hwpx"), w / (broken + "-output.hwpx")
+                replace_section(refreshed, damaged, mutate)
+                result = call(damaged, output, action="refresh", kind="sequence")
+                self.assertTrue(result.get("isError"), result)
+                self.assertFalse(output.exists())
+
     def test_real_hancom_date_and_path_sibling(self):
         with tempfile.TemporaryDirectory() as d:
             w = Path(d)
