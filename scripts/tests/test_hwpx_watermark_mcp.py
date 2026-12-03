@@ -1,4 +1,5 @@
 """Run with RHWP_BIN pointing to rhwp 0.9.1. Exercises the packaged MCP over stdio."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,73 @@ class Watermark(unittest.TestCase):
             unchanged = work/'unchanged.hwpx'
             self.assertEqual(tool('hwp_set_watermark',cleared,action='clear',output=str(unchanged))['structuredContent']['changedCount'],0)
             self.assertEqual(cleared.read_bytes(),unchanged.read_bytes())
+
+    def test_embedded_images_across_pages_and_shared_resources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            original = parts(SAMPLE)
+            png, jpg = work/'logo.png', work/'logo.jpg'
+            png.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABQAAAAKCAIAAAA7N+mxAAAAFUlEQVR4nGNoUEggGzGMah7VTAgBAHFUyAHOb4ODAAAAAElFTkSuQmCC'))
+            jpg.write_bytes(base64.b64decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAGAAwDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCAAoQ7/9k='))
+            def apply(source, target, **options):
+                r = tool('hwp_set_watermark', source, action=options.pop('action', 'set'), output=str(target), **options)
+                self.assertFalse(r.get('isError'), r)
+                return r['structuredContent']['changedCount']
+            add, repeat, normalized, updated, clear = (work/(k+'.hwpx') for k in ('added','repeat','normalized','updated','clear'))
+            self.assertEqual(apply(SAMPLE, add, image=str(png), widthMm=40), 1)
+            self.assertEqual(apply(add, repeat, image=str(png), widthMm=40), 0)
+            self.assertEqual(repeat.read_bytes(), add.read_bytes())
+            failed = work/'failed.hwpx'
+            for args in ({'text':'X','image':str(png)}, {'image':str(png),'widthMm':0}, {'image':str(SAMPLE)}, {'action':'clear','image':str(png)}):
+                r = tool('hwp_set_watermark', add, output=str(failed), **{'action':'set', **args})
+                self.assertTrue(r.get('isError'), r)
+                self.assertFalse(failed.exists())
+            def check_print(source, image, ext, width):
+                svgs = cli('export-svg', source, '-o', work/(source.stem+'-svg'))['pages']
+                self.assertEqual(len(svgs), 2)
+                for page in svgs:
+                    root = ElementTree.parse(page['path']).getroot()
+                    nodes = list(n for n in root.iter() if n.tag.endswith('}image'))
+                    self.assertEqual(len(nodes), 1)
+                    node = nodes[0]
+                    mime, encoded = node.get('href').split(',', 1)
+                    self.assertEqual(mime, 'data:image/'+ext+';base64')
+                    self.assertEqual(base64.b64decode(encoded), image.read_bytes())
+                    w,h,x,y = (float(node.get(k)) for k in ('width','height','x','y'))
+                    self.assertAlmostEqual(w, width * 96 / 25.4, delta=.04)
+                    self.assertAlmostEqual(w/h, 2, places=2)
+                    self.assertAlmostEqual(x*2+w, float(root.get('width')), delta=1)
+                    self.assertAlmostEqual(y*2+h, float(root.get('height')), delta=1)
+            check_print(add, png, 'png', 40)
+            cli('edit','insert-text',add,'--text','NOTE','-o',normalized)
+            marks = tool('hwp_get_watermark', normalized)['structuredContent']['watermarks']
+            self.assertEqual(len(marks), 1)
+            self.assertIn('imageId', marks[0])
+            self.assertEqual(apply(normalized,updated,image=str(jpg),widthMm=60), 1)
+            check_print(updated, jpg, 'jpeg', 60)
+            exported = parts(updated)
+            self.assertNotIn(png.read_bytes(), exported.values())
+            self.assertIn(jpg.read_bytes(), exported.values())
+            self.assertEqual(apply(add,clear,action='clear'), 1)
+            self.assertEqual(parts(clear), original)
+            as_text, again_image = work/'as-text.hwpx', work/'again-image.hwpx'
+            self.assertEqual(apply(updated, as_text, text='CHECKED'), 1)
+            self.assertNotIn(jpg.read_bytes(), parts(as_text).values())
+            self.assertEqual(tool('hwp_get_watermark', as_text)['structuredContent']['watermarks'][0]['text'], 'CHECKED')
+            self.assertEqual(apply(as_text, again_image, image=str(png)), 1)
+            self.assertNotIn(b'CHECKED', parts(again_image)['Contents/masterpage0.xml'])
+            # A drawn object in a body paragraph may now share the managed image.
+            shared = parts(add)
+            pic = re.search(rb'<hp:pic\b.*?</hp:pic>', shared['Contents/masterpage0.xml'], re.S)[0]
+            pic = re.sub(rb'<hp:shapeComment>.*?</hp:shapeComment>', b'<hp:shapeComment>Body image</hp:shapeComment>', pic)
+            name = 'Contents/section0.xml'
+            shared[name] = shared[name].replace(b'</hp:run>', pic+b'</hp:run>', 1)
+            shared_file, shared_clear = work/'shared.hwpx', work/'shared-clear.hwpx'
+            with ZipFile(shared_file, 'w') as z:
+                for name, data in shared.items(): z.writestr(name, data)
+            self.assertEqual(apply(shared_file, shared_clear, action='clear'), 1)
+            self.assertIn(png.read_bytes(), parts(shared_clear).values())
+            self.assertEqual(parts(shared_clear)['Contents/section0.xml'], shared['Contents/section0.xml'])
 
     def test_new_master_is_removed_without_normalizing_existing_parts(self):
         with tempfile.TemporaryDirectory() as temp:

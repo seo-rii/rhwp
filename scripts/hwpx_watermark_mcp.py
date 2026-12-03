@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set, update and clear native printed HWPX text watermarks over MCP stdio."""
+"""Set, update and clear native printed HWPX watermarks over MCP stdio."""
 
 import html
 import io
@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import struct
 import tempfile
 import unicodedata
 import zipfile
@@ -22,13 +23,14 @@ OPF = "http://www.idpf.org/2007/opf/"
 MARK = "rhwp:print-watermark:v1:"
 SCOPE = "This operation supports HWPX with visible, double-sided background master pages."
 FILE = {"type": "string", "minLength": 1}
-SET = schema("hwp_set_watermark", "Set, replace, or clear a printed text watermark across all pages of the current HWPX. Preserves other background objects. Use action=set with text, or action=clear.",
+SET = schema("hwp_set_watermark", "Set, replace, or clear a printed text or image watermark across all pages of the current HWPX. Preserves other background objects. Use action=set with exactly one of text or image (a PNG/JPEG file). widthMm sets image width; aspect ratio is preserved. Use action=clear to remove.",
              {"path": FILE, "output": FILE, "action": {"type": "string", "enum": ["set", "clear"]},
               "text": {"type": "string", "minLength": 1, "maxLength": 64},
+              "image": FILE, "widthMm": {"type": "integer", "minimum": 10, "maximum": 160},
               "pointSize": {"type": "integer", "minimum": 8, "maximum": 64},
               "color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}},
              ["path", "output", "action"])
-READ = schema("hwp_get_watermark", "Read managed printed HWPX watermark text, independent of the body or any hidden tracking marks.",
+READ = schema("hwp_get_watermark", "Read managed printed HWPX watermark text or image IDs, independent of the body or any hidden tracking marks.",
               {"path": FILE}, ["path"])
 
 
@@ -53,27 +55,44 @@ def child_insert(xml, node, content):
     return node.body - 2, node.body, b'>' + content + b'</' + name + b'>'
 
 
-def box(text, style, size, width, created, previous=None):
+def drawing(kind, detail, width, height, created, previous):
     """A borderless floating Hancom drawing anchored to paper, on the back master plane."""
-    height = size * 2
     oid = int(previous.attrs['id']) if previous else secrets.randbelow(2**31 - 1) + 1
     ident = int(previous.attrs['instid']) if previous and 'instid' in previous.attrs else secrets.randbelow(2**31 - 1) + 1
     identity = 'e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"'
-    sub = 'id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0"'
     para = 'id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"'
+    attr = 'ratio="0"' if kind == 'rect' else 'reverse="0"'
+    numbering = 'NONE' if kind == 'rect' else 'PICTURE'
     return f'''<hp:p xmlns:hp="{HP}" xmlns:hc="{HC}" {para}><hp:run charPrIDRef="0">
-<hp:rect id="{oid}" zOrder="0" numberingType="NONE" textWrap="BEHIND_TEXT" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="{ident}" ratio="0">
+<hp:{kind} id="{oid}" zOrder="0" numberingType="{numbering}" textWrap="BEHIND_TEXT" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" href="" groupLevel="0" instid="{ident}" {attr}>
 <hp:offset x="0" y="0"/><hp:orgSz width="{width}" height="{height}"/><hp:curSz width="{width}" height="{height}"/>
 <hp:flip horizontal="0" vertical="0"/><hp:rotationInfo angle="0" centerX="{width // 2}" centerY="{height // 2}" rotateimage="0"/>
 <hp:renderingInfo><hc:transMatrix {identity}/><hc:scaMatrix {identity}/><hc:rotMatrix {identity}/></hp:renderingInfo>
-<hp:lineShape color="#000000" width="0" style="NONE" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="0" tailfill="0" headSz="MEDIUM_MEDIUM" tailSz="MEDIUM_MEDIUM" outlineStyle="NORMAL" alpha="0"/>
+{detail}
+<hp:sz width="{width}" widthRelTo="ABSOLUTE" height="{height}" heightRelTo="ABSOLUTE" protect="0"/>
+<hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="0" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="CENTER" horzAlign="CENTER" vertOffset="0" horzOffset="0"/>
+<hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:shapeComment>{MARK}{'generated' if created else 'existing'}</hp:shapeComment></hp:{kind}><hp:t/></hp:run></hp:p>'''.encode()
+
+
+def box(text, style, size, width, created, previous=None):
+    height = size * 2
+    sub = 'id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0"'
+    para = 'id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"'
+    detail = f'''<hp:lineShape color="#000000" width="0" style="NONE" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="0" tailfill="0" headSz="MEDIUM_MEDIUM" tailSz="MEDIUM_MEDIUM" outlineStyle="NORMAL" alpha="0"/>
 <hp:drawText lastWidth="{width}" name="" editable="0"><hp:subList {sub}><hp:p {para}><hp:run charPrIDRef="{style}"><hp:t>{html.escape(text)}</hp:t></hp:run>
 <hp:linesegarray><hp:lineseg textpos="0" vertpos="0" vertsize="{size}" textheight="{size}" baseline="{size * 85 // 100}" spacing="0" horzpos="0" horzsize="{width}" flags="393216"/></hp:linesegarray>
 </hp:p></hp:subList><hp:textMargin left="0" right="0" top="0" bottom="0"/></hp:drawText>
-<hc:pt0 x="0" y="0"/><hc:pt1 x="{width}" y="0"/><hc:pt2 x="{width}" y="{height}"/><hc:pt3 x="0" y="{height}"/>
-<hp:sz width="{width}" widthRelTo="ABSOLUTE" height="{height}" heightRelTo="ABSOLUTE" protect="0"/>
-<hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="0" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="CENTER" horzAlign="CENTER" vertOffset="0" horzOffset="0"/>
-<hp:outMargin left="0" right="0" top="0" bottom="0"/><hp:shapeComment>{MARK}{'generated' if created else 'existing'}</hp:shapeComment></hp:rect><hp:t/></hp:run></hp:p>'''.encode()
+<hc:pt0 x="0" y="0"/><hc:pt1 x="{width}" y="0"/><hc:pt2 x="{width}" y="{height}"/><hc:pt3 x="0" y="{height}"/>'''
+    return drawing('rect', detail, width, height, created, previous)
+
+
+def picture(image_id, size, pixels, created, previous):
+    width, height = size
+    source_w, source_h = (v * 75 for v in pixels)
+    detail = f'''<hp:imgRect><hc:pt0 x="0" y="0"/><hc:pt1 x="{width}" y="0"/><hc:pt2 x="{width}" y="{height}"/><hc:pt3 x="0" y="{height}"/></hp:imgRect>
+<hp:imgClip left="0" right="{source_w}" top="0" bottom="{source_h}"/><hp:inMargin left="0" right="0" top="0" bottom="0"/><hp:imgDim dimwidth="{source_w}" dimheight="{source_h}"/>
+<hc:img binaryItemIDRef="{html.escape(image_id, quote=True)}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/><hp:effects/>'''
+    return drawing('pic', detail, width, height, created, previous)
 
 
 def root_master(ident, paragraph, width, height):
@@ -93,14 +112,19 @@ def managed(xml):
         rect = node.parent
         run = rect.parent
         paragraph = run.parent if run else None
-        if (rect.name != PARA + 'rect' or not paragraph or run.name != PARA + 'run'
+        if (rect.name not in (PARA + 'rect', PARA + 'pic') or not paragraph or run.name != PARA + 'run'
                 or paragraph.name != PARA + 'p' or not paragraph.parent or paragraph.parent.parent != xml.elements[0]
                 or any(x is not rect and (x.name != PARA + 't' or text_of(xml, x)) for x in run.children)
                 or any(x is not run and x.name != PARA + 'linesegarray' for x in paragraph.children)):
             raise ValueError("The watermark anchor also contains unrelated edits")
-        draw = one((n for n in rect.children if n.name == PARA + 'drawText'), 'watermark text box')
-        label = one((n for n in xml.elements if draw.start < n.start < draw.end and n.name == PARA + 't'), 'watermark text')
-        found.append((paragraph, text_of(xml, node).endswith('generated'), text_of(xml, label), rect))
+        if rect.name == PARA + 'pic':
+            image = one((n for n in rect.children if n.name == HC + '}img'), 'watermark picture reference')
+            value = {'imageId': image.attrs['binaryItemIDRef']}
+        else:
+            draw = one((n for n in rect.children if n.name == PARA + 'drawText'), 'watermark text box')
+            label = one((n for n in xml.elements if draw.start < n.start < draw.end and n.name == PARA + 't'), 'watermark text')
+            value = {'text': text_of(xml, label)}
+        found.append((paragraph, text_of(xml, node).endswith('generated'), value, rect))
     if len(found) > 1:
         raise ValueError("A master page has more than one managed watermark")
     return found
@@ -128,6 +152,59 @@ def style_for(data, size, color):
                       child_insert(xml, group, fragment(style_id))]), style_id
 
 
+def load_picture(path):
+    if not isinstance(path, str) or not Path(path).is_file():
+        raise ValueError("Choose a PNG or JPEG file")
+    with open(path, 'rb') as stream:
+        data = stream.read(5 * 1024 * 1024 + 1)
+    if len(data) > 5 * 1024 * 1024:
+        raise ValueError("Image exceeds 5 MiB")
+    pixels = None
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        ext = 'png'
+        at, has_pixels = 8, False
+        while at + 12 <= len(data):
+            size = int.from_bytes(data[at:at + 4], 'big')
+            kind = data[at + 4:at + 8]
+            end = at + 8 + size
+            if end + 4 > len(data) or zlib.crc32(data[at + 4:end]) != int.from_bytes(data[end:end + 4], 'big'):
+                raise ValueError("Invalid PNG chunk")
+            if at == 8:
+                if kind != b'IHDR' or size != 13:
+                    raise ValueError("Invalid PNG header")
+                pixels = struct.unpack('>II', data[at + 8:at + 16])
+            has_pixels |= kind == b'IDAT' and size > 0
+            at = end + 4
+            if kind == b'IEND':
+                if size or at != len(data) or not has_pixels:
+                    raise ValueError("Invalid PNG ending")
+                break
+        else:
+            raise ValueError("Incomplete PNG")
+    elif data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9'):
+        ext = 'jpg'
+        at = 2
+        while at + 4 <= len(data) and data[at] == 255:
+            while at + 1 < len(data) and data[at + 1] == 255: at += 1
+            marker = data[at + 1]
+            at += 2
+            length = int.from_bytes(data[at:at + 2], 'big')
+            if length < 2 or at + length > len(data):
+                raise ValueError("Invalid JPEG segment")
+            if marker in (0xc0, 0xc1, 0xc2) and length >= 8:
+                height, width = struct.unpack('>HH', data[at + 3:at + 7])
+                pixels = (width, height)
+            if marker == 0xda: break
+            at += length
+        else:
+            raise ValueError("Incomplete JPEG")
+    else:
+        raise ValueError("Choose a PNG or JPEG file")
+    if not pixels or min(pixels) < 1 or pixels[0] * pixels[1] > 24_000_000:
+        raise ValueError("Use an image with at most 24 million pixels")
+    return data, ext, pixels
+
+
 def process(data, args, read=False):
     if not data.startswith(b'PK'):
         raise ValueError(SCOPE)
@@ -148,24 +225,56 @@ def process(data, args, read=False):
                 xml = XmlPart(z.read(path))
                 masters[item.attrs['id']] = (item, xml, managed(xml))
         if read:
-            return None, {"watermarks": [{"master": key, "text": mark[2]} for key, (_, _, marks) in masters.items() for mark in marks]}
+            return None, {"watermarks": [{"master": key, **mark[2]} for key, (_, _, marks) in masters.items() for mark in marks]}
         set_mark = args['action'] == 'set'
         if not set_mark and args['action'] != 'clear':
             raise ValueError("Unknown watermark action")
         text = args.get('text')
         size = args.get('pointSize', 28)
         color = args.get('color', '#C4C4C4')
-        if set_mark and (not isinstance(text, str) or not text.strip() or len(text) > 64 or any(unicodedata.category(c).startswith('C') for c in text)
+        has_image = 'image' in args
+        if (has_image and set(args) & {'text', 'pointSize', 'color'}) or ('widthMm' in args and not has_image):
+            raise ValueError("Specify one text or image watermark and its matching options")
+        if set_mark and not has_image and (not isinstance(text, str) or not text.strip() or len(text) > 64 or any(unicodedata.category(c).startswith('C') for c in text)
                          or type(size) is not int or not 8 <= size <= 64 or not re.fullmatch(r'#[0-9A-Fa-f]{6}', color)):
             raise ValueError("Use 1–64 printable characters, a size of 8–64 pt and a #RRGGBB colour")
-        if not set_mark and set(args) & {'color', 'pointSize', 'text'}:
+        if not set_mark and set(args) & {'color', 'pointSize', 'text', 'image', 'widthMm'}:
             raise ValueError("Clear only takes the action")
         changed = {}
         manifest_edits = []
         drop = set()
         getbox = None
-        if set_mark:
+        prior_ids = {mark[2]['imageId'] for _, _, marks in masters.values() for mark in marks if 'imageId' in mark[2]}
+        assets = {}
+        for ident in prior_ids:
+            item = one((i for i in items if i.attrs.get('id') == ident), 'watermark image manifest item')
+            path = item.attrs['href']
+            if not re.fullmatch(r'BinData/[^/]+\.(?:png|jpe?g)', path, re.I) or path not in z.namelist():
+                raise ValueError("Invalid embedded watermark image")
+            assets[ident] = item
+        current_id = None
+        if set_mark and has_image:
+            mm = args.get('widthMm', 75)
+            if type(mm) is not int or not 10 <= mm <= 160:
+                raise ValueError("Image width must be 10–160 mm")
+            content, ext, pixels = load_picture(args['image'])
+            width = round(mm * 7200 / 25.4)
+            height = max(1, round(width * pixels[1] / pixels[0]))
+            current_id = next((key for key, item in assets.items() if z.read(item.attrs['href']) == content), None)
+            if current_id is None:
+                used = {item.attrs.get('id') for item in items}
+                n = 1
+                while f'image{n}' in used or f'BinData/image{n}.{ext}' in z.namelist(): n += 1
+                current_id = f'image{n}'
+                path = f'BinData/{current_id}.{ext}'
+                mime = 'image/png' if ext == 'png' else 'image/jpeg'
+                changed[path] = content
+                manifest_edits.append((sections[0].start, sections[0].start, f'<opf:item xmlns:opf="{OPF}" id="{current_id}" href="{path}" media-type="{mime}" isEmbeded="1"/>'.encode()))
+            def getbox(created, previous=None):
+                return picture(current_id, (width, height), pixels, created, previous)
+        elif set_mark:
             font_size = size * 100
+            height = font_size * 2
             width = int(font_size * (1.0 + sum(1.02 if unicodedata.east_asian_width(c) in ('W','F') else .76 for c in text)))
             header = 'Contents/header.xml'
             updated, style = style_for(z.read(header), font_size, color.upper())
@@ -191,8 +300,10 @@ def process(data, args, read=False):
                 if frame_width <= 0 or frame_height <= 0:
                     raise ValueError("Invalid page content area")
                 area = (frame_width, frame_height)
+                if has_image and height > int(page.attrs['height']) * .9:
+                    raise ValueError("The watermark is taller than the paper. Reduce widthMm.")
                 if width > int(page.attrs['width']) * .9:
-                    raise ValueError("The watermark is wider than the paper. Shorten it or reduce pointSize.")
+                    raise ValueError("The watermark is wider than the paper. Reduce the watermark size.")
                 if len(refs) > 1 or any(n.attrs.get('hideFirstMasterPage') == '1' or n.attrs.get('hideMasterPage') == '1' for n in xml.elements):
                     raise ValueError(SCOPE)
             referenced.update(n.attrs['idRef'] for n in refs)
@@ -232,6 +343,21 @@ def process(data, args, read=False):
                     edits += [(r.start, r.end, b'') for r in removed]
                     edits.append(opening_attribute(xml, props, 'masterPageCnt', len(refs)-len(removed)))
             if edits: changed[section.attrs['href']] = xml.patch(edits)
+        # Other objects may share the picture after another editor has saved the document.
+        # Remove the old binary only when the resulting XML has no reference to its ID.
+        unused = set(assets) - {current_id}
+        if unused:
+            for path in z.namelist():
+                if path == base or not path.lower().endswith(('.xml', '.hpf')): continue
+                part = changed[path] if path in changed else z.read(path)
+                if part:
+                    for node in XmlPart(part).elements: unused.difference_update(node.attrs.values())
+                if not unused: break
+            for key in unused:
+                item = assets[key]
+                manifest_edits.append((item.start, item.end, b''))
+                if sum(i.attrs.get('href') == item.attrs['href'] for i in items) == 1:
+                    changed[item.attrs['href']] = None
         if manifest_edits: changed[base] = manifest.patch(manifest_edits)
         changed = {path: part for path, part in changed.items()
                    if path not in z.namelist() or part != z.read(path)}
