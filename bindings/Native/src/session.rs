@@ -1197,7 +1197,6 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "recoveryOpen":true,
         "tableCellTextClipboard":true,
         "atomicImeEdits":true,
-        "imeParagraphBreaks":true,
         "workerTextSearch":true,
         "workerWait":true,
         "replaceAllMatches":true,
@@ -1209,6 +1208,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfPages":rhwp_core::native_host::runtime::MAX_LIVE_PDF_PAGES,
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
+        capabilities["imeParagraphBreaks"] = true.into();
         capabilities["exportRecoverySnapshot"] = true.into();
         capabilities["richClipboardFragments"] = true.into();
         capabilities["maxClipboardFragmentBytes"] = MAX_FRAGMENT_BYTES.into();
