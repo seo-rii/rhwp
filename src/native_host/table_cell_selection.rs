@@ -16,6 +16,9 @@ use super::table_object::can_edit_table;
 use super::{NativeDocumentSession, NativeHostError};
 
 pub(crate) const CELL_SELECTION_RESERVATION: usize = 1024 * 1024;
+// Only the two resolved cell paths survive in a summary response.
+pub(crate) const CELL_SUMMARY_RESERVATION: usize =
+    2 * NATIVE_CELL_PATH_MAX_DEPTH * std::mem::size_of::<NativeCellPathEntry>();
 const MAX_PAGE_CELL_RECTS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -34,8 +37,31 @@ pub enum NativeTableCellMove {
     Right,
 }
 
+/// Zero-based, inclusive logical grid coordinates. Merged cells expand this range.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeCellGridRange {
+    pub start_row: u16,
+    pub start_column: u16,
+    pub end_row: u16,
+    pub end_column: u16,
+}
+
+impl From<CellRange> for NativeCellGridRange {
+    fn from(range: CellRange) -> Self {
+        Self {
+            start_row: range.top,
+            start_column: range.left,
+            end_row: range.bottom - 1,
+            end_column: range.right - 1,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct NativeTableCellQuery {
+    pub grid_range: Option<NativeCellGridRange>,
+    pub summary_only: bool,
     pub page: u32,
     pub font_generation: u64,
     pub anchor: Option<NativeTextPosition>,
@@ -60,6 +86,7 @@ pub struct NativeTableCellSelection {
     pub column_count: u16,
     pub selected_cell_count: usize,
     pub grid_editable: bool,
+    pub grid_range: NativeCellGridRange,
     pub focus_merged: bool,
     pub cell_indices: Vec<u32>,
     pub rectangular: bool,
@@ -88,6 +115,23 @@ impl NativeDocumentSession {
                 && (query.point.is_some() || query.movement.is_some() || query.all || query.extend))
         {
             return Err(invalid("invalid table cell selection operation"));
+        }
+        if query.summary_only
+            && (query.anchor.is_none() || query.grid_range.is_none() || query.focus.is_some())
+        {
+            return Err(invalid("summaryOnly requires an anchor and gridRange"));
+        }
+        if query.grid_range.is_some()
+            && (query.point.is_some()
+                || query.movement.is_some()
+                || query.all
+                || query.extend
+                || !query.cells.is_empty()
+                || query.outer_border_tolerance.is_some())
+        {
+            return Err(invalid(
+                "gridRange cannot be combined with another selection operation",
+            ));
         }
         if let Some(tolerance) = query.outer_border_tolerance {
             if !(0.0..=32.0).contains(&tolerance)
@@ -142,7 +186,27 @@ impl NativeDocumentSession {
             ));
         }
         let table = resolve_table(core, &anchor)?;
-        if query.all {
+        if table.row_count == 0 || table.col_count == 0 {
+            return Err(invalid("empty table grid"));
+        }
+        if let Some(range) = query.grid_range {
+            if range.start_row > range.end_row
+                || range.start_column > range.end_column
+                || range.end_row >= table.row_count
+                || range.end_column >= table.col_count
+            {
+                return Err(invalid("cell range is outside the table grid"));
+            }
+            let endpoint = |row, col| {
+                table
+                    .cell_index_at(row, col)
+                    .and_then(|idx| position_in_cell(core, &anchor, table, idx))
+                    .ok_or_else(|| invalid("cell range has no text address"))
+            };
+            let a = endpoint(range.start_row, range.start_column)?;
+            focus = endpoint(range.end_row, range.end_column)?;
+            anchor = a;
+        } else if query.all {
             if let Some(first) = table.cell_index_at(0, 0) {
                 if let Some(position) = position_in_cell(core, &anchor, table, first) {
                     anchor = position;
@@ -185,21 +249,25 @@ impl NativeDocumentSession {
                 }
             }
         }
-        let bounds = core.with_page_tree_cached(query.page, |tree| {
-            let mut bounds = Vec::new();
-            walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip, _| {
-                if owner.matches(&anchor) && selected.contains(table, index) {
-                    bounds.push(NativeInteractionBounds {
-                        x: clip.x,
-                        y: clip.y,
-                        width: clip.width,
-                        height: clip.height,
-                    });
-                }
-                bounds.len() < MAX_PAGE_CELL_RECTS
-            });
-            Ok(bounds)
-        })?;
+        let bounds = if query.summary_only {
+            Vec::new()
+        } else {
+            core.with_page_tree_cached(query.page, |tree| {
+                let mut bounds = Vec::new();
+                walk_table_cells(&tree.root, tree.root.bbox, &mut |owner, index, clip, _| {
+                    if owner.matches(&anchor) && selected.contains(table, index) {
+                        bounds.push(NativeInteractionBounds {
+                            x: clip.x,
+                            y: clip.y,
+                            width: clip.width,
+                            height: clip.height,
+                        });
+                    }
+                    bounds.len() < MAX_PAGE_CELL_RECTS
+                });
+                Ok(bounds)
+            })?
+        };
         let selected_cell_count = selected.count(table);
         let focus_merged = is_merged(&table.cells[cell_index(&focus)?]);
         let grid_editable = selected.rectangular
@@ -214,7 +282,7 @@ impl NativeDocumentSession {
             selected_cell_count,
             grid_editable,
             focus_merged,
-            cell_indices: if selected_cell_count <= MAX_PAGE_CELL_RECTS {
+            cell_indices: if !query.summary_only && selected_cell_count <= MAX_PAGE_CELL_RECTS {
                 selected
                     .cells(table)
                     .map(|(index, _)| index as u32)
@@ -223,6 +291,7 @@ impl NativeDocumentSession {
                 Vec::new()
             },
             rectangular: selected.rectangular,
+            grid_range: selected.range.into(),
         }))
     }
 }
@@ -683,6 +752,7 @@ fn table_border_at_point(
                 focus_merged: is_merged(model.cells.get(index)?),
                 cell_indices: vec![index as u32],
                 rectangular: true,
+                grid_range: CellRange::between(model, index, index).ok()?.into(),
             })
         });
     }

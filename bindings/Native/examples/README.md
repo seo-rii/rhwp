@@ -92,6 +92,27 @@ python3 /path/to/rhwp/bindings/Native/tests/native_equation_contract.py \
   --library /path/to/librhwp_native_ffi.so
 ```
 
+## 병합 셀을 포함한 범위 선택
+
+`tableCellGridRange`를 지원하면 `tableCellSelection`에 현재 셀의 `anchor`, 쪽 번호, 글꼴 세대와
+`gridRange`를 전달한다. `startRow`, `startColumn`, `endRow`, `endColumn`은 0부터 시작하며
+끝 좌표를 포함한다. 응답의 `gridRange`는 원래 요청에 걸치는 병합 셀 전체를 포함한다. `bounds`에는
+요청한 쪽의 강조 영역이 들어 있다.
+
+좌표 입력창에서는 `tableCellSelectionSummary`를 확인한 뒤 `anchor`와 `gridRange`가 있는 요청에
+`summaryOnly: true`를 추가할 수 있다. 이 요청은 페이지의 그리기 트리를 조회하지 않으며
+`bounds`와 `cellIndices`를 빈 배열로 반환한다. 병합 범위와 양 끝점, 실제 셀 수, 쪽·글꼴 세대·
+문서 버전 검증은 일반 범위 요청과 같다. 점, 이동 방향, 별도 `focus`, 전체 표 또는 개별 셀 목록의
+선택은 일반 요청을 사용한다.
+
+직사각형 범위의 `anchor`와 `focus`는 `tableCellAppearance`와 `formatTableCells`의
+`selection`에 전달한다. 보호 셀을 포함한 수정 요청은 기존 편집 권한을 따른다.
+
+```sh
+python3 /path/to/rhwp/bindings/Native/tests/native_table_cell_selection_contract.py \
+  --library /path/to/librhwp_native_ffi.so
+```
+
 ## 지원 범위
 
 이 예제의 편집 데모는 지원되는 본문 텍스트 범위다. cell 편집·inline control affinity,

@@ -49,7 +49,8 @@ use super::save::NativeSaveCaretPolicy;
 use super::save::{NativeSaveFormat, NativeSaveStatus, NativeSaveToken, PreparedSave};
 use super::search::{NativeReplaceAllResult, NativeSearchRequest, NativeSearchResult};
 use super::table_cell_selection::{
-    NativeTableCellMove, NativeTableCellPoint, NativeTableCellSelection, CELL_SELECTION_RESERVATION,
+    NativeCellGridRange, NativeTableCellMove, NativeTableCellPoint, NativeTableCellSelection,
+    CELL_SELECTION_RESERVATION, CELL_SUMMARY_RESERVATION,
 };
 use super::table_object::NativeTableObject;
 use super::NativePageSize;
@@ -305,6 +306,9 @@ pub enum NativeRuntimeCommand {
         anchor: Option<NativeTextPosition>,
         focus: Option<NativeTextPosition>,
         point: Option<NativeTableCellPoint>,
+        grid_range: Option<NativeCellGridRange>,
+        #[serde(default)]
+        summary_only: bool,
         outer_border_tolerance: Option<f64>,
         movement: Option<NativeTableCellMove>,
         #[serde(default)]
@@ -907,7 +911,12 @@ impl NativeRuntimeCommand {
                 .checked_mul(std::mem::size_of::<
                     crate::document_core::native_interaction::NativeCellPathEntry,
                 >()),
-            Self::TableCellSelection { anchor, focus, .. } => [anchor, focus]
+            Self::TableCellSelection {
+                anchor,
+                focus,
+                summary_only,
+                ..
+            } => [anchor, focus]
                 .into_iter()
                 .flatten()
                 .map(|position| position.cell_path.capacity())
@@ -917,7 +926,13 @@ impl NativeRuntimeCommand {
                         crate::document_core::native_interaction::NativeCellPathEntry,
                     >())
                 })
-                .map(|bytes| bytes.max(CELL_SELECTION_RESERVATION)),
+                .map(|bytes| {
+                    bytes.max(if *summary_only {
+                        CELL_SUMMARY_RESERVATION
+                    } else {
+                        CELL_SELECTION_RESERVATION
+                    })
+                }),
             Self::SelectionRects { selection, .. } => {
                 selection_bytes(selection).map(|input| input.max(1024 * 1024))
             }

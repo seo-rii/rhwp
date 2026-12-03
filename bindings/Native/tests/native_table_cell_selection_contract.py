@@ -104,6 +104,8 @@ def verify(library, nested_fixture):
 
         capabilities = worker.host.call("capabilities")
         assert capabilities["tableCellSelection"] is True
+        assert capabilities["tableCellGridRange"] is True
+        assert capabilities["tableCellSelectionSummary"] is True
         assert capabilities["tableBorderHitTest"] is True
         assert capabilities["tableGridEditing"] is True
         assert capabilities["nestedTableGridEditing"] is True
@@ -173,6 +175,39 @@ def verify(library, nested_fixture):
         font_generation = info["fontGeneration"]
         merged_range = select(anchor=anchor, focus=cell(anchor, 3))
         assert merged_range["selectedCellCount"] == len(merged_range["bounds"]) == 7
+        requested_grid = {"startRow": 0, "startColumn": 0, "endRow": 1, "endColumn": 1}
+        expanded_grid = {**requested_grid, "endRow": 2, "endColumn": 2}
+        assert merged_range["gridRange"] == expanded_grid
+        assert select(anchor=anchor, gridRange=requested_grid) == merged_range
+        summary = select(anchor=anchor, gridRange=requested_grid, summaryOnly=True)
+        assert summary == {**merged_range, "bounds": [], "cellIndices": []}
+        assert select(anchor=anchor, gridRange=requested_grid, summaryOnly=False) == merged_range
+        assert select(anchor=anchor, cells=[6, 0, 6])["cellIndices"] == [0, 6]
+        appearance = accepted(op="tableCellAppearance", target=target,
+                              selection={key: summary[key] for key in ("anchor", "focus")})
+        assert appearance["appearance"]["selectedCellCount"] == summary["selectedCellCount"]
+        before_summary = accepted(op="info")["info"]
+        summary_fields = dict(anchor=anchor, gridRange=requested_grid, summaryOnly=True)
+        for invalid in (
+            dict(anchor=None),
+            dict(gridRange=None),
+            dict(focus=anchor),
+            dict(point={"x": 0, "y": 0}),
+            dict(movement="left"),
+            dict(all=True),
+            dict(extend=True),
+            dict(cells=[0]),
+            dict(outerBorderTolerance=1),
+            dict(page=1),
+            dict(fontGeneration=font_generation + 1),
+            dict(gridRange={**requested_grid, "endRow": 3}),
+            dict(gridRange={**requested_grid, "startColumn": 2}),
+        ):
+            reply = query(**(summary_fields | invalid))
+            assert reply["code"] == "invalidArgument", reply
+        stale = query(**summary_fields, target={**target, "revision": target["revision"] + 1})
+        assert stale["code"] == "staleRevision", stale
+        assert accepted(op="info")["info"] == before_summary
         assert select(anchor=cell(anchor, 1), movement="right")["focus"] == cell(anchor, 1)
         second_row = select(anchor=cell(anchor, 1), movement="down")
         assert second_row["focus"] == cell(anchor, 3)
@@ -185,6 +220,11 @@ def verify(library, nested_fixture):
                 fontGeneration=receipt["fontGeneration"], page=0, anchor=anchor, focus=cell(anchor, 3)
             )
             assert direct["selection"] == merged_range
+            direct_summary = worker.host.request(
+                handle, op="tableCellSelection", expectedRevision=receipt["revision"],
+                fontGeneration=receipt["fontGeneration"], page=0, **summary_fields,
+            )
+            assert direct_summary["selection"] == summary
             assert worker.host.request(handle, op="info") == receipt
         finally:
             worker.host.call("close", handle)
@@ -244,6 +284,9 @@ def verify(library, nested_fixture):
             if node["text"] == "생년월일" and len(node["start"]["cellPath"]) == 2
         )
         nested = select(anchor=first_label)
+        nested_summary = select(anchor=first_label, gridRange=nested["gridRange"], summaryOnly=True)
+        assert nested_summary["selectedCellCount"] == nested["selectedCellCount"]
+        assert nested_summary["anchor"]["cellPath"][:-1] == first_label["cellPath"][:-1]
         nested_center = center(nested["bounds"][0])
         assert select(point=nested_center)["focus"] == first_label
         assert select(anchor=first_label, point=nested_center) == nested
@@ -316,8 +359,20 @@ def verify(library, nested_fixture):
         with NativeWorker(library) as guarded:
             ref, inner, _ = open_insertion_form(guarded, nested_fixture, level)
             before = guarded.wait(guarded.submit({"op": "info"}))["info"]
+            query_fields = dict(op="tableCellSelection", target=ref, page=0, anchor=inner,
+                                fontGeneration=before["fontGeneration"])
+            cell_reply = guarded.wait(guarded.submit(query_fields))
+            assert cell_reply["ok"], cell_reply
+            cell_selection = cell_reply["selection"]
+            summary_reply = guarded.wait(guarded.submit({
+                **query_fields, "gridRange": cell_selection["gridRange"], "summaryOnly": True,
+            }))
+            assert summary_reply["ok"], summary_reply
+            summary = summary_reply["selection"]
+            assert not summary["gridEditable"], summary
             request = {"op": "executeCommand", "target": ref, "command": {"command": "editTableGrid",
-                       "selection": {"anchor": inner, "focus": inner}, "all": False, "action": {"kind": "deleteRow"}}}
+                       "selection": {key: summary[key] for key in ("anchor", "focus")},
+                       "all": False, "action": {"kind": "deleteRow"}}}
             rejected = guarded.wait(guarded.submit(request))
             assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
             assert guarded.wait(guarded.submit({"op": "info"}))["info"] == before
