@@ -153,7 +153,7 @@ def run(library):
             worker.host.call("close", handle)
 
         # Exercise the same viewer -> editor path as the integrated Mobile host.
-        reopened = worker.wait(worker.open_bytes(hwp, replace=target["documentId"]))
+        reopened = worker.wait(worker.open_bytes(hwp, replace=target))
         assert reopened["ok"], reopened
         opened = reopened["info"]
         target = {"documentId": opened["documentId"], "revision": opened["revision"]}
