@@ -217,7 +217,8 @@ def check_inline_affinity(library):
                 return outcome
 
             point = {"section": 0, "paragraph": 0, "cellPath": [], "scalarOffset": 0}
-            edit("beginEdit", selection={"anchor": point, "focus": point})
+            run(worker, {"op": "beginEdit", "target": current,
+                         "selection": {"anchor": point, "focus": point}})
             edit("executeCommand", command={"command": "insertEquation", "script": "x + y"})
             if side:
                 point["inlineAffinity"] = side
