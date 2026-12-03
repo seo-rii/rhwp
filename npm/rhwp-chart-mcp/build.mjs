@@ -1,4 +1,5 @@
 // npm ci && npm run build produces the standalone stdio server used by Office.
+import { templates } from './variants.mjs'
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile, copyFile, mkdir, readdir } from 'node:fs/promises'
@@ -39,7 +40,7 @@ try {
   await writeFile(join(stage, 'THIRD_PARTY_LICENSES'), notices)
   await copyFile(join(here, '../../LICENSE'), join(stage, 'LICENSE'))
   await mkdir(join(stage, 'templates'))
-  for (const kind of ['column', 'line', 'pie']) await copyFile(join(here, 'templates/' + kind + '.hwpx'), join(stage, 'templates', kind + '.hwpx'))
+  for (const [kind, source] of Object.entries(templates)) await copyFile(join(here, source), join(stage, 'templates', kind + '.hwpx'))
   // Python's tarfile/gzip standard library lets portable builds fix all member
   // timestamps, permissions and owner metadata. Only the build uses Python.
   execFileSync('python3', ['-c', `

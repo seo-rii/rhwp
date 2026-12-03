@@ -1,3 +1,4 @@
+import { templates } from './variants.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { execFile } from 'node:child_process'
@@ -41,10 +42,10 @@ test('standalone MCP creates and reopens editable Hancom charts in HWP5 and HWPX
     const source = await readFile(blank)
     await run(['edit', 'insert-text', blank, '--text', '사업보고서', '-o', body, '--json'])
     let input = body
-    for (const [n, kind] of ['column', 'line', 'pie'].entries()) {
+    for (const [n, kind] of Object.keys(templates).entries()) {
       const output = join(dir, kind + '.' + ext)
       const labels = ['하나,둘', '셋'], series = [{ name: '매출' + n, values: [n + 1.5, 35 - n] }]
-      if (kind === 'line') series.push({ name: '수익', values: [-6, 10] })
+      if (!['pie', 'explodedPie', 'column'].includes(kind)) series.push({ name: '수익', values: [-6, 10] })
       const result = await call({ path: input, output, labels, series, kind, offset: 2, width: 30000, height: 15000 })
       assert.equal(result.outputFormat, ext === 'hwp' ? 'hwp5' : 'hwpx')
       const info = await run(['charts', output, '--json']), chart = info.charts[result.chart - 1]

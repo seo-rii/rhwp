@@ -1,4 +1,6 @@
+import { templates } from './variants.mjs'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { link, lstat, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { dirname, extname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -19,7 +21,7 @@ const index = z.number().int().min(0).max(2 ** 31 - 1)
 const size = z.number().int().min(1).max(300000)
 export const argumentsSchema = z.object({
   path: z.string().min(1), output: z.string().min(1),
-  kind: z.enum(['column', 'line', 'pie']).default('column'),
+  kind: z.enum(Object.keys(templates)).default('column'),
   section: index.default(0), paragraph: index.default(0), offset: index.default(0),
   width: size.default(32250), height: size.default(18750),
   labels: z.array(label).min(1).max(256),
@@ -27,7 +29,7 @@ export const argumentsSchema = z.object({
 }).strict()
 
 export const tool = {
-  name: 'hwp_insert_chart', description: '현재 HWP/HWPX 본문 문단에 데이터를 다시 편집할 수 있는 차트를 삽입한다. kind는 column(묶은 세로 막대), line(표식이 있는 꺾은선), pie(원형, 한 계열)다. labels는 가로축, series는 계열 이름과 순서대로 대응하는 숫자다. section, paragraph, offset은 0부터, width와 height는 HWPUNIT(1/7200 inch)이다. 반환한 chart는 1부터 시작하며 hwp_set_chart_data에 쓴다.',
+  name: 'hwp_insert_chart', description: '현재 HWP/HWPX 본문 문단에 데이터를 다시 편집할 수 있는 차트를 삽입한다. 가로·세로 막대와 선에는 누적·100% 누적 형식이 있다. pie·explodedPie는 한 계열을 받는다. labels는 가로축, series는 계열 이름과 순서대로 대응하는 숫자다. section, paragraph, offset은 0부터, width와 height는 HWPUNIT(1/7200 inch)이다. 반환한 chart는 1부터 시작하며 hwp_set_chart_data에 쓴다.',
   inputSchema: z.toJSONSchema(argumentsSchema, { io: 'input', unrepresentable: 'any' }),
 }
 
@@ -58,7 +60,8 @@ function nativeData({ labels, series }) {
 }
 
 async function editedTemplate(bin, dir, args, signal) {
-  const source = fileURLToPath(new URL('templates/' + args.kind + '.hwpx', import.meta.url))
+  const installed = fileURLToPath(new URL('templates/' + args.kind + '.hwpx', import.meta.url))
+  const source = existsSync(installed) ? installed : fileURLToPath(new URL(templates[args.kind], import.meta.url))
   const output = join(dir, 'template.hwpx')
   const data = nativeData(args)
   await native(bin, ['edit', 'set-chart-data', source, '--chart', '1', '--data', data, '-o', output, '--json'], signal)
@@ -225,7 +228,7 @@ async function native(bin, args, signal) {
 
 export async function insertChart(raw, { bin = process.env.RHWP_BIN || 'rhwp', signal } = {}) {
   const args = argumentsSchema.parse(raw)
-  if (args.kind === 'pie' && args.series.length !== 1) throw Error('원형 차트에 한 계열을 지정하세요.')
+  if (['pie', 'explodedPie'].includes(args.kind) && args.series.length !== 1) throw Error('원형 차트에 한 계열을 지정하세요.')
   if (args.series.some(s => s.values.length !== args.labels.length)) throw Error('레이블 수와 계열별 값 수가 일치해야 합니다.')
   const source = resolve(args.path), output = resolve(args.output), ext = extname(source).toLowerCase()
   if (!['.hwpx', '.hwp'].includes(ext) || extname(output).toLowerCase() !== ext || source === output) throw Error('원본과 같은 형식의 새 출력 경로를 지정하세요.')
