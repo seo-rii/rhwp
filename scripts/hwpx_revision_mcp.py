@@ -313,9 +313,10 @@ class Review:
 
     def locations(self, tc):
         for name, part in self.sections.items():
+            boundaries = {m.start for m in part.markers.get(tc, ()) if m.attrs.get("paraend") in ("1", "true")}
             for paragraph, start, end in part.spans.get(tc, ()):
                 yield {"part": name, "paragraph": part.ordinal[paragraph],
-                       "startByte": start, "endByte": end}
+                       "startByte": start, "endByte": end, **({"paragraphEnd": True} if end in boundaries else {})}
             for node in part.formats.get(tc, ()):
                 paragraph = ancestor(node, PARA + "p")
                 yield {"part": name, "paragraph": part.ordinal[paragraph],
@@ -363,8 +364,15 @@ class Review:
             raise ValueError("Source changed; read the current document again")
         if any(type(n) is not int or n < 0 for n in (section, paragraph)):
             raise ValueError("Invalid section or paragraph")
+        boundary = None
+        if "\n" in original or "\n" in replacement:
+            marked, plain = (original, replacement) if "\n" in original else (replacement, original)
+            if marked.count("\n") != 1 or marked.replace("\n", "") != plain or marked.startswith("\n") or marked.endswith("\n"):
+                raise ValueError("A tracked paragraph split or join requires text on both sides of exactly one paragraph break")
+            boundary = "join" if marked == original else "split"
+            anchor, following = marked.split("\n")
         if (not original or original == replacement or not author.strip() or len(author) > 128
-                or any(ord(c) < 32 for c in original + replacement + author)):
+                or any(ord(c) < 32 for c in (original + replacement).replace("\n", "") + author)):
             raise ValueError("Provide a distinct plain-text replacement and reviewer")
         name = f"Contents/section{section}.xml"
         if name not in self.sections:
@@ -411,39 +419,25 @@ class Review:
         if any(ancestor(n, PARA + "p") is p for tc in part.incomplete for n in part.markers[tc]):
             raise ValueError("Paragraph has incomplete tracked changes")
 
-        # Collect characters from consecutive text nodes, keeping byte offsets and
-        # their owning runs. Controls (including existing revision markers)
-        # divide the paragraph into independent searchable ranges.
-        ranges = [[]]
-        for run in p.children:
-            if run.name != PARA + "run":
-                ranges.append([])
-                continue
-            for node in run.children:
-                if node.name != PARA + "t":
-                    ranges.append([])
-                    continue
-                left = node.body
-                for child in [*node.children, None]:
-                    right = child.start if child else node.close
-                    raw = part.xml.data[left:right].decode("utf-8")
-                    if "<" in raw or "\r" in raw:
-                        ranges.append([])
-                    else:
-                        for token in re.finditer(r"&[^;]+;|[^&]", raw, re.S):
-                            entity = token[0]
-                            if entity.startswith("&#x"):
-                                value = chr(int(entity[3:-1], 16))
-                            elif entity.startswith("&#"):
-                                value = chr(int(entity[2:-1]))
-                            else:
-                                value = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&apos;": "'", "&quot;": '"'}.get(entity, entity)
-                            end = left + len(entity.encode())
-                            ranges[-1].append((value, left, end, run, node))
-                            left = end
-                    if child:
-                        ranges.append([])
-                        left = child.end
+        ranges = text_ranges(part, p)
+        neighbour = None
+        if boundary:
+            # A paragraph-end revision must own the actual boundary. Fields,
+            # nested controls and independently tracked ranges have other owners.
+            first_text = boundary_text(part, p, ranges)
+            if boundary == "join":
+                siblings = p.parent.children
+                pos = siblings.index(p) + 1
+                if pos >= len(siblings) or siblings[pos].name != PARA + "p":
+                    raise ValueError("There is no adjacent paragraph in the same text list")
+                neighbour = siblings[pos]
+                second_text = boundary_text(part, neighbour, text_ranges(part, neighbour))
+                if not first_text.endswith(anchor) or not second_text.startswith(following):
+                    raise ValueError("Original text does not match both sides of the paragraph boundary")
+                original = anchor
+            else:
+                if set(p.attrs) - {"id", "merged", "paraPrIDRef", "styleIDRef", "columnBreak", "pageBreak"}:
+                    raise ValueError("Splitting this paragraph would duplicate unknown paragraph properties")
         match = None
         for chars in ranges:
             decoded = "".join(c[0] for c in chars)
@@ -472,6 +466,11 @@ class Review:
         right = changed[-1][2] if changed else left
         last = changed[-1] if changed else first
         new_text = replacement[prefix:len(replacement) - suffix]
+        structural_edits = []
+        if boundary:
+            first = last = match[len(anchor) - 1]
+            left = right = first[2]
+            changed, new_text = (match, "") if boundary == "join" else ([], "\n")
         refs = [n for n in self.header.elements if n.name == HEAD + "refList"]
         if len(refs) != 1 or refs[0].empty:
             raise ValueError("Expected a single populated header reference list")
@@ -507,7 +506,33 @@ class Review:
             identifier = str(tc + len(inserted))
             marker = marker_id + len(inserted)
             inserted.append((kind, identifier))
-            if kind == "Delete":
+            if boundary:
+                mark = kind.lower()
+                fragment = (f'<{start_prefix}{mark}Begin Id="{marker}" TcId="{identifier}"/>'
+                            f'<{start_prefix}{mark}End Id="{marker}" TcId="{identifier}" paraend="1"/>').encode()
+                if boundary == "split":
+                    run, text = first[3:5]
+                    if set(run.attrs) - {"charPrIDRef"} or set(text.attrs) - {"http://www.w3.org/XML/1998/namespace}space"}:
+                        raise ValueError("Splitting this run would duplicate unknown properties")
+                    source = part.xml.data
+                    # The original paragraph keeps its ID and page/column break.
+                    # A zero paragraph ID is the native unassigned value.
+                    extra = [(a - p.start, b - p.start, new)
+                             for key in ("id", "pageBreak", "columnBreak") if key in p.attrs
+                             for a, b, new in [part.xml.attribute_edit(p, key, "0")]]
+                    header = source[p.start:p.body]
+                    for a, b, new in sorted(extra, reverse=True):
+                        header = header[:a] + new + header[b:]
+                    fragment += (source[text.close:text.end] + source[run.close:run.end] + source[p.close:p.end] +
+                                 header + source[run.start:run.body] + source[text.start:text.body])
+                else:
+                    if "merged" in neighbour.attrs:
+                        structural_edits.append(part.xml.attribute_edit(neighbour, "merged", "1"))
+                    else:
+                        structural_edits.append((neighbour.body - 1, neighbour.body - 1, b' merged="1"'))
+                    structural_edits.extend(erase(n) for n in neighbour.children if n.name == PARA + "linesegarray")
+                text_edits[left].extend(fragment)
+            elif kind == "Delete":
                 text_edits[left].extend(f'<{start_prefix}deleteBegin Id="{marker}" TcId="{identifier}"/>'.encode())
                 text_edits[right].extend(f'<{end_prefix}deleteEnd Id="{marker}" TcId="{identifier}" paraend="0"/>'.encode())
             else:
@@ -547,7 +572,7 @@ class Review:
                 metadata = [(a, b, changes + authors[0][2])]
             else:
                 metadata += authors
-        edits = {name: [(pos, pos, bytes(markers)) for pos, markers in text_edits.items()] + [erase(n) for n in p.children if n.name == PARA + "linesegarray"],
+        edits = {name: structural_edits + [(pos, pos, bytes(markers)) for pos, markers in text_edits.items()] + [erase(n) for n in p.children if n.name == PARA + "linesegarray"],
                  "Contents/header.xml": metadata}
         expected_ids = set(self.records) | {i for _, i in inserted}
         data, reopened = self.rebuild(edits, expected_ids)
@@ -591,6 +616,52 @@ class Review:
                 if identifier in expected_records and len(nodes) != (len(after.formats.get(identifier, ())) if after else 0):
                     raise ValueError("An independent tracked formatting reference changed")
         return result, reviewed
+
+
+def text_ranges(part, p):
+    # Collect characters from consecutive text nodes, keeping byte offsets and
+    # their owning runs. Controls (including existing revision markers)
+    # divide the paragraph into independent searchable ranges.
+    ranges = [[]]
+    for run in p.children:
+        if run.name != PARA + "run":
+            ranges.append([])
+            continue
+        for node in run.children:
+            if node.name != PARA + "t":
+                ranges.append([])
+                continue
+            left = node.body
+            for child in [*node.children, None]:
+                right = child.start if child else node.close
+                raw = part.xml.data[left:right].decode("utf-8")
+                if "<" in raw or "\r" in raw:
+                    ranges.append([])
+                else:
+                    for token in re.finditer(r"&[^;]+;|[^&]", raw, re.S):
+                        entity = token[0]
+                        if entity.startswith("&#x"):
+                            value = chr(int(entity[3:-1], 16))
+                        elif entity.startswith("&#"):
+                            value = chr(int(entity[2:-1]))
+                        else:
+                            value = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&apos;": "'", "&quot;": '"'}.get(entity, entity)
+                        end = left + len(entity.encode())
+                        ranges[-1].append((value, left, end, run, node))
+                        left = end
+                if child:
+                    ranges.append([])
+                    left = child.end
+    return ranges
+
+
+def boundary_text(part, para, groups):
+    if (any(child.name not in (PARA + "run", PARA + "linesegarray") for child in para.children)
+            or any(child.name != PARA + "t" or child.children or b"<" in part.xml.data[child.body:child.close] for run in para.children if run.name == PARA + "run" for child in run.children)
+            or any("charTcId" in run.attrs for run in para.children)
+            or "paraTcId" in para.attrs or para.attrs.get("merged") in ("1", "true")):
+        raise ValueError("Tracked paragraph boundaries require adjacent plain-text paragraphs")
+    return "".join(c[0] for group in groups for c in group)
 
 
 def next_xml_id(values):
@@ -1117,7 +1188,7 @@ TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
-    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one body paragraph or a paragraph in its table cell. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text.",
+    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one body paragraph or a paragraph in its table cell. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text. To split or join paragraphs, add or remove one newline between matching adjacent text anchors.",
            {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
             "cell": {"type": "object", "properties": {k: {"type": "integer", "minimum": 0}
                      for k in ("table", "row", "column", "paragraph")}, "additionalProperties": False,
