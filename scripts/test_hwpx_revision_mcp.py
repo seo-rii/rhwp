@@ -206,6 +206,39 @@ class Revisions(unittest.TestCase):
         kept = self.decide(source, "1", "accept")
         self.assertEqual(Review(kept).list(0)["revisions"][0]["preview"], "나")
 
+    def test_record_split_and_join_at_styled_text_boundaries(self):
+        def propose(xml, original, replacement, tag):
+            review = Review(package(xml, []))
+            out = self.root / (tag + ".hwpx")
+            receipt = review.track_replacement(0, 0, original, replacement, "Reviewer", review.sha, out)
+            data = out.read_bytes()
+            ident = receipt["deleteId"] or receipt["insertId"]
+            self.assertTrue(Review(data).list(0)["revisions"][0]["locations"][0]["paragraphEnd"])
+            return data, ident
+        def visible(data):
+            return ["".join(p.itertext()) for p in ET.fromstring(entry(data, SECTION))]
+        split = body("앞&amp;뒤").replace('<hp:p ', '<hp:p id="42" pageBreak="1" ', 1).replace('<hp:run>', '<hp:run charPrIDRef="4">')
+        for decision, expected in (("accept", ["앞&", "뒤"]), ("reject", ["앞&뒤"])):
+            data, tc = propose(split, "앞&뒤", "앞&\n뒤", "split-" + decision)
+            result = self.decide(data, tc, decision)
+            self.assertEqual(visible(result), expected)
+            if decision == "accept":
+                self.assertIn(b'pageBreak="0"', entry(result, SECTION))
+                self.assertEqual(entry(result, SECTION).count(b'charPrIDRef="4"'), 2)
+                self.assertEqual(entry(result, SECTION).count(b'id="42"'), 1)
+        xml = body("앞&amp;") + body("뒤").replace('<hp:run>', '<hp:run charPrIDRef="9">')
+        for decision, expected in (("accept", ["앞&뒤"]), ("reject", ["앞&", "뒤"])):
+            # Each decision writes a new file.
+            (self.root / f"1-{decision}.hwpx").unlink()
+            data, tc = propose(xml, "&\n뒤", "&뒤", "join-" + decision)
+            self.assertEqual(visible(self.decide(data, tc, decision)), expected)
+        for source, original, replacement in [(xml, "앞\n뒤", "앞뒤"), (xml, "&\n뒤", "새글"),
+                                              (body("앞") + body(span("insert", 1, "뒤")), "앞\n뒤", "앞뒤")]:
+            review = Review(package(source, [R1] if "insertBegin" in source else []))
+            with self.assertRaises(ValueError):
+                review.track_replacement(0, 0, original, replacement, "Reviewer", review.sha, self.root / "unsupported.hwpx")
+        self.assertFalse((self.root / "unsupported.hwpx").exists())
+
     def test_paragraph_mark_resolution_reflows_and_preserves_tracked_neighbour(self):
         first = body("앞" + span("delete", 2, "", paraend=1)).replace('</hp:p>', '<hp:linesegarray/></hp:p>')
         second = body(span("insert", 1, "뒤")).replace('merged="0"', 'merged="1"')
