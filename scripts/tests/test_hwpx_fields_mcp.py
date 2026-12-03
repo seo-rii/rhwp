@@ -74,6 +74,49 @@ def fields(src):
 
 
 class Fields(unittest.TestCase):
+    def test_native_hwp5_dates_references_and_number_series(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            # Canonical HWP5 source with a real Hancom block bookmark.
+            run("export-hwpx", BLOCK, w / "source.hwpx")
+            src = w / "source.hwp"
+            run("convert", w / "source.hwpx", src)
+            operations = [
+                {"action": "insert", "kind": "date", "asOf": "2034-12-08"},
+                {"action": "insert", "kind": "ref", "bookmark": "한", "display": "text"},
+                {"action": "insert", "kind": "ref", "bookmark": "한", "display": "page"},
+                {"action": "insert", "kind": "sequence", "sequenceName": "그림"},
+                {"action": "insert", "kind": "sequence", "sequenceName": "표"},
+                {"action": "insert", "kind": "sequence", "sequenceName": "그림"},
+                {"action": "refresh", "kind": "date", "asOf": "2035-05-09"},
+            ]
+            ids = []
+            current = src
+            for i, op in enumerate(operations):
+                out = w / f"edited-{i}.hwp"
+                if op["action"] == "insert":
+                    op["paragraph"] = 1
+                result = call(current, out, **op)
+                self.assertFalse(result.get("isError"), result)
+                self.assertEqual(result["structuredContent"]["outputFormat"], "hwp5")
+                if "fieldId" in result["structuredContent"]:
+                    ids.append(str(result["structuredContent"]["fieldId"]))
+                current = out
+            run("export-hwpx", current, w / "final.hwpx")
+            values = {identifier: value for _, identifier, _, value in fields(w / "final.hwpx")}
+            self.assertEqual(values[ids[0]], "2035년 5월 9일")
+            self.assertTrue(values[ids[1]])
+            self.assertTrue(values[ids[2]].isdigit())
+            self.assertEqual([values[i] for i in ids[3:]], ["1", "1", "2"])
+            noop = w / "noop.hwp"
+            self.assertEqual(call(current, noop, action="refresh", kind="sequence")["structuredContent"]["changedCount"], 0)
+            self.assertEqual(noop.read_bytes(), current.read_bytes())
+            noncanonical = w / "noncanonical.hwp"
+            noncanonical.write_bytes(src.read_bytes() + bytes(512))
+            refused = w / "refused.hwp"
+            self.assertTrue(call(noncanonical, refused, action="insert", kind="date")["isError"])
+            self.assertFalse(refused.exists())
+
     def test_sequence_refresh_across_sections_keeps_two_digit_run_styles(self):
         with tempfile.TemporaryDirectory() as d:
             w = Path(d)
