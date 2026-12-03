@@ -373,7 +373,7 @@ class Revisions(unittest.TestCase):
         original = binary.read_bytes()
         baseline = binary_inventory(original, 220)
         self.assertTrue(baseline["revisions"][-1]["canAccept"])
-        self.assertEqual([r["id"] for r in baseline["revisions"] if r["canReject"]], ["221", "222", "224", "225", "226", "227", "229"])
+        self.assertEqual([r["id"] for r in baseline["revisions"] if r["canReject"]], ["221", "222", "223", "224", "225", "226", "227", "229"])
         out = self.root / "resolved.hwp"
         args = {"path": str(binary), "id": "229", "decision": "accept", "expectedSha256": baseline["sha256"], "output": str(out)}
 
@@ -808,6 +808,34 @@ class Revisions(unittest.TestCase):
                     self.assertEqual(edited,original)
                 else:
                     self.assertEqual(edited.count("통계학".encode("utf-16-le")),original.count("통계학".encode("utf-16-le"))+1)
+
+    @unittest.skipUnless(os.environ.get("RHWP_BIN"), "Reopen the intermediate empty cell with the native CLI")
+    def test_whole_cell_replacement_reopens_an_empty_cell_between_rejections(self):
+        source = REAL.parents[3]/"samples/issue5169_viewtext_changetracking.hwp"
+        def result(name, **args):
+            response=reply({"method":"tools/call","params":{"name":name,"arguments":args}})
+            self.assertFalse(response.get("isError"),response)
+            return json.loads(response["content"][0]["text"])
+        proposed = self.root/"proposal.hwp"
+        change = result("hwp_track_text_replacement",path=str(source),output=str(proposed),
+            expectedSha256=hashlib.sha256(source.read_bytes()).hexdigest(),section=0,paragraph=89,
+            cell=dict(table=0,row=0,column=1,paragraph=0),original="성명",replacement="이름",author="교정팀")
+        current,sha = proposed,change["sha256"]
+        for key,expected in (("insertId",""),("deleteId","성명")):
+            target=self.root/(key+".hwp")
+            decided=result("hwp_decide_revision",path=str(current),output=str(target),id=change[key],
+                           decision="reject",expectedSha256=sha)
+            projected=self.root/(key+".hwpx")
+            subprocess.run([os.environ["RHWP_BIN"],"export-hwpx",target,projected],check=True,capture_output=True)
+            xml=ET.fromstring(entry(projected.read_bytes(),SECTION))
+            paragraphs=xml.findall("{"+PARA+"p")
+            cells=list(paragraphs[89].iter("{"+PARA+"tc"))
+            self.assertEqual("".join(t.text or "" for t in cells[1].iter("{"+PARA+"t")),expected)
+            current,sha=target,decided["sha256"]
+        self.assertEqual(decided["remaining"],229)
+        original,restored=compound_streams(source),compound_streams(current)
+        for name in ("BodyText/Section0","ViewText/Section0"):
+            self.assertEqual(zlib.decompress(original[name],-15),zlib.decompress(restored[name],-15))
 
     def test_unique_three_paragraph_context_for_body_edits(self):
         def frames(words):
