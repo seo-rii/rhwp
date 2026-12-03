@@ -17,7 +17,7 @@ import sys
 import zlib
 import tempfile
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers import expat
@@ -579,6 +579,96 @@ class Review:
         ids = dict(inserted)
         return {"written": True, "sourceSha256": self.sha, "sha256": reopened.sha, "remaining": len(expected_ids),
                 "section": section, "paragraph": paragraph, **({"cell": cell} if cell is not None else {}), "deleteId": ids.get("Delete"), "insertId": ids.get("Insert")}
+
+    def preserve_edits(self, before, after, expected, output):
+        if self.sha != expected or not self.records:
+            raise ValueError("Expected the original pending revision source")
+        edits = {}
+        count = 0
+        with zipfile.ZipFile(io.BytesIO(self.data)) as source, zipfile.ZipFile(io.BytesIO(before)) as previous, zipfile.ZipFile(io.BytesIO(after)) as edited:
+            for archive in (previous,edited):
+                parts = archive.infolist()
+                if len(parts)>4096 or len({f.filename for f in parts})!=len(parts) or sum(f.file_size for f in parts)>MAX_EXPANDED:
+                    raise ValueError("Invalid editor projection package")
+            if set(previous.namelist()) != set(edited.namelist()):
+                raise ValueError("Editor changed package structure")
+            for part_name in previous.namelist():
+                old, new = previous.read(part_name), edited.read(part_name)
+                if old == new:
+                    continue
+                if not re.fullmatch(r'Contents/section\d+\.xml',part_name):
+                    raise ValueError("Editor changed a non-body part: "+part_name)
+                original = self.sections.get(part_name)
+                if original is None:
+                    original = Section(source.read(part_name),self.records)
+                    self.sections[part_name] = original
+                old_xml, new_xml = XmlPart(old), XmlPart(new)
+                def body(xml):
+                    return [n for n in xml.elements[0].children if n.name == PARA+'p']
+                source_paras, old_paras, new_paras = map(body,(original.xml,old_xml,new_xml))
+                if not len(source_paras) == len(old_paras) == len(new_paras):
+                    raise ValueError("Body paragraph boundaries changed")
+                replacements, source_edits = [], []
+                def plain(xml, para):
+                    runs = [n for n in para.children if n.name != PARA+'linesegarray']
+                    if (len(runs)!=1 or runs[0].name!=PARA+'run' or len(runs[0].children)!=1
+                            or any(k.endswith('TcId') for n in (para,runs[0]) for k in n.attrs)):
+                        return None
+                    text = runs[0].children[0]
+                    if text.name != PARA+'t' or text.children or text.empty:
+                        return None
+                    content=xml.data[text.body:text.close]
+                    return None if b'<' in content else (text,html.unescape(content.decode()))
+                source_values = [plain(original.xml,p) for p in source_paras]
+                frequencies = Counter(v[1] for v in source_values if v is not None)
+                opened, linked = set(), set()
+                for n in original.xml.elements:
+                    if n.name == PARA+'p' and opened:
+                        linked.add(n)
+                    elif n.name == PARA+'fieldBegin': opened.add(('field',n.attrs.get('id')))
+                    elif n.name == PARA+'fieldEnd': opened.discard(('field',n.attrs.get('beginIDRef')))
+                    elif n.name in MARKS:
+                        kind, side = MARKS[n.name]
+                        key = (kind,n.attrs.get('Id'),n.attrs.get('TcId'))
+                        if side=='Begin': opened.add(key)
+                        else: opened.discard(key)
+                for index,(a,b) in enumerate(zip(old_paras,new_paras)):
+                    if old[a.start:a.end]==new[b.start:b.end]:
+                        continue
+                    actual = source_values[index]
+                    prev, curr = plain(old_xml,a), plain(new_xml,b)
+                    if not actual or not prev or not curr or actual[1]!=prev[1] or prev[1]==curr[1]:
+                        raise ValueError("The source paragraph or editor operation is not plain text")
+                    if frequencies[prev[1]]!=1:
+                        raise ValueError("The source paragraph text must be unique")
+                    orig = source_paras[index]
+                    if original.in_paragraph.get(orig):
+                        raise ValueError("A pending revision overlaps the edited paragraph")
+                    # Reject multi-paragraph fields and unmatched revision boundaries.
+                    if (orig in linked or (index and original.boundary_owners.get(source_paras[index-1]))):
+                        raise ValueError("A pending control or paragraph boundary spans the edited paragraph")
+                    source_edits.append((actual[0].body,actual[0].close,html.escape(curr[1],quote=False).encode()))
+                    # Only permit changed text and its derived line segments in the projection.
+                    def skeleton(xml,p,t):
+                        pieces=[(t.body,t.close,b'')]
+                        pieces.extend((n.start,n.end,b'') for n in p.children if n.name==PARA+'linesegarray')
+                        data=xml.data[p.start:p.end]
+                        for start,end,value in sorted(pieces,reverse=True):
+                            data=data[:start-p.start]+value+data[end-p.start:]
+                        return data
+                    if skeleton(old_xml,a,prev[0])!=skeleton(new_xml,b,curr[0]):
+                        raise ValueError("The editor also changed formatting or paragraph controls")
+                    source_edits.extend((n.start,n.end,b'') for n in orig.children if n.name==PARA+'linesegarray')
+                    replacements.append((a.start,a.end,new[b.start:b.end]))
+                    count += 1
+                if old_xml.patch(replacements)!=new:
+                    raise ValueError("The editor changed section metadata outside the verified paragraphs")
+                edits[part_name] = source_edits
+        if not count:
+            raise ValueError("No ordinary text edit to preserve")
+        result, reviewed = self.rebuild(edits,set(self.records))
+        publish(result,output,'.hwpx')
+        return {"written":True,"sourceSha256":self.sha,"sha256":reviewed.sha,"remaining":len(reviewed.records),"count":count}
 
     def rebuild(self, edits, expected_records):
         # Build and reopen the full result before publishing any output path.
@@ -1376,6 +1466,9 @@ def schema(name, description, props, required):
 
 TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
+    schema("hwp_preserve_revision_text_edits", "Apply verified ordinary edits to untracked plain body paragraphs while preserving every pending HWPX revision. Supply the same editor's complete before and after HWPX projections.",
+           {"path":TEXT,"before":TEXT,"after":TEXT,"expectedSha256":TEXT,"output":TEXT},
+           ["path","before","after","expectedSha256","output"]),
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
     schema("hwp_track_text_replacement", "Record tracked text in an HWPX paragraph or cell, or a matching untracked plain body paragraph in an existing HWP5 revision document. Cell table ordinal, anchor row, anchor column and inner paragraph are zero-based. Original must be unique in contiguous untracked text, including adjacent formatting runs. An empty replacement deletes the text. To split or join paragraphs, add or remove one newline between matching adjacent text anchors.",
@@ -1415,6 +1508,8 @@ def reply(request):
             raise ValueError("Invalid revision tool argument")
         data = load_file(args["path"])
         if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+            if name == "hwp_preserve_revision_text_edits":
+                raise ValueError("Projected text replay currently requires HWPX")
             if name == "hwp_list_revisions":
                 result = binary_inventory(data, args.get("offset", 0))
             elif name == "hwp_decide_revision":
@@ -1439,7 +1534,9 @@ def reply(request):
                 result = binary_inventory(data, 0, proposal=args)
         else:
             review = Review(data)
-            if name == "hwp_list_revisions":
+            if name == "hwp_preserve_revision_text_edits":
+                result = review.preserve_edits(load_file(args["before"]),load_file(args["after"]),args["expectedSha256"],args["output"])
+            elif name == "hwp_list_revisions":
                 result = review.list(args.get("offset", 0))
             elif name == "hwp_track_text_replacement":
                 result = review.track_replacement(args["section"], args["paragraph"], args["original"], args["replacement"],
