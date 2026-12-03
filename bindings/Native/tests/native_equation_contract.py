@@ -180,7 +180,9 @@ def run(library):
         assert equation["properties"]["fontSize"] == 1350, equation
         old_hit = accepted(op="pictureObjectAt", target=target, includeShapes=True, **location)
         plain_hit = accepted(op="pictureObjectAt", target=target, **location)
-        assert old_hit == plain_hit and "equation" not in old_hit, (old_hit, plain_hit)
+        assert "equation" not in old_hit and "equation" not in plain_hit, (old_hit, plain_hit)
+        assert old_hit["shape"] is None and plain_hit["shape"] is None, (old_hit, plain_hit)
+        assert old_hit["picture"] is None and plain_hit["picture"] is None, (old_hit, plain_hit)
 
         accepted(op="beginEdit", target=target, selection=caret(2))
         original = accepted(op="info")["info"]
