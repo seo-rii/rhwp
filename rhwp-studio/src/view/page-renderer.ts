@@ -90,6 +90,24 @@ const IMAGE_RE_RENDER_FALLBACK_DELAY_MS = 1500;
 // 이미지 decode를 빠르게 반영하되, 일반 이미지처럼 전역 반복 재렌더는 피한다.
 const RAW_SVG_EARLY_RE_RENDER_DELAYS_MS = [0, 32, 96, 240] as const;
 
+/** One visible page can have a multi-megabyte legacy image tree. Keep it only
+ * while the synchronous visibility update budgets and paints that same page. */
+interface PaintTree { page: number; json?: string }
+const paintTrees = new WeakMap<PageRenderer, PaintTree>();
+
+export function withVisiblePageTree(renderer: PageRenderer, page: number | undefined, paint: () => void): void {
+  const outer = paintTrees.get(renderer);
+  if (outer) delete outer.json;
+  if (page === undefined) paintTrees.delete(renderer);
+  else paintTrees.set(renderer, { page });
+  try {
+    paint();
+  } finally {
+    if (outer) paintTrees.set(renderer, outer);
+    else paintTrees.delete(renderer);
+  }
+}
+
 export class PageRenderer {
   private reRenderJobs = new Map<number, ReRenderJob>();
   private imageRetryCounts = new Map<number, string>();
@@ -144,6 +162,7 @@ export class PageRenderer {
       || this.renderProfile !== renderProfile
       || this.canvaskitRenderer !== canvaskitRenderer;
     if (!changed) return false;
+    paintTrees.delete(this);
 
     this.cancelAll();
     if (!preserveCanvasKitDiagnostics) this.releaseAllPageDiagnostics();
@@ -307,6 +326,12 @@ export class PageRenderer {
 
   getRenderProfile(): LayerRenderProfile {
     return this.renderProfile;
+  }
+
+  private readPageLayerTree(pageIdx: number): string {
+    const pass = paintTrees.get(this);
+    if (pass?.page === pageIdx) return pass.json ??= this.wasm.getPageLayerTree(pageIdx);
+    return this.wasm.getPageLayerTree(pageIdx);
   }
 
   /** 본문뿐 아니라 쪽 배경의 그림도 포함하며, 확인할 수 없으면 null을 반환한다. */
@@ -912,7 +937,7 @@ export class PageRenderer {
 
     let json: string;
     try {
-      json = this.wasm.getPageLayerTree(pageIdx);
+      json = this.readPageLayerTree(pageIdx);
     } catch {
       return [];
     }
@@ -1099,7 +1124,7 @@ export class PageRenderer {
     const summary: LayerPlaneSummary = emptyLayerPlaneSummary();
     let json: string;
     try {
-      json = this.wasm.getPageLayerTree(pageIdx);
+      json = this.readPageLayerTree(pageIdx);
     } catch (e) {
       console.warn('[PageRenderer] PageLayerTree JSON 조회 실패:', e);
       return summary;
@@ -1354,7 +1379,7 @@ export class PageRenderer {
 
     let json: string;
     try {
-      json = this.wasm.getPageLayerTree(pageIdx);
+      json = this.readPageLayerTree(pageIdx);
     } catch {
       return false;
     }
@@ -1471,6 +1496,7 @@ export class PageRenderer {
    * 문서 경계인 `beginDocument` 다.
    */
   resetImageRetryState(): void {
+    paintTrees.delete(this);
     this.prefetchRequestTokens.clear();
     this.layerSummaryCache.clear();
     this.surfaceLayerCountCache.clear();
@@ -1478,6 +1504,7 @@ export class PageRenderer {
   }
 
   dispose(): void {
+    paintTrees.delete(this);
     this.cancelAll();
     this.imageRetryCounts.clear();
     this.prefetchedImageSignatures.clear();
