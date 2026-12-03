@@ -80,6 +80,31 @@ def run(library):
             inspect(save(), None, ["앞뒤"])
 
 
+        rectangle = accepted(op="executeCommand", target=target, command={
+            "command": "insertShape", "shape": "rectangle", "width": 7200, "height": 3600,
+        })["outcome"]
+        target["revision"] = rectangle["revision"]
+        address = {"section": 0, "paragraph": 1, "control": 0}
+
+        def set_fill(properties):
+            edited = accepted(op="executeCommand", target=target, command={
+                "command": "updateShapeObject", "shape": address, "properties": properties,
+            })["outcome"]
+            target["revision"] = edited["revision"]
+
+        set_fill({"fillType": "solid", "fillBgColor": 0x563412})
+        set_fill({"fillType": "none"})
+        for format in ("hwp", "hwpx"):
+            handle = worker.host.open_bytes(save(format))
+            try:
+                revision = worker.host.request(handle, op="info")["revision"]
+                details = worker.host.request(handle, op="shapeObject", expectedRevision=revision, address=address)
+                assert details["shape"]["properties"]["fillType"] == "none", (format, details)
+            finally:
+                worker.host.call("close", handle)
+        assert capabilities["shapeFillRemoval"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True)

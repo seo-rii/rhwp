@@ -1221,6 +1221,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
         capabilities["shapeObjectProperties"] = true.into();
+        capabilities["shapeFillRemoval"] = true.into();
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();

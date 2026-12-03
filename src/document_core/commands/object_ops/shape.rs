@@ -10,6 +10,21 @@ use crate::model::control::Control;
 use crate::model::event::DocumentEvent;
 use crate::model::paragraph::Paragraph;
 use crate::model::shape::{Caption, CaptionDirection, CaptionVertAlign, ShapeObject};
+use crate::model::style::{Fill, FillType};
+
+fn set_shape_fill_type(fill: &mut Fill, kind: &str) {
+    fill.fill_type = match kind {
+        "solid" => FillType::Solid,
+        "gradient" => FillType::Gradient,
+        "image" => FillType::Image,
+        _ => FillType::None,
+    };
+    if kind == "none" {
+        // HWPX writes a stored solid brush even for None to preserve an
+        // imported empty brush. An explicit removal must discard the old color.
+        fill.solid = None;
+    }
+}
 
 impl DocumentCore {
     pub(crate) fn shape_caption_ref(shape: &ShapeObject) -> Option<&Caption> {
@@ -519,14 +534,6 @@ impl DocumentCore {
             }
 
             // 채우기 (단색)
-            if let Some(v) = json_str(props_json, "fillType") {
-                d.fill.fill_type = match v.as_str() {
-                    "solid" => crate::model::style::FillType::Solid,
-                    "gradient" => crate::model::style::FillType::Gradient,
-                    "image" => crate::model::style::FillType::Image,
-                    _ => crate::model::style::FillType::None,
-                };
-            }
             if let Some(v) = json_i32(props_json, "fillBgColor") {
                 let solid = d.fill.solid.get_or_insert_with(|| {
                     crate::model::style::SolidFill {
@@ -555,6 +562,9 @@ impl DocumentCore {
                         ..Default::default()
                     });
                 solid.pattern_type = v;
+            }
+            if let Some(kind) = json_str(props_json, "fillType") {
+                set_shape_fill_type(&mut d.fill, &kind);
             }
             if let Some(v) = json_i32(props_json, "fillAlpha") {
                 d.fill.alpha = v as u8;
@@ -910,14 +920,6 @@ impl DocumentCore {
                 }
                 d.border_line.attr = attr;
             }
-            if let Some(v) = json_str(props_json, "fillType") {
-                d.fill.fill_type = match v.as_str() {
-                    "solid" => crate::model::style::FillType::Solid,
-                    "gradient" => crate::model::style::FillType::Gradient,
-                    "image" => crate::model::style::FillType::Image,
-                    _ => crate::model::style::FillType::None,
-                };
-            }
             if let Some(v) = json_i32(props_json, "fillBgColor") {
                 let solid = d
                     .fill
@@ -947,6 +949,9 @@ impl DocumentCore {
                         ..Default::default()
                     });
                 solid.pattern_type = v;
+            }
+            if let Some(kind) = json_str(props_json, "fillType") {
+                set_shape_fill_type(&mut d.fill, &kind);
             }
             if let Some(v) = json_i32(props_json, "fillAlpha") {
                 d.fill.alpha = v as u8;
