@@ -167,8 +167,9 @@ internal static class LocalAgentFormattingSmoke
             relief = (await Read(all))["character"]!;
             Require(!relief["engrave"]!.GetValue<bool>() && relief["emboss"]!.GetValue<bool>(), "undo restores prior emboss");
             await Undo();
+            await CheckHeaderFooterAsync(worker, token);
             if (sectionsFile is not null) await CheckSectionsAsync(worker, sectionsFile, token);
-            Console.WriteLine("Native MCP formatting, section settings, list definitions, editor commands and atomic undo passed.");
+            Console.WriteLine("Native MCP formatting, headers, footers, list definitions, editor commands and atomic undo passed.");
 
             LocalAgentContext Context(PageInfo current) => LocalAgentContext.FromSelection(text) with
                 { Source = current.Target, FontGeneration = current.FontGeneration, SelectedRange = all, AddressedTableEdits = true, CanDeleteTableObject = true, CharacterReliefFormatting = true };
@@ -204,6 +205,81 @@ internal static class LocalAgentFormattingSmoke
             async Task Undo() => page = page with { Target = (await worker.UndoAsync(page.Target, token)).Target };
         }
         finally { await worker.CloseAsync(); }
+    }
+
+    private static async Task CheckHeaderFooterAsync(NativeWorkerDispatcher worker, CancellationToken token)
+    {
+        const string original = "기존 머리말";
+        const string replacement = "새 머리말";
+        var page = await worker.NewAsync(token, discardChanges: true);
+        var point = new TextPosition(0, 0, 0, []);
+        var caret = new TextSelection(point, point);
+        await worker.BeginEditAsync(page.Target, caret, token);
+        var typed = await worker.ReplaceAsync(page.Target, "본문", token);
+        page = page with { Target = typed.Target };
+        var header = await worker.GetHeaderFooterAsync(page, true, token);
+        var seeded = await worker.SetHeaderFooterTextAsync(page.Target, header.Section, true, header.ApplyTo, [new(0, original)], token);
+        page = page with { Target = seeded.Target };
+        var context = LocalAgentContext.FromPage(page, await worker.GetAgentPageAsync(page, token));
+        Require(context.CanPropose, "editable header test page");
+        var review = new LocalAgentReview(context)
+        {
+            ReadDocument = (_, tool, snapshot, arguments, cancellation) => tool.Read!(worker, page, snapshot, arguments, cancellation)
+        };
+        string digest = context.ComputeHash();
+        object Call(int id, string name, object arguments) => new { jsonrpc = "2.0", id, method = "tools/call", @params = new { name, arguments } };
+        object Method(int id, string method) => new { jsonrpc = "2.0", id, method };
+        var messages = new[]
+        {
+            Method(0, "initialize"), Method(5, "tools/list"),
+            Call(1, "read_context", new { }), Call(2, "read_header_footer", new { area = "header" }),
+            Call(3, "set_header_footer_text", new { area = "header", paragraph = 0, expectedText = "틀린 머리말", text = replacement, expectedSha256 = digest }),
+            Call(4, "set_header_footer_text", new { area = "header", paragraph = 0, expectedText = original, text = replacement, expectedSha256 = digest }),
+            Call(6, "get_page_layout", new { }),
+            Call(7, "read_header_footer", new { area = "footer" }),
+            Call(8, "get_page_layout", new { page = 2 })
+        };
+        using var input = new StringReader(string.Join('\n', messages.Select(m => JsonSerializer.Serialize(m))));
+        using var output = new StringWriter();
+        await LocalAgentMcpServer.RunAsync(input, output, review, token);
+        var responses = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => JsonNode.Parse(line)!).ToArray();
+        JsonNode Reply(int id) => responses.Single(reply => reply["id"]!.GetValue<int>() == id)["result"]!;
+        var read = JsonNode.Parse(Reply(2)["content"]![0]!["text"]!.GetValue<string>());
+        Require(read?["text"]?.GetValue<string>() == original && read["editable"]?.GetValue<bool>() == true &&
+            read["sourceSection"]?.GetValue<uint>() == header.Section + 1 &&
+            Reply(3)["isError"]!.GetValue<bool>() && Reply(4)["isError"]!.GetValue<bool>() == false,
+            "live header read and stale exact-text rejection over MCP");
+        var layout = JsonNode.Parse(Reply(6)["content"]![0]!["text"]!.GetValue<string>());
+        var paper = (await worker.GetPageSetupAsync(page, token)).Settings;
+        Require(layout?["page"]?.GetValue<uint>() == 1 && layout["section"]?.GetValue<uint>() == 1 &&
+            layout["widthMm"]?.GetValue<double>() == Math.Round(paper.Width * 25.4 / 7200, 2) &&
+            layout["marginsMm"]?["left"]?.GetValue<double>() == Math.Round(paper.MarginLeft * 25.4 / 7200, 2),
+            "live paper dimensions and margins in millimeters over MCP");
+        var footer = JsonNode.Parse(Reply(7)["content"]![0]!["text"]!.GetValue<string>());
+        Require(footer?["area"]?.GetValue<string>() == "footer" && footer["text"]?.GetValue<string>() == "" &&
+            Reply(8)["isError"]!.GetValue<bool>(), "read the blank footer and reject a different page argument");
+        var selectionScope = LocalAgentContext.FromSelection("본문") with { Source = page.Target, FontGeneration = page.FontGeneration };
+        Require(!LocalAgentMcpServer.ToolNames(selectionScope).Intersect(["read_header_footer", "set_header_footer_text", "get_page_layout"]).Any(),
+            "selection-only context must not expose page layout or headers and footers");
+        var edit = review.Edits.Single();
+        var operation = edit.Proposal.Operation!;
+        Require(edit.Status == LocalAgentEditStatus.Pending && operation.DisplayBefore(edit.Before) == original &&
+            (await worker.GetHeaderFooterAsync(page, true, token)).Paragraphs[0].Text == original,
+            "review shows the original header and leaves it unchanged");
+        Require(review.Begin(edit), "approved header edit");
+        var result = await operation.ApplyAsync(worker, page, context, context.RangeFor(edit.Proposal)!, token);
+        review.Finish(edit, LocalAgentEditStatus.Applied);
+        page = page with { Target = result.Target };
+        Require(result.Outcome.DocumentChanged && (await worker.GetHeaderFooterAsync(page, true, token)).Paragraphs[0].Text == replacement &&
+            (await worker.GetHeaderFooterAsync(page, false, token)).Paragraphs[0].Text.Length == 0,
+            "approved header edit leaves footer unchanged");
+        bool refused = false;
+        try { await operation.ApplyAsync(worker, page, context, caret, token); }
+        catch (InvalidOperationException) { refused = true; }
+        Require(refused, "stale revision cannot reapply a header proposal");
+        page = page with { Target = (await worker.UndoAsync(page.Target, token)).Target };
+        Require((await worker.GetHeaderFooterAsync(page, true, token)).Paragraphs[0].Text == original,
+            "one undo restores the header");
     }
 
     private static async Task CheckSectionsAsync(NativeWorkerDispatcher worker, string fixture, CancellationToken token)

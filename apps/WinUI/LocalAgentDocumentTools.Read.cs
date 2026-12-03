@@ -18,6 +18,41 @@ internal static partial class LocalAgentDocumentTools
         tools.Add(new("read_page_image", "View a page of the open document as a PNG. Use this for scanned pages, figures, and visual layout. Page numbers start at 1.",
             new { type = "object", properties = new { page = ReadIndex(1) }, required = new[] { "page" }, additionalProperties = false },
             c => c.Scope == "page" && c.Source is not null && c.FontGeneration is not null, Read: LocalAgentPageImage.ReadAsync));
+        tools.Add(new("get_page_layout", "Read paper size, orientation, margins, columns, border and background for the captured page. Paper measurements are in millimeters.",
+            new { type = "object", properties = new { }, additionalProperties = false },
+            c => c.Scope == "page" && c.Source is not null && c.FontGeneration is not null && c.PageNumber is > 0,
+            Read: async (worker, page, context, args, token) =>
+            {
+                if (args.EnumerateObject().Any())
+                    throw new InvalidDataException("get_page_layout takes no arguments.");
+                if (page.Target != context.Source || page.FontGeneration != context.FontGeneration ||
+                    page.Page + 1 != context.PageNumber)
+                    throw new InvalidOperationException("The captured page has changed. Read the document again.");
+
+                NativePageSetup setup = await worker.GetPageSetupAsync(page, token);
+                NativePageSettings paper = setup.Settings;
+                NativePageBorderFill? border = await worker.SupportsPageBorderFillAsync(token)
+                    ? await worker.GetPageBorderFillAsync(page, token) : null;
+                if (border is not null && border.Section != setup.Section)
+                    throw new InvalidDataException("Page layout responses refer to different sections.");
+                static double Millimeters(double value) => Math.Round(value * 25.4 / 7200, 2);
+                return new
+                {
+                    page = page.Page + 1, section = setup.Section + 1,
+                    widthMm = Millimeters(paper.Width), heightMm = Millimeters(paper.Height),
+                    paper.Landscape, paper.Binding,
+                    marginsMm = new
+                    {
+                        left = Millimeters(paper.MarginLeft), right = Millimeters(paper.MarginRight),
+                        top = Millimeters(paper.MarginTop), bottom = Millimeters(paper.MarginBottom),
+                        header = Millimeters(paper.MarginHeader), footer = Millimeters(paper.MarginFooter),
+                        gutter = Millimeters(paper.MarginGutter),
+                    },
+                    columns = setup.Columns is { } columns
+                        ? new { columns.Count, columns.Kind, columns.SameWidth, gapMm = Millimeters(columns.Gap) } : null,
+                    borderAndBackground = border?.Properties,
+                };
+            }));
         Add("read_paragraphs", "Read body paragraphs in document order. Indexes and offsets are zero-based Unicode scalars. Continue with nextFrom and nextOffset.",
             new { section = index, from = index, count = ReadIndex(1, 50), offset = index }, ["section", "from", "count"]);
         Add("get_selection", "Read the text and range selected when the user sent the message.", new { }, []);
