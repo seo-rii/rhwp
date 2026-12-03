@@ -23,9 +23,10 @@ OWNER = "rhwp:toc:v1"
 FIELD = "TABLEOFCONTENTS"
 FILE = {"type": "string", "minLength": 1}
 INDEX = {"type": "integer", "minimum": 0}
-TOOL = schema("hwp_set_toc", "Insert or update an editable HWPX or losslessly convertible HWP5 table-of-contents field. Includes actual body outline headings and their final printed page numbers. Insert after a zero-based paragraph (default: section 0, paragraph 0). Update the existing managed TOC after heading or layout changes.",
-              {"path": FILE, "output": FILE, "action": {"type": "string", "enum": ["insert", "update"]},
-               "section": INDEX, "afterParagraph": INDEX, "maxLevel": {"type": "integer", "minimum": 1, "maximum": 7}},
+TOOL = schema("hwp_set_toc", "Insert or update an editable HWPX or losslessly convertible HWP5 table-of-contents field. Includes actual body outline headings and their final printed page numbers. Insert after a zero-based paragraph (default: section 0, paragraph 0). Update a managed TOC or refresh one external tab-leader entry using its current page number and an explicitly addressed matching heading.",
+              {"path": FILE, "output": FILE, "action": {"type": "string", "enum": ["insert", "update", "refreshEntry"]},
+               "section": INDEX, "entryParagraph": INDEX, "headingSection": INDEX, "headingParagraph": INDEX,
+               "headingText": FILE, "originalPage": {"type": "integer", "minimum": 1}, "afterParagraph": INDEX, "maxLevel": {"type": "integer", "minimum": 1, "maximum": 7}},
               ["path", "output", "action"])
 
 
@@ -236,7 +237,71 @@ def edit(data, args, work, binary_marker=False):
     raise ValueError("The page references did not stabilize after repagination.")
 
 
+def external_entry(sections, args):
+    def locate(section_key, paragraph_key):
+        section, paragraph = args.get(section_key, 0), args[paragraph_key]
+        if (type(section) is not int or type(paragraph) is not int or
+                not 0 <= section < len(sections) or not 0 <= paragraph < len(sections[section][2])):
+            raise ValueError("Invalid external TOC address.")
+        path, xml, paragraphs = sections[section]
+        return (section, paragraph), path, xml, paragraphs[paragraph]
+
+    address, path, xml, entry = locate('section', 'entryParagraph')
+    target, _, body_xml, body = locate('headingSection', 'headingParagraph')
+    title = args['headingText']
+    if address == target or not isinstance(title, str) or not title.strip() or paragraph_text(body_xml, body) != title:
+        raise ValueError("The addressed heading does not match headingText.")
+    nodes = []
+    for run in entry.children:
+        if run.name == PARA+'linesegarray':
+            continue
+        if run.name != PARA+'run' or any(child.name != PARA+'t' for child in run.children):
+            raise ValueError("The entry contains unrelated controls.")
+        nodes.extend(run.children)
+    tab = None
+    for node in nodes:
+        for child in node.children:
+            if child.name != PARA+'tab':
+                raise ValueError("The entry contains unsupported inline controls.")
+            tab = child
+    if tab is None or not tab.attrs.get('leader','0').isdigit() or int(tab.attrs.get('leader','0')) == 0:
+        raise ValueError("The entry must contain a tab leader before its page number.")
+    text = paragraph_text(xml, entry)
+    last = next((node for node in reversed(nodes) if text_content(xml,node).strip()), None)
+    if last is None:
+        raise ValueError("Empty table-of-contents entry.")
+    start = max(tab.end,last.body)
+    digits = re.fullmatch(rb'\s*([1-9][0-9]*)\s*',xml.data[start:last.close])
+    tails = ''.join(html.unescape(xml.data[max(n.body, tab.end):n.close].decode()) for n in nodes if n.close > tab.end)
+    if not digits or tails.strip() != digits[1].decode():
+        raise ValueError("Expected one decimal page number after the tab leader.")
+    label = ' '.join(text[:-len(digits[1])].split())
+    if not (label == ' '.join(title.split()) or label.endswith(' ' + ' '.join(title.split()))):
+        raise ValueError("The entry label does not match its heading.")
+    return target, path, xml, start+digits.start(1), start+digits.end(1), int(digits[1])
+
+
+def refresh_entry(data, args, work):
+    sections, _, _, _ = source_parts(data)
+    target, path, xml, start, end, old = external_entry(sections, args)
+    if type(args['originalPage']) is not int or old != args['originalPage']:
+        raise ValueError("The displayed page number has changed.")
+    candidate = work/'candidate.hwpx'
+    os.close(os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    shown = old
+    for _ in range(8):
+        result = data if shown == old else replace_part(data,path,xml.patch([(start,end,str(shown).encode())]))
+        candidate.write_bytes(result)
+        actual, = page_refs(candidate,[target],work)
+        if actual == shown:
+            return candidate, {'changedCount': int(old != shown), 'originalPage':old, 'page':shown}
+        shown = actual
+    raise ValueError("The page reference did not stabilize after repagination.")
+
+
 def prepared(data, args, work):
+    if args["action"] == "refreshEntry":
+        return refresh_entry(data, args, work)
     _, report = edit(data, args, work, binary_marker=True)
     return work/'candidate.hwpx', report
 
@@ -293,6 +358,9 @@ def recover_toc_paragraph_ids(source, original, baseline):
 def edit_hwp(data, args, work):
     def signature(source, path):
         sections, headings, pair, _ = source_parts(source)
+        if args["action"] == "refreshEntry":
+            target, _, _, _, _, shown = external_entry(sections, args)
+            return shown, page_refs(path, [target], work)
         if not pair:
             raise ValueError("The saved document is missing its managed table of contents")
         section, first, last, _, depth = pair
@@ -308,7 +376,7 @@ def reply(request):
     if method == 'initialize':
         from hwpx_revision_mcp import reply as shared_reply
         result = shared_reply(request)
-        result['serverInfo'] = {'name':'rhwp-toc','version':'1.1.0'}
+        result['serverInfo'] = {'name':'rhwp-toc','version':'1.2.0'}
         return result
     if method == 'tools/list': return {'tools':[TOOL]}
     if method == 'ping': return {}
