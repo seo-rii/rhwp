@@ -6,6 +6,9 @@ This directory separates the shared native ABI from language-specific bindings.
 - `csharp/`: C# P/Invoke wrapper over the shared native library.
 - `swift/`: Swift Package wrapper over the shared native library.
 
+[맞춤법 검사 API](proofreading.md)는 공용 .NET 라이브러리, 로컬 프로세스, HTTP 및 웹 SDK의
+엔진 연결 규약을 설명합니다.
+
 New language bindings are downstream by default. Adding one here requires explicit maintainer
 adoption, a stable compatibility contract, and a tested long-term release path.
 

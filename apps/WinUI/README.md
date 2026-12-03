@@ -50,6 +50,12 @@ ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premu
 & (Join-Path $out "Rhwp.WinUI.exe") (Resolve-Path ".\문서.hwpx").Path
 ```
 
+## 로컬 맞춤법 검사 엔진 연결
+
+WinUI는 다른 .NET 앱과 같은 `Rhwp.Proofreading` 라이브러리를 참조합니다. 앱 호출 코드에서
+`Proofreader`에 로컬 라이브러리 구현이나 `ProcessProofreadingEngine`을 넘깁니다.
+[공용 API와 로컬 실행 파일 규약](../../bindings/proofreading.md)
+
 ## 파일 탐색기 미리 보기
 
 **설정 → 파일 → 파일 탐색기에서 한글 문서 미리 보기**를 켭니다. 탐색기에서 HWP 또는 HWPX를 선택하면 세부 정보 창에 첫 쪽 축소판이 표시됩니다. **Alt+P**로 미리 보기 창을 열면 같은 쪽을 크게 볼 수 있습니다. 이전 버전에서 켜 둔 경우 앱이 시작될 때 축소판을 함께 등록합니다. 파일을 두 번 클릭하면 Windows에서 선택한 기본 앱으로 열립니다. [파일 탐색기 단축키](https://support.microsoft.com/ko-kr/accessibility/windows/keyboard-shortcuts-in-windows)

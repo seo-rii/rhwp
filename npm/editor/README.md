@@ -26,6 +26,21 @@ origin이 `null`이거나 불투명한 환경의 연결은 SDK와 Studio 양쪽�
 npm install @rhwp/editor
 ```
 
+## 웹에서 맞춤법 검사 엔진 호출하기
+
+브라우저에서 쓰는 엔진 구현이나 HTTP 엔진을 `checkProofreading`에 넘깁니다. 검사 범위는
+원문 기준 유니코드 스칼라 오프셋입니다. 호출에는 검사할 텍스트만 필요합니다.
+
+```javascript
+import { checkProofreading, createHttpProofreadingEngine } from '@rhwp/editor/proofreading.js';
+
+const engine = createHttpProofreadingEngine('/api/proofreading');
+const result = await checkProofreading(engine, paragraphText, { signal });
+```
+
+웹에서 직접 실행할 때는 `(request, { signal }) => response` 형식의 JavaScript·WASM
+어댑터를 사용합니다. [맞춤법 검사 API 및 HTTP 연결 규약](https://github.com/edwardkim/rhwp/blob/devel/bindings/proofreading.md)
+
 ## 빠른 시작 — 3줄이면 충분합니다
 
 ```html

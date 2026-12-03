@@ -1,6 +1,18 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--proofreading-contract-only"])
+{
+    await ProofreadingSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--proofreading-fixture", var proofreadingMode, var proofreadingArgument])
+{
+    await ProofreadingSmoke.RunFixtureAsync(proofreadingMode, proofreadingArgument);
+    return;
+}
+
 if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
 {
     await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
@@ -313,6 +325,7 @@ await EditorSmoke.RunAsync(args[1]);
 await LocalAgentSmoke.CheckPageWorkerAsync(args[1]);
 await DirectEditSmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
+await ProofreadingSmoke.RunAsync();
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();
 await LocalAgentSmoke.RunAsync();
