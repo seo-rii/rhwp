@@ -22,7 +22,200 @@ const SECTION_START_BREAK: u8 = 0x03;
 const SECTION_COLUMN_DEF_MASK: u32 = 1 << 0x0002;
 const EXTENDED_CONTROL_UNITS: u32 = 8;
 
+/// Leading section/column declarations describe a section, even when its original
+/// first paragraph also contains a user heading. Keep these controls at position zero.
+pub(super) struct SectionStart {
+    controls: Vec<(Control, Option<Vec<u8>>)>,
+    kind: ColumnBreakType,
+    bits: u8,
+}
+
+impl SectionStart {
+    pub(super) fn leading(para: &Paragraph) -> Result<usize, HwpError> {
+        let count = para
+            .controls
+            .iter()
+            .take_while(|c| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
+            .count();
+        let positions = para.control_utf16_positions();
+        if (0..count).any(|i| positions.get(i).copied() != Some(i as u32 * EXTENDED_CONTROL_UNITS))
+        {
+            return Err(HwpError::RenderError(
+                "구역 정의의 시작 위치를 확인할 수 없습니다.".to_string(),
+            ));
+        }
+        Ok(count)
+    }
+
+    pub(super) fn take(para: &mut Paragraph, count: usize) -> Self {
+        let mut controls = Vec::with_capacity(count);
+        for _ in 0..count {
+            let data = para.ctrl_data_records.first_mut().and_then(Option::take);
+            controls.push((para.remove_control(0), data));
+        }
+        let kind = if matches!(
+            para.column_type,
+            ColumnBreakType::Section | ColumnBreakType::MultiColumn
+        ) {
+            std::mem::take(&mut para.column_type)
+        } else {
+            ColumnBreakType::None
+        };
+        let bits = if para.raw_break_type != 0 {
+            para.raw_break_type & 3
+        } else {
+            match kind {
+                ColumnBreakType::Section => 1,
+                ColumnBreakType::MultiColumn => 2,
+                _ => 0,
+            }
+        };
+        para.raw_break_type &= !3;
+        Self {
+            controls,
+            kind,
+            bits,
+        }
+    }
+
+    pub(super) fn attach(self, para: &mut Paragraph) {
+        for (index, (control, data)) in self.controls.into_iter().enumerate() {
+            insert_leading_control_at(para, index, control);
+            if data.is_some() {
+                para.align_ctrl_data_records();
+                para.ctrl_data_records[index] = data;
+            }
+        }
+        if self.kind != ColumnBreakType::None && para.column_type == ColumnBreakType::None {
+            para.column_type = self.kind;
+        }
+        if self.bits != 0 && para.raw_break_type == 0 {
+            para.raw_break_type = match para.column_type {
+                ColumnBreakType::Page if !para.page_break_synthesized => 4,
+                ColumnBreakType::Column => 8,
+                _ => 0,
+            };
+        }
+        para.raw_break_type |= self.bits;
+        para.invalidate_layout_inputs();
+    }
+}
+
 impl DocumentCore {
+    /// Transfer an owned group to another section of the same document. The source and
+    /// destination retain their own page definitions and their section order.
+    pub fn move_paragraphs_between_sections_native(
+        &mut self,
+        source: usize,
+        first: usize,
+        end: usize,
+        target: usize,
+        before: usize,
+    ) -> Result<(), HwpError> {
+        let bad = || HwpError::RenderError("원본과 목적지 문단을 확인하세요.".to_string());
+        let from = self.document.sections.get(source).ok_or_else(bad)?;
+        let to = self.document.sections.get(target).ok_or_else(bad)?;
+        if source == target
+            || first >= end
+            || end > from.paragraphs.len()
+            || before > to.paragraphs.len()
+        {
+            return Err(bad());
+        }
+        let source_start = if first == 0 {
+            Some(SectionStart::leading(&from.paragraphs[0])?)
+        } else {
+            None
+        };
+        let target_start = if before == 0 {
+            to.paragraphs
+                .first()
+                .map(SectionStart::leading)
+                .transpose()?
+        } else {
+            None
+        };
+        super::text_editing::validate_paragraph_move_group(
+            &from.paragraphs[first..end],
+            source_start,
+        )?;
+        // Inserting into an existing multi-paragraph field would change its contents.
+        let invalid_anchor = |paragraphs: &[Paragraph], boundary: usize| {
+            let begins: std::collections::HashSet<_> = paragraphs[..boundary]
+                .iter()
+                .flat_map(|p| &p.controls)
+                .filter_map(|c| match c {
+                    Control::Field(field) => Some(field.field_id),
+                    _ => None,
+                })
+                .collect();
+            paragraphs[boundary..]
+                .iter()
+                .flat_map(|p| &p.orphan_field_ends)
+                .any(|end| end.begin_id_ref == 0 || begins.contains(&end.begin_id_ref))
+        };
+        if invalid_anchor(&from.paragraphs, first) || invalid_anchor(&to.paragraphs, before) {
+            return Err(HwpError::RenderError(
+                "필드 범위를 가로지르는 구역 간 이동입니다.".to_string(),
+            ));
+        }
+
+        self.flush_cell_format_vpos();
+        let rewrap =
+            (self.body_wrap_width(source) - self.body_wrap_width(target)).abs() > f64::EPSILON;
+        let mut origin = std::mem::take(&mut self.document.sections[source].paragraphs);
+        let mut destination = std::mem::take(&mut self.document.sections[target].paragraphs);
+        let origin_header = source_start.map(|n| SectionStart::take(&mut origin[0], n));
+        let destination_header = target_start.map(|n| SectionStart::take(&mut destination[0], n));
+        let mut moved: Vec<_> = origin.drain(first..end).collect();
+        if rewrap {
+            for para in &mut moved {
+                para.invalidate_layout_inputs();
+            }
+        }
+        destination.splice(before..before, moved);
+        if origin.is_empty() {
+            origin.push(Paragraph::new_empty());
+        }
+        if let Some(start) = origin_header {
+            start.attach(&mut origin[0]);
+        }
+        if let Some(start) = destination_header {
+            start.attach(&mut destination[0]);
+        }
+        if first < origin.len() {
+            self.reconnect_moved_lines(&mut origin, first, first == 0);
+        }
+        if rewrap {
+            self.document.sections[target].paragraphs = destination;
+            for paragraph in before..before + end - first {
+                self.reflow_paragraph(target, paragraph);
+            }
+            destination = std::mem::take(&mut self.document.sections[target].paragraphs);
+        }
+        self.reconnect_moved_lines(&mut destination, before, before == 0);
+        if before + end - first < destination.len() {
+            self.reconnect_moved_lines(&mut destination, before + end - first, false);
+        }
+        self.document.sections[source].paragraphs = origin;
+        self.document.sections[target].paragraphs = destination;
+        for index in [source, target] {
+            self.document.sections[index].raw_stream = None;
+            self.document.sections[index].raw_provenance = None;
+        }
+        self.rebuild_derived_state();
+        self.event_log.push(
+            crate::model::event::DocumentEvent::ParagraphRangeTransferred {
+                source,
+                first,
+                end,
+                target,
+                before,
+            },
+        );
+        Ok(())
+    }
+
     /// 본문 캐럿 자리에서 구역을 나눈다. 돌려주는 `section`·`para`는 새 구역의 첫 문단이다.
     pub fn split_section_native(
         &mut self,
