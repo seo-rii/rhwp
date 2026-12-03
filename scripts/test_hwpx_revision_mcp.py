@@ -1,0 +1,180 @@
+"""Run with python3 -m unittest discover -s scripts -p test_hwpx_revision_mcp.py."""
+import io
+import json
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+from xml.etree import ElementTree as ET
+
+from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory
+
+HEADER = "Contents/header.xml"
+SECTION = "Contents/section0.xml"
+REAL = Path(__file__).resolve().parents[1] / "tests/fixtures/issue5169_tracked_visibility/issue5169_viewtext_changetracking.hwpx"
+
+
+def package(section, records):
+    header = f"""<hh:head xmlns:hh="{HEAD[:-1]}"><hh:refList>
+<hh:charProperties><hh:charPr id="4"/><hh:charPr id="9"/></hh:charProperties>
+<hh:paraProperties><hh:paraPr id="2"/><hh:paraPr id="7"/></hh:paraProperties>
+<hh:trackChanges itemCnt="{len(records)}">{''.join(f'<hh:trackChange {r}/>' for r in records)}</hh:trackChanges>
+<hh:trackChangeAuthors itemCnt="1"><hh:trackChangeAuthor id="8" name="서리"/></hh:trackChangeAuthors>
+</hh:refList></hh:head>"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mimetype", "application/hwp+zip")
+        z.writestr(HEADER, header)
+        z.writestr(SECTION, f'<hs:sec xmlns:hs="urn:test:section" xmlns:hp="{PARA[:-1]}">{section}</hs:sec>')
+        z.writestr("BinData/image.png", b"independent payload")
+    return buf.getvalue()
+
+
+def span(kind, tc, text, identity=1, paraend=0):
+    return (f'<hp:{kind}Begin Id="{identity}" TcId="{tc}"/>{text}'
+            f'<hp:{kind}End Id="{identity}" TcId="{tc}" paraend="{paraend}"/>')
+
+
+def body(text):
+    return '<hp:p merged="0"><hp:run><hp:t>' + text + '</hp:t></hp:run></hp:p>'
+
+
+def entry(data, name):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return z.read(name)
+
+
+R1 = 'type="Insert" authorID="8" id="1" hide="0"'
+R2 = 'type="Delete" authorID="8" id="2" hide="1"'
+
+
+class Revisions(unittest.TestCase):
+    def setUp(self):
+        output = tempfile.TemporaryDirectory()
+        self.addCleanup(output.cleanup)
+        self.root = Path(output.name)
+        self.independent = span("delete", 2, "이전 문구")
+        self.source = package(body("왼쪽" + span("insert", 1, "새 &amp; 😀") + self.independent + "오른쪽"), [R1, R2])
+
+    def decide(self, source, tc, decision):
+        model = Review(source)
+        output = self.root / f"{tc}-{decision}.hwpx"
+        result = model.decide(tc, decision, model.sha, output)
+        content = output.read_bytes()
+        self.assertEqual(result["sha256"], Review(content).sha)
+        with zipfile.ZipFile(io.BytesIO(source)) as z:
+            for name in z.namelist():
+                if name not in {HEADER, SECTION}:
+                    self.assertEqual(z.read(name), entry(content, name))
+        return content
+
+    def test_each_decision_keeps_the_other_revision_and_mixed_text_exact(self):
+        for tc, decision, expected in [
+            ("1", "accept", "새 &amp; 😀"), ("1", "reject", ""),
+            ("2", "accept", ""), ("2", "reject", "이전 문구"),
+        ]:
+            with self.subTest(tc=tc, decision=decision):
+                output = self.decide(self.source, tc, decision)
+                original_span = span("insert", 1, "새 &amp; 😀") if tc == "1" else self.independent
+                wanted = entry(self.source, SECTION).decode().replace(original_span, expected).encode()
+                self.assertEqual(entry(output, SECTION), wanted)
+                remaining = Review(output).list(0)
+                self.assertEqual(remaining["total"], 1)
+                self.assertEqual(remaining["revisions"][0]["author"], "서리")
+                self.assertEqual(remaining["revisions"][0]["preview"], "이전 문구" if tc == "1" else "새 & 😀")
+
+    def test_crossing_ranges_and_cross_run_source_text(self):
+        text = ('''<hp:insertBegin Id="1" TcId="1"/>가</hp:t></hp:run>'''
+                '''<hp:run><hp:t><hp:deleteBegin Id="1" TcId="2"/>나'''
+                '''<hp:insertEnd Id="1" TcId="1"/><hp:deleteEnd Id="1" TcId="2"/>''')
+        source = package(body(text), [R1, R2])
+        model = Review(source)
+        listed = model.list(0)["revisions"]
+        self.assertEqual(listed[0]["preview"], "가나")
+        self.assertFalse(listed[0]["canReject"])
+        self.assertFalse(listed[1]["canAccept"])
+        self.assertTrue(listed[0]["canAccept"])
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            self.decide(source, "1", "reject")
+        self.assertFalse((self.root / "1-reject.hwpx").exists())
+        kept = self.decide(source, "1", "accept")
+        self.assertEqual(Review(kept).list(0)["revisions"][0]["preview"], "나")
+
+    def test_paragraph_mark_resolution_reflows_and_preserves_tracked_neighbour(self):
+        first = body("앞" + span("delete", 2, "", paraend=1)).replace('</hp:p>', '<hp:linesegarray/></hp:p>')
+        second = body(span("insert", 1, "뒤")).replace('merged="0"', 'merged="1"')
+        source = package(first + second, [R1, R2])
+        for decision, count in [("accept", 1), ("reject", 2)]:
+            result = self.decide(source, "2", decision)
+            xml = ET.fromstring(entry(result, SECTION))
+            paragraphs = xml.findall("{" + PARA + "p")
+            self.assertEqual(len(paragraphs), count)
+            self.assertEqual("".join(xml.itertext()), "앞뒤")
+            self.assertEqual(Review(result).list(0)["revisions"][0]["preview"], "뒤")
+            self.assertNotIn(b"linesegarray", entry(result, SECTION))
+            if count == 2:
+                self.assertEqual(paragraphs[1].get("merged"), "0")
+
+    def test_formatting_retains_current_or_restores_previous_style(self):
+        para = '<hp:p paraPrIDRef="7" paraTcId="4"><hp:run charPrIDRef="9" charTcId="3"><hp:t>본문</hp:t></hp:run></hp:p>'
+        source = package(para, ['type="CharShape" id="3" charshapeID="4"', 'type="ParaShape" id="4" parashapeID="2"'])
+        for tc, prev, curr, attr in [("3", "4", "9", "charPrIDRef"), ("4", "2", "7", "paraPrIDRef")]:
+            for decision in ["accept", "reject"]:
+                result = self.decide(source, tc, decision)
+                self.assertIn(f'{attr}="{curr if decision == "accept" else prev}"'.encode(), entry(result, SECTION))
+                self.assertEqual(Review(result).list(0)["revisions"][0]["spanCount"], 1)
+
+    def test_hash_mismatch_overwrite_and_dtd_leave_no_new_output(self):
+        review = Review(self.source)
+        target = self.root / "new.hwpx"
+        with self.assertRaisesRegex(ValueError, "changed"):
+            review.decide("1", "accept", "wrong", target)
+        self.assertFalse(target.exists())
+        target.write_bytes(b"do not overwrite")
+        with self.assertRaises(FileExistsError):
+            review.decide("1", "accept", review.sha, target)
+        self.assertEqual(target.read_bytes(), b"do not overwrite")
+        with self.assertRaises(ValueError):
+            XmlPart(b'<!DOCTYPE x [<!ENTITY y "foo">]><x>&y;</x>')
+
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_hwp5_viewtext_before_visibility_projection(self):
+        binary = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
+        origin = binary.read_bytes()
+        listing = binary_inventory(origin, 0)
+        self.assertEqual((listing["total"], listing["nextOffset"]), (229, 20))
+        item = listing["revisions"][0]
+        self.assertEqual((item["kind"], item["preview"], item["author"]), ("Delete", "제도", "400"))
+        self.assertEqual(item["locations"][0]["part"], "ViewText/Section0")
+        self.assertTrue(item["hidden"])
+        self.assertFalse(item["canAccept"] or item["canReject"])
+        self.assertEqual(binary.read_bytes(), origin)
+
+    def test_stdio_and_real_hancom_source(self):
+        commands = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                    {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"},
+                    {"id": 3, "method": "tools/call", "params": {"name": "hwp_list_revisions", "arguments": {"path": str(REAL)}}}]
+        process = subprocess.run([sys.executable, str(Path(__file__).with_name("hwpx_revision_mcp.py"))],
+                                 input="".join(json.dumps(c) + "\n" for c in commands), text=True, capture_output=True, check=True)
+        init, tools, result = (json.loads(line) for line in process.stdout.splitlines())
+        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(len(tools["result"]["tools"]), 2)
+        inventory = json.loads(result["result"]["content"][0]["text"])
+        self.assertEqual((inventory["total"], inventory["nextOffset"]), (229, 20))
+        self.assertEqual(inventory["revisions"][0]["preview"], "제도")
+        self.assertEqual(inventory["revisions"][0]["locations"][0]["part"], SECTION)
+        original = REAL.read_bytes()
+        first = self.decide(original, "1", "accept")
+        second = self.decide(first, "5", "reject")
+        parsed = Review(second)
+        self.assertEqual(len(parsed.records), 227)
+        for tc in ("2", "6", "196"):
+            self.assertEqual(parsed.records[tc].attrs, Review(original).records[tc].attrs)
+        self.assertEqual(entry(second, "BinData/image1.jpg"), entry(original, "BinData/image1.jpg"))
+
+
+if __name__ == "__main__":
+    unittest.main()

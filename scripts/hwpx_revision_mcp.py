@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Source-preserving HWPX tracked-change review over MCP stdio (Python 3.10+)."""
+
+import hashlib
+import html
+import io
+from itertools import islice
+import json
+import os
+import re
+import struct
+import subprocess
+import shutil
+import sys
+import zlib
+import tempfile
+import zipfile
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from xml.parsers import expat
+
+HEAD = "http://www.hancom.co.kr/hwpml/2011/head}"
+PARA = "http://www.hancom.co.kr/hwpml/2011/paragraph}"
+MARKS = {PARA + kind.lower() + end: (kind, end)
+         for kind in ("Insert", "Delete") for end in ("Begin", "End")}
+FORMAT = {"CharShape": (PARA + "run", "charTcId", "charPrIDRef", "charshapeID", HEAD + "charPr"),
+          "ParaShape": (PARA + "p", "paraTcId", "paraPrIDRef", "parashapeID", HEAD + "paraPr")}
+MAX_FILE = 40 * 1024 * 1024
+MAX_EXPANDED = 160 * 1024 * 1024
+TAG_END = re.compile(rb"""(?:[^>"']+|"[^"]*"|'[^']*')*>""")
+ATTR = re.compile(rb"""\s+([^\s=<>/]+)\s*=\s*(["'])(.*?)\2""", re.S)
+
+
+@dataclass(eq=False)
+class Element:
+    name: str
+    attrs: dict
+    start: int
+    body: int
+    parent: object
+    empty: bool
+    close: int = 0
+    end: int = 0
+    children: list = field(default_factory=list)
+
+
+class XmlPart:
+    """Retain source byte offsets. A decision patches only the affected XML tokens."""
+
+    def __init__(self, data):
+        if len(data) > 24 * 1024 * 1024:
+            raise ValueError("HWPX XML part too large")
+        data.decode("utf-8-sig")
+        self.data = data
+        self.elements = []
+        stack = []
+        parser = expat.ParserCreate(namespace_separator="}")
+
+        def open_tag(name, attrs):
+            if len(self.elements) >= 250_000 or len(stack) >= 256:
+                raise ValueError("HWPX XML structure too large")
+            start = parser.CurrentByteIndex
+            match = TAG_END.match(data, start)
+            if not match:
+                raise ValueError("Invalid XML start tag")
+            body = match.end()
+            node = Element(name, attrs, start, body, stack[-1] if stack else None,
+                           data[body - 2:body] == b"/>")
+            if stack:
+                stack[-1].children.append(node)
+            stack.append(node)
+            self.elements.append(node)
+
+        def close_tag(_):
+            node = stack.pop()
+            node.close = node.body if node.empty else parser.CurrentByteIndex
+            node.end = node.body if node.empty else data.index(b">", node.close) + 1
+
+        def reject_doctype(*_):
+            raise ValueError("HWPX XML DTD is unsupported")
+
+        parser.StartElementHandler = open_tag
+        parser.EndElementHandler = close_tag
+        parser.StartDoctypeDeclHandler = reject_doctype
+        parser.Parse(data, True)
+
+    def attribute_edit(self, element, name, value):
+        for match in ATTR.finditer(self.data, element.start, element.body):
+            if match[1] == name.encode():
+                if value is None:
+                    return (match.start(), match.end(), b"")
+                return (match.start(3), match.end(3), value.encode())
+        raise ValueError("Missing source attribute " + name)
+
+    def patch(self, edits):
+        chunks = []
+        offset = 0
+        for start, end, new in sorted(set(edits)):
+            if start < offset:
+                raise ValueError("Overlapping revision edits")
+            chunks.extend([self.data[offset:start], new])
+            offset = end
+        chunks.append(self.data[offset:])
+        return b"".join(chunks)
+
+
+def ancestor(node, name):
+    while node and node.name != name:
+        node = node.parent
+    return node
+
+
+class Section:
+    def __init__(self, data, revisions):
+        self.xml = XmlPart(data)
+        self.markers = defaultdict(list)
+        self.spans = defaultdict(list)
+        self.formats = defaultdict(list)
+        self.incomplete = set()
+        self.in_paragraph = defaultdict(list)
+        self.ordinal = {}
+        self.boundary_owners = defaultdict(set)
+        self.content = defaultdict(list)
+        active = {}
+        for node in self.xml.elements:
+            location = ancestor(node, PARA + "p")
+            if location is node:
+                self.ordinal[node] = len(self.ordinal)
+            if node.name in MARKS:
+                kind, end = MARKS[node.name]
+                tc = node.attrs.get("TcId")
+                identity = node.attrs.get("Id")
+                if tc not in revisions or revisions[tc].attrs.get("type") != kind or identity is None or location is None:
+                    raise ValueError("Revision marker has an invalid record or paragraph address")
+                self.markers[tc].append(node)
+                if node.attrs.get("paraend") in ("1", "true"):
+                    self.boundary_owners[location].add(tc)
+                key = (location, tc, identity)
+                if end == "Begin":
+                    if key in active:
+                        self.incomplete.add(tc)
+                    active[key] = node
+                elif key in active:
+                    begin = active.pop(key)
+                    self.spans[tc].append((location, begin.end, node.start))
+                    self.in_paragraph[location].append((tc, begin.end, node.start))
+                # An extra end (a run split in Hancom files) encloses no content.
+            for kind, (tag, attr, *_) in FORMAT.items():
+                if node.name == tag and attr in node.attrs:
+                    tc = node.attrs[attr]
+                    if tc not in revisions or revisions[tc].attrs.get("type") != kind:
+                        raise ValueError("Invalid tracked formatting reference")
+                    self.formats[tc].append(node)
+            if location is None or node.name in MARKS:
+                continue
+            if node.name == PARA + "t":
+                start = node.body
+                for child in node.children:
+                    if start < child.start:
+                        self.content[location].append((start, child.start, "text"))
+                    start = child.end
+                if start < node.close:
+                    self.content[location].append((start, node.close, "text"))
+            elif node.parent and node.parent.name in (PARA + "run", PARA + "t"):
+                self.content[location].append((node.start, node.end, "object"))
+        self.incomplete.update(key[1] for key in active)
+
+
+def erase(node):
+    return (node.start, node.end, b"")
+
+
+def load_file(path):
+    with open(path, "rb") as stream:
+        data = stream.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise ValueError("Document exceeds 40 MiB")
+    return data
+
+
+class Review:
+    def __init__(self, data):
+        self.data = data
+        self.sha = hashlib.sha256(data).hexdigest()
+        if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+            raise ValueError("HWP5 binary tracked revisions require a ViewText record reviewer")
+        self.sections = {}
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            entries = z.infolist()
+            if (len(entries) > 4096 or len({e.filename for e in entries}) != len(entries)
+                    or sum(e.file_size for e in entries) > MAX_EXPANDED or any(e.flag_bits & 1 for e in entries)):
+                raise ValueError("Unsupported HWPX package size, encryption or duplicate parts")
+            if z.read("mimetype").strip() != b"application/hwp+zip":
+                raise ValueError("Expected an HWPX document")
+            self.header = XmlPart(z.read("Contents/header.xml"))
+            self.records = {}
+            self.authors = {}
+            self.style_ids = defaultdict(set)
+            for node in self.header.elements:
+                if node.name == HEAD + "trackChangeAuthor":
+                    self.authors[node.attrs["id"]] = node.attrs.get("name", "")
+                elif node.name == HEAD + "trackChange" and node.parent and node.parent.name == HEAD + "trackChanges":
+                    tc = node.attrs["id"]
+                    if tc in self.records:
+                        raise ValueError("Duplicate tracked change id")
+                    self.records[tc] = node
+                elif node.name in (HEAD + "charPr", HEAD + "paraPr"):
+                    self.style_ids[node.name].add(node.attrs.get("id"))
+            for name in z.namelist():
+                if not name.startswith("Contents/") or not name.endswith(".xml") or name == "Contents/header.xml":
+                    continue
+                part = z.read(name)
+                if b"TcId" in part:
+                    self.sections[name] = Section(part, self.records)
+
+    def decision(self, tc, decision):
+        record = self.records[tc]
+        kind = record.attrs["type"]
+        remove = (kind, decision) in (("Insert", "reject"), ("Delete", "accept"))
+        edits = {}
+        locations = 0
+        for name, part in self.sections.items():
+            changes = []
+            dirty = set()
+            markers = part.markers.get(tc, [])
+            spans = part.spans.get(tc, [])
+            refs = part.formats.get(tc, [])
+            locations += len(spans) + len(refs)
+            if tc in part.incomplete or (markers and not spans):
+                raise ValueError("Incomplete change range")
+            boundaries = [m for m in markers if m.attrs.get("paraend") in ("1", "true")]
+            for mark in boundaries:
+                p = ancestor(mark, PARA + "p")
+                siblings = p.parent.children
+                index = siblings.index(p)
+                next_p = siblings[index + 1] if index + 1 < len(siblings) else None
+                if not next_p or next_p.name != PARA + "p":
+                    raise ValueError("Tracked paragraph end has no adjacent paragraph in the same list")
+                if part.boundary_owners[p] - {tc}:
+                    raise ValueError("Another revision owns the same paragraph boundary")
+                if next_p.attrs.get("paraTcId") and remove:
+                    raise ValueError("Joining the paragraph would remove an independent tracked format")
+                if p.empty or next_p.empty:
+                    raise ValueError("Empty element in a tracked paragraph join")
+                # A change can touch a paragraph mark separately from its text.
+                # Keep the first paragraph's properties when removing that mark.
+                if remove:
+                    changes.extend([(p.close, p.end, b""), (next_p.start, next_p.body, b"")])
+                elif next_p.attrs.get("merged") in ("1", "true"):
+                    changes.append(part.xml.attribute_edit(next_p, "merged", "0"))
+                dirty.update((p, next_p))
+            if kind in FORMAT:
+                _, attr, current_ref, previous_ref, table = FORMAT[kind]
+                for node in refs:
+                    changes.append(part.xml.attribute_edit(node, attr, None))
+                    if decision == "reject":
+                        previous = record.attrs.get(previous_ref)
+                        if previous not in self.style_ids[table]:
+                            raise ValueError("Previous formatting does not exist")
+                        changes.append(part.xml.attribute_edit(node, current_ref, previous))
+                        dirty.add(ancestor(node, PARA + "p"))
+            elif kind in ("Insert", "Delete"):
+                changes.extend(erase(mark) for mark in markers)
+                for paragraph, start, end in spans:
+                    if remove and any(other != tc and left < end and right > start
+                                      for other, left, right in part.in_paragraph[paragraph]):
+                        raise ValueError("Removing this text would also modify an overlapping tracked change")
+                    for left, right, mode in part.content[paragraph]:
+                        if not (start <= left < right <= end):
+                            continue
+                        if remove:
+                            if mode == "object" and b"TcId" in part.xml.data[left:right]:
+                                raise ValueError("Object contains another tracked change")
+                            changes.append((left, right, b""))
+                            dirty.add(paragraph)
+            else:
+                raise ValueError("Unsupported tracked change type " + kind)
+            if remove or boundaries or (kind in FORMAT and decision == "reject"):
+                dirty.update(paragraph for paragraph, _, _ in spans)
+                for p in dirty:
+                    if p:
+                        changes.extend(erase(n) for n in p.children if n.name == PARA + "linesegarray")
+            if changes:
+                edits[name] = changes
+        if not locations:
+            raise ValueError("No matching revision location in this document")
+        container = record.parent
+        count = sum(n.name == HEAD + "trackChange" for n in container.children)
+        edits["Contents/header.xml"] = [erase(container)] if count == 1 and len(container.children) == 1 else [
+            erase(record), self.header.attribute_edit(container, "itemCnt", str(count - 1))]
+        return edits
+
+    def preview(self, tc):
+        sample = ""
+        for part in self.sections.values():
+            ranges = list(part.spans.get(tc, ()))
+            for node in part.formats.get(tc, ()):
+                ranges.append((ancestor(node, PARA + "p"), node.body, node.close))
+            for paragraph, start, end in ranges:
+                for left, right, mode in part.content[paragraph]:
+                    if start <= left < right <= end:
+                        if mode == "object":
+                            sample += " [개체] "
+                        else:
+                            # Decode XML entities, retaining the wire excerpt's Unicode boundaries.
+                            sample += html.unescape(part.xml.data[left:min(right, left + 1000)].decode("utf-8", "ignore"))
+                        if len(sample) >= 150:
+                            return sample[:150]
+        return sample
+
+    def locations(self, tc):
+        for name, part in self.sections.items():
+            for paragraph, start, end in part.spans.get(tc, ()):
+                yield {"part": name, "paragraph": part.ordinal[paragraph],
+                       "startByte": start, "endByte": end}
+            for node in part.formats.get(tc, ()):
+                paragraph = ancestor(node, PARA + "p")
+                yield {"part": name, "paragraph": part.ordinal[paragraph],
+                       "startByte": node.start, "endByte": node.body}
+
+    def list(self, offset):
+        if type(offset) is not int or not 0 <= offset <= len(self.records):
+            raise ValueError("Invalid revision offset")
+        items = []
+        for tc in list(self.records)[offset:offset + 20]:
+            attrs = self.records[tc].attrs
+            count = sum(len(s.spans.get(tc, [])) + len(s.formats.get(tc, [])) for s in self.sections.values())
+            item = {"id": tc, "kind": attrs["type"], "date": attrs.get("date", ""),
+                    "author": self.authors.get(attrs.get("authorID"), ""),
+                    "hidden": attrs.get("hide") in ("true", "1"), "spanCount": count}
+            for decision in ("accept", "reject"):
+                key = "can" + decision.title()
+                try:
+                    self.decision(tc, decision)
+                    item[key] = True
+                except ValueError as e:
+                    item[key] = False
+                    item[decision + "Reason"] = str(e)
+            item["preview"] = self.preview(tc)
+            item["locations"] = list(islice(self.locations(tc), 8))
+            items.append(item)
+        result = {"sha256": self.sha, "total": len(self.records), "revisions": items}
+        if offset + len(items) < len(self.records):
+            result["nextOffset"] = offset + len(items)
+        return result
+
+    def decide(self, tc, decision, expected, output):
+        if expected != self.sha:
+            raise ValueError("Source changed; list revisions again")
+        if decision not in ("accept", "reject") or tc not in self.records:
+            raise ValueError("Unknown tracked change or decision")
+        edits = self.decision(tc, decision)
+        # Build and reopen the full result before publishing any output path.
+        with tempfile.TemporaryFile() as temp:
+            with zipfile.ZipFile(io.BytesIO(self.data)) as source, zipfile.ZipFile(temp, "w") as out:
+                out.comment = source.comment
+                for entry in source.infolist():
+                    name = entry.filename
+                    if name in edits:
+                        part = self.header if name == "Contents/header.xml" else self.sections[name].xml
+                        data = part.patch(edits[name])
+                    else:
+                        data = source.read(entry)
+                    out.writestr(entry, data)
+            temp.seek(0)
+            result = temp.read(MAX_FILE + 1)
+        if len(result) > MAX_FILE:
+            raise ValueError("Output exceeds 40 MiB")
+        reviewed = Review(result)
+        if set(reviewed.records) != set(self.records) - {tc}:
+            raise ValueError("Remaining tracked changes failed verification")
+        for name, part in self.sections.items():
+            after = reviewed.sections.get(name)
+            for identifier, nodes in part.markers.items():
+                remaining = after.markers.get(identifier, ()) if after else ()
+                if identifier != tc and [(n.name, n.attrs) for n in nodes] != [(n.name, n.attrs) for n in remaining]:
+                    raise ValueError("An independent tracked range changed")
+            for identifier, nodes in part.formats.items():
+                if identifier != tc and len(nodes) != (len(after.formats.get(identifier, ())) if after else 0):
+                    raise ValueError("An independent tracked formatting reference changed")
+        # Keep an existing sibling document intact on retry or concurrent review.
+        target = Path(output)
+        if target.suffix.lower() != ".hwpx":
+            raise ValueError("Output must be a new HWPX file")
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".rhwp-review-") as staged:
+            staged.write(result)
+            staged.flush()
+            os.link(staged.name, target)
+        return {"sha256": reviewed.sha, "sourceSha256": self.sha, "id": tc, "decision": decision,
+                "remaining": len(reviewed.records), "written": True}
+
+
+def hwp_records(data):
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 4:
+            raise ValueError("Truncated HWP5 record")
+        header, = struct.unpack_from("<I", data, offset)
+        offset += 4
+        length = header >> 20
+        if length == 4095:
+            if len(data) - offset < 4:
+                raise ValueError("Truncated HWP5 record length")
+            length, = struct.unpack_from("<I", data, offset)
+            offset += 4
+        if length > len(data) - offset:
+            raise ValueError("HWP5 record outside its source stream")
+        yield header & 1023, (header >> 10) & 1023, data[offset:offset + length]
+        offset += length
+
+
+def binary_inventory(data, offset):
+    # 7-Zip supplies the CFB envelope only. The record axes and stored ranges
+    # follow src/parser/tracked_viewtext.rs, before its visibility projection.
+    executable = shutil.which("7zz") or shutil.which("7z")
+    if not executable:
+        raise ValueError("Reading binary HWP5 tracked changes requires 7z or 7zz")
+    sha = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "source.hwp"
+        source.write_bytes(data)
+
+        def stream(name):
+            with tempfile.TemporaryFile() as output:
+                code = subprocess.run([executable, "x", "-so", "-tCompound", "--", str(source), name],
+                                      stdout=output, stderr=subprocess.DEVNULL, timeout=15).returncode
+                if code != 0 or output.tell() > MAX_FILE:
+                    raise ValueError("Could not read HWP5 compound stream " + name)
+                output.seek(0)
+                return output.read()
+
+        header = stream("FileHeader")
+        if len(header) < 40 or not header.startswith(b"HWP Document File") or header[35] != 5:
+            raise ValueError("Expected HWP5 FileHeader")
+        flags, = struct.unpack_from("<I", header, 36)
+        if flags & 6:
+            raise ValueError("Protected HWP5 review streams require an authorized decoded document")
+        budget = MAX_EXPANDED
+
+        def decode(raw):
+            nonlocal budget
+            if not raw:
+                return b""
+            if flags & 1:
+                decoder = zlib.decompressobj(-15)
+                raw = decoder.decompress(raw, min(budget, 40 * 1024 * 1024) + 1)
+                if not decoder.eof or decoder.unconsumed_tail:
+                    raise ValueError("HWP5 record stream is incomplete or too large")
+            budget -= len(raw)
+            if budget < 0:
+                raise ValueError("HWP5 decoded document exceeds size limit")
+            return raw
+
+        records = []
+        authors = [""]
+        section_count = 0
+        for tag, _, raw in hwp_records(decode(stream("DocInfo"))):
+            if tag == 16 and len(raw) >= 2:
+                section_count, = struct.unpack_from("<H", raw)
+            if tag == 97 and len(raw) >= 4:
+                length, = struct.unpack_from("<I", raw)
+                if length * 2 > len(raw) - 4:
+                    raise ValueError("Invalid HWP5 reviewer name")
+                authors.append(raw[4:4 + length * 2].decode("utf-16-le")[:240])
+            if tag == 96:
+                if len(raw) < 26 or len(records) >= 65536:
+                    raise ValueError("Invalid HWP5 tracked change record")
+                records.append(raw)
+        if type(offset) is not int or not 0 <= offset <= len(records):
+            raise ValueError("Invalid revision offset")
+        result = {"sha256": sha, "total": len(records), "revisions": []}
+        if not records:
+            return result
+        if not 1 <= section_count <= 256:
+            raise ValueError("Invalid HWP5 section count")
+        items = {}
+        kinds = {16: "Insert", 17: "Delete", 18: "CharShape", 19: "ParaShape"}
+        for index, raw in enumerate(records[offset:offset + 20], start=offset + 1):
+            kind, year, month, day, hour, minute, author = struct.unpack_from("<I6H", raw)
+            items[index] = {"id": str(index), "kind": kinds.get(kind, "Unknown"), "author": authors[author] if author < len(authors) else "",
+                            "date": f"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}", "hidden": int.from_bytes(raw[-4:], "little") == 1,
+                            "spanCount": 0, "locations": [], "preview": "", "canAccept": False, "canReject": False,
+                            "acceptReason": "HWP5 binary changes are read-only", "rejectReason": "HWP5 binary changes are read-only"}
+        for section in range(section_count):
+            part = f"ViewText/Section{section}"
+            try:
+                decoded = decode(stream(part))
+            except zlib.error:
+                decoded = b""
+            if len(decoded) < 4 or int.from_bytes(decoded[:4], "little") & 1023 != 66:
+                part = f"BodyText/Section{section}"
+                decoded = decode(stream(part))
+            paragraphs = {}
+            ordinal = -1
+            for tag, level, raw in hwp_records(decoded):
+                if tag == 66:
+                    ordinal += 1
+                    paragraphs[level] = [ordinal, b""]
+                elif level - 1 in paragraphs:
+                    paragraph = paragraphs[level - 1]
+                    if tag == 67:
+                        paragraph[1] = raw
+                    elif tag == 70:
+                        if len(raw) % 12:
+                            raise ValueError("Invalid HWP5 range tag record")
+                        for left, right, key in struct.iter_unpack("<III", raw):
+                            tc = key & 0xffffff
+                            item = items.get(tc)
+                            if not item or kinds.get(key >> 24) != item["kind"]:
+                                continue
+                            item["spanCount"] += 1
+                            if len(item["locations"]) < 8:
+                                item["locations"].append({"part": part, "paragraph": paragraph[0], "startUtf16": left, "endUtf16": right})
+                            if not item["preview"] and right >= left and right * 2 <= len(paragraph[1]):
+                                units = [v[0] for v in struct.iter_unpack("<H", paragraph[1][left * 2:min(right, left + 150) * 2])]
+                                chars = bytearray()
+                                i = 0
+                                while i < len(units):
+                                    unit = units[i]
+                                    if unit >= 32:
+                                        chars.extend(struct.pack("<H", unit))
+                                    elif unit in (9, 10, 13):
+                                        chars.extend(b" \0")
+                                    i += 8 if (1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23) else 1
+                                item["preview"] = chars.decode("utf-16-le", "replace")[:150]
+        result["revisions"] = list(items.values())
+        if offset + len(items) < len(records):
+            result["nextOffset"] = offset + len(items)
+        return result
+
+
+def schema(name, description, props, required):
+    return {"name": name, "description": description, "inputSchema": {
+        "type": "object", "properties": props, "required": required, "additionalProperties": False}}
+
+
+TEXT = {"type": "string", "minLength": 1}
+TOOLS = [
+    schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
+           {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
+    schema("hwp_decide_revision", "Accept or reject one existing HWPX revision in a new file. Supply the exact source digest from the list.",
+           {"path": TEXT, "id": TEXT, "expectedSha256": TEXT, "decision": {"enum": ["accept", "reject"], "type": "string"}, "output": TEXT},
+           ["path", "id", "expectedSha256", "decision", "output"]),
+]
+
+
+def reply(request):
+    method = request.get("method")
+    params = request.get("params", {})
+    if method == "initialize":
+        supported = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+        version = params.get("protocolVersion")
+        return {"protocolVersion": version if version in supported else "2025-06-18",
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "rhwp-revision-review", "version": "1.0.0"}}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "ping":
+        return {}
+    if method != "tools/call":
+        raise LookupError("Unknown MCP method")
+    try:
+        name = params.get("name")
+        args = params.get("arguments", {})
+        definition = next((t["inputSchema"] for t in TOOLS if t["name"] == name), None)
+        if not definition or not isinstance(args, dict) or not set(definition["required"]) <= args.keys() <= definition["properties"].keys():
+            raise ValueError("Unknown revision tool or invalid arguments")
+        if any(not isinstance(v, str) or not v or len(v) > 4096 for k, v in args.items() if k != "offset"):
+            raise ValueError("Invalid revision tool argument")
+        data = load_file(args["path"])
+        if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+            if name != "hwp_list_revisions":
+                raise ValueError("HWP5 binary changes are read-only")
+            result = binary_inventory(data, args.get("offset", 0))
+        else:
+            review = Review(data)
+            result = (review.list(args.get("offset", 0)) if name == "hwp_list_revisions"
+                      else review.decide(args["id"], args["decision"], args["expectedSha256"], args["output"]))
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+    except (ValueError, OSError, KeyError, expat.ExpatError, zipfile.BadZipFile, RuntimeError, subprocess.TimeoutExpired, zlib.error) as e:
+        return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
+
+
+def serve():
+    for line in sys.stdin:
+        request = {}
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("Expected JSON-RPC object")
+            if "id" not in request:
+                continue
+            response = {"result": reply(request)}
+        except (ValueError, LookupError, TypeError, AttributeError) as e:
+            response = {"error": {"code": -32601 if isinstance(e, LookupError) else -32600, "message": str(e)}}
+        identifier = request.get("id") if isinstance(request, dict) else None
+        print(json.dumps({"jsonrpc": "2.0", "id": identifier, **response}, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    serve()
