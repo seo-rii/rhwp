@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Source-preserving HWPX tracked-change review over MCP stdio (Python 3.10+)."""
+"""Source-preserving HWP/HWPX tracked changes over MCP stdio (Python 3.10+)."""
 
+from datetime import datetime, timezone
 import hashlib
 import html
 import io
@@ -351,6 +352,164 @@ class Review:
         if decision not in ("accept", "reject") or tc not in self.records:
             raise ValueError("Unknown tracked change or decision")
         edits = self.decision(tc, decision)
+        result, reviewed = self.rebuild(edits, set(self.records) - {tc})
+        publish(result, output, ".hwpx")
+        return {"sha256": reviewed.sha, "sourceSha256": self.sha, "id": tc, "decision": decision,
+                "remaining": len(reviewed.records), "written": True}
+
+    def track_replacement(self, section, paragraph, original, replacement, author, expected, output):
+        if expected != self.sha:
+            raise ValueError("Source changed; read the current document again")
+        if any(type(n) is not int or n < 0 for n in (section, paragraph)):
+            raise ValueError("Invalid section or paragraph")
+        if (not original or original == replacement or not author.strip() or len(author) > 128
+                or any(ord(c) < 32 for c in original + replacement + author)):
+            raise ValueError("Provide a distinct plain-text replacement and reviewer")
+        name = f"Contents/section{section}.xml"
+        if name not in self.sections:
+            with zipfile.ZipFile(io.BytesIO(self.data)) as source:
+                if name not in source.namelist():
+                    raise ValueError("Section does not exist")
+                self.sections[name] = Section(source.read(name), self.records)
+        part = self.sections[name]
+        top = [p for p in part.xml.elements[0].children if p.name == PARA + "p"]
+        if paragraph >= len(top):
+            raise ValueError("Top-level paragraph does not exist")
+        p = top[paragraph]
+        if p.end - p.start > 512 * 1024:
+            raise ValueError("Target paragraph is too large for a tracked text proposal")
+        if "paraTcId" in p.attrs or p.attrs.get("merged") in ("1", "true") or part.boundary_owners[p]:
+            raise ValueError("Paragraph has tracked formatting or a tracked boundary")
+        if any(ancestor(n, PARA + "p") is p for tc in part.incomplete for n in part.markers[tc]):
+            raise ValueError("Paragraph has incomplete tracked changes")
+
+        # Retain the exact encoding of the original text (e.g. numeric entities).
+        # XML markup and run boundaries cannot be part of a plain-text match.
+        hits = []
+        for run in p.children:
+            if run.name != PARA + "run":
+                continue
+            for node in run.children:
+                if node.name != PARA + "t":
+                    continue
+                left = node.body
+                for right, next_left in [(c.start, c.end) for c in node.children] + [(node.close, node.close)]:
+                    raw = part.xml.data[left:right].decode("utf-8")
+                    if "<" not in raw and "\r" not in raw:
+                        chars = []
+                        boundaries = [left]
+                        for token in re.finditer(r"&[^;]+;|[^&]", raw, re.S):
+                            entity = token[0]
+                            if entity.startswith("&#x"):
+                                value = chr(int(entity[3:-1], 16))
+                            elif entity.startswith("&#"):
+                                value = chr(int(entity[2:-1]))
+                            else:
+                                value = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&apos;": "'", "&quot;": '"'}.get(entity, entity)
+                            chars.append(value)
+                            boundaries.append(boundaries[-1] + len(token[0].encode()))
+                        decoded = "".join(chars)
+                        pos = decoded.find(original)
+                        while pos != -1:
+                            hits.append((run, node, boundaries[pos:pos + len(original) + 1]))
+                            if len(hits) > 1:
+                                raise ValueError("Original text occurs more than once in the paragraph")
+                            pos = decoded.find(original, pos + 1)
+                    left = next_left
+        if len(hits) != 1:
+            raise ValueError("Original text must match within one plain text run")
+        run, text_node, positions = hits[0]
+        if "charTcId" in run.attrs or any(a < positions[-1] and b > positions[0] for _, a, b in part.in_paragraph[p]):
+            raise ValueError("Original text overlaps another tracked change")
+        prefix = 0
+        while prefix < min(len(original), len(replacement)) and original[prefix] == replacement[prefix]:
+            prefix += 1
+        suffix = 0
+        while (suffix < min(len(original), len(replacement)) - prefix
+               and original[-suffix - 1] == replacement[-suffix - 1]):
+            suffix += 1
+        left, right = positions[prefix], positions[len(original) - suffix]
+        new_text = replacement[prefix:len(replacement) - suffix]
+        refs = [n for n in self.header.elements if n.name == HEAD + "refList"]
+        if len(refs) != 1 or refs[0].empty:
+            raise ValueError("Expected a single populated header reference list")
+        ref = refs[0]
+        head_prefix = xml_prefix(self.header, ref)
+        para_prefix = xml_prefix(part.xml, text_node)
+        groups = {}
+        for group_name, item_name in (("trackChanges", "trackChange"), ("trackChangeAuthors", "trackChangeAuthor")):
+            groups_found = [n for n in ref.children if n.name == HEAD + group_name]
+            if len(groups_found) > 1:
+                raise ValueError("Duplicate tracked change metadata container")
+            if groups_found:
+                group = groups_found[0]
+                if any(n.name != HEAD + item_name for n in group.children) or str(len(group.children)) != group.attrs.get("itemCnt"):
+                    raise ValueError("Inconsistent tracked change metadata count")
+                groups[group_name] = group
+
+        author_id = next((k for k, v in self.authors.items() if v == author), None)
+        new_author = author_id is None
+        if new_author:
+            author_id = str(next_xml_id(self.authors))
+        tc = next_xml_id(self.records)
+        marker_id = next_xml_id(n.attrs["Id"] for sec in self.sections.values()
+                                for markers in sec.markers.values() for n in markers)
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inserted = []
+        markers = bytearray()
+        records = []
+        for kind, content in (("Delete", part.xml.data[left:right]), ("Insert", html.escape(new_text, quote=False).encode())):
+            if not content:
+                continue
+            identifier = str(tc + len(inserted))
+            marker = marker_id + len(inserted)
+            inserted.append((kind, identifier))
+            prefix_name = para_prefix + kind.lower()
+            markers.extend(f'<{prefix_name}Begin Id="{marker}" TcId="{identifier}"/>'.encode())
+            markers.extend(content)
+            markers.extend(f'<{prefix_name}End Id="{marker}" TcId="{identifier}" paraend="0"/>'.encode())
+            records.append(f'<{head_prefix}trackChange type="{kind}" date="{timestamp}" authorID="{author_id}" hide="{int(kind == "Delete")}" id="{identifier}"/>')
+
+        def container_edits(group_name, fragments):
+            if not fragments:
+                return []
+            contents = "".join(fragments)
+            group = groups.get(group_name)
+            if group:
+                count = self.header.attribute_edit(group, "itemCnt", str(len(group.children) + len(fragments)))
+                if group.empty:
+                    qname = xml_prefix(self.header, group) + group_name
+                    return [count, (group.body - 2, group.body, f">{contents}</{qname}>".encode())]
+                return [count, (group.close, group.close, contents.encode())]
+            position = ref.close
+            if group_name == "trackChanges" and "trackChangeAuthors" in groups:
+                position = groups["trackChangeAuthors"].start
+            return [(position, position, f'<{head_prefix}{group_name} itemCnt="{len(fragments)}">{contents}</{head_prefix}{group_name}>'.encode())]
+
+        metadata = container_edits("trackChanges", records)
+        if new_author:
+            author_tag = f'<{head_prefix}trackChangeAuthor name="{html.escape(author, quote=True)}" mark="1" id="{author_id}"/>'
+            authors = container_edits("trackChangeAuthors", [author_tag])
+            if len(metadata) == len(authors) == 1 and metadata[0][:2] == authors[0][:2]:
+                a, b, changes = metadata[0]
+                metadata = [(a, b, changes + authors[0][2])]
+            else:
+                metadata += authors
+        edits = {name: [(left, right, bytes(markers))] + [erase(n) for n in p.children if n.name == PARA + "linesegarray"],
+                 "Contents/header.xml": metadata}
+        expected_ids = set(self.records) | {i for _, i in inserted}
+        data, reopened = self.rebuild(edits, expected_ids)
+        for kind, identifier in inserted:
+            if reopened.records[identifier].attrs["type"] != kind or len(list(reopened.locations(identifier))) != 1:
+                raise ValueError("New tracked range failed verification")
+            reopened.decision(identifier, "accept")
+            reopened.decision(identifier, "reject")
+        publish(data, output, ".hwpx")
+        ids = dict(inserted)
+        return {"written": True, "sourceSha256": self.sha, "sha256": reopened.sha, "remaining": len(expected_ids),
+                "section": section, "paragraph": paragraph, "deleteId": ids.get("Delete"), "insertId": ids.get("Insert")}
+
+    def rebuild(self, edits, expected_records):
         # Build and reopen the full result before publishing any output path.
         with tempfile.TemporaryFile() as temp:
             with zipfile.ZipFile(io.BytesIO(self.data)) as source, zipfile.ZipFile(temp, "w") as out:
@@ -368,27 +527,44 @@ class Review:
         if len(result) > MAX_FILE:
             raise ValueError("Output exceeds 40 MiB")
         reviewed = Review(result)
-        if set(reviewed.records) != set(self.records) - {tc}:
-            raise ValueError("Remaining tracked changes failed verification")
+        if set(reviewed.records) != expected_records:
+            raise ValueError("Resulting tracked changes failed verification")
         for name, part in self.sections.items():
             after = reviewed.sections.get(name)
             for identifier, nodes in part.markers.items():
                 remaining = after.markers.get(identifier, ()) if after else ()
-                if identifier != tc and [(n.name, n.attrs) for n in nodes] != [(n.name, n.attrs) for n in remaining]:
+                if identifier in expected_records and [(n.name, n.attrs) for n in nodes] != [(n.name, n.attrs) for n in remaining]:
                     raise ValueError("An independent tracked range changed")
             for identifier, nodes in part.formats.items():
-                if identifier != tc and len(nodes) != (len(after.formats.get(identifier, ())) if after else 0):
+                if identifier in expected_records and len(nodes) != (len(after.formats.get(identifier, ())) if after else 0):
                     raise ValueError("An independent tracked formatting reference changed")
-        # Keep an existing sibling document intact on retry or concurrent review.
-        target = Path(output)
-        if target.suffix.lower() != ".hwpx":
-            raise ValueError("Output must be a new HWPX file")
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".rhwp-review-") as staged:
-            staged.write(result)
-            staged.flush()
-            os.link(staged.name, target)
-        return {"sha256": reviewed.sha, "sourceSha256": self.sha, "id": tc, "decision": decision,
-                "remaining": len(reviewed.records), "written": True}
+        return result, reviewed
+
+
+def next_xml_id(values):
+    ids = list(values)
+    if any(not re.fullmatch(r"[0-9]{1,9}", value) for value in ids):
+        raise ValueError("Unsupported non-numeric tracking identity")
+    candidate = 1 + max((int(value) for value in ids), default=0)
+    if candidate >= 999_999_999:
+        raise ValueError("Tracking identity limit reached")
+    return candidate
+
+
+def xml_prefix(part, element):
+    name = re.match(rb"<([^\s/>]+)", part.data[element.start:element.body])[1].decode()
+    return name.rpartition(":")[0] + ":" if ":" in name else ""
+
+
+def publish(data, output, extension):
+    target = Path(output)
+    if target.suffix.lower() != extension:
+        raise ValueError("Output must be a new " + extension + " file")
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".rhwp-review-") as staged:
+        staged.write(data)
+        staged.flush()
+        os.link(staged.name, target)
+
 
 
 def hwp_records(data):
@@ -539,6 +715,10 @@ TEXT = {"type": "string", "minLength": 1}
 TOOLS = [
     schema("hwp_list_revisions", "List original HWPX or HWP5 tracked changes, authors, source locations, previews and supported decisions.",
            {"path": TEXT, "offset": {"type": "integer", "minimum": 0}}, ["path"]),
+    schema("hwp_track_text_replacement", "Record tracked HWPX text changes in one top-level paragraph. Original must be unique in one untracked text run. An empty replacement deletes the text.",
+           {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
+            "original": TEXT, "replacement": {"type": "string"}, "author": TEXT, "expectedSha256": TEXT, "output": TEXT},
+           ["path", "section", "paragraph", "original", "replacement", "author", "expectedSha256", "output"]),
     schema("hwp_decide_revision", "Accept or reject one existing HWPX revision in a new file. Supply the exact source digest from the list.",
            {"path": TEXT, "id": TEXT, "expectedSha256": TEXT, "decision": {"enum": ["accept", "reject"], "type": "string"}, "output": TEXT},
            ["path", "id", "expectedSha256", "decision", "output"]),
@@ -552,7 +732,7 @@ def reply(request):
         supported = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
         version = params.get("protocolVersion")
         return {"protocolVersion": version if version in supported else "2025-06-18",
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "rhwp-revision-review", "version": "1.0.0"}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "rhwp-revision-review", "version": "1.1.0"}}
     if method == "tools/list":
         return {"tools": TOOLS}
     if method == "ping":
@@ -565,7 +745,7 @@ def reply(request):
         definition = next((t["inputSchema"] for t in TOOLS if t["name"] == name), None)
         if not definition or not isinstance(args, dict) or not set(definition["required"]) <= args.keys() <= definition["properties"].keys():
             raise ValueError("Unknown revision tool or invalid arguments")
-        if any(not isinstance(v, str) or not v or len(v) > 4096 for k, v in args.items() if k != "offset"):
+        if any(not isinstance(v, str) or (not v and k != "replacement") or len(v) > 4096 for k, v in args.items() if k not in ("offset", "section", "paragraph")):
             raise ValueError("Invalid revision tool argument")
         data = load_file(args["path"])
         if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
@@ -574,8 +754,13 @@ def reply(request):
             result = binary_inventory(data, args.get("offset", 0))
         else:
             review = Review(data)
-            result = (review.list(args.get("offset", 0)) if name == "hwp_list_revisions"
-                      else review.decide(args["id"], args["decision"], args["expectedSha256"], args["output"]))
+            if name == "hwp_list_revisions":
+                result = review.list(args.get("offset", 0))
+            elif name == "hwp_track_text_replacement":
+                result = review.track_replacement(args["section"], args["paragraph"], args["original"], args["replacement"],
+                                                  args["author"], args["expectedSha256"], args["output"])
+            else:
+                result = review.decide(args["id"], args["decision"], args["expectedSha256"], args["output"])
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
     except (ValueError, OSError, KeyError, expat.ExpatError, zipfile.BadZipFile, RuntimeError, subprocess.TimeoutExpired, zlib.error) as e:
         return {"isError": True, "content": [{"type": "text", "text": str(e)}]}

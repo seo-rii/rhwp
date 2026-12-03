@@ -71,6 +71,50 @@ class Revisions(unittest.TestCase):
                     self.assertEqual(z.read(name), entry(content, name))
         return content
 
+    def test_track_text_roundtrip_preserves_independent_changes_and_source_entities(self):
+        source = package(body("원문 &#x26; 😀" + self.independent), [R2])
+        model = Review(source)
+        output = self.root / "proposal.hwpx"
+        result = model.track_replacement(0, 0, "원문 & 😀", "원문 → ✨", 'A & "B"', model.sha, output)
+        self.assertEqual((result["deleteId"], result["insertId"], result["remaining"]), ("3", "4", 3))
+        proposal = output.read_bytes()
+        listing = Review(proposal).list(0)["revisions"]
+        self.assertEqual([(r["kind"], r["preview"]) for r in listing[1:]], [("Delete", "& 😀"), ("Insert", "→ ✨")])
+        self.assertEqual(listing[1]["author"], 'A & "B"')
+        self.assertEqual(entry(proposal, "BinData/image.png"), entry(source, "BinData/image.png"))
+        for d1, d2, text in [("accept", "accept", "원문 → ✨"), ("reject", "reject", "원문 &#x26; 😀")]:
+            intermediate = self.decide(proposal, "3", d1)
+            final = self.decide(intermediate, "4", d2)
+            self.assertIn((text + self.independent).encode(), entry(final, SECTION))
+            self.assertEqual(Review(final).list(0)["total"], 1)
+
+    def test_track_clean_anchor_insert_delete_and_refusals(self):
+        source = package(body("왼쪽 &amp; 오른쪽"), [])
+        # Hancom blank documents commonly omit both optional metadata collections.
+        src = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(source)) as old, zipfile.ZipFile(src, "w") as out:
+            for name in old.namelist():
+                data = old.read(name)
+                if name == HEADER:
+                    start = data.index(b"<hh:trackChanges ")
+                    end = data.index(b"</hh:trackChangeAuthors>") + len(b"</hh:trackChangeAuthors>")
+                    data = data[:start] + data[end:]
+                out.writestr(name, data)
+        source = src.getvalue()
+        for original, replacement, expected in [("왼쪽", "왼쪽 추가", (None, "1")), ("오른쪽", "", ("1", None))]:
+            model = Review(source)
+            path = self.root / (original + ".hwpx")
+            res = model.track_replacement(0, 0, original, replacement, "서리", model.sha, path)
+            self.assertEqual((res["deleteId"], res["insertId"]), expected)
+            self.assertTrue(Review(path.read_bytes()).list(0)["revisions"][0]["canReject"])
+        for data, text, error in [(self.source, "새", "overlaps"), (package(body("반복 반복"), []), "반복", "more than once")]:
+            model = Review(data)
+            with self.assertRaisesRegex(ValueError, error):
+                model.track_replacement(0, 0, text, "대상", "서리", model.sha, self.root / "failed.hwpx")
+            with self.assertRaisesRegex(ValueError, "Source changed"):
+                model.track_replacement(0, 0, text, "대상", "서리", "old", self.root / "failed.hwpx")
+        self.assertFalse((self.root / "failed.hwpx").exists())
+
     def test_each_decision_keeps_the_other_revision_and_mixed_text_exact(self):
         for tc, decision, expected in [
             ("1", "accept", "새 &amp; 😀"), ("1", "reject", ""),
@@ -161,7 +205,7 @@ class Revisions(unittest.TestCase):
                                  input="".join(json.dumps(c) + "\n" for c in commands), text=True, capture_output=True, check=True)
         init, tools, result = (json.loads(line) for line in process.stdout.splitlines())
         self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(len(tools["result"]["tools"]), 2)
+        self.assertEqual(len(tools["result"]["tools"]), 3)
         inventory = json.loads(result["result"]["content"][0]["text"])
         self.assertEqual((inventory["total"], inventory["nextOffset"]), (229, 20))
         self.assertEqual(inventory["revisions"][0]["preview"], "제도")
