@@ -1,4 +1,5 @@
 """Run with python3 -m unittest discover -s scripts -p test_hwpx_revision_mcp.py."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import unittest
 import zipfile
 from xml.etree import ElementTree as ET
 
-from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory
+from hwpx_revision_mcp import HEAD, PARA, Review, XmlPart, binary_inventory, hwp_records, reply
 
 HEADER = "Contents/header.xml"
 SECTION = "Contents/section0.xml"
@@ -196,6 +197,58 @@ class Revisions(unittest.TestCase):
         self.assertTrue(item["hidden"])
         self.assertFalse(item["canAccept"] or item["canReject"])
         self.assertEqual(binary.read_bytes(), origin)
+
+    @unittest.skipUnless(shutil.which("7zz") or shutil.which("7z"), "HWP5 CFB reader requires 7-Zip")
+    def test_hwp5_accepts_only_neutral_last_insert_and_preserves_other_streams(self):
+        binary = REAL.parents[3] / "samples/issue5169_viewtext_changetracking.hwp"
+        original = binary.read_bytes()
+        baseline = binary_inventory(original, 220)
+        self.assertTrue(baseline["revisions"][-1]["canAccept"])
+        self.assertFalse(any(r["canReject"] for r in baseline["revisions"]))
+        out = self.root / "resolved.hwp"
+        args = {"path": str(binary), "id": "229", "decision": "accept", "expectedSha256": baseline["sha256"], "output": str(out)}
+
+        def run(**overrides):
+            return reply({"method": "tools/call", "params": {"name": "hwp_decide_revision", "arguments": args | overrides}})
+
+        for bad in [{"id": "228"}, {"decision": "reject"}, {"expectedSha256": "stale"},
+                    {"output": str(self.root / "wrong.hwpx")}]:
+            self.assertTrue(run(**bad)["isError"])
+        self.assertFalse(out.exists())
+        res = json.loads(run()["content"][0]["text"])
+        self.assertEqual((res["id"], res["remaining"]), ("229", 228))
+        self.assertEqual(res["sha256"], hashlib.sha256(out.read_bytes()).hexdigest())
+        self.assertTrue(run()["isError"])
+        self.assertEqual(binary.read_bytes(), original)
+        executable = shutil.which("7zz") or shutil.which("7z")
+
+        def streams(path):
+            listing = subprocess.check_output([executable, "l", "-ba", "-slt", "-tCompound", "--", str(path)], text=True)
+            names = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")]
+            return {n: subprocess.check_output([executable, "x", "-so", "-tCompound", "--", str(path), n])
+                    for n in names if "/" in n or n not in {"BinData", "BodyText", "ViewText", "Scripts", "DocOptions"}}
+
+        before, after = streams(binary), streams(out)
+        self.assertEqual(set(before), set(after))
+        self.assertEqual({n for n in before if before[n] != after[n]}, {"DocInfo", "ViewText/Section0"})
+        for offset in range(0, 228, 20):
+            old = binary_inventory(original, offset)["revisions"]
+            new = binary_inventory(out.read_bytes(), offset)["revisions"]
+            self.assertEqual([r for r in old if r["id"] != "229"], new)
+        # In DocInfo only the final metadata record and the corresponding count may change.
+        import zlib
+        pairs = [[(t, lvl, r) for t, lvl, r in hwp_records(zlib.decompress(x["DocInfo"], -15))] for x in (before, after)]
+        old, new = pairs
+        last = max(i for i, (t, _, _) in enumerate(old) if t == 96)
+        old.pop(last)
+        idx = next(i for i, (t, _, _) in enumerate(old) if t == 17)
+        tag, lvl, data = old[idx]
+        old[idx] = (tag, lvl, data[:64] + (228).to_bytes(4, "little") + data[68:])
+        self.assertEqual(old, new)
+        # All UTF-16 original text remains, including hidden independent revisions.
+        for tag in (67, 68, 69):
+            self.assertEqual(*[[r for t, _, r in hwp_records(zlib.decompress(x["ViewText/Section0"], -15)) if t == tag]
+                               for x in (before, after)])
 
     def test_stdio_and_real_hancom_source(self):
         commands = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},

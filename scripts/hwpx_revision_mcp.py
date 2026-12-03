@@ -586,7 +586,216 @@ def hwp_records(data):
         offset += length
 
 
-def binary_inventory(data, offset):
+def patch_regular_streams(source, changes):
+    # Restricted CFB v3 overwrite. Keep every other stream, directory entry,
+    # sector and mini-stream intact. No new allocation or storage conversion.
+    empty, end = 0xffffffff, 0xfffffffe
+    head = source[:512]
+    if (head[26:32] != bytes.fromhex("0300feff0900") or len(source) % 512
+            or struct.unpack_from("<I", head, 56)[0] != 4096 or struct.unpack_from("<I", head, 72)[0]):
+        raise ValueError("Requires a standard version 3 CFB allocation table without extended DIFAT")
+    sector_count = len(source) // 512 - 1
+    fat_ids = [i for i in struct.unpack_from("<109I", head, 76) if i != empty]
+    if (not fat_ids or len(fat_ids) != struct.unpack_from("<I", head, 44)[0]
+            or len(set(fat_ids)) != len(fat_ids) or max(fat_ids) >= sector_count):
+        raise ValueError("Invalid CFB FAT directory")
+
+    def sector_offset(number):
+        return (number + 1) * 512
+
+    def take(ids):
+        return b"".join(source[sector_offset(i):sector_offset(i) + 512] for i in ids)
+
+    fat = [entry[0] for entry in struct.iter_unpack("<I", take(fat_ids))]
+    used = set(fat_ids)
+
+    def chain(first):
+        result = []
+        i = first
+        while i != end:
+            if i >= min(len(fat), sector_count) or i in used:
+                raise ValueError("Invalid or shared CFB sector chain")
+            used.add(i)
+            result.append(i)
+            i = fat[i]
+        return result
+
+    directory = chain(struct.unpack_from("<I", head, 48)[0])
+    mini_fat = chain(struct.unpack_from("<I", head, 60)[0])
+    if len(mini_fat) != struct.unpack_from("<I", head, 64)[0]:
+        raise ValueError("Invalid CFB mini-FAT")
+    identified = {}
+    entries = take(directory)
+    section_names = []
+    for i in range(0, len(entries), 128):
+        entry = entries[i:i + 128]
+        object_type = entry[66]
+        if object_type not in (2, 5):
+            continue
+        name_len, = struct.unpack_from("<H", entry, 64)
+        if not 2 <= name_len <= 64 or name_len % 2:
+            raise ValueError("Invalid CFB stream name")
+        name = entry[:name_len - 2].decode("utf-16-le")
+        if re.fullmatch(r"Section\d+", name):
+            section_names.append(name)
+        length, = struct.unpack_from("<Q", entry, 120)
+        if length < 4096 and object_type != 5:
+            continue
+        ids = chain(struct.unpack_from("<I", entry, 116)[0])
+        if len(ids) != (length + 511) // 512:
+            raise ValueError("Noncanonical CFB regular stream allocation")
+        for key, (before, after) in changes.items():
+            if key.rsplit("/", 1)[-1] == name and len(before) == length and take(ids)[:length] == before:
+                if key in identified or not 4096 <= len(after) <= len(ids) * 512:
+                    raise ValueError("Output requires a new or ambiguous CFB allocation")
+                directory_offset = sector_offset(directory[i // 512]) + i % 512
+                identified[key] = (directory_offset, ids)
+    if sorted(section_names) != ["Section0", "Section0"] or set(identified) != set(changes):
+        raise ValueError("Requires one regular ViewText section plus its final-mode BodyText section")
+
+    result = bytearray(source)
+    for key, (entry, ids) in identified.items():
+        after = changes[key][1]
+        struct.pack_into("<Q", result, entry + 120, len(after))
+        keep = (len(after) + 511) // 512
+        for index, i in enumerate(ids):
+            if index >= keep - 1:
+                fat_offset = sector_offset(fat_ids[i // 128]) + 4 * (i % 128)
+                struct.pack_into("<I", result, fat_offset, end if index == keep - 1 else empty)
+            pos = sector_offset(i)
+            result[pos:pos + 512] = after[index * 512:(index + 1) * 512].ljust(512, b"\0")
+    return bytes(result)
+
+
+def binary_final_insert(data, flags, source_stream, decode, raw_records, section_count):
+    if section_count != 1 or flags & ~(1 | 0x4000):
+        raise ValueError("Only a single unrestricted binary section supports this decision")
+    if len(raw_records) < 2:
+        raise ValueError("Resolving the last remaining HWP5 change requires final-mode conversion")
+    tc = len(raw_records)
+    last = raw_records[-1]
+    if len(last) != 26 or struct.unpack_from("<I", last)[0] != 16 or struct.unpack_from("<I", last, 22)[0]:
+        raise ValueError("Only the final visible HWP5 insertion can be accepted")
+    before = {n: source_stream(n) for n in ("DocInfo", "ViewText/Section0", "BodyText/Section0")}
+
+    def frames(raw):
+        result = []
+        start = 0
+        for tag, level, content in hwp_records(raw):
+            if len(result) >= 250_000:
+                raise ValueError("Too many HWP5 records for a binary decision")
+            size = 8 if int.from_bytes(raw[start:start + 4], "little") >> 20 == 4095 else 4
+            result.append((tag, level, content, raw[start:start + size]))
+            start += size + len(content)
+        return result
+
+    def assemble(records, replaced):
+        result = bytearray()
+        for i, (tag, level, original, header) in enumerate(records):
+            if i not in replaced:
+                result.extend(header + original)
+            elif replaced[i] is not None:
+                new = replaced[i]
+                extended = len(header) == 8 or len(new) >= 4095
+                result.extend(struct.pack("<I", tag | level << 10 | (4095 if extended else len(new)) << 20))
+                if extended:
+                    result.extend(struct.pack("<I", len(new)))
+                result.extend(new)
+        return bytes(result)
+
+    docs = frames(decode(before["DocInfo"]))
+    indexes = [i for i, (tag, *_rest) in enumerate(docs) if tag == 96]
+    maps = [i for i, (tag, *_rest) in enumerate(docs) if tag == 17]
+    if len(maps) != 1 or len(indexes) != tc:
+        raise ValueError("Inconsistent HWP5 tracking metadata")
+    table = docs[maps[0]][2]
+    if len(table) != 72 or struct.unpack_from("<I", table, 64)[0] != tc:
+        raise ValueError("Missing authoritative tracking count in HWP5 ID_MAPPINGS")
+    doc_info = assemble(docs, {indexes[-1]: None, maps[0]: table[:64] + struct.pack("<I", tc - 1) + table[68:]})
+    # BodyText is already the final projection in this Hancom layout. A second
+    # editable source of tracked ranges would require matching both coordinate axes.
+    body = frames(decode(before["BodyText/Section0"]))
+    if not body or body[0][0] != 66:
+        raise ValueError("Missing final-mode HWP5 BodyText")
+    for tag, _, payload, _ in body:
+        if tag == 70 and (len(payload) % 12 or any(k >> 24 in (16, 17, 18, 19) for _, _, k in struct.iter_unpack("<III", payload))):
+            raise ValueError("BodyText carries additional HWP5 tracking ranges")
+
+    view = frames(decode(before["ViewText/Section0"]))
+    if not view or view[0][0] != 66:
+        raise ValueError("Missing raw HWP5 ViewText")
+    paragraphs = {}
+    parents = {}
+    replacements = {}
+    total = 0
+    for i, (tag, level, raw, _) in enumerate(view):
+        # Closest live paragraph at the direct parent level.
+        for old_level in list(parents):
+            if old_level >= level:
+                del parents[old_level]
+        if tag == 66:
+            parents[level] = i
+            paragraphs[i] = {"text": None, "ranges": [], "removed": 0}
+        elif tag in (67, 70):
+            if level - 1 not in parents:
+                raise ValueError("HWP5 range or text lacks its paragraph header")
+            p = paragraphs[parents[level - 1]]
+            if tag == 67:
+                if p["text"] is not None:
+                    raise ValueError("Unsupported split HWP5 paragraph text")
+                p["text"] = raw
+                continue
+            if len(raw) % 12 or len(p["ranges"]) + len(raw) // 12 > 1024:
+                raise ValueError("Unsupported HWP5 paragraph range structure")
+            keep = bytearray()
+            for left, right, key in struct.iter_unpack("<III", raw):
+                p["ranges"].append((left, right, key))
+                if key >> 24 in (16, 17, 18, 19) and key & 0xffffff == tc:
+                    text = p["text"] or b""
+                    if (key >> 24 != 16 or not left < right <= len(text) // 2
+                            or any(unit[0] < 32 for unit in struct.iter_unpack("<H", text[left * 2:right * 2]))):
+                        raise ValueError("Target HWP5 insertion includes a control, paragraph break or invalid range")
+                    text[left * 2:right * 2].decode("utf-16-le")
+                    offset = 0
+                    while offset < right:
+                        unit, = struct.unpack_from("<H", text, offset * 2)
+                        width = 8 if 1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23 else 1
+                        if offset < right and left < offset + width and unit < 32:
+                            raise ValueError("Target HWP5 range intersects an inline control")
+                        offset += width
+                    p["removed"] += 1
+                    total += 1
+                else:
+                    keep.extend(struct.pack("<III", left, right, key))
+            if len(keep) != len(raw):
+                replacements[i] = bytes(keep) if keep else None
+    if not total:
+        raise ValueError("Final HWP5 insertion has no text ranges")
+    for i, p in paragraphs.items():
+        if p["removed"]:
+            spans = [(a, b) for a, b, key in p["ranges"] if key == (tc | 16 << 24)]
+            if any(a < y and b > x for a, b in spans for x, y, key in p["ranges"]
+                   if key & 0xffffff != tc and key >> 24 in (16, 17)):
+                raise ValueError("Target HWP5 text overlaps an independent insertion or deletion")
+            raw = view[i][2]
+            if len(raw) < 18 or struct.unpack_from("<H", raw, 14)[0] != len(p["ranges"]):
+                raise ValueError("Inconsistent HWP5 paragraph range count")
+            replacements[i] = raw[:14] + struct.pack("<H", len(p["ranges"]) - p["removed"]) + raw[16:]
+    new = {"DocInfo": doc_info, "ViewText/Section0": assemble(view, replacements)}
+    changes = {}
+    for name, raw in new.items():
+        if flags & 1:
+            compressor = zlib.compressobj(6, wbits=-15)
+            encoded = compressor.compress(raw) + compressor.flush()
+        else:
+            encoded = raw
+        if len(encoded) < 4096:
+            raise ValueError("Resolved HWP5 stream would require mini-stream conversion")
+        changes[name] = (before[name], encoded)
+    return patch_regular_streams(data, changes)
+
+
+def binary_inventory(data, offset, decision_output=None):
     # 7-Zip supplies the CFB envelope only. The record axes and stored ranges
     # follow src/parser/tracked_viewtext.rs, before its visibility projection.
     executable = shutil.which("7zz") or shutil.which("7z")
@@ -657,7 +866,7 @@ def binary_inventory(data, offset):
             items[index] = {"id": str(index), "kind": kinds.get(kind, "Unknown"), "author": authors[author] if author < len(authors) else "",
                             "date": f"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}", "hidden": int.from_bytes(raw[-4:], "little") == 1,
                             "spanCount": 0, "locations": [], "preview": "", "canAccept": False, "canReject": False,
-                            "acceptReason": "HWP5 binary changes are read-only", "rejectReason": "HWP5 binary changes are read-only"}
+                            "acceptReason": "Only the final visible HWP5 insertion with neutral offsets can be accepted", "rejectReason": "HWP5 rejection requires source-axis rewriting"}
         for section in range(section_count):
             part = f"ViewText/Section{section}"
             try:
@@ -700,6 +909,16 @@ def binary_inventory(data, offset):
                                         chars.extend(b" \0")
                                     i += 8 if (1 <= unit <= 9 or 11 <= unit <= 12 or 14 <= unit <= 23) else 1
                                 item["preview"] = chars.decode("utf-16-le", "replace")[:150]
+        if len(records) in items and items[len(records)]["kind"] == "Insert" and not items[len(records)]["hidden"]:
+            item = items[len(records)]
+            try:
+                candidate = binary_final_insert(data, flags, stream, decode, records, section_count)
+                item["canAccept"] = True
+                del item["acceptReason"]
+                if decision_output is not None:
+                    decision_output.append(candidate)
+            except (ValueError, zlib.error) as exc:
+                item["acceptReason"] = str(exc)
         result["revisions"] = list(items.values())
         if offset + len(items) < len(records):
             result["nextOffset"] = offset + len(items)
@@ -719,7 +938,7 @@ TOOLS = [
            {"path": TEXT, "section": {"type": "integer", "minimum": 0}, "paragraph": {"type": "integer", "minimum": 0},
             "original": TEXT, "replacement": {"type": "string"}, "author": TEXT, "expectedSha256": TEXT, "output": TEXT},
            ["path", "section", "paragraph", "original", "replacement", "author", "expectedSha256", "output"]),
-    schema("hwp_decide_revision", "Accept or reject one existing HWPX revision in a new file. Supply the exact source digest from the list.",
+    schema("hwp_decide_revision", "Resolve one supported HWPX or HWP5 revision in a new file of the same format. Supply the exact source digest from the list.",
            {"path": TEXT, "id": TEXT, "expectedSha256": TEXT, "decision": {"enum": ["accept", "reject"], "type": "string"}, "output": TEXT},
            ["path", "id", "expectedSha256", "decision", "output"]),
 ]
@@ -749,9 +968,26 @@ def reply(request):
             raise ValueError("Invalid revision tool argument")
         data = load_file(args["path"])
         if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
-            if name != "hwp_list_revisions":
-                raise ValueError("HWP5 binary changes are read-only")
-            result = binary_inventory(data, args.get("offset", 0))
+            if name == "hwp_list_revisions":
+                result = binary_inventory(data, args.get("offset", 0))
+            elif name == "hwp_decide_revision":
+                if hashlib.sha256(data).hexdigest() != args["expectedSha256"]:
+                    raise ValueError("Source changed; list revisions again")
+                if args["decision"] != "accept" or not re.fullmatch(r"[1-9][0-9]{0,5}", args["id"]):
+                    raise ValueError("Unsupported HWP5 revision or decision")
+                tc = int(args["id"])
+                proposed = []
+                listed = binary_inventory(data, tc - 1, proposed)
+                if not proposed or tc != listed["total"]:
+                    raise ValueError(listed["revisions"][0].get("acceptReason") if listed["revisions"] else "Unsupported HWP5 revision")
+                remaining = binary_inventory(proposed[0], 0)["total"]
+                if remaining != tc - 1:
+                    raise ValueError("Reopened HWP5 tracking count failed verification")
+                publish(proposed[0], args["output"], ".hwp")
+                result = {"sha256": hashlib.sha256(proposed[0]).hexdigest(), "sourceSha256": listed["sha256"], "id": args["id"],
+                          "decision": "accept", "remaining": remaining, "written": True}
+            else:
+                raise ValueError("Recording new tracked text requires an HWPX source")
         else:
             review = Review(data)
             if name == "hwp_list_revisions":
