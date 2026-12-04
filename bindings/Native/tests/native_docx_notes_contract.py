@@ -21,7 +21,7 @@ NOTES = [
 ]
 
 
-def check_notes(data):
+def check_notes(data, label):
     with ZipFile(BytesIO(data)) as archive:
         assert archive.testzip() is None
         doc = ET.fromstring(archive.read('word/document.xml'))
@@ -59,9 +59,15 @@ def check_notes(data):
             assert part.tag == W + name
             assert [node.get(W + 'id') for node in part] == ['-1', '0', '1', '2']
             for node, expected in zip(part[2:], [text for k, _, text in NOTES if k == kind]):
-                assert len(list(node.iter(W + kind + 'Ref'))) == 1
-                text = ''.join(t.text or '' for t in node.iter(W + 't'))
-                assert text[0] == ')' and text[1:].lstrip() == expected, text
+                runs = list(node.iter(W + 'r'))
+                mark, = [run for run in runs if run.find(W + kind + 'Ref') is not None]
+                assert ''.join(t.text or '' for t in mark.iter(W + 't')) == ')'
+                at = runs.index(mark)
+                before = ''.join(t.text or '' for run in runs[:at] for t in run.iter(W + 't'))
+                after = ''.join(t.text or '' for run in runs[at + 1:] for t in run.iter(W + 't'))
+                assert (before + after).strip() == expected, (before, after)
+                if label == 'live':
+                    assert (before if kind == 'footnote' else after).strip() == expected
 
 
 def run(library, proof):
@@ -79,7 +85,7 @@ def run(library, proof):
             result = accepted(op='exportDocumentMarkup', target=target,
                               format='docx', maxOutputBytes=1024 * 1024)
             data = worker.copy_buffer(result)
-            check_notes(data)
+            check_notes(data, label)
             assert accepted(op='info')['info'] == before
             if proof is not None:
                 proof.mkdir(parents=True, exist_ok=True)
