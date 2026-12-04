@@ -222,6 +222,26 @@ impl NativeDocumentSession {
         &self.core
     }
 
+    pub(super) fn set_editor_view_marks(
+        &mut self,
+        paragraph_marks: bool,
+        control_codes: bool,
+        transparent_borders: bool,
+    ) {
+        let previous = (
+            self.core.show_paragraph_marks,
+            self.core.show_control_codes,
+            self.core.show_transparent_borders,
+        );
+        if previous != (paragraph_marks, control_codes, transparent_borders) {
+            self.core.show_paragraph_marks = paragraph_marks;
+            self.core.show_control_codes = control_codes;
+            self.core.show_transparent_borders = transparent_borders;
+            self.core.invalidate_page_tree_cache();
+            self.clear_caches();
+        }
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

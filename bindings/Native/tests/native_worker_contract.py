@@ -28,6 +28,38 @@ def position(offset=0):
     return {"section": 0, "paragraph": 0, "scalarOffset": offset, "cellPath": []}
 
 
+def editor_view_marks_contract(library):
+    with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities")["editorViewMarks"]
+        opened = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))["info"]
+        target = {key: opened[key] for key in ("documentId", "revision")}
+        viewport = dict(op="renderTiledRegion", target=target, fontGeneration=opened["fontGeneration"],
+                        page=0, scale=1, region=dict(x=0, y=0, width=768, height=768))
+        pdf = dict(op="exportPdf", target=target, fontGeneration=opened["fontGeneration"],
+                   firstPage=0, pageCount=1, maxOutputBytes=4 * 1024 * 1024)
+        save = dict(op="exportRecoverySnapshot", target=target, format="hwpx")
+
+        def buffer(command):
+            return worker.copy_buffer(accepted(worker, command))
+
+        def show_marks(show):
+            return accepted(worker, dict(op="setEditorViewMarks", target=target, paragraphMarks=show,
+                                         controlCodes=show, transparentBorders=show))["info"]
+
+        before = buffer(viewport)
+        printed = buffer(pdf)
+        saved = buffer(save)
+        assert show_marks(True) == opened, "view options changed the clean document's edit state"
+        assert buffer(viewport) != before, "the existing raster cache concealed the marks"
+        assert buffer(pdf) == printed, "editor marks appeared in print output"
+        assert buffer(save) == saved, "editor marks changed the saved document"
+
+        selection = dict(anchor=position(), focus=position())
+        editing = accepted(worker, dict(op="beginEdit", target=target, selection=selection))["info"]
+        assert show_marks(False) == editing, "view options changed the editor's selection or history"
+        assert buffer(viewport) == before, "old marked tiles outlived resetting the view"
+
+
 def guarded_tile_sampling_contract(library):
     with NativeWorker(library) as worker:
         assert worker.host.call("capabilities")["workerTileSampling"]
@@ -676,6 +708,7 @@ def run(library):
         assert len(pixels) == frame["height"] * frame["stride"]
         viewer.wait_closed()
     guarded_tile_sampling_contract(library)
+    editor_view_marks_contract(library)
     buffer_quota_contract(library)
     viewport_budget_contract(library)
     worker_wait_contract(library)

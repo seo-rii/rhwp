@@ -965,6 +965,21 @@ fn execute(
                 Err(NativeHostError::FeatureDisabled)
             }
         }
+        C::SetEditorViewMarks {
+            target,
+            paragraph_marks,
+            control_codes,
+            transparent_borders,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = match &mut doc.owner {
+                DocumentOwner::Viewer(session) => session.as_mut(),
+                DocumentOwner::Editor(editor) => editor.session_mut(),
+            };
+            session.set_editor_view_marks(paragraph_marks, control_codes, transparent_borders);
+            Ok(O::Info(doc.info()))
+        }
         C::BeginEdit { target, selection } => {
             document(owner)?.check(target)?;
             if matches!(&document(owner)?.owner, DocumentOwner::Editor(_)) {

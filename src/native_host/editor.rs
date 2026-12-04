@@ -158,6 +158,10 @@ impl NativeEditor {
         &self.session
     }
 
+    pub(super) fn session_mut(&mut self) -> &mut NativeDocumentSession {
+        &mut self.session
+    }
+
     /// Keep history and selection while replacing fonts; finish IME first.
     pub fn set_font_sources(
         &mut self,

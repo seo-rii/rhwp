@@ -449,6 +449,13 @@ pub enum NativeRuntimeCommand {
     RasterCacheStats {
         target: NativeRuntimeTarget,
     },
+    /// Editor-only paint options. This command does not change the document revision.
+    SetEditorViewMarks {
+        target: NativeRuntimeTarget,
+        paragraph_marks: bool,
+        control_codes: bool,
+        transparent_borders: bool,
+    },
     BeginEdit {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
