@@ -771,9 +771,10 @@ impl NativeRuntimeCommand {
                 caption_paragraph_edits
                     .as_ref()
                     .map_or(0, |edits| {
-                        edits.values().fold(0usize, |bytes, text| {
+                        edits.iter().fold(0usize, |bytes, (index, text)| {
                             bytes
-                                .saturating_add(std::mem::size_of::<(usize, String)>())
+                                .saturating_add(std::mem::size_of::<(String, String)>())
+                                .saturating_add(index.capacity())
                                 .saturating_add(text.capacity())
                         })
                     })

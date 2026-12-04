@@ -341,9 +341,9 @@ def multi_paragraph_caption(library, source, address):
         ], original
         before = inspect_caption()
         command = {"command": "updatePictureObject", "picture": address}
-        for index in (1, 2, 4):
+        for index in ("1", "2", "4", "00", "-1"):
             rejected = call("executeCommand", command={
-                **command, "captionParagraphEdits": {"0": "변경 실패", str(index): "금지"},
+                **command, "captionParagraphEdits": {"0": "변경 실패", index: "금지"},
             })
             assert not rejected["ok"], rejected
         assert inspect_caption() == before

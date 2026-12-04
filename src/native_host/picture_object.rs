@@ -1143,7 +1143,7 @@ impl NativeEditor {
         address: NativePictureObjectAddress,
         dimensions: (Option<u32>, Option<u32>),
         placement: Option<NativePicturePlacement>,
-        caption: (Option<String>, Option<BTreeMap<usize, String>>),
+        caption: (Option<String>, Option<BTreeMap<String, String>>),
         transform: Option<NativePictureTransform>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let (width, height) = dimensions;
@@ -1210,7 +1210,14 @@ impl NativeEditor {
             let paragraphs = picture_caption_paragraphs(picture).ok_or_else(|| {
                 NativeHostError::Unsupported("picture caption paragraphs cannot be edited".into())
             })?;
-            for (index, text) in edits {
+            for (key, text) in edits {
+                let index = key
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|index| index.to_string() == key)
+                    .ok_or_else(|| {
+                        NativeHostError::InvalidArgument("invalid caption paragraph index".into())
+                    })?;
                 let paragraph = paragraphs.get(index).ok_or_else(|| {
                     NativeHostError::InvalidArgument("caption paragraph index out of range".into())
                 })?;

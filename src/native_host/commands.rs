@@ -579,7 +579,7 @@ pub enum NativeEditCommand {
         height: Option<u32>,
         placement: Option<NativePicturePlacement>,
         caption_text: Option<String>,
-        caption_paragraph_edits: Option<BTreeMap<usize, String>>,
+        caption_paragraph_edits: Option<BTreeMap<String, String>>,
         transform: Option<NativePictureTransform>,
     },
 }
