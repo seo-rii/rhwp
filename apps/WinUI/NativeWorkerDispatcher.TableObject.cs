@@ -18,7 +18,7 @@ internal sealed record TableObjectPropertyChanges(short CellSpacing, short Paddi
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? KeepWithAnchor = null);
 
 internal sealed record NativeTableObject(TableObjectAddress Address, ushort RowCount, ushort ColumnCount,
-    CaretBounds? Bounds, NativeTableObjectProperties Properties, bool Editable, bool CanResize);
+    CaretBounds? Bounds, NativeTableObjectProperties Properties, bool Editable, bool CanResize, bool? CanDelete = null);
 
 internal sealed partial class NativeWorkerDispatcher
 {

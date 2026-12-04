@@ -259,6 +259,8 @@ internal static partial class LocalAgentSmoke
                     var inspected = (await Observe()).Context;
                     Assert(inspected.CanEditNestedTableGrid && inspected.CanDeleteNestedTableObject && inspected.TextAt(Field(inspected, 5)) == "",
                         "the current library supports grid editing and object deletion at the blank applicant cell");
+                    var wholeApplicant = await worker.SelectTableCellsAsync(page, token, anchor: Field(inspected, 5).Range!.Anchor, all: true);
+                    Assert(wholeApplicant?.CanDeleteTable == true, "the selected, unlocked applicant table can be deleted from the editor");
                     var older = inspected with { CanEditNestedTableGrid = false, CanDeleteNestedTableObject = false };
                     var blank = Field(inspected, 5);
                     Assert((await EnabledTableCommands(inspected, blank.Range!.Anchor)).SequenceEqual(expectedCounts.Keys.Order()) &&
@@ -370,6 +372,8 @@ internal static partial class LocalAgentSmoke
                         {
                             var protectedReview = await Observe();
                             var editableCell = Field(protectedReview.Context, 5);
+                            var whole = await worker.SelectTableCellsAsync(page, token, anchor: editableCell.Range!.Anchor, all: true);
+                            Assert(whole?.CanDeleteTable == false, "a protected sibling disables deletion of the whole table in the editor");
                             var reply = await Request(protectedReview, "run_command", new { command = "table:delete", targetId = editableCell.Id });
                             Assert(reply.GetProperty("isError").GetBoolean() && protectedReview.Edits.Length == 0 &&
                                 !(await EnabledTableCommands(protectedReview.Context, editableCell.Range!.Anchor)).Contains("table:delete"),

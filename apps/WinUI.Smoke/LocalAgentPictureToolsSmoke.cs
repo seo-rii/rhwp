@@ -58,6 +58,13 @@ internal static partial class LocalAgentSmoke
             }
 
             var selected = await Choose(new { position = "after", after = "기준", widthMm = 25.4 });
+            var bodyPicture = await worker.GetPictureObjectAsync(page, new NativePictureAddress(0, 1, 0), token)
+                ?? throw new InvalidOperationException("inserted picture was not found");
+            Assert(bodyPicture.DeletionAllowed && !(bodyPicture with { CanDelete = false }).DeletionAllowed,
+                "the editor respects native deletion availability for a selected picture");
+            Assert(!(bodyPicture with { CanDelete = null, Properties = bodyPicture.Properties with { Locked = true } }).DeletionAllowed &&
+                (bodyPicture with { CanDelete = null, CanResize = false }).DeletionAllowed,
+                "old libraries protect locked pictures and permit deleting size-protected pictures");
             Assert(selected.Anchor.ScalarOffset == 4 && selected.WidthMm == 25.4, "match offset counts Unicode scalars and width is retained without a purpose");
             var document = await Saved();
             var paragraph = document.Root.Elements().Where(e => e.Name.LocalName == "p").ElementAt(1);

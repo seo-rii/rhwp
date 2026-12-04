@@ -5,18 +5,44 @@ namespace Rhwp.WinUI;
 internal sealed partial class NativeWorkerDispatcher
 {
     private bool? objectDeletionAvailable;
+    private bool nestedTableDeletionAvailable;
+    internal bool ObjectDeletionAvailable => objectDeletionAvailable == true;
+
+    private void ReadDeletionCapabilities(JsonElement report)
+    {
+        objectDeletionAvailable = HasCapability(report, "deleteTableAndPictureObjects");
+        nestedTableDeletionAvailable = HasCapability(report, "nestedTableObjectDeletion");
+    }
 
     public Task<bool> SupportsObjectDeletionAsync(CancellationToken cancellation) => Dispatch(_ =>
     {
-        if (objectDeletionAvailable is not bool supported)
+        if (objectDeletionAvailable is null)
         {
             using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
-            supported = HasCapability(capabilities.RootElement, "deleteTableAndPictureObjects");
-            objectDeletionAvailable = supported;
+            ReadDeletionCapabilities(capabilities.RootElement);
         }
-
-        return supported;
+        return ObjectDeletionAvailable;
     }, cancellation);
+
+    internal async Task<bool> CanDeleteTableAsync(PageInfo sheet, TextPosition position, NativeTableObject? table,
+        CancellationToken token)
+    {
+        if (table?.Editable == false || !(objectDeletionAvailable ?? await SupportsObjectDeletionAsync(token)))
+            return false;
+        if (table?.CanDelete is bool allowed)
+            return allowed;
+        if (!nestedTableDeletionAvailable)
+            return position.CellPath.Length == 1 && (table ?? await GetTableObjectAsync(sheet, position, token)).Editable;
+        try
+        {
+            var data = await AgentInspectAsync(sheet.Target, new { kind = "tableObjectDeletion", position }, token);
+            return data.GetProperty("canDelete").GetBoolean();
+        }
+        catch (NativeRequestException error) when (error.Code is "unsupported" or "invalidArgument")
+        {
+            return false;
+        }
+    }
 
     public Task<EditResult> DeleteTableObjectAsync(DocumentTarget expected, TextPosition position,
         CancellationToken cancellation) => Dispatch(token => AdoptEditOutcome(expected,

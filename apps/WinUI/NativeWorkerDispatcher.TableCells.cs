@@ -4,7 +4,11 @@ namespace Rhwp.WinUI;
 
 internal sealed record NativeTableCellSelection(TextPosition Anchor, TextPosition Focus, CaretBounds[] Bounds,
     ushort RowCount, ushort ColumnCount, int SelectedCellCount, bool GridEditable, bool FocusMerged,
-    uint[]? CellIndices = null, bool Rectangular = true);
+    uint[]? CellIndices = null, bool Rectangular = true)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanDeleteTable { get; init; }
+}
 internal sealed record NativeTableCellPoint(double X, double Y);
 
 internal sealed partial class NativeWorkerDispatcher
@@ -64,25 +68,34 @@ internal sealed partial class NativeWorkerDispatcher
         return ReadTableCellSelection(page, reply);
     }, cancellation);
 
-    public Task<NativeTableCellSelection?> SelectTableCellsAsync(PageInfo page, CancellationToken cancellation,
+    public async Task<NativeTableCellSelection?> SelectTableCellsAsync(PageInfo page, CancellationToken cancellation,
         TextPosition? anchor = null, TextPosition? focus = null, NativeTableCellPoint? point = null,
-        string? movement = null, bool extend = false, bool all = false, uint[]? cells = null) => Dispatch(token =>
+        string? movement = null, bool extend = false, bool all = false, uint[]? cells = null)
     {
-        if (tableCellSelectionAvailable is null)
+        var selection = await Dispatch(token =>
         {
-            using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
-            tableCellSelectionAvailable = HasCapability(capabilities.RootElement, "tableCellSelection");
-        }
-        if (tableCellSelectionAvailable != true)
-            return null;
+            if (tableCellSelectionAvailable is null)
+            {
+                using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
+                tableCellSelectionAvailable = HasCapability(capabilities.RootElement, "tableCellSelection");
+            }
+            if (tableCellSelectionAvailable != true)
+                return null;
 
-        JsonElement reply = Submit(EnsureWorker(), WithCellIndices(new
+            JsonElement reply = Submit(EnsureWorker(), WithCellIndices(new
+            {
+                op = "tableCellSelection", target = page.Target, page.FontGeneration, page.Page,
+                anchor, focus, point, movement, extend, all,
+            }, cells), token, interactive: true);
+            return ReadTableCellSelection(page, reply);
+        }, cancellation);
+        if (all && selection is not null)
         {
-            op = "tableCellSelection", target = page.Target, page.FontGeneration, page.Page,
-            anchor, focus, point, movement, extend, all,
-        }, cells), token, interactive: true);
-        return ReadTableCellSelection(page, reply);
-    }, cancellation);
+            bool allowed = await CanDeleteTableAsync(page, selection.Anchor, null, cancellation);
+            return selection with { CanDeleteTable = allowed };
+        }
+        return selection;
+    }
 
     private static NativeTableCellSelection? ReadTableCellSelection(PageInfo page, JsonElement reply)
     {

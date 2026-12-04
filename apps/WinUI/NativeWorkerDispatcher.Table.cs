@@ -17,6 +17,7 @@ internal sealed partial class NativeWorkerDispatcher
         {
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             var capabilities = report.RootElement;
+            ReadDeletionCapabilities(capabilities);
             return (ReadTableLimits(capabilities), ReadEquationLimits(capabilities), ReadShapeLimits(capabilities),
                 ReadPictureLimits(capabilities));
         }, cancellation);

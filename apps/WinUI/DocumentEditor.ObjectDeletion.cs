@@ -14,8 +14,26 @@ public sealed partial class DocumentEditor
         return QueueSelectedObjectDeletion();
     }
 
+    private bool SelectionAllowsObjectDeletion
+    {
+        get
+        {
+            if (!worker.ObjectDeletionAvailable) return false;
+            if (selectedPicture is { } picture) return IsCurrentPicture(picture) && picture.Picture.DeletionAllowed;
+            if (selectedTable is { } table) return IsCurrentTablePage(table.Context.Page) && table.CanDelete;
+            return selectedTableCells is { Phase: CellSelectionPhase.WholeTable, Selection.CanDeleteTable: true } block &&
+                IsCurrentTablePage(block.Sheet);
+        }
+    }
+
     private bool QueueSelectedObjectDeletion()
     {
+        if (!SelectionAllowsObjectDeletion)
+        {
+            // Consume the key over a selected object so it cannot delete the previous text selection.
+            return selectedPicture is not null || selectedTable is not null ||
+                selectedTableCells is { Phase: CellSelectionPhase.WholeTable };
+        }
         if (selectedPicture is { } picture)
         {
             EnqueueDirectEdit(() => ReferenceEquals(selectedPicture, picture)

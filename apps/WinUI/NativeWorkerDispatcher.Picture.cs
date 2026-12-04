@@ -19,7 +19,10 @@ internal sealed record NativePictureCaption(string Text, bool Exists);
 internal sealed record NativeObjectPlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
     string VertRelTo, string VertAlign, int VertOffset, string TextWrap, bool AllowOverlap);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
-    NativePictureProperties Properties, bool CanResize);
+    NativePictureProperties Properties, bool CanResize, bool? CanDelete = null)
+{
+    public bool DeletionAllowed => !Properties.Locked && CanDelete != false;
+}
 
 internal sealed partial class NativeWorkerDispatcher
 {

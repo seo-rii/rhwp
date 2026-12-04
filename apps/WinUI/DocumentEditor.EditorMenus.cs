@@ -16,8 +16,6 @@ public sealed partial class DocumentEditor
         FormatObjectPropertiesMenuItem.IsEnabled = InsertObjectPropertiesMenuItem.IsEnabled = available && (objectSelected ||
             selectedEquation is { } eq && CanEditEquation(eq) ||
             (worker.ShapePropertiesAvailable && selectedShape is { } shape && IsCurrentShape(shape)));
-        DeleteObjectMenuItem.IsEnabled = available && (objectSelected ||
-            selectedTableCells is { Phase: CellSelectionPhase.WholeTable } cells && IsCurrentTablePage(cells.Sheet));
         SymbolMenuItem.IsEnabled = available && directEditing && editorInfo?.Selection is not null;
 
         bool canChangeSize = available && formattingInspectionAvailable && ApplyBoldButton.IsEnabled;

@@ -548,6 +548,7 @@ public sealed partial class DocumentEditor : UserControl
         SetStatusNumber(DocumentSectionButton, section);
         SetStatusNumber(ZoomValueButton, shown is null ? "" : $"{(int)Math.Round(ViewZoom * 100)}%");
         SetStatusBarText(DocumentModeText, mode);
+        DeleteObjectMenuItem.IsEnabled = DocumentActionsAvailable && SelectionAllowsObjectDeletion;
     }
 
     private static void SetStatusBarText(TextBlock control, string text)

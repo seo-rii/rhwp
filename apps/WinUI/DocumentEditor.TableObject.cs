@@ -11,9 +11,10 @@ public sealed partial class DocumentEditor
 {
     private sealed record TableContext(PageInfo Page, TextPosition Position, NativeTableObject Table);
 
-    private sealed class SelectedTable(TableContext context)
+    private sealed class SelectedTable(TableContext context, bool canDelete)
     {
         public TableContext Context { get; } = context;
+        public bool CanDelete { get; } = canDelete;
         public Dictionary<uint, CaretBounds?> Fragments { get; } = new()
         {
             [context.Page.Page] = context.Table.Bounds,
@@ -87,11 +88,12 @@ public sealed partial class DocumentEditor
             editorInfo = await worker.BeginEditAsync(context.Page.Target, caret, token);
         }
 
+        bool canDelete = await worker.CanDeleteTableAsync(context.Page, context.Position, context.Table, token);
         if (!IsCurrentTablePage(context.Page))
             return;
         DismissDirectEditor(preservePointer);
         ClearPictureObjectSelection();
-        selectedTable = new SelectedTable(context);
+        selectedTable = new SelectedTable(context, canDelete);
         DrawTableObjectSelection();
         StatusText.Text = TableSelectionStatus(context.Table);
         RefreshDocumentStatusBar(page);
@@ -148,9 +150,10 @@ public sealed partial class DocumentEditor
         PageCaret? caret = await worker.CaretAsync(current.Target, position, token);
         PageInfo selectedPage = current with { Page = caret?.Page ?? current.Page };
         NativeTableObject table = await worker.GetTableObjectAsync(selectedPage, position, token);
+        bool canDelete = await worker.CanDeleteTableAsync(selectedPage, position, table, token);
         if (!IsCurrentTablePage(current))
             return;
-        selectedTable = new SelectedTable(new TableContext(selectedPage, position, table));
+        selectedTable = new SelectedTable(new TableContext(selectedPage, position, table), canDelete);
         DrawTableObjectSelection();
     }
 
