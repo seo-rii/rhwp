@@ -26,7 +26,7 @@
 
 Windows 쪽 비교 지점은 `apps/WinUI/SymbolPicker.cs`, `EquationTemplates.cs`, `TableObjectDialog.cs`, `DocumentEditor.PictureExport.cs`, `DocumentEditor.CellAppearance.cs`, `DocumentEditor.ObjectDeletion.cs`, `DocumentEditor.ShapeProperties.cs`, `DocumentEditor.HeaderFooter.cs`이다. 기존 수식 재편집은 모바일·데스크톱에서 요청된 기능이다. Windows에서 확인한 수식 기능은 삽입 대화상자와 서식 검색이다.
 
-셀 범위 서식과 구조 편집에는 Native가 병합 셀까지 확장한 선택을 사용한다. 보호 셀이 포함된 범위는 읽기 전용이다. 비연속 셀 선택과 AppKit·GTK의 중첩 표 구조 편집은 후속 작업이다.
+셀 범위 서식과 구조 편집에는 Native가 병합 셀까지 확장한 선택을 사용한다. 보호 셀이 포함된 범위는 읽기 전용이다. Android·iOS는 **개별 셀 선택**으로 떨어진 셀에 테두리·배경을 적용할 수 있다. AppKit·GTK의 비연속 셀 선택은 후속 작업이다.
 
 HWP·HWPX 왕복은 Flutter의 Android·iOS 위젯과 실제 Native 연동, GTK의 X11 화면과 AT-SPI, AppKit의 Swift와 Native 연동에서 확인했다. 헤드리스 GNOME Wayland에서 GTK 한글 IME와 Orca 낭독, AT-SPI 선택의 본문 연동을 확인했다. Galaxy Tab S8의 GPU 선택과 확대·드래그 지연, iOS의 소프트 키보드·VoiceOver, macOS의 Retina·VoiceOver, Linux 물리 GPU 성능 검증이 남아 있다.
 
