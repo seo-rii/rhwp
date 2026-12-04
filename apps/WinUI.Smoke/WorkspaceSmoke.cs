@@ -69,6 +69,18 @@ internal static class WorkspaceSmoke
             await store.SaveAsync(WorkspaceState.Empty);
             Check((await store.ReadAsync())!.Windows.Length == 0 && !File.Exists(Path.Combine(directory.FullName, payload.File)) &&
                 File.Exists(unrelated), "disabled/closed workspace removes only its data");
+
+            // A restored process must publish its own first checkpoint even if it
+            // loaded exactly the state left on disk by the previous process.
+            store.Dispose();
+            using var restarted = WorkspaceStore.TryOpen(directory.FullName) ?? throw new Exception("restarted journal ownership");
+            File.SetLastWriteTimeUtc(manifest, originalWriteTime);
+            WorkspaceState initial = (await restarted.ReadAsync())!;
+            await restarted.SaveAsync(initial, skipUnchangedManifest: true);
+            Check(File.GetLastWriteTimeUtc(manifest) > originalWriteTime, "first checkpoint after restart is published");
+            File.SetLastWriteTimeUtc(manifest, originalWriteTime);
+            await restarted.SaveAsync(initial, skipUnchangedManifest: true);
+            Check(File.GetLastWriteTimeUtc(manifest) == originalWriteTime, "later identical checkpoints after restart are skipped");
         }
         finally { directory.Delete(recursive: true); }
     }
