@@ -49,7 +49,7 @@ jobs:
       group: desktop-qualification-windows-${{ github.ref }}
       cancel-in-progress: false
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       FLUTTER_SUPPRESS_ANALYTICS: 'true'
@@ -73,6 +73,9 @@ jobs:
             /vendor/
             /bindings/
             /assets/fonts/
+            /assets/native-skia/
+            /data/font-metrics/
+            /packaging/crates-io/
             /assets/font-rules/
             /assets/logo/
             /saved/blank2010.hwp
@@ -100,16 +103,6 @@ jobs:
           & (Join-Path $sdk 'bin/flutter.bat') precache --windows --no-ios --no-android --no-linux --no-macos --no-web
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "FLUTTER_ROOT=$sdk" >> $env:GITHUB_ENV
-      - name: Read the completed fresh Native build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: 42449346339
-          name: windows-desktop-qualification-9452099dc796ca5626f1c4b52396a9ca07dc445e
-          path: ${{ runner.temp }}/qualified-windows-native
-      - name: Fetch the exact Native source identity
-        shell: pwsh
-        run: git -c gc.auto=0 fetch --filter=blob:none --no-tags --depth=1 origin 9452099dc796ca5626f1c4b52396a9ca07dc445e
       - name: Actual Windows SDK, Flutter and compositor qualification
         shell: pwsh
         run: |
@@ -121,8 +114,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw 'VS developer compiler PATH was not initialized' }
           $output = Join-Path $env:RUNNER_TEMP 'rhwp-windows-qualification'
-          $nativeArtifact = Join-Path $env:RUNNER_TEMP 'qualified-windows-native'
-          python -B bindings/Flutter/tool/check_windows_desktop_sdk.py --flutter-sdk $env:FLUTTER_ROOT --output $output --native-artifact-root $nativeArtifact --native-source-head 9452099dc796ca5626f1c4b52396a9ca07dc445e
+          python -B bindings/Flutter/tool/check_windows_desktop_sdk.py --flutter-sdk $env:FLUTTER_ROOT --output $output
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Qualify the corrected P106 head independently
         shell: pwsh
@@ -142,10 +134,35 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git -C $source checkout --detach 2e6268c8187ed5eda59f19ca4cb729371c1776da
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $sdkReceipt = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'rhwp-windows-qualification/windows-sdk-receipt.json') | ConvertFrom-Json
-          $seed = @(Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'qualified-windows-native') -Recurse -Filter native-build-receipt.json)
-          if ($seed.Count -ne 1) { throw 'Exactly one original Native build receipt is required' }
-          python -B bindings/Flutter/tool/review_p106_windows.py --repository $source --expected-head 2e6268c8187ed5eda59f19ca4cb729371c1776da --flutter-sdk $env:FLUTTER_ROOT --native $sdkReceipt.native --native-receipt ($seed[0].FullName) --output (Join-Path $env:RUNNER_TEMP 'rhwp-windows-qualification/p106-exact-review')
+          $seedHead = '9452099dc796ca5626f1c4b52396a9ca07dc445e'
+          $seedSource = Join-Path $env:RUNNER_TEMP 'rhwp-p106-native-source'
+          git -c gc.auto=0 fetch --filter=blob:none --no-tags --depth=1 origin $seedHead
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git worktree add --detach --no-checkout $seedSource $seedHead
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content -LiteralPath (git rev-parse --git-path info/sparse-checkout) | git -C $seedSource sparse-checkout set --no-cone --stdin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $seedSource checkout --detach $seedHead
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((git -C $seedSource rev-parse HEAD) -ne $seedHead) { throw 'Unexpected legacy Native source' }
+          $seedProof = Join-Path $env:RUNNER_TEMP 'rhwp-windows-qualification/p106-native'
+          New-Item -ItemType Directory -Path $seedProof -ErrorAction Stop | Out-Null
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'rhwp-p106-native-target'
+          $env:CARGO_BUILD_BUILD_DIR = Join-Path $env:RUNNER_TEMP 'rhwp-p106-native-build'
+          $env:CARGO_BUILD_JOBS = '2'
+          $env:CARGO_INCREMENTAL = '0'
+          Push-Location $seedSource
+          try {
+            rustup run 1.93.1 cargo build --locked --release -p rhwp-native-ffi --features native-skia-d3d --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          $native = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/rhwp_native_ffi.dll'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $native).Hash.ToLowerInvariant()
+          $seedTree = git -C $seedSource rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $seedReceipt = Join-Path $seedProof 'native-build-receipt.json'
+          @{ source_head=$seedHead; source_tree=$seedTree; profile='release'; toolchain='1.93.1'; platform='windows'; target='x86_64-pc-windows-msvc'; features=@('native-skia-d3d'); build='passed'; artifacts=@{'rhwp_native_ffi.dll'=$hash} } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $seedReceipt -Encoding utf8NoBOM
+          python -B bindings/Flutter/tool/review_p106_windows.py --repository $source --expected-head 2e6268c8187ed5eda59f19ca4cb729371c1776da --flutter-sdk $env:FLUTTER_ROOT --native $native --native-receipt $seedReceipt --fresh-native-checkout $seedSource --output (Join-Path $env:RUNNER_TEMP 'rhwp-windows-qualification/p106-exact-review')
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Preserve completed receipts and logs
         if: always()
@@ -210,6 +227,9 @@ jobs:
             /vendor/
             /bindings/
             /assets/fonts/
+            /assets/native-skia/
+            /data/font-metrics/
+            /packaging/crates-io/
             /assets/font-rules/
             /assets/logo/
             /saved/blank2010.hwp
@@ -237,16 +257,6 @@ jobs:
           echo "FLUTTER_ROOT=$sdk" >> "$GITHUB_ENV"
           framework=$(python3 -B bindings/Flutter/tool/find_macos_framework.py "$sdk")
           echo "FLUTTER_MACOS_FRAMEWORK=$framework" >> "$GITHUB_ENV"
-      - name: Read the completed fresh Native build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          github-token: ${{ github.token }}
-          run-id: 42450457328
-          name: macos-metal-qualification-4f738e766ccbba8faf938f2421ca6b516e939019
-          path: ${{ runner.temp }}/qualified-macos-native
-      - name: Fetch the exact Native source identity
-        shell: bash
-        run: git -c gc.auto=0 fetch --filter=blob:none --no-tags --depth=1 origin 4f738e766ccbba8faf938f2421ca6b516e939019
       - name: Reproduce the old Metal animation policy with the real Apple SDK
         shell: bash
         run: |
@@ -268,8 +278,6 @@ jobs:
           python3 -B bindings/Flutter/tool/check_macos_metal_sdk.py \
             --flutter-sdk "$FLUTTER_ROOT" --flutter-framework "$FLUTTER_MACOS_FRAMEWORK" \
             --enable-metal-experiment --toolchain 1.93.1 \
-            --native-artifact-root "$RUNNER_TEMP/qualified-macos-native" \
-            --native-source-head 4f738e766ccbba8faf938f2421ca6b516e939019 \
             --output "$RUNNER_TEMP/rhwp-macos-qualification"
       - name: Qualify the corrected P107 head independently
         shell: bash
@@ -280,8 +288,21 @@ jobs:
           git -C "$source" sparse-checkout init --cone
           git -C "$source" sparse-checkout set bindings/Flutter bindings/swift/Sources/CRhwpNative bindings/python/tests bindings/Native/examples
           git -C "$source" checkout --detach 40e1301ddabb6290a4ed06c5791e8fd4960403f5
-          receipt="$RUNNER_TEMP/rhwp-macos-qualification/macos-sdk-receipt.json"
-          native=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifacts"]["native"]["path"])' "$receipt")
+          seed_head=4f738e766ccbba8faf938f2421ca6b516e939019
+          seed_source="$RUNNER_TEMP/rhwp-p107-native-source"
+          git -c gc.auto=0 fetch --filter=blob:none --no-tags --depth=1 origin "$seed_head"
+          git worktree add --detach --no-checkout "$seed_source" "$seed_head"
+          git -C "$seed_source" sparse-checkout set --no-cone --stdin < "$(git rev-parse --git-path info/sparse-checkout)"
+          git -C "$seed_source" checkout --detach "$seed_head"
+          test "$(git -C "$seed_source" rev-parse HEAD)" = "$seed_head"
+          seed_target="$RUNNER_TEMP/rhwp-p107-native-target"
+          (
+            cd "$seed_source"
+            CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/rhwp-p107-native-build" CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 \
+              rustup run 1.93.1 cargo build --locked --manifest-path bindings/Native/Cargo.toml \
+              --features native-skia-metal --lib --target aarch64-apple-darwin --target-dir "$seed_target"
+          )
+          native="$seed_target/aarch64-apple-darwin/debug/librhwp_native_ffi.dylib"
           python3 -B bindings/Flutter/tool/review_p107_macos.py \
             --repository "$source" --expected-head 40e1301ddabb6290a4ed06c5791e8fd4960403f5 \
             --framework "$FLUTTER_MACOS_FRAMEWORK" --native "$native" \

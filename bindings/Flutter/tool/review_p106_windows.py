@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the corrected P106 checkout on actual Windows with the qualified seed DLL.
+"""Run the corrected P106 checkout on Windows with the archived seed or a fresh pinned build.
 
 This separate, exact-head qualification does not infer Native input equivalence,
 rebuild Rust, or treat producer readback as Flutter consumer sampling.
@@ -84,6 +84,24 @@ def native_identity(native, receipt):
         raise ValueError("P106 Native DLL/receipt differs from the qualified 945 seed")
     return {"sourceHead": NATIVE_HEAD, "sha256": NATIVE_SHA256,
             "bytes": native.stat().st_size, "nativeRebuilt": False,
+            "nativeInputEquivalenceVerified": False}
+
+
+def fresh_native_identity(native, receipt, checkout):
+    head, tree = subprocess.check_output(
+        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=checkout, text=True).splitlines()
+    if head != NATIVE_HEAD or subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout):
+        raise ValueError("fresh Native build requires the clean pinned Windows seed checkout")
+    expected = {"source_head": head, "source_tree": tree, "platform": "windows",
+                "target": "x86_64-pc-windows-msvc", "features": ["native-skia-d3d"],
+                "build": "passed", "profile": "release", "toolchain": "1.93.1"}
+    if any(receipt.get(key) != value for key, value in expected.items()):
+        raise ValueError("fresh Native receipt differs from its pinned build inputs")
+    binary_hash = digest(native)
+    if receipt.get("artifacts", {}).get("rhwp_native_ffi.dll") != binary_hash:
+        raise ValueError("fresh Native DLL differs from its build receipt")
+    return {"sourceHead": head, "sourceTree": tree, "sha256": binary_hash,
+            "bytes": native.stat().st_size, "nativeRebuilt": True,
             "nativeInputEquivalenceVerified": False}
 
 
@@ -197,6 +215,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("repository", "flutter-sdk", "native", "native-receipt", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--fresh-native-checkout", type=Path,
+                        help="source checkout used to build a new DLL at the pinned Native head")
     parser.add_argument("--expected-head", required=True)
     parser.add_argument("--timeout", type=float, default=600)
     args = parser.parse_args()
@@ -223,6 +243,12 @@ def main():
              "consumerGpuCompletionVerified": False, "continuousPresentationSupported": False,
              "hardwareAccelerationVerified": False, "steps": [], "started": time.time(),
              "pid": os.getpid(), "timeoutSeconds": args.timeout}
+    def check_native():
+        receipt = read_json(native_receipt, limit=64 * 1024)
+        if args.fresh_native_checkout is not None:
+            return fresh_native_identity(native, receipt, args.fresh_native_checkout)
+        return native_identity(native, receipt)
+
     record = lambda: write_json(receipt_path, state)
     env = dict(os.environ, CI="true", FLUTTER_SUPPRESS_ANALYTICS="true",
                DART_SUPPRESS_ANALYTICS="true", FLUTTER_ROOT=str(sdk), PYTHONDONTWRITEBYTECODE="1")
@@ -231,7 +257,9 @@ def main():
         source = source_identity(repository, args.expected_head)
         state["runtimeSourceManifestSha256"] = source["manifestSha256"]
         state["runtimeSourceFiles"] = len(source["files"])
-        seed = native_identity(native, read_json(native_receipt, limit=64 * 1024))
+        seed = check_native()
+        state["nativeRebuilt"] = seed["nativeRebuilt"]
+        state["nativeEvidenceKind"] = "fresh-pinned-source" if seed["nativeRebuilt"] else "archived-exact-dll"
         receipt_hash = digest(native_receipt, maximum=64 * 1024)
         state["nativeSeed"] = seed
         dart, snapshot = sdk / "bin/cache/dart-sdk/bin/dart.exe", sdk / "bin/cache/flutter_tools.snapshot"
@@ -255,7 +283,7 @@ def main():
                 proof.get("copiedRuntimeSources") != source["files"]):
             raise ValueError("P106 build did not preserve its exact source/native identities")
         artifacts = proof["artifacts"]
-        if artifacts["native"]["sha256"] != NATIVE_SHA256:
+        if artifacts["native"]["sha256"] != seed["sha256"]:
             raise ValueError("P106 runner build received a different Native DLL")
         # The P106 legacy collector accepts at most 300 seconds. Its whole
         # capture/close/identity sequence remains under this driver's deadline.
@@ -272,7 +300,7 @@ def main():
         result = passed_capture(read_json(capture / "receipt.json"))
         if source_identity(repository, args.expected_head) != source:
             raise ValueError("P106 source changed during actual consumer qualification")
-        if native_identity(native, read_json(native_receipt, limit=64 * 1024)) != seed or digest(native_receipt) != receipt_hash:
+        if check_native() != seed or digest(native_receipt) != receipt_hash:
             raise ValueError("P106 supplied Native artifact or original receipt changed")
         if tools != {"dartSha256": digest(dart), "snapshotSha256": digest(snapshot)}:
             raise ValueError("P106 Flutter SDK tool inputs changed during qualification")
