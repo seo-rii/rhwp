@@ -3,17 +3,12 @@
 // executable is not evidence of Metal output or Flutter compositor sampling.
 #include "../Classes/RhwpMetalPlugin.mm"
 #include <chrono>
-#include <cstdlib>
-#include <execinfo.h>
-#include <exception>
-#include <unistd.h>
 #include <iostream>
 
 namespace {
 size_t checks = 0;
 void CheckTile(bool condition, const char* expression, int line) {
   ++checks;
-  std::cerr << "tile check " << checks << " line " << line << ": " << expression << "\n";
   if (!condition) throw std::runtime_error("Metal tile SDK check " + std::to_string(checks) +
       " at line " + std::to_string(line) + ": " + expression);
 }
@@ -51,12 +46,6 @@ NSDictionary* closeAndAcknowledge(RhwpMetalViewPlugin* plugin, NSDictionary* gro
 }  // namespace
 
 int main() {
-  std::set_terminate([] {
-    void* frames[64];
-    const int count = backtrace(frames, 64);
-    backtrace_symbols_fd(frames, count, STDERR_FILENO);
-    std::abort();
-  });
   @autoreleasepool {
     RequireTile([NSThread isMainThread]);
     NSApplication* application = [NSApplication sharedApplication];
