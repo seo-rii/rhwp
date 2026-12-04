@@ -164,7 +164,7 @@ impl DocumentCore {
         let pic = self.resolve_picture_control_ref(section_idx, parent_para_idx, control_idx)?;
         Self::format_picture_properties_json(pic)
     }
-    fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i32, i32) {
+    pub(crate) fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i32, i32) {
         let width = if pic.shape_attr.original_width > 0 {
             pic.shape_attr.original_width
         } else {
@@ -180,7 +180,7 @@ impl DocumentCore {
             i32::try_from(height).unwrap_or(i32::MAX),
         )
     }
-    fn picture_crop_ui_amounts(pic: &crate::model::image::Picture) -> (i32, i32, i32, i32) {
+    pub(crate) fn picture_crop_ui_amounts(pic: &crate::model::image::Picture) -> (i32, i32, i32, i32) {
         let (extent_w, extent_h) = Self::picture_crop_extent_hu(pic);
         let left = pic.crop.left.max(0);
         let top = pic.crop.top.max(0);
