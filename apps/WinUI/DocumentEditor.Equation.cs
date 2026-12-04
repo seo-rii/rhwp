@@ -8,15 +8,18 @@ public sealed partial class DocumentEditor
     private sealed record EquationContext(PageInfo Page, NativeEquationObject Equation);
     private EquationContext? selectedEquation;
 
-    private bool CanEditEquation(EquationContext context) =>
-        !closing && page is { } current && current.Target == context.Page.Target &&
-        current.FontGeneration == context.Page.FontGeneration &&
+    private bool IsCurrentEquation(EquationContext context) => !closing && page is { } current &&
+        current.Target == context.Page.Target && current.FontGeneration == context.Page.FontGeneration;
+
+    private bool CanEditEquation(EquationContext context) => IsCurrentEquation(context) &&
         context.Equation is { Editable: true, Properties.Script: not null } &&
         equationLimits is { } limits && context.Equation.Properties.FontSize >= limits.MinimumSize &&
         context.Equation.Properties.FontSize <= limits.MaximumSize;
 
     private void SelectEquation(EquationContext context, bool preservePointer)
     {
+        if (!IsCurrentEquation(context) || HasActiveComposition)
+            return;
         ClearPictureObjectSelection();
         DismissDirectEditor(preservePointer);
         selectedEquation = context;
