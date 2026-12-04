@@ -809,7 +809,23 @@ impl DocumentCore {
             .into_iter()
             .max()
             .unwrap_or(0);
-        (start <= paragraph.text.chars().count()).then_some(start)
+        let count = paragraph.text.chars().count();
+        if start > count {
+            return None;
+        }
+        // Keep the space owned by AutoNumber. Replacing that placeholder
+        // moves the control behind the caption text in HWPX.
+        let after_number = !paragraph.controls.is_empty()
+            && paragraph.text.chars().nth(start) == Some(' ')
+            && paragraph.char_offsets.get(start).is_some_and(|offset| {
+                let end = paragraph
+                    .char_offsets
+                    .get(start + 1)
+                    .copied()
+                    .unwrap_or(paragraph.char_count.saturating_sub(1));
+                offset.checked_add(crate::model::control::CTRL_CHAR_CODE_UNITS) == Some(end)
+            });
+        Some(start + usize::from(after_number))
     }
     /// [Task #825] 머리말/꼬리말 안 그림 속성 변경.
     /// path: section[si].paragraphs[outer_para].controls[outer_ctrl] = Header/Footer
