@@ -1,5 +1,7 @@
 //! 그림 삽입/속성/crop native 명령 (object_ops 분할, #1904).
 
+use std::collections::BTreeMap;
+
 use super::MIN_SHAPE_SIZE;
 use crate::document_core::helpers::{get_textbox_from_shape, get_textbox_from_shape_mut};
 use crate::document_core::DocumentCore;
@@ -180,7 +182,9 @@ impl DocumentCore {
             i32::try_from(height).unwrap_or(i32::MAX),
         )
     }
-    pub(crate) fn picture_crop_ui_amounts(pic: &crate::model::image::Picture) -> (i32, i32, i32, i32) {
+    pub(crate) fn picture_crop_ui_amounts(
+        pic: &crate::model::image::Picture,
+    ) -> (i32, i32, i32, i32) {
         let (extent_w, extent_h) = Self::picture_crop_extent_hu(pic);
         let left = pic.crop.left.max(0);
         let top = pic.crop.top.max(0);
@@ -722,30 +726,60 @@ impl DocumentCore {
         dpi: f64,
         hwp3_layout: bool,
     ) -> Result<(), HwpError> {
-        let Some(text) = crate::document_core::helpers::json_str(props_json, "captionText") else {
+        let props = serde_json::from_str::<serde_json::Value>(props_json).ok();
+        let edits = props
+            .as_ref()
+            .and_then(|props| props.get("captionParagraphEdits"));
+        let text = crate::document_core::helpers::json_str(props_json, "captionText");
+        if edits.is_none() && text.is_none() {
             return Ok(());
-        };
+        }
         if let (Some(width), Some(caption)) = (
             picture_caption_text_width(picture),
             picture.caption.as_mut(),
         ) {
-            let (index, start) = Self::picture_caption_edit_span(caption).ok_or_else(|| {
+            let unsupported = || {
                 HwpError::RenderError("캡션의 번호와 서식을 보존하며 편집할 수 없습니다.".into())
-            })?;
-            let paragraph = &mut caption.paragraphs[index];
-            paragraph.replace_text_keeping_slots(
-                start,
-                paragraph.text.chars().count() - start,
-                &text,
-                None,
-                true,
-            );
-            super::super::text_editing::reflow_caption_to_width(
+            };
+            let edits: BTreeMap<usize, String> = match (edits, text) {
+                (Some(edits), None) => {
+                    serde_json::from_value(edits.clone()).map_err(|_| unsupported())?
+                }
+                (None, Some(text)) => {
+                    let (index, _) =
+                        Self::picture_caption_edit_span(caption).ok_or_else(unsupported)?;
+                    BTreeMap::from([(index, text)])
+                }
+                _ => return Err(unsupported()),
+            };
+            let spans = edits
+                .iter()
+                .map(|(&index, text)| {
+                    let start = caption
+                        .paragraphs
+                        .get(index)
+                        .and_then(Self::picture_caption_paragraph_edit_start)
+                        .ok_or_else(unsupported)?;
+                    Ok((index, start, text))
+                })
+                .collect::<Result<Vec<_>, HwpError>>()?;
+            for (index, start, text) in spans {
+                let paragraph = &mut caption.paragraphs[index];
+                paragraph.replace_text_keeping_slots(
+                    start,
+                    paragraph.text.chars().count() - start,
+                    text,
+                    None,
+                    true,
+                );
+            }
+            super::super::text_editing::reflow_caption_paragraphs(
                 caption,
                 width,
                 styles,
                 dpi,
                 hwp3_layout,
+                edits.keys().copied(),
             );
         }
         Ok(())
@@ -757,6 +791,10 @@ impl DocumentCore {
         let [paragraph] = caption.paragraphs.as_slice() else {
             return None;
         };
+        Some((0, Self::picture_caption_paragraph_edit_start(paragraph)?))
+    }
+
+    pub(crate) fn picture_caption_paragraph_edit_start(paragraph: &Paragraph) -> Option<usize> {
         if !paragraph.field_ranges.is_empty()
             || !paragraph.orphan_field_ends.is_empty()
             || paragraph
@@ -771,7 +809,7 @@ impl DocumentCore {
             .into_iter()
             .max()
             .unwrap_or(0);
-        (start <= paragraph.text.chars().count()).then_some((0, start))
+        (start <= paragraph.text.chars().count()).then_some(start)
     }
     /// [Task #825] 머리말/꼬리말 안 그림 속성 변경.
     /// path: section[si].paragraphs[outer_para].controls[outer_ctrl] = Header/Footer

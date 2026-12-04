@@ -109,7 +109,8 @@ public sealed partial class DocumentEditor
         await EditPicturePropertiesAsync(context, (uint)limits.MaxDimension);
     }
 
-    private sealed record PictureChange(uint Width, uint Height, NativeObjectPlacement? Placement, string? CaptionText);
+    private sealed record PictureChange(uint Width, uint Height, NativeObjectPlacement? Placement, string? CaptionText,
+        IReadOnlyDictionary<int, string>? CaptionParagraphEdits = null);
 
     private async Task ApplyPictureSizeAsync(PictureContext context, PageInfo current, PictureChange size)
     {
@@ -117,10 +118,11 @@ public sealed partial class DocumentEditor
         if (!await EnsurePictureEditSessionAsync(context, current, token))
             return;
 
-        EditResult edit = size.Placement is not null || size.CaptionText is not null
+        EditResult edit = size.Placement is not null || size.CaptionText is not null || size.CaptionParagraphEdits is not null
             ? await worker.UpdatePictureObjectAsync(current.Target, context.Picture.Address,
                 size.Width == context.Picture.Properties.Width ? null : size.Width,
-                size.Height == context.Picture.Properties.Height ? null : size.Height, size.Placement, size.CaptionText, token)
+                size.Height == context.Picture.Properties.Height ? null : size.Height, size.Placement, size.CaptionText,
+                token, size.CaptionParagraphEdits)
             : await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
                 size.Width, size.Height, token);
         await RefreshPictureAfterEditAsync(context, current, edit, token);
@@ -161,14 +163,16 @@ public sealed partial class DocumentEditor
         NativePictureProperties properties = picture.Properties;
         double maximum = limit / PictureUnitsPerMillimeter;
         PictureChange? result = null;
-        int height = properties.Placement is not null ? 580 : properties.Caption is not null ? 280 : 210;
+        int height = properties.Placement is not null || properties.CaptionParagraphs is not null
+            ? 580 : properties.Caption is not null ? 280 : 210;
         bool Current() => ReferenceEquals(selectedPicture, context) && IsCurrentPicture(context);
         var form = CreateForm();
         await ShowLiveObjectPropertiesAsync("그림 속성", form.Fields, height, form.Apply is not null, Current, async () =>
         {
             if (page is not { } active || form.Apply?.Invoke() != true || result is not { } edit) return;
             var previous = context.Picture.Properties;
-            if (edit.Width == previous.Width && edit.Height == previous.Height && edit.Placement is null && edit.CaptionText is null) return;
+            if (edit.Width == previous.Width && edit.Height == previous.Height && edit.Placement is null &&
+                edit.CaptionText is null && edit.CaptionParagraphEdits is null) return;
             await ApplyPictureSizeAsync(context, active, edit);
             if (selectedPicture is { } next && next.Page.Target == page?.Target && next.Picture.Address.Matches(context.Picture.Address))
                 context = next;
@@ -207,6 +211,7 @@ public sealed partial class DocumentEditor
             if (placement is not null)
                 fields.Children.Add(placement.Content);
             TextBox? captionBox = null;
+            var captionInputs = new List<(int Index, TextBox Input)>();
             if (properties.Caption is { } caption)
             {
                 captionBox = new TextBox
@@ -219,6 +224,26 @@ public sealed partial class DocumentEditor
                 };
                 AutomationProperties.SetAutomationId(captionBox, "PictureCaptionText");
                 fields.Children.Add(captionBox);
+            }
+            else if (properties.CaptionParagraphs is { } paragraphs)
+            {
+                for (int index = 0; index < paragraphs.Length; index++)
+                {
+                    NativePictureCaptionParagraph paragraph = paragraphs[index];
+                    bool editable = paragraph.Editable && !properties.Locked;
+                    var input = new TextBox
+                    {
+                        Header = editable ? $"캡션 문단 {index + 1}" : $"캡션 문단 {index + 1} (읽기 전용)",
+                        Text = paragraph.Text,
+                        IsReadOnly = !editable,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxLength = 4096,
+                    };
+                    AutomationProperties.SetAutomationId(input, $"PictureCaptionParagraph{index}");
+                    fields.Children.Add(input);
+                    if (editable)
+                        captionInputs.Add((index, input));
+                }
             }
             if (properties.Transform is not null)
             {
@@ -234,7 +259,8 @@ public sealed partial class DocumentEditor
                 validation.Visibility = Visibility.Visible;
             }
 
-            bool canApply = picture.CanResize || ((placement is not null || captionBox is not null) && !properties.Locked);
+            bool canApply = picture.CanResize || (!properties.Locked &&
+                (placement is not null || captionBox is not null || captionInputs.Count > 0));
             return new ObjectPropertiesForm(fields, canApply ? Apply : null);
 
             bool Apply()
@@ -253,15 +279,24 @@ public sealed partial class DocumentEditor
                     NativeObjectPlacement? changed = position == context.Picture.Properties.Placement ? null : position;
                     string? captionText = !properties.Locked && captionBox is { Text: var text } &&
                         text != context.Picture.Properties.Caption?.Text ? text : null;
-                    if (captionText is not null && (captionText.Any(char.IsControl) ||
-                        System.Text.Encoding.UTF8.GetByteCount(captionText) > 4096))
+                    var captionParagraphEdits = new Dictionary<int, string>();
+                    if (context.Picture.Properties.CaptionParagraphs is { } currentParagraphs)
+                    {
+                        foreach (var (index, input) in captionInputs)
+                            if (index < currentParagraphs.Length && currentParagraphs[index].Editable &&
+                                input.Text != currentParagraphs[index].Text)
+                                captionParagraphEdits.Add(index, input.Text);
+                    }
+                    if ((captionText is not null && !ValidCaptionText(captionText)) ||
+                        captionParagraphEdits.Values.Any(value => !ValidCaptionText(value)))
                     {
                         validation.Text = "캡션에는 한 줄의 텍스트를 입력하세요.";
                         validation.Visibility = Visibility.Visible;
                         return false;
                     }
-                    if (picture.CanResize || changed is not null || captionText is not null)
-                        result = new ((uint)w, (uint)h, changed, captionText);
+                    if (picture.CanResize || changed is not null || captionText is not null || captionParagraphEdits.Count > 0)
+                        result = new ((uint)w, (uint)h, changed, captionText,
+                            captionParagraphEdits.Count == 0 ? null : captionParagraphEdits);
                     return true;
                 }
                 validation.Text = "너비와 높이를 0보다 큰 값으로 입력하세요.";
@@ -291,6 +326,9 @@ public sealed partial class DocumentEditor
             }
         }
     }
+
+    private static bool ValidCaptionText(string text) =>
+        !text.Any(char.IsControl) && System.Text.Encoding.UTF8.GetByteCount(text) <= 4096;
 
     private static double ToMillimeters(uint value) => Math.Round(value / PictureUnitsPerMillimeter, 2);
     private static double ReadUnits(NumberBox box, uint previous) => box.Value == ToMillimeters(previous)

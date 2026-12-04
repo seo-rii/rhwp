@@ -2,7 +2,7 @@
 
 mod picture_move;
 
-use std::io::Cursor;
+use std::{collections::BTreeMap, io::Cursor};
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::document_core::native_interaction::{
 use crate::model::{
     control::Control,
     image::Picture,
+    paragraph::Paragraph,
     shape::{ShapeObject, SizeCriterion},
 };
 use crate::renderer::{
@@ -24,6 +25,7 @@ use crate::renderer::{
 };
 use crate::{DocumentCore, HwpError};
 
+use super::clipboard::MAX_CLIPBOARD_PARAGRAPHS;
 use super::editor::{NativeEditOutcome, NativeEditor};
 use super::object_deletion::{editable_selection_near_object, existing_object_caret, object_start};
 use super::{NativeDocumentSession, NativeHostError};
@@ -33,6 +35,7 @@ pub const MAX_PICTURE_SIZE: u32 = 200_000;
 const MAX_IMAGE_AXIS: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 const HWPUNIT_PER_PIXEL: u32 = 75;
+const MAX_CAPTION_PARAGRAPH_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -82,6 +85,8 @@ pub struct NativePictureObjectProperties {
     pub locked: bool,
     pub placement: Option<NativePicturePlacement>,
     pub caption: Option<NativePictureCaption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption_paragraphs: Option<Vec<NativePictureCaptionParagraph>>,
     pub transform: NativePictureTransform,
     pub crop_extent_width: i32,
     pub crop_extent_height: i32,
@@ -175,6 +180,33 @@ pub struct NativePictureCaption {
     pub exists: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativePictureCaptionParagraph {
+    pub text: String,
+    pub editable: bool,
+}
+
+fn editable_caption_paragraph_text(paragraph: &Paragraph) -> Option<&str> {
+    let start = DocumentCore::picture_caption_paragraph_edit_start(paragraph)?;
+    let offset = paragraph
+        .text
+        .char_indices()
+        .nth(start)
+        .map_or(paragraph.text.len(), |(offset, _)| offset);
+    let text = &paragraph.text[offset..];
+    (text.len() <= MAX_CAPTION_PARAGRAPH_BYTES && !text.chars().any(char::is_control))
+        .then_some(text)
+}
+
+fn picture_caption_paragraphs(picture: &Picture) -> Option<&[Paragraph]> {
+    picture
+        .caption
+        .as_ref()
+        .map(|caption| caption.paragraphs.as_slice())
+        .filter(|paragraphs| (2..=MAX_CLIPBOARD_PARAGRAPHS).contains(&paragraphs.len()))
+}
+
 fn read_picture_caption(picture: &Picture) -> Option<NativePictureCaption> {
     let Some(caption) = &picture.caption else {
         return Some(NativePictureCaption {
@@ -246,6 +278,29 @@ pub struct NativePictureObject {
     pub bounds: NativeInteractionBounds,
     pub properties: NativePictureObjectProperties,
     pub can_resize: bool,
+}
+
+impl NativePictureObject {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let caption_bytes = self
+            .properties
+            .caption
+            .as_ref()
+            .map_or(0, |caption| caption.text.capacity());
+        let paragraphs = self
+            .properties
+            .caption_paragraphs
+            .as_ref()
+            .map_or(0, |paragraphs| {
+                paragraphs.iter().fold(
+                    paragraphs
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<NativePictureCaptionParagraph>()),
+                    |bytes, paragraph| bytes.saturating_add(paragraph.text.capacity()),
+                )
+            });
+        caption_bytes.saturating_add(paragraphs)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -520,6 +575,28 @@ fn picture_from_node(
     let (picture, owner_editable) = address.resolve(core)?;
     let placement = Some(NativePicturePlacement::from_common(&picture.common));
     let caption = read_picture_caption(picture);
+    let caption_paragraphs = picture_caption_paragraphs(picture).map(|paragraphs| {
+        paragraphs
+            .iter()
+            .map(
+                |paragraph| match editable_caption_paragraph_text(paragraph) {
+                    Some(text) => NativePictureCaptionParagraph {
+                        text: text.to_owned(),
+                        editable: true,
+                    },
+                    None => NativePictureCaptionParagraph {
+                        text: paragraph
+                            .text
+                            .chars()
+                            .filter(|ch| !ch.is_control())
+                            .take(200)
+                            .collect(),
+                        editable: false,
+                    },
+                },
+            )
+            .collect()
+    });
     let (crop_extent_width, crop_extent_height) = DocumentCore::picture_crop_extent_hu(picture);
     Some(NativePictureObject {
         address,
@@ -539,6 +616,7 @@ fn picture_from_node(
             locked: picture.common.locked || picture.lock || !owner_editable,
             placement,
             caption,
+            caption_paragraphs,
             transform: NativePictureTransform::read(picture),
             crop_extent_width,
             crop_extent_height,
@@ -1056,7 +1134,7 @@ impl NativeEditor {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.update_picture_object(revision, address, (width, height), None, None, None)
+        self.update_picture_object(revision, address, (width, height), None, (None, None), None)
     }
 
     pub(super) fn update_picture_object(
@@ -1065,10 +1143,11 @@ impl NativeEditor {
         address: NativePictureObjectAddress,
         dimensions: (Option<u32>, Option<u32>),
         placement: Option<NativePicturePlacement>,
-        caption_text: Option<String>,
+        caption: (Option<String>, Option<BTreeMap<usize, String>>),
         transform: Option<NativePictureTransform>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let (width, height) = dimensions;
+        let (caption_text, caption_paragraph_edits) = caption;
         let (picture, owner_editable) =
             address.resolve(self.session().document()).ok_or_else(|| {
                 NativeHostError::InvalidArgument("picture address is outside the document".into())
@@ -1089,7 +1168,10 @@ impl NativeEditor {
         }
         let width = width.filter(|v| *v != picture.common.width);
         let height = height.filter(|v| *v != picture.common.height);
-        if (placement.is_some() || caption_text.is_some() || transform.is_some())
+        if (placement.is_some()
+            || caption_text.is_some()
+            || caption_paragraph_edits.is_some()
+            || transform.is_some())
             && (!owner_editable || picture.common.locked || picture.lock)
         {
             return Err(NativeHostError::Unsupported(
@@ -1103,8 +1185,13 @@ impl NativeEditor {
         }
         let placement = placement
             .filter(|value| *value != NativePicturePlacement::from_common(&picture.common));
+        if caption_text.is_some() && caption_paragraph_edits.is_some() {
+            return Err(NativeHostError::InvalidArgument(
+                "send either caption text or caption paragraph edits".into(),
+            ));
+        }
         let caption_text = if let Some(text) = caption_text {
-            if text.len() > 4096 || text.chars().any(char::is_control) {
+            if text.len() > MAX_CAPTION_PARAGRAPH_BYTES || text.chars().any(char::is_control) {
                 return Err(NativeHostError::InvalidArgument(
                     "caption must be a single text paragraph up to 4096 bytes".into(),
                 ));
@@ -1118,6 +1205,28 @@ impl NativeEditor {
         } else {
             None
         };
+        let mut changed_caption_paragraphs = BTreeMap::new();
+        if let Some(edits) = caption_paragraph_edits.filter(|edits| !edits.is_empty()) {
+            let paragraphs = picture_caption_paragraphs(picture).ok_or_else(|| {
+                NativeHostError::Unsupported("picture caption paragraphs cannot be edited".into())
+            })?;
+            for (index, text) in edits {
+                let paragraph = paragraphs.get(index).ok_or_else(|| {
+                    NativeHostError::InvalidArgument("caption paragraph index out of range".into())
+                })?;
+                let previous = editable_caption_paragraph_text(paragraph).ok_or_else(|| {
+                    NativeHostError::Unsupported("this caption paragraph is read-only".into())
+                })?;
+                if text.len() > MAX_CAPTION_PARAGRAPH_BYTES || text.chars().any(char::is_control) {
+                    return Err(NativeHostError::InvalidArgument(
+                        "caption must be a single text paragraph up to 4096 bytes".into(),
+                    ));
+                }
+                if text != previous {
+                    changed_caption_paragraphs.insert(index, text);
+                }
+            }
+        }
         let transforms = transform
             .map(|value| value.changes(picture))
             .transpose()?
@@ -1126,6 +1235,7 @@ impl NativeEditor {
             && height.is_none()
             && placement.is_none()
             && caption_text.is_none()
+            && changed_caption_paragraphs.is_empty()
             && transforms.is_empty()
         {
             return Ok(self.outcome(false, false));
@@ -1148,6 +1258,9 @@ impl NativeEditor {
         if let Some(caption_text) = caption_text {
             properties["hasCaption"] = json!(true);
             properties["captionText"] = json!(caption_text);
+        }
+        if !changed_caption_paragraphs.is_empty() {
+            properties["captionParagraphEdits"] = json!(changed_caption_paragraphs);
         }
         let properties = properties.to_string();
         self.edit_explicit_ranges_transaction(revision, |core| {

@@ -15,10 +15,12 @@ internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint C
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
     bool TreatAsChar, bool SizeProtect, bool Locked, NativeObjectPlacement? Placement = null,
     NativePictureCaption? Caption = null, NativePictureTransform? Transform = null,
-    int CropExtentWidth = 0, int CropExtentHeight = 0);
+    int CropExtentWidth = 0, int CropExtentHeight = 0,
+    NativePictureCaptionParagraph[]? CaptionParagraphs = null);
 internal sealed record NativePictureTransform(short RotationAngle, bool HorzFlip, bool VertFlip,
     int CropLeft, int CropTop, int CropRight, int CropBottom);
 internal sealed record NativePictureCaption(string Text, bool Exists);
+internal sealed record NativePictureCaptionParagraph(string Text, bool Editable);
 internal sealed record NativeObjectPlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
     string VertRelTo, string VertAlign, int VertOffset, string TextWrap, bool AllowOverlap);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
@@ -95,7 +97,8 @@ internal sealed partial class NativeWorkerDispatcher
         if (picture.Address is null || picture.Properties is null ||
             picture.Bounds is not { Width: > 0, Height: > 0 } bounds ||
             !double.IsFinite(bounds.X) || !double.IsFinite(bounds.Y) ||
-            !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height))
+            !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height) ||
+            picture.Properties.CaptionParagraphs?.Any(item => item?.Text is null) == true)
             throw new InvalidDataException("Native 그림 영역을 읽을 수 없습니다.");
         return picture;
     }
@@ -120,7 +123,12 @@ internal sealed partial class NativeWorkerDispatcher
             new { command = "updatePictureObject", picture, transform }, cancellation);
 
     public Task<EditResult> UpdatePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
-        uint? width, uint? height, NativeObjectPlacement? placement, string? captionText, CancellationToken cancellation) =>
-        ApplyFormattingCommand(expected, new { command = "updatePictureObject", picture, width, height, placement, captionText },
-            cancellation);
+        uint? width, uint? height, NativeObjectPlacement? placement, string? captionText, CancellationToken cancellation,
+        IReadOnlyDictionary<int, string>? captionParagraphEdits = null)
+    {
+        object update = captionParagraphEdits is null
+            ? new { command = "updatePictureObject", picture, width, height, placement, captionText }
+            : new { command = "updatePictureObject", picture, width, height, placement, captionParagraphEdits };
+        return ApplyFormattingCommand(expected, update, cancellation);
+    }
 }

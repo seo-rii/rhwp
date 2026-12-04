@@ -1239,6 +1239,8 @@ pub(super) fn worker_loop(
                 | NativeRuntimeCommand::PageBorderFill { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
                 | NativeRuntimeCommand::ShapeObject { .. }
+                | NativeRuntimeCommand::PictureObject { .. }
+                | NativeRuntimeCommand::PictureObjectAt { .. }
         );
         let mut result = if request
             .phase
@@ -1271,9 +1273,15 @@ pub(super) fn worker_loop(
                 .saturating_add(context.context.selected_text.capacity()),
             Ok(NativeRuntimeOutput::ShapeObject { shape, .. }) => shape.retained_bytes(),
             Ok(NativeRuntimeOutput::PictureObject {
-                equation: Some(equation),
-                ..
-            }) => equation.retained_bytes(),
+                picture, equation, ..
+            }) => picture
+                .as_ref()
+                .map_or(0, |picture| picture.retained_bytes())
+                .saturating_add(
+                    equation
+                        .as_ref()
+                        .map_or(0, |equation| equation.retained_bytes()),
+                ),
             Ok(NativeRuntimeOutput::ClipboardFragment { bytes, payload, .. }) => bytes
                 .len()
                 .saturating_add(payload.plain_text.capacity())

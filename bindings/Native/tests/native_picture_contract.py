@@ -3,6 +3,7 @@
 
 import argparse
 from base64 import b64decode
+from copy import deepcopy
 from io import BytesIO
 from xml.dom import minidom
 from xml.etree import ElementTree
@@ -224,10 +225,13 @@ def run(library):
                            "captionText": "그림 설명"}
                 advance(accepted(op="executeCommand", target=target, command=command)["outcome"])
                 assert query()["properties"]["caption"] == {"exists": True, "text": "그림 설명"}
-                with ZipFile(BytesIO(save())) as package:
+                caption_document = save()
+                with ZipFile(BytesIO(caption_document)) as package:
                     section = ElementTree.fromstring(package.read("Contents/section0.xml"))
                     caption = section.find(".//hp:caption", PARAGRAPH_NS)
                     assert caption is not None and "그림 설명" in "".join(caption.itertext())
+                if image == QUADRANTS:
+                    multi_paragraph_caption(library, caption_document, address)
                 advance(accepted(op="undo", target=target)["outcome"])
                 assert query() == resized_picture
 
@@ -257,6 +261,118 @@ def run(library):
             assert outcome["selection"] == insertion
             assert query() is None
             inspect(save(), ["앞뒤"])
+
+
+def multi_paragraph_caption(library, source, address):
+    part = "Contents/section0.xml"
+    hp = f"{{{PARAGRAPH_NS['hp']}}}"
+
+    def inserted(locked=False):
+        result = BytesIO()
+        with ZipFile(BytesIO(source)) as original, ZipFile(result, "w") as edited:
+            root = ElementTree.fromstring(original.read(part))
+            picture = root.find(".//hp:pic", PARAGRAPH_NS)
+            caption = picture.find("hp:caption/hp:subList", PARAGRAPH_NS)
+            if locked:
+                picture.set("lock", "1")
+            para = ElementTree.SubElement(caption, hp + "p", {"id": "313", "paraPrIDRef": "0", "styleIDRef": "0"})
+            run = ElementTree.SubElement(para, hp + "run", {"charPrIDRef": "0"})
+            begin = ElementTree.SubElement(run, hp + "ctrl")
+            ElementTree.SubElement(begin, hp + "fieldBegin",
+                                   {"id": "313", "fieldid": "313", "type": "CLICK_HERE"})
+            ElementTree.SubElement(run, hp + "t").text = "필드"
+            end = ElementTree.SubElement(run, hp + "ctrl")
+            ElementTree.SubElement(end, hp + "fieldEnd", {"beginIDRef": "313", "fieldid": "313"})
+            para = ElementTree.SubElement(caption, hp + "p", {"id": "314", "paraPrIDRef": "0", "styleIDRef": "0"})
+            run = ElementTree.SubElement(para, hp + "run", {"charPrIDRef": "0"})
+            nested_picture = deepcopy(picture)
+            nested_picture.remove(nested_picture.find("hp:caption", PARAGRAPH_NS))
+            nested_picture.set("id", "314")
+            nested_picture.set("instid", "314")
+            run.append(nested_picture)
+            ElementTree.SubElement(run, hp + "t").text = "인라인 그림"
+            para = ElementTree.SubElement(caption, hp + "p", {"id": "315", "paraPrIDRef": "0", "styleIDRef": "0"})
+            run = ElementTree.SubElement(para, hp + "run", {"charPrIDRef": "0"})
+            ElementTree.SubElement(run, hp + "t").text = "추가 설명"
+            for info in original.infolist():
+                data = ElementTree.tostring(root, encoding="utf-8") if info.filename == part else original.read(info)
+                edited.writestr(info, data)
+        return result.getvalue()
+
+    with NativeWorker(library) as worker:
+        def call(op, **args):
+            request = {"op": op, **args}
+            if op != "cancelSave":
+                request["target"] = target
+            return worker.wait(worker.submit(request))
+
+        def accept(op, **args):
+            reply = call(op, **args)
+            assert reply["ok"], reply
+            return reply
+
+        def reopen(data):
+            reply = worker.wait(worker.open_bytes(data, replace=target))
+            assert reply["ok"], reply
+            return {key: reply["info"][key] for key in ("documentId", "revision")}
+
+        def inspect_caption():
+            saved = accept("prepareSave", format="hwpx")
+            data = worker.copy_buffer(saved)
+            accept("cancelSave", token=saved["token"], documentId=target["documentId"])
+            with ZipFile(BytesIO(data)) as package:
+                root = ElementTree.fromstring(package.read(part))
+            paragraphs = root.findall(".//hp:pic/hp:caption/hp:subList/hp:p", PARAGRAPH_NS)
+            assert len(paragraphs) == 4
+            assert paragraphs[0].find(".//hp:autoNum", PARAGRAPH_NS) is not None
+            assert paragraphs[1].find(".//hp:fieldBegin", PARAGRAPH_NS) is not None
+            assert paragraphs[1].find(".//hp:fieldEnd", PARAGRAPH_NS) is not None
+            assert paragraphs[2].find(".//hp:pic", PARAGRAPH_NS) is not None
+            return ["".join(t.text or "" for t in p.findall(".//hp:t", PARAGRAPH_NS)) for p in paragraphs]
+
+        target = None
+        target = reopen(inserted())
+        accept("beginEdit", selection=caret(0))
+        original = accept("pictureObject", page=0, address=address)["picture"]["properties"]
+        assert original["caption"] is None
+        assert original["captionParagraphs"] == [
+            {"text": "그림 설명", "editable": True}, {"text": "필드", "editable": False},
+            {"text": "인라인 그림", "editable": False}, {"text": "추가 설명", "editable": True},
+        ], original
+        before = inspect_caption()
+        command = {"command": "updatePictureObject", "picture": address}
+        for index in (1, 2, 4):
+            rejected = call("executeCommand", command={
+                **command, "captionParagraphEdits": {"0": "변경 실패", str(index): "금지"},
+            })
+            assert not rejected["ok"], rejected
+        assert inspect_caption() == before
+        old_target = target.copy()
+        edit = {**command, "captionParagraphEdits": {"0": "개정", "3": "두 번째 문단"}}
+        outcome = accept("executeCommand", command=edit)["outcome"]
+        assert outcome["documentChanged"] and outcome["historyChanged"]
+        target["revision"] = outcome["revision"]
+        stale = worker.wait(worker.submit({"op": "executeCommand", "target": old_target, "command": edit}))
+        assert stale["code"] == "staleRevision", stale
+        assert not accept("executeCommand", command=edit)["outcome"]["documentChanged"]
+        after = inspect_caption()
+        assert after == [before[0].removesuffix("그림 설명") + "개정", *before[1:3], "두 번째 문단"], after
+        target["revision"] = accept("undo")["outcome"]["revision"]
+        assert inspect_caption() == before
+        target["revision"] = accept("redo")["outcome"]["revision"]
+        assert inspect_caption() == after
+
+        for file_format in ("hwp", "hwpx"):
+            prepared = accept("prepareSave", format=file_format)
+            data = worker.copy_buffer(prepared)
+            accept("cancelSave", token=prepared["token"], documentId=target["documentId"])
+            target = reopen(data)
+            assert inspect_caption() == after, file_format
+        target = reopen(inserted(locked=True))
+        accept("beginEdit", selection=caret(0))
+        rejected = call("executeCommand", command=edit)
+        assert rejected["code"] == "unsupported", rejected
+        assert inspect_caption() == before
 
 
 def cell_insertion(library):

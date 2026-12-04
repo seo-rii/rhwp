@@ -759,6 +759,26 @@ impl NativeRuntimeCommand {
                 include_equations: true,
                 ..
             } => Some(MAX_EQUATION_SCRIPT_BYTES),
+            Self::ExecuteCommand {
+                command:
+                    NativeEditCommand::UpdatePictureObject {
+                        caption_text,
+                        caption_paragraph_edits,
+                        ..
+                    },
+                ..
+            } => Some(
+                caption_paragraph_edits
+                    .as_ref()
+                    .map_or(0, |edits| {
+                        edits.values().fold(0usize, |bytes, text| {
+                            bytes
+                                .saturating_add(std::mem::size_of::<(usize, String)>())
+                                .saturating_add(text.capacity())
+                        })
+                    })
+                    .saturating_add(caption_text.as_ref().map_or(0, String::capacity)),
+            ),
             Self::Replace { text, .. }
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),

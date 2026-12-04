@@ -303,9 +303,29 @@ pub(crate) fn reflow_caption_to_width(
     dpi: f64,
     is_hwp3_variant: bool,
 ) {
+    let paragraph_count = caption.paragraphs.len();
+    reflow_caption_paragraphs(
+        caption,
+        width_hu,
+        styles,
+        dpi,
+        is_hwp3_variant,
+        0..paragraph_count,
+    );
+}
+
+pub(crate) fn reflow_caption_paragraphs(
+    caption: &mut crate::model::shape::Caption,
+    width_hu: u32,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    is_hwp3_variant: bool,
+    paragraphs: impl IntoIterator<Item = usize>,
+) {
     caption.max_width = width_hu;
     let width_px = crate::renderer::hwpunit_to_px(width_hu as i32, dpi);
-    for para in &mut caption.paragraphs {
+    for index in paragraphs {
+        let para = &mut caption.paragraphs[index];
         let style = styles.para_styles.get(para.para_shape_id as usize);
         reflow_line_segs(
             para,

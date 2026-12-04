@@ -5,7 +5,10 @@
 //! SelectAll selects the current body section or the current cell paragraph.
 //! Hosts must commit/cancel composition before issuing these commands.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -576,6 +579,7 @@ pub enum NativeEditCommand {
         height: Option<u32>,
         placement: Option<NativePicturePlacement>,
         caption_text: Option<String>,
+        caption_paragraph_edits: Option<BTreeMap<usize, String>>,
         transform: Option<NativePictureTransform>,
     },
 }
@@ -840,13 +844,14 @@ impl NativeEditor {
                 height,
                 placement,
                 caption_text,
+                caption_paragraph_edits,
                 transform,
             } => self.update_picture_object(
                 expected_revision,
                 picture,
                 (width, height),
                 placement,
-                caption_text,
+                (caption_text, caption_paragraph_edits),
                 transform,
             )?,
             NativeEditCommand::InsertLayoutBreak { column } => {
