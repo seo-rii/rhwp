@@ -151,7 +151,20 @@ impl DocumentCore {
         check_cancelled(cancelled)?;
         let mut zip = ZipWriter::new(BudgetCursor::new(&Unbounded, max_bytes));
         let mut pictures = BTreeSet::new();
-        let document = body::document_xml(self, &mut pictures, cancelled)?;
+        let mut stories = Vec::with_capacity(self.document.sections.len());
+        let (mut active_header, mut active_footer) = (false, false);
+        for section in &self.document.sections {
+            let story = body::SectionStories::collect(section, cancelled)?;
+            active_header |= story.header.is_some();
+            active_footer |= story.footer.is_some();
+            if (active_header && section.section_def.hide_header)
+                || (active_footer && section.section_def.hide_footer)
+            {
+                return Err(unsupported("첫 쪽의 머리말·꼬리말 감추기"));
+            }
+            stories.push(story);
+        }
+        let document = body::document_xml(self, &mut pictures, &stories, cancelled)?;
         zip_part(
             &mut zip,
             "word/document.xml",
@@ -168,6 +181,36 @@ impl DocumentCore {
         )?;
         let mut relations = Xml::default();
         write!(relations, r#"{DECL}<Relationships xmlns="{RELS}">"#)?;
+        let mut story_budget = MAX_BYTES;
+        for (i, story) in stories.iter().enumerate() {
+            for (kind, tag, paragraphs) in [
+                ("header", "hdr", story.header),
+                ("footer", "ftr", story.footer),
+            ] {
+                let Some(paragraphs) = paragraphs else {
+                    continue;
+                };
+                let xml = body::story_xml(self, paragraphs, tag, cancelled)?;
+                story_budget = story_budget.checked_sub(xml.0.len()).ok_or_else(limit)?;
+                let number = i + 1;
+                let name = format!("{kind}{number}.xml");
+                zip_part(
+                    &mut zip,
+                    &format!("word/{name}"),
+                    &xml.0,
+                    CompressionMethod::Deflated,
+                    cancelled,
+                )?;
+                write!(
+                    types,
+                    r#"<Override PartName="/word/{name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#
+                )?;
+                write!(
+                    relations,
+                    r#"<Relationship Id="{kind}{number}" Type="{OFFICE_RELS}/{kind}" Target="{name}"/>"#
+                )?;
+            }
+        }
         let mut media_types = BTreeSet::new();
         let mut remaining_media = max_bytes;
         for id in pictures {
@@ -222,7 +265,7 @@ impl DocumentCore {
             CompressionMethod::Deflated,
             cancelled,
         )?;
-        if !media_types.is_empty() {
+        if !media_types.is_empty() || active_header || active_footer {
             zip_part(
                 &mut zip,
                 "word/_rels/document.xml.rels",

@@ -3,6 +3,8 @@ use super::{
     check_cancelled, limit, unsupported, DocumentCore, Xml, DECL, MAX_BYTES, OFFICE_RELS, W,
 };
 use crate::model::control::{AutoNumberType, Control};
+use crate::model::document::Section;
+use crate::model::header_footer::HeaderFooterApply;
 use crate::model::image::Picture;
 use crate::model::page::PageDef;
 use crate::model::paragraph::{ColumnBreakType, Paragraph};
@@ -13,9 +15,85 @@ use std::io::{self, Write};
 
 const MAX_DEPTH: usize = 8;
 
+/// Definitions anchored at the start of a section repeat on its pages.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SectionStories<'a> {
+    pub(super) header: Option<&'a [Paragraph]>,
+    pub(super) footer: Option<&'a [Paragraph]>,
+}
+
+impl<'a> SectionStories<'a> {
+    pub(super) fn collect(
+        section: &'a Section,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> io::Result<Self> {
+        let mut stories = Self::default();
+        for (index, paragraph) in section.paragraphs.iter().enumerate() {
+            check_cancelled(cancelled)?;
+            for ctrl in &paragraph.controls {
+                let (slot, apply, content) = match ctrl {
+                    Control::Header(h) => {
+                        (&mut stories.header, h.apply_to, h.paragraphs.as_slice())
+                    }
+                    Control::Footer(f) => {
+                        (&mut stories.footer, f.apply_to, f.paragraphs.as_slice())
+                    }
+                    _ => continue,
+                };
+                if index != 0 || apply != HeaderFooterApply::Both || slot.replace(content).is_some()
+                {
+                    return Err(unsupported("쪽별 또는 구역 중간의 머리말·꼬리말"));
+                }
+            }
+        }
+        Ok(stories)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SectionProperties<'a> {
+    page: &'a PageDef,
+    number: usize,
+    stories: SectionStories<'a>,
+}
+
+pub(super) fn story_xml(
+    core: &DocumentCore,
+    paragraphs: &[Paragraph],
+    tag: &str,
+    cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<Xml> {
+    let mut pictures = BTreeSet::new();
+    let mut body = Body {
+        core,
+        xml: Xml::default(),
+        pictures: &mut pictures,
+        drawing_id: 0,
+        cancelled,
+    };
+    write!(body.xml, r#"{DECL}<w:{tag} xmlns:w="{W}">"#)?;
+    if paragraphs.is_empty() {
+        body.xml.markup("<w:p/>")?;
+    }
+    for paragraph in paragraphs {
+        // These stories have no relationships of their own. Preserve text and
+        // editable page fields, and reject objects which would need a separate part.
+        if paragraph.controls.iter().any(|c| {
+            !matches!(c, Control::AutoNumber(n)
+            if matches!(n.number_type, AutoNumberType::Page | AutoNumberType::TotalPage))
+        }) {
+            return Err(unsupported("개체를 포함한 머리말·꼬리말"));
+        }
+        body.paragraph(paragraph, 1, None)?;
+    }
+    write!(body.xml, "</w:{tag}>")?;
+    Ok(body.xml)
+}
+
 pub(super) fn document_xml(
     core: &DocumentCore,
     pictures: &mut BTreeSet<u16>,
+    stories: &[SectionStories<'_>],
     cancelled: &mut impl FnMut() -> bool,
 ) -> io::Result<Xml> {
     let mut body = Body {
@@ -42,7 +120,11 @@ pub(super) fn document_xml(
             return Err(unsupported("바탕쪽"));
         }
         let last_section = i + 1 == core.document.sections.len();
-        let page = &section.section_def.page_def;
+        let page = SectionProperties {
+            page: &section.section_def.page_def,
+            number: i + 1,
+            stories: stories[i],
+        };
         if section.paragraphs.is_empty() {
             body.xml.markup("<w:p>")?;
             if !last_section {
@@ -68,7 +150,21 @@ fn twips(hu: u32) -> u32 {
     ((u64::from(hu) + 2) / 5) as u32
 }
 
-fn section_properties(xml: &mut Xml, page: &PageDef) -> io::Result<()> {
+fn section_properties(xml: &mut Xml, section: SectionProperties<'_>) -> io::Result<()> {
+    let page = section.page;
+    xml.markup("<w:sectPr>")?;
+    for (kind, story) in [
+        ("header", section.stories.header),
+        ("footer", section.stories.footer),
+    ] {
+        if story.is_some() {
+            write!(
+                xml,
+                r#"<w:{kind}Reference w:type="default" r:id="{kind}{}"/>"#,
+                section.number
+            )?;
+        }
+    }
     let (mut w, mut h) = (page.width, page.height);
     if w == 0 || h == 0 {
         (w, h) = (59528, 84188);
@@ -81,7 +177,7 @@ fn section_properties(xml: &mut Xml, page: &PageDef) -> io::Result<()> {
     };
     write!(
         xml,
-        r#"<w:sectPr><w:pgSz w:w="{}" w:h="{}" w:orient="{orientation}"/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="{}"/></w:sectPr>"#,
+        r#"<w:pgSz w:w="{}" w:h="{}" w:orient="{orientation}"/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="{}"/></w:sectPr>"#,
         twips(w),
         twips(h),
         twips(page.margin_top.saturating_add(page.margin_header)),
@@ -113,7 +209,7 @@ impl<F: FnMut() -> bool> Body<'_, F> {
         &mut self,
         p: &Paragraph,
         depth: usize,
-        section_end: Option<&PageDef>,
+        section_end: Option<SectionProperties<'_>>,
     ) -> io::Result<()> {
         check_cancelled(self.cancelled)?;
         if depth > MAX_DEPTH || p.text.len() > MAX_BYTES || p.controls.len() > MAX_BYTES / 32 {
@@ -181,6 +277,7 @@ impl<F: FnMut() -> bool> Body<'_, F> {
                     check_cancelled(self.cancelled)?;
                     match ctrl {
                         Control::SectionDef(_) => {}
+                        Control::Header(_) | Control::Footer(_) if depth == 0 => {}
                         Control::ColumnDef(c) if c.column_count <= 1 => {}
                         Control::Table(table) => {
                             if !state.open
@@ -251,7 +348,7 @@ impl<F: FnMut() -> bool> Body<'_, F> {
         &mut self,
         state: &mut ParagraphState,
         p: &Paragraph,
-        section_end: Option<&PageDef>,
+        section_end: Option<SectionProperties<'_>>,
     ) -> io::Result<()> {
         if state.open {
             return Ok(());
