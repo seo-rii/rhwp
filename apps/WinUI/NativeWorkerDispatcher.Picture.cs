@@ -14,7 +14,10 @@ internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint C
 }
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
     bool TreatAsChar, bool SizeProtect, bool Locked, NativeObjectPlacement? Placement = null,
-    NativePictureCaption? Caption = null);
+    NativePictureCaption? Caption = null, NativePictureTransform? Transform = null,
+    int CropExtentWidth = 0, int CropExtentHeight = 0);
+internal sealed record NativePictureTransform(short RotationAngle, bool HorzFlip, bool VertFlip,
+    int CropLeft, int CropTop, int CropRight, int CropBottom);
 internal sealed record NativePictureCaption(string Text, bool Exists);
 internal sealed record NativeObjectPlacement(bool TreatAsChar, string HorzRelTo, string HorzAlign, int HorzOffset,
     string VertRelTo, string VertAlign, int VertOffset, string TextWrap, bool AllowOverlap);
@@ -111,6 +114,10 @@ internal sealed partial class NativeWorkerDispatcher
         uint width, uint height, CancellationToken cancellation) =>
         Dispatch(token => AdoptEditOutcome(expected,
             SubmitEditCommand(expected, new { command = "resizePictureObject", picture, width, height }, token)), cancellation);
+
+    public Task<EditResult> TransformPictureAsync(DocumentTarget expected, NativePictureAddress picture,
+        NativePictureTransform transform, CancellationToken cancellation) => ApplyFormattingCommand(expected,
+            new { command = "updatePictureObject", picture, transform }, cancellation);
 
     public Task<EditResult> UpdatePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
         uint? width, uint? height, NativeObjectPlacement? placement, string? captionText, CancellationToken cancellation) =>

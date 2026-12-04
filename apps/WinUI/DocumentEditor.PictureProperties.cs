@@ -123,6 +123,12 @@ public sealed partial class DocumentEditor
                 size.Height == context.Picture.Properties.Height ? null : size.Height, size.Placement, size.CaptionText, token)
             : await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
                 size.Width, size.Height, token);
+        await RefreshPictureAfterEditAsync(context, current, edit, token);
+    }
+
+    private async Task RefreshPictureAfterEditAsync(PictureContext context, PageInfo current, EditResult edit,
+        CancellationToken token)
+    {
         await RefreshEditedPageAsync(current, edit);
         if (edit.Outcome.DocumentChanged && page is { PageCount: > 0 } updated && updated.Target == edit.Target)
         {
@@ -213,6 +219,13 @@ public sealed partial class DocumentEditor
                 };
                 AutomationProperties.SetAutomationId(captionBox, "PictureCaptionText");
                 fields.Children.Add(captionBox);
+            }
+            if (properties.Transform is not null)
+            {
+                var transforms = new Button { Content = PictureTransformTitle };
+                AutomationProperties.SetAutomationId(transforms, "PictureTransforms");
+                transforms.Click += async (_, _) => await ShowPictureTransformsAsync(context);
+                fields.Children.Add(transforms);
             }
             AutomationProperties.SetAutomationId(fields, "PictureProperties");
             if (!picture.CanResize)

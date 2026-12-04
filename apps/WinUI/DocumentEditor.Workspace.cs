@@ -243,6 +243,7 @@ public sealed partial class DocumentEditor
             {
                 "표 속성" or "표 크기" when selectedTable is { Context: var table } => ShowTableObjectDialogAsync(table, title == "표 크기"),
                 "그림 속성" when selectedPicture is { } image => ShowPicturePropertiesAsync(image),
+                PictureTransformTitle when selectedPicture is { } image => ShowPictureTransformsAsync(image),
                 "도형 속성" when selectedShape is { } shape => ShowShapePropertiesAsync(shape),
                 "셀 속성" or "표 전체 속성" => ShowCellAppearanceAsync("cell", title.StartsWith("표 전체", StringComparison.Ordinal)),
                 "셀 테두리" or "표 전체 테두리" => ShowCellAppearanceAsync("borders", title.StartsWith("표 전체", StringComparison.Ordinal)),

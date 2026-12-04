@@ -65,6 +65,19 @@ internal static partial class LocalAgentSmoke
             Assert(!(bodyPicture with { CanDelete = null, Properties = bodyPicture.Properties with { Locked = true } }).DeletionAllowed &&
                 (bodyPicture with { CanDelete = null, CanResize = false }).DeletionAllowed,
                 "old libraries protect locked pictures and permit deleting size-protected pictures");
+            if (bodyPicture.Properties.Transform is { } originalTransform)
+            {
+                var transformed = originalTransform with { RotationAngle = 90, HorzFlip = true, CropLeft = 1 };
+                var edited = await worker.TransformPictureAsync(page.Target, bodyPicture.Address, transformed, token);
+                page = page with { Target = edited.Target };
+                var updated = await worker.GetPictureObjectAsync(page, bodyPicture.Address, token);
+                Assert(updated?.Properties.Transform == transformed && edited.Outcome.HistoryChanged,
+                    "combined picture transformations reach the worker as one edit");
+                var reverted = await worker.UndoAsync(page.Target, token);
+                page = page with { Target = reverted.Target };
+                var restored = await worker.GetPictureObjectAsync(page, bodyPicture.Address, token);
+                Assert(restored?.Properties.Transform == originalTransform, "one undo restores every picture transform");
+            }
             Assert(selected.Anchor.ScalarOffset == 4 && selected.WidthMm == 25.4, "match offset counts Unicode scalars and width is retained without a purpose");
             var document = await Saved();
             var paragraph = document.Root.Elements().Where(e => e.Name.LocalName == "p").ElementAt(1);
