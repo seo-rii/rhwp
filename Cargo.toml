@@ -596,8 +596,8 @@ required-features = ["pdf-import"]
 debug = 1
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = "debuginfo"
 
 [profile.release-test]
