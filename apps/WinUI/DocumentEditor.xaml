@@ -293,6 +293,13 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditHeader" />
                     <MenuFlyoutItem x:Name="FooterEditMenuItem" Text="꼬리말 편집…" Click="OnHeaderFooterClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditFooter" />
+                    <MenuFlyoutSubItem x:Name="HeaderFooterFieldsMenu" Text="머리말·꼬리말 필드" Visibility="Collapsed"
+                                       IsEnabled="False" AutomationProperties.AutomationId="HeaderFooterFields">
+                        <MenuFlyoutItem x:Name="HeaderFieldMenuItem" Text="머리말에 삽입…" Click="OnHeaderFooterClicked"
+                                        AutomationProperties.AutomationId="InsertHeaderField" />
+                        <MenuFlyoutItem x:Name="FooterFieldMenuItem" Text="꼬리말에 삽입…" Click="OnHeaderFooterClicked"
+                                        AutomationProperties.AutomationId="InsertFooterField" />
+                    </MenuFlyoutSubItem>
                 </MenuBarItem>
                 <MenuBarItem x:Name="ViewMenu" Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
                     <ToggleMenuFlyoutItem x:Name="ShowToolbarMenu" Text="도구 모음 표시" Click="OnToggleEditorToolbar"

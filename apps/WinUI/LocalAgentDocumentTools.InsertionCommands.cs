@@ -45,11 +45,8 @@ internal static partial class LocalAgentDocumentTools
             LocalAgentContext context, TextSelection range, CancellationToken token)
         {
             var target = await worker.GetHeaderFooterAsync(page, Header, token);
-            return await worker.ApplyDocumentObjectAsync(page.Target, range, new
-            {
-                kind = "headerFooterField", target.Section, isHeader = Header, target.ApplyTo,
-                paragraph = Paragraph, offset = Offset, field = Field,
-            }, token);
+            return await worker.InsertHeaderFooterFieldAsync(page.Target, range, target, Header, Paragraph, Offset,
+                Field, token);
         }
     }
 }

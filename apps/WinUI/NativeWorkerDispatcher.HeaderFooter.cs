@@ -12,10 +12,12 @@ internal sealed record NativeHeaderFooterTextEdit(uint Paragraph, string Text);
 
 internal sealed partial class NativeWorkerDispatcher
 {
-    public Task<bool> SupportsHeaderFooterEditAsync(CancellationToken cancellation) => Dispatch(_ =>
+    public Task<(bool Edit, bool Fields)> GetHeaderFooterCapabilitiesAsync(CancellationToken cancellation) => Dispatch(_ =>
     {
         using JsonDocument report = ReadSuccess(RhwpNative.SessionCapabilities());
-        return HasCapability(report.RootElement, "headerFooterEdit");
+        var capabilities = report.RootElement;
+        bool edit = HasCapability(capabilities, "headerFooterEdit");
+        return (edit, edit && HasCapability(capabilities, "insertDocumentReferences"));
     }, cancellation);
 
     public Task<NativeHeaderFooter> GetHeaderFooterAsync(PageInfo current, bool isHeader,
@@ -40,4 +42,10 @@ internal sealed partial class NativeWorkerDispatcher
         byte applyTo, NativeHeaderFooterTextEdit[] paragraphs, CancellationToken cancellation) =>
         Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected,
             new { command = "setHeaderFooterText", section, isHeader, applyTo, paragraphs }, token)), cancellation);
+
+    internal Task<EditResult> InsertHeaderFooterFieldAsync(DocumentTarget expected, TextSelection range,
+        NativeHeaderFooter definition, bool isHeader, uint paragraph, uint offset, byte field,
+        CancellationToken cancellation) => ApplyDocumentObjectAsync(expected, range,
+            new { kind = "headerFooterField", definition.Section, isHeader, definition.ApplyTo, paragraph, offset, field },
+            cancellation);
 }
