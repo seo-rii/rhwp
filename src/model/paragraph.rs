@@ -1806,6 +1806,30 @@ impl Paragraph {
         self.insert_text_at_caret(char_offset, new_text, false)
     }
 
+    pub(crate) fn insert_header_footer_field_marker_at(
+        &mut self,
+        char_offset: usize,
+        marker: &str,
+    ) -> usize {
+        // A single empty leading filename field occupies a BEGIN/END pair
+        // before the first character. Insert the new field before both slots,
+        // so saving cannot turn the existing empty field into a text range.
+        let pair_width = 2 * CTRL_CHAR_CODE_UNITS;
+        let before_empty_path = char_offset == 0
+            && (self.char_offsets.first() == Some(&pair_width)
+                || (self.text.is_empty()
+                    && self.controls.len() == 1
+                    && self.char_count == pair_width + 1))
+            && matches!(self.controls.first(), Some(Control::Field(field)) if field.field_type == FieldType::Path)
+            && self.field_ranges.iter().any(|range| {
+                range.control_idx == 0
+                    && range.start_char_idx == 0
+                    && range.end_char_idx == 0
+                    && range.inner_slot_count == 0
+            });
+        self.insert_text_at_caret_impl(char_offset, marker, false, before_empty_path)
+    }
+
     /// 문단에서 복사한 텍스트는 개별 묶음 빈칸의 표기도 함께 옮긴다.
     pub(crate) fn insert_text_from_paragraph(
         &mut self,
@@ -1850,6 +1874,16 @@ impl Paragraph {
         char_offset: usize,
         new_text: &str,
         after_inline_control: bool,
+    ) -> usize {
+        self.insert_text_at_caret_impl(char_offset, new_text, after_inline_control, false)
+    }
+
+    fn insert_text_at_caret_impl(
+        &mut self,
+        char_offset: usize,
+        new_text: &str,
+        after_inline_control: bool,
+        before_empty_path: bool,
     ) -> usize {
         if new_text.is_empty() {
             return char_offset.min(self.text.chars().count());
@@ -2056,12 +2090,13 @@ impl Paragraph {
             utf16_insert_pos
         };
         let begin_units = (outside_starts + absorbing_ends) * 8;
-        let utf16_insert_pos =
-            if begin_units > 0 && utf16_insert_pos >= preceding_text_end + begin_units {
-                utf16_insert_pos - begin_units
-            } else {
-                utf16_insert_pos
-            };
+        let utf16_insert_pos = if before_empty_path {
+            0
+        } else if begin_units > 0 && utf16_insert_pos >= preceding_text_end + begin_units {
+            utf16_insert_pos - begin_units
+        } else {
+            utf16_insert_pos
+        };
 
         // 새 텍스트의 UTF-16 총 길이
         let new_chars: Vec<char> = new_text.chars().collect();
@@ -2165,6 +2200,15 @@ impl Paragraph {
         // 5-1. field_ranges: 삽입 지점 이후의 char 인덱스 시프트
         let inserted_len = new_chars.len();
         for fr in &mut self.field_ranges {
+            if before_empty_path
+                && fr.control_idx == 0
+                && fr.start_char_idx == 0
+                && fr.end_char_idx == 0
+            {
+                fr.start_char_idx = inserted_len;
+                fr.end_char_idx = inserted_len;
+                continue;
+            }
             // 글을 모두 지운 코드는 누름틀 문단의 첫 빈 필드 규칙처럼 친 글자를 품는다.
             let outside = keeps_boundary_text_outside(self.controls.get(fr.control_idx))
                 && (fr.start_char_idx < fr.end_char_idx

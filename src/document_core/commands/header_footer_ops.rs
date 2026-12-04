@@ -1300,7 +1300,7 @@ impl DocumentCore {
 
         let hf_para = self.get_hf_paragraph_mut(section_idx, is_header, apply_to, hf_para_idx)?;
         // 반환·이벤트는 실제로 삽입된 위치를 쓴다 — 요청 값과 다를 수 있다.
-        let inserted_at = hf_para.insert_text_at(char_offset, marker);
+        let inserted_at = hf_para.insert_header_footer_field_marker_at(char_offset, marker);
 
         self.reflow_hf_paragraph(section_idx, is_header, apply_to, hf_para_idx);
 
@@ -1801,6 +1801,60 @@ mod tests {
             .get_header_footer_para_info_native(0, true, 0, 0)
             .unwrap();
         assert!(info.contains("\"charCount\":2"), "{info}");
+    }
+
+    #[test]
+    fn field_prepend_preserves_an_empty_filename_after_reopening() {
+        use crate::model::control::{AutoNumberType, FieldType};
+
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.create_header_footer_native(0, false, 0).unwrap();
+        let text = "꼬리말 😀𐐷";
+        core.insert_text_in_header_footer_native(0, false, 0, 0, 0, text)
+            .unwrap();
+        core.insert_field_in_hf_native(0, false, 0, 0, text.chars().count(), 2)
+            .unwrap();
+        core.insert_field_in_hf_native(0, false, 0, 0, 0, 3)
+            .unwrap();
+
+        let exporters: [fn(&DocumentCore) -> Result<Vec<u8>, HwpError>; 2] = [
+            DocumentCore::export_hwp_with_adapter_snapshot,
+            DocumentCore::export_hwpx_native,
+        ];
+        for export in exporters {
+            let mut rich = DocumentCore::from_bytes(&export(&core).unwrap()).unwrap();
+            let before = &rich.get_hf_paragraphs_ref(0, false, 0).unwrap()[0];
+            assert_eq!(before.field_ranges[0].start_char_idx, 0);
+            assert_eq!(before.field_ranges[0].end_char_idx, 0);
+            let old_offsets = before.char_offsets.clone();
+            rich.insert_field_in_hf_native(0, false, 0, 0, 0, 1)
+                .unwrap();
+            let after = &rich.get_hf_paragraphs_ref(0, false, 0).unwrap()[0];
+            assert_eq!(after.char_offsets[0], 0);
+            assert_eq!(
+                after.char_offsets[1..],
+                old_offsets
+                    .iter()
+                    .map(|offset| offset + 1)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(after.field_ranges[0].start_char_idx, 1);
+            assert_eq!(after.field_ranges[0].end_char_idx, 1);
+
+            let saved = DocumentCore::from_bytes(&export(&rich).unwrap()).unwrap();
+            let footer = &saved.get_hf_paragraphs_ref(0, false, 0).unwrap()[0];
+            assert!(matches!(
+                footer.controls.as_slice(),
+                [Control::AutoNumber(page), Control::Field(filename), Control::AutoNumber(total)]
+                    if page.number_type == AutoNumberType::Page
+                        && filename.field_type == FieldType::Path
+                        && total.number_type == AutoNumberType::TotalPage
+            ));
+            assert_eq!(footer.field_ranges[0].start_char_idx, 1);
+            assert_eq!(footer.field_ranges[0].end_char_idx, 1);
+            assert!(footer.text.contains(text), "{:?}", footer.text);
+        }
     }
 
     /// 커서 좌표와 실제 텍스트 삽입 좌표가 다를 때에도 history가 지울 위치를
