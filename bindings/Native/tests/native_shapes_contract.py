@@ -103,6 +103,33 @@ def run(library):
             finally:
                 worker.host.call("close", handle)
         assert capabilities["shapeFillRemoval"]
+        assert capabilities["shapeGradientFillCreation"]
+
+        def pixels():
+            info = accepted(op="info")["info"]
+            proof = accepted(op="renderTiledRegion", target=target, page=0,
+                             fontGeneration=info["fontGeneration"], scale=1,
+                             region={"x": 0, "y": 0, "width": 512, "height": 512})
+            return worker.copy_buffer(proof)
+
+        before = pixels() if capabilities.get("renderTiledRegion") else None
+        set_fill({"fillType": "gradient", "gradientAngle": 90})
+        if before is not None:
+            assert pixels() != before, "An authored gradient must be visible in Skia"
+        for format in ("hwpx", "hwp"):
+            handle = worker.host.open_bytes(save(format))
+            try:
+                preview = worker.host.request(handle, op="prepareSave", format="hwpx")
+                with ZipFile(BytesIO(worker.host.copy_buffer(preview))) as package:
+                    section = ElementTree.fromstring(package.read("Contents/section0.xml"))
+                (gradient,) = [node for node in section.iter()
+                               if node.tag.rsplit("}", 1)[-1] == "gradation"]
+                assert gradient.get("angle") == "90", gradient.attrib
+                stops = [node.get("value", "").upper() for node in gradient
+                         if node.tag.rsplit("}", 1)[-1] == "color"]
+                assert stops == ["#FFFFFF", "#000000"], (format, stops)
+            finally:
+                worker.host.call("close", handle)
 
 
 if __name__ == "__main__":

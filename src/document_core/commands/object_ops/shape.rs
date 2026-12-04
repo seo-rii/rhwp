@@ -10,12 +10,26 @@ use crate::model::control::Control;
 use crate::model::event::DocumentEvent;
 use crate::model::paragraph::Paragraph;
 use crate::model::shape::{Caption, CaptionDirection, CaptionVertAlign, ShapeObject};
-use crate::model::style::{Fill, FillType};
+use crate::model::style::{Fill, FillType, GradientFill};
 
 fn set_shape_fill_type(fill: &mut Fill, kind: &str) {
     fill.fill_type = match kind {
         "solid" => FillType::Solid,
-        "gradient" => FillType::Gradient,
+        "gradient" => {
+            let gradient = fill.gradient.get_or_insert_with(|| GradientFill {
+                gradient_type: 1,
+                center_x: 50,
+                center_y: 50,
+                step_center: 50,
+                ..GradientFill::default()
+            });
+            if gradient.colors.is_empty() {
+                // An authored two-stop gradient renders and survives both formats.
+                gradient.colors = vec![0x00ff_ffff, 0x0000_0000];
+                gradient.positions = vec![0, 100];
+            }
+            FillType::Gradient
+        }
         "image" => FillType::Image,
         _ => FillType::None,
     };

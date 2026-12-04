@@ -1243,6 +1243,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["shapeObjectProperties"] = true.into();
         capabilities["equationObjectProperties"] = true.into();
         capabilities["shapeFillRemoval"] = true.into();
+        capabilities["shapeGradientFillCreation"] = true.into();
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
