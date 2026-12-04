@@ -1,9 +1,10 @@
 //! Project ordered HWP text, controls and section geometry onto editable Word blocks.
+use super::notes::{Kind as NoteKind, Mark as NoteMark, Note, Notes};
 use super::{
     check_cancelled, limit, unsupported, DocumentCore, Xml, DECL, MAX_BYTES, OFFICE_RELS, W,
 };
 use crate::model::control::{AutoNumberType, Control};
-use crate::model::document::Section;
+use crate::model::document::{Section, SectionDef};
 use crate::model::header_footer::HeaderFooterApply;
 use crate::model::image::Picture;
 use crate::model::page::PageDef;
@@ -68,9 +69,9 @@ struct SectionProperties<'a> {
     stories: SectionStories<'a>,
 }
 
-pub(super) fn story_xml(
-    core: &DocumentCore,
-    paragraphs: &[Paragraph],
+pub(super) fn story_xml<'doc>(
+    core: &'doc DocumentCore,
+    paragraphs: &'doc [Paragraph],
     tag: &str,
     cancelled: &mut impl FnMut() -> bool,
 ) -> io::Result<Xml> {
@@ -79,6 +80,9 @@ pub(super) fn story_xml(
         core,
         xml: Xml::default(),
         pictures: &mut pictures,
+        notes: None,
+        section: None,
+        note_mark: None,
         drawing_id: 0,
         cancelled,
     };
@@ -102,16 +106,65 @@ pub(super) fn story_xml(
     Ok(body.xml)
 }
 
-pub(super) fn document_xml(
-    core: &DocumentCore,
+pub(super) fn note_part_xml<'doc>(
+    core: &'doc DocumentCore,
+    kind: NoteKind,
+    entries: &[Note<'doc>],
+    cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<Xml> {
+    let mut pictures = BTreeSet::new();
+    let mut body = Body {
+        core,
+        xml: Xml::default(),
+        pictures: &mut pictures,
+        notes: None,
+        section: None,
+        note_mark: None,
+        drawing_id: 0,
+        cancelled,
+    };
+    let part = kind.part();
+    let tag = kind.tag();
+    write!(body.xml, r#"{DECL}<w:{part} xmlns:w="{W}">"#)?;
+    for (id, separator) in [(-1, "separator"), (0, "continuationSeparator")] {
+        write!(
+            body.xml,
+            r#"<w:{tag} w:type="{separator}" w:id="{id}"><w:p><w:r><w:{separator}/></w:r></w:p></w:{tag}>"#
+        )?;
+    }
+    for (index, note) in entries.iter().enumerate() {
+        check_cancelled(body.cancelled)?;
+        write!(body.xml, r#"<w:{tag} w:id="{}">"#, index + 1)?;
+        if note.paragraphs.is_empty() {
+            body.xml.markup("<w:p>")?;
+            body.note_run(None, note.mark, 0)?;
+            body.xml.markup("</w:p>")?;
+        } else {
+            body.note_mark = Some(note.mark);
+            for paragraph in note.paragraphs {
+                body.paragraph(paragraph, 1, None)?;
+            }
+        }
+        write!(body.xml, "</w:{tag}>")?;
+    }
+    write!(body.xml, "</w:{part}>")?;
+    Ok(body.xml)
+}
+
+pub(super) fn document_xml<'doc>(
+    core: &'doc DocumentCore,
     pictures: &mut BTreeSet<u16>,
     stories: &[SectionStories<'_>],
+    notes: &mut Notes<'doc>,
     cancelled: &mut impl FnMut() -> bool,
 ) -> io::Result<Xml> {
     let mut body = Body {
         core,
         xml: Xml::default(),
         pictures,
+        notes: Some(notes),
+        section: None,
+        note_mark: None,
         drawing_id: 0,
         cancelled,
     };
@@ -124,6 +177,7 @@ pub(super) fn document_xml(
     }
     for (i, section) in core.document.sections.iter().enumerate() {
         check_cancelled(body.cancelled)?;
+        body.section = Some(&section.section_def);
         if section.section_def.master_pages.iter().any(|p| {
             p.paragraphs
                 .iter()
@@ -202,12 +256,15 @@ fn section_properties(xml: &mut Xml, section: SectionProperties<'_>) -> io::Resu
     )
 }
 
-struct Body<'a, F> {
-    core: &'a DocumentCore,
+struct Body<'doc, 'work, F> {
+    core: &'doc DocumentCore,
     xml: Xml,
-    pictures: &'a mut BTreeSet<u16>,
+    pictures: &'work mut BTreeSet<u16>,
+    notes: Option<&'work mut Notes<'doc>>,
+    section: Option<&'doc SectionDef>,
+    note_mark: Option<NoteMark>,
     drawing_id: u32,
-    cancelled: &'a mut F,
+    cancelled: &'work mut F,
 }
 
 #[derive(Default)]
@@ -216,10 +273,10 @@ struct ParagraphState {
     block_emitted: bool,
 }
 
-impl<F: FnMut() -> bool> Body<'_, F> {
+impl<'doc, F: FnMut() -> bool> Body<'doc, '_, F> {
     fn paragraph(
         &mut self,
-        p: &Paragraph,
+        p: &'doc Paragraph,
         depth: usize,
         section_end: Option<SectionProperties<'_>>,
     ) -> io::Result<()> {
@@ -248,6 +305,11 @@ impl<F: FnMut() -> bool> Body<'_, F> {
         // must follow its last block, including an embedded table.
         let have_table = p.controls.iter().any(|c| matches!(c, Control::Table(_)));
         let break_on_paragraph = if have_table { None } else { section_end };
+        let note_mark = self.note_mark.take();
+        if let Some(mark) = note_mark.filter(|mark| !mark.explicit) {
+            self.open_paragraph(&mut state, p, break_on_paragraph)?;
+            self.note_run(None, mark, shape)?;
+        }
         if let Some(marker) = p.numbering_marker.text().filter(|s| !s.is_empty()) {
             self.open_paragraph(&mut state, p, break_on_paragraph)?;
             self.run(marker, shape)?;
@@ -309,6 +371,24 @@ impl<F: FnMut() -> bool> Body<'_, F> {
                         Control::Picture(pic) => {
                             self.open_paragraph(&mut state, p, break_on_paragraph)?;
                             self.picture(pic)?;
+                        }
+                        Control::Footnote(_) | Control::Endnote(_) => {
+                            self.open_paragraph(&mut state, p, break_on_paragraph)?;
+                            let section =
+                                self.section.ok_or_else(|| unsupported("각주·미주 참조"))?;
+                            let notes = self
+                                .notes
+                                .as_mut()
+                                .ok_or_else(|| unsupported("각주·미주 참조"))?;
+                            let (id, mark) = notes.add(ctrl, section, self.cancelled)?;
+                            self.note_run(Some(id), mark, shape)?;
+                        }
+                        Control::AutoNumber(n)
+                            if note_mark
+                                .is_some_and(|mark| mark.kind.number_type() == n.number_type) =>
+                        {
+                            self.open_paragraph(&mut state, p, break_on_paragraph)?;
+                            self.note_run(None, note_mark.unwrap(), shape)?;
                         }
                         Control::AutoNumber(n)
                             if matches!(
@@ -433,6 +513,52 @@ impl<F: FnMut() -> bool> Body<'_, F> {
 
     fn run(&mut self, text: &str, id: u32) -> io::Result<()> {
         self.xml.markup("<w:r>")?;
+        self.run_properties(id, None)?;
+        let mut start = 0;
+        let mut prior_cr = false;
+        for (byte, ch) in text.char_indices() {
+            let control = match ch {
+                '\t' => "<w:tab/>",
+                '\n' if prior_cr => "",
+                '\n' | '\r' | '\u{b}' => "<w:br/>",
+                _ => {
+                    prior_cr = false;
+                    continue;
+                }
+            };
+            self.text_node(&text[start..byte])?;
+            self.xml.markup(control)?;
+            start = byte + ch.len_utf8();
+            prior_cr = ch == '\r';
+        }
+        self.text_node(&text[start..])?;
+        self.xml.markup("</w:r>")
+    }
+
+    fn note_run(
+        &mut self,
+        reference_id: Option<usize>,
+        mark: NoteMark,
+        shape: u32,
+    ) -> io::Result<()> {
+        let tag = mark.kind.tag();
+        self.xml.markup("<w:r>")?;
+        self.run_properties(shape, Some(reference_id.is_some() || mark.superscript))?;
+        if mark.prefix != '\0' {
+            self.text_node(mark.prefix.encode_utf8(&mut [0; 4]))?;
+        }
+        if let Some(id) = reference_id {
+            write!(self.xml, r#"<w:{tag}Reference w:id="{id}"/>"#)?;
+        } else {
+            write!(self.xml, "<w:{tag}Ref/>")?;
+        }
+        if mark.suffix != '\0' {
+            self.text_node(mark.suffix.encode_utf8(&mut [0; 4]))?;
+        }
+        self.xml.markup("</w:r>")
+    }
+
+    fn run_properties(&mut self, id: u32, superscript: Option<bool>) -> io::Result<()> {
         let info = &self.core.document.doc_info;
         if let Some(cs) = info.char_shapes.get(id as usize) {
             self.xml.markup("<w:rPr><w:rFonts")?;
@@ -480,35 +606,17 @@ impl<F: FnMut() -> bool> Body<'_, F> {
             if let Some(c) = crate::model::color::char_shade(cs.shade_color).and_then(rgb) {
                 write!(self.xml, r#"<w:shd w:val="clear" w:fill="{c:06X}"/>"#)?;
             }
-            if cs.superscript || cs.subscript {
-                let val = if cs.superscript {
-                    "superscript"
-                } else {
-                    "subscript"
-                };
-                write!(self.xml, r#"<w:vertAlign w:val="{val}"/>"#)?;
+            if superscript.unwrap_or(cs.superscript) {
+                self.xml.markup(r#"<w:vertAlign w:val="superscript"/>"#)?;
+            } else if superscript.is_none() && cs.subscript {
+                self.xml.markup(r#"<w:vertAlign w:val="subscript"/>"#)?;
             }
             self.xml.markup("</w:rPr>")?;
+        } else if superscript == Some(true) {
+            self.xml
+                .markup(r#"<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#)?;
         }
-        let mut start = 0;
-        let mut prior_cr = false;
-        for (byte, ch) in text.char_indices() {
-            let control = match ch {
-                '\t' => "<w:tab/>",
-                '\n' if prior_cr => "",
-                '\n' | '\r' | '\u{b}' => "<w:br/>",
-                _ => {
-                    prior_cr = false;
-                    continue;
-                }
-            };
-            self.text_node(&text[start..byte])?;
-            self.xml.markup(control)?;
-            start = byte + ch.len_utf8();
-            prior_cr = ch == '\r';
-        }
-        self.text_node(&text[start..])?;
-        self.xml.markup("</w:r>")
+        Ok(())
     }
 
     fn text_node(&mut self, text: &str) -> io::Result<()> {
@@ -520,7 +628,7 @@ impl<F: FnMut() -> bool> Body<'_, F> {
         self.xml.markup("</w:t>")
     }
 
-    fn table(&mut self, t: &Table, depth: usize) -> io::Result<()> {
+    fn table(&mut self, t: &'doc Table, depth: usize) -> io::Result<()> {
         if depth >= MAX_DEPTH
             || usize::from(t.row_count) * usize::from(t.col_count) > MAX_BYTES / 32
         {

@@ -1,5 +1,6 @@
 //! Export the current editable body as an OPC WordprocessingML package.
 mod body;
+mod notes;
 
 use super::DocumentCore;
 use crate::error::HwpError;
@@ -164,7 +165,8 @@ impl DocumentCore {
             }
             stories.push(story);
         }
-        let document = body::document_xml(self, &mut pictures, &stories, cancelled)?;
+        let mut notes = notes::Notes::default();
+        let document = body::document_xml(self, &mut pictures, &stories, &mut notes, cancelled)?;
         zip_part(
             &mut zip,
             "word/document.xml",
@@ -182,6 +184,34 @@ impl DocumentCore {
         let mut relations = Xml::default();
         write!(relations, r#"{DECL}<Relationships xmlns="{RELS}">"#)?;
         let mut story_budget = MAX_BYTES;
+        if !notes.is_empty() {
+            let mut settings = Xml::default();
+            write!(settings, r#"{DECL}<w:settings xmlns:w="{W}">"#)?;
+            for (kind, entries) in notes.parts() {
+                if entries.is_empty() {
+                    continue;
+                }
+                let xml = body::note_part_xml(self, kind, entries, cancelled)?;
+                story_budget = story_budget.checked_sub(xml.0.len()).ok_or_else(limit)?;
+                let part = kind.part();
+                write_docx_part(&mut zip, &mut types, &mut relations, part, &xml, cancelled)?;
+                let tag = kind.tag();
+                let position = kind.position();
+                write!(
+                    settings,
+                    r#"<w:{tag}Pr><w:pos w:val="{position}"/><w:numFmt w:val="decimal"/><w:{tag} w:id="-1"/><w:{tag} w:id="0"/></w:{tag}Pr>"#
+                )?;
+            }
+            settings.markup("</w:settings>")?;
+            write_docx_part(
+                &mut zip,
+                &mut types,
+                &mut relations,
+                "settings",
+                &settings,
+                cancelled,
+            )?;
+        }
         for (i, story) in stories.iter().enumerate() {
             for (kind, tag, paragraphs) in [
                 ("header", "hdr", story.header),
@@ -265,7 +295,7 @@ impl DocumentCore {
             CompressionMethod::Deflated,
             cancelled,
         )?;
-        if !media_types.is_empty() || active_header || active_footer {
+        if !media_types.is_empty() || active_header || active_footer || !notes.is_empty() {
             zip_part(
                 &mut zip,
                 "word/_rels/document.xml.rels",
@@ -288,4 +318,29 @@ impl DocumentCore {
         check_cancelled(cancelled)?;
         Ok(result)
     }
+}
+
+fn write_docx_part(
+    zip: &mut ZipWriter<impl Write + Seek>,
+    types: &mut Xml,
+    relations: &mut Xml,
+    name: &str,
+    xml: &Xml,
+    cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<()> {
+    zip_part(
+        zip,
+        &format!("word/{name}.xml"),
+        &xml.0,
+        CompressionMethod::Deflated,
+        cancelled,
+    )?;
+    write!(
+        types,
+        r#"<Override PartName="/word/{name}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{name}+xml"/>"#
+    )?;
+    write!(
+        relations,
+        r#"<Relationship Id="{name}" Type="{OFFICE_RELS}/{name}" Target="{name}.xml"/>"#
+    )
 }
