@@ -141,6 +141,8 @@ impl BodyParagraphCheckpoint {
                 "history paragraph address changed".into(),
             ));
         }
+        let text_only = self.value.controls.is_empty()
+            && section.paragraphs[self.paragraph].controls.is_empty();
         section.paragraphs[self.paragraph] = self.value.clone();
         for (paragraph, lines) in section.paragraphs[self.paragraph + 1..]
             .iter_mut()
@@ -154,7 +156,11 @@ impl BodyParagraphCheckpoint {
             .doc_properties
             .clone_from(&self.doc_properties);
         core.restore_text_reflowed_tables_from_snapshot(&self.reflowed_tables);
-        core.rebuild_derived_state();
+        if text_only && self.reflowed_tables.is_empty() {
+            core.rebuild_after_body_text_restore(self.section);
+        } else {
+            core.rebuild_derived_state();
+        }
         Ok(())
     }
 }
@@ -268,5 +274,65 @@ impl NativeEditor {
             selection_after,
         });
         Ok(self.outcome(true, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document_core::native_interaction::NativeTextPosition;
+    use crate::native_host::NativeDocumentSession;
+
+    #[test]
+    fn paragraph_checkpoint_matches_full_layout_across_sections() {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "First paragraph").unwrap();
+        core.split_paragraph_native(0, 0, 15, None).unwrap();
+        core.insert_text_native(0, 1, 0, "본문").unwrap();
+        let mut document = core.document().clone();
+        let section = &document.sections[0];
+        document.sections = vec![section.clone(), section.clone(), section.clone()];
+        document.doc_properties.section_count = 3;
+        document.sections[2].section_def.page_num_type = 1;
+        core.set_document(document);
+
+        let position = NativeTextPosition {
+            section: 1,
+            paragraph: 1,
+            scalar_offset: 2,
+            cell_path: Vec::new(),
+            inline_affinity: 0,
+        };
+        let initial_selection = NativeTextSelection {
+            anchor: position.clone(),
+            focus: position,
+        };
+        let mut editor = NativeEditor::new(
+            NativeDocumentSession::from_core(core),
+            initial_selection.clone(),
+        )
+        .unwrap();
+        editor.replace_selection(0, "한😀").unwrap();
+
+        let layout = |core: &DocumentCore| {
+            (0..core.page_count())
+                .map(|page| core.render_page_svg_native(page).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for redo in [false, true] {
+            let revision = editor.session().revision();
+            if redo {
+                editor.redo(revision).unwrap();
+            } else {
+                editor.undo(revision).unwrap();
+                assert_eq!(editor.selection(), &initial_selection);
+            }
+            let core = &mut editor.session.core;
+            let incremental = layout(core);
+            core.rebuild_derived_state();
+            assert_eq!(incremental.len(), 3);
+            assert_eq!(incremental, layout(core));
+        }
     }
 }

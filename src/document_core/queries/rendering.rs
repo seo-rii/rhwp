@@ -5151,6 +5151,39 @@ impl DocumentCore {
         self.sync_loaded_frame_text_balance();
     }
 
+    /// Restore the layout for a text-only body checkpoint. Earlier sections
+    /// retain their geometry, while later sections may inherit new page
+    /// numbers and odd/even layouts from the changed section.
+    pub(crate) fn rebuild_after_body_text_restore(&mut self, section: usize) {
+        // Embedded exact-font slots depend on the text present in the
+        // document. Their registry must be rebuilt before composition.
+        if self.batch_mode
+            || self
+                .document
+                .doc_info
+                .font_faces
+                .iter()
+                .flatten()
+                .any(|font| {
+                    font.is_embedded
+                        || font
+                            .subst_font
+                            .as_ref()
+                            .is_some_and(|font| font.is_embedded)
+                })
+        {
+            self.rebuild_derived_state();
+            return;
+        }
+
+        self.pending_cell_format_vpos = false;
+        self.recompose_section(section);
+        self.dirty_sections[section..].fill(true);
+        self.overflow_links_cache.borrow_mut().clear();
+        self.paginate();
+        self.sync_loaded_frame_text_balance();
+    }
+
     /// Batch 모드가 아닐 때만 paginate를 실행한다.
     /// Command 메서드에서 self.paginate() 대신 호출한다.
     /// [#2424] 최신 deferred descriptor를 shadow pagination job으로 승격한다.
