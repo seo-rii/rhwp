@@ -26,6 +26,7 @@ internal sealed class WorkspaceStore : IDisposable
     private const string SnapshotSuffix = ".workspace-document";
     private readonly string directory;
     private readonly FileStream ownership;
+    private bool hasPublishedManifest;
 
     private WorkspaceStore(string directory, FileStream ownership)
     {
@@ -102,7 +103,9 @@ internal sealed class WorkspaceStore : IDisposable
         byte[] manifest = JsonSerializer.SerializeToUtf8Bytes(state);
         if (manifest.Length > MaxManifestBytes) throw new IOException("작업공간 기록의 크기 한도를 초과했습니다.");
         string path = Path.Combine(directory, "workspace.json");
-        if (!skipUnchangedManifest || !await ManifestMatchesAsync(path, manifest))
+        // Publish the first checkpoint under this journal ownership, including
+        // when it matches the state restored from the previous process.
+        if (!skipUnchangedManifest || !hasPublishedManifest || !await ManifestMatchesAsync(path, manifest))
         {
             string staged = Path.Combine(directory, ".workspace-" + Guid.NewGuid().ToString("N") + ".tmp");
             try
@@ -113,6 +116,7 @@ internal sealed class WorkspaceStore : IDisposable
                     file.Flush(flushToDisk: true);
                 }
                 File.Move(staged, path, overwrite: true);
+                hasPublishedManifest = true;
             }
             finally { File.Delete(staged); }
         }
