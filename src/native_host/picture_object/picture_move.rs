@@ -194,7 +194,7 @@ impl NativeEditor {
                     source.clone(),
                     (None, None),
                     Some(placement),
-                    None,
+                    (None, None),
                     None,
                 )?,
                 source,
