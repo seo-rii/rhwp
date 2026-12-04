@@ -92,6 +92,24 @@ python3 /path/to/rhwp/bindings/Native/tests/native_equation_contract.py \
   --library /path/to/librhwp_native_ffi.so
 ```
 
+## PDF 단어 선택 진단
+
+Linux에서 Fontconfig, Poppler 명령행 도구(`pdftotext`, `pdftoppm`, `pdffonts`), Python 3.10 이상과 `fontTools`를 사용한다.
+`native_pdf_word_selection.py`는 합성 글꼴로 두 쪽을 만든 뒤, 한 쪽 범위와 전체 문서 PDF의 첫 쪽을 비교한다.
+텍스트와 단어별 선택 영역, 96·192 DPI 픽셀 해시를 출력한다.
+
+```sh
+mkdir -p output
+python3 bindings/Native/tests/native_pdf_word_selection.py \
+  --library /path/to/librhwp_native_ffi.so --document-proof output/pdf-selection-reference.pdf
+python3 bindings/Native/tests/native_pdf_word_selection.py \
+  --library /path/to/candidate/librhwp_native_ffi.so --require-joined \
+  --reference-pdf output/pdf-selection-reference.pdf
+```
+
+`--require-joined`는 추출 문자열과 선택 영역에 `Worker`와 `PDF`가 각각 온전한 단어로 남는지 검사한다.
+`--reference-pdf`는 같은 Poppler 환경에서 만든 비교 PDF의 픽셀과 단어 영역을 대조한다. 분리된 영역은 원래 단어별로 합친다.
+
 ## 지원 범위
 
 이 예제의 편집 데모는 지원되는 본문 텍스트 범위다. cell 편집·inline control affinity,
