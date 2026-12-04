@@ -12,14 +12,14 @@ internal sealed record NativeTableLimits(int Rows, int Columns, int Cells, bool 
 internal sealed partial class NativeWorkerDispatcher
 {
     public Task<(NativeTableLimits? Table, NativeEquationLimits? Equation, NativeShapeLimits? Shape,
-        NativePictureLimits? Picture)> GetInsertLimitsAsync(CancellationToken cancellation) =>
+        NativePictureLimits? Picture, bool References)> GetInsertLimitsAsync(CancellationToken cancellation) =>
         Dispatch(_ =>
         {
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             var capabilities = report.RootElement;
             ReadDeletionCapabilities(capabilities);
             return (ReadTableLimits(capabilities), ReadEquationLimits(capabilities), ReadShapeLimits(capabilities),
-                ReadPictureLimits(capabilities));
+                ReadPictureLimits(capabilities), HasCapability(capabilities, "insertDocumentReferences"));
         }, cancellation);
 
     private static NativeTableLimits? ReadTableLimits(JsonElement capabilities)

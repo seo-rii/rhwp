@@ -18,7 +18,7 @@ public sealed partial class DocumentEditor
 
         try
         {
-            (tableLimits, equationLimits, shapeLimits, pictureLimits) =
+            (tableLimits, equationLimits, shapeLimits, pictureLimits, documentReferencesAvailable) =
                 await worker.GetInsertLimitsAsync(CancellationToken.None);
             if (!closing)
                 RefreshInsertActions();
@@ -45,6 +45,7 @@ public sealed partial class DocumentEditor
         InsertEquationMenuItem.IsEnabled = canInsert && !inCell && equationLimits is not null;
         InsertShapeMenuItem.IsEnabled = canInsert && !inCell && shapeLimits is not null;
         InsertPictureMenuItem.IsEnabled = canInsert && hasPictureInsertion && (!inCell || pictureLimits!.SupportsCellInsertion);
+        RefreshInsertReferenceActions();
     }
 
     private bool TryGetBodyInsertionCaret([NotNullWhen(true)] out PageInfo? current,

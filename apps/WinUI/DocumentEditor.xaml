@@ -238,6 +238,12 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertShape" />
                     <MenuFlyoutItem x:Name="InsertPictureMenuItem" Text="그림 삽입…" Click="OnInsertPictureClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertPicture" />
+                    <MenuFlyoutItem x:Name="InsertHyperlinkMenuItem" Text="하이퍼링크…" Click="OnInsertReferenceClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertHyperlink" />
+                    <MenuFlyoutItem x:Name="InsertBookmarkMenuItem" Text="책갈피…" Click="OnInsertReferenceClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertBookmark" />
+                    <MenuFlyoutItem x:Name="InsertFootnoteMenuItem" Text="각주…" Click="OnInsertReferenceClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertFootnote" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="SymbolMenuItem" Text="문자표…" IsEnabled="False" Click="OnInsertSymbolClicked"
                                     AutomationProperties.AutomationId="InsertSymbols">
