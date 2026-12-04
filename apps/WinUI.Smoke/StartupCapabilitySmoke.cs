@@ -3,11 +3,12 @@ namespace Rhwp.WinUI;
 internal sealed partial class NativeWorkerDispatcher
 {
     // Exercise the same bounded queue without depending on font enumeration or native DLL load speed.
-    internal Task QueueStartupSmokeAction(Action run) => Dispatch(_ =>
+    internal Task QueueStartupSmokeAction(Action run, CancellationToken cancellation = default,
+        bool cancelAfterSuccess = true) => Dispatch(_ =>
     {
         run();
         return true;
-    }, CancellationToken.None);
+    }, cancellation, cancelAfterSuccess);
 }
 
 internal static class StartupCapabilitySmoke
@@ -40,6 +41,20 @@ internal static class StartupCapabilitySmoke
             await Task.WhenAll(openDocument, capabilities).WaitAsync(timeout);
             if (!executed.SequenceEqual([0, -1, 1, 2, 3, 4, 5]))
                 throw new InvalidOperationException("Document opening did not run between startup capability groups.");
+
+            // As with an accepted open, an operation can publish its result
+            // before its caller's cancellation is observed by the dispatcher.
+            using var lateCancel = new CancellationTokenSource();
+            await worker.QueueStartupSmokeAction(lateCancel.Cancel, lateCancel.Token,
+                cancelAfterSuccess: false).WaitAsync(timeout);
+            await ExpectCancellationAsync(worker.QueueStartupSmokeAction(
+                () => throw new InvalidOperationException("A canceled open reached submission."),
+                lateCancel.Token, cancelAfterSuccess: false).WaitAsync(timeout));
+            await ExpectCancellationAsync(worker.QueueStartupSmokeAction(
+                () => throw new OperationCanceledException(), cancelAfterSuccess: false).WaitAsync(timeout));
+            using var cancelRead = new CancellationTokenSource();
+            await ExpectCancellationAsync(worker.QueueStartupSmokeAction(cancelRead.Cancel, cancelRead.Token)
+                .WaitAsync(timeout));
         }
         finally
         {
@@ -47,5 +62,18 @@ internal static class StartupCapabilitySmoke
             await worker.CloseAsync().WaitAsync(timeout);
         }
         Console.WriteLine("Cold-start capability checks leave the document-opening queue available.");
+    }
+
+    private static async Task ExpectCancellationAsync(Task operation)
+    {
+        try
+        {
+            await operation;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        throw new InvalidOperationException("Expected the document dispatcher to honor cancellation.");
     }
 }

@@ -53,11 +53,11 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     public Task<PageInfo> OpenAsync(string path, CancellationToken cancellation, bool discardChanges = false) =>
-        Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation);
+        Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation, cancelAfterSuccess: false);
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
         bool discardChanges = false, DocumentWorkProgress? progress = null) =>
-        Dispatch(token => OpenFile(path, discardChanges, token, progress), cancellation);
+        Dispatch(token => OpenFile(path, discardChanges, token, progress), cancellation, cancelAfterSuccess: false);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
@@ -93,7 +93,8 @@ internal sealed partial class NativeWorkerDispatcher
             return true;
         }, cancellation);
 
-    private Task<T> Dispatch<T>(Func<CancellationToken, T> operation, CancellationToken cancellation)
+    private Task<T> Dispatch<T>(Func<CancellationToken, T> operation, CancellationToken cancellation,
+        bool cancelAfterSuccess = true)
     {
         lock (gate)
         {
@@ -109,7 +110,8 @@ internal sealed partial class NativeWorkerDispatcher
                     cancellation.ThrowIfCancellationRequested();
                     T result = operation(cancellation);
                     CheckClosing();
-                    cancellation.ThrowIfCancellationRequested();
+                    if (cancelAfterSuccess)
+                        cancellation.ThrowIfCancellationRequested();
                     completion.SetResult(result);
                 }
                 catch (OperationCanceledException)
@@ -204,7 +206,9 @@ internal sealed partial class NativeWorkerDispatcher
         // file snapshot for conflict detection while Native opens the document.
         DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
         JsonElement opened = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
-        return new OpenedDocument(InitialPage(handle, GetCompleted(opened), cancellation), location);
+        // A successful native open has already replaced the document. Its first page
+        // must be read and returned even when cancellation arrived after publication.
+        return new OpenedDocument(InitialPage(handle, GetCompleted(opened), CancellationToken.None), location);
     }
 
     private PageInfo InitialPage(ulong handle, JsonElement reply, CancellationToken cancellation)
