@@ -324,7 +324,15 @@ def multi_paragraph_caption(library, source, address):
                 root = ElementTree.fromstring(package.read(part))
             paragraphs = root.findall(".//hp:pic/hp:caption/hp:subList/hp:p", PARAGRAPH_NS)
             assert len(paragraphs) == 4
-            assert paragraphs[0].find(".//hp:autoNum", PARAGRAPH_NS) is not None
+            number_seen = False
+            numbered_suffix = []
+            for run in paragraphs[0].findall("hp:run", PARAGRAPH_NS):
+                for child in run:
+                    if child.tag == hp + "ctrl" and child.find("hp:autoNum", PARAGRAPH_NS) is not None:
+                        number_seen = True
+                    elif number_seen and child.tag == hp + "t":
+                        numbered_suffix.append("".join(child.itertext()))
+            assert "".join(numbered_suffix).strip() in {"그림 설명", "개정"}, numbered_suffix
             assert paragraphs[1].find(".//hp:fieldBegin", PARAGRAPH_NS) is not None
             assert paragraphs[1].find(".//hp:fieldEnd", PARAGRAPH_NS) is not None
             assert paragraphs[2].find(".//hp:pic", PARAGRAPH_NS) is not None
