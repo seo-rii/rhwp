@@ -203,7 +203,7 @@ internal sealed class DocumentRecoveryStore(string directory)
             return ReadHeader(file);
         }
 
-        public Task<byte[]> LoadAsync(RecoveryHeader expected) => Task.Run(() =>
+        public Task<byte[]> LoadAsync(RecoveryHeader expected, CancellationToken cancellation = default) => Task.Run(async () =>
         {
             using FileStream file = OpenCheckpoint();
             RecoveryHeader metadata = ReadHeader(file);
@@ -211,12 +211,13 @@ internal sealed class DocumentRecoveryStore(string directory)
                 throw new IOException("확인한 후 복구 사본이 바뀌었습니다.");
 
             byte[] bytes = new byte[metadata.ByteLength];
-            file.ReadExactly(bytes);
+            await file.ReadExactlyAsync(bytes, cancellation);
+            cancellation.ThrowIfCancellationRequested();
             string digest = Convert.ToHexString(SHA256.HashData(bytes));
             if (!digest.Equals(metadata.Digest, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("복구 사본 내용이 손상되었습니다.");
             return bytes;
-        });
+        }, cancellation);
 
         public Task DeleteAsync() => Task.Run(() =>
         {

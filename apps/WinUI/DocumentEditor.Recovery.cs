@@ -52,7 +52,7 @@ public sealed partial class DocumentEditor
             RecoveredDocument? recovered = null;
             return await ChangeDocumentAsync(async (token, progress) =>
             {
-                byte[] bytes = await selected.Lease.LoadAsync(selected.Header);
+                byte[] bytes = await selected.Lease.LoadAsync(selected.Header, token);
                 token.ThrowIfCancellationRequested();
                 progress?.SetStage("복구 문서 여는 중…");
                 recovered = await worker.OpenRecoveryAsync(bytes, token);

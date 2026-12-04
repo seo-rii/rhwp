@@ -78,4 +78,14 @@ public sealed partial class DocumentEditor
         openingPaintProgress?.Dispose();
         openingPaintProgress = null;
     }
+
+    private void OnCancelDocumentOpenClicked(object sender, RoutedEventArgs args)
+    {
+        if (closing || CancelOpenButton.Visibility != Visibility.Visible ||
+            documentRequest is not { IsCancellationRequested: false } request)
+            return;
+
+        CancelOpenButton.IsEnabled = false;
+        request.Cancel();
+    }
 }

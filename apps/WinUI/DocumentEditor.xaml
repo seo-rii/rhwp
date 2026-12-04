@@ -864,15 +864,21 @@
                                  Padding="0" BorderThickness="0" Background="Transparent"
                                  HorizontalAlignment="Stretch" AutomationProperties.AutomationId="DocumentWorkProgress" />
                 </Grid>
-                <TextBlock x:Name="StatusText" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
-                           AutomationProperties.AutomationId="DocumentStatus"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           Text="HWP 또는 HWPX 파일을 여세요." />
-                <TextBlock x:Name="WorkStatusLabel" Grid.Column="3" FontSize="12" TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" Visibility="Collapsed"
-                           AutomationProperties.AutomationId="DocumentWorkStatus"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Grid Grid.Column="3" ColumnDefinitions="*,Auto">
+                    <TextBlock x:Name="StatusText" FontSize="12" TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
+                               AutomationProperties.AutomationId="DocumentStatus"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               Text="HWP 또는 HWPX 파일을 여세요." />
+                    <TextBlock x:Name="WorkStatusLabel" FontSize="12" TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" Visibility="Collapsed"
+                               AutomationProperties.AutomationId="DocumentWorkStatus"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Button x:Name="CancelOpenButton" Grid.Column="1" Margin="8,0,0,0"
+                            Style="{StaticResource StatusNumberButtonStyle}" Content="열기 취소"
+                            Visibility="Collapsed" Click="OnCancelDocumentOpenClicked"
+                            AutomationProperties.AutomationId="CancelDocumentOpen" />
+                </Grid>
                 <Button x:Name="PagePositionButton" Style="{StaticResource StatusNumberButtonStyle}"
                         Tag="Page" Visibility="Collapsed" Click="OnStatusNumberClicked"
                         AutomationProperties.AutomationId="PagePosition" ToolTipService.ToolTip="쪽 번호로 이동" />

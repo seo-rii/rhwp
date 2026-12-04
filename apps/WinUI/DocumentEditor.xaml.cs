@@ -338,13 +338,29 @@ public sealed partial class DocumentEditor : UserControl
         documentError = null;
         using var request = new CancellationTokenSource();
         documentRequest = request;
+        if (progress is not null)
+        {
+            CancelOpenButton.IsEnabled = true;
+            CancelOpenButton.Visibility = Visibility.Visible;
+        }
         StatusText.Text = name is null ? "문서 닫는 중…" : "문서 읽는 중…";
         RefreshButtons();
         try
         {
-            await PersistAgentConversationAsync();
-            PageInfo? result = await action(request.Token, progress);
-            if (closing || request.IsCancellationRequested)
+            PageInfo? result;
+            try
+            {
+                await PersistAgentConversationAsync();
+                request.Token.ThrowIfCancellationRequested();
+                result = await action(request.Token, progress);
+            }
+            finally
+            {
+                CancelOpenButton.Visibility = Visibility.Collapsed;
+            }
+            // If the worker published the new document, apply its successful result
+            // even when cancellation was requested while the reply was in flight.
+            if (closing)
                 return false;
             if (priorPage?.Target.DocumentId != result?.Target.DocumentId)
             {
@@ -390,15 +406,17 @@ public sealed partial class DocumentEditor : UserControl
         }
         catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
         {
+            if (!closing)
+                StatusText.Text = documentError = "문서 열기를 취소했습니다.";
         }
         catch (Exception error)
         {
-            if (!closing && !request.IsCancellationRequested)
+            if (!closing)
             {
                 documentError = "문서 요청을 처리할 수 없습니다. " + error.Message;
                 StatusText.Text = documentError;
                 if (priorPage is not null)
-                    await RestorePageAsync(priorPage, priorFile, priorZoom, priorFitMode, request.Token);
+                    await RestorePageAsync(priorPage, priorFile, priorZoom, priorFitMode, CancellationToken.None);
             }
         }
         finally
