@@ -358,6 +358,9 @@ pub enum NativeDocumentObjectAction {
         text: String,
     },
     Endnote,
+    EndnoteText {
+        text: String,
+    },
     HeaderFooterField {
         section: u32,
         is_header: bool,
@@ -422,7 +425,10 @@ impl NativeEditor {
         Self::validate_selection(self.session().document(), &range)?;
         if matches!(
             action,
-            Action::Hyperlink { .. } | Action::Bookmark { .. } | Action::Footnote { .. }
+            Action::Hyperlink { .. }
+                | Action::Bookmark { .. }
+                | Action::Footnote { .. }
+                | Action::EndnoteText { .. }
         ) {
             Self::check_editable_text_span(self.session().document(), &range)?;
         }
@@ -489,6 +495,24 @@ impl NativeEditor {
                 }
                 Action::Endnote => {
                     checked_result(core.insert_endnote_native(s, p, end)?)?;
+                }
+                Action::EndnoteText { text } => {
+                    one_line(&text, 8192, false)?;
+                    let address = checked_result(core.insert_endnote_native(s, p, end)?)?;
+                    let ctrl = address["controlIdx"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("missing endnote index"))?
+                        as usize;
+                    let para = address["paraIdx"].as_u64().unwrap_or(p as u64) as usize;
+                    let offset = core
+                        .get_footnote_paragraph_ref(s, para, ctrl, 0)
+                        .ok_or_else(|| invalid("missing endnote paragraph"))?
+                        .text
+                        .chars()
+                        .count();
+                    checked_result(
+                        core.insert_text_in_footnote_native(s, para, ctrl, 0, offset, &text)?,
+                    )?;
                 }
                 Action::HeaderFooterField {
                     section,

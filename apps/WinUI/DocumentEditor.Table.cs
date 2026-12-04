@@ -18,7 +18,7 @@ public sealed partial class DocumentEditor
 
         try
         {
-            (tableLimits, equationLimits, shapeLimits, pictureLimits, documentReferencesAvailable) =
+            (tableLimits, equationLimits, shapeLimits, pictureLimits, documentReferencesAvailable, endnoteTextAvailable) =
                 await worker.GetInsertLimitsAsync(CancellationToken.None);
             if (!closing)
                 RefreshInsertActions();

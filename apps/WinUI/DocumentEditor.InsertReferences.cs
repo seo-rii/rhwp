@@ -8,6 +8,7 @@ namespace Rhwp.WinUI;
 public sealed partial class DocumentEditor
 {
     private bool documentReferencesAvailable;
+    private bool endnoteTextAvailable;
 
     private (PageInfo Page, TextSelection Range)? ReferenceRange(bool hyperlink)
     {
@@ -32,12 +33,15 @@ public sealed partial class DocumentEditor
         InsertHyperlinkMenuItem.Visibility = visibility;
         InsertBookmarkMenuItem.Visibility = visibility;
         InsertFootnoteMenuItem.Visibility = visibility;
+        InsertEndnoteMenuItem.Visibility = documentReferencesAvailable && endnoteTextAvailable
+            ? Visibility.Visible : Visibility.Collapsed;
         InsertFieldMenuItem.Visibility = visibility;
         PageRestartNumberMenuItem.Visibility = visibility;
         InsertHyperlinkMenuItem.IsEnabled = DocumentActionsAvailable && ReferenceRange(hyperlink: true) is not null;
         bool bodyCaret = DocumentActionsAvailable && ReferenceRange(hyperlink: false) is not null;
         InsertBookmarkMenuItem.IsEnabled = bodyCaret;
         InsertFootnoteMenuItem.IsEnabled = bodyCaret;
+        InsertEndnoteMenuItem.IsEnabled = bodyCaret && endnoteTextAvailable;
         InsertFieldMenuItem.IsEnabled = bodyCaret;
         PageRestartNumberMenuItem.IsEnabled = bodyCaret;
     }
@@ -46,14 +50,19 @@ public sealed partial class DocumentEditor
     {
         bool hyperlink = ReferenceEquals(sender, InsertHyperlinkMenuItem);
         bool bookmark = ReferenceEquals(sender, InsertBookmarkMenuItem);
+        bool endnote = ReferenceEquals(sender, InsertEndnoteMenuItem);
+        if (endnote && !endnoteTextAvailable)
+            return;
+
         await RunReferenceDialogAsync(hyperlink, async root =>
         {
+            string note = endnote ? "미주" : "각주";
             var input = new TextBox
             {
-                Header = hyperlink ? "링크 주소" : bookmark ? "책갈피 이름" : "각주 내용",
+                Header = hyperlink ? "링크 주소" : bookmark ? "책갈피 이름" : $"{note} 내용",
                 MaxLength = hyperlink ? 2048 : bookmark ? 256 : 2048,
             };
-            string title = hyperlink ? "하이퍼링크 삽입" : bookmark ? "책갈피 삽입" : "각주 삽입";
+            string title = hyperlink ? "하이퍼링크 삽입" : bookmark ? "책갈피 삽입" : $"{note} 삽입";
             var dialog = CreateReferenceDialog(root, title, input, "삽입");
             input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled =
                 !string.IsNullOrWhiteSpace(input.Text) && !input.Text.Any(char.IsControl);
@@ -64,7 +73,7 @@ public sealed partial class DocumentEditor
             string value = input.Text.Trim();
             return hyperlink ? new { kind = "hyperlink", url = value }
                 : bookmark ? new { kind = "bookmark", name = value }
-                : new { kind = "footnote", text = value };
+                : new { kind = endnote ? "endnoteText" : "footnote", text = value };
         });
     }
 

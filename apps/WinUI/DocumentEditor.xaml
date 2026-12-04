@@ -244,6 +244,8 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertBookmark" />
                     <MenuFlyoutItem x:Name="InsertFootnoteMenuItem" Text="각주…" Click="OnInsertReferenceClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertFootnote" />
+                    <MenuFlyoutItem x:Name="InsertEndnoteMenuItem" Text="미주…" Click="OnInsertReferenceClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertEndnote" />
                     <MenuFlyoutItem x:Name="InsertFieldMenuItem" Text="누름틀…" Click="OnInsertFieldClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertField" />
                     <MenuFlyoutSeparator />
