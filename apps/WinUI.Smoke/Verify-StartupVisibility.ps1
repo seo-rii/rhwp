@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$AppPath,
     [Parameter(Mandatory)][string]$Helpers,
-    [Parameter(Mandatory)][string]$Evidence
+    [Parameter(Mandatory)][string]$Evidence,
+    [ValidateRange(3, 120)][int]$IdleObservationSeconds = 3
 )
 $ErrorActionPreference = 'Stop'
 . $Helpers
@@ -271,10 +272,13 @@ if (@(Get-Process -Name 'Rhwp.WinUI' -ErrorAction SilentlyContinue).Count -or
     ((Test-Path -LiteralPath $profilePath) -and @(Get-ChildItem -LiteralPath $profilePath -Force).Count)) {
     throw 'This test requires an empty, isolated editor profile.'
 }
+$machineLogicalProcessors = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+if ($machineLogicalProcessors -lt 1) { throw 'The machine logical processor count is unavailable.' }
 $report = [ordered]@{
     status='failed'; stage='cold launch'; executableSha256=(Get-FileHash -LiteralPath $exe).Hash
     os=(Get-CimInstance Win32_OperatingSystem).Caption; version=[Environment]::OSVersion.VersionString
-    logicalProcessors=[Environment]::ProcessorCount; displays=[Windows.Forms.Screen]::AllScreens.Count; launches=@()
+    logicalProcessors=[Environment]::ProcessorCount; machineLogicalProcessors=$machineLogicalProcessors
+    displays=[Windows.Forms.Screen]::AllScreens.Count; launches=@()
 }
 $app = $null
 $dpi = [RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -294,15 +298,27 @@ try {
             return $page.Current.Name -match '^1\s*/\s*1(?!\d)' -and !$status.Current.Name -and
                 (Test-VisibleCanvas $canvas $app.MainWindowHandle)
         } 45
+        $readyMs = $timer.ElapsedMilliseconds
+        $app.Refresh()
+        $launchCpuMs = $app.TotalProcessorTime.TotalMilliseconds
+        $cpuObservedMs = $timer.Elapsed.TotalMilliseconds
         $observation = [ordered]@{
-            stage=$stage; title=$app.MainWindowTitle; readyMs=$timer.ElapsedMilliseconds
+            stage=$stage; title=$app.MainWindowTitle; readyMs=$readyMs
             bounds=$window.Current.BoundingRectangle.ToString()
             workArea=[Windows.Forms.Screen]::FromHandle($app.MainWindowHandle).WorkingArea.ToString()
-            idleCorePercent=@()
+            launchCpuMs=[Math]::Round($launchCpuMs, 2)
+            launchCpuObservedMs=[Math]::Round($cpuObservedMs, 2)
+            launchMachinePercent=[Math]::Round(100 * $launchCpuMs / $cpuObservedMs / $machineLogicalProcessors, 2)
+            readyWorkingSetBytes=$app.WorkingSet64; readyPrivateBytes=$app.PrivateMemorySize64
+            idleCorePercent=@(); idleMachinePercent=@(); idleElapsedMs=@()
         }
         $report.launches += $observation
         # One saturated logical core is 100 here, irrespective of the runner's processor count.
-        for ($sample = 0; $sample -lt 3; $sample++) {
+        # Always observe the requested idle window. Keep the original three-sample retry budget
+        # when the process is still busy at the end of that window.
+        $idleClock = [Diagnostics.Stopwatch]::StartNew()
+        $minimumSamples = [int][Math]::Ceiling($IdleObservationSeconds / 3.0)
+        for ($sample = 1; $sample -le $minimumSamples + 2; $sample++) {
             $app.Refresh()
             $startCpu = $app.TotalProcessorTime
             $timer.Restart()
@@ -310,8 +326,10 @@ try {
             $app.Refresh()
             $percent = 100 * ($app.TotalProcessorTime - $startCpu).TotalMilliseconds / $timer.Elapsed.TotalMilliseconds
             $observation.idleCorePercent += [Math]::Round($percent, 2)
+            $observation.idleMachinePercent += [Math]::Round($percent / $machineLogicalProcessors, 2)
+            $observation.idleElapsedMs += $idleClock.ElapsedMilliseconds
             if (![RhwpStartupWindow]::Responds($app.MainWindowHandle)) { throw "Unresponsive editor after $stage." }
-            if ($percent -lt 50) { break }
+            if ($sample -ge $minimumSamples -and $percent -lt 50) { break }
         }
         if ($percent -ge 50) { throw "The idle editor kept at least half of one logical core busy after $stage." }
         if ([RhwpAcceptanceInput]::IsForegroundProcess($app.Id)) {
