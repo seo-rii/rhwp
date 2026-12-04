@@ -91,6 +91,27 @@ fn replacement(
     }
 }
 
+fn publish_open(
+    owner: &mut Option<OwnedDocument>,
+    id: NativeRequestId,
+    session: NativeDocumentSession,
+    phase: &AtomicU8,
+) -> NativeRuntimeOutput {
+    // Cancellation and publication compete only after the new document is usable.
+    if phase
+        .compare_exchange(CLAIMED, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return NativeRuntimeOutput::Cancelled;
+    }
+    let document = owner.insert(OwnedDocument {
+        id,
+        owner: DocumentOwner::Viewer(Box::new(session)),
+        snapshot_origin: None,
+    });
+    NativeRuntimeOutput::Info(document.info())
+}
+
 fn compact_clipboard_payload(payload: NativeClipboardPayload) -> NativeClipboardPayload {
     // NativeEditor checks the combined UTF-8 length before cut mutates the
     // document. Remove allocator slack so the unread output fits its reservation.
@@ -129,22 +150,12 @@ fn execute(
         } => {
             replacement(owner, replace)?;
             let session = NativeDocumentSession::open_bytes(&bytes, password.as_deref())?;
-            *owner = Some(OwnedDocument {
-                id,
-                owner: DocumentOwner::Viewer(Box::new(session)),
-                snapshot_origin: None,
-            });
-            Ok(O::Info(document(owner)?.info()))
+            Ok(publish_open(owner, id, session, phase))
         }
         C::OpenRecovery { replace, bytes } => {
             replacement(owner, replace)?;
             let session = NativeDocumentSession::open_recovery_bytes(&bytes)?;
-            *owner = Some(OwnedDocument {
-                id,
-                owner: DocumentOwner::Viewer(Box::new(session)),
-                snapshot_origin: None,
-            });
-            Ok(O::Info(document(owner)?.info()))
+            Ok(publish_open(owner, id, session, phase))
         }
         C::OpenDocumentSnapshot { replace, snapshot } => {
             replacement(owner, replace)?;
@@ -1305,8 +1316,8 @@ pub(super) fn worker_loop(
                 NativeRuntimeSkipReason::SupersededRender,
             ));
         }
-        // A running cooperative cancellation either wins before this transition and
-        // receives Cancelled, or observes COMPLETED and reports TooLate.
+        // Publishing an open already excluded cancellation at the owner swap.
+        // Other cooperative commands accept cancellation until this transition.
         if request.phase.swap(COMPLETED, Ordering::AcqRel) == CANCELLED {
             result = Ok(NativeRuntimeOutput::Cancelled);
         }
@@ -1331,4 +1342,75 @@ pub(super) fn worker_loop(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claimed_open_and_recovery_cancel_only_before_owner_publication() {
+        let mut original = NativeDocumentSession::new_blank().unwrap();
+        let bytes = original
+            .prepare_save(NativeSaveFormat::Hwpx)
+            .unwrap()
+            .bytes()
+            .to_vec();
+        let mut owner = Some(OwnedDocument {
+            id: NativeRequestId::from_raw(0),
+            owner: DocumentOwner::Viewer(Box::new(original)),
+            snapshot_origin: None,
+        });
+        let mut runtime = NativeRuntime::spawn(NativeRuntimeConfig::default()).unwrap();
+        // Drive the real request and parser while controlling exactly when the
+        // host cancels. The background worker remains idle on its own receiver.
+        let (sender, requests) = mpsc::sync_channel(1);
+        let _idle_sender = runtime.sender.replace(sender);
+        for recovery in [false, true] {
+            for cancel_before_publish in [true, false] {
+                let before = owner.as_ref().unwrap().info();
+                let replace = Some(before.target());
+                let command = if recovery {
+                    NativeRuntimeCommand::OpenRecovery {
+                        replace,
+                        bytes: bytes.clone(),
+                    }
+                } else {
+                    NativeRuntimeCommand::Open {
+                        replace,
+                        bytes: bytes.clone(),
+                        password: None,
+                    }
+                };
+                let id = runtime.try_submit(command).unwrap();
+                let request = requests.recv().unwrap();
+                assert_eq!(request.phase.swap(CLAIMED, Ordering::AcqRel), QUEUED);
+                if cancel_before_publish {
+                    assert_eq!(runtime.cancel(id), NativeRuntimeCancelOutcome::Cancelled);
+                }
+                let output = execute(
+                    &mut owner,
+                    id,
+                    request.command,
+                    &runtime.shared,
+                    &request.phase,
+                    &request.reservation,
+                    None,
+                )
+                .unwrap();
+                let after = owner.as_ref().unwrap().info();
+                if cancel_before_publish {
+                    assert!(matches!(output, NativeRuntimeOutput::Cancelled));
+                    assert_eq!(after, before);
+                } else {
+                    assert_eq!(request.phase.load(Ordering::Acquire), PUBLISHING);
+                    assert_eq!(runtime.cancel(id), NativeRuntimeCancelOutcome::TooLate);
+                    assert!(matches!(output, NativeRuntimeOutput::Info(info) if info == after));
+                    assert_eq!(after.document_id, id);
+                    assert_eq!(after.dirty, recovery);
+                }
+                runtime.in_flight.remove(&id);
+            }
+        }
+    }
 }

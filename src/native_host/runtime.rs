@@ -9,7 +9,7 @@
 //! Limits cover outstanding request count and retained input/output byte buffers,
 //! not the expanded document, editor snapshots, serializer reports or Skia working
 //! memory. Hosts must also bound runtime count and their own received buffers.
-//! Cancellation covers queued commands, executing tiled renders at tile boundaries,
+//! Cancellation covers queued commands, opens before document replacement, tiled renders at tile boundaries,
 //! whole-document PDF exports at page boundaries, and markup export between blocks. `close`/Drop discard queued
 //! work and unread completions without joining. An active synchronous
 //! parse/serialization/Skia call finishes on its owner thread before its document
@@ -82,6 +82,7 @@ const QUEUED: u8 = 0;
 const CLAIMED: u8 = 1;
 const CANCELLED: u8 = 2;
 const COMPLETED: u8 = 3;
+const PUBLISHING: u8 = 4;
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Process-unique, never reused. A reconstructed ID grants no authority unless
@@ -1634,7 +1635,9 @@ impl NativeRuntime {
         .then(NativePdfProgressObserver::default);
         let cooperative_cancel = matches!(
             command,
-            NativeRuntimeCommand::RenderTiledRegion { .. }
+            NativeRuntimeCommand::Open { .. }
+                | NativeRuntimeCommand::OpenRecovery { .. }
+                | NativeRuntimeCommand::RenderTiledRegion { .. }
                 | NativeRuntimeCommand::ExportDocumentPdf { .. }
                 | NativeRuntimeCommand::ExportDocumentMarkup { .. }
         );
