@@ -96,22 +96,26 @@ internal sealed class WorkspaceStore : IDisposable
         return new DocumentSnapshot(snapshot.Format, bytes);
     });
 
-    internal Task SaveAsync(WorkspaceState state) => Task.Run(async () =>
+    internal Task SaveAsync(WorkspaceState state, bool skipUnchangedManifest = false) => Task.Run(async () =>
     {
         Validate(state);
         byte[] manifest = JsonSerializer.SerializeToUtf8Bytes(state);
         if (manifest.Length > MaxManifestBytes) throw new IOException("작업공간 기록의 크기 한도를 초과했습니다.");
-        string staged = Path.Combine(directory, ".workspace-" + Guid.NewGuid().ToString("N") + ".tmp");
-        try
+        string path = Path.Combine(directory, "workspace.json");
+        if (!skipUnchangedManifest || !await ManifestMatchesAsync(path, manifest))
         {
-            await using (var file = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16384, true))
+            string staged = Path.Combine(directory, ".workspace-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
             {
-                await file.WriteAsync(manifest);
-                file.Flush(flushToDisk: true);
+                await using (var file = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16384, true))
+                {
+                    await file.WriteAsync(manifest);
+                    file.Flush(flushToDisk: true);
+                }
+                File.Move(staged, path, overwrite: true);
             }
-            File.Move(staged, Path.Combine(directory, "workspace.json"), overwrite: true);
+            finally { File.Delete(staged); }
         }
-        finally { File.Delete(staged); }
 
         // Only unreferenced, content-addressed payloads created by this store are eligible.
         var retained = state.Windows.SelectMany(window => window.Tabs).Select(tab => tab.Snapshot?.File)
@@ -122,6 +126,32 @@ internal sealed class WorkspaceStore : IDisposable
             if (IsSnapshotName(name) && !retained.Contains(name)) File.Delete(file);
         }
     });
+
+    private static async Task<bool> ManifestMatchesAsync(string path, byte[] expected)
+    {
+        FileStream existing;
+        try
+        {
+            existing = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+        }
+        catch (FileNotFoundException) { return false; }
+
+        await using (existing)
+        {
+            if (existing.Length != expected.Length)
+                return false;
+
+            byte[] buffer = new byte[Math.Min(expected.Length, 4096)];
+            for (int offset = 0; offset < expected.Length; offset += buffer.Length)
+            {
+                int count = Math.Min(buffer.Length, expected.Length - offset);
+                if (await existing.ReadAtLeastAsync(buffer.AsMemory(0, count), count, throwOnEndOfStream: false) != count ||
+                    !buffer.AsSpan(0, count).SequenceEqual(expected.AsSpan(offset, count)))
+                    return false;
+            }
+            return true;
+        }
+    }
 
     internal static void Validate(WorkspaceState state)
     {
