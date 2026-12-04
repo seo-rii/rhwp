@@ -25,8 +25,45 @@ mod marks;
 mod monochrome;
 mod overlap;
 
+pub(super) struct PdfWordCapture {
+    page: Vec<String>,
+    remaining_bytes: usize,
+}
+
+impl PdfWordCapture {
+    pub(super) fn new() -> Self {
+        Self {
+            page: Vec::new(),
+            remaining_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    pub(super) fn take_page(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.page)
+    }
+
+    fn start_word(&mut self, canvas: &Canvas, word: &str) -> bool {
+        let cost = word.len() + std::mem::size_of::<String>();
+        if word.len() <= 1 || cost > self.remaining_bytes {
+            return false;
+        }
+        use skia_safe::pdf::node_id;
+        // Alternate markers because a separating space may not draw anything.
+        let marker = if self.page.len() % 2 == 0 {
+            node_id::OTHER_ARTIFACT
+        } else {
+            node_id::LAYOUT_ARTIFACT
+        };
+        skia_safe::pdf::set_node_id(canvas, marker);
+        self.remaining_bytes -= cost;
+        self.page.push(word.to_owned());
+        true
+    }
+}
+
 pub(super) struct SkiaTextReplay<'a> {
     pub(super) pdf_fonts: Option<&'a super::pdf_fonts::PdfFontCache>,
+    pub(super) pdf_words: Option<&'a std::cell::RefCell<PdfWordCapture>>,
     pub(super) canvas: &'a Canvas,
     pub(super) font_fallback_observer: Option<&'a super::font_observation::FontFallbackObserver>,
     pub(super) raster_target: bool,
@@ -443,7 +480,24 @@ impl SkiaTextReplay<'_> {
                         crate::renderer::stroke_pattern::char_outline_stroke(style.outline_type)
                     })
                     .flatten();
-                let draw_text_pass = |color: Color, stroke_width: Option<f32>, dx: f32, dy: f32| {
+                let pdf_words = self.pdf_words.filter(|_| {
+                    !style.bold
+                        && !is_vertical
+                        && effective_rotation == 0.0
+                        && hft_outline_family.is_none()
+                        && shaped_spans.is_empty()
+                        && visual_positions.is_none()
+                        && !canvas.is_clip_empty()
+                        && canvas.local_to_device_as_3x3().is_scale_translate()
+                        && text
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b' ')
+                });
+                let draw_text_pass = |color: Color,
+                                      stroke_width: Option<f32>,
+                                      dx: f32,
+                                      dy: f32,
+                                      record_words: bool| {
                     let mut text_paint = Paint::default();
                     text_paint.set_anti_alias(true);
                     text_paint.set_color(color);
@@ -479,7 +533,21 @@ impl SkiaTextReplay<'_> {
                         text_paint.set_style(paint::Style::Fill);
                     }
                     let mut spans = shaped_spans.iter().peekable();
+                    let mut marked_word = false;
                     for (cluster_index, (char_idx, cluster)) in clusters.iter().enumerate() {
+                        if let Some(words) = pdf_words.filter(|_| record_words) {
+                            let bytes = text.as_bytes();
+                            if bytes[*char_idx] == b' ' {
+                                if marked_word {
+                                    skia_safe::pdf::set_node_id(canvas, 0);
+                                    marked_word = false;
+                                }
+                            } else if *char_idx == 0 || bytes[*char_idx - 1] == b' ' {
+                                let tail = &text[*char_idx..];
+                                let word = tail.split(' ').next().unwrap_or_default();
+                                marked_word = words.borrow_mut().start_word(canvas, word);
+                            }
+                        }
                         if spans.peek().is_some_and(|span| cluster_index >= span.end) {
                             spans.next();
                         }
@@ -914,6 +982,18 @@ impl SkiaTextReplay<'_> {
                                 }
                                 continue;
                             }
+                            if marked_word {
+                                // Keep the canvas matrix fixed across a word. The PDF can
+                                // then report one selection extent even when fits differ.
+                                font.set_scale_x(font.scale_x() * ratio * fit_scale);
+                                canvas.draw_str(
+                                    glyph_text,
+                                    (char_x + fit_dx, char_y),
+                                    &font,
+                                    glyph_paint,
+                                );
+                                continue;
+                            }
                             if has_ratio
                                 || (fit_scale - 1.0).abs() > f32::EPSILON
                                 || fit_dx.abs() > f32::EPSILON
@@ -956,6 +1036,9 @@ impl SkiaTextReplay<'_> {
                             }
                         }
                     }
+                    if marked_word {
+                        skia_safe::pdf::set_node_id(canvas, 0);
+                    }
                 };
 
                 if !suppress_glyphs {
@@ -965,6 +1048,7 @@ impl SkiaTextReplay<'_> {
                             None,
                             shadow_x as f32,
                             shadow_y as f32,
+                            false,
                         );
                     }
                     if let Some((width, _)) = &outline {
@@ -973,14 +1057,15 @@ impl SkiaTextReplay<'_> {
                             Some(*width as f32),
                             0.0,
                             0.0,
+                            false,
                         );
                     }
                     if style.emboss {
-                        draw_text_pass(Color::WHITE, None, -1.0, -1.0);
-                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, 1.0, 1.0);
+                        draw_text_pass(Color::WHITE, None, -1.0, -1.0, false);
+                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, 1.0, 1.0, false);
                     } else if style.engrave {
-                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, -1.0, -1.0);
-                        draw_text_pass(Color::WHITE, None, 1.0, 1.0);
+                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, -1.0, -1.0, false);
+                        draw_text_pass(Color::WHITE, None, 1.0, 1.0, false);
                     }
                     if let Some(explicit) = style.text_paint {
                         let p = explicit.paint;
@@ -990,6 +1075,7 @@ impl SkiaTextReplay<'_> {
                                 None,
                                 0.0,
                                 0.0,
+                                false,
                             );
                         }
                         draw_text_pass(
@@ -997,9 +1083,10 @@ impl SkiaTextReplay<'_> {
                             Some(explicit.width as f32),
                             0.0,
                             0.0,
+                            false,
                         );
                     } else if outline.is_none() {
-                        draw_text_pass(colorref_to_skia(style.color, 1.0), None, 0.0, 0.0);
+                        draw_text_pass(colorref_to_skia(style.color, 1.0), None, 0.0, 0.0, true);
                     }
                 }
 

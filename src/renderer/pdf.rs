@@ -21,6 +21,13 @@ mod synthetic_italic;
 #[doc(hidden)]
 pub use synthetic_italic::{parse_svg_with_synthetic_italic, PdfItalicReport};
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+#[path = "pdf_word_content.rs"]
+mod pdf_word_content;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+#[path = "pdf_word_document.rs"]
+pub(crate) mod pdf_word_document;
+
 /// Native PDF implementation selected by callers such as `export-pdf`.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2508,7 +2515,7 @@ pub fn layer_trees_to_pdf_with_annotations(
     options: &DirectPdfExportOptions,
 ) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
-    write_layer_trees_pdf_with_annotations(
+    let words = write_layer_trees_pdf_with_annotations(
         layer_trees,
         links,
         destinations,
@@ -2517,6 +2524,14 @@ pub fn layer_trees_to_pdf_with_annotations(
         || {
             crate::renderer::skia::SkiaLayerRenderer::new()
                 .with_font_paths(options.font_paths.as_slice())
+        },
+    )?;
+    pdf_word_document::preserve_words(&mut output, &words, usize::MAX, || true).map_err(
+        |error| match error {
+            pdf_word_document::Error::Structure(message) => message.to_owned(),
+            pdf_word_document::Error::OutputLimit => {
+                "PDF word data exceeds the output limit".into()
+            }
         },
     )?;
     check_complete_pdf(&output)?;
@@ -2531,7 +2546,7 @@ pub(crate) fn write_layer_trees_pdf_with_annotations(
     options: &DirectPdfExportOptions,
     output: &mut impl std::io::Write,
     create_renderer: impl FnOnce() -> crate::renderer::skia::SkiaLayerRenderer,
-) -> Result<(), String> {
+) -> Result<Vec<Vec<String>>, String> {
     if links.len() != layer_trees.len() {
         return Err("PDF 페이지와 링크 목록의 길이가 다릅니다".into());
     }
@@ -2565,7 +2580,7 @@ pub(crate) fn write_pdf_pages<Tree, Links, Destinations, Error>(
     create_renderer: impl FnOnce() -> crate::renderer::skia::SkiaLayerRenderer,
     render_error: impl Fn(String) -> Error,
     mut page_completed: impl FnMut(),
-) -> Result<(), Error>
+) -> Result<Vec<Vec<String>>, Error>
 where
     Tree: std::borrow::Borrow<crate::paint::PageLayerTree>,
     Links: AsRef<[super::hyperlinks::PdfLink]>,
@@ -2597,6 +2612,7 @@ where
         ..Default::default()
     };
     let renderer = create_renderer().for_pdf();
+    let mut words = Vec::new();
     {
         let mut document = skia_safe::pdf::new_document(output, Some(&metadata));
         for (page_index, prepared) in pages.enumerate() {
@@ -2649,11 +2665,12 @@ where
                 }
             }
             document = page.end_page();
+            words.push(renderer.take_pdf_words());
             page_completed();
         }
         document.close();
     }
-    Ok(())
+    Ok(words)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
