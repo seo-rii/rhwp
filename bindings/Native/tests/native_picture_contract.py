@@ -587,8 +587,8 @@ def addressed_insertion(library, ending_fixture=None):
                 target=expected or target, options=options, data=data)
             return worker.wait(issued['requestId'])
 
-        def saved():
-            prepared = accepted(op='prepareSave', target=target, format='hwpx')
+        def saved(file_format='hwpx'):
+            prepared = accepted(op='prepareSave', target=target, format=file_format)
             raw = worker.copy_buffer(prepared)
             accepted(op='cancelSave', documentId=target['documentId'], token=prepared['token'])
             return raw
@@ -661,6 +661,43 @@ def addressed_insertion(library, ending_fixture=None):
         assert (size.get('width'),size.get('height'))==('300','150'),size.attrib
         target['revision']=accepted(op='undo',target=target)['outcome']['revision']
         assert not xml(saved()).findall('.//hp:pic',PARAGRAPH_NS)
+
+        # WinUI starts the edit session only after a picture is selected in a fresh document.
+        info = accepted(op="new", replace=target)["info"]
+        target = {key: info[key] for key in ("documentId", "revision")}
+        accepted(op="beginEdit", target=target, selection=caret(0))
+        inserted = insert({"kind": "after", "section": 0, "paragraph": 0, "scalarOffset": 0})
+        assert inserted["ok"], inserted
+        target["revision"] = inserted["outcome"]["revision"]
+        assert [flow(p) for p in xml(saved()).findall("hp:p", PARAGRAPH_NS)] == [["<picture>"]]
+        inputs = {fmt: saved(fmt) for fmt in ("hwp", "hwpx")}
+        for fmt, source in inputs.items():
+            opened = worker.wait(worker.open_bytes(source, replace=target))
+            assert opened["ok"] and not opened["info"]["editing"], opened
+            target = {key: opened["info"][key] for key in ("documentId", "revision")}
+            # The section and column definitions precede the picture in this paragraph.
+            address = {"section": 0, "paragraph": 0, "control": 2}
+            picture = accepted(op="pictureObject", target=target, address=address, page=0)["picture"]
+            bounds = picture["bounds"]
+            hit = accepted(op="pictureObjectAt", target=target, page=0,
+                           x=bounds["x"] + bounds["width"] / 2, y=bounds["y"] + bounds["height"] / 2)
+            assert hit["picture"]["address"] == address
+            start = accepted(op="pageSetup", target=target, page=0)["pageSetup"]["startPosition"]
+            accepted(op="beginEdit", target=target, selection={"anchor": start, "focus": start})
+            command = {"command": "deletePictureObject", "picture": address}
+            previous = dict(target)
+            deleted = accepted(op="executeCommand", target=target, command=command)["outcome"]
+            assert deleted["documentChanged"] and deleted["historyChanged"]
+            target["revision"] = deleted["revision"]
+            assert call(op="executeCommand", target=previous, command=command)["code"] == "staleRevision"
+            empty = saved(fmt)
+            target["revision"] = accepted(op="undo", target=target)["outcome"]["revision"]
+            assert not accepted(op="info")["info"]["canUndo"]
+            assert worker.copy_buffer(accepted(op="exportPictureOriginal", target=target, address=address)) == PNG
+            reopened = worker.wait(worker.open_bytes(empty, replace=target))
+            assert reopened["ok"], reopened
+            target = {key: reopened["info"][key] for key in ("documentId", "revision")}
+            assert [flow(p) for p in xml(saved()).findall("hp:p", PARAGRAPH_NS)] == [[]]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
