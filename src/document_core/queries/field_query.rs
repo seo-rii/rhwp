@@ -2699,7 +2699,6 @@ pub(crate) fn raw_slot_gaps(para: &Paragraph) -> Result<Vec<(u32, u32)>, HwpErro
                 control,
                 Control::Hyperlink(_)
                     | Control::AutoNumber(_)
-                    | Control::NewNumber(_)
                     | Control::Ruby(_)
                     | Control::CharOverlap(_)
                     | Control::Unknown(_)
@@ -2725,7 +2724,18 @@ pub(crate) fn raw_slot_gaps(para: &Paragraph) -> Result<Vec<(u32, u32)>, HwpErro
     let tail = (para.controls.len() + ranges.len())
         .checked_sub(inner)
         .ok_or_else(invalid_raw_slots)?;
-    gaps.push((end, end + 8 * tail as u32));
+    let paragraph_end = end + 8 * tail as u32;
+    // 새 번호는 일반적으로 8유닛 갭을 쓴다. 옛 0x0012 형식의 공백 표시는 문자 자체가
+    // 슬롯이므로, 마지막 글자에서도 문단 길이가 순수 갭 배치와 맞는지 확인한다.
+    if para.char_count != paragraph_end + 1
+        && para
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::NewNumber(_)))
+    {
+        return Err(invalid_raw_slots());
+    }
+    gaps.push((end, paragraph_end));
     let mut slots = 0;
     let mut placed = 0;
     for (gap, &(start, end)) in gaps.iter().enumerate() {
@@ -2844,6 +2854,54 @@ mod tests {
         // 되짚기도 같은 자를 써야 한다.
         assert_eq!(char_idx_at_stream_pos(&para, 10), 3);
         assert_eq!(char_idx_at_stream_pos(&para, 12), 5);
+    }
+
+    #[test]
+    fn insert_and_remove_field_after_page_number_in_same_paragraph() {
+        let mut core = core_with(vec![Paragraph {
+            text: "본문 😀".into(),
+            char_count: 6,
+            char_offsets: vec![0, 1, 2, 3],
+            ..Default::default()
+        }]);
+        core.insert_new_number_native(0, 0, 1, u16::MAX).unwrap();
+        let numbered = core.document.sections[0].paragraphs[0].clone();
+        assert_eq!(numbered.control_text_positions(), vec![1]);
+
+        core.insert_click_here_field_at(0, 0, 2, "입력하세요", "", "성명", true)
+            .unwrap();
+        let with_field = &core.document.sections[0].paragraphs[0];
+        assert_eq!(with_field.control_text_positions(), vec![1, 2]);
+        assert_eq!(with_field.char_offsets, vec![0, 9, 26, 27]);
+        assert_eq!(field_names(&core), vec!["성명"]);
+
+        core.remove_field_at(0, 0, 2).unwrap();
+        let restored = &core.document.sections[0].paragraphs[0];
+        assert_eq!(restored.text, numbered.text);
+        assert_eq!(restored.char_offsets, numbered.char_offsets);
+        assert_eq!(restored.char_count, numbered.char_count);
+        assert_eq!(restored.control_text_positions(), vec![1]);
+        assert!(matches!(
+            &*restored.controls,
+            [Control::NewNumber(number)] if number.number == u16::MAX
+        ));
+    }
+
+    #[test]
+    fn field_insertion_rejects_legacy_new_number_placeholder() {
+        let mut para = Paragraph {
+            // 공백은 일반 글자가 아니라 0x0012 새 번호 제어문자를 나타낸다.
+            text: "A ".into(),
+            char_count: 10,
+            char_offsets: vec![0, 1],
+            controls: vec![Control::NewNumber(Default::default())],
+            ..Default::default()
+        };
+        assert!(
+            insert_click_here_field_in_para(&mut para, 1, 10, "안내", "", "이름", true).is_err()
+        );
+        assert_eq!(para.controls.len(), 1);
+        assert!(para.field_ranges.is_empty());
     }
 
     #[test]
