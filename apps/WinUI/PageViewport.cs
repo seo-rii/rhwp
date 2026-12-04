@@ -59,13 +59,19 @@ internal sealed record PageViewport(RenderRegion Region, double Scale, double De
 }
 
 internal sealed record PageFrame(int PixelWidth, int PixelHeight, int OriginX, int OriginY,
-    double DeviceScale, byte[] Bgra);
+    double DeviceScale, byte[] Bgra)
+{
+    // A viewport render can borrow an array larger than the current tile.
+    internal int BgraLength => PixelWidth * PixelHeight * 4;
+}
 
 internal readonly record struct PageTile(int Column, int Row)
 {
     // Match the Native tiled renderer's physical pixel grid across viewport movement.
     internal const int Size = 512;
     internal const int SamplingBorder = 2;
+    private const int PaddedSize = Size + 2 * SamplingBorder;
+    internal const int MaxPixelBytes = PaddedSize * PaddedSize * 4;
 
     internal static PageTile AtCaret(PageCaret caret, double scale, double pageWidth, double pageHeight)
     {

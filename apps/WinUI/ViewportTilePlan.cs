@@ -4,7 +4,7 @@ internal sealed class ViewportTilePlan
 {
     internal readonly record struct View(ulong PlacementVersion, DocumentTarget Target,
         ulong FontGeneration, ViewportOffset Offset, double Width, double Height, double Zoom,
-        double Scale, int ScrollDirection);
+        double Scale, int ScrollDirection, bool Moving);
 
     internal sealed record TileWork(PagePlacement Placement, PageTile Tile, PageViewport Viewport,
         bool Visible, double Distance)
@@ -13,7 +13,7 @@ internal sealed class ViewportTilePlan
             Tile == PageTile.AtCaret(caret, Viewport.Scale, Placement.Width, Placement.Height);
     }
 
-    private const int PrefetchTiles = 8;
+    internal const int PrefetchTiles = 8;
     private readonly View view;
     private readonly uint? priorityPage;
     private readonly PageCaret? caret;
@@ -22,6 +22,7 @@ internal sealed class ViewportTilePlan
 
     internal ILookup<uint, TileWork> ByPage { get; }
     internal int VisibleTileCount { get; }
+    internal bool IsMoving => view.Moving;
 
     internal ViewportTilePlan(ContinuousPageLayout layout, View view, uint? priorityPage, PageCaret? caret)
     {
@@ -29,8 +30,8 @@ internal sealed class ViewportTilePlan
         this.priorityPage = priorityPage;
         this.caret = caret;
         var visible = new List<TileWork>();
-        var ahead = new List<TileWork>();
-        double margin = PrefetchMargin(view.Height);
+        var ahead = view.Moving ? null : new List<TileWork>();
+        double margin = view.Moving ? 0 : PrefetchMargin(view.Height);
         double top = view.Offset.Top / view.Zoom;
         double bottom = (view.Offset.Top + view.Height) / view.Zoom;
         double centerY = (top + bottom) / 2;
@@ -41,7 +42,8 @@ internal sealed class ViewportTilePlan
             if (placement.ClipToViewport(view.Offset, view.Width, view.Height, view.Zoom, inset, margin) is not { } near)
                 continue;
 
-            RenderRegion? shown = placement.ClipToViewport(view.Offset, view.Width, view.Height, view.Zoom, inset, 0);
+            RenderRegion? shown = view.Moving ? near :
+                placement.ClipToViewport(view.Offset, view.Width, view.Height, view.Zoom, inset, 0);
             foreach (PageTile tile in PageTile.Intersecting(near, view.Scale))
             {
                 PageViewport viewport = tile.Viewport(placement.Width, placement.Height, view.Scale, view.Zoom);
@@ -55,16 +57,16 @@ internal sealed class ViewportTilePlan
                 double distance = Math.Abs(x - centerX) + Math.Abs(y - centerY);
                 if (!onScreen && Math.Sign(y - centerY) == view.ScrollDirection)
                     distance *= 0.65;
-                (onScreen ? visible : ahead).Add(new TileWork(placement, tile, viewport, onScreen, distance));
+                (onScreen ? visible : ahead)?.Add(new TileWork(placement, tile, viewport, onScreen, distance));
             }
         }
 
         VisibleTileCount = visible.Count;
-        tiles = visible.OrderByDescending(item => caret is not null && item.ContainsCaret(caret))
+        var visibleInOrder = visible.OrderByDescending(item => caret is not null && item.ContainsCaret(caret))
             .ThenByDescending(item => item.Placement.Index == priorityPage)
-            .ThenBy(item => item.Distance)
-            .Concat(ahead.OrderBy(item => item.Distance).Take(PrefetchTiles))
-            .ToArray();
+            .ThenBy(item => item.Distance);
+        tiles = ahead is null ? visibleInOrder.ToArray() :
+            visibleInOrder.Concat(ahead.OrderBy(item => item.Distance).Take(PrefetchTiles)).ToArray();
         ByPage = tiles.ToLookup(item => item.Placement.Index);
     }
 
@@ -73,13 +75,11 @@ internal sealed class ViewportTilePlan
     internal bool Matches(View current, uint? priority, PageCaret? editCaret) =>
         view == current && (priority is null || priority == priorityPage) && (editCaret is null || editCaret == caret);
 
-    internal TileWork? NextMissing(bool allowPrefetch, Func<TileWork, bool> covers)
+    internal TileWork? NextMissing(Func<TileWork, bool> covers)
     {
         while (next < tiles.Length)
         {
             TileWork item = tiles[next];
-            if (!allowPrefetch && !item.Visible)
-                break;
             if (!covers(item))
                 return item;
             next++;

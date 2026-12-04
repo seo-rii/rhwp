@@ -14,6 +14,7 @@ public sealed partial class DocumentEditor
     private const double PageOverscan = 96;
     private const int PagesPerRender = 4;
     private const int ScaleFallbackTiles = 8;
+    private const int LargeViewportTileCount = 8;
     private const double DocumentEndGap = 20;
     private const double DocumentEndHeight = 28;
     private const double DocumentEndPadding = 16;
@@ -27,6 +28,7 @@ public sealed partial class DocumentEditor
     private Task activePagePaint = Task.CompletedTask;
     private ViewportTilePlan? tilePlan;
     private TileWork? paintingTile;
+    private byte[]? viewportPixelScratch;
     private bool renderPosted;
     private bool viewportMoving;
     private double? tileScale;
@@ -44,6 +46,8 @@ public sealed partial class DocumentEditor
         pendingPriorityRenderPage = null;
         pendingEditPaint = null;
         tilePlan = null;
+        viewportPixelScratch = null;
+        worker.SetViewportCacheExpanded(false);
         viewportMoving = false;
         tileScale = null;
         scrollTop = 0;
@@ -355,16 +359,17 @@ public sealed partial class DocumentEditor
         try
         {
             var view = new ViewportTilePlan.View(placementVersion, current.Target, current.FontGeneration,
-                CurrentViewportOffset, PageScroll.ViewportWidth, PageScroll.ViewportHeight, renderZoom, scale, scrollDirection);
+                CurrentViewportOffset, PageScroll.ViewportWidth, PageScroll.ViewportHeight, renderZoom, scale, scrollDirection,
+                viewportMoving);
             PageCaret? caret = pendingEditPaint is { } edit && edit.Target == current.Target ? edit.Caret : null;
             if (tilePlan is not { } plan || !plan.Matches(view, priorityPage, caret))
             {
                 plan = new ViewportTilePlan(layout, view, priorityPage, caret);
                 tilePlan = plan;
-                RetainTileSurfaces(current, plan, scale);
+                RetainTileSurfaces(layout, current, plan, scale);
             }
 
-            TileWork? missing = plan.NextMissing(allowPrefetch: !viewportMoving, item =>
+            TileWork? missing = plan.NextMissing(item =>
                 pageSurfaces.TryGetValue(item.Placement.Index, out PageSurface? surface) && surface.Covers(current, item.Tile, scale));
             if (pendingEditPaint is { } focus && (focus.Target != current.Target || missing is not { Visible: true } ||
                 !missing.ContainsCaret(focus.Caret)))
@@ -375,11 +380,21 @@ public sealed partial class DocumentEditor
             more = true;
             urgent = visible;
             paintingTile = missing;
+            // A viewport with several tiles needs room for neighboring views as well.
+            // Keep the larger budget until this tab loses activation, as resizing
+            // the Native cache also invalidates all of its current entries.
+            if (editorWindowActive && plan.VisibleTileCount >= LargeViewportTileCount)
+                worker.SetViewportCacheExpanded(true);
+
+            // renderRequest serializes viewport paints through the bitmap upload.
+            // The scratch array never leaves this paint, including stale results.
+            byte[]? scratch = editorWindowActive ? (viewportPixelScratch ??= new byte[PageTile.MaxPixelBytes]) : null;
             PageInfo? measured = layout.Measured(current, placement.Index);
             PageFrame? frame;
             if (measured is null)
             {
-                (measured, frame) = await worker.MeasureAndRenderTileAsync(current, placement, viewport, request.Token);
+                (measured, frame) = await worker.MeasureAndRenderTileAsync(current, placement, viewport,
+                    request.Token, scratch);
                 if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request))
                     return;
 
@@ -393,7 +408,7 @@ public sealed partial class DocumentEditor
             }
             else
             {
-                frame = await worker.RenderAsync(measured, viewport, request.Token);
+                frame = await worker.RenderAsync(measured, viewport, request.Token, scratch);
             }
 
             if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request) ||
@@ -443,30 +458,39 @@ public sealed partial class DocumentEditor
     private bool TileIntersectsViewport(TileWork tile, double margin) =>
         GetPageRegion(tile.Placement, margin) is { } recent && PageTile.Overlaps(recent, tile.Viewport.Region);
 
-    private void RetainTileSurfaces(PageInfo current, ViewportTilePlan plan, double scale)
+    private void RetainTileSurfaces(ContinuousPageLayout layout, PageInfo current, ViewportTilePlan plan, double scale)
     {
         // Preserve at least one viewport of old rasters while high-DPI tiles arrive.
         // A second viewport allows another gesture to begin during that refinement.
         int fallbackBudget = Math.Max(ScaleFallbackTiles, 2 * plan.VisibleTileCount);
+        // Keep a bounded number of already-painted neighboring tiles during a scroll reversal.
+        int nearbyBudget = plan.IsMoving ? ViewportTilePlan.PrefetchTiles : 0;
+        double nearbyMargin = ViewportTilePlan.PrefetchMargin(PageScroll.ViewportHeight);
         foreach (uint index in pageSurfaces.Keys.ToArray())
         {
             PageSurface surface = pageSurfaces[index];
-            if (!plan.ByPage.Contains(index))
+            IEnumerable<TileWork> tiles = plan.ByPage[index];
+            TileWork? first = tiles.FirstOrDefault();
+            RenderRegion? nearby = nearbyBudget > 0 && layout.TryGet(index, out PagePlacement placement)
+                ? GetPageRegion(placement, nearbyMargin) : null;
+            if (first is not null || nearby is not null)
             {
-                PageLayers.Children.Remove(surface.Layer);
-                pageSurfaces.Remove(index);
-                continue;
+                if (tileScale != scale)
+                {
+                    RenderRegion? visible = first is null ? null : GetPageRegion(first.Placement, 0);
+                    fallbackBudget -= surface.HoldVisibleFallback(current, visible, fallbackBudget);
+                }
+                HashSet<PageTile>? keep = first is null ? null : tiles
+                    .Where(item => item.Visible || surface.Covers(current, item.Tile, scale))
+                    .Select(item => item.Tile).ToHashSet();
+                nearbyBudget -= surface.Retain(keep, current, scale, nearby, nearbyBudget);
+                ReleaseCoveredFallback(surface, tiles, current, scale);
+                if (first is not null || surface.HasRasters)
+                    continue;
             }
 
-            IEnumerable<TileWork> tiles = plan.ByPage[index];
-            if (tileScale != scale)
-            {
-                RenderRegion? visible = GetPageRegion(tiles.First().Placement, 0);
-                fallbackBudget -= surface.HoldVisibleFallback(current, visible, fallbackBudget);
-            }
-            surface.Retain(tiles.Where(item => item.Visible || surface.Covers(current, item.Tile, scale))
-                .Select(item => item.Tile).ToHashSet());
-            ReleaseCoveredFallback(surface, tiles, current, scale);
+            PageLayers.Children.Remove(surface.Layer);
+            pageSurfaces.Remove(index);
         }
 
         tileScale = scale;
@@ -561,24 +585,40 @@ public sealed partial class DocumentEditor
 
     private sealed class PageSurface(Canvas layer)
     {
-        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale);
+        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale)
+        {
+            internal bool Matches(PageInfo page, double scale) => Target == page.Target &&
+                FontGeneration == page.FontGeneration && Scale == scale;
+        }
         private readonly Dictionary<PageTile, Raster> rasters = [];
         private readonly List<Raster> fallback = [];
         private (PagePlacement Placement, double Zoom) arrangement;
 
         public Canvas Layer { get; } = layer;
         public bool HasFallback => fallback.Count != 0;
+        public bool HasRasters => rasters.Count != 0;
 
         public bool Covers(PageInfo page, PageTile tile, double scale) => rasters.TryGetValue(tile, out Raster? raster) &&
-            raster.Target == page.Target && raster.FontGeneration == page.FontGeneration && raster.Scale == scale;
+            raster.Matches(page, scale);
 
-        public void Retain(HashSet<PageTile> keep)
+        public int Retain(HashSet<PageTile>? keep, PageInfo page, double scale, RenderRegion? nearby, int nearbyLimit)
         {
-            foreach (PageTile tile in rasters.Keys.Where(tile => !keep.Contains(tile)).ToArray())
+            int retained = 0;
+            // Dictionary.Remove permits the active enumerator to continue.
+            foreach ((PageTile tile, Raster raster) in rasters)
             {
-                Layer.Children.Remove(rasters[tile].Image);
+                if (keep?.Contains(tile) == true)
+                    continue;
+                if (retained < nearbyLimit && nearby is not null && raster.Matches(page, scale) &&
+                    PageTile.Overlaps(nearby, raster.Bounds))
+                {
+                    retained++;
+                    continue;
+                }
+                Layer.Children.Remove(raster.Image);
                 rasters.Remove(tile);
             }
+            return retained;
         }
 
         public int HoldVisibleFallback(PageInfo page, RenderRegion? visible, int limit)
@@ -618,7 +658,7 @@ public sealed partial class DocumentEditor
             if (bitmap is null || bitmap.PixelWidth != frame.PixelWidth || bitmap.PixelHeight != frame.PixelHeight)
                 bitmap = new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);
             using (Stream pixels = bitmap.PixelBuffer.AsStream())
-                pixels.Write(frame.Bgra, 0, frame.Bgra.Length);
+                pixels.Write(frame.Bgra, 0, frame.BgraLength);
             bitmap.Invalidate();
             if (!ReferenceEquals(image.Source, bitmap))
                 image.Source = bitmap;
