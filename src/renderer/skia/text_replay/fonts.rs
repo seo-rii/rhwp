@@ -20,6 +20,9 @@ pub(in crate::renderer::skia) fn compatibility_glyph(font: &Font, text: &str) ->
         })
 }
 
+const MAX_FACE_DECISIONS: usize = 256;
+const MAX_CACHED_FAMILY_BYTES: usize = 256;
+
 thread_local! {
     static OUTLINE_REPLAY_FACES: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
     static OWN_HEAVY_FACES: RefCell<HashMap<(u32, String), bool>> = RefCell::new(HashMap::new());
@@ -27,6 +30,19 @@ thread_local! {
 }
 
 include!("system_program_face.inc.rs");
+
+// Once full, start admitting the next document's faces. These decisions own
+// IDs and metadata only, so evicting them never changes the selected face.
+fn remember_face_decision<K: Eq + std::hash::Hash>(
+    cache: &mut HashMap<K, bool>,
+    key: K,
+    value: bool,
+) {
+    if cache.len() >= MAX_FACE_DECISIONS {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
 
 /// 실제 glyph ID·무힌팅 윤곽·자연 전진이 같은 정적 TTF만 OS의 raster 설정을 유지한다.
 /// CFF·TTC·가변·컬러 face와 불일치 glyph는 기존 실제 프로그램 재개방을 그대로 쓴다.
@@ -92,8 +108,13 @@ fn owns_intrinsic_heavy_face(typeface: &Typeface, style: &TextStyle) -> bool {
     if !crate::renderer::style_resolver::is_heavy_display_face(requested) {
         return false;
     }
-    let key = (typeface.unique_id(), requested.to_owned());
-    if let Some(owned) = OWN_HEAVY_FACES.with(|cache| cache.borrow().get(&key).copied()) {
+    // 따옴표를 감싼 굵은 계열 이름은 임의로 길 수 있다. 긴 입력도 같은 방식으로 판정한다.
+    let key = (requested.len() <= MAX_CACHED_FAMILY_BYTES)
+        .then(|| (typeface.unique_id(), requested.to_owned()));
+    if let Some(owned) = key
+        .as_ref()
+        .and_then(|key| OWN_HEAVY_FACES.with(|cache| cache.borrow().get(key).copied()))
+    {
         return owned;
     }
     let primary = typeface.family_name();
@@ -110,7 +131,9 @@ fn owns_intrinsic_heavy_face(typeface: &Typeface, style: &TextStyle) -> bool {
                 })
             })
             .unwrap_or(false);
-    OWN_HEAVY_FACES.with(|cache| cache.borrow_mut().insert(key, owned));
+    if let Some(key) = key {
+        OWN_HEAVY_FACES.with(|cache| remember_face_decision(&mut cache.borrow_mut(), key, owned));
+    }
     owned
 }
 
@@ -251,9 +274,7 @@ fn has_monochrome_source_outline(font: &Font) -> bool {
                 .iter()
                 .any(contains)
         });
-        if cache.borrow().len() < 256 {
-            cache.borrow_mut().insert(id, supported);
-        }
+        remember_face_decision(&mut cache.borrow_mut(), id, supported);
         supported
     })
 }
