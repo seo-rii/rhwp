@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$AppPath,
     [Parameter(Mandatory)][string]$Fixture,
     [Parameter(Mandatory)][string]$Evidence,
-    [ValidateSet('Open','Pdf')][string]$Scenario='Open',
+    [ValidateSet('Open','Pdf','OpenCancel')][string]$Scenario='Open',
     [string]$Helpers,
     [switch]$RequirePdfProgress
 )
@@ -151,6 +151,40 @@ function Record-Progress($state) {
             $receipt.stages += [ordered]@{label=$state.work; observedMs=$clock.ElapsedMilliseconds}
         }
     }
+}
+
+function Test-OpenCancellation($before,[string]$targetName) {
+    Open-Document $document
+    $null=Wait-Status 'an enabled cancellation button during file opening' { param($state)
+        if ($state.title.Contains($targetName)) {
+            throw 'The report opened before the cancellation button could be invoked.'
+        }
+        if (-not ($state.bar -and $state.label -and $state.work -match '^(파일 읽는 중…|문서 여는 중…)')) {
+            return $false
+        }
+        try {
+            $window=$ae::FromHandle($app.MainWindowHandle)
+            $button=Find-Visible $window 'CancelDocumentOpen'
+            if (-not $button -or -not $button.Current.IsEnabled) { return $false }
+            $invoke=$null
+            if (-not $button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+                throw 'The enabled open cancellation button does not expose the UI Automation Invoke pattern.'
+            }
+            $invoke.Invoke()
+            $receipt.cancelRequestedDuring=$state.work
+            return $true
+        } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
+    } 30
+
+    $cancelled=Wait-Status 'open cancellation with the previous document and idle progress' { param($state)
+        $state.status -ceq '문서 열기를 취소했습니다.' -and $state.title -ceq $before.title -and
+            $state.pages -ceq $before.pages -and -not ($state.bar -or $state.label)
+    } 45
+    if (Find-Visible ($ae::FromHandle($app.MainWindowHandle)) 'CancelDocumentOpen') {
+        throw 'The open cancellation button stayed visible after cancellation.'
+    }
+    $receipt.cancelledStatus=$cancelled.status
+    $receipt.retainedPages=$cancelled.pages
 }
 
 function Test-PdfExport([int]$expectedPages) {
@@ -356,21 +390,23 @@ function Test-PdfExport([int]$expectedPages) {
 try {
     if (Get-Process -Name 'Rhwp.WinUI' -ErrorAction SilentlyContinue) { throw 'The acceptance scenario requires its own running editor.' }
     if ([IO.Path]::GetExtension($document) -ine '.hwpx') { throw 'Pass a multi-page HWPX fixture.' }
-    if ($Scenario -eq 'Open') {
+    if ($Scenario -ne 'Pdf') {
         Add-Type -AssemblyName System.Windows.Forms
         . (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
         if ($Helpers) { . $Helpers }
         $physicalCoordinates=[RhwpPhysicalProbeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
         if ($physicalCoordinates -eq [IntPtr]::Zero) { throw 'Per-monitor physical screen coordinates unavailable.' }
-        $receipt.coveredSamples=0
-        $receipt.busyTrackCaptures=0
+        if ($Scenario -eq 'Open') {
+            $receipt.coveredSamples=0
+            $receipt.busyTrackCaptures=0
+        }
     }
     $app=Start-Process -FilePath $exe -WorkingDirectory ([IO.Path]::GetDirectoryName($exe)) -PassThru
-    $null=Wait-Status 'ready blank document and idle progress' { param($s)
+    $blank=Wait-Status 'ready blank document and idle progress' { param($s)
         $s.title.StartsWith('새 문서') -and $s.pages -match '^1\s*/\s*1' -and -not ($s.bar -or $s.label)
     }
     $receipt.blankWasIdle=$true
-    if ($Scenario -eq 'Open') {
+    if ($Scenario -ne 'Pdf') {
         # Small hosted desktops can otherwise place the bottom of the initial
         # window outside the monitor even when UI Automation exposes its footer.
         $window=$ae::FromHandle($app.MainWindowHandle)
@@ -380,8 +416,9 @@ try {
         $null=Wait-Status 'maximized blank document' { param($s) $s.pages -match '^1\s*/\s*1' }
         [void][RhwpPhysicalProbeWindow]::DwmFlush()
     }
-    Open-Document $document
     $name=[IO.Path]::GetFileName($document)
+    if ($Scenario -eq 'OpenCancel') { Test-OpenCancellation $blank $name }
+    Open-Document $document
     $ready=Wait-Status 'report pages and completion of its first-page work' { param($s)
         Record-Progress $s
         $s.title.Contains($name) -and $s.pages -match '^\s*1\s*/\s*(\d+)\s*(?:쪽)?\s*$' -and
@@ -394,7 +431,7 @@ try {
     if ($Scenario -eq 'Pdf') {
         $pageCount=[int]([regex]::Match($ready.pages,'/\s*(\d+)').Groups[1].Value)
         Test-PdfExport $pageCount
-    } else {
+    } elseif ($Scenario -eq 'Open') {
         # UIA can report Collapsed before the desktop compositor presents the idle frame.
         [void][RhwpPhysicalProbeWindow]::DwmFlush()
         $maxChanged=0
