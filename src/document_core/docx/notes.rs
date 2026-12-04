@@ -121,49 +121,62 @@ impl<'a> Notes<'a> {
             return Err(unsupported("번호 또는 위치 설정이 있는 각주·미주"));
         }
 
-        if paragraphs
-            .first()
-            .is_some_and(|paragraph| paragraph.controls.len() > 1)
-        {
-            return Err(unsupported("개체를 포함한 각주·미주"));
-        }
-        let leading = crate::renderer::note_marker::leading(paragraphs, kind.number_type());
+        let explicit = match paragraphs.first().map(|p| p.controls.as_slice()) {
+            Some([Control::AutoNumber(number)]) if number.number_type == kind.number_type() => {
+                Some(number)
+            }
+            Some([]) | None => None,
+            _ => return Err(unsupported("개체를 포함한 각주·미주")),
+        };
         for (i, paragraph) in paragraphs.iter().enumerate() {
             check_cancelled(cancelled)?;
-            let expected_controls = usize::from(i == 0 && leading.is_some());
-            if paragraph.controls.len() != expected_controls {
+            if i > 0 && !paragraph.controls.is_empty() {
                 return Err(unsupported("개체를 포함한 각주·미주"));
             }
         }
-        let (prefix, suffix, superscript) = if let Some((_, number)) = leading {
-            if number.format != 0 {
-                return Err(unsupported("번호 모양이 있는 각주·미주"));
+        let decoration = |value: u16| {
+            char::from_u32(u32::from(value)).ok_or_else(|| unsupported("각주·미주의 장식 문자"))
+        };
+        let make_mark = |prefix, suffix, superscript| {
+            if [prefix, suffix]
+                .into_iter()
+                .any(|ch: char| ch != '\0' && ch.is_control())
+            {
+                return Err(unsupported("각주·미주의 장식 문자"));
             }
-            (number.prefix_char, number.suffix_char, number.superscript)
-        } else {
-            let decoration = |value: u16| {
-                char::from_u32(u32::from(value)).ok_or_else(|| unsupported("각주·미주의 장식 문자"))
-            };
-            (
+            Ok(Mark {
+                kind,
+                prefix,
+                suffix,
+                superscript,
+                explicit: explicit.is_some(),
+            })
+        };
+        let fallback_mark = || {
+            make_mark(
                 decoration(before)?,
                 if after == 0 { ')' } else { decoration(after)? },
                 shape.number_code_superscript,
             )
         };
-        if [prefix, suffix]
-            .into_iter()
-            .any(|ch| ch != '\0' && ch.is_control())
+        let mark = if let Some(number) = explicit {
+            if number.format != 0 {
+                return Err(unsupported("번호 모양이 있는 각주·미주"));
+            }
+            make_mark(number.prefix_char, number.suffix_char, number.superscript)?
+        } else {
+            fallback_mark()?
+        };
+        // The body uses a leading number's decoration or the note's own definition.
+        // The note story keeps its stored number's position, including after text.
+        let body_mark = if explicit.is_some()
+            && crate::renderer::note_marker::leading(paragraphs, kind.number_type()).is_none()
         {
-            return Err(unsupported("각주·미주의 장식 문자"));
-        }
-        let mark = Mark {
-            kind,
-            prefix,
-            suffix,
-            superscript,
-            explicit: leading.is_some(),
+            fallback_mark()?
+        } else {
+            mark
         };
         entries.push(Note { paragraphs, mark });
-        Ok((id, mark))
+        Ok((id, body_mark))
     }
 }
