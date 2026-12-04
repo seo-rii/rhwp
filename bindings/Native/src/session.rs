@@ -1279,6 +1279,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["minShapeSize"] = MIN_SHAPE_SIZE.into();
         capabilities["maxShapeSize"] = MAX_SHAPE_SIZE.into();
         capabilities["agentDocumentInspection"] = true.into();
+        capabilities["insertDocumentReferences"] = true.into();
         capabilities["agentTextLeaf"] = true.into();
         capabilities["paragraphStyles"] = true.into();
         capabilities["insertPicture"] = true.into();

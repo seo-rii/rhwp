@@ -420,6 +420,12 @@ impl NativeEditor {
     ) -> Result<NativeEditOutcome, NativeHostError> {
         use NativeDocumentObjectAction as Action;
         Self::validate_selection(self.session().document(), &range)?;
+        if matches!(
+            action,
+            Action::Hyperlink { .. } | Action::Bookmark { .. } | Action::Footnote { .. }
+        ) {
+            Self::check_editable_text_span(self.session().document(), &range)?;
+        }
         let a = &range.anchor;
         let b = &range.focus;
         if a.section != b.section || a.paragraph != b.paragraph || a.cell_path != b.cell_path {
