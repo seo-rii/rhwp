@@ -12,7 +12,7 @@ use crate::model::paragraph::Paragraph;
 use crate::model::shape::{Caption, CaptionDirection, CaptionVertAlign, ShapeObject};
 
 impl DocumentCore {
-    fn shape_caption_ref(shape: &ShapeObject) -> Option<&Caption> {
+    pub(crate) fn shape_caption_ref(shape: &ShapeObject) -> Option<&Caption> {
         match shape {
             ShapeObject::Line(s) => s.drawing.caption.as_ref(),
             ShapeObject::Rectangle(s) => s.drawing.caption.as_ref(),
@@ -27,7 +27,7 @@ impl DocumentCore {
         }
     }
 
-    fn shape_caption_mut(shape: &mut ShapeObject) -> &mut Option<Caption> {
+    pub(crate) fn shape_caption_mut(shape: &mut ShapeObject) -> &mut Option<Caption> {
         match shape {
             ShapeObject::Line(s) => &mut s.drawing.caption,
             ShapeObject::Rectangle(s) => &mut s.drawing.caption,
@@ -105,6 +105,7 @@ impl DocumentCore {
         }
 
         let default_max_width = shape.common().width;
+        let ole = matches!(shape, ShapeObject::Ole(_));
         let mut created = false;
         {
             let caption_slot = Self::shape_caption_mut(shape);
@@ -113,9 +114,11 @@ impl DocumentCore {
                     max_width: default_max_width,
                     ..Default::default()
                 };
+                // 한컴 12.30에서 그리기 개체 캡션은 그림 캡션처럼 번호 뒤에 마침표가 없다("그림 N").
+                // OLE 개체는 HWP 그림 번호 뒤 마침표를 지킨다.
                 let auto_number = crate::model::control::AutoNumber {
                     number_type: crate::model::control::AutoNumberType::Picture,
-                    suffix_char: '.',
+                    suffix_char: if ole { '.' } else { '\0' },
                     ..Default::default()
                 };
                 // 한컴 그림/OLE 캡션은 AutoNumber 앞에 "그림" 접두어를 함께 표시한다.
@@ -295,15 +298,19 @@ impl DocumentCore {
             let arrow_end_size = (bl.attr >> 26) & 0x0F; // bits 26-29: 화살표 끝 크기
 
             let mut extra = format!(
-                ",\"borderColor\":{},\"borderWidth\":{},\"borderAttr\":{},\"borderOutlineStyle\":{}\
+                ",\"borderColor\":{},\"borderWidth\":{},\"borderAttr\":{},\"borderOutlineStyle\":{},\"lineAlpha\":{}\
                 ,\"lineType\":{},\"lineEndShape\":{}\
                 ,\"arrowStart\":{},\"arrowEnd\":{},\"arrowStartSize\":{},\"arrowEndSize\":{}\
+                ,\"arrowStartFill\":{},\"arrowEndFill\":{}\
                 ,\"rotationAngle\":{},\"horzFlip\":{},\"vertFlip\":{}\
+                ,\"skewX\":{},\"skewY\":{}\
                 ,\"fillType\":\"{}\"",
-                bl.color, bl.width, bl.attr, bl.outline_style,
+                bl.color, bl.width, bl.attr, bl.outline_style, bl.alpha,
                 line_type, line_end_shape,
                 arrow_start, arrow_end, arrow_start_size, arrow_end_size,
+                bl.attr & 0x4000_0000 != 0, bl.attr & 0x8000_0000 != 0,
                 sa.rotation_angle, sa.horz_flip, sa.vert_flip,
+                skew_degrees(sa).0, skew_degrees(sa).1,
                 fill_type
             );
             // 단색 채우기
@@ -320,6 +327,9 @@ impl DocumentCore {
                     g.gradient_type, g.angle, g.center_x, g.center_y, g.blur
                 ));
             }
+            if let Some(ref image) = fill.image {
+                extra.push_str(&crate::document_core::helpers::image_fill_json(image));
+            }
             extra.push_str(&format!(",\"fillAlpha\":{}", fill.alpha));
             // 그림자
             extra.push_str(&format!(",\"shadowType\":{},\"shadowColor\":{},\"shadowOffsetX\":{},\"shadowOffsetY\":{},\"shadowAlpha\":{}",
@@ -333,34 +343,23 @@ impl DocumentCore {
         // Rectangle 전용: 모서리 곡률
         let round_json = if let crate::model::shape::ShapeObject::Rectangle(ref rect) = shape {
             format!(",\"roundRate\":{}", rect.round_rate)
+        } else if let crate::model::shape::ShapeObject::Arc(ref arc) = shape {
+            // 호 테두리: 0 호·1 부채꼴·2 활(한컴 개체 속성 > 호 테두리)
+            format!(",\"arcType\":{}", arc.arc_type)
         } else {
             String::new()
         };
 
-        // 연결선 타입 + 제어점 좌표 (꺽임/곡선 중간 마커용)
+        // 연결선 종류·가운데 점 좌표와 그 점을 옮기는 축
+        // 직선은 돌리기 전 틀 크기(current)도 준다. 한/글 12.30 배치 탭은 돌린 직선의 크기 칸에 이 원래 크기를 보인다.
         let connector_json = if let crate::model::shape::ShapeObject::Line(ref line) = shape {
-            if let Some(ref conn) = line.connector {
-                // type=2 제어점의 평균 좌표 (꺽임 모서리 / 곡선 중간점)
-                let ctrl2_pts: Vec<&crate::model::shape::ConnectorControlPoint> = conn
-                    .control_points
-                    .iter()
-                    .filter(|cp| cp.point_type == 2)
-                    .collect();
-                if !ctrl2_pts.is_empty() {
-                    let avg_x: i32 =
-                        ctrl2_pts.iter().map(|p| p.x).sum::<i32>() / ctrl2_pts.len() as i32;
-                    let avg_y: i32 =
-                        ctrl2_pts.iter().map(|p| p.y).sum::<i32>() / ctrl2_pts.len() as i32;
-                    format!(
-                        ",\"connectorType\":{},\"connectorMidX\":{},\"connectorMidY\":{}",
-                        conn.link_type as u32, avg_x, avg_y
-                    )
-                } else {
-                    format!(",\"connectorType\":{}", conn.link_type as u32)
-                }
-            } else {
-                String::new()
-            }
+            let sa = &line.drawing.shape_attr;
+            format!(
+                ",\"frameWidth\":{},\"frameHeight\":{}{}",
+                sa.current_width,
+                sa.current_height,
+                super::connector::connector_props_json(line)
+            )
         } else {
             String::new()
         };
@@ -371,6 +370,23 @@ impl DocumentCore {
             common_json, tb_json, extra_json, round_json, connector_json, caption_json
         ))
     }
+    pub(super) fn validate_image_fill_reference(&self, props: &str) -> Result<(), HwpError> {
+        if let Some(id) = crate::document_core::helpers::json_u32(props, "imageBinDataId") {
+            let valid = id
+                .checked_sub(1)
+                .and_then(|index| self.document.doc_info.bin_data_list.get(index as usize))
+                .is_some_and(|entry| {
+                    entry.data_type != crate::model::bin_data::BinDataType::Storage
+                });
+            if !valid {
+                return Err(HwpError::InvalidField(format!(
+                    "문서에 없는 그림 자원: {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 글상자(Shape) 속성 변경 (네이티브).
     pub fn set_shape_properties_native(
         &mut self,
@@ -381,7 +397,19 @@ impl DocumentCore {
     ) -> Result<String, HwpError> {
         use crate::document_core::helpers::{json_bool, json_i32, json_str};
 
+        let caption_styles = self.resolve_render_styles();
+        let (dpi, hwp3_layout) = (self.dpi, self.document.layout_profile().hwp3_layout());
+        self.validate_image_fill_reference(props_json)?;
+        // 글자처럼 취급 전환·글자처럼 취급한 도형의 크기 편집은 문단 저장 줄을 다시 새긴다.
+        let stored_end_before = self
+            .document
+            .sections
+            .get(section_idx)
+            .and_then(|section| section.paragraphs.get(parent_para_idx))
+            .and_then(crate::renderer::composer::paragraph_flow_end);
         let shape = self.resolve_shape_control_mut(section_idx, parent_para_idx, control_idx)?;
+        let skew = validated_skew(shape, props_json)?;
+        let caption_width_before = shape_caption_text_width(shape);
 
         // [#8399] 어울림 배제 밴드 지문 — 그림 속성 편집(#6204)과 같은 재투영 판정.
         let band_geometry_before = super::picture::picture_band_geometry(shape.common());
@@ -454,6 +482,9 @@ impl DocumentCore {
             if let Some(v) = json_i32(props_json, "borderWidth") {
                 d.border_line.width = v;
             }
+            if let Some(v) = json_i32(props_json, "lineAlpha") {
+                d.border_line.alpha = v.clamp(0, 255) as u8;
+            }
 
             // 테두리 선 — attr 비트필드 개별 필드 업데이트
             {
@@ -475,6 +506,21 @@ impl DocumentCore {
                 }
                 if let Some(v) = json_i32(props_json, "arrowEndSize") {
                     attr = (attr & !(0x0F << 26)) | (((v as u32) & 0x0F) << 26);
+                }
+                // 화살표 채움: 시작 bit 30, 끝 bit 31(HWPX headfill·tailfill)
+                if let Some(fill) = json_bool(props_json, "arrowStartFill") {
+                    attr = if fill {
+                        attr | 0x4000_0000
+                    } else {
+                        attr & !0x4000_0000
+                    };
+                }
+                if let Some(fill) = json_bool(props_json, "arrowEndFill") {
+                    attr = if fill {
+                        attr | 0x8000_0000
+                    } else {
+                        attr & !0x8000_0000
+                    };
                 }
                 d.border_line.attr = attr;
             }
@@ -542,6 +588,10 @@ impl DocumentCore {
                 let grad = d.fill.gradient.get_or_insert_with(Default::default);
                 grad.blur = v as i16;
             }
+            // 채우기 (그림) — 같은 문서의 그림 번호만 받는다.
+            if let Some(image) = crate::document_core::helpers::image_fill_from_json(props_json) {
+                d.fill.image = Some(image);
+            }
 
             // 그림자
             if let Some(v) = crate::document_core::helpers::json_u32(props_json, "shadowType") {
@@ -555,6 +605,9 @@ impl DocumentCore {
             }
             if let Some(v) = crate::document_core::helpers::json_i32(props_json, "shadowOffsetY") {
                 d.shadow_offset_y = v;
+            }
+            if let Some(v) = crate::document_core::helpers::json_i32(props_json, "shadowAlpha") {
+                d.shadow_alpha = v.clamp(0, 255) as u8;
             }
 
             // TextBox 속성 업데이트
@@ -588,40 +641,33 @@ impl DocumentCore {
                 rect.round_rate = v as u8;
             }
         }
+        // 호 테두리(0 호·1 부채꼴·2 활)
+        if let crate::model::shape::ShapeObject::Arc(ref mut arc) = shape {
+            if let Some(v) = crate::document_core::helpers::json_i32(props_json, "arcType") {
+                arc.arc_type = v.clamp(0, 2) as u8;
+            }
+        }
 
         // 꼭짓점은 original 좌표계로 보존한다. current/common 크기로 덮으면
         // 저장 시 current/original 배율이 두 번 적용된다.
         group_geometry::finish_top_level_edit(shape, transform_before);
 
         let caption_changed = Self::apply_shape_caption_props(shape, props_json);
+        reflow_shape_caption_if_width_changed(
+            shape,
+            caption_width_before,
+            &caption_styles,
+            dpi,
+            hwp3_layout,
+        );
 
-        // Group 리사이즈: original_width 유지, current_width만 변경 (렌더러가 스케일 적용)
-        // 한컴 방식: 자식은 변경하지 않고, 컨테이너의 current/original 비율로 스케일 결정
+        // 묶음 크기 바꾸기: original은 두고 current와 자손 행렬에 배율을 합성한다(한컴 12.30).
         if let crate::model::shape::ShapeObject::Group(ref mut group) = shape {
-            // [#6806] 묶음도 값이 바뀔 때만 — 파싱값이 `current ≠ common` 인 묶음(corpus 36건)은
-            // 같은 봉지를 되먹이면 지문이 흔들려 원본 변환 행렬(#6740)이 지워졌다.
-            if let Some(nw) = new_w.filter(|&w| w != width_before) {
-                group.shape_attr.current_width = nw;
-                // original_width는 유지 (스케일 기준)
-            }
-            if let Some(nh) = new_h.filter(|&h| h != height_before) {
-                group.shape_attr.current_height = nh;
-            }
-            // 회전 중심 갱신 — common 에서 다시 세우므로 무변경 시 멱등이다.
-            group.shape_attr.rotation_center.x = (group.common.width / 2) as i32;
-            group.shape_attr.rotation_center.y = (group.common.height / 2) as i32;
-            // [#6740] raw_rendering 초기화는 **실제로 변환이 바뀐 뒤에만** 한다.
-            // 종전에는 `if let Some(..)` 가드 밖에서 무조건 비웠기 때문에, 크기 키가
-            // 없는 속성(예: 빈 JSON)이나 같은 값 재적용에도 한컴 원본 행렬이 사라졌다.
-            // 판정 형태는 #6355(그림)와 같다.
-            if super::common::shape_transform_fingerprint(&group.common, &group.shape_attr)
-                != transform_before
-            {
-                group.shape_attr.raw_rendering = Vec::new();
-            }
+            group_geometry::finish_group_edit(group, transform_before, new_w, new_h);
         }
 
         super::common::update_changed_polygon_geometry(shape, transform_before);
+        apply_skew(shape, skew);
 
         if caption_changed {
             crate::parser::assign_auto_numbers(&mut self.document);
@@ -641,6 +687,22 @@ impl DocumentCore {
             .map(|shape| super::picture::picture_band_geometry(shape.common()));
         if band_geometry_after.as_ref() != Some(&band_geometry_before) {
             let _ = self.apply_body_edit_through_picture_band(section_idx, parent_para_idx, |_| {});
+            // 글자처럼 취급을 켜거나 끄면(또는 그런 도형의 크기를 바꾸면) 줄 높이가 개체를 따라야
+            // 한/글처럼 개체가 줄 위에 선다. 저장 줄을 다시 새기지 않으면 이전 줄 높이로 그리고 저장한다.
+            if band_geometry_before.treat_as_char
+                || band_geometry_after
+                    .as_ref()
+                    .is_some_and(|band| band.treat_as_char)
+            {
+                self.reflow_body_inline_object_change(
+                    section_idx,
+                    parent_para_idx,
+                    stored_end_before,
+                );
+                self.recompose_section(section_idx);
+                self.paginate_if_needed();
+                self.invalidate_page_tree_cache();
+            }
         }
 
         self.event_log.push(DocumentEvent::PictureResized {
@@ -693,15 +755,19 @@ impl DocumentCore {
             let arrow_end_size = (bl.attr >> 26) & 0x0F;
 
             let mut extra = format!(
-                ",\"borderColor\":{},\"borderWidth\":{},\"borderAttr\":{},\"borderOutlineStyle\":{}\
+                ",\"borderColor\":{},\"borderWidth\":{},\"borderAttr\":{},\"borderOutlineStyle\":{},\"lineAlpha\":{}\
                 ,\"lineType\":{},\"lineEndShape\":{}\
                 ,\"arrowStart\":{},\"arrowEnd\":{},\"arrowStartSize\":{},\"arrowEndSize\":{}\
+                ,\"arrowStartFill\":{},\"arrowEndFill\":{}\
                 ,\"rotationAngle\":{},\"horzFlip\":{},\"vertFlip\":{}\
+                ,\"skewX\":{},\"skewY\":{}\
                 ,\"fillType\":\"{}\"",
-                bl.color, bl.width, bl.attr, bl.outline_style,
+                bl.color, bl.width, bl.attr, bl.outline_style, bl.alpha,
                 line_type, line_end_shape,
                 arrow_start, arrow_end, arrow_start_size, arrow_end_size,
+                bl.attr & 0x4000_0000 != 0, bl.attr & 0x8000_0000 != 0,
                 sa.rotation_angle, sa.horz_flip, sa.vert_flip,
+                skew_degrees(sa).0, skew_degrees(sa).1,
                 fill_type
             );
             if let Some(ref s) = fill.solid {
@@ -716,6 +782,9 @@ impl DocumentCore {
                     g.gradient_type, g.angle, g.center_x, g.center_y, g.blur
                 ));
             }
+            if let Some(ref image) = fill.image {
+                extra.push_str(&crate::document_core::helpers::image_fill_json(image));
+            }
             extra.push_str(&format!(",\"fillAlpha\":{}", fill.alpha));
             extra.push_str(&format!(",\"shadowType\":{},\"shadowColor\":{},\"shadowOffsetX\":{},\"shadowOffsetY\":{},\"shadowAlpha\":{}",
                 d.shadow_type, d.shadow_color, d.shadow_offset_x, d.shadow_offset_y, d.shadow_alpha));
@@ -727,32 +796,22 @@ impl DocumentCore {
 
         let round_json = if let crate::model::shape::ShapeObject::Rectangle(ref rect) = shape {
             format!(",\"roundRate\":{}", rect.round_rate)
+        } else if let crate::model::shape::ShapeObject::Arc(ref arc) = shape {
+            format!(",\"arcType\":{}", arc.arc_type)
         } else {
             String::new()
         };
 
+        // 연결선 종류·가운데 점 좌표와 그 점을 옮기는 축
+        // 직선은 돌리기 전 틀 크기(current)도 준다. 한/글 12.30 배치 탭은 돌린 직선의 크기 칸에 이 원래 크기를 보인다.
         let connector_json = if let crate::model::shape::ShapeObject::Line(ref line) = shape {
-            if let Some(ref conn) = line.connector {
-                let ctrl2_pts: Vec<&crate::model::shape::ConnectorControlPoint> = conn
-                    .control_points
-                    .iter()
-                    .filter(|cp| cp.point_type == 2)
-                    .collect();
-                if !ctrl2_pts.is_empty() {
-                    let avg_x: i32 =
-                        ctrl2_pts.iter().map(|p| p.x).sum::<i32>() / ctrl2_pts.len() as i32;
-                    let avg_y: i32 =
-                        ctrl2_pts.iter().map(|p| p.y).sum::<i32>() / ctrl2_pts.len() as i32;
-                    format!(
-                        ",\"connectorType\":{},\"connectorMidX\":{},\"connectorMidY\":{}",
-                        conn.link_type as u32, avg_x, avg_y
-                    )
-                } else {
-                    format!(",\"connectorType\":{}", conn.link_type as u32)
-                }
-            } else {
-                String::new()
-            }
+            let sa = &line.drawing.shape_attr;
+            format!(
+                ",\"frameWidth\":{},\"frameHeight\":{}{}",
+                sa.current_width,
+                sa.current_height,
+                super::connector::connector_props_json(line)
+            )
         } else {
             String::new()
         };
@@ -770,9 +829,10 @@ impl DocumentCore {
     pub(crate) fn apply_shape_props_inner(
         shape: &mut crate::model::shape::ShapeObject,
         props_json: &str,
-    ) -> bool {
+    ) -> Result<bool, HwpError> {
         use crate::document_core::helpers::{json_bool, json_i32, json_str};
 
+        let skew = validated_skew(shape, props_json)?;
         // [#6740] 변환 파생 상태 무효화 판정용 — 어떤 대입보다 먼저 잰다.
         let transform_before =
             super::common::shape_transform_fingerprint(shape.common(), shape.shape_attr());
@@ -824,6 +884,9 @@ impl DocumentCore {
             if let Some(v) = json_i32(props_json, "borderWidth") {
                 d.border_line.width = v;
             }
+            if let Some(v) = json_i32(props_json, "lineAlpha") {
+                d.border_line.alpha = v.clamp(0, 255) as u8;
+            }
             {
                 let mut attr = d.border_line.attr;
                 if let Some(v) = json_i32(props_json, "lineType") {
@@ -843,6 +906,21 @@ impl DocumentCore {
                 }
                 if let Some(v) = json_i32(props_json, "arrowEndSize") {
                     attr = (attr & !(0x0F << 26)) | (((v as u32) & 0x0F) << 26);
+                }
+                // 화살표 채움: 시작 bit 30, 끝 bit 31(HWPX headfill·tailfill)
+                if let Some(fill) = json_bool(props_json, "arrowStartFill") {
+                    attr = if fill {
+                        attr | 0x4000_0000
+                    } else {
+                        attr & !0x4000_0000
+                    };
+                }
+                if let Some(fill) = json_bool(props_json, "arrowEndFill") {
+                    attr = if fill {
+                        attr | 0x8000_0000
+                    } else {
+                        attr & !0x8000_0000
+                    };
                 }
                 d.border_line.attr = attr;
             }
@@ -907,6 +985,10 @@ impl DocumentCore {
                 let grad = d.fill.gradient.get_or_insert_with(Default::default);
                 grad.blur = v as i16;
             }
+            // 채우기 (그림) — 같은 문서의 그림 번호만 받는다.
+            if let Some(image) = crate::document_core::helpers::image_fill_from_json(props_json) {
+                d.fill.image = Some(image);
+            }
             if let Some(v) = crate::document_core::helpers::json_u32(props_json, "shadowType") {
                 d.shadow_type = v;
             }
@@ -918,6 +1000,9 @@ impl DocumentCore {
             }
             if let Some(v) = crate::document_core::helpers::json_i32(props_json, "shadowOffsetY") {
                 d.shadow_offset_y = v;
+            }
+            if let Some(v) = crate::document_core::helpers::json_i32(props_json, "shadowAlpha") {
+                d.shadow_alpha = v.clamp(0, 255) as u8;
             }
             if let Some(ref mut tb) = d.text_box {
                 if let Some(v) = json_i32(props_json, "tbMarginLeft") {
@@ -954,24 +1039,11 @@ impl DocumentCore {
         let caption_changed = Self::apply_shape_caption_props(shape, props_json);
 
         if let crate::model::shape::ShapeObject::Group(ref mut group) = shape {
-            // [#6806] 본문 경로와 동형 — 값이 바뀔 때만.
-            if let Some(nw) = new_w.filter(|&w| w != width_before) {
-                group.shape_attr.current_width = nw;
-            }
-            if let Some(nh) = new_h.filter(|&h| h != height_before) {
-                group.shape_attr.current_height = nh;
-            }
-            group.shape_attr.rotation_center.x = (group.common.width / 2) as i32;
-            group.shape_attr.rotation_center.y = (group.common.height / 2) as i32;
-            // [#6740] 본문 경로(set_shape_properties_native)와 같은 판정 — 실제 변화 시에만.
-            if super::common::shape_transform_fingerprint(&group.common, &group.shape_attr)
-                != transform_before
-            {
-                group.shape_attr.raw_rendering = Vec::new();
-            }
+            group_geometry::finish_group_edit(group, transform_before, new_w, new_h);
         }
         super::common::update_changed_polygon_geometry(shape, transform_before);
-        caption_changed
+        apply_skew(shape, skew);
+        Ok(caption_changed)
     }
     /// 글상자(Shape) 삭제 (네이티브).
     ///
@@ -1260,6 +1332,7 @@ impl DocumentCore {
                 width: 33,
                 attr: 0xD1000041,
                 outline_style: 0,
+                alpha: 0,
             },
             fill: if has_fill {
                 Fill {
@@ -1278,6 +1351,7 @@ impl DocumentCore {
             },
             text_box: if has_textbox {
                 Some(TextBox {
+                    font_line_heights_refreshed: false,
                     paint_clip: None,
                     list_attr: 0,
                     vertical_all: false,
@@ -1840,7 +1914,7 @@ impl DocumentCore {
             .unwrap_or(-1)
     }
 
-    /// 개체가 실제로 그려진 상자(개체 틀)의 왼쪽 위 꼭짓점 (쪽 절대 좌표, HWPUNIT).
+    /// 개체가 실제로 그려진 쪽 번호와 개체 틀의 왼쪽 위 꼭짓점 (쪽 절대 좌표, HWPUNIT).
     /// 회전·대칭된 도형은 현재 크기 상자를 틀 중심에 그리므로 노드 중심에서 틀 크기의 반을 뺀다.
     fn rendered_object_origin_hu(
         &self,
@@ -1848,34 +1922,75 @@ impl DocumentCore {
         para_idx: usize,
         control_idx: usize,
         common: &crate::model::shape::CommonObjAttr,
-    ) -> Option<(i32, i32)> {
-        use crate::renderer::render_tree::{RenderNode, RenderNodeType};
-        fn find(node: &RenderNode, key: (usize, usize, usize)) -> Option<&RenderNode> {
-            let meta = match &node.node_type {
-                RenderNodeType::Rectangle(n) => (n.section_index, n.para_index, n.control_index),
-                RenderNodeType::Ellipse(n) => (n.section_index, n.para_index, n.control_index),
-                RenderNodeType::Path(n) => (n.section_index, n.para_index, n.control_index),
-                RenderNodeType::Line(n) => (n.section_index, n.para_index, n.control_index),
-                RenderNodeType::Image(n) => (n.section_index, n.para_index, n.control_index),
-                RenderNodeType::Group(n) => (n.section_index, n.para_index, n.control_index),
-                _ => (None, None, None),
+    ) -> Option<(u32, (i32, i32))> {
+        use crate::renderer::render_tree::{doc_path_for_node, RenderNode, RenderNodeType};
+
+        fn find(node: &RenderNode, key: [usize; 3]) -> Option<&RenderNode> {
+            if node.node_type.is_page_area()
+                || node.header_footer_source.is_some()
+                || node.cell_frame_paint
+            {
+                return None;
+            }
+            let referenced_in_body = |source: &crate::renderer::render_tree::ObjectControlRef| {
+                [
+                    source.section_index,
+                    source.para_index,
+                    source.control_index,
+                ] == key
             };
-            if meta == (Some(key.0), Some(key.1), Some(key.2)) {
+            let owns_target = match &node.node_type {
+                RenderNodeType::Placeholder(placeholder) => {
+                    placeholder.cell_context.is_none()
+                        && placeholder.control_ref.as_ref().is_some_and(|source| {
+                            source.kind == "picture" && referenced_in_body(source)
+                        })
+                }
+                RenderNodeType::Rectangle(_)
+                | RenderNodeType::Ellipse(_)
+                | RenderNodeType::Path(_)
+                | RenderNodeType::Line(_)
+                | RenderNodeType::Image(_)
+                | RenderNodeType::Group(_) => doc_path_for_node(node)
+                    .is_some_and(|path| path.as_slice() == key.map(|i| i as u32)),
+                _ => false,
+            };
+            if owns_target {
                 return Some(node);
+            }
+            // 본문 주소는 표 셀·글상자·묶음 자식의 로컬 주소와 겹칠 수 있다.
+            if matches!(
+                node.node_type,
+                RenderNodeType::Table(_)
+                    | RenderNodeType::Group(_)
+                    | RenderNodeType::TextBox
+                    | RenderNodeType::FootnoteArea
+            ) {
+                return None;
             }
             node.children.iter().find_map(|child| find(child, key))
         }
+
         let pages = self.find_pages_for_paragraph(section_idx, para_idx).ok()?;
-        pages.into_iter().find_map(|page| {
+        let mut placement = None;
+        for page in pages {
             let tree = self.build_page_tree_cached(page).ok()?;
-            let node = find(&tree.root, (section_idx, para_idx, control_idx))?;
+            let Some(node) = find(&tree.root, [section_idx, para_idx, control_idx]) else {
+                continue;
+            };
+            // 명령에는 쪽 번호가 없으므로 여러 쪽에 배치된 주소를 특정할 수 없다.
+            if placement.is_some() {
+                return None;
+            }
             let cx = node.bbox.x + node.bbox.width / 2.0;
             let cy = node.bbox.y + node.bbox.height / 2.0;
-            Some((
+            let origin = (
                 crate::renderer::px_to_hwpunit(cx, self.dpi) - common.width as i32 / 2,
                 crate::renderer::px_to_hwpunit(cy, self.dpi) - common.height as i32 / 2,
-            ))
-        })
+            );
+            placement = Some((page, origin));
+        }
+        placement
     }
 
     /// 렌더링 행렬을 그룹 깊이에 맞는 원본 바이트(이동 + 그룹 단계별 (크기, 회전) 쌍)와
@@ -1951,7 +2066,7 @@ impl DocumentCore {
 
     // ─── 개체 묶기/풀기 API ──────────────────────────────
     /// 선택된 개체들을 GroupShape로 묶는다.
-    /// targets: [(para_idx, control_idx), ...] — 같은 구역 내 Shape 또는 Picture
+    /// targets: [(para_idx, control_idx), ...] — 같은 구역과 쪽의 Shape 또는 Picture
     /// 반환: JSON `{"ok":true, "paraIdx":N, "controlIdx":N}`
     pub fn group_shapes_native(
         &mut self,
@@ -1971,6 +2086,15 @@ impl DocumentCore {
                 "구역 인덱스 {} 범위 초과",
                 section_idx
             )));
+        }
+
+        // 같은 인덱스를 두 번 지우면 첫 삭제 뒤에 밀린 이웃 개체까지 지운다.
+        let mut sorted_targets = targets.to_vec();
+        sorted_targets.sort_unstable_by(|a, b| b.cmp(a));
+        if sorted_targets.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(HwpError::RenderError(
+                "묶기 대상에 중복 개체가 있습니다".to_string(),
+            ));
         }
 
         // 1) 대상 개체들을 ShapeObject로 수집 (인덱스 유효성 검사 포함)
@@ -2014,22 +2138,26 @@ impl DocumentCore {
             .unwrap();
         let fc = items[anchor].2.common().clone();
 
-        // 개체마다 기준(종이/쪽/단/문단)과 정렬이 달라 오프셋을 그대로 더하면 자리가 바뀐다.
-        // 실제로 그려진 상자 자리를 공통 좌표(쪽 절대 좌표)로 쓴다. 조판 결과가 없으면
-        // 종전처럼 오프셋을 쓴다.
-        let origins: Vec<(i32, i32)> = items
-            .iter()
-            .map(|(pi, ci, s)| self.rendered_object_origin_hu(section_idx, *pi, *ci, s.common()))
-            .collect::<Option<_>>()
-            .unwrap_or_else(|| {
-                items
-                    .iter()
-                    .map(|(_, _, s)| {
-                        let c = s.common();
-                        (c.horizontal_offset as i32, c.vertical_offset as i32)
-                    })
-                    .collect()
-            });
+        // 쪽 절대 좌표는 모든 대상이 같은 쪽에 있을 때만 함께 사용할 수 있다.
+        // 배치를 확인할 수 없는 대상도 문서를 수정하기 전에 거절한다.
+        let mut on_page = None;
+        let mut origins = Vec::with_capacity(items.len());
+        for (pi, ci, shape) in &items {
+            let (page, origin) = self
+                .rendered_object_origin_hu(section_idx, *pi, *ci, shape.common())
+                .ok_or_else(|| {
+                    HwpError::RenderError(format!(
+                        "개체 ({pi},{ci})가 배치된 쪽을 확인할 수 없습니다"
+                    ))
+                })?;
+            if on_page.is_some_and(|first| first != page) {
+                return Err(HwpError::RenderError(
+                    "같은 쪽에 놓인 개체만 묶을 수 있습니다".to_string(),
+                ));
+            }
+            on_page = Some(page);
+            origins.push(origin);
+        }
         let mut group_min_x = i32::MAX;
         let mut group_min_y = i32::MAX;
         let mut group_max_x = i32::MIN;
@@ -2124,9 +2252,6 @@ impl DocumentCore {
         let group_obj = ShapeObject::Group(group);
 
         // 4) 원래 개체들을 문단에서 제거 (큰 인덱스부터 제거해야 인덱스 밀림 방지)
-        let mut sorted_targets: Vec<(usize, usize)> = targets.to_vec();
-        sorted_targets.sort_by(|a, b| b.cmp(a)); // 역순 정렬
-
         for &(pi, ci) in &sorted_targets {
             let para = &mut self.document.sections[section_idx].paragraphs[pi];
 
@@ -2793,6 +2918,173 @@ impl DocumentCore {
         self.invalidate_page_tree_cache();
 
         Ok(crate::document_core::helpers::json_ok())
+    }
+}
+
+/// 도형 캡션 글 폭. 캡션이 없으면 None이다.
+pub(crate) fn shape_caption_text_width(shape: &ShapeObject) -> Option<u32> {
+    let common = shape.common();
+    DocumentCore::shape_caption_ref(shape)
+        .map(|caption| caption.text_width(common.width, &common.margin))
+}
+
+/// 속성 변경으로 도형 캡션 글 폭이 바뀌었으면(새 캡션 포함) 캡션 글을 새 폭으로 다시 줄 나눈다.
+/// 한/글 개체 속성의 가로·세로 기울이기 각도 한계(도).
+pub(crate) const MAX_SKEW_DEGREES: i32 = 89;
+
+/// 저장 행렬에서 읽은 가로·세로 기울이기(도). 회전·대칭이 있거나 행렬이 없으면 0이다.
+pub(crate) fn skew_degrees(sa: &crate::model::shape::ShapeComponentAttr) -> (f64, f64) {
+    if sa.rotation_angle.rem_euclid(360) != 0
+        || sa.horz_flip
+        || sa.vert_flip
+        || sa.raw_rendering.is_empty()
+        || sa.render_sx <= 0.0
+        || sa.render_sy <= 0.0
+    {
+        return (0.0, 0.0);
+    }
+    let degrees = |shear: f64| ((-shear).atan().to_degrees() * 100.0).round() / 100.0 + 0.0;
+    (
+        degrees(sa.render_b / sa.render_sy),
+        degrees(sa.render_c / sa.render_sx),
+    )
+}
+
+/// 다른 속성을 쓰기 전에 요청 전체에서 최종 회전·대칭과 기울이기가 양립하는지 확인한다.
+fn validated_skew(
+    shape: &ShapeObject,
+    props: &str,
+) -> Result<(Option<i32>, Option<i32>), HwpError> {
+    use crate::document_core::helpers::{json_bool, json_i32};
+
+    let axes = (json_i32(props, "skewX"), json_i32(props, "skewY"));
+    if axes == (None, None) {
+        return Ok(axes);
+    }
+    let sa = shape.shape_attr();
+    let old = skew_degrees(sa);
+    let requested = (
+        axes.0.map_or(old.0, f64::from),
+        axes.1.map_or(old.1, f64::from),
+    );
+    if requested == (0.0, 0.0) && old == requested {
+        return Ok(axes);
+    }
+    if !matches!(
+        shape,
+        ShapeObject::Rectangle(_)
+            | ShapeObject::Ellipse(_)
+            | ShapeObject::Arc(_)
+            | ShapeObject::Polygon(_)
+            | ShapeObject::Curve(_)
+    ) {
+        return Err(HwpError::RenderError("이 개체는 기울일 수 없습니다".into()));
+    }
+    let limit = f64::from(MAX_SKEW_DEGREES);
+    if requested.0.abs() > limit || requested.1.abs() > limit {
+        return Err(HwpError::RenderError(format!(
+            "기울이기는 -{MAX_SKEW_DEGREES}~{MAX_SKEW_DEGREES}도까지입니다"
+        )));
+    }
+    let rotation = json_i32(props, "rotationAngle").map_or(sa.rotation_angle, |value| value as i16);
+    if requested != (0.0, 0.0)
+        && (rotation.rem_euclid(360) != 0
+            || json_bool(props, "horzFlip").unwrap_or(sa.horz_flip)
+            || json_bool(props, "vertFlip").unwrap_or(sa.vert_flip))
+    {
+        return Err(HwpError::RenderError(
+            "회전하거나 뒤집은 개체는 기울일 수 없습니다".into(),
+        ));
+    }
+    Ok(axes)
+}
+
+/// `skewX`·`skewY`(도)를 한/글 12.30처럼 저장 행렬에 넣는다. 배율 행렬에 -tan 전단을 두고,
+/// 이동 행렬과 개체 offset을 기울인 모양의 외접 상자 왼쪽 위로, 개체 크기를 외접 상자로 맞춘다.
+/// 개체 위치(가로·세로 offset)는 그대로 둔다. 회전·대칭한 도형은 기울이지 않는다.
+/// 조회 결과를 그대로 되먹인 같은 값(직선·묶음의 0 포함)은 아무것도 바꾸지 않는다.
+fn apply_skew(shape: &mut ShapeObject, axes: (Option<i32>, Option<i32>)) {
+    if axes == (None, None) {
+        return;
+    }
+    let sa = shape.shape_attr();
+    let (old_x, old_y) = skew_degrees(sa);
+    let x = axes.0.map_or(old_x, f64::from);
+    let y = axes.1.map_or(old_y, f64::from);
+    if x == old_x && y == old_y {
+        return;
+    }
+    let original = (f64::from(sa.original_width), f64::from(sa.original_height));
+    let current = (
+        f64::from(if sa.current_width > 0 {
+            sa.current_width
+        } else {
+            sa.original_width
+        }),
+        f64::from(if sa.current_height > 0 {
+            sa.current_height
+        } else {
+            sa.original_height
+        }),
+    );
+    if original.0 <= 0.0 || original.1 <= 0.0 {
+        return;
+    }
+    let (sx, sy) = (current.0 / original.0, current.1 / original.1);
+    let (tan_x, tan_y) = (x.to_radians().tan(), y.to_radians().tan());
+    // 원래 좌표 → 기울인 좌표: x' = sx·x − tanX·sy·y, y' = −tanY·sx·x + sy·y
+    let (b, c) = (-tan_x * sy, -tan_y * sx);
+    let corners = [(0.0, 0.0), (original.0, 0.0), (0.0, original.1), original]
+        .map(|(px, py)| (sx * px + b * py, c * px + sy * py));
+    let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (width, height) = ((max_x - min_x).round(), (max_y - min_y).round());
+    let sa = shape.shape_attr_mut();
+    sa.render_sx = sx;
+    sa.render_b = b;
+    sa.render_c = c;
+    sa.render_sy = sy;
+    sa.render_tx = -min_x;
+    sa.render_ty = -min_y;
+    sa.offset_x = (-min_x).round() as i32;
+    sa.offset_y = (-min_y).round() as i32;
+    sa.rotation_center = crate::model::Point {
+        x: (width / 2.0) as i32,
+        y: (height / 2.0) as i32,
+    };
+    sa.raw_rendering = crate::serializer::control::serialize_affine_rendering(sa);
+    let common = shape.common_mut();
+    common.width = width as u32;
+    common.height = height as u32;
+}
+
+pub(crate) fn reflow_shape_caption_if_width_changed(
+    shape: &mut ShapeObject,
+    before: Option<u32>,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    dpi: f64,
+    is_hwp3_variant: bool,
+) {
+    let after = shape_caption_text_width(shape);
+    if let (Some(width), Some(caption)) = (
+        after.filter(|_| after != before),
+        DocumentCore::shape_caption_mut(shape).as_mut(),
+    ) {
+        super::super::text_editing::reflow_caption_to_width(
+            caption,
+            width,
+            styles,
+            dpi,
+            is_hwp3_variant,
+        );
     }
 }
 

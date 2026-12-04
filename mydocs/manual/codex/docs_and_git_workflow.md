@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/manual/codex/docs_and_git_workflow.md
-last_verified: 2026-10-23
+last_verified: 2026-11-07
 ---
 
 # Documentation And Git Workflow
@@ -183,25 +183,24 @@ python3 scripts/check_document_metadata.py
 
 이슈 기반 작업의 기본 순서:
 
-1. GitHub Issue 확인 또는 생성 (**신규 등록 전 동일 증상 선행 검색** — 아래). 기존 이슈는
-   [해결 PR의 선행 분석](#기존-이슈와-해결-pr의-선행-분석)으로 원인·수정·검증 근거도 확인한다.
-2. 열린 PR 확인
-3. 이슈 assignee 지정 — **이 단계가 곧 세션 간 잠금이다.** GitHub 에 별도 잠금
-   기제가 없어, assignee 가 비어 있으면 병렬로 도는 다른 세션이 같은 이슈를
-   합리적으로 "열린 작업"으로 보고 동시에 집는다(실제 재발 사고 기록:
-   [병렬 세션 규약](../../tech/autonomous_maintenance/parallel_session_protocol.md)
-   §4-2). 조사를 시작하기 **전에** 확인·할당한다:
+1. GitHub 이슈 확인 또는 생성 (**신규 등록 전 동일 증상 검색**).
+2. **이슈 개선 착수를 결정하면 원인 조사와 구현 전에 assignee를 지정한다.** 읽기 전용
+   상태 확인이나 일괄 분류에서 개선으로 전환할 때도 즉시 지정한다. 브랜치를 이미 만들었거나
+   여러 이슈를 한 PR에서 해결하는 경우에도 실제로 개선하는 이슈마다 적용한다.
+   [병렬 세션 규약 §5-1](../../tech/autonomous_maintenance/parallel_session_protocol.md)에
+   따라 현재 담당자와 착수 코멘트를 확인한다. 선점되지 않은 이슈는 작업 계정(`@me`) 또는
+   작업지시자가 지정한 계정을 추가한 뒤 GitHub에서 실제 반영을 확인한다.
    ```bash
    gh issue view <n> --repo edwardkim/rhwp --json assignees -q '.assignees[].login'
-   gh issue edit <n> --repo edwardkim/rhwp --add-assignee @me   # 권한 있는 계정만 성공
+   gh issue edit <n> --repo edwardkim/rhwp --add-assignee @me
+   gh issue view <n> --repo edwardkim/rhwp --json assignees -q '.assignees[].login'
    ```
-   `gh issue edit --add-assignee` 가 403 등으로 실패하면(외부 기여자는 보통
-   실패한다) 코멘트가 대체 잠금이다:
+   지정 권한이 없는 경우에는 병렬 세션 규약에 따라 승인된 착수 코멘트로 담당을 표시한다.
    ```bash
    gh issue comment <n> --repo edwardkim/rhwp --body "착수합니다 — <범위>"
    ```
-   canonical 은 [병렬 세션 규약](../../tech/autonomous_maintenance/parallel_session_protocol.md)
-   §5-1 — 이 단계는 그 규약의 요약이지 대체가 아니다.
+3. 열린 PR 확인. 기존 이슈는 [해결 PR의 선행 분석](#기존-이슈와-해결-pr의-선행-분석)에 따라
+   원인·수정·검증 근거를 확인한다.
 4. 작업 브랜치 생성 또는 전환
 5. 역할별 절차에 따라 오늘할일 또는 PR review 문서 갱신
 6. 계획서 작성
@@ -373,7 +372,9 @@ CI 실패·오류가 남은 기존 PR을 두고 신규 PR을 생성하지 않는
    check와 CI 결과를 확인한다. 실패가 있으면 실제 job·step·로그에서 원인을 확인한다.
 3. **이미 개인 또는 팀 리뷰어가 지정된 PR은 자동 우선 처리 대상에서 제외한다.** 해당 PR에
    lint를 포함한 CI 실패·오류 또는 충돌이 있더라도 임의로 rebase·보정 커밋·push하지 않으며, 그 PR만을 이유로
-   신규 PR 생성을 막지 않는다. 리뷰 제출 후 `requested_reviewers`가 비는 경우도 있으므로
+   신규 PR 생성을 막지 않는다. **이미 작업 중인 대상으로 보아 아래 병합 시뮬레이션에서도
+   제외**하며, 제외한 PR과 리뷰어 지정 근거를 기록한다.
+   리뷰 제출 후 `requested_reviewers`가 비는 경우도 있으므로
    기존 리뷰 기록과 지정 이력을 함께 확인하고, 예외를 만들려고 리뷰어를 추가·제거하지 않는다.
    작성자의 self-review는 리뷰어 지정으로 세지 않는다.
 4. 메인터너가 머지를 보류하고 보정을 요청했다면
@@ -426,6 +427,33 @@ CI 실패·오류와 충돌이 함께 있으면 해당 PR 안에서 **rebase·�
 이 규칙은 작업 우선순위이며 push·PR 생성·merge의 승인을 새로 부여하지 않는다. 이미 승인된
 범위는 반복 확인하지 않고, 승인되지 않은 원격 작업은 작업지시자 승인을 받은 뒤 진행한다.
 기존 PR의 실제 merge에도 별도의 merge 승인과 해당 절차를 적용한다.
+
+### 4. 제출 후보와 본인 열린 PR의 병합 시뮬레이션
+
+**새 PR 생성 직전에 제출 후보와 리뷰어가 지정되지 않은 본인 계정의 기존 열린 PR을 병합
+시뮬레이션하여 충돌이 없는지 먼저 확인한다.** 각 PR이 개별적으로 `upstream/devel`에 병합 가능하거나 CI가
+통과했다는 사실만으로 PR 사이의 충돌이 없다고 판정하지 않는다.
+
+1. 위 조회를 다시 수행해 현재 열린 PR 전체의 리뷰어 지정 여부를 먼저 구분한다. **리뷰어가
+   지정된 PR은 이미 작업 중이므로 시뮬레이션 대상에서 제외**한다. 리뷰어 미지정 PR은 Draft도
+   포함한다. 기존 PR을 갱신하는 작업이면 그 PR 자체를 자기 자신과 비교하지 않고 나머지
+   검사 대상 PR과 비교한다. 대상이 0건이면 조회 시각·전체 건수·제외 PR과 근거·대상 0건을
+   기록한다. 조회 실패나 목록 누락은 0건으로 처리하지 않는다.
+2. 최신 `upstream/devel`, 제출 후보 및 검사 대상 PR별 최신 head SHA를 fetch해 고정한다. base가
+   다르거나 의존 PR이 있으면 실제 제출 대상과 의존 관계도 기록하고 해당 병합 경로를 확인한다.
+   원격 branch 이름만 기록하거나 과거 조회의 head를 재사용하지 않는다.
+3. 후보와 최신 base의 병합 가능 여부를 확인한 뒤, **각 검사 대상 PR head와 제출 후보를 개별적으로
+   시뮬레이션**한다. 함께 통합할 PR은 예정 순서의 누적 병합도 확인한다. `git merge-tree
+   --write-tree` 또는 작업 전용 임시 worktree를 사용하며 현재 작업 트리와 원 PR branch를
+   실제로 merge·reset·push하지 않는다. 실행 절차는
+   [로컬 병합 시뮬레이션](../pr_review/local_validation.md#42-merge-simulation)을 따른다.
+4. PR별 base/head·후보 SHA, 실행 명령·종료 코드, 충돌 파일과 실제 로그 경로를 기존 검토
+   기록에 남긴다. 충돌·실행 실패·미확인이 하나라도 있으면 새 PR 생성을 보류한다. 충돌은
+   양쪽 기능을 보존하도록 승인된 범위에서 보정·커밋하고, 영향 검증과 시뮬레이션을 다시
+   완료한 뒤 제출한다. 제외한 리뷰어 지정 PR에 이 검사를 이유로 보정·push하지 않는다.
+5. PR 생성 직전에 목록·리뷰어 지정 상태·SHA가 그대로인지 재확인한다. base·후보·검사 대상
+   PR head 또는 대상 목록이 바뀌면 대상을 다시 분류하고 영향을 받는 시뮬레이션을 수행한다. 시뮬레이션 통과는 실제 기능
+   검증이나 required CI를 대체하지 않으며 원격 변경 권한을 추가하지 않는다.
 
 ## Internal Task PR Approval
 

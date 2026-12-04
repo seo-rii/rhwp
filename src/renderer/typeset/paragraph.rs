@@ -49,6 +49,23 @@ use crate::renderer::style_resolver::ResolvedStyleSet;
 use metrics::FormattedParagraph;
 use stored_lines::{next_boundary_reverts_spacing_trim, spacing_trim_restorable};
 
+/// 단에 실제로 수용한 본문 줄을 각주 등록과 그리기가 같은 문자 컷으로 소비한다.
+fn record_note_body_rows<S: crate::storage::Storage>(
+    st: &mut TypesetState,
+    para_idx: usize,
+    fmt: &FormattedParagraph,
+    storage: &S,
+) -> Result<(), S::Error> {
+    if let Some(composed) = fmt
+        .computed_paragraph
+        .as_ref()
+        .filter(|rows| !rows.footnote_positions.is_empty())
+    {
+        st.record_computed_paragraph(para_idx, composed, storage)?;
+    }
+    Ok(())
+}
+
 /// 다단 fit은 단별 저장 줄 축에서 후행 간격을 별도로 계상한다.
 /// 전역 본문 축이 없다는 이유만으로 그 간격을 다시 더하면 단이 조기에 닫힌다.
 /// 실제 dirty 사다리·빈 float lane·후속 스냅 철회는 여전히 복원 불가로 소비한다.
@@ -153,7 +170,7 @@ pub(super) fn place_split_paragraph(
     current_page_vpos_base: Option<i32>,
     is_tac_picture_stack: bool,
     require_full_advance: bool,
-    dpi: f64,
+    engine: &super::TypesetEngine,
 ) {
     match place_split_paragraph_with_storage(
         st,
@@ -170,7 +187,8 @@ pub(super) fn place_split_paragraph(
         current_page_vpos_base,
         is_tac_picture_stack,
         require_full_advance,
-        dpi,
+        st.inline_flow_column().width,
+        engine,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -185,7 +203,7 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
     fmt: &FormattedParagraph,
     paragraphs: &[Paragraph],
     styles: &ResolvedStyleSet,
-    line_count: usize,
+    entry_line_count: usize,
     base_available: f64,
     safety: SplitSafety,
     forced_page_break_line: Option<usize>,
@@ -195,13 +213,35 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
     current_page_vpos_base: Option<i32>,
     is_tac_picture_stack: bool,
     require_full_advance: bool,
-    dpi: f64,
+    mut formatted_width: f64,
+    engine: &super::TypesetEngine,
     storage: &S,
 ) -> Result<(), S::Error> {
+    let dpi = engine.dpi;
+    let mut destination_format = None;
+    // 목적지 단의 가용 폭으로 다시 조판하면 그 단에서 소비할 줄 수가 달라진다.
+    let mut line_count = entry_line_count;
     // 줄 단위 분할 루프
     let mut cursor_line = st.take_prefilled_line_prefix(para_idx);
     let mut on_entry_page = true;
     let _: () = while cursor_line < line_count {
+        let width = st.inline_flow_column().width;
+        if cursor_line == 0 && width != formatted_width {
+            destination_format =
+                columns::refold_unplaced_note_host(para, engine, styles, width, storage)?;
+            let destination = destination_format.as_ref();
+            line_count = destination.map_or(entry_line_count, FormattedParagraph::line_count);
+            flow::collect_own_line_notes(
+                st,
+                engine,
+                para_idx,
+                para,
+                destination.unwrap_or(fmt),
+                styles,
+            );
+            formatted_width = width;
+        }
+        let fmt = destination_format.as_ref().unwrap_or(fmt);
         let confirmed = spacing::confirmed_format(st, para_idx, fmt, paragraphs);
         let fmt = confirmed.as_ref().unwrap_or(fmt);
         let reserve = if on_entry_page {
@@ -229,7 +269,9 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
                     .max(0.0)
             }
         } else {
-            (base_available - reserve).max(0.0)
+            // 앞 쪽에서 넘어온 각주(쪽 전환 때 이 쪽 각주 영역에 먼저 놓인다)는
+            // 이어받은 본문 줄보다 먼저 쪽 아래를 차지한다.
+            (base_available - reserve - st.current_footnote_height).max(0.0)
         };
 
         let sp_b = if cursor_line == 0 {
@@ -374,10 +416,6 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
             let mut best: Option<(f64, split::SplitBoundary, bool)> = None;
             for level in 0..=note_levels.len() {
                 let previous = level.checked_sub(1).map(|index| note_levels[index]);
-                if previous.is_some_and(|previous| previous.blocks_later_lines) {
-                    // 앞부분만 들어간 각주가 쪽 나머지를 차지한다.
-                    break;
-                }
                 let cap = note_levels.get(level).map(|next| next.line + 1);
                 let level_avail =
                     (avail_for_lines - previous.map_or(0.0, |previous| previous.cost)).max(0.0);
@@ -412,6 +450,19 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
             end_line,
             cumulative,
         } = boundary;
+        // 본문 항목이 아직 없는 쪽을 앞 쪽에서 이어받은 각주가 채웠고, 그 각주만 없으면
+        // 이 조각이 들어갈 자리라면 본문은 다음 쪽에서 시작한다(한/글 2020 Print #9014 2쪽).
+        // 쪽마다 이어받은 각주 줄이 한 줄 이상 소비되므로 이월은 끝난다.
+        let carried_notes_hold_body = st.current_items.is_empty()
+            && st.current_footnote_height > 0.0
+            && cumulative
+                <= (st.base_available_height()
+                    - reserve
+                    - st.current_height
+                    - st.current_zone_y_offset
+                    - st.current_bottom_fixed_exclusion
+                    - sp_b)
+                    + 0.5;
 
         let Some(fragment) = placement::plan_fragment(
             fmt,
@@ -427,12 +478,24 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
             used_saved_tail_vpos_fit,
             require_full_advance,
             &st.current_items,
+            carried_notes_hold_body,
         ) else {
             st.advance_column_or_new_page_with_storage(storage)?;
             if cursor_line == 0
-                && try_absorb_empty_page_start_with_storage(st, para_idx, para, storage)?
+                && try_absorb_empty_page_start_with_storage(
+                    st, para_idx, para, paragraphs, storage,
+                )?
             {
                 return Ok(());
+            }
+            if cursor_line == 0 {
+                // 첫 줄을 새 쪽으로 넘겼으면 그 쪽의 자기 개체 밴드로 시작을 다시 짚는다.
+                st.register_own_page_anchored_topbottom_bands(para_idx, para);
+                st.apply_visible_float_exclusions_absorbing(
+                    fit::exclusion_probe_height(fmt),
+                    page_band_absorbed_spacing_before(st, para, fmt),
+                    Some(para_idx),
+                );
             }
             on_entry_page = false;
             continue;
@@ -476,6 +539,7 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
         let fragment_slack = fragment
             .content_height
             .map_or(0.0, |content| (fragment.height - content).max(0.0));
+        record_note_body_rows(st, para_idx, fmt, storage)?;
         st.commit_split_paragraph_fragment_with_storage(fragment, storage)?;
         st.register_own_line_notes_with_storage(
             para_idx,
@@ -557,6 +621,7 @@ pub(super) fn plan_stored_float_text_prefix(
         false,
         false,
         &[],
+        false,
     )
 }
 
@@ -609,6 +674,13 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
     let fmt = confirmed.as_ref().unwrap_or(fmt);
     let defer_preceding_float =
         placement::defer_preceding_float(&st.current_items, paragraphs, para_idx, para);
+    // [#8859] 표 위 틈을 채운 본문 뒤의 흐름은 표 아래에서 이어진다. 조판은 이 표를 host 줄
+    // 바로 뒤에 예약했으므로(양수 오프셋 미가산), 실제 표 아래끝은 그 예약 끝보다
+    // `오프셋 − host 줄 전진` 만큼 아래다. 틈의 본문이 그보다 짧으면 표 아래끝이 하한이다.
+    let deferred_float_floor = defer_preceding_float
+        .then(|| placement::deferred_float_flow_floor(&st.current_items, paragraphs, para, dpi))
+        .flatten()
+        .map(|extra| st.current_height + extra);
     let split_float_spacing_before = match st.current_items.last() {
         _ if confirmed.is_some() => None,
         Some(PageItem::PartialTable {
@@ -631,6 +703,7 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
     )?;
     let after_overheight_whole_float =
         st.starts_after_overheight_whole_float(paragraphs, para_idx, dpi);
+    record_note_body_rows(st, para_idx, fmt, storage)?;
     st.insert_fitted_paragraph_with_storage(para_idx, defer_preceding_float, storage)?;
     let stored_successor_flow =
         content::stored_successor_flow(st, para, fmt, paragraphs, styles, para_idx, dpi);
@@ -736,6 +809,27 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
             fmt.line_tail_spacing(fmt.line_count()),
             storage,
         )?;
+        // 단일 텍스트 영역을 닫는 재조판 줄은 같은 확정 구성을 다음 배치에 전달한다.
+        // 일반 본문의 재조판 선택을 바꾸지 않고, 실제 영역 전환에서만 꼬리 간격을 인증한다.
+        let next_index = para_idx + 1;
+        if st.col_count == 1
+            && paragraphs.get(next_index).is_some_and(|next| {
+                next.column_type == crate::model::paragraph::ColumnBreakType::MultiColumn
+                    || next.controls.iter().any(|control| {
+                        matches!(control, crate::model::control::Control::ColumnDef(_))
+                    })
+            })
+            && crate::renderer::plain_text_column_zone(
+                paragraphs,
+                next_index,
+                crate::renderer::declared_column_type_at(paragraphs, para_idx),
+                styles,
+            )
+        {
+            if let Some(composed) = fmt.computed_paragraph.as_ref() {
+                st.record_computed_paragraph(para_idx, composed, storage)?;
+            }
+        }
     }
     st.apply_full_paragraph_flow(
         advance,
@@ -788,6 +882,9 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
         let compacted_lines_height = fmt.line_advances_sum(0..fmt.line_heights.len());
         st.record_compacted_stored_rows(stored_lines_height - compacted_lines_height);
     };
+    if let Some(floor) = deferred_float_floor.filter(|floor| *floor > st.current_height) {
+        st.align_flow_to(floor);
+    }
     Ok(())
 }
 
@@ -960,7 +1057,7 @@ pub(super) fn place_after_failed_fit(
         super::notes::footnotes::boundary::NativeHwp5FootnoteBodyBoundary,
     >,
     current_page_vpos_base: Option<i32>,
-    dpi: f64,
+    engine: &super::TypesetEngine,
 ) {
     match place_after_failed_fit_with_storage(
         st,
@@ -980,7 +1077,7 @@ pub(super) fn place_after_failed_fit(
         forced_page_break_line,
         native_hwp5_existing_footnote_boundary,
         current_page_vpos_base,
-        dpi,
+        engine,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -1008,9 +1105,11 @@ pub(super) fn place_after_failed_fit_with_storage<S: crate::storage::Storage>(
         super::notes::footnotes::boundary::NativeHwp5FootnoteBodyBoundary,
     >,
     current_page_vpos_base: Option<i32>,
-    dpi: f64,
+    engine: &super::TypesetEngine,
     storage: &S,
 ) -> Result<(), S::Error> {
+    let dpi = engine.dpi;
+    let formatted_width = st.inline_flow_column().width;
     let original_fmt = fmt;
     let confirmed = spacing::confirmed_format(st, para_idx, fmt, paragraphs);
     let fmt = confirmed.as_ref().unwrap_or(fmt);
@@ -1098,9 +1197,18 @@ pub(super) fn place_after_failed_fit_with_storage<S: crate::storage::Storage>(
         } else {
             st.advance_column_or_new_page_with_storage(storage)?;
         }
-        if try_absorb_empty_page_start_with_storage(st, para_idx, para, storage)? {
+        if try_absorb_empty_page_start_with_storage(st, para_idx, para, paragraphs, storage)? {
             return Ok(());
         }
+        // 새 쪽에서도 자기 쪽·종이 기준 자리차지 개체의 밴드가 첫 줄을 민다. 넘기기 전 판정은
+        // 떠나는 쪽 흐름 위치로 했으므로 새 쪽 시작에서 다시 짚는다(6500000-201700118 부록
+        // 271쪽: 앵커 빈 문단 저장 vpos 57964 = 그림 밴드 아래끝).
+        st.register_own_page_anchored_topbottom_bands(para_idx, para);
+        st.apply_visible_float_exclusions_absorbing(
+            fit::exclusion_probe_height(fmt),
+            page_band_absorbed_spacing_before(st, para, fmt),
+            Some(para_idx),
+        );
         safety.entry = safety.continuation;
     }
 
@@ -1119,11 +1227,28 @@ pub(super) fn place_after_failed_fit_with_storage<S: crate::storage::Storage>(
         current_page_vpos_base,
         is_tac_picture_stack,
         require_full_advance,
-        dpi,
+        formatted_width,
+        engine,
         storage,
     )?;
 
     Ok(())
+}
+
+/// 띠 아래로 보낸 첫 줄이 띠 안에서 흡수하는 앞 간격. fit 예산과 쪽 넘김 뒤 재판정이
+/// 같은 조건을 쓴다.
+fn page_band_absorbed_spacing_before(
+    st: &TypesetState,
+    para: &Paragraph,
+    fmt: &FormattedParagraph,
+) -> f64 {
+    if st.profile.hwp5_stored_pagination_layout()
+        || crate::renderer::para_has_no_stored_line_segs(para)
+    {
+        fmt.spacing_before.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// 문단 진입 조정과 1회성 fit 예산 소비 결과. 실제 분할 경계는 이후에 계산한다.
@@ -1220,6 +1345,20 @@ pub(super) fn prepare_fit_budget_with_storage<S: crate::storage::Storage>(
         st.current_height,
         dpi,
         || st.available_height(),
+        |control| {
+            st.col_count == 1
+                && st
+                    .restricted_object_host_top(para_idx, para, st.current_height, dpi)
+                    .and_then(|host_top| {
+                        crate::renderer::float_placement::overflow_para_object_next_page_placement(
+                            control,
+                            host_top,
+                            st.available_height(),
+                            dpi,
+                        )
+                    })
+                    .is_some()
+        },
     ) {
         st.advance_column_or_new_page_with_storage(storage)?;
     }
@@ -1243,13 +1382,8 @@ pub(super) fn prepare_fit_budget_with_storage<S: crate::storage::Storage>(
     // [#7687] 띠 아래로 보낸 첫 줄은 앞 간격을 띠 안에서 흡수한다 — 저장 사다리가 있는 HWP5
     // (#6761 90/90)와 저장 줄이 없어 재조판하는 문단(합성 H6 정본). 저장 줄이 있는 HWPX 는
     // 생성기별로 갈려 종전(미흡수)을 유지한다. 배치 `band_absorbed_spacing_before` 와 같은 조건.
-    let absorbed_spacing_before = if st.profile.hwp5_stored_pagination_layout()
-        || crate::renderer::para_has_no_stored_line_segs(para)
-    {
-        fmt.spacing_before.max(0.0)
-    } else {
-        0.0
-    };
+    let absorbed_spacing_before = page_band_absorbed_spacing_before(st, para, fmt);
+    st.register_own_page_anchored_topbottom_bands(para_idx, para);
     st.apply_visible_float_exclusions_absorbing(
         exclusion_probe_height,
         absorbed_spacing_before,
@@ -1317,6 +1451,17 @@ pub(super) fn try_absorb_rowbreak_guide_with_storage<S: crate::storage::Storage>
     dpi: f64,
     storage: &S,
 ) -> Result<bool, S::Error> {
+    // 본문 시작을 공유하는 저장 축만 빈 줄의 원점과 비교한다. 재조판·다른
+    // zone/부분 단의 커서를 원본 쪽 좌표와 직접 비교하지 않는다.
+    let stored_frame_base = ((st.profile.hwp5_stored_pagination_layout()
+        || st.profile.hwpx_stored_layout())
+        && !st.profile.session_edited()
+        && st.vpos_page_base_stored
+        && !st.vpos_ladder_dirty
+        && st.current_start_height == 0.0
+        && st.current_zone_y_offset == 0.0)
+        .then_some(st.vpos_page_base)
+        .flatten();
     if empty::hide_rowbreak_guide(
         prev_is_partial_table,
         para,
@@ -1324,6 +1469,7 @@ pub(super) fn try_absorb_rowbreak_guide_with_storage<S: crate::storage::Storage>
         para_idx,
         st.current_height,
         dpi,
+        stored_frame_base,
     ) {
         st.hide_empty_paragraph_with_storage(para_idx, storage)?;
         return Ok(true);
@@ -1346,6 +1492,7 @@ pub(super) fn try_absorb_empty_paragraph(
     st: &mut TypesetState,
     para_idx: usize,
     para: &Paragraph,
+    paragraphs: &[Paragraph],
     fmt: &FormattedParagraph,
     is_last_in_section: bool,
     available: f64,
@@ -1355,6 +1502,7 @@ pub(super) fn try_absorb_empty_paragraph(
         st,
         para_idx,
         para,
+        paragraphs,
         fmt,
         is_last_in_section,
         available,
@@ -1370,6 +1518,7 @@ pub(super) fn try_absorb_empty_paragraph_with_storage<S: crate::storage::Storage
     st: &mut TypesetState,
     para_idx: usize,
     para: &Paragraph,
+    paragraphs: &[Paragraph],
     fmt: &FormattedParagraph,
     is_last_in_section: bool,
     available: f64,
@@ -1381,7 +1530,7 @@ pub(super) fn try_absorb_empty_paragraph_with_storage<S: crate::storage::Storage
     // Paginator (engine.rs:85-106) 와 동일 시멘틱.
     // (kps-ai p67~70 case: PartialTable 후속 빈 paragraphs 가 다수 발생, 한컴은 표시 안 함.)
     if st.hide_empty_line {
-        if try_absorb_empty_page_start_with_storage(st, para_idx, para, storage)? {
+        if try_absorb_empty_page_start_with_storage(st, para_idx, para, paragraphs, storage)? {
             return Ok(true);
         }
         if empty::hide_overflowing_empty(
@@ -1424,17 +1573,30 @@ fn try_absorb_empty_page_start_with_storage<S: crate::storage::Storage>(
     st: &mut TypesetState,
     para_idx: usize,
     para: &Paragraph,
+    paragraphs: &[Paragraph],
     storage: &S,
 ) -> Result<bool, S::Error> {
     if !st.hide_empty_line {
         return Ok(false);
     }
     st.begin_empty_paragraph_page();
+    // [#8997] 앞 쪽에서 넘어온 저장 상자(표·그림)가 이 쪽 맨 위를 차지하면 뒤 빈 문단은 쪽
+    // 첫 줄이 아니다. 한/글은 그 빈 줄을 감추지 않고 상자 아래에 둔다(1543000-202100035
+    // s2 pi896: 표 바깥 상자 아래끝 22586HU 에서 줄 하나 뒤 pi897 저장 vpos 24616).
     if st.hidden_empty_lines < 2
+        && st.page_start_stored_frames.is_empty()
         && crate::renderer::pagination::page_starts_with_hidden_empty_lines(
             para,
             &st.current_items,
             &st.hidden_empty_paras,
+            !st.profile.session_edited()
+                && (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+                && crate::renderer::pagination::has_two_suppressed_before(
+                    paragraphs,
+                    para_idx,
+                    crate::renderer::px_to_hwpunit(st.layout.body_area.height, st.layout.dpi),
+                ),
+            st.stored_ladder_keeps_empty_line,
         )
     {
         st.commit_counted_hidden_paragraph_with_storage(para_idx, storage)?;

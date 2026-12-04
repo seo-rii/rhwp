@@ -5,29 +5,54 @@ use std::ffi::{c_char, c_void, CString};
 use rhwp_core::native_host::NativeHostError;
 use serde_json::{json, Value};
 
-#[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-skia-gl",
+    any(target_os = "linux", target_os = "android")
+))]
 use rhwp_core::native_host::gpu_gl::{NativeGlError, NativeGlFailureKind};
-#[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-skia-gl",
+    any(target_os = "linux", target_os = "android")
+))]
 type CallError = NativeGlError;
-#[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+#[cfg(not(all(
+    feature = "native-skia-gl",
+    any(target_os = "linux", target_os = "android")
+)))]
 type CallError = NativeHostError;
 
 pub type NativeGlGetProcAddress = unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_void;
 pub type NativeGlIsCurrent = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 
 pub(crate) fn capabilities() -> Value {
-    let available = cfg!(all(feature = "native-skia-gl", target_os = "linux"));
-    #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+    let available = cfg!(all(
+        feature = "native-skia-gl",
+        any(target_os = "linux", target_os = "android")
+    ));
+    #[cfg(all(
+        feature = "native-skia-gl",
+        any(target_os = "linux", target_os = "android")
+    ))]
     let limits = json!(rhwp_core::native_host::gpu_gl::NativeGlPresenterConfig::default());
-    #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-skia-gl",
+        any(target_os = "linux", target_os = "android")
+    ))]
     let credits = json!(rhwp_core::native_host::gpu_gl::context_credits());
-    #[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "native-skia-gl",
+        any(target_os = "linux", target_os = "android")
+    )))]
     let limits = Value::Null;
-    #[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "native-skia-gl",
+        any(target_os = "linux", target_os = "android")
+    )))]
     let credits = Value::Null;
     json!({
         "abiVersion":1,"available":available,"hostFboRendering":available,
         "externalTextureExport":false,"crossThreadHandles":false,"tileCache":available,"clearCaches":available,
+        "cacheTrim":available,
         "maxPresentersPerThread":4,"limits":limits,"typedFailures":available,
         "recreate":available,"retire":available,"contextCredits":credits,
     })
@@ -37,20 +62,29 @@ fn response(f: impl FnOnce() -> Result<Value, CallError>) -> *mut c_char {
     let value = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => {
-            #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+            #[cfg(all(
+                feature = "native-skia-gl",
+                any(target_os = "linux", target_os = "android")
+            ))]
             {
                 let info = error.info();
                 json!({"ok":false,"code":info.code,"error":info.message,
                 "failureKind":info.kind,"domain":info.domain,"deviceFailure":info.device_failure,
                 "requiresRecreate":info.requires_recreate,"retryable":info.retryable})
             }
-            #[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+            #[cfg(not(all(
+                feature = "native-skia-gl",
+                any(target_os = "linux", target_os = "android")
+            )))]
             {
                 json!({"ok":false,"code":error.code(),"error":error.to_string()})
             }
         }
         Err(_) => {
-            #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+            #[cfg(all(
+                feature = "native-skia-gl",
+                any(target_os = "linux", target_os = "android")
+            ))]
             enabled::abandon_all();
             json!({"ok":false,"code":"panic","error":"GL presenter panicked; owner handles abandoned"})
         }
@@ -60,9 +94,14 @@ fn response(f: impl FnOnce() -> Result<Value, CallError>) -> *mut c_char {
         .into_raw()
 }
 
-#[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+#[cfg(not(all(
+    feature = "native-skia-gl",
+    any(target_os = "linux", target_os = "android")
+)))]
 fn disabled() -> Result<Value, CallError> {
-    Ok(json!({"ok":false,"code":"featureDisabled","error":"native-skia-gl on Linux is required"}))
+    Ok(
+        json!({"ok":false,"code":"featureDisabled","error":"native-skia-gl on Linux or Android is required"}),
+    )
 }
 
 /// Create a presenter while its host context is current on this OS thread.
@@ -84,7 +123,10 @@ pub unsafe extern "C" fn rhwp_gl_presenter_create(
     config_len: usize,
 ) -> *mut c_char {
     response(|| {
-        #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-skia-gl",
+            any(target_os = "linux", target_os = "android")
+        ))]
         {
             unsafe {
                 enabled::create(
@@ -98,7 +140,10 @@ pub unsafe extern "C" fn rhwp_gl_presenter_create(
                 )
             }
         }
-        #[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "native-skia-gl",
+            any(target_os = "linux", target_os = "android")
+        )))]
         {
             let _ = (
                 context_id,
@@ -129,11 +174,17 @@ pub unsafe extern "C" fn rhwp_gl_presenter_request(
     request_len: usize,
 ) -> *mut c_char {
     response(|| {
-        #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-skia-gl",
+            any(target_os = "linux", target_os = "android")
+        ))]
         {
             unsafe { enabled::request(presenter, request, request_len) }
         }
-        #[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "native-skia-gl",
+            any(target_os = "linux", target_os = "android")
+        )))]
         {
             let _ = (presenter, request, request_len);
             disabled()
@@ -160,7 +211,10 @@ pub unsafe extern "C" fn rhwp_gl_presenter_recreate(
     config_len: usize,
 ) -> *mut c_char {
     response(|| {
-        #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+        #[cfg(all(
+            feature = "native-skia-gl",
+            any(target_os = "linux", target_os = "android")
+        ))]
         {
             unsafe {
                 enabled::recreate(
@@ -175,7 +229,10 @@ pub unsafe extern "C" fn rhwp_gl_presenter_recreate(
                 )
             }
         }
-        #[cfg(not(all(feature = "native-skia-gl", target_os = "linux")))]
+        #[cfg(not(all(
+            feature = "native-skia-gl",
+            any(target_os = "linux", target_os = "android")
+        )))]
         {
             let _ = (
                 presenter,
@@ -192,7 +249,10 @@ pub unsafe extern "C" fn rhwp_gl_presenter_recreate(
     })
 }
 
-#[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-skia-gl",
+    any(target_os = "linux", target_os = "android")
+))]
 mod enabled {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -292,9 +352,13 @@ mod enabled {
                 "matching host GL context is not current",
             ));
         }
-        let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| NativeHostError::LimitExceeded("GL handle space exhausted".into()))?;
+        let id = rhwp_codec_resource::atomic::try_update_u64(
+            &NEXT_ID,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |id| id.checked_add(1),
+        )
+        .map_err(|_| NativeHostError::LimitExceeded("GL handle space exhausted".into()))?;
         let presenter = unsafe {
             NativeGlPresenter::new(context_id, device_generation, config, |name| {
                 loader(user_data, name.as_ptr())
@@ -338,6 +402,12 @@ mod enabled {
             context_id: u64,
             device_generation: u64,
         },
+        TrimCache {
+            context_id: u64,
+            device_generation: u64,
+            #[serde(default)]
+            target_bytes: usize,
+        },
         Retire {
             context_id: u64,
             device_generation: u64,
@@ -379,6 +449,21 @@ mod enabled {
                         )?
                     };
                     Ok(json!({"ok":true,"frame":frame,"info":owner.presenter.info()?}))
+                }
+                Request::TrimCache {
+                    context_id,
+                    device_generation,
+                    target_bytes,
+                } => {
+                    owner
+                        .presenter
+                        .check_context(context_id, device_generation)?;
+                    owner.current()?;
+                    unsafe {
+                        owner
+                            .presenter
+                            .trim_cache(context_id, device_generation, target_bytes)
+                    }
                 }
                 Request::ClearCaches {
                     context_id,

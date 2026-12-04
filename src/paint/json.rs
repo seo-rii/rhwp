@@ -672,7 +672,7 @@ impl PaintOp {
                 let _ = write!(buf, ",\"borderWidth\":{:.3}", background.border_width);
                 if let Some(gradient) = &background.gradient {
                     buf.push_str(",\"gradient\":");
-                    write_gradient(buf, gradient);
+                    write_gradient(buf, gradient, *bbox);
                 }
                 if let Some(image) = &background.image {
                     let preserve_color_watermark = image.is_real_picture_watermark_tone_preset();
@@ -759,7 +759,7 @@ impl PaintOp {
                 buf.push_str(",\"style\":");
                 write_text_style(buf, &run.style);
                 buf.push_str(",\"paintStyle\":");
-                write_text_style(buf, &run.style);
+                write_text_paint_style(buf, &run.style);
                 write_text_legacy_visuals(buf, run, leaf_visuals);
                 if leaf_visuals.control_marks {
                     buf.push_str(",\"controlMarks\":");
@@ -922,7 +922,7 @@ impl PaintOp {
                 buf.push_str(",\"style\":");
                 write_text_style(buf, &run.style);
                 buf.push_str(",\"paintStyle\":");
-                write_text_style(buf, &run.style);
+                write_text_paint_style(buf, &run.style);
                 buf.push_str(",\"positions\":");
                 let complete = write_bounded_text_positions(buf, &run.text, &run.style);
                 let _ = write!(buf, ",\"positionsComplete\":{complete}");
@@ -1024,6 +1024,12 @@ impl PaintOp {
                     json_escape(&color_ref_to_css(marker.color)),
                     marker.baseline,
                 );
+                if let Some(run) = marker.source_run.as_deref() {
+                    buf.push_str(",\"style\":");
+                    write_text_style(buf, &run.style);
+                    buf.push_str(",\"positions\":");
+                    write_text_positions(buf, run);
+                }
                 buf.push('}');
             }
             PaintOp::Line { bbox, line } => {
@@ -1079,7 +1085,7 @@ impl PaintOp {
                 }
                 if let Some(gradient) = &rect.gradient {
                     buf.push_str(",\"gradient\":");
-                    write_gradient(buf, gradient);
+                    write_gradient(buf, gradient, *bbox);
                 }
                 buf.push_str(",\"transform\":");
                 write_transform(buf, rect.transform);
@@ -1093,7 +1099,7 @@ impl PaintOp {
                 write_shape_style(buf, &ellipse.style);
                 if let Some(gradient) = &ellipse.gradient {
                     buf.push_str(",\"gradient\":");
-                    write_gradient(buf, gradient);
+                    write_gradient(buf, gradient, *bbox);
                 }
                 buf.push_str(",\"transform\":");
                 write_transform(buf, ellipse.transform);
@@ -1109,7 +1115,7 @@ impl PaintOp {
                 write_shape_style(buf, &path.style);
                 if let Some(gradient) = &path.gradient {
                     buf.push_str(",\"gradient\":");
-                    write_gradient(buf, gradient);
+                    write_gradient(buf, gradient, *bbox);
                 }
                 if let Some((x1, y1, x2, y2)) = path.connector_endpoints {
                     let _ = write!(
@@ -1854,6 +1860,17 @@ fn clip_kind_str(value: ClipKind) -> &'static str {
         ClipKind::TextBox => "textBox",
         ClipKind::Generic => "generic",
         ClipKind::PrintBitmapFill => "printBitmapFill",
+    }
+}
+
+// 원문 스타일은 보존하고 표시 크기만 paintStyle에 전달한다.
+fn write_text_paint_style(buf: &mut String, style: &TextStyle) {
+    if style.print_ink_font_size.is_some() {
+        let mut paint = style.clone();
+        paint.font_size = style.effective_font_size();
+        write_text_style(buf, &paint);
+    } else {
+        write_text_style(buf, style);
     }
 }
 
@@ -3045,11 +3062,7 @@ fn write_text_decoration(
             0,
         ),
         TextDecorationKind::Strikethrough => (
-            if run.style.strike_color != 0 {
-                run.style.strike_color
-            } else {
-                run.style.color
-            },
+            run.style.strike_color,
             run.style.strike_shape,
             UnderlineType::None,
             0,
@@ -3148,6 +3161,13 @@ fn write_shape_style(buf: &mut String, style: &ShapeStyle) {
         stroke_dash_json(style.stroke_dash),
         style.opacity,
     );
+    if style.stroke_color.is_some() && (style.stroke_alpha != 0 || style.opacity < 1.0) {
+        let _ = write!(
+            buf,
+            ",\"strokeOpacity\":{:.6}",
+            crate::renderer::alpha_to_opacity(style.stroke_alpha)
+        );
+    }
     if let Some(shadow) = &style.shadow {
         buf.push_str(",\"shadow\":");
         write_shadow_style(buf, shadow);
@@ -3178,7 +3198,7 @@ fn write_shadow_style(buf: &mut String, shadow: &ShadowStyle) {
     );
 }
 
-fn write_gradient(buf: &mut String, gradient: &GradientFillInfo) {
+fn write_gradient(buf: &mut String, gradient: &GradientFillInfo, bbox: BoundingBox) {
     buf.push('{');
     let _ = write!(
         buf,
@@ -3199,7 +3219,18 @@ fn write_gradient(buf: &mut String, gradient: &GradientFillInfo) {
         }
         let _ = write!(buf, "{:.3}", position);
     }
-    buf.push_str("]}");
+    buf.push(']');
+    // Native·Canvas와 같은 물리 원을 전달해 소비자가 반경을 다시 계산하지 않게 한다.
+    if gradient.gradient_type == 2 {
+        if let Some((cx, cy, radius)) = crate::renderer::gradient_geometry::radial_circle(
+            (bbox.x, bbox.y, bbox.width, bbox.height),
+            gradient.center_x,
+            gradient.center_y,
+        ) {
+            let _ = write!(buf, ",\"radialCircle\":[{cx:.6},{cy:.6},{radius:.6}]");
+        }
+    }
+    buf.push('}');
 }
 
 fn write_line_style(buf: &mut String, style: &LineStyle) {
@@ -3215,6 +3246,13 @@ fn write_line_style(buf: &mut String, style: &LineStyle) {
         style.start_arrow_size,
         style.end_arrow_size,
     );
+    if style.alpha != 0 {
+        let _ = write!(
+            buf,
+            ",\"strokeOpacity\":{:.6}",
+            crate::renderer::alpha_to_opacity(style.alpha)
+        );
+    }
     if let Some(intervals) = &style.dash_pattern {
         buf.push_str(",\"dashPattern\":[");
         for (index, value) in intervals.iter().enumerate() {

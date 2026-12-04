@@ -19,7 +19,7 @@
 mod origin;
 pub(crate) use origin::FlowOrigin;
 
-use super::layout::{para_has_overlay_shape, vpos_corrected_end_y};
+use super::layout::{control_line_seg_index, para_has_overlay_shape, vpos_corrected_end_y};
 use super::style_resolver::ResolvedStyleSet;
 use crate::model::control::Control;
 use crate::model::paragraph::{LineSeg, Paragraph};
@@ -124,8 +124,117 @@ pub(crate) fn stored_ladder_omits_spacing_after(
         && !current.cell_format_vpos_dirty
 }
 
+/// 이월 저장 상자(`stored_successor_line_origin`)의 재시작 줄을 소유하는 문단인가.
+///
+/// host 바로 다음 문단이거나, 사이 문단이 모두 개체 없는 빈 문단(앞 쪽에 남은 줄)이고
+/// 이 문단 첫 줄의 저장 vpos 가 바깥 상자 아래끝과 같다(새 쪽 사다리의 재시작).
+/// [#8997] 1490000-201400162 s2: pi105 빈 줄은 앞 쪽, pi106 vpos 9916 = 상자 높이.
+pub(crate) fn stored_frame_successor(
+    owner: usize,
+    item_para: usize,
+    paragraphs: &[Paragraph],
+    origin: f64,
+    dpi: f64,
+) -> bool {
+    if owner.checked_add(1) == Some(item_para) {
+        return true;
+    }
+    owner < item_para
+        && paragraphs.get(owner + 1..item_para).is_some_and(|between| {
+            between
+                .iter()
+                .all(|p| p.controls.is_empty() && !super::layout::para_has_non_whitespace_text(p))
+        })
+        && paragraphs
+            .get(item_para)
+            .and_then(|p| p.line_segs.first())
+            .is_some_and(|line| {
+                i64::from(line.vertical_pos) == (origin * 7200.0 / dpi).round() as i64
+            })
+}
+
 fn para_has_visible_text(para: &Paragraph) -> bool {
     para.text.chars().any(|c| c > '\u{001F}' && c != '\u{FFFC}')
+}
+
+/// 글 앞뒤 장식과 인라인 개체가 같은 문단에 있어도, 마지막 저장 줄이
+/// 인라인 개체의 상자를 소유하면 뒤 문단의 저장 사다리를 이어갈 수 있다.
+fn stored_inline_tail_closes_before_successor(
+    previous: &Paragraph,
+    current: &Paragraph,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<()> {
+    let authored = |para: &Paragraph| {
+        !para.stored_text_partition_is_dirty()
+            && !para.cell_format_vpos_dirty
+            && para.line_segs.iter().all(|line| {
+                line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0 && line.line_height > 0
+            })
+            && para
+                .source_line_seg_vertical_pos
+                .as_ref()
+                .is_none_or(|source| {
+                    source
+                        .iter()
+                        .copied()
+                        .eq(para.line_segs.iter().map(|line| line.vertical_pos))
+                })
+    };
+    if !authored(previous)
+        || !authored(current)
+        || !current.controls.is_empty()
+        || current.column_type != crate::model::paragraph::ColumnBreakType::None
+    {
+        return None;
+    }
+    let last_index = previous.line_segs.len().checked_sub(1)?;
+    let last = &previous.line_segs[last_index];
+    let first = current.line_segs.first()?;
+    let mut inline_height = None;
+    for (index, control) in previous.controls.iter().enumerate() {
+        let common = match control {
+            Control::Picture(picture) => &picture.common,
+            Control::Shape(shape) => shape.common(),
+            _ => return None,
+        };
+        if common.treat_as_char {
+            if inline_height.is_some() || control_line_seg_index(previous, index)? != last_index {
+                return None;
+            }
+            inline_height = Some(
+                i64::from(common.height)
+                    + i64::from(common.margin.top)
+                    + i64::from(common.margin.bottom),
+            );
+        } else if !matches!(
+            common.text_wrap,
+            TextWrap::InFrontOfText | TextWrap::BehindText
+        ) {
+            return None;
+        }
+    }
+    let after = styles
+        .para_styles
+        .get(previous.para_shape_id as usize)?
+        .spacing_after;
+    let before = styles
+        .para_styles
+        .get(current.para_shape_id as usize)?
+        .spacing_before;
+    let boundary_gap = i64::from(first.vertical_pos)
+        - i64::from(last.vertical_pos)
+        - i64::from(last.line_height)
+        - i64::from(last.line_spacing);
+    let within_stored_margins = [before.max(after), before + after]
+        .into_iter()
+        .any(|spacing| (boundary_gap - i64::from(super::px_to_hwpunit(spacing, dpi))).abs() <= 1);
+    (i64::from(last.line_height) == inline_height?
+        && last.line_height == last.text_height
+        && last.line_spacing >= 0
+        && boundary_gap >= 0
+        && within_stored_margins)
+        .then_some(())
 }
 
 fn para_is_treat_as_char_equation_only(para: &Paragraph) -> bool {
@@ -220,6 +329,10 @@ pub(crate) struct HeightCursor {
     /// 현재 문단의 저장 forward 원점을 거절했다. 뒤 개체의 저장 줄 단축도
     /// 이 결정을 소비하며 첫 원점의 인증만으로 같은 좌표를 되살리지 않는다.
     pub rejected_stored_forward_origin: Option<i32>,
+    /// [#8845] 저장 줄 없는 문단 뒤의 낡은 전방 저장 원점을 거절하고 기준을 옮겼다.
+    /// 그 뒤 단의 저장 사다리는 옮긴 기준으로만 읽는다 — 단 첫 표가 세운 옛 기준
+    /// (`stored_table_column_base`)으로 다시 재면 거절한 간격이 개체 줄에서 되살아난다.
+    pub rebased_after_unstored_forward: bool,
     /// HWP5 컨테이너의 변환 계보도 유효 저장 줄을 가질 수 있다. 재측정된
     /// 수식 줄의 실제 전진은 다음 저장 원점에서 낡은 높이로 되돌리지 않는다.
     pub stored_equation_reflow: bool,
@@ -282,6 +395,9 @@ pub(crate) struct HeightCursor {
     /// [#7702] 쪽/단 첫 항목인 이어지는 부분 문단의 연속 줄이 합성 줄이라 #5820 의 기준을
     /// 그 줄에서 세우지 못했다. 다음 저장 문단이 자기 실제 흐름 위치로 기준을 세운다.
     pub seed_lazy_base_from_next_stored: bool,
+    /// [#8843] 이 커서가 합성 줄 뒤 저장 앞 점프를 거절하고 옮긴 기준축 양(HU, 누적).
+    /// 저장 TAC 의 단 첫 표 축도 같은 양만큼 옮겨야 거절한 빈자리를 되살리지 않는다.
+    pub synthetic_forward_rejected_hu: i32,
 }
 
 #[path = "height_cursor_lazy_base.rs"]
@@ -332,6 +448,7 @@ impl HeightCursor {
             suppress_large_forward_jump,
             suppress_hwpx_stale_forward: false,
             rejected_stored_forward_origin: None,
+            rebased_after_unstored_forward: false,
             stored_equation_reflow: false,
             prev_reissued_equation_rows: false,
             uniform_filler_ladder: false,
@@ -348,6 +465,7 @@ impl HeightCursor {
             endnote_note_first_paras: Default::default(),
             endnote_tail_leading_hu: Default::default(),
             seed_lazy_base_from_next_stored: false,
+            synthetic_forward_rejected_hu: 0,
         }
     }
 
@@ -364,57 +482,64 @@ impl HeightCursor {
     /// 완전 개체 프레임이 확정한 뒤 저장 줄을 현재 좌표축에 연결한다.
     /// 원본·정규화 줄 좌표는 각 입력의 값으로 변환하되 같은 실제 종료량을
     /// 소비한다. 이전 호스트의 줄간격이나 lazy 역산을 이 경계에 반복하지 않는다.
+    ///
+    /// 반환값은 연결한 문단의 시작 y 다. 상자 아래끝은 첫 줄 원점이므로 문단 시작은
+    /// 그 앞 간격만큼 위다 — 문단 배치가 앞 간격을 더해 첫 줄이 저장 기준(base)과 같은
+    /// 자리에 놓인다([#8997] 1490000-201400162 s2 pi106: 앞 간격 2500HU, 저장 줄 9916
+    /// = 상자 높이).
     pub(crate) fn bind_stored_frame_successor(
         &mut self,
         y_offset: f64,
         item_para: usize,
         paragraphs: &[Paragraph],
+        styles: &ResolvedStyleSet,
         placements: &std::collections::HashMap<
             (usize, usize),
             super::float_placement::ParagraphFloatPlacement,
         >,
-    ) -> bool {
+    ) -> Option<f64> {
         if self.session_edited
             || self.uniform_filler_ladder
             || !self.dpi.is_finite()
             || self.dpi <= 0.0
         {
-            return false;
+            return None;
         }
-        let Some(para) = paragraphs.get(item_para) else {
-            return false;
-        };
-        let Some(line) = para.line_segs.first() else {
-            return false;
-        };
+        let para = paragraphs.get(item_para)?;
+        let line = para.line_segs.first()?;
         if para.stored_text_partition_is_dirty()
             || para.cell_format_vpos_dirty
             || para.column_type != crate::model::paragraph::ColumnBreakType::None
             || line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
             || line.line_height <= 0
         {
-            return false;
+            return None;
+        }
+        let spacing_before = styles
+            .para_styles
+            .get(para.para_shape_id as usize)
+            .map_or(0.0, |style| style.spacing_before);
+        if !spacing_before.is_finite() || spacing_before < 0.0 {
+            return None;
         }
         let unit = self.dpi / 7200.0;
         let origin = placements.iter().find_map(|(&(owner, _), placement)| {
             let origin = placement.stored_successor_line_origin?;
-            (owner.checked_add(1) == Some(item_para)
+            (stored_frame_successor(owner, item_para, paragraphs, origin, self.dpi)
                 && placement.flow == super::float_placement::ParagraphFloatFlow::NextLine
                 && origin.is_finite()
                 && (origin - placement.occupied_bottom).abs() <= unit
                 && (y_offset - self.col_area_y - origin).abs() <= unit)
                 .then_some(origin)
         });
-        let Some(origin) = origin else {
-            return false;
-        };
+        let origin = origin?;
         let base = line.vertical_pos - (origin * 7200.0 / self.dpi).round() as i32;
         self.col_anchor_y = self.col_area_y;
         self.vpos_page_base = Some(base);
         self.vpos_lazy_base = None;
         self.stored_column_origin = Some((base, self.col_area_y));
-        self.stored_boundary_spacing_before = 0.0;
-        true
+        self.stored_boundary_spacing_before = spacing_before;
+        Some(y_offset - spacing_before)
     }
 
     /// 후속 원본 줄이 확인한 재조판 소비 끝을 같은 단의 저장 축으로 잇는다.
@@ -501,6 +626,34 @@ impl HeightCursor {
         paragraphs: &[Paragraph],
         styles: &ResolvedStyleSet,
     ) -> f64 {
+        // [#8845] 앞 문단의 줄이 저장되지 않은(파서가 계산한) 줄이면, 이 문단에서 다시 세운
+        // 기준은 저장 당시 글이 아닌 현재 흐름에 맞춘 것이다. 기준이 바뀌었다면 그 사이의
+        // 저장 간격은 옛 글의 몫이고, 단 첫 표가 세운 옛 기준(`stored_table_column_base`)도
+        // 더는 이 사다리를 대표하지 않는다. 어느 갈래가 기준을 다시 세웠는지와 무관하게
+        // 한 곳에서 기록한다.
+        let unstored_prev = self
+            .prev_layout_para
+            .filter(|prev| *prev != item_para)
+            .and_then(|prev| paragraphs.get(prev))
+            .and_then(|prev| prev.line_segs.last())
+            .is_some_and(|seg| {
+                seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+            });
+        let base_before = self.vpos_page_base.or(self.vpos_lazy_base);
+        let result = self.vpos_adjust_inner(y_offset, item_para, paragraphs, styles);
+        if unstored_prev && self.vpos_page_base.or(self.vpos_lazy_base) != base_before {
+            self.rebased_after_unstored_forward = true;
+        }
+        result
+    }
+
+    fn vpos_adjust_inner(
+        &mut self,
+        y_offset: f64,
+        item_para: usize,
+        paragraphs: &[Paragraph],
+        styles: &ResolvedStyleSet,
+    ) -> f64 {
         self.last_compacted_endnote_title_gap = false;
         self.stored_boundary_spacing_before = 0.0;
         self.rejected_stored_forward_origin = None;
@@ -528,6 +681,10 @@ impl HeightCursor {
                 } else {
                     self.vpos_lazy_base = Some(base);
                 }
+                // 문단 배치는 반환값(문단 시작) 뒤에 앞 간격을 더한다. 줄 원점이면 그 앞
+                // 간격만큼 앞에서 시작해야 첫 줄이 위 기준(base)과 같은 자리에 놓인다
+                // ([#8997] 이월 표 뒤 재시작 문단 pi106: 앞 간격 2500HU, 저장 줄 = 상자 아래끝).
+                return owned.first_line_y(spacing_before) - spacing_before;
             }
             return origin;
         }
@@ -573,10 +730,48 @@ impl HeightCursor {
         }
         // 글앞으로/글뒤로/위아래 Shape·Picture 가 있는 문단: vpos 에 개체 높이 포함 → bypass
         // (#409, #1027 Stage B). 분할 표 직후 첫 문단도 sequential 신뢰 (#991).
-        let prev_has_overlay_shape = paragraphs
-            .get(prev_pi)
-            .map(para_has_overlay_shape)
-            .unwrap_or(false);
+        let Some(prev_para) = paragraphs.get(prev_pi) else {
+            return y_offset;
+        };
+        let prev_has_overlay_shape = para_has_overlay_shape(prev_para);
+        if prev_has_overlay_shape
+            && !self.prev_item_was_partial_table
+            && !self.session_edited
+            && prev_pi.checked_add(1) == Some(item_para)
+        {
+            if let (Some((base, anchor)), Some(current)) =
+                (self.stored_column_origin, paragraphs.get(item_para))
+            {
+                if stored_inline_tail_closes_before_successor(prev_para, current, styles, self.dpi)
+                    .is_some()
+                {
+                    let last = prev_para.line_segs.last().unwrap();
+                    let first = &current.line_segs[0];
+                    let spacing_before = if self.skip_spacing_before_prededuct {
+                        0.0
+                    } else {
+                        styles.para_styles[current.para_shape_id as usize].spacing_before
+                    };
+                    let line_top =
+                        anchor + hwpunit_to_px(first.vertical_pos.saturating_sub(base), self.dpi);
+                    let start = line_top - spacing_before;
+                    if last.vertical_pos >= base
+                        && start >= y_offset
+                        && start >= self.col_area_y
+                        && line_top + hwpunit_to_px(first.line_height, self.dpi)
+                            <= self.col_area_y + self.col_area_height
+                    {
+                        // 장식의 페인트 항목이 활성 기준을 비워도, 이미 확정한
+                        // 단의 원점과 두 저장 줄의 경계는 그대로 이어진다.
+                        self.vpos_page_base = Some(base);
+                        self.vpos_lazy_base = None;
+                        self.col_anchor_y = anchor;
+                        self.stored_boundary_spacing_before = spacing_before;
+                        return start;
+                    }
+                }
+            }
+        }
         if prev_has_overlay_shape || self.prev_item_was_partial_table {
             // 분할 자리차지 표의 이어지는 조각 뒤 첫 문단은 저장 첫 줄이 조각 점유 끝(앞 간격을
             // 조각 안에서 소비한 자리)이다. 그 줄로 단의 사다리 기준을 세워, 빈 문단 뒤
@@ -592,6 +787,27 @@ impl HeightCursor {
                         .para_styles
                         .get(para.para_shape_id as usize)
                         .map_or(0.0, |style| style.spacing_before);
+                    // 저장 첫 줄이 조각 점유 끝에 있는 문단 기준 표 host 는 문단 상단(저장 첫 줄 −
+                    // 문단 위 간격)에서 시작한다. 표의 세로 오프셋이 그 상단에서 재진다.
+                    if let Some(lift) =
+                        crate::renderer::float_placement::split_successor_float_host_origin_lift(
+                            para,
+                            y_offset - self.col_area_y,
+                            spacing_before,
+                            self.dpi,
+                        )
+                    {
+                        if let Some(first) = para.line_segs.first() {
+                            self.vpos_lazy_base = Some(
+                                first.vertical_pos
+                                    - crate::renderer::px_to_hwpunit(
+                                        y_offset - self.col_area_y,
+                                        self.dpi,
+                                    ),
+                            );
+                        }
+                        return y_offset - lift;
+                    }
                     if let (Some(first), Some(spacing)) = (
                         para.line_segs.first().filter(|seg| {
                             seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
@@ -614,14 +830,19 @@ impl HeightCursor {
                                     self.dpi,
                                 ),
                         );
+                        // 문단 기준 개체의 원점은 문단 상단(저장 첫 줄 − 문단 위 간격)이다.
+                        // 앞 간격을 조각 안에서 소비한 줄에 표가 걸리면 표의 세로 오프셋은 그
+                        // 줄이 아니라 앞 간격만큼 위인 문단 상단에서 잰다([#8735] 2차 중간보고서
+                        // pi826: 조각 끝 = 저장 줄 17616, 한/글 표 윗변 = 17616 − 1000 + 1089 + 283,
+                        // pi1826: 같은 식으로 13048 − 1000 + 1668 + 283).
+                        if crate::renderer::float_placement::para_relative_float_table_host(para) {
+                            return line_top - spacing_before.max(0.0);
+                        }
                     }
                 }
             }
             return y_offset;
         }
-        let Some(prev_para) = paragraphs.get(prev_pi) else {
-            return y_offset;
-        };
         // A floating picture does not consume the host's text advance. The
         // saved successor can nevertheless certify that its line is below the
         // complete picture. Reconstructing a new lazy origin from that empty
@@ -909,6 +1130,22 @@ impl HeightCursor {
         // result 산출 후 방향으로 한다 (함수 끝 합성 전방 차단).
         let synthetic_prev_seg =
             seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0;
+        // 저장 줄 없는 직선 띠의 앵커·충돌 전진은 공통 재조판 결과가 소유한다.
+        // 그 전진을 반영하기 전의 합성 vpos로 되감으면, 뒤 띠마다 앞에서 확보한
+        // 공간이 사라진다. 실제 저장 사다리의 재동기화 계약은 그대로 둔다.
+        if synthetic_prev_seg
+            && paragraphs.get(item_para).is_some_and(|current| {
+                super::reflow_float_host_line::hwp_topbottom_band_host_metrics(
+                    current,
+                    styles,
+                    styles.para_styles.get(current.para_shape_id as usize),
+                    self.dpi,
+                )
+                .is_some()
+            })
+        {
+            return y_offset;
+        }
         // 분할 표 뒤 빈 줄의 저장 위치는 이전 본문 프레임 밖에 남을 수 있다.
         // 그 줄의 높이·간격은 이미 소비했으므로, 다음 본문이 원래 프레임 안으로
         // 돌아오면 옛 빈 줄 위치로 지연 기준을 역산하지 않는다. 현재 원본 위치와
@@ -1308,10 +1545,10 @@ impl HeightCursor {
                     .is_some_and(|s| {
                         s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
                     })
-                // 줄간격 소비는 원점 확정의 증거가 아니다. 분할 표로 시작한 단처럼
-                // 원점이 아직 없으면 기존 bridge를 유지한다. 이미 수용한 저장 원점의
-                // 다음 줄 위치와 실제 순차 위치가 일치할 때만 재가산을 제거한다.
-                && self.stored_column_origin.is_some_and(|(base, anchor)| {
+                // 이미 확정한 단 원점이 있으면 그 축과도 소비가 일치해야 한다.
+                // 원점이 없는 표 뒤에서는 아래의 실제 줄 하단·순차 끝과 연속 저장
+                // 줄이 상대 원점을 증명한다. 소비된 trailing을 다시 더해 역산하지 않는다.
+                && self.stored_column_origin.is_none_or(|(base, anchor)| {
                     let expected = anchor + hwpunit_to_px(prev_vpos_end - base, self.dpi);
                     (y_offset - expected).abs() < 0.1
                 })
@@ -2801,6 +3038,8 @@ impl HeightCursor {
             // 이 원점에서 이어져야 한다. 커서만 되돌리면 다음 저장 줄에서
             // 방금 거부한 전방 간격이 다시 적용된다.
             self.shift_vpos_base_for_rendered_backtrack(result - y_offset);
+            self.synthetic_forward_rejected_hu +=
+                ((result - y_offset) / self.dpi * 7200.0).round().max(0.0) as i32;
             if std::env::var("RHWP_VPOS_DEBUG").is_ok() {
                 eprintln!(
                     "VPOS_SYNTH_FWD_SKIP: pi={} prev_pi={} y_in={:.2} result={:.2}",
@@ -2913,6 +3152,52 @@ impl HeightCursor {
             self.vpos_lazy_base = Some(base + delta_hu);
         }
     }
+}
+
+/// [#4613 · #4599 밴드-플로우] 낡은 사다리의 전방 스냅을 기각하고 줄을 자리차지 표 위 틈에
+/// 남기는가. 측정과 배치가 이 판정 하나를 소비한다.
+///
+/// 한글 2022 는 자리차지 표 위 틈에 들어가는 줄을 틈에 두는데, 구세대 한글이 저장한 사다리는
+/// 그 줄을 표 아래에 둔 채다(36477266 p2: pi5 저장 Δv=259px = 표 아래, PDF y=369 = 표 위 틈).
+/// 순차 흐름에서 줄 전체가 표 위에 들어가는 단일 줄 문단을 사다리가 밴드 안/아래로 보내면 스냅을
+/// 버린다. 빈 줄도 틈에 남는다 — 36483048 5쪽은 표 앞 빈 줄과 「□ 제출양식」 줄을 모두 표 위
+/// 틈에 둔다. 빈 줄을 빼면 그 줄이 표 아래로 점프하고 뒤 줄까지 끌려간다.
+///
+/// 틈이 비어 있다는 증거로 직전 항목이 밴드 소유 문단의 줄이어야 한다. 쪽 위처럼 틈을 이미 다른
+/// 항목이 차지한 형상에서 기각하면 줄이 그 위에 겹친다(36425171 p4 pi17).
+///
+/// `bands` 는 본문을 막는 밴드의 `(소유 문단, 위끝)` 이고 `previous_line_owner` 는 직전 글줄
+/// 항목의 문단이다. 좌표는 `flow_y`·`snapped_y`·`bands` 가 같은 축이면 된다.
+pub(crate) fn stale_snap_stays_above_band(
+    para: &Paragraph,
+    item_para: usize,
+    flow_y: f64,
+    snapped_y: f64,
+    bands: impl Iterator<Item = (usize, f64)>,
+    previous_line_owner: Option<usize>,
+    dpi: f64,
+) -> bool {
+    /// 이 값 이하의 스냅은 사다리 재동기화이지 밴드 건너뛰기가 아니다.
+    const MIN_FORWARD_SNAP_PX: f64 = 8.0;
+    if snapped_y <= flow_y + MIN_FORWARD_SNAP_PX {
+        return false;
+    }
+    let [line] = para.line_segs.as_slice() else {
+        return false;
+    };
+    if line.line_height <= 0 {
+        return false;
+    }
+    let line_height = hwpunit_to_px(line.line_height, dpi);
+    let Some(previous_line_owner) = previous_line_owner else {
+        return false;
+    };
+    bands.into_iter().any(|(owner, top)| {
+        owner < item_para
+            && owner == previous_line_owner
+            && flow_y + line_height <= top + 0.5
+            && snapped_y + 0.5 >= top
+    })
 }
 
 #[cfg(test)]
@@ -3163,10 +3448,13 @@ mod tests {
                 3 => Some(800),
                 // 현재 줄도 재조판이면 저장 기준을 만들지 않고 실제 흐름을 유지한다.
                 4 => None,
+                // 단 원점이 없어도 실제 줄 하단과 연속 줄이 이미 소비한 600HU를
+                // 증명한다. 2600 - (124 - 100) * 75 = 800HU의 상대 기준이다.
+                6 => Some(800),
                 _ => Some(200),
             };
             assert_eq!(c.vpos_lazy_base, expected, "저장/재조판 경로{case}");
-            if matches!(case, 3 | 4) {
+            if matches!(case, 3 | 4 | 6) {
                 assert!((got - 124.0).abs() < 1e-6, "순차 흐름 경로{case}: {got}");
             }
         }

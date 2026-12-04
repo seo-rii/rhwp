@@ -48,11 +48,12 @@ mod trailing_space_fit;
 use leading_spaces::{natural_leading_positions, LeadingSpaces};
 
 mod list_marker_geometry;
+mod list_marker_paint;
 mod picture_bullet;
 pub(crate) use list_marker_geometry::ListMarkerGeometry;
 use list_marker_geometry::{
     head_marker_text_style, list_marker_geometry_for, marker_text_style, marker_text_width,
-    nominal_marker_size,
+    nominal_marker_size, unreferenced_bullet_marker_style,
 };
 mod cross_run_tab;
 pub(crate) use cross_run_tab::{resolve_last_tab_pending, PendingTab};
@@ -71,6 +72,8 @@ mod inline_table_geometry;
 pub(crate) use inline_table_geometry::InlineTableParagraphGeometry;
 mod inline_text_advance;
 mod stored_textbox_frame;
+mod stored_wrap_frame;
+use stored_wrap_frame::full_width_line_box as stored_full_width_line_box;
 mod tab_frame;
 /// 분배 정렬도 다음 글자가 없는 마지막 글리프의 실제 점유 끝을 기준으로 한다.
 /// 마지막 개체 앞 공백과 표시/중첩/주석 제어가 소유한 폭은 일반 글자의 자간으로
@@ -668,7 +671,13 @@ pub(super) fn bullet_marker_text(
         // 그림도 기존 비 ASCII 글머리표의 1em 칸과 원본 거리를 점유한다.
         '●'
     } else {
-        map_pua_bullet_char(bullet.bullet_char)
+        // 확인된 암묵적 프로그램의 원 주소는 측정·paint까지 보존한다.
+        // 표시 투영은 각 렌더러의 기존 공통 경로가 수행한다.
+        if crate::renderer::implicit_symbol::advance_em(bullet.bullet_char).is_some() {
+            bullet.bullet_char
+        } else {
+            map_pua_bullet_char(bullet.bullet_char)
+        }
     } {
         // [#7418] 글머리표 자리의 soft hyphen(U+00AD)은 한/글이 반각 하이픈으로 그린다
         // (`footnote-01-hwp-2020.pdf` 1쪽: 마커 8673 → 본문 10079, 14pt 에서 마커+공백
@@ -722,7 +731,7 @@ pub(crate) fn numbering_head_text(
             synthesized_default = crate::renderer::layout::utils::default_outline_numbering();
             // 내장 ^N은 각 수준의 한 자리 참조 형식을 예약한다. 실제 계수기의
             // 자릿수나 선택된 글꼴의 숫자·마침표 전진폭으로 영역을 바꾸지 않는다.
-            reference_width_em = Some(level.min(6) + 1);
+            reference_width_em = Some(f32::from(level.min(6) + 1));
             &synthesized_default
         }
         None => return None,
@@ -737,6 +746,19 @@ pub(crate) fn numbering_head_text(
     // 함께 버리면 한컴 저장본의 빈 개요 수준에서 본문이 거리만큼 당겨진다.
     let text = expand_numbering_format(format_str, &counters, numbering, &start_numbers, level_idx);
     let head = numbering.heads.get(level_idx).copied().unwrap_or_default();
+    if reference_width_em.is_none() && head.attr & (1 << 2) == 0 {
+        // 표40 bit2가 꺼진 번호는 실제 계수기의 자릿수나 비례 글꼴 폭을 예약하지 않는다.
+        // 명시된 형식도 내장 개요와 같은 한 자리 참조 칸을 생산한다. 표시 문자열과
+        // 마커 정렬은 실제 글리프 폭을 계속 사용하며, 본문·이어지는 줄만 이 칸을 공유한다.
+        let one = [1; crate::model::style::NUMBERING_LEVELS];
+        let reference = expand_numbering_format(format_str, &one, numbering, &one, level_idx);
+        reference_width_em = Some(
+            reference
+                .chars()
+                .map(|character| if character.is_ascii() { 0.5_f32 } else { 1.0 })
+                .sum(),
+        );
+    }
     Some((
         text,
         MarkerHead {
@@ -761,6 +783,62 @@ pub(crate) fn assign_numbering_markers(
     sections: &mut [crate::model::document::Section],
     styles: &ResolvedStyleSet,
 ) {
+    // 글상자는 본문의 번호 계수기를 진행하지 않는 별도 흐름이다. 다만 명시된
+    // 빈 머리도 본문 거리를 갖는다. 표시 번호를 합성하거나 본문 계수기를 바꾸지
+    // 않고 이 경우의 공통 머리 기하만 저장 줄 없는 글상자에 미리 전달한다.
+    fn visit_textbox(para: &mut Paragraph, styles: &ResolvedStyleSet, outline_id: u16) {
+        if para.line_segs.is_empty() {
+            if let Some(style) = styles.para_styles.get(para.para_shape_id as usize) {
+                if matches!(style.head_type, HeadType::Number | HeadType::Outline) {
+                    let id = resolve_numbering_id(style.head_type, style.numbering_id, outline_id);
+                    let level = usize::from(style.para_level)
+                        .min(crate::model::style::NUMBERING_LEVELS - 1);
+                    let empty_format = id
+                        .checked_sub(1)
+                        .and_then(|id| styles.numberings.get(usize::from(id)))
+                        .is_some_and(|numbering| numbering.level_formats[level].is_empty());
+                    if empty_format {
+                        if let Some((text, head)) = numbering_head_text(
+                            para,
+                            style,
+                            styles,
+                            outline_id,
+                            &mut super::NumberingState::default(),
+                        ) {
+                            para.numbering_marker = NumberingMarker::Text(text, head);
+                        }
+                    }
+                }
+            }
+        }
+        for control in &mut para.controls {
+            match control {
+                Control::Table(table) => {
+                    for cell in &mut table.cells {
+                        for child in &mut cell.paragraphs {
+                            visit_textbox(child, styles, outline_id);
+                        }
+                    }
+                }
+                Control::Shape(shape) => visit_shape(shape, styles, outline_id),
+                _ => {}
+            }
+        }
+    }
+    fn visit_shape(shape: &mut ShapeObject, styles: &ResolvedStyleSet, outline_id: u16) {
+        if let ShapeObject::Group(group) = shape {
+            for child in &mut group.children {
+                visit_shape(child, styles, outline_id);
+            }
+        } else if let Some(textbox) = shape
+            .drawing_mut()
+            .and_then(|drawing| drawing.text_box.as_mut())
+        {
+            for para in &mut textbox.paragraphs {
+                visit_textbox(para, styles, outline_id);
+            }
+        }
+    }
     fn visit(
         para: &mut Paragraph,
         styles: &ResolvedStyleSet,
@@ -800,6 +878,7 @@ pub(crate) fn assign_numbering_markers(
                         visit(hf_para, styles, outline_numbering_id, state);
                     }
                 }
+                Control::Shape(shape) => visit_shape(shape, styles, outline_numbering_id),
                 _ => {}
             }
         }
@@ -833,7 +912,7 @@ pub(crate) fn assign_numbering_markers(
 /// 값은 문단 들여쓰기가 이미 준 줄 시작(`paragraph_line_indent`) **위에** 얹는 양이다.
 /// 줄 나눔(`layout_paragraph_in_frame`·`reflow_line_segs`)과 배치
 /// (`layout_composed_paragraph_in_frame`)가 이 값 하나를 쓴다. 스타일은 배치의 마커 스타일
-/// (`numbering_marker_text_style`, 첫 run)과 같은 글자모양을 상속하되 마커 문자열의 언어를 사용한다.
+/// (`numbering_marker_text_style`, 문단 끝 모양)과 같은 글자모양을 상속하되 마커 문자열의 언어를 사용한다.
 /// 문단의 목록 마커 기하. 글머리표는 문단 모양만으로, 번호·개요는 문서 순서로 미리 계산한
 /// 번호(#7436, [`assign_numbering_markers`])로 문자열을 정한다. 아직 계산하지 않은 번호
 /// 문단은 폭을 모르므로 `None` 이다.
@@ -855,15 +934,16 @@ pub(crate) fn list_marker_geometry(
         .or_else(|| para.char_shapes.first().map(|cs| cs.char_shape_id))
         .unwrap_or(0);
     let end_id = paragraph_end_char_shape_id(para).unwrap_or(char_shape_id);
-    let style = marker_char_style(styles, head, &text, end_id)
-        .unwrap_or_else(|| marker_text_style(styles, char_shape_id, &text));
+    let bullet = para_style.head_type == HeadType::Bullet;
+    let style = marker_char_style(styles, head, &text, end_id, bullet)
+        .unwrap_or_else(|| marker_text_style(styles, end_id, &text));
     Some(list_marker_geometry_for(
         &text,
         head,
         &style,
-        nominal_marker_size(styles, head, char_shape_id, end_id, style.font_size),
+        nominal_marker_size(styles, head, end_id, style.font_size),
         para_style.indent,
-        para_style.head_type == HeadType::Bullet,
+        bullet,
     ))
 }
 
@@ -872,21 +952,34 @@ pub(crate) fn list_marker_geometry(
 /// `pr-1674.hwp` 글머리표 1(Wingdings `U+F06C`, 글자 모양 26 = 10pt, 거리 30%)의 문단 본문은
 /// 14pt 다. 한/글 2024 PDF 12쪽의 마커는 9.96pt 로 그려지고 영역은 1296 HWPUNIT
 /// (= 1000 + 30% × 1000)이다 — 본문 글자 모양으로 재면 1820 이 되어 한 줄 문단이 두 줄로 넘친다.
-/// `u32::MAX` 는 참조 없음이다. 0 도 참조 없음으로 본다 — 편집기·HWP3 가 만드는 기본 머리 모양이
-/// 글자 모양 필드를 0 으로 두며, 문서의 0번 글자 모양은 본문 기본 모양이라 첫 글자 모양과 같은 자리다.
+/// `u32::MAX`는 참조 없음이다. 0번도 유효한 문서 글자 모양이므로 본문과 구분한다.
+/// 별도 모양을 참조하지 않는 편집기·HWP3의 합성 머리는 생성 단계에서 센티널을 명시한다.
 /// 참조한 글자 모양의 기준 크기가 0 이면(한/글 '본문 글자 크기 따름') 문단 끝 글자 모양 `end_id` 의
 /// 크기로 그린다([`paragraph_end_char_shape_id`]).
+/// 참조 없는 글머리표(`bullet`)는 [`unreferenced_bullet_marker_style`]로 끝 모양을 쓰되
+/// 진하게를 적용하지 않는다. 참조 없는 번호·개요는 호출자의 끝 모양 상속을 그대로 쓴다.
 fn marker_char_style(
     styles: &ResolvedStyleSet,
     head: MarkerHead,
     text: &str,
     end_id: u32,
+    bullet: bool,
 ) -> Option<TextStyle> {
     let id = head.char_shape_id;
-    if id == u32::MAX || id == 0 || (id as usize) >= styles.char_styles.len() {
+    if id == u32::MAX && bullet {
+        return unreferenced_bullet_marker_style(styles, end_id, text);
+    }
+    if id == u32::MAX || (id as usize) >= styles.char_styles.len() {
         return None;
     }
     Some(head_marker_text_style(styles, id, end_id, text))
+}
+
+fn para_style_is_bullet(styles: &ResolvedStyleSet, para_style_id: usize) -> bool {
+    styles
+        .para_styles
+        .get(para_style_id)
+        .is_some_and(|style| style.head_type == HeadType::Bullet)
 }
 
 /// 문단 끝(문단 나눔 표시) 자리의 글자 모양. 한/글 12.30은 '본문 글자 크기 따름' 번호를 이 크기로
@@ -971,6 +1064,14 @@ pub(super) fn empty_no_lineseg_paragraph_metrics(
     let line_spacing_type = para_style
         .map(|style| style.line_spacing_type)
         .unwrap_or(LineSpacingType::Percent);
+    // [#8582] 워드 호환 문서의 빈 문단은 끝 표지(영문 슬롯 글꼴)의 배율로 잰 크기다.
+    // typeset·height_measurer 의 같은 보정과 맞춰 그리기 y 가 장부와 갈라지지 않게 한다.
+    let font_size = crate::renderer::composer::word_compat_empty_paragraph_font_size(
+        para,
+        styles,
+        line_spacing_type,
+    )
+    .map_or(font_size, |scaled| font_size.max(scaled));
     let (line_height, line_spacing_px) = crate::renderer::corrected_line_metrics(
         0.0,
         0.0,
@@ -989,7 +1090,7 @@ fn numbering_marker_text_style(
 ) -> TextStyle {
     marker_text_style(
         styles,
-        marker_body_char_shape_id(para, first_run),
+        marker_end_char_shape_id(para, first_run),
         marker_text,
     )
 }
@@ -1004,7 +1105,9 @@ fn marker_body_char_shape_id(para: Option<&Paragraph>, first_run: Option<&Compos
     .unwrap_or(0)
 }
 
-/// '본문 글자 크기 따름' 번호가 크기를 따르는 글자 모양: 문단 끝, 문단이 없으면 첫 run.
+/// 별도 글자 모양 없는 머리와 '본문 글자 크기 따름' 번호의 상속 원점.
+/// 독립 Print에서 본문이 12pt여도 끝 모양이 19pt면 기본 글머리표는 19pt다.
+/// 문단이 없을 때만 첫 run으로 내려가며 명시한 머리 글자 모양은 별도로 우선한다.
 fn marker_end_char_shape_id(para: Option<&Paragraph>, first_run: Option<&ComposedTextRun>) -> u32 {
     para.and_then(paragraph_end_char_shape_id)
         .unwrap_or_else(|| marker_body_char_shape_id(para, first_run))
@@ -1118,6 +1221,20 @@ fn viewtext_table_suffix_label_right(
 /// 줄의 확정 좌표다. 다만 cs+sw가 단 너비와 같은 일반 줄에만 적용한다. 그림 어울림,
 /// 표 셀, 합성 LineSeg는 각각 별도 좌표계를 사용하므로 caller가 `eligible=false`로
 /// 제외해 column_start가 이중 적용되지 않게 한다.
+fn stored_line_reaches_column_end(
+    column_start: i32,
+    segment_width: i32,
+    column_width_hu: i32,
+) -> bool {
+    column_start > 0
+        && segment_width > 0
+        && column_start
+            .saturating_add(segment_width)
+            .saturating_sub(column_width_hu)
+            .abs()
+            <= 200
+}
+
 fn authoritative_stored_line_start_px(
     styled_margin_left: f64,
     line_seg: Option<&LineSeg>,
@@ -1128,14 +1245,11 @@ fn authoritative_stored_line_start_px(
     let Some(line_seg) = line_seg else {
         return styled_margin_left;
     };
-    let full_width_line = line_seg.column_start > 0
-        && line_seg.segment_width > 0
-        && line_seg
-            .column_start
-            .saturating_add(line_seg.segment_width)
-            .saturating_sub(column_width_hu)
-            .abs()
-            <= 200;
+    let full_width_line = stored_line_reaches_column_end(
+        line_seg.column_start,
+        line_seg.segment_width,
+        column_width_hu,
+    );
     let authoritative = line_seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0;
     if !eligible || !authoritative || !full_width_line {
         return styled_margin_left;
@@ -1331,6 +1445,8 @@ struct TacPictureLineVars {
 #[derive(Clone, Copy)]
 struct EquationTacLineVars {
     line_idx: usize,
+    /// 호출자가 원시 슬롯/현재 프레임으로 이 줄의 제어문을 이미 확정했다.
+    owned_control_row: bool,
     /// 이 문단에서 배치하는 마지막 줄 인덱스 상한 (원본: end)
     line_end: usize,
     alignment: crate::model::style::Alignment,
@@ -1638,12 +1754,12 @@ fn repeated_empty_tac_line_offset(
     }
 }
 
-pub(super) fn note_marker_text_from_control(
+pub(super) fn note_marker_from_control(
     ctrl: Option<&Control>,
     fallback_number: u16,
-) -> String {
+) -> crate::renderer::note_marker::FormattedMarker {
     match ctrl {
-        Some(Control::Footnote(footnote)) => crate::renderer::note_marker::text(
+        Some(Control::Footnote(footnote)) => crate::renderer::note_marker::formatted(
             &footnote.paragraphs,
             crate::model::control::AutoNumberType::Footnote,
             fallback_number,
@@ -1651,7 +1767,7 @@ pub(super) fn note_marker_text_from_control(
             footnote.before_decoration_letter,
             footnote.after_decoration_letter,
         ),
-        Some(Control::Endnote(endnote)) => crate::renderer::note_marker::text(
+        Some(Control::Endnote(endnote)) => crate::renderer::note_marker::formatted(
             &endnote.paragraphs,
             crate::model::control::AutoNumberType::Endnote,
             fallback_number,
@@ -1659,8 +1775,18 @@ pub(super) fn note_marker_text_from_control(
             endnote.before_decoration_letter,
             endnote.after_decoration_letter,
         ),
-        _ => format!("{})", fallback_number),
+        _ => crate::renderer::note_marker::FormattedMarker {
+            text: format!("{})", fallback_number),
+            language_index: 1,
+        },
     }
+}
+
+pub(super) fn note_marker_text_from_control(
+    ctrl: Option<&Control>,
+    fallback_number: u16,
+) -> String {
+    note_marker_from_control(ctrl, fallback_number).text
 }
 
 fn is_leading_note_marker_rendered_as_prefix(
@@ -2072,6 +2198,7 @@ fn right_tab_block_width_with_tac(
 /// advance 끝을 넘어간다. 이 두 값을 서로 다른 단계에서 따로 제외하면
 /// 원래 폭에 들어가는 줄까지 압축된다. 장식 공백의 점유는 그대로 남긴다.
 struct VisibleTextLineMeasure {
+    inherited_decoration_tail: bool,
     runs: Vec<(String, TextStyle)>,
     char_count: usize,
 }
@@ -2096,6 +2223,24 @@ impl VisibleTextLineMeasure {
                 )
             })
             .collect();
+        // 같은 해소 글자 모양에서 이어진 공백만 본문의 말미다. 밑줄이
+        // 같아도 글꼴·크기·자간 등이 다른 입력란은 독립 점유를 가진다.
+        // 원본 ID가 달라도 동일한 글자 모양으로 나눈 run은 같은 소유다.
+        // 앞쪽 필드의 표시 숫자는 그 뒤 본문과 끝 공백 사이의 서식 소유를 끊지 않는다.
+        // 끝 공백 바로 앞이 필드인 경우에만 일반 본문의 장식을 상속하지 않는다.
+        let visible_style = line
+            .runs
+            .iter()
+            .rev()
+            .find(|run| {
+                run.inserted_control_text
+                    || run.display_text.is_some()
+                    || run.text.chars().any(|ch| !ch.is_whitespace())
+            })
+            .filter(|run| !run.inserted_control_text && run.display_text.is_none())
+            .and_then(|run| styles.char_styles.get(run.char_style_id as usize));
+        let mut inherited_decoration_tail = false;
+        let mut coherent_tail_style = true;
         for (run, (text, style)) in line.runs.iter().zip(&mut runs).rev() {
             let painted_border = styles
                 .char_styles
@@ -2112,14 +2257,26 @@ impl VisibleTextLineMeasure {
                             .iter()
                             .any(|edge| edge.line_type != crate::model::style::BorderLineType::None)
                 });
-            if style.underline != crate::renderer::UnderlineType::None
-                || style.strikethrough
+            let continuing_style = visible_style
+                .zip(styles.char_styles.get(run.char_style_id as usize))
+                .is_some_and(|(visible, current)| visible == current);
+            let independent_decoration = (style.underline != crate::renderer::UnderlineType::None
+                || style.strikethrough)
+                && !continuing_style;
+            if independent_decoration
                 || crate::model::color::char_shade(style.shade_color).is_some()
                 || painted_border
             {
+                coherent_tail_style = false;
                 break;
             }
             let end = text.trim_end_matches(' ').len();
+            if end != text.len() && !continuing_style {
+                coherent_tail_style = false;
+            }
+            inherited_decoration_tail |= end != text.len()
+                && continuing_style
+                && (style.underline != crate::renderer::UnderlineType::None || style.strikethrough);
             text.truncate(end);
             if !text.is_empty() {
                 break;
@@ -2134,7 +2291,11 @@ impl VisibleTextLineMeasure {
                     .chars()
                     .any(|character| character != ' ')
             })
-            .then_some(Self { runs, char_count })
+            .then_some(Self {
+                runs,
+                char_count,
+                inherited_decoration_tail: inherited_decoration_tail && coherent_tail_style,
+            })
     }
 
     fn width(&self, extra_char_spacing: f64) -> f64 {
@@ -2162,6 +2323,142 @@ impl VisibleTextLineMeasure {
             }
         }
         width
+    }
+}
+
+/// 한 줄 셀의 자연 글자 원점을 안쪽 폭에 비례 배치한다. 글리프의 폭은 보존하고
+/// 원래 양수였던 전진은 양수로 남겨, 서로 다른 문자 경계가 같은 캐럿으로 붕괴하지 않는다.
+fn fit_cell_text_advances(line: &mut RenderNode, origin: f64, width: f64) {
+    if width <= 0.0 {
+        return;
+    }
+    let mut scale = 1.0_f64;
+    for child in &line.children {
+        let RenderNodeType::TextRun(run) = &child.node_type else {
+            continue;
+        };
+        if run.char_start.is_none() {
+            continue;
+        }
+        let offset = child.bbox.x - origin;
+        let text = run.metric_or_display_text();
+        let positions = run.replay_positions_for(text);
+        if let Some(end) = positions
+            .last()
+            .map(|end| offset + end)
+            .filter(|end| *end > width)
+        {
+            scale = scale.min(width / end);
+        }
+        // 자간은 글리프 윤곽을 줄이지 않는다. 각 가시 글자의 자연 폭도 함께 확보한다.
+        for (ch, pair) in text.chars().zip(positions.windows(2)) {
+            let start = offset + pair[0];
+            let advance = pair[1] - pair[0];
+            if !ch.is_whitespace() && start > 0.0 && advance < width {
+                scale = scale.min((width - advance) / start);
+            }
+        }
+    }
+    if scale >= 1.0 {
+        return;
+    }
+    let map_x = |x: f64| origin + (x - origin) * scale;
+    for child in &mut line.children {
+        match &mut child.node_type {
+            RenderNodeType::TextRun(run) if run.char_start.is_some() => {
+                if let Some(positions) = &mut run.layout_positions {
+                    for x in positions {
+                        *x *= scale;
+                    }
+                }
+                run.style.cell_advance_scale = Some(scale);
+                for leader in &mut run.style.tab_leaders {
+                    leader.start_x *= scale;
+                    leader.end_x *= scale;
+                }
+            }
+            RenderNodeType::Rectangle(_) => {}
+            RenderNodeType::Line(stroke) => {
+                stroke.x1 = map_x(stroke.x1);
+                stroke.x2 = map_x(stroke.x2);
+            }
+            _ => continue,
+        }
+        child.bbox.x = map_x(child.bbox.x);
+        child.bbox.width *= scale;
+    }
+}
+
+/// 가시 글줄 뒤의 장식 공백은 본문을 누르지 않고 남은 줄 폭을 소비한다.
+///
+/// 공백과 장식은 원문에 남긴다. 음영/테두리·별도 글자모양·공백 전용 줄은
+/// VisibleTextLineMeasure가 제외하며, 여기서는 확정된 같은 문자 경계의 공백
+/// 전진만 배분한다. Paint와 각 backend는 이 공통 위치를 그대로 재생한다.
+fn fit_inherited_decoration_tail(line: &mut RenderNode) {
+    let right = line.bbox.x + line.bbox.width;
+    let mut tail = Vec::new();
+    let mut space_start = None;
+    for (index, child) in line.children.iter().enumerate().rev() {
+        let RenderNodeType::TextRun(run) = &child.node_type else {
+            return;
+        };
+        if run.display_text.is_some()
+            || run.char_overlap.is_some()
+            || run.is_vertical
+            || run.rotation != 0.0
+        {
+            return;
+        }
+        let visible = run.text.trim_end_matches(' ');
+        let prefix = visible.chars().count();
+        let positions = crate::renderer::replay_positions_or_compute(
+            &run.text,
+            &run.style,
+            run.layout_positions.as_deref(),
+        )
+        .into_owned();
+        if positions.len() != run.text.chars().count() + 1 {
+            return;
+        }
+        if visible.chars().any(|ch| !ch.is_whitespace()) {
+            space_start = Some(child.bbox.x + positions[prefix]);
+            if prefix < run.text.chars().count() {
+                tail.push((index, prefix, positions));
+            }
+            break;
+        }
+        tail.push((index, prefix, positions));
+    }
+    let Some(start) = space_start else { return };
+    let Some((last_index, _, last_positions)) = tail.first() else {
+        return;
+    };
+    let end = line.children[*last_index].bbox.x + last_positions.last().copied().unwrap_or(0.0);
+    if !start.is_finite()
+        || !end.is_finite()
+        || !right.is_finite()
+        || start >= right
+        || end <= right
+    {
+        return;
+    }
+    let scale = (right - start) / (end - start);
+    for (index, prefix, mut positions) in tail {
+        let child = &mut line.children[index];
+        let original_x = child.bbox.x;
+        let x = if prefix == 0 {
+            start + (original_x - start) * scale
+        } else {
+            original_x
+        };
+        for position in &mut positions[prefix..] {
+            *position = start + (original_x + *position - start) * scale - x;
+        }
+        child.bbox.x = x;
+        child.bbox.width = positions.last().copied().unwrap_or(0.0);
+        if let RenderNodeType::TextRun(run) = &mut child.node_type {
+            run.layout_positions = Some(positions);
+        }
     }
 }
 
@@ -2251,15 +2548,16 @@ fn right_leader_number_origin(
     target - digit_width
 }
 
-/// A left automatic tab fixes the label's end position. Distribution belongs
-/// to text after that anchor, including when character styles split the label.
-fn fixed_auto_tab_prefix_by_run(line: &ComposedLine) -> Vec<usize> {
+/// 왼쪽 탭 앞의 내용을 여러 글자 모양으로 나눠도 같은 자연 전진을 보존한다.
+fn fixed_tab_prefix_by_run(line: &ComposedLine, tab_count: usize) -> Vec<usize> {
     let mut remaining = line
         .runs
         .iter()
         .flat_map(|run| effective_text_for_metrics(run).chars())
-        .position(|c| c == '\t')
-        .map_or(0, |index| index + 1);
+        .enumerate()
+        .filter(|(_, character)| *character == '\t')
+        .nth(tab_count.saturating_sub(1))
+        .map_or(0, |(index, _)| index + 1);
     line.runs
         .iter()
         .map(|run| {
@@ -2273,8 +2571,8 @@ fn fixed_auto_tab_prefix_by_run(line: &ComposedLine) -> Vec<usize> {
         .collect()
 }
 
-/// 낱말 공백과 대시가 함께 있는 양쪽 정렬 줄의 복원 예산.
-/// 대시는 해당 런의 자연 전진까지만 복원하고 남은 폭은 낱말 공백이 소비한다.
+/// 양쪽 정렬 및 마지막 줄의 대시 복원 예산.
+/// 대시는 해당 런의 자연 전진까지만 복원하고, 배분 대상 낱말 공백이 있으면 남은 폭을 소비한다.
 /// 방출과 같은 정규화 런·표시 문자열을 사용하여 다른 글꼴/크기의 대시에도
 /// 한 런에서 측정한 복원량을 일괄 적용하지 않는다.
 fn justified_dash_restoration(
@@ -2283,6 +2581,8 @@ fn justified_dash_restoration(
     tab_width: f64,
     slack: f64,
     word_slots: usize,
+    trailing_spaces: usize,
+    word_space_limit: Option<u8>,
 ) -> (f64, f64, Vec<f64>) {
     let mut capacities = Vec::with_capacity(plan.line.runs.len());
     let mut counts = Vec::with_capacity(plan.line.runs.len());
@@ -2325,6 +2625,26 @@ fn justified_dash_restoration(
         .zip(&counts)
         .map(|(capacity, count)| capacity * *count as f64)
         .sum();
+    let count: usize = counts.iter().sum();
+    let compression_percent = word_space_limit.unwrap_or(0);
+    if compression_percent > 0 && word_slots > 0 && count > 0 && total_capacity > slack {
+        // 클램프 전 자연 대시를 복원할 때의 부족도 일반 음수 여백과 같은
+        // 낱말 공백 한도로 수용한다. 대시만 짧게 만들면 전체 줄 끝은 같아도
+        // 내부 낱말·리더의 원점이 달라진다. 글자 압축까지 필요하면 기존
+        // 탄력 대시 배분으로 돌아가며 자연 대시 폭을 넘겨 늘리지 않는다.
+        let (word, character) = justification_spacing::compress_with_space_limit(
+            plan,
+            styles,
+            trailing_spaces,
+            tab_width,
+            slack - total_capacity,
+            0.0,
+            compression_percent,
+        );
+        if word < 0.0 && character.abs() <= f64::EPSILON * word.abs().max(1.0) {
+            return (word, total_capacity / count as f64, capacities);
+        }
+    }
     let restored = slack.min(total_capacity);
     let fraction = if total_capacity > 0.0 {
         restored / total_capacity
@@ -2335,13 +2655,17 @@ fn justified_dash_restoration(
         .into_iter()
         .map(|capacity| capacity * fraction)
         .collect();
-    let count: usize = counts.iter().sum();
     let average = if count > 0 {
         restored / count as f64
     } else {
         0.0
     };
-    ((slack - restored) / word_slots as f64, average, extras)
+    let word_extra = if word_slots > 0 {
+        (slack - restored) / word_slots as f64
+    } else {
+        0.0
+    };
+    (word_extra, average, extras)
 }
 
 fn line_fit_width(
@@ -2381,6 +2705,7 @@ fn compute_line_extra_spacing_with_dash_plan(
     total_text_width: f64,
     available_width: f64,
     tab_width: f64,
+    condense_min_space: u8,
     dash_extra_by_run: &mut Option<Vec<f64>>,
     trailing_note_slots: usize,
 ) -> (f64, f64, f64) {
@@ -2407,7 +2732,6 @@ fn compute_line_extra_spacing_with_dash_plan(
             Some(last_run) if trailing_spaces > 0 && has_visible => {
                 let mut ts = last_run.text_style(styles);
                 ts.default_tab_width = tab_width;
-                // 밑줄·취소선 친 공백은 보이는 내용이라 줄 맞춤 계약을 유지한다.
                 if ts.underline != crate::renderer::UnderlineType::None || ts.strikethrough {
                     (0.0, 0)
                 } else {
@@ -2478,60 +2802,58 @@ fn compute_line_extra_spacing_with_dash_plan(
     //
     // 정렬이 여백까지 채우는 종류(Justify·Split)일 때만 연다 — 왼쪽/가운데 정렬의
     // 짧은 dash 는 저자가 의도한 길이일 수 있다.
-    let last_line_leader_fill = if !needs_justify
-        && matches!(alignment, Alignment::Justify | Alignment::Split)
-    {
-        let all_chars: Vec<char> = comp_line.runs.iter().flat_map(|r| r.text.chars()).collect();
-        let trailing_spaces = all_chars
-            .iter()
-            .rev()
-            .take_while(|c| **c == ' ')
-            .count()
-            .min(trailing_space_limit);
-        let visible_count = all_chars.len() - trailing_spaces;
-        let leader_dashes = count_dash_leaders(&all_chars[..visible_count]);
-        if leader_dashes > 0 {
-            // 클램프가 깎아낸 폭 = 자연 advance − min(자연, 0.3em). 단독 '-' 는 3+ 연속
-            // leader 가 아니므로 estimate_text_width 가 클램프 없는 자연 폭을 돌려준다.
-            let per_dash_restore = comp_line
+    let last_line_leader_fill =
+        if !needs_justify && matches!(alignment, Alignment::Justify | Alignment::Split) {
+            let all_chars: Vec<char> = leading_space_plan
+                .line
                 .runs
                 .iter()
-                .find(|r| {
-                    let chars: Vec<char> = r.text.chars().collect();
-                    (0..chars.len()).any(|i| {
-                        chars[i] == '-' && chars[i..].iter().take_while(|c| **c == '-').count() >= 3
-                    })
-                })
-                .map(|r| {
-                    let mut ts = r.text_style(styles);
-                    ts.default_tab_width = tab_width;
-                    // 복원량은 한 글자의 소수 자연 전진이다. run 전체를 위한
-                    // 정수 반올림을 한 글자마다 쓰면 대시 수만큼 오차가 누적된다.
-                    let natural = estimate_text_width_exact("-", &ts);
-                    (natural - natural.min(ts.font_size * 0.3)).max(0.0)
-                })
-                .unwrap_or(0.0);
-            let trailing_width = if trailing_spaces > 0 {
-                if let Some(last_run) = comp_line.runs.last() {
-                    let mut ts = last_run.text_style(styles);
-                    ts.default_tab_width = tab_width;
-                    estimate_text_width_exact(&" ".repeat(trailing_spaces), &ts)
+                .flat_map(|run| effective_text_for_metrics(run).chars())
+                .collect();
+            let trailing_spaces = all_chars
+                .iter()
+                .rev()
+                .take_while(|c| **c == ' ')
+                .count()
+                .min(trailing_space_limit);
+            let visible_count = all_chars.len() - trailing_spaces;
+            let leader_dashes = count_dash_leaders(&all_chars[..visible_count]);
+            if leader_dashes > 0 {
+                let trailing_width = if trailing_spaces > 0 {
+                    if let Some(last_run) = comp_line.runs.last() {
+                        let mut ts = last_run.text_style(styles);
+                        ts.default_tab_width = tab_width;
+                        estimate_text_width_exact(&" ".repeat(trailing_spaces), &ts)
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
+                };
+                let slack = available_width - (total_text_width - trailing_width);
+                // 슬랙이 없으면(이미 꽉 찬 줄) 아래 기존 분기(오버플로우 압축 등)로 흘린다.
+                if slack > 0.0 {
+                    // 같은 측정에서 제거된 leader 폭만 각 런에 되돌린다. 단순 0.3em과
+                    // 비교하면 이미 남아 있는 저자 자간·굵기 전진까지 이중 복원한다.
+                    let (_, extra, by_run) = justified_dash_restoration(
+                        leading_space_plan,
+                        styles,
+                        tab_width,
+                        slack,
+                        0,
+                        trailing_spaces,
+                        None,
+                    );
+                    (extra > 0.0).then_some((extra, by_run))
+                } else {
+                    None
                 }
             } else {
-                0.0
-            };
-            let slack = available_width - (total_text_width - trailing_width);
-            // 슬랙이 없으면(이미 꽉 찬 줄) 아래 기존 분기(오버플로우 압축 등)로 흘린다.
-            let extra = (slack / leader_dashes as f64).min(per_dash_restore);
-            (extra > 0.0).then_some(extra)
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     if needs_justify {
         // 양쪽 정렬: 후행 공백 제외한 내부 공백에 분배.
@@ -2621,6 +2943,9 @@ fn compute_line_extra_spacing_with_dash_plan(
                     tab_width,
                     slack,
                     rendered_space_slots,
+                    trailing_spaces,
+                    (alignment == Alignment::Justify && !has_tabs)
+                        .then_some(condense_min_space.max(20)),
                 );
                 *dash_extra_by_run = Some(by_run);
                 (word_extra, 0.0, dash_extra)
@@ -2735,12 +3060,12 @@ fn compute_line_extra_spacing_with_dash_plan(
                 // 같은 가시 폭과 글자 수로 저장 줄·합성 줄의 배분을 정한다.
                 let visible_body_count = spacing_chars[..visible_count]
                     .iter()
-                    .skip(leading_space_plan.leading_spaces)
+                    .skip(leading_spaces)
                     .filter(|(_, field)| !field)
                     .count();
                 let slots = spacing_chars[..visible_count.saturating_sub(1)]
                     .iter()
-                    .skip(leading_space_plan.leading_spaces)
+                    .skip(leading_spaces)
                     .filter(|(_, field)| !field)
                     .count();
                 if slots == 0 {
@@ -2756,10 +3081,14 @@ fn compute_line_extra_spacing_with_dash_plan(
         } else {
             (0.0, 0.0, 0.0)
         }
-    } else if let Some(extra_dash) = last_line_leader_fill {
+    } else if let Some((extra_dash, by_run)) = last_line_leader_fill {
         // [#5830] 마지막 줄·강제 줄바꿈 줄의 dash leader 채움.
+        *dash_extra_by_run = Some(by_run);
         (0.0, 0.0, extra_dash)
-    } else if needs_distribute && total_char_count > 1 {
+    } else if needs_distribute
+        && (total_char_count > 1
+            || (total_char_count == 1 && leading_space_plan.terminal_inline_object))
+    {
         // [#4657] 배분 정렬: 남는 폭을 글자 **사이**(N-1곳)에 균등 분배.
         // extra_char_spacing 은 각 글자 advance 뒤에 붙으므로 마지막 glyph 의
         // 잉크 오른쪽 끝은 `W + (N-1)·extra` — N 으로 나누면 짧은 줄일수록
@@ -2786,7 +3115,11 @@ fn compute_line_extra_spacing_with_dash_plan(
             .count()
             .min(trailing_space_limit);
         let visible_count = spacing_chars.len().saturating_sub(trailing_spaces);
-        let slots = spacing_chars[..visible_count.saturating_sub(1)]
+        // 줄 끝의 가시 소유자가 인라인 개체이면 마지막 텍스트 뒤에도 배분 간격이
+        // 있다. 그 한 칸을 빼고 계산한 몫을 모든 텍스트 전진에 적용하면 양식·그림을
+        // 셀 밖으로 밀어낸다. 공통 줄 계획의 말미 개체 소유를 그대로 소비한다.
+        let terminal_text = usize::from(!leading_space_plan.terminal_inline_object);
+        let slots = spacing_chars[..visible_count.saturating_sub(terminal_text)]
             .iter()
             .filter(|(_, field)| !field)
             .count();
@@ -2897,17 +3230,28 @@ fn needs_word_distribution(
     }
 }
 
-/// [Task #2067] 조판부호 모드의 인라인 컨트롤 마커 라벨 수집 — (논리 위치, 라벨).
-fn collect_shape_marker_labels(show_ctrl: bool, para: Option<&Paragraph>) -> Vec<(usize, String)> {
+/// 조판부호 모드의 인라인 컨트롤 마커 하나.
+struct ShapeMarkerLabel {
+    /// 논리 위치(캐럿 축). `FieldMarkerType::ShapeMarker` 에 싣는다.
+    position: usize,
+    label: String,
+    control: usize,
+    /// 문단 글자 축 위치. 줄·run 의 글자 범위와 견준다.
+    text_position: usize,
+}
+
+/// [Task #2067] 조판부호 모드의 인라인 컨트롤 마커 라벨 수집.
+fn collect_shape_marker_labels(show_ctrl: bool, para: Option<&Paragraph>) -> Vec<ShapeMarkerLabel> {
     if show_ctrl {
         if let Some(ref pa) = para {
             let ctrl_positions = pa.logical_control_positions();
+            let text_positions = pa.control_text_positions();
             pa.controls
                 .iter()
                 .enumerate()
                 .filter_map(|(ci, ctrl)| {
                     let pos = ctrl_positions.get(ci).copied().unwrap_or(0);
-                    match ctrl {
+                    let label = match ctrl {
                         Control::Shape(s) => Some((pos, format!("[{}]", s.shape_name()))),
                         Control::Picture(_) => Some((pos, "[그림]".to_string())),
                         Control::Table(t) if t.common.treat_as_char => {
@@ -2936,7 +3280,13 @@ fn collect_shape_marker_labels(show_ctrl: bool, para: Option<&Paragraph>) -> Vec
                         Control::NewNumber(_) => Some((pos, "[새 번호]".to_string())),
                         Control::Bookmark(bm) => Some((pos, format!("[책갈피:{}]", bm.name))),
                         _ => None,
-                    }
+                    };
+                    label.map(|(position, label)| ShapeMarkerLabel {
+                        position,
+                        label,
+                        control: ci,
+                        text_position: text_positions.get(ci).copied().unwrap_or(position),
+                    })
                 })
                 .collect()
         } else {
@@ -2945,6 +3295,49 @@ fn collect_shape_marker_labels(show_ctrl: bool, para: Option<&Paragraph>) -> Vec
     } else {
         Vec::new()
     }
+}
+
+/// 조판부호 모드의 인라인 컨트롤 마커(작게 줄인 파란 글자) 노드와 그 폭.
+#[allow(clippy::too_many_arguments)]
+fn shape_marker_node(
+    tree: &mut PageLayoutContext,
+    label: &str,
+    base_style: TextStyle,
+    position: usize,
+    (x, y): (f64, f64),
+    (line_height, baseline): (f64, f64),
+    (para_style_id, section_index, para_index): (u16, usize, usize),
+    cell_ctx: &Option<CellContext>,
+) -> (RenderNode, f64) {
+    let mut style = base_style;
+    style.color = 0x0000FF;
+    style.font_size *= 0.55;
+    let width = estimate_text_width(label, &style);
+    let node = RenderNode::new(
+        tree.next_id(),
+        RenderNodeType::TextRun(TextRunNode {
+            text: label.to_string(),
+            style,
+            char_shape_id: None,
+            para_shape_id: Some(para_style_id),
+            section_index: Some(section_index),
+            para_index: Some(para_index),
+            char_start: None,
+            cell_context: cell_ctx.clone(),
+            is_para_end: false,
+            is_line_break_end: false,
+            rotation: 0.0,
+            is_vertical: false,
+            char_overlap: None,
+            border_fill_id: 0,
+            baseline,
+            field_marker: FieldMarkerType::ShapeMarker(position),
+            layout_positions: None,
+            display_text: None,
+        }),
+        BoundingBox::new(x, y, width, line_height),
+    );
+    (node, width)
 }
 
 /// [#5677] 빈 문단의 저장 `column_start` 가 그 문단 자신의 `margin_left` 와 같다고 볼
@@ -2959,34 +3352,30 @@ mod endnote_prefix;
 pub(crate) use endnote_prefix::leading_endnote_prefix_geometry;
 mod inline_picture_alignment;
 
-/// [#7548] 문단의 전폭 저장 줄(가장 넓은 원본 줄)의 시작 cs 와 끝(cs+sw).
-/// 모든 줄이 같은 폭이면(좁혀진 줄이 없으면) None — 기준으로 쓸 대비가 없다.
-fn stored_full_width_line_box(para: &Paragraph) -> Option<(i32, i32)> {
-    // 같은 vpos 를 공유하는 세그먼트(개체 양옆으로 갈린 한 줄)는 전폭 기준이 될 수 없다.
-    let original: Vec<_> = para
-        .line_segs
-        .iter()
-        .filter(|seg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0 && seg.segment_width > 0)
-        .filter(|seg| {
-            para.line_segs
-                .iter()
-                .filter(|other| other.vertical_pos == seg.vertical_pos)
-                .count()
-                == 1
-        })
-        .collect();
-    let widest = original.iter().map(|seg| seg.segment_width).max()?;
-    if original.iter().all(|seg| seg.segment_width == widest) {
-        return None;
-    }
-    let full = original
-        .iter()
-        .filter(|seg| seg.segment_width == widest)
-        .min_by_key(|seg| seg.column_start)?;
-    Some((full.column_start, full.column_start + full.segment_width))
-}
-
 impl LayoutEngine {
+    /// [#8653] TAC 표만 담은 문단의 한 저장 줄을 소유한 다른 표(저장 밴드 = 그 표의 바깥
+    /// 상자)의 본체 높이와 위 바깥여백(px). 소유 판정은 단일 저장 줄에서만 성립한다
+    /// (`tac_band_covers_height`).
+    fn tac_line_owner_frame(
+        &self,
+        para: &Paragraph,
+        inline_tables: &[(usize, &crate::model::table::Table)],
+        ctrl_idx: usize,
+    ) -> Option<(f64, f64)> {
+        let line = super::control_line_seg_index(para, ctrl_idx)?;
+        inline_tables.iter().find_map(|(owner_ci, owner)| {
+            (*owner_ci != ctrl_idx
+                && super::control_line_seg_index(para, *owner_ci) == Some(line)
+                && Self::tac_stored_band_is_outer_box(para, owner))
+            .then(|| {
+                (
+                    hwpunit_to_px(owner.common.height as i32, self.dpi),
+                    hwpunit_to_px(owner.outer_margin_top as i32, self.dpi),
+                )
+            })
+        })
+    }
+
     /// [#5729] 저장 줄 밴드가 정확히 `om_top + 선언높이 + om_bottom` 인 TAC 표는
     /// 한글이 표 상단을 **줄 상단 + om_top** 에 앉힌다 (156505870 4표 실측:
     /// 밴드 5195=283+4629+283 등 전부 일치). 종전 baseline-하단 정렬은 측정
@@ -3002,7 +3391,7 @@ impl LayoutEngine {
         // 편집으로 실제 셀 높이가 선언보다 커지면 재발행한 줄은 측정한 표의
         // 외곽 상자를 담는다. 선언 높이만 비교하면 공유 기준선에 불필요한
         // 아래 여백이 다시 더해져 표가 그 줄의 상단에서 내려앉는다.
-        if !Self::tac_stored_band_is_outer_box(para, tbl)
+        if !Self::tac_stored_band_is_captioned_outer_box(para, tbl)
             && !Self::tac_band_covers_height(
                 para,
                 tbl,
@@ -3023,7 +3412,7 @@ impl LayoutEngine {
         Self::tac_band_covers_height(para, tbl, i64::from(tbl.common.height.min(i32::MAX as u32)))
     }
 
-    /// [#8149] 배치가 TAC 표 상단을 «줄 상단 + om_top» 에 둘지 정할 때만 쓰는 판정 — 아래 캡션은
+    /// [#8149] 배치가 TAC 외곽 상단을 «줄 상단 + om_top» 에 둘지 정할 때만 쓰는 판정 — 위·아래 캡션은
     /// 표 본체와 바깥 아래 여백 사이에 놓여 저장 밴드에 포함된다(한글문서파일형식 62쪽 표 397:
     /// 9363 = 566 + 5011 + 캡션 1802 + 1984). 조판의 후속 원점 판정
     /// (`tac_stored_band_is_outer_box`)은 캡션이 섞인 줄을 표 원점으로 쓰지 않으므로 바꾸지 않는다.
@@ -3033,11 +3422,63 @@ impl LayoutEngine {
     ) -> bool {
         let declared = i64::from(tbl.common.height.min(i32::MAX as u32));
         Self::tac_band_covers_height(para, tbl, declared)
-            || crate::renderer::float_placement::stored_empty_host_frame::stored_bottom_caption_hu(
+            || crate::renderer::float_placement::stored_empty_host_frame::stored_vertical_caption_hu(
                 tbl,
             )
             .filter(|caption| *caption > 0)
             .is_some_and(|caption| Self::tac_band_covers_height(para, tbl, declared + caption))
+    }
+
+    /// 인라인 표 발행기는 자기 컨트롤의 줄 원점까지 알고 있다. 다중 줄에서
+    /// 문단 첫머리를 줄 원점으로 재사용하지 않고 검증된 저장 전진을 더한다.
+    /// 다른 호출자의 한 줄 계약은 위 공통 판정에 그대로 남긴다.
+    fn inline_table_stored_owned_top(
+        &self,
+        para: &Paragraph,
+        table: &Table,
+        control_index: usize,
+        measured_height_px: f64,
+        origins: (f64, f64),
+    ) -> Option<f64> {
+        let (paragraph_y, current_y) = origins;
+        if let Some(top) =
+            self.tac_table_stored_outer_band_top(para, table, measured_height_px, current_y)
+        {
+            return Some(top);
+        }
+        if para.line_segs.len() <= 1
+            || !table.common.treat_as_char
+            || table.caption.is_some()
+            || para.stored_text_partition_is_dirty()
+            || para.cell_format_vpos_dirty
+            || table.outer_margin_top < 0
+            || table.outer_margin_bottom < 0
+            || i32::from(table.outer_margin_top) + i32::from(table.outer_margin_bottom) == 0
+            || !matches!(para.controls.get(control_index),
+                Some(Control::Table(source)) if std::ptr::eq(source.as_ref(), table))
+        {
+            return None;
+        }
+        let index = super::control_line_seg_index(para, control_index)?;
+        let line = para.line_segs.get(index)?;
+        if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0 {
+            return None;
+        }
+        let margins = i64::from(table.outer_margin_top) + i64::from(table.outer_margin_bottom);
+        let declared = i64::from(table.common.height);
+        let measured = i64::from(px_to_hwpunit(measured_height_px, self.dpi));
+        // 기존 한 줄 바깥 상자의 8HU 저장 양자화 허용폭과 동일한 계약이다.
+        if (i64::from(line.line_height) - declared - margins).abs() > 8
+            || (i64::from(line.line_height) - measured - margins).abs() > 8
+        {
+            return None;
+        }
+        let delta = if index == 0 {
+            0.0
+        } else {
+            inline_table_stored_line_top_offset_px(para, index, self.dpi)?
+        };
+        Some(paragraph_y + delta + hwpunit_to_px(i32::from(table.outer_margin_top), self.dpi))
     }
 
     fn tac_band_covers_height(
@@ -3099,6 +3540,7 @@ impl LayoutEngine {
             let composed =
                 crate::renderer::composer::compose_paragraph_in_context(&projected, styles);
             self.layout_composed_paragraph_in_frame(
+                None,
                 tree,
                 col_node,
                 &composed,
@@ -3128,6 +3570,7 @@ impl LayoutEngine {
                             .map_or(0.0, |s| s.spacing_after),
                     }),
                 None,
+                false,
             );
             return;
         }
@@ -3491,11 +3934,10 @@ impl LayoutEngine {
         styles: &ResolvedStyleSet,
         area: &LayoutRect,
     ) -> Option<f64> {
-        if para.stored_text_partition_is_dirty()
-            || para.cell_format_vpos_dirty
-            || (super::super::para_has_no_stored_line_segs(para)
-                && !composed.frame_owns_inline_table(control_index))
-        {
+        // [#8995] 저장 줄이 없는 재조판 문단도 composed 줄이 개체의 줄 소속과 앞 글자 폭을
+        // 담으므로 같은 펜 계산을 쓴다. 그 문단을 빼면 표 앞 공백 폭이 사라져 TAC 표가 줄
+        // 맨 앞에서 시작한다(공개 결재 문서 본문 칸: 공백 2칸 15px 왼쪽).
+        if para.stored_text_partition_is_dirty() || para.cell_format_vpos_dirty {
             return None;
         }
         // Preserve the original PARA_TEXT axis. Projecting controls onto
@@ -3880,7 +4322,7 @@ impl LayoutEngine {
             .map(|cs| cs.char_shape_id as u32)
             .unwrap_or(0);
 
-        let text_advance = inline_text_advance::InlineTextAdvance::new(
+        let mut text_advance = inline_text_advance::InlineTextAdvance::new(
             &text_chars,
             &segments,
             |ch_idx, language| {
@@ -3958,12 +4400,29 @@ impl LayoutEngine {
             + table_declared_widths.iter().sum::<f64>()
             + table_om_px.iter().map(|(l, r)| l + r).sum::<f64>();
         let available_width = col_area.width - margin_left - margin_right;
+        // 인라인 표와 앞 텍스트도 같은 첫 글줄의 들여쓰기를 소비한다.
+        // 일반 본문·표 단독 경로와 동일하게 원본 줄의 들여쓰기 플래그와
+        // 실제 줄 여유를 확인하며, 뒤 글줄의 시작 여백에는 다시 더하지 않는다.
+        let first_line_indent =
+            crate::renderer::equation_tac_flow::paragraph_line_indent_for_source(
+                para_style.map_or(0.0, |style| style.indent),
+                0,
+                Some(para),
+                composed.map_or(para.line_segs.len(), |comp| comp.lines.len()),
+                !self.profile.get().legacy_hwp3_stored_geometry(),
+                available_width,
+                self.dpi,
+            );
+        let marker_geometry = list_marker_geometry(para, styles);
+        let first_marker = marker_geometry.map_or(0.0, |geometry| geometry.first_line_px);
+        let first_line_left = col_area.x + margin_left + first_line_indent + first_marker;
+        let first_line_width = available_width - first_line_indent - first_marker;
         let start_x = match alignment {
             Alignment::Center | Alignment::Distribute => {
-                col_area.x + margin_left + (available_width - total_width).max(0.0) / 2.0
+                first_line_left + (first_line_width - total_width).max(0.0) / 2.0
             }
-            Alignment::Right => col_area.x + margin_left + (available_width - total_width).max(0.0),
-            _ => col_area.x + margin_left,
+            Alignment::Right => first_line_left + (first_line_width - total_width).max(0.0),
+            _ => first_line_left,
         };
 
         // 6. 줄 높이 계산 (line_seg 기반)
@@ -4081,6 +4540,81 @@ impl LayoutEngine {
         // 7. 가로 배치: 텍스트 세그먼트와 표를 순차 배치
         let right_margin = col_area.x + col_area.width - margin_right;
         let line_start_x = col_area.x + margin_left;
+        let continuation_indent = marker_geometry.map_or(0.0, |geometry| {
+            crate::renderer::equation_tac_flow::paragraph_line_indent_for_source(
+                para_style.map_or(0.0, |style| style.indent),
+                1,
+                Some(para),
+                composed.map_or(para.line_segs.len(), |comp| comp.lines.len()),
+                !self.profile.get().legacy_hwp3_stored_geometry(),
+                available_width,
+                self.dpi,
+            ) + geometry.rest_line_px
+        });
+        let continuation_line_start_x = line_start_x + continuation_indent;
+        text_advance.justify_stored_lines(
+            &text_chars,
+            para,
+            composed,
+            styles,
+            inline_text_advance::StoredLineFrame {
+                column_x: col_area.x,
+                first_x: start_x,
+                continuation_x: continuation_line_start_x,
+                dpi: self.dpi,
+            },
+            |index, language| {
+                let utf16_pos = offsets[index];
+                let style_id = para
+                    .char_shapes
+                    .iter()
+                    .rev()
+                    .find(|shape| shape.start_pos <= utf16_pos)
+                    .map_or(char_style_id, |shape| shape.char_shape_id as u32);
+                with_stored_tabs(metric_scope.style(styles, style_id, language, index), index)
+            },
+        );
+        let text_metrics = inline_table_geometry::InlineTableTextMetrics::new(
+            &text_chars,
+            &segments,
+            |index, _language| text_advance.advance(index),
+        );
+        if let (Some(geometry), Some((text, head))) = (
+            marker_geometry.filter(|geometry| geometry.marker_visible),
+            composed.and_then(|comp| comp.numbering_text.as_ref()),
+        ) {
+            let style = marker_char_style(
+                styles,
+                *head,
+                text,
+                paragraph_end_char_shape_id(para).unwrap_or(char_style_id),
+                para_style_is_bullet(styles, para_style_id as usize),
+            )
+            .unwrap_or_else(|| marker_text_style(styles, char_style_id, text));
+            let height = para.line_segs.first().map_or(para_max_font_size, |line| {
+                hwpunit_to_px(line.line_height, self.dpi)
+            });
+            let baseline = stored_line_baseline_at(0).unwrap_or(text_line_baseline);
+            if let Some(node) = list_marker_paint::node(
+                tree,
+                styles,
+                Some(bin_data_content),
+                list_marker_paint::MarkerPaint {
+                    text,
+                    style,
+                    para_style_id: para_style_id as u16,
+                    source: (section_index, para_index),
+                    cell_context: None,
+                    x: start_x + geometry.marker_dx_px,
+                    text_y: y,
+                    line_height: height,
+                    baseline,
+                    picture_line_bottom: y + height,
+                },
+            ) {
+                col_node.children.push(node);
+            }
+        }
         // 텍스트 줄바꿈 시 줄 높이: line_seg[0]은 표 높이를 포함하므로
         // line_seg[1]이 있으면 사용 (텍스트 줄 높이), 없으면 baseline_dist 기반
         let line_step = if let Some(ls) = text_seg {
@@ -4209,45 +4743,28 @@ impl LayoutEngine {
                                 line_run_start = ch_idx;
                                 run_lang = None;
                             }
-                            // FootnoteMarker 노드 삽입 (위첨자로 렌더링됨)
-                            let fn_text = note_marker_text_from_control(
+                            let reference = super::note_reference::reference(
                                 para.controls.get(fn_ctrl_idx),
                                 fn_num,
+                                styles,
+                                current_cs_id,
+                                fn_ctrl_idx,
                             );
-                            let base_ts = resolved_to_text_style(styles, current_cs_id, 0);
-                            let sup_font_size = FootnoteMarkerNode::font_size(base_ts.font_size);
-                            let sup_ts = TextStyle {
-                                font_size: sup_font_size,
-                                font_family: base_ts.font_family.clone(),
-                                ..Default::default()
-                            };
-                            let sup_w = estimate_text_width(&fn_text, &sup_ts);
+                            let sup_w = reference.width;
                             let run_bbox_h =
                                 stored_line_baseline_at(ch_idx).unwrap_or(if wrapped_below_table {
                                     text_line_baseline
                                 } else {
                                     baseline_dist
                                 });
-                            let marker_id = tree.next_id();
-                            let marker_node = RenderNode::new(
-                                marker_id,
-                                RenderNodeType::FootnoteMarker(FootnoteMarkerNode {
-                                    number: fn_num,
-                                    text: fn_text,
-                                    base_font_size: base_ts.font_size,
-                                    baseline: FootnoteMarkerNode::reference_baseline(
-                                        base_ts.font_size,
-                                        run_bbox_h,
-                                    ),
-                                    font_family: base_ts.font_family.clone(),
-                                    color: base_ts.color,
-                                    section_index,
-                                    para_index,
-                                    control_index: fn_ctrl_idx,
-                                }),
-                                BoundingBox::new(inline_x, current_y, sup_w, run_bbox_h),
+                            super::note_reference::append(
+                                tree,
+                                col_node,
+                                &[reference],
+                                (inline_x, current_y),
+                                (run_bbox_h, run_bbox_h),
+                                (section_index, para_index),
                             );
-                            col_node.children.push(marker_node);
                             inline_x += sup_w;
                             line_run_x = inline_x;
                         }
@@ -4411,7 +4928,7 @@ impl LayoutEngine {
                             } else {
                                 current_y += line_step;
                             }
-                            inline_x = line_start_x;
+                            inline_x = continuation_line_start_x;
                             line_run_x = inline_x;
                         }
 
@@ -4483,7 +5000,10 @@ impl LayoutEngine {
                 let mt = measured_tables
                     .iter()
                     .find(|mt| mt.para_index == para_index && mt.control_index == *ctrl_idx);
-                let tw = table_widths[table_idx];
+                // [#8647] 표 뒤 펜은 정렬 폭과 같은 **선언 폭**으로 전진한다(#6601·#5785 계약).
+                // `table_widths`(col_span==1 셀 최댓값 합)는 병합 셀이 많은 표에서 과소합산돼
+                // 같은 줄의 다음 표가 앞 표 위에 겹친다(docs#480 표0 149px → 약 30px).
+                let tw = table_declared_widths[table_idx];
                 let tbl_h = mt
                     .map(|m| m.total_height)
                     .unwrap_or_else(|| hwpunit_to_px(tbl.common.height as i32, self.dpi));
@@ -4510,21 +5030,41 @@ impl LayoutEngine {
                 //   표 좌단   종전  79.4 (줄 시작으로 되돌림)  수정 373.4  정본 373.9
                 //   그 문단 뒤 본문 전체가 181.4px 내려가 있었다(`pi=11` 1050.3 → 868.9,
                 //   정본 869.6).
+                let stored_outer_top =
+                    self.inline_table_stored_owned_top(para, tbl, *ctrl_idx, tbl_h, (y, current_y));
                 let table_wrapped = should_wrap_middle_anchored_table(
                     control_positions.get(*ctrl_idx).copied(),
                     text_chars.len(),
                     inline_x - line_start_x,
                     table_footprint,
                     right_margin - line_start_x,
-                ) && !Self::tac_stored_band_is_outer_box(para, tbl);
+                ) && !Self::tac_stored_band_is_outer_box(para, tbl)
+                    && stored_outer_top.is_none();
                 if table_wrapped {
                     current_y += line_step;
-                    inline_x = line_start_x;
+                    inline_x = continuation_line_start_x;
                 }
                 let (om_left, om_right) = table_om_px[table_idx];
                 let om_bottom = hwpunit_to_px(tbl.outer_margin_bottom as i32, self.dpi);
-                let tbl_y = self
-                    .tac_table_stored_outer_band_top(para, tbl, tbl_h, current_y)
+                // [#8653] 한 저장 줄에 TAC 표가 둘 이상이고 그중 하나가 줄을 소유하면(저장
+                // 밴드 = 그 표의 바깥 상자), 나머지 표는 소유자의 기준선에 85% 로 앉는다 —
+                // 글줄 흐름 경로(`#7150`)와 같은 공통 결과다. 종전 아래 식은 동반 표의 본체
+                // 하단을 `기준선 + om_bottom` 에 붙여 결재문서 오른쪽 위 결재 상자가 한컴보다
+                // 6.9px 위에 놓였다(36355589: 종전 80.8 · 한컴 87.7 · 공통 식 87.7).
+                let line_owner = (!table_wrapped)
+                    .then(|| self.tac_line_owner_frame(para, &inline_tables, *ctrl_idx))
+                    .flatten();
+                let tbl_y = stored_outer_top
+                    .or_else(|| {
+                        line_owner.map(|(owner_h, owner_om_top)| {
+                            super::stored_tac_frame::companion_table_top(
+                                current_y,
+                                owner_h,
+                                owner_om_top,
+                                tbl_h,
+                            )
+                        })
+                    })
                     .unwrap_or_else(|| {
                         let raw = current_y + baseline_dist + om_bottom - tbl_h;
                         if raw < current_y {
@@ -4547,7 +5087,7 @@ impl LayoutEngine {
                 // 표 폭을 합산하면 가운데 정렬 표가 왼쪽으로 붕괴한다.
                 let table_pen_x = if table_seg_index > 0
                     && current_y > y + 0.5
-                    && (inline_x - line_start_x).abs() < 0.5
+                    && (inline_x - continuation_line_start_x).abs() < 0.5
                 {
                     let indent = para_style.map_or(0.0, |style| style.indent);
                     let line_indent =
@@ -4560,8 +5100,10 @@ impl LayoutEngine {
                             available_width,
                             self.dpi,
                         );
-                    let left = line_start_x + line_indent;
-                    let width = (available_width - line_indent).max(0.0);
+                    let marker =
+                        marker_geometry.map_or(0.0, |geometry| geometry.line_px(table_seg_index));
+                    let left = line_start_x + line_indent + marker;
+                    let width = (available_width - line_indent - marker).max(0.0);
                     let footprint = table_declared_widths[table_idx] + om_left + om_right;
                     match alignment {
                         Alignment::Center | Alignment::Distribute => {
@@ -4612,7 +5154,7 @@ impl LayoutEngine {
                     } else {
                         table_bottom
                     };
-                    inline_x = line_start_x;
+                    inline_x = continuation_line_start_x;
                     wrapped_below_table = true;
                 } else {
                     inline_x = table_pen_x + tw + om_left + om_right;
@@ -4627,14 +5169,27 @@ impl LayoutEngine {
             let mt = measured_tables
                 .iter()
                 .find(|mt| mt.para_index == para_index && mt.control_index == *ctrl_idx);
-            let tw = table_widths[table_idx];
+            // [#8647] 위 중간 표와 같은 선언 폭 전진.
+            let tw = table_declared_widths[table_idx];
             let (om_left, om_right) = table_om_px[table_idx];
             let tbl_h = mt
                 .map(|m| m.total_height)
                 .unwrap_or_else(|| hwpunit_to_px(tbl.common.height as i32, self.dpi));
             let om_bottom = hwpunit_to_px(tbl.outer_margin_bottom as i32, self.dpi);
+            // [#8653] 위 중간 표와 같은 줄 소유자 기준선 규칙.
             let tbl_y = self
-                .tac_table_stored_outer_band_top(para, tbl, tbl_h, current_y)
+                .inline_table_stored_owned_top(para, tbl, *ctrl_idx, tbl_h, (y, current_y))
+                .or_else(|| {
+                    self.tac_line_owner_frame(para, &inline_tables, *ctrl_idx)
+                        .map(|(owner_h, owner_om_top)| {
+                            super::stored_tac_frame::companion_table_top(
+                                current_y,
+                                owner_h,
+                                owner_om_top,
+                                tbl_h,
+                            )
+                        })
+                })
                 .unwrap_or_else(|| (current_y + baseline_dist + om_bottom - tbl_h).max(current_y));
 
             let table_bottom = self.layout_table(
@@ -5050,6 +5605,7 @@ impl LayoutEngine {
             )
             .or(stored_axis_spacing);
             return self.layout_composed_paragraph_in_frame(
+                None,
                 tree,
                 col_node,
                 comp_ref,
@@ -5074,6 +5630,7 @@ impl LayoutEngine {
                 recomposed.is_some() && crate::renderer::para_has_no_stored_line_segs(para),
                 vertical_spacing.or(flow_spacing),
                 None,
+                false,
             );
         }
 
@@ -5353,6 +5910,7 @@ impl LayoutEngine {
         }
         let EquationTacLineVars {
             line_idx,
+            owned_control_row,
             line_end: end,
             alignment,
             available_width,
@@ -5380,7 +5938,9 @@ impl LayoutEngine {
             .map(|l| l.char_start)
             .unwrap_or(usize::MAX);
         let tac_on_line = |k: usize, pos: usize| -> bool {
-            if let Some(ref flow) = equation_tac_line_flow {
+            if owned_control_row {
+                true
+            } else if let Some(ref flow) = equation_tac_line_flow {
                 flow.row_for_tac(k).is_some()
             } else {
                 pos >= line_start_char && pos < line_end_char
@@ -5628,6 +6188,7 @@ impl LayoutEngine {
         wrap_anchor: Option<&crate::renderer::pagination::WrapAnchorRef>,
     ) -> f64 {
         self.layout_composed_paragraph_in_frame(
+            None,
             tree,
             col_node,
             composed,
@@ -5650,11 +6211,13 @@ impl LayoutEngine {
             false,
             None,
             None,
+            false,
         )
     }
 
     pub(crate) fn layout_composed_paragraph_in_frame(
         &self,
+        reflow_picture_lead: Option<super::table_inline_picture_origin::ReflowPictureLead>,
         tree: &mut PageLayoutContext,
         col_node: &mut RenderNode,
         composed: &ComposedParagraph,
@@ -5677,7 +6240,12 @@ impl LayoutEngine {
         computed_body_rows: bool,
         vertical_spacing: Option<ParagraphVerticalSpacing>,
         stored_cell_content_origin: Option<f64>,
+        cell_line_wrap_squeeze: bool,
     ) -> f64 {
+        // 원본이 저장한 줄은 기존 저장 줄 배치 규칙을 따른다. 편집으로 생성한
+        // 줄과 HWPX로 저장하면서 줄 정보가 생략된 문단은 같은 셀 정책으로 맞춘다.
+        let squeeze_reflowed_cell = cell_line_wrap_squeeze
+            && para.is_some_and(crate::renderer::para_has_no_stored_line_segs);
         // 저장 vpos가 없는 것은 첫 문단의 앞 간격이 0이라는 증거가 아니다.
         // 실제 셀의 순수 재조판 텍스트는 측정/컷 원장과 같은 flow-before를 쓴다.
         // 원본 저장 줄·개체 호스트와 호출자가 확정한 부분 프레임은 그대로 둔다.
@@ -5730,6 +6298,17 @@ impl LayoutEngine {
         let alignment = para_style
             .map(|s| s.alignment)
             .unwrap_or(Alignment::Justify);
+        let stored_minimum_cell_width = self.profile.get().native_hwp5_layout()
+            && cell_ctx.as_ref().is_some_and(|context| !context.in_textbox)
+            && para.is_some_and(|source| {
+                crate::renderer::composer::stored_minimum_cell_row_width(
+                    source,
+                    col_area.width,
+                    para_style,
+                    self.dpi,
+                )
+                .is_some()
+            });
         let spacing_before = crate::renderer::hwp3_variant_flow_spacing_before(
             para_style.map(|s| s.spacing_before).unwrap_or(0.0),
             self.use_hwp3_origin_flow_spacing_before.get(),
@@ -5744,8 +6323,20 @@ impl LayoutEngine {
         // typeset.rs::format_paragraph 측 동일 제거 — solo_zone_pad (zone 전환 패딩) 만 유지.
         let tab_width =
             styles.default_tab_width(para_style.map(|s| s.default_tab_width).unwrap_or(0.0));
-        let tab_stops = para_style.map(|s| s.tab_stops.clone()).unwrap_or_default();
+        let mut tab_stops = para_style.map(|s| s.tab_stops.clone()).unwrap_or_default();
         let auto_tab_right = para_style.map(|s| s.auto_tab_right).unwrap_or(false);
+        let bounded_textbox_leader = cell_ctx
+            .as_ref()
+            .filter(|context| context.in_textbox)
+            .and_then(|_| {
+                tab_frame::bounded_textbox_leader(
+                    composed,
+                    para?,
+                    &mut tab_stops,
+                    col_area.width - margin_right,
+                )
+            });
+        let composed = bounded_textbox_leader.as_ref().unwrap_or(composed);
 
         // [Task #489] 비-TAC Picture/Shape with wrap=Square 보유 여부.
         // 한컴은 어울림 그림이 있는 paragraph 의 LINE_SEG.cs/sw 를 그림 너비만큼 좁혀
@@ -5808,10 +6399,14 @@ impl LayoutEngine {
                                 )
                             }
                             Control::Shape(shape) => {
-                                // [#6606] 도형·묶음도 줄 안에서 상자(폭 + 좌우 여백)를 차지한다.
-                                let (margin_left, margin_right, _, _) =
-                                    tac_object_outer_margins_px(shape.common(), self.dpi);
-                                Some(hwpunit_to_px(*w_hu, self.dpi) + margin_left + margin_right)
+                                // 줄 구성이 이미 확정한 폭에 바깥 점유량만 더한다.
+                                let [left, right, _, _] =
+                                    crate::renderer::composer::inline_shape_outsets_hu(shape);
+                                Some(
+                                    hwpunit_to_px(*w_hu, self.dpi)
+                                        + hwpunit_to_px(left, self.dpi)
+                                        + hwpunit_to_px(right, self.dpi),
+                                )
                             }
                             Control::Equation(eq) => Some(hwpunit_to_px(
                                 crate::renderer::equation::inline_box::horizontal_metrics(eq)
@@ -5862,7 +6457,16 @@ impl LayoutEngine {
         // [#5601] 셀 저장-앵커 스냅 문단 — 호출자가 para_y 에서 spacing_before 를
         // 미리 뺐으므로 column-top 트림과 무관하게 전량 재가산해야 vpos 와 맞는다.
         let reapply_snap_spacing_before = self.reapply_snap_anchored_spacing_before.replace(false);
-        if let Some(spacing) = vertical_spacing {
+        // [#8735] 공백 host 표가 민 자기 줄은 앞 간격 없이 표 바깥 아래 여백 바로 밑에 놓인다.
+        let whitespace_float_host_line = cell_ctx.is_none()
+            && start_line == 0
+            && self
+                .whitespace_float_host_line_owner
+                .take()
+                .is_some_and(|owner| owner == para_index);
+        if whitespace_float_host_line {
+            // 앞 간격을 더하지 않는다.
+        } else if let Some(spacing) = vertical_spacing {
             // 같은 선택 문단에서 확정한 앞 간격을 한 번만 소비한다.
             y += spacing.before;
         } else if start_line == 0 && spacing_before > 0.0 {
@@ -5975,25 +6579,13 @@ impl LayoutEngine {
                 .unwrap_or_else(|| {
                     let first_run = composed.lines.first().and_then(|l| l.runs.first());
                     let end_id = marker_end_char_shape_id(para, first_run);
-                    let num_style = marker_char_style(styles, *head, num_text, end_id)
+                    let bullet = para_style_is_bullet(styles, composed.para_style_id as usize);
+                    let num_style = marker_char_style(styles, *head, num_text, end_id, bullet)
                         .unwrap_or_else(|| {
                             numbering_marker_text_style(styles, para, first_run, num_text)
                         });
-                    let bullet = styles
-                        .para_styles
-                        .get(composed.para_style_id as usize)
-                        .is_some_and(|ps| ps.head_type == HeadType::Bullet);
-                    let nominal_size = nominal_marker_size(
-                        styles,
-                        *head,
-                        composed
-                            .lines
-                            .first()
-                            .and_then(|line| line.runs.first())
-                            .map_or(0, |run| run.char_style_id),
-                        end_id,
-                        num_style.font_size,
-                    );
+                    let nominal_size =
+                        nominal_marker_size(styles, *head, end_id, num_style.font_size);
                     list_marker_geometry_for(
                         num_text,
                         *head,
@@ -6071,7 +6663,7 @@ impl LayoutEngine {
         };
         endnote_marker_x_advance += leading_note_markers
             .iter()
-            .map(|reference| reference.4)
+            .map(|reference| reference.width)
             .sum::<f64>();
 
         let endnote_line_vpos_base: Option<(i32, f64)> = {
@@ -6139,8 +6731,99 @@ impl LayoutEngine {
             }
         };
         let mut endnote_line_vpos_base = endnote_line_vpos_base;
+        // [#7282] 다른 단에 앵커한 여러 단 걸침 자리차지 틀이 이 문단의 줄을 틀 아래로
+        // 밀었는지는 저장 사다리가 말해 준다: 줄 사이 점프(다음 vpos − (vpos + 줄 높이 +
+        // 줄 간격))가 이 쪽 걸침 틀의 높이(바깥 여백 포함)와 정확히 같다. 이때만 자기
+        // 앵커 개체가 있는 문단과 같은 저장 vpos 배치를 쓴다.
+        let has_spanning_float_frame_jump = cell_ctx.is_none()
+            && !has_para_topbottom_float
+            && para.is_some_and(|p| {
+                let frames = self.page_spanning_float_frames.borrow();
+                p.line_segs.get(start_line..end).is_some_and(|range| {
+                    range.windows(2).any(|w| {
+                        let height_jump = w[0]
+                            .vertical_pos
+                            .checked_add(w[0].line_height)
+                            .and_then(|v| v.checked_add(w[0].line_spacing))
+                            .and_then(|flow_end| w[1].vertical_pos.checked_sub(flow_end))
+                            .is_some_and(|jump| frames.topbottom_heights.contains(&jump));
+                        // 실제 Square 바깥 프레임 앞에서 끝난 줄의 다음 줄이 그 프레임
+                        // 끝에서 시작한다면 저장된 세로 점프를 지킨다. 폭·높이가 같은
+                        // 다른 단/다른 위치의 그림은 이 글줄을 소유하지 않는다.
+                        let hu = |px| crate::renderer::px_to_hwpunit(px, self.dpi);
+                        let origin = hu(col_area.y);
+                        let authored =
+                            crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+                        let square_jump = w.iter().all(|line| line.tag & authored == 0)
+                            && frames.square_exclusions.iter().any(|frame| {
+                                frame.horizontal.start < hu(col_area.x + col_area.width)
+                                    && hu(col_area.x) < frame.horizontal.end
+                                    && origin
+                                        .saturating_add(w[0].vertical_pos)
+                                        .saturating_add(w[0].line_height)
+                                        <= frame.vertical.start
+                                    && origin.saturating_add(w[1].vertical_pos)
+                                        == frame.vertical.end
+                            });
+                        height_jump || square_jump
+                    })
+                })
+            });
+        // 자기 문단의 자리차지 표가 문단 안 뒤 줄을 표 아래로 밀었는지도 저장 사다리가 말해
+        // 준다: 줄 사이 점프의 끝이 문단 첫 줄 + 세로 오프셋 + 표 바깥 상자와 정확히 같다
+        // (07612 161쪽 문단 1271: 줄1 vpos 7961 = 0 + 1392 + 141 + 6287 + 141, 한/글 2020
+        // Print 도 줄1 을 표 아래에 둔다). 이때만 그림 자리차지와 같은 저장 vpos 배치를 쓴다.
+        let has_own_table_band_jump = cell_ctx.is_none()
+            && !has_para_topbottom_float
+            && !has_spanning_float_frame_jump
+            && para.is_some_and(|p| {
+                let authored = crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+                if p.stored_text_partition_dirty
+                    || p.line_segs.iter().any(|seg| seg.tag & authored != 0)
+                {
+                    return false;
+                }
+                let Some(first) = p.line_segs.first() else {
+                    return false;
+                };
+                let bands: Vec<i64> = p
+                    .controls
+                    .iter()
+                    .filter_map(|ctrl| match ctrl {
+                        Control::Table(t)
+                            if !t.common.treat_as_char
+                                && matches!(t.common.text_wrap, TextWrap::TopAndBottom)
+                                && matches!(t.common.vert_rel_to, VertRelTo::Para)
+                                && (t.common.vertical_offset as i32) >= 0 =>
+                        {
+                            Some(
+                                i64::from(first.vertical_pos)
+                                    + i64::from(t.common.vertical_offset as i32)
+                                    + i64::from(t.outer_margin_top)
+                                    + i64::from(t.common.height)
+                                    + i64::from(t.outer_margin_bottom),
+                            )
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                !bands.is_empty()
+                    && p.line_segs.get(start_line..end).is_some_and(|range| {
+                        range.windows(2).any(|w| {
+                            let flow_end = i64::from(w[0].vertical_pos)
+                                + i64::from(w[0].line_height)
+                                + i64::from(w[0].line_spacing);
+                            let next = i64::from(w[1].vertical_pos);
+                            next > flow_end && bands.contains(&next)
+                        })
+                    })
+            });
         let para_topbottom_line_vpos_base: Option<(i32, f64)> = {
-            if cell_ctx.is_none() && has_para_topbottom_float {
+            if cell_ctx.is_none()
+                && (has_para_topbottom_float
+                    || has_spanning_float_frame_jump
+                    || has_own_table_band_jump)
+            {
                 para.and_then(|p| {
                     if p.stored_text_partition_dirty {
                         return None;
@@ -6241,6 +6924,9 @@ impl LayoutEngine {
         let source_emphasis_graphemes =
             std::cell::OnceCell::<crate::renderer::emphasis::SourceGraphemes>::new();
         for line_idx in start_line..end {
+            if let Some(band) = reflow_picture_lead.filter(|band| band.line == line_idx) {
+                y += band.height;
+            }
             let source_line_tacs;
             let tac_offsets_px = if let Some(assign) = stored_tac_assignment.as_ref() {
                 source_line_tacs = tac_offsets_px
@@ -6345,10 +7031,33 @@ impl LayoutEngine {
                 .filter(|run| crate::renderer::composed_run_reserves_font_height(run))
                 .map(|r| r.line_box_font_size(styles))
                 .fold(0.0f64, f64::max);
+            // [#8582] 워드 호환 문서의 글자 줄 한 줄 높이(px). 기준선을 그 3/4 에 둔다.
+            let mut word_line_size = None;
             if let Some(paragraph) = para {
                 max_fs = max_fs.max(crate::renderer::composed_line_reference_font_size(
                     comp_line, paragraph, styles,
                 ));
+                // [#8582] 워드 호환 문서는 줄 글자 크기 자리에 한 줄 높이를 쓴다. 저장 줄 높이를
+                // 쓰지 않고 글자 크기로 줄 상자를 다시 뽑는 경로(칸 문단 등)가 배율을 잃지 않게 한다.
+                let line_end = comp_line.char_start
+                    + comp_line
+                        .runs
+                        .iter()
+                        .map(|run| run.text.chars().count())
+                        .sum::<usize>();
+                if let Some(size) = crate::renderer::composer::word_compat_line_font_size(
+                    paragraph,
+                    styles,
+                    para_style
+                        .map(|style| style.line_spacing_type)
+                        .unwrap_or(LineSpacingType::Percent),
+                    comp_line.char_start..line_end,
+                    // 문단 끝 표지 배율·보정은 줄 상자(저장·재조판 줄 높이)가 이미 담는다.
+                    false,
+                ) {
+                    max_fs = max_fs.max(size);
+                    word_line_size = (size > 0.0).then_some(max_fs);
+                }
             }
             if let Some((_, _, font_size)) = empty_no_lineseg_metrics {
                 max_fs = font_size;
@@ -6504,7 +7213,14 @@ impl LayoutEngine {
             // 아래 본문 TAC 분기는 텍스트 표시만 축소하므로 그 결과를 큰 개체의
             // 어센트와 비교하면 개체가 앞 문단으로 올라간다.
             let stored_bl = hwpunit_to_px(comp_line.baseline_distance, self.dpi);
-            let stored_bl = if raw_text_height > 0.0 && stored_bl >= raw_text_height - 0.01 {
+            // 수식 혼자 점유하는 줄은 composition에서 수식 상자의 기준선을 발행했다.
+            // 텍스트 줄용 퇴화 기준선 보정은 그 줄의 예전 textHeight를 쓰지 않는다.
+            let text_owns_baseline =
+                !para.is_some_and(crate::renderer::composer::saved_single_equation_owns_line);
+            let stored_bl = if text_owns_baseline
+                && raw_text_height > 0.0
+                && stored_bl >= raw_text_height - 0.01
+            {
                 raw_text_height * 0.85
             } else {
                 stored_bl
@@ -6611,14 +7327,10 @@ impl LayoutEngine {
                             matches!(p.controls.get(*ci), Some(Control::Table(t)) if t.common.treat_as_char)
                         })
                 });
-            // 문단 세로 정렬이 가운데이면 저장 BL은 TH/2의 정렬점이다(HWP5 표 44).
-            // 수식과 글자가 같은 줄에서 이 점을 곧바로 문자 기준선으로 쓰면
-            // 큰 수식 줄의 글자가 올라간다. 온전한 저장 줄과 같은 소유 구간인
-            // 수식 전용 TAC 줄만 해석하고, 재구성·다른 개체의 프레임은 유지한다.
-            let stored_equation_center = (!runs_all_whitespace
-                && !has_tac_shape
-                && !source_metrics_reflowed
-                && max_fs > 0.0
+            // 가운데 정렬 저장 줄의 BL은 상자 중심이다(HWP5 표 44).
+            // 같은 줄에 속한 도형·수식은 저장 정렬점을 쓰고 문자는 자기 상자
+            // 위에서 0.85em의 기준선을 갖는다. 그림·표가 섞인 줄은 기존 계약을 쓴다.
+            let stored_object_center = (!source_metrics_reflowed
                 && para_style.is_some_and(|style| style.vertical_alignment == 2)
                 && !line_tac_offsets_for_width.is_empty()
                 && para.is_some_and(|p| {
@@ -6629,18 +7341,48 @@ impl LayoutEngine {
                                 && source.line_height == comp_line.line_height
                                 && source.baseline_distance == comp_line.baseline_distance
                         })
-                        && line_tac_offsets_for_width.iter().all(|(_, _, ci)| {
-                            matches!(p.controls.get(*ci), Some(Control::Equation(e)) if e.common.treat_as_char)
-                        })
                 }))
             .then_some(hwpunit_to_px(comp_line.baseline_distance, self.dpi));
-            let baseline = if let Some(center) = stored_equation_center {
-                // 최소 글꼴 기준선으로 clamp한 값이 아닌 원래 정렬점을 소비한다.
+            let stored_equation_center = stored_object_center.filter(|_| {
+                !runs_all_whitespace
+                    && !has_tac_shape
+                    && max_fs > 0.0
+                    && para.is_some_and(|p| {
+                        line_tac_offsets_for_width.iter().all(|(_, _, ci)| {
+                            matches!(p.controls.get(*ci), Some(Control::Equation(e))
+                                if e.common.treat_as_char)
+                        })
+                    })
+            });
+            let stored_shape_center = stored_object_center.filter(|_| {
+                has_tac_shape && para.is_some_and(|p| {
+                    line_tac_offsets_for_width.iter().all(|(_, _, ci)| {
+                        matches!(p.controls.get(*ci), Some(Control::Shape(shape))
+                            if shape.common().treat_as_char
+                              && !matches!(shape.as_ref(), crate::model::shape::ShapeObject::Picture(_)))
+                    })
+                })
+            });
+            let object_baseline = stored_shape_center.unwrap_or(object_baseline);
+            let text_center = stored_equation_center
+                .or(stored_shape_center.filter(|_| !runs_all_whitespace && max_fs > 0.0));
+            let baseline = if let Some(center) = text_center {
                 center + max_fs * (0.85 - 0.5)
             } else if centered_inline_table_baseline {
                 baseline + max_fs * (0.85 - 0.5)
             } else {
                 baseline
+            };
+            // [#8582] 워드 호환 문서의 글자 줄(개체 없음)은 기준선이 한 줄 높이의 3/4 이다.
+            let baseline = match word_line_size {
+                Some(size)
+                    if line_tac_offsets_for_width.is_empty()
+                        && text_center.is_none()
+                        && empty_no_lineseg_metrics.is_none() =>
+                {
+                    size * 0.75
+                }
+                _ => baseline,
             };
             // 들여쓰기/내어쓰기: 문단 여백은 무조건 적용
             // - 보통(ind=0): 모든 줄 margin_left
@@ -6799,20 +7541,19 @@ impl LayoutEngine {
             // 컴포저의 `stored_rows_require_external_geometry` 가 같은 증거로 저장
             // 행을 지켜 두므로, 두 층이 같은 판정을 공유한다.
             let body_square_wrap_stored_line = cell_ctx.is_none()
-                && !para_has_mixed_segment_widths
-                && comp_line.column_start == 0
-                && comp_line.segment_width > 0
-                && {
-                    let evidence = self.body_float_carve_evidence.borrow();
-                    let missing = col_area_w_hu.saturating_sub(line_avail_hu);
-                    !evidence.is_empty()
-                        && missing > 1200
-                        && para.is_some_and(|paragraph| {
-                            evidence.iter().any(|candidate| {
-                                candidate.matches_stored_rows(missing, &paragraph.line_segs, 1200)
-                            })
-                        })
-                };
+                && para.is_some_and(|paragraph| {
+                    paragraph.line_segs.get(line_idx).is_some_and(|row| {
+                        // 문단 전체가 개체 옆에 있든 아래로 이어지든 확정된 lane을 보존한다.
+                        // 줄 구성과 같은 문단·어울림 개체의 폭 및 세로 구간 근거를 소비한다.
+                        crate::renderer::float_placement::stored_row_lane_matches_float_carve(
+                            row,
+                            &paragraph.line_segs,
+                            0..col_area_w_hu,
+                            &self.body_float_carve_evidence.borrow(),
+                            1200,
+                        )
+                    })
+                });
             // 셀 안 TAC 줄의 저장 폭이 문단 오른쪽 여백만큼 좁으면 어울림 영역이
             // 아니라 이미 여백을 뺀 폭이다. 이를 다시 열 폭으로 쓰면 아래에서
             // 여백을 두 번 뺀다(issue_1285: 4px + 4px). 실제로 더 좁은 줄은 유지한다.
@@ -6857,11 +7598,49 @@ impl LayoutEngine {
                 && (!self.profile.get().hwp3_native_layout()
                     || comp_line.segment_width <= col_area_w_hu)
                 && stored_textbox_frame::owns_frame(para, composed, line_idx);
+            // 문단 여백에서 단 오른끝까지인 저장 줄은 어울림으로 깎인 상자가 아니다.
+            // 같은 문단에 Square 그림이 있어도 이 줄의 cs/sw가 문단 여백·전폭을
+            // 정확히 설명하면 일반 문단 상자를 쓴다. 그림의 존재만으로 cs를 단 원점에
+            // 더하면 문단 여백을 다시 적용해 본문·글머리표·탭이 함께 오른쪽으로 밀린다.
+            // 실제 배제 lane은 아래의 세로 band/저장 조각 근거로 계속 보존한다.
+            let stored_row_is_full_paragraph_frame = cell_ctx.is_none()
+                && para.is_some_and(|source| {
+                    stored_wrap_frame::is_full_paragraph_row(
+                        source,
+                        line_idx,
+                        comp_line.column_start,
+                        comp_line.segment_width,
+                        &crate::renderer::composer::ParagraphBox::body_for_style(
+                            col_area.width,
+                            para_style,
+                            self.dpi,
+                        ),
+                    )
+                });
+            let stored_row_is_own_margin_to_column_end = cell_ctx.is_none()
+                && comp_line.column_start.abs_diff(own_margin_hu) <= 1
+                && stored_line_reaches_column_end(
+                    comp_line.column_start,
+                    comp_line.segment_width,
+                    col_area_w_hu,
+                );
+            let uses_minimum_cell_frame = stored_minimum_cell_width
+                && stored_geometry_source
+                && para.is_some_and(|source| {
+                    source.line_segs.len() == composed.lines.len()
+                        && source.line_segs.get(line_idx).is_some_and(|line| {
+                            line.column_start == comp_line.column_start
+                                && line.segment_width == comp_line.segment_width
+                        })
+                });
             let uses_stored_segment_geometry = physical_frame_rows
+                || uses_minimum_cell_frame
                 || stored_textbox_line
                 || synthetic_band_carved_row
                 || (stored_geometry_source
-                    && (has_picture_shape_square_wrap
+                    && ((has_picture_shape_square_wrap
+                        && !stored_row_is_own_margin_to_column_end
+                        && !stored_row_is_full_paragraph_frame)
                         || (line_has_inline_tac_table && !inline_tac_segment_is_paragraph_width)
                         || precomputed_body_wrap_line
                         || empty_stored_wrap_line
@@ -6927,15 +7706,37 @@ impl LayoutEngine {
                 && cell_ctx.is_none()
                 && cs_is_own_margin
                 && (stored_tac_assignment.is_some() || line_has_inline_tac_table);
+            let stored_wrap_column_frame = uses_stored_segment_geometry
+                && cell_ctx.is_none()
+                && self.is_body_flow_col_area(col_area)
+                && wrap_anchor.is_none()
+                // 배제 개체는 앞 문단이 소유할 수도 있다. 현재 줄의 배제 증거와
+                // 원본 전폭 줄의 좌표계 인증을 함께 쓰며 소유 문단을 추측하지 않는다.
+                && (has_picture_shape_square_wrap
+                    || precomputed_body_wrap_line
+                    || body_square_wrap_stored_line)
+                && para.is_some_and(|source| {
+                    stored_wrap_frame::owns_column_row(
+                        source,
+                        comp_line.column_start,
+                        comp_line.segment_width,
+                        &crate::renderer::composer::ParagraphBox::body_for_style(
+                            col_area.width,
+                            para_style,
+                            self.dpi,
+                        ),
+                    )
+                });
             let (effective_margin_left, effective_margin_right) = if physical_frame_rows {
                 // 프레임 구간에는 문단 여백·배제가 이미 들어 있지만, 채움이
                 // 별도로 차감한 들여쓰기는 글자 원점과 가용 폭에도 한 번 적용한다.
                 (line_indent, 0.0)
-            } else if stored_inline_own_margin || stored_textbox_line {
+            } else if stored_inline_own_margin || stored_textbox_line || stored_wrap_column_frame {
                 // 유효한 저장 줄의 시작·폭은 완성된 프레임이다. 문단 여백을
                 // 다시 적용하지 않고 별도 줄 들여쓰기만 소비한다.
                 (line_indent, 0.0)
-            } else if hwp3_password_stored_segment_line_box
+            } else if uses_minimum_cell_frame
+                || hwp3_password_stored_segment_line_box
                 || stored_segment_line_box_cannot_hold_margins
             {
                 (0.0, 0.0)
@@ -6981,9 +7782,11 @@ impl LayoutEngine {
                 effective_margin_left
             };
 
-            // 인라인 Shape가 있는 줄: 텍스트 y를 Shape 하단 baseline에 맞춤
+            // 가운데 저장선을 가진 도형 줄은 글자의 기준선을 위에서 이미
+            // 별도로 계산했다. 배치에서 개체 기준선에 다시 맞추지 않는다.
             let text_y = if has_tac_shape
                 && !empty_tac_guide_has_explicit_shape_height
+                && stored_shape_center.is_none()
                 && raw_lh > max_fs * 1.5
             {
                 // 큰 개체의 저장 기준선과 텍스트 기준선은 같은 물리 위치다.
@@ -7068,9 +7871,9 @@ impl LayoutEngine {
             // typeset 의 wrap_around state machine 매칭 결과 (ColumnContent.wrap_anchors)
             // 가 layout 에 전달되어 본 분기가 동작.
             //
-            // [Task #722] inter-image-text gap 보정 — 한컴 viewer 는 anchor image 의
-            // outer margin_right (HU) 만큼 cs 에 더해 text 시작 x 결정. sw 에서 동일량
-            // 차감하여 가용 폭 정합. WrapAnchorRef.anchor_image_margin_right 활용.
+            // 저장 cs 는 그림 왼쪽 바깥 여백 + 폭 + 오른쪽 바깥 여백까지 포함한 글 시작이고
+            // cs + sw 는 줄 끝이다(HWP5·HWPX 전수 실측, 한컴의 HWP3 변환본도 같다).
+            // 그림 바깥 여백은 저장 줄에 이미 들어 있으므로 여기서 더하지 않는다.
             //
             // `LineSeg.sw`는 문단의 left/right margin을 포함한 source line box 폭이다.
             // 따라서 일반 stored-segment 경로와 마찬가지로 TextLine bbox의 usable width에서는
@@ -7098,8 +7901,7 @@ impl LayoutEngine {
                         }
                     }
                 };
-                let mr = anchor.anchor_image_margin_right;
-                let cs_px = crate::renderer::hwpunit_to_px(cs + mr, self.dpi);
+                let cs_px = crate::renderer::hwpunit_to_px(cs, self.dpi);
                 if synthetic_zone {
                     // 합성 배제 존: 한글의 문단 왼 여백은 **열 기준** 들여쓰기라,
                     // 개체 회피 지점이 이미 여백보다 오른쪽이면 여백은 소진된다.
@@ -7113,7 +7915,7 @@ impl LayoutEngine {
                     // 양(max(0, margin_l - cs))과 오른 여백만 뺀다.
                     let sw_px = if sw > 0 {
                         Some(
-                            (crate::renderer::hwpunit_to_px((sw - mr).max(0), self.dpi)
+                            (crate::renderer::hwpunit_to_px(sw.max(0), self.dpi)
                                 - (effective_margin_left - cs_px).max(0.0)
                                 - effective_margin_right)
                                 .max(0.0),
@@ -7136,15 +7938,14 @@ impl LayoutEngine {
                     // effective_margin_left 에 둔다. 좁힌 줄은 같은 상대 위치를 cs 만큼 옮긴
                     // 자리에서 시작해 저장 줄 상자 끝(cs + sw)에서 끝난다.
                     let _ = base_end;
-                    let shift = crate::renderer::hwpunit_to_px(cs + mr - base_cs, self.dpi);
-                    let avail =
-                        crate::renderer::hwpunit_to_px((sw - mr + base_cs).max(0), self.dpi)
-                            - effective_margin_left;
+                    let shift = crate::renderer::hwpunit_to_px(cs - base_cs, self.dpi);
+                    let avail = crate::renderer::hwpunit_to_px((sw + base_cs).max(0), self.dpi)
+                        - effective_margin_left;
                     (shift, Some(avail.max(0.0)))
                 } else {
                     let sw_px = if sw > 0 {
                         Some(
-                            (crate::renderer::hwpunit_to_px((sw - mr).max(0), self.dpi)
+                            (crate::renderer::hwpunit_to_px(sw.max(0), self.dpi)
                                 - effective_margin_left
                                 - effective_margin_right)
                                 .max(0.0),
@@ -7252,7 +8053,12 @@ impl LayoutEngine {
                         - inline_offset
                         - num_offset,
                 );
-            let equation_tac_line_flow =
+            // 현재 줄로 이미 거른 제어문 목록에는 앞줄 정보가 없다. 여기서 다시
+            // 수식 전용 문단을 채우면 매 줄을 첫 줄로 보고 내어쓰기와 소속을 잃는다.
+            // 프레임/원시 슬롯 소유자는 일반 글줄이 확정한 원점과 폭을 그대로 쓴다.
+            let equation_tac_line_flow = if stored_tac_assignment.is_some() {
+                None
+            } else {
                 crate::renderer::equation_tac_flow::compute_equation_only_tac_line_flow(
                     para,
                     composed,
@@ -7268,7 +8074,8 @@ impl LayoutEngine {
                     } else {
                         equation_continuation_available_width
                     },
-                );
+                )
+            };
             let equation_tac_extra_rows = equation_tac_line_flow
                 .as_ref()
                 .map(|flow| flow.extra_rows)
@@ -7344,9 +8151,10 @@ impl LayoutEngine {
                 } else {
                     line_spacing_px
                 };
-            if equation_tac_extra_rows > 0 {
-                line_node.bbox.height = line_flow_height;
-                if let RenderNodeType::TextLine(ref mut text_line) = line_node.node_type {
+            if let RenderNodeType::TextLine(text_line) = &mut line_node.node_type {
+                text_line.source_flow = Some((comp_line.char_start, render_line_spacing_px));
+                if equation_tac_extra_rows > 0 {
+                    line_node.bbox.height = line_flow_height;
                     text_line.line_height = line_flow_height;
                 }
             }
@@ -7405,9 +8213,29 @@ impl LayoutEngine {
             let has_forced_break = comp_line.has_line_break && !note_line.follows_break;
             // [#6864] 저장 줄 정보나 머리말/꼬리말 위치는 정렬 의미를 바꾸지
             // 않는다. 마지막 줄 분배가 필요한 원본은 파서가 Split으로 전달한다.
-            let needs_justify =
-                needs_word_distribution(alignment, is_last_line_of_para, has_forced_break);
-            let needs_distribute = alignment == Alignment::Distribute;
+            // 다음 줄에서 각주 본문이 시작할 때 남은 첫 줄의 자동 번호는
+            // 원본 한 슬롯이다. 표시한 여러 숫자 사이에는 배분할 경계가 없다.
+            let lone_footnote_number = line_idx == 0
+                && runs_all_whitespace
+                && line_tac_offsets_for_width.is_empty()
+                && note_line.positions.is_empty()
+                && para.is_some_and(|paragraph| {
+                    matches!(paragraph.controls.first(), Some(Control::AutoNumber(number))
+                        if number.number_type == crate::model::control::AutoNumberType::Footnote)
+                })
+                && comp_line
+                    .runs
+                    .iter()
+                    .filter(|run| {
+                        run.display_text
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+                    .count()
+                    == 1;
+            let needs_justify = !lone_footnote_number
+                && needs_word_distribution(alignment, is_last_line_of_para, has_forced_break);
+            let needs_distribute = !lone_footnote_number && alignment == Alignment::Distribute;
 
             let has_tabs = comp_line.runs.iter().any(|r| r.text.contains('\t'));
             let renders_synthetic_wrap_trailing_space = !physical_frame_rows
@@ -7469,7 +8297,13 @@ impl LayoutEngine {
                                     <= effective_col_w + 2.0
                         })
                 });
+            // 문단 「한 줄로 입력」은 줄을 나누지 않고 자간을 좁혀 한 줄에 담는다.
+            // 한 줄로 조합된 이 문단의 넘침은 잘라낼 내용이 아니라 좁힐 대상이다.
+            let line_wrap_squeeze = squeeze_reflowed_cell
+                || composed.lines.len() == 1
+                    && para_style.is_some_and(|style| style.line_wrap_squeeze);
             let suppress_cell_overflow_spacing = cell_ctx.is_some()
+                && !line_wrap_squeeze
                 && total_text_width > available_width * 1.15
                 && !stored_single_line_fits_cell
                 && !stored_ladder_fits_frame;
@@ -7480,6 +8314,37 @@ impl LayoutEngine {
                 stored_single_line_fits_cell && total_text_width > available_width * 1.15;
             let is_hancom_company_pua_logo_line =
                 is_hancom_company_pua_logo_line(comp_line, alignment);
+            // 저장된 본문 글줄 뒤에 글자취급 표만 있는 마지막 줄이 오면,
+            // 한컴 2020·2024 Print는 글줄의 원문 선두 공백에도 양쪽 정렬 여분을
+            // 나눈다. 응시원서에서 숨은 선두 공백 28칸을 자연 폭으로 고정하면
+            // 나머지 여분을 낱말 사이 두 칸이 모두 받아 제목 앞 단어가 밀린다.
+            let justify_prefix_before_saved_table = needs_justify
+                && cell_ctx.is_none()
+                && profile.hwp5_stored_pagination_layout()
+                && !profile.session_edited()
+                && !source_metrics_reflowed
+                && !has_tabs
+                && line_indent == 0.0
+                && line_tac_offsets_for_width.is_empty()
+                && line_idx + 2 == composed.lines.len()
+                && composed.lines[line_idx + 1]
+                    .runs
+                    .iter()
+                    .all(|run| effective_text_for_metrics(run).trim().is_empty())
+                && para.is_some_and(|paragraph| {
+                    // inline_controls의 초기 줄 번호는 소유 증거가 아니다.
+                    // 표 제어의 원본 UTF-16 위치와 다음 저장 줄 시작점을 맞춘다.
+                    paragraph.line_segs.get(line_idx + 1).is_some_and(|next| {
+                        paragraph
+                            .controls
+                            .iter()
+                            .zip(paragraph.control_utf16_positions())
+                            .any(|(control, position)| {
+                                position == next.text_start
+                                    && matches!(control, Control::Table(table) if table.common.treat_as_char)
+                            })
+                    })
+                });
 
             // 생성한 soft-wrap 구분 공백과 개체/탭은 기존 소유·측정 계약을
             // 유지한다. 순수 비분배 정렬 글줄은 가시 점유로
@@ -7510,7 +8375,10 @@ impl LayoutEngine {
                 .chain(click_here_positions.iter().copied())
                 .filter(|pos| *pos >= comp_line.char_start)
                 .min();
-            let mut first_inline_pos = if needs_justify && !is_hancom_company_pua_logo_line {
+            let mut first_inline_pos = if needs_justify
+                && !is_hancom_company_pua_logo_line
+                && !justify_prefix_before_saved_table
+            {
                 first_owned_inline
             } else {
                 Some(comp_line.char_start)
@@ -7621,15 +8489,34 @@ impl LayoutEngine {
             // 공백 한계·잔여 글자 사이 압축은 같은 Justify 계약을 따른다.
             let needs_justify_spacing = needs_justify || negative_justified_last_line;
             // 실제 배치할 run 분할이 확정된 뒤 같은 소유 배열을 만든다.
-            let unjustified_leading_spaces = if needs_justify_spacing
+            let saved_left_tabs = (needs_justify
+                && has_tabs
+                && (profile.hwp5_stored_pagination_layout() || profile.hwpx_stored_layout())
+                && !profile.session_edited())
+            .then(|| {
+                tab_frame::saved_left_tab_count(
+                    para?,
+                    composed,
+                    comp_line,
+                    line_idx,
+                    stored_tab_index_before_line(composed, comp_line),
+                )
+            })
+            .flatten();
+            let unjustified_leading_spaces = if let Some(tabs) = saved_left_tabs {
+                fixed_tab_prefix_by_run(&leading_space_plan.line, tabs)
+            } else if needs_justify_spacing
                 && has_tabs
                 && styles
                     .para_styles
                     .get(composed.para_style_id as usize)
                     .is_some_and(|style| style.auto_tab_left && style.indent < 0.0)
             {
-                fixed_auto_tab_prefix_by_run(&leading_space_plan.line)
-            } else if needs_justify_spacing && !is_hancom_company_pua_logo_line {
+                fixed_tab_prefix_by_run(&leading_space_plan.line, 1)
+            } else if needs_justify_spacing
+                && !is_hancom_company_pua_logo_line
+                && !justify_prefix_before_saved_table
+            {
                 // Both measurement and emitted advances stop indentation at
                 // the same visible owner, including a note marker outside
                 // text runs. A following space belongs to body distribution.
@@ -7667,57 +8554,64 @@ impl LayoutEngine {
                         && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
                 })
                 .map(|(_, (_, correction))| hwpunit_to_px(i32::from(*correction) * 4, self.dpi));
-            let (mut extra_word_sp, extra_char_sp, extra_dash_sp) = if compression.is_some() {
-                (0.0, 0.0, 0.0)
-            } else if is_hancom_company_pua_logo_line {
-                // 이 줄의 trailing space는 뒤의 treat-as-char logo 그림 앞 공백이다.
-                // 회사명 자체에는 자간을 추가하지 않고 이 공백 하나가 남는 폭을 전부
-                // 흡수하게 해야 Hancom PDF의 좌측 회사명·우측 logo 배치가 유지된다.
-                ((available_width - total_text_width).max(0.0), 0.0, 0.0)
-            } else if runs_all_whitespace
-                && !is_last_line_of_para
-                && !has_forced_break
+            // 실제 탭 정지와 선행 공백까지 배치한 뒤 같은 문자 경계를 paint와 커서에 전달한다.
+            let fit_cell_text = squeeze_reflowed_cell
+                && total_text_width > available_width
                 && line_tac_offsets_for_width.is_empty()
-                && !needs_justify
-                && !needs_distribute
-            {
-                // Soft wrapping can consume a row of separator spaces beyond
-                // the frame. Keep their decoration advances instead of fitting
-                // them like glyphs. Paragraph-end/forced-break spaces remain
-                // authored content and retain the normal line-fit contract.
-                (0.0, 0.0, 0.0)
-            } else {
-                compute_line_extra_spacing_with_dash_plan(
-                    comp_line,
-                    leading_space_plan.leading_spaces,
-                    line_tac_offsets_for_width
-                        .iter()
-                        .filter(|(_, width, _)| *width > 0.0)
-                        .count(),
-                    trailing_space_limit,
-                    &leading_space_plan,
-                    soft_wrap_separator_width,
-                    terminal_tracking_for_fit,
-                    &unjustified_leading_spaces,
-                    styles,
-                    visible_line_measure.as_ref(),
-                    alignment,
-                    cell_ctx.is_some(),
-                    needs_justify_spacing,
-                    false,
-                    needs_distribute,
-                    has_tabs,
-                    renders_synthetic_wrap_trailing_space,
-                    suppress_cell_overflow_spacing,
-                    converge_auto_shrink_cell,
-                    total_char_count,
-                    total_text_width,
-                    available_width,
-                    tab_width,
-                    &mut dash_extra_by_run,
-                    note_line.trailing_slots,
-                )
-            };
+                && note_line.positions.is_empty();
+            let (mut extra_word_sp, extra_char_sp, extra_dash_sp) =
+                if compression.is_some() || fit_cell_text {
+                    (0.0, 0.0, 0.0)
+                } else if is_hancom_company_pua_logo_line {
+                    // 이 줄의 trailing space는 뒤의 treat-as-char logo 그림 앞 공백이다.
+                    // 회사명 자체에는 자간을 추가하지 않고 이 공백 하나가 남는 폭을 전부
+                    // 흡수하게 해야 Hancom PDF의 좌측 회사명·우측 logo 배치가 유지된다.
+                    ((available_width - total_text_width).max(0.0), 0.0, 0.0)
+                } else if runs_all_whitespace
+                    && !is_last_line_of_para
+                    && !has_forced_break
+                    && line_tac_offsets_for_width.is_empty()
+                    && !needs_justify
+                    && !needs_distribute
+                {
+                    // Soft wrapping can consume a row of separator spaces beyond
+                    // the frame. Keep their decoration advances instead of fitting
+                    // them like glyphs. Paragraph-end/forced-break spaces remain
+                    // authored content and retain the normal line-fit contract.
+                    (0.0, 0.0, 0.0)
+                } else {
+                    compute_line_extra_spacing_with_dash_plan(
+                        comp_line,
+                        leading_space_plan.leading_spaces,
+                        line_tac_offsets_for_width
+                            .iter()
+                            .filter(|(_, width, _)| *width > 0.0)
+                            .count(),
+                        trailing_space_limit,
+                        &leading_space_plan,
+                        soft_wrap_separator_width,
+                        terminal_tracking_for_fit,
+                        &unjustified_leading_spaces,
+                        styles,
+                        visible_line_measure.as_ref(),
+                        alignment,
+                        cell_ctx.is_some(),
+                        needs_justify_spacing,
+                        false,
+                        needs_distribute,
+                        has_tabs,
+                        renders_synthetic_wrap_trailing_space,
+                        suppress_cell_overflow_spacing,
+                        converge_auto_shrink_cell,
+                        total_char_count,
+                        total_text_width,
+                        available_width,
+                        tab_width,
+                        condense,
+                        &mut dash_extra_by_run,
+                        note_line.trailing_slots,
+                    )
+                };
             if compression.is_none() && !is_hancom_company_pua_logo_line {
                 if let Some(correction) = hwp3_saved_space {
                     // 저장 보정은 당시 글꼴 메트릭으로 계산한 값이다. 현재 줄 구성의
@@ -7956,68 +8850,29 @@ impl LayoutEngine {
                         *head,
                         num_text,
                         marker_end_char_shape_id(para, comp_line.runs.first()),
+                        para_style_is_bullet(styles, composed.para_style_id as usize),
                     )
                     .unwrap_or_else(|| {
                         numbering_marker_text_style(styles, para, comp_line.runs.first(), num_text)
                     });
-                    let num_width = marker_text_width(num_text, &num_style);
-                    // Paragraph numbering precedes the first inline reference.
-                    // The reference advances body text, not the paragraph head.
-                    let marker_x = x - endnote_marker_x_advance + geometry.marker_dx_px;
-                    let num_id = tree.next_id();
-                    let num_node = if let Some(image) = picture_bullet::image(
+                    // 본문과 인라인 표 문단은 동일한 마커 발행 계약을 사용한다.
+                    let num_node = list_marker_paint::node(
+                        tree,
                         styles,
-                        composed.para_style_id as usize,
                         bin_data_content,
-                        section_index,
-                        para_index,
-                        cell_ctx.as_ref(),
-                    ) {
-                        Some(RenderNode::new(
-                            num_id,
-                            RenderNodeType::Image(image),
-                            BoundingBox::new(
-                                marker_x,
-                                y + hwpunit_to_px(comp_line.line_height, self.dpi)
-                                    - num_style.font_size,
-                                num_style.font_size,
-                                num_style.font_size,
-                            ),
-                        ))
-                    } else if picture_bullet::image_reference(
-                        styles,
-                        composed.para_style_id as usize,
-                    )
-                    .is_some()
-                    {
-                        // 외부 Link의 빈 슬롯은 참조를 보존하되 그림·문자 마커를 출력하지 않는다.
-                        None
-                    } else {
-                        Some(RenderNode::new(
-                            num_id,
-                            RenderNodeType::TextRun(TextRunNode {
-                                text: num_text.clone(),
-                                style: num_style,
-                                char_shape_id: None,
-                                para_shape_id: Some(composed.para_style_id),
-                                section_index: Some(section_index),
-                                para_index: Some(para_index),
-                                char_start: None, // 문서 좌표에 포함되지 않음
-                                cell_context: cell_ctx.clone(),
-                                is_para_end: false,
-                                is_line_break_end: false,
-                                rotation: 0.0,
-                                is_vertical: false,
-                                char_overlap: None,
-                                border_fill_id: 0,
-                                baseline,
-                                field_marker: FieldMarkerType::None,
-                                layout_positions: None,
-                                display_text: None,
-                            }),
-                            BoundingBox::new(marker_x, text_y, num_width, line_height),
-                        ))
-                    };
+                        list_marker_paint::MarkerPaint {
+                            text: num_text,
+                            style: num_style,
+                            para_style_id: composed.para_style_id,
+                            source: (section_index, para_index),
+                            cell_context: cell_ctx.clone(),
+                            x: x - endnote_marker_x_advance + geometry.marker_dx_px,
+                            text_y,
+                            line_height,
+                            baseline,
+                            picture_line_bottom: y + hwpunit_to_px(comp_line.line_height, self.dpi),
+                        },
+                    );
                     if let Some(num_node) = num_node {
                         line_node.children.push(num_node);
                     }
@@ -8026,29 +8881,14 @@ impl LayoutEngine {
 
             // 참조 번호의 baseline과 원점도 본문이 실제 소비한 최종 줄 상자를 쓴다.
             if line_idx == 0 && start_line == 0 {
-                let mut marker_x = x - endnote_marker_x_advance;
-                for (number, text, style, control_index, width) in &leading_note_markers {
-                    let id = tree.next_id();
-                    line_node.children.push(RenderNode::new(
-                        id,
-                        RenderNodeType::FootnoteMarker(FootnoteMarkerNode {
-                            number: *number,
-                            text: text.clone(),
-                            base_font_size: style.font_size,
-                            baseline: FootnoteMarkerNode::reference_baseline(
-                                style.font_size,
-                                baseline,
-                            ),
-                            font_family: style.font_family.clone(),
-                            color: style.color,
-                            section_index,
-                            para_index,
-                            control_index: *control_index,
-                        }),
-                        BoundingBox::new(marker_x, text_y, *width, line_height),
-                    ));
-                    marker_x += width;
-                }
+                super::note_reference::append(
+                    tree,
+                    &mut line_node,
+                    &leading_note_markers,
+                    (x - endnote_marker_x_advance, text_y),
+                    (line_height, baseline),
+                    (section_index, para_index),
+                );
             }
 
             // char_offset→x 매핑 (필드 마커 위치 계산용)
@@ -8057,7 +8897,15 @@ impl LayoutEngine {
 
             // 조판부호 모드: 인라인 도형 마커 위치 수집
             let show_ctrl = self.show_control_codes.get();
-            let shape_markers: Vec<(usize, String)> = collect_shape_marker_labels(show_ctrl, para);
+            // 이 줄 글자 범위의 마커만 그린다. 줄 경계 자리는 다음 줄이 갖는다.
+            let line_text_end = composed.lines.get(line_idx + 1).map(|next| next.char_start);
+            let shape_markers: Vec<ShapeMarkerLabel> = collect_shape_marker_labels(show_ctrl, para)
+                .into_iter()
+                .filter(|marker| {
+                    marker.text_position >= comp_line.char_start
+                        && line_text_end.is_none_or(|end| marker.text_position < end)
+                })
+                .collect();
 
             // 각주 마커 위치 수집
             let fn_positions: &[(usize, u16, usize)] = &note_line.positions;
@@ -8162,6 +9010,31 @@ impl LayoutEngine {
             current_line_reserved_tac_picture_height =
                 emit_state.current_line_reserved_tac_picture_height;
 
+            if comp_line.runs.is_empty() {
+                // 번호만 소유한 저장 줄을 텍스트 없는 빈 줄로 버리지 않는다.
+                // 폭 계산과 같은 주석·스타일·선두 제외를 써서 이 줄에 한 번 방출한다.
+                let references = super::note_reference::empty_line(
+                    para,
+                    styles,
+                    fn_positions,
+                    (line_idx == 0 && start_line == 0).then_some(comp_line.char_start),
+                );
+                super::note_reference::append(
+                    tree,
+                    &mut line_node,
+                    &references,
+                    (x, text_y),
+                    (line_height, baseline),
+                    (section_index, para_index),
+                );
+                x += references
+                    .iter()
+                    .map(|reference| reference.width)
+                    .sum::<f64>();
+                char_offset += references.len();
+                emitted_inline_slots += references.len();
+            }
+
             if let Some(para) = para {
                 for child in &mut line_node.children {
                     if let RenderNodeType::TextRun(run) = &mut child.node_type {
@@ -8189,38 +9062,18 @@ impl LayoutEngine {
             }
 
             // 조판부호: 텍스트 뒤에 위치한 미삽입 도형 마커 추가
-            for (smi, (spos, stext)) in shape_markers.iter().enumerate() {
+            for (smi, marker) in shape_markers.iter().enumerate() {
                 if !shape_marker_inserted[smi] {
                     shape_marker_inserted[smi] = true;
-                    let base_style = resolved_to_text_style(styles, 0, 0);
-                    let mut ms = base_style;
-                    ms.color = 0x0000FF;
-                    ms.font_size *= 0.55;
-                    let mw = estimate_text_width(stext, &ms);
-                    let mid = tree.next_id();
-                    let mn = RenderNode::new(
-                        mid,
-                        RenderNodeType::TextRun(TextRunNode {
-                            text: stext.clone(),
-                            style: ms,
-                            char_shape_id: None,
-                            para_shape_id: Some(composed.para_style_id),
-                            section_index: Some(section_index),
-                            para_index: Some(para_index),
-                            char_start: None,
-                            cell_context: cell_ctx.clone(),
-                            is_para_end: false,
-                            is_line_break_end: false,
-                            rotation: 0.0,
-                            is_vertical: false,
-                            char_overlap: None,
-                            border_fill_id: 0,
-                            baseline,
-                            field_marker: FieldMarkerType::ShapeMarker(*spos),
-                            layout_positions: None,
-                            display_text: None,
-                        }),
-                        BoundingBox::new(x, text_y, mw, line_height),
+                    let (mn, mw) = shape_marker_node(
+                        tree,
+                        &marker.label,
+                        resolved_to_text_style(styles, 0, 0),
+                        marker.position,
+                        (x, text_y),
+                        (line_height, baseline),
+                        (composed.para_style_id, section_index, para_index),
+                        &cell_ctx,
                     );
                     line_node.children.push(mn);
                     x += mw;
@@ -8322,6 +9175,7 @@ impl LayoutEngine {
                 &equation_tac_line_flow,
                 EquationTacLineVars {
                     line_idx,
+                    owned_control_row: stored_tac_assignment.is_some(),
                     line_end: end,
                     alignment,
                     available_width,
@@ -8428,6 +9282,21 @@ impl LayoutEngine {
                             })
                     })
                 });
+            // 본문 fit에서 제외한 동일 모양의 말미 공백도 원문 장식을 소유한다.
+            // 남은 줄 폭은 공백 전진이 소비하고 가시 글자의 원점은 유지한다.
+            // 원고지에는 별도의 격자 전진 계약이 있으므로 그 경로에 섞지 않는다.
+            if para.is_none_or(|p| p.layout_cell_grid.is_none())
+                && visible_line_measure
+                    .as_ref()
+                    .is_some_and(|measure| measure.inherited_decoration_tail)
+            {
+                fit_inherited_decoration_tail(&mut line_node);
+            }
+
+            if fit_cell_text {
+                fit_cell_text_advances(&mut line_node, x_start, available_width);
+            }
+
             // 원고지 구역: 글자를 칸에 놓는다. 첫 줄은 들여쓰기만큼 칸을 비운다.
             if let Some(grid) = para.and_then(|p| p.layout_cell_grid) {
                 let cell_px = crate::renderer::hwpunit_to_px(grid.cell, self.dpi);
@@ -8893,7 +9762,7 @@ impl LayoutEngine {
         tac_offsets_px: &[(usize, f64, usize)],
         line_tac_offsets: &[(usize, f64, usize)],
         leading_space_ownership: &LeadingSpaces,
-        shape_markers: &[(usize, String)],
+        shape_markers: &[ShapeMarkerLabel],
         fn_positions: &[(usize, u16, usize)],
         fn_marker_inserted: &mut [bool],
         shape_marker_inserted: &mut [bool],
@@ -8958,19 +9827,19 @@ impl LayoutEngine {
         // 다른 줄의 표가 소유자로 섞인다. caller가 복원한 저장 줄 배정과 마지막
         // run 끝 TAC를 포함한 공통 집합을 그대로 소비한다.
         let line_table_owner = para.and_then(|p| {
-            line_tac_offsets
-                .iter()
-                .find_map(|(_, _, ci)| match p.controls.get(*ci) {
-                    Some(Control::Table(table)) if table.common.treat_as_char => {
-                        let h = hwpunit_to_px(table.common.height as i32, self.dpi);
-                        let mt = hwpunit_to_px(table.outer_margin_top as i32, self.dpi);
-                        super::stored_tac_frame::owned_body_height(
-                            table, h, raw_lh, styles, self.dpi, 0.2,
-                        )
-                        .map(|owned_height| (owned_height, mt))
-                    }
-                    _ => None,
-                })
+            super::stored_tac_frame::line_table_owner(
+                line_tac_offsets
+                    .iter()
+                    .filter_map(|(_, _, ci)| match p.controls.get(*ci) {
+                        Some(Control::Table(table)) if table.common.treat_as_char => {
+                            Some(table.as_ref())
+                        }
+                        _ => None,
+                    }),
+                raw_lh,
+                styles,
+                self.dpi,
+            )
         });
         let is_last_run_of_line = |idx: usize| idx == comp_line.runs.len() - 1;
         // [#5679] 줄-말미 공백에 배정된 배분 여분(extra_word_sp) 회수분.
@@ -9031,38 +9900,18 @@ impl LayoutEngine {
                 None
             };
             // 조판부호: 이 run 시작 위치 이전의 도형 마커를 먼저 삽입
-            for (smi, (spos, stext)) in shape_markers.iter().enumerate() {
-                if !shape_marker_inserted[smi] && *spos <= run_char_pos {
+            for (smi, marker) in shape_markers.iter().enumerate() {
+                if !shape_marker_inserted[smi] && marker.text_position <= run_char_pos {
                     shape_marker_inserted[smi] = true;
-                    let base_style = run.text_style(styles);
-                    let mut ms = base_style;
-                    ms.color = 0x0000FF; // BGR: 빨간색
-                    ms.font_size *= 0.55;
-                    let mw = estimate_text_width(stext, &ms);
-                    let mid = tree.next_id();
-                    let mn = RenderNode::new(
-                        mid,
-                        RenderNodeType::TextRun(TextRunNode {
-                            text: stext.clone(),
-                            style: ms,
-                            char_shape_id: None,
-                            para_shape_id: Some(composed.para_style_id),
-                            section_index: Some(section_index),
-                            para_index: Some(para_index),
-                            char_start: None,
-                            cell_context: cell_ctx.clone(),
-                            is_para_end: false,
-                            is_line_break_end: false,
-                            rotation: 0.0,
-                            is_vertical: false,
-                            char_overlap: None,
-                            border_fill_id: 0,
-                            baseline,
-                            field_marker: FieldMarkerType::ShapeMarker(*spos),
-                            layout_positions: None,
-                            display_text: None,
-                        }),
-                        BoundingBox::new(x, text_y, mw, line_height),
+                    let (mn, mw) = shape_marker_node(
+                        tree,
+                        &marker.label,
+                        run.text_style(styles),
+                        marker.position,
+                        (x, text_y),
+                        (line_height, baseline),
+                        (composed.para_style_id, section_index, para_index),
+                        cell_ctx,
                     );
                     line_node.children.push(mn);
                     x += mw;
@@ -9376,14 +10225,17 @@ impl LayoutEngine {
             };
             // 탭 리더 계산: 탭이 포함된 run에서 채움 기호 정보 추출
             // inline_tabs를 일시 제거하여 tab_stops 기반 위치 계산과 일관되게 함
+            // 탭의 주소와 저장 전진의 시작점은 같은 표시 메트릭에서 얻는다.
+            // 한 글자의 옛한글이 여러 자모로 투영될 수 있다.
+            let metric_text = effective_text_for_metrics(run);
             if has_tabs && run.text.contains('\t') {
                 let saved_inline_tabs = std::mem::take(&mut text_style.inline_tabs);
                 let positions = layout_positions
                     .clone()
-                    .unwrap_or_else(|| compute_char_positions(&run.text, &text_style));
+                    .unwrap_or_else(|| compute_char_positions(metric_text, &text_style));
                 text_style.inline_tabs = saved_inline_tabs;
                 text_style.tab_leaders = extract_tab_leaders_with_extended(
-                    &run.text,
+                    metric_text,
                     &positions,
                     &text_style,
                     &composed.tab_extended,
@@ -9416,7 +10268,7 @@ impl LayoutEngine {
                 if run_tab_count > 0 {
                     let last_inline_idx = run_tab_count - 1;
                     pending_right_tab_render = resolve_last_tab_pending(
-                        &run.text,
+                        metric_text,
                         last_inline_idx,
                         &text_style.inline_tabs,
                         &text_style,
@@ -9541,6 +10393,24 @@ impl LayoutEngine {
                     }
                 })
                 .collect();
+            // 조판부호: run 글자 사이에 든 마커(run 내 상대 위치, 컨트롤 번호, 마커 번호)는
+            // 그 자리에서 run 을 나눠 그린다. run 앞 마커는 위에서, 끝 마커는 다음 run·줄 끝에서 그린다.
+            let run_shape_marks: Vec<(usize, usize, usize)> = if run.inserted_control_text
+                || run.char_overlap.is_some()
+            {
+                Vec::new()
+            } else {
+                shape_markers
+                    .iter()
+                    .enumerate()
+                    .filter(|(smi, marker)| {
+                        !shape_marker_inserted[*smi]
+                            && marker.text_position > run_char_pos
+                            && marker.text_position < run_char_end
+                    })
+                    .map(|(smi, marker)| (marker.text_position - run_char_pos, marker.control, smi))
+                    .collect()
+            };
 
             if run_tacs.is_empty() {
                 // tac 없음: 기존 렌더링 경로
@@ -9650,7 +10520,7 @@ impl LayoutEngine {
                 let mut fn_split_extra = 0.0f64; // 각주 마커 삽입으로 인한 추가 폭
                 let mut emitted_text_width = full_width;
                 {
-                    if run_fn_markers.is_empty() {
+                    if run_fn_markers.is_empty() && run_shape_marks.is_empty() {
                         // 각주 없음: 기존 방식으로 전체 TextRun 생성
                         let run_x = x;
                         let run_id = reserved_shaping_run_id.unwrap_or_else(|| tree.next_id());
@@ -9687,8 +10557,19 @@ impl LayoutEngine {
                         let mut sub_char_offset = char_offset;
                         emitted_text_width = 0.0;
 
-                        for &(rel_pos, fnum, fni, ctrl_idx) in &run_fn_markers {
-                            fn_marker_inserted[fni] = true;
+                        let mut splits: Vec<_> = run_fn_markers
+                            .iter()
+                            .map(|&(rel, fnum, fni, ctrl)| (rel, ctrl, Some((fnum, fni)), None))
+                            .chain(
+                                run_shape_marks
+                                    .iter()
+                                    .map(|&(rel, ctrl, smi)| (rel, ctrl, None, Some(smi))),
+                            )
+                            .collect();
+                        if !run_shape_marks.is_empty() {
+                            splits.sort_by_key(|&(rel, ctrl, _, mark)| (rel, ctrl, mark.is_none()));
+                        }
+                        for &(rel_pos, ctrl_idx, note, mark) in &splits {
                             // 각주 앞 텍스트 세그먼트
                             if rel_pos > seg_start {
                                 let seg_text: String =
@@ -9759,13 +10640,38 @@ impl LayoutEngine {
                                     rel_pos - seg_start
                                 };
                             }
+                            if let Some(smi) = mark {
+                                // 마커는 캐럿 칸을 차지하지 않고 폭만 차지한다.
+                                shape_marker_inserted[smi] = true;
+                                let marker = &shape_markers[smi];
+                                let (mn, mw) = shape_marker_node(
+                                    tree,
+                                    &marker.label,
+                                    run.text_style(styles),
+                                    marker.position,
+                                    (sub_x, text_y),
+                                    (line_height, baseline),
+                                    (composed.para_style_id, section_index, para_index),
+                                    cell_ctx,
+                                );
+                                line_node.children.push(mn);
+                                sub_x += mw;
+                                fn_split_extra += mw;
+                                seg_start = rel_pos;
+                                continue;
+                            }
+                            let Some((fnum, fni)) = note else {
+                                continue;
+                            };
+                            fn_marker_inserted[fni] = true;
                             let reference = super::note_reference::reference(
                                 para.and_then(|p| p.controls.get(ctrl_idx)),
                                 fnum,
-                                text_style.clone(),
+                                styles,
+                                run.char_style_id,
                                 ctrl_idx,
                             );
-                            let sup_w = reference.4;
+                            let sup_w = reference.width;
                             super::note_reference::append(
                                 tree,
                                 line_node,
@@ -9925,19 +10831,26 @@ impl LayoutEngine {
                 // 글상자(TextBox) 자체와 그 내부 텍스트("개화" 같은)는
                 // shape_layout 이 inline_shape_position 을 보고 별도 패스에서 렌더하므로 중복되지 않는다.
 
-                let mut events: Vec<_> = run_tacs
-                    .iter()
-                    .map(|&(position, width, control)| (position, width, control, None))
-                    .chain(
-                        run_fn_markers
-                            .iter()
-                            .map(|&(position, number, index, control)| {
-                                (position, 0.0, control, Some((number, index)))
-                            }),
-                    )
-                    .collect();
-                events.sort_by_key(|&(position, _, control, _)| (position, control));
-                for &(tac_rel, tac_w, tac_ci, note) in &events {
+                let mut events: Vec<_> =
+                    run_tacs
+                        .iter()
+                        .map(|&(position, width, control)| (position, width, control, None, None))
+                        .chain(
+                            run_fn_markers
+                                .iter()
+                                .map(|&(position, number, index, control)| {
+                                    (position, 0.0, control, Some((number, index)), None)
+                                }),
+                        )
+                        .chain(run_shape_marks.iter().map(|&(position, control, smi)| {
+                            (position, 0.0, control, None, Some(smi))
+                        }))
+                        .collect();
+                // 같은 자리의 개체 마커는 그 개체 앞에 그린다.
+                events.sort_by_key(|&(position, _, control, _, mark)| {
+                    (position, control, mark.is_none())
+                });
+                for &(tac_rel, tac_w, tac_ci, note, mark) in &events {
                     // [Issue #3396] 한글은 TAC 표를 "outMargin 포함 폭의 문자"로
                     // 배치한다 — 괘선(테두리)은 pen + outMargin.left 에 그려지고,
                     // 다음 문자는 outMargin.right 뒤에서 시작한다 (오라클 실측:
@@ -10037,14 +10950,33 @@ impl LayoutEngine {
                         x += seg_w;
                         sub_char_offset += seg_char_count;
                     }
+                    if let Some(smi) = mark {
+                        shape_marker_inserted[smi] = true;
+                        let marker = &shape_markers[smi];
+                        let (mn, mw) = shape_marker_node(
+                            tree,
+                            &marker.label,
+                            run.text_style(styles),
+                            marker.position,
+                            (x, text_y),
+                            (line_height, baseline),
+                            (composed.para_style_id, section_index, para_index),
+                            cell_ctx,
+                        );
+                        line_node.children.push(mn);
+                        x += mw;
+                        seg_start = tac_rel;
+                        continue;
+                    }
                     if let Some((number, index)) = note {
                         let reference = super::note_reference::reference(
                             para.and_then(|p| p.controls.get(tac_ci)),
                             number,
-                            text_style.clone(),
+                            styles,
+                            run.char_style_id,
                             tac_ci,
                         );
-                        let width = reference.4;
+                        let width = reference.width;
                         super::note_reference::append(
                             tree,
                             line_node,
@@ -10392,7 +11324,12 @@ impl LayoutEngine {
                                     // 저장 기준선을 쓰던 종전 식은 소유자의 om_top 을
                                     // 잃어 줄 전체가 `0.85×(om_top+om_bottom) − om_top`
                                     // 만큼 내려앉았다 — issue2470 1쪽 결재표 1.31px.
-                                    (y + owner_om_top + (owner_h - table_h) * 0.85).max(y)
+                                    super::stored_tac_frame::companion_table_top(
+                                        y,
+                                        owner_h,
+                                        owner_om_top,
+                                        table_h,
+                                    )
                                 } else {
                                     // [#7049] 글자처럼 취급되는 표는 글자처럼 기준선에
                                     // 앉는다 — 높이의 85% 가 기준선 위, 15% 가 아래다.
@@ -10520,13 +11457,19 @@ impl LayoutEngine {
                     // 상위 런의 리더를 상속하지 않고, 탭을 소유한 조각에서 다시 계산한다.
                     seg_style.tab_leaders.clear();
                     seg_style.line_x_offset = x - col_area.x - tab_origin_shift;
+                    let seg_display = run.display_for_model_range(seg_start, run_chars.len());
+                    let metric_text = crate::renderer::composer::display_projection_metric_text(
+                        &remaining,
+                        seg_display.as_deref().unwrap_or(&remaining),
+                        run.literal_soft_hyphen,
+                    );
                     // 인라인 개체를 통과한 뒤 실제 탭을 소유한 조각의 원점과
                     // 저장 전진을 함께 사용한다. 런의 시작점은 개체 앞일 수 있다.
                     if has_tabs && TextRunNode::ends_with_alignment_tab(&remaining) {
                         let tab_count = remaining.chars().filter(|c| *c == '\t').count();
                         if tab_count > 0 {
                             pending_right_tab_render = resolve_last_tab_pending(
-                                &remaining,
+                                metric_text,
                                 tab_count - 1,
                                 &seg_style.inline_tabs,
                                 &seg_style,
@@ -10538,9 +11481,9 @@ impl LayoutEngine {
                         }
                     }
                     if has_tabs && remaining.contains('\t') {
-                        let positions = compute_char_positions(&remaining, &seg_style);
+                        let positions = compute_char_positions(metric_text, &seg_style);
                         seg_style.tab_leaders = extract_tab_leaders_with_extended(
-                            &remaining,
+                            metric_text,
                             &positions,
                             &seg_style,
                             &composed.tab_extended[inline_tab_cursor_render
@@ -10554,9 +11497,8 @@ impl LayoutEngine {
                                 .min(composed.tab_extended.len())..],
                         );
                     }
-                    let seg_display = run.display_for_model_range(seg_start, run_chars.len());
-                    let seg_w = if let Some(display) = &seg_display {
-                        estimate_text_width_exact(display, &seg_style)
+                    let seg_w = if seg_display.is_some() {
+                        estimate_text_width_exact(metric_text, &seg_style)
                     } else {
                         estimate_text_width(&remaining, &seg_style)
                     };
@@ -11294,17 +12236,14 @@ impl LayoutEngine {
                 };
                 if !note_width_inserted[fni] && in_range {
                     note_width_inserted[fni] = true;
-                    let fn_text = note_marker_text_from_control(
+                    note_width += super::note_reference::reference(
                         para.and_then(|p| p.controls.get(ctrl_idx)),
                         fnum,
-                    );
-                    let sup_size = FootnoteMarkerNode::font_size(ts.font_size);
-                    let sup_ts = TextStyle {
-                        font_size: sup_size,
-                        font_family: ts.font_family.clone(),
-                        ..Default::default()
-                    };
-                    note_width += estimate_text_width_exact(&fn_text, &sup_ts);
+                        styles,
+                        run.char_style_id,
+                        ctrl_idx,
+                    )
+                    .width;
                 }
             }
             // 글자겹침 run: PUA 다자리 숫자는 1글자 폭, 그 외는 font_size * char_count
@@ -11372,33 +12311,33 @@ impl LayoutEngine {
                 seg_start_est = tac_rel;
             }
             // 마지막 세그먼트 처리
-            let mut remaining_est: String = run_chars_est[seg_start_est..].iter().collect();
-            // TAC 로 쪼개지지 않은 런은 통째로 재므로, 표시 길이가 모델과 다르면
-            // **그려지는 글자**로 잰다. 이 자연 폭이 정렬 간격 분배의 기준이라, 모델로
-            // 재면 남는 폭이 과대평가돼 글자가 흩어진다 (Task #3216).
-            if seg_start_est == 0 && run.display_text.is_some() {
-                remaining_est = effective_text_for_metrics(run).to_string();
-            }
+            let remaining_source: String = run_chars_est[seg_start_est..].iter().collect();
+            let display = run.display_for_model_range(seg_start_est, run_chars_est.len());
+            let remaining_est = crate::renderer::composer::display_projection_metric_text(
+                &remaining_source,
+                display.as_deref().unwrap_or(&remaining_source),
+                run.literal_soft_hyphen,
+            );
             ts = ts.for_source_text_fragment(seg_start_est, &run_chars_est);
             ts.line_x_offset = est_x;
             super::leader_tab::apply_cross_run_width(
                 &mut ts,
-                &remaining_est,
+                remaining_est,
                 comp_line,
                 run_idx_est,
                 styles,
             );
             right_tab_fields::apply_block_width(&mut ts, comp_line, run_idx_est, para, styles);
             if !remaining_est.is_empty() {
-                est_x += estimate_text_width_exact(&remaining_est, &ts);
+                est_x += estimate_text_width_exact(remaining_est, &ts);
             }
             // run이 \t로 끝나면 다음 run에 오른쪽/가운데 탭 조정 필요 — Task #290:
             // inline_tabs(composed.tab_extended) 가 LEFT 를 명시하면 cross-run pending 을 설정하지 않는다.
             // [Task #279] trailing 공백 (\t 뒤에 따라오는 ' ') 도 허용 — 목차 소제목의
             // 들여쓰기 문단에서 한컴이 "\t " 형태로 저장하는 케이스가 있음.
             if TextRunNode::ends_with_alignment_tab(&run.text) {
-                let pending_text = if TextRunNode::ends_with_alignment_tab(&remaining_est) {
-                    &remaining_est
+                let pending_text = if TextRunNode::ends_with_alignment_tab(remaining_est) {
+                    remaining_est
                 } else {
                     &run.text
                 };
@@ -11432,6 +12371,17 @@ impl LayoutEngine {
             est_x += note_width;
             run_char_pos_est = run_char_end_est;
             inline_tab_cursor_est += run.text.chars().filter(|c| *c == '\t').count();
+        }
+        if comp_line.runs.is_empty() {
+            est_x += super::note_reference::empty_line(
+                para,
+                styles,
+                fn_positions,
+                (line_idx == 0 && start_line == 0).then_some(comp_line.char_start),
+            )
+            .iter()
+            .map(|reference| reference.width)
+            .sum::<f64>();
         }
         LineWidthEst {
             est_x,
@@ -11485,7 +12435,8 @@ impl LayoutEngine {
                         && super::control_line_seg_index(p, *ci) == Some(vars.line_idx)
                 })
         });
-        let empty_line_tac_allowed = cell_ctx.is_none()
+        let empty_line_tac_allowed = composed.is_caption
+            || cell_ctx.is_none()
             || is_caption_cell_context(cell_ctx.as_ref())
             || owns_boundary_tac
             || generated_picture_row;
@@ -11547,6 +12498,11 @@ impl LayoutEngine {
                         // 셀의 그림·표는 기존 소유 경로가 출력한다. 앞 도형의 가로
                         // 줄 소속만 공유하고, 다른 개체를 여기서 중복 출력하지 않는다.
                         if !empty_line_tac_allowed {
+                            if let Control::Picture(picture) = ctrl {
+                                let (left, _, _, _) =
+                                    tac_picture_outer_margins_px(picture, self.dpi);
+                                tree.defer_picture_left(line_node, tac_ci, img_x + left);
+                            }
                             img_x += tac_w;
                             empty_line_mark_x = img_x;
                             empty_line_logical_end += 1;
@@ -12033,6 +12989,8 @@ fn make_picture_image_node(
             cell_context: cell_ctx.cloned(),
             crop,
             original_size_hu,
+            soft_edge_radius_hu: pic.effects.soft_edge_radius,
+            outer_shadow: pic.outer_shadow(),
             effect: pic.image_attr.effect,
             brightness: pic.image_attr.brightness,
             contrast: pic.image_attr.contrast,
@@ -12195,6 +13153,7 @@ mod issue_2809_split_alignment_tests {
             total_text_width,
             available_width,
             tab_width,
+            0,
             &mut dash_extra_by_run,
             trailing_note_slots,
         )
@@ -12679,6 +13638,7 @@ mod trailing_tac_width_tests {
             tac_controls: Vec::new(),
             footnote_positions: Vec::new(),
             tab_extended: Vec::new(),
+            is_caption: false,
             horizontal_shaping: None,
             frame_geometry: None,
         }
@@ -12710,9 +13670,6 @@ mod trailing_tac_width_tests {
         assert!(tac_offsets_for_line_width(&comp, &offsets, 1).is_empty());
     }
 }
-
-#[cfg(test)]
-mod issue_2439_lineseg_indent_tests;
 
 #[cfg(test)]
 mod issue_1151_v3_helper_tests {
@@ -13011,13 +13968,22 @@ pub fn map_pua_bullet_char(ch: char) -> char {
         0x75 => '\u{25C6}',  // ◆ Black diamond
         0x76 => '\u{2756}',  // ❖ Black diamond minus white X
         0x77 => '\u{2B25}',  // ⬥ Black medium diamond
+        // 원문자 (0x80~0x95). MS 워드에서 온 ①②③ 이 이 대역으로 저장된다.
+        // 웹한글기안기 인쇄는 Haan Wings 의 같은 코드로 ⓪ ①..⑩ ⓿ ❶..❿ 를 그린다.
+        0x80 => '\u{24EA}', // ⓪ Circled digit zero
+        0x81..=0x8A => char::from_u32(0x2460 + (w as u32 - 0x81)).unwrap_or(ch), // ①..⑩
+        0x8B => '\u{24FF}', // ⓿ Negative circled digit zero
+        0x8C..=0x95 => char::from_u32(0x2776 + (w as u32 - 0x8C)).unwrap_or(ch), // ❶..❿
         // 체크/별/점 (0x9E~0xAF)
         0x9E => '\u{00B7}', // · Middle dot
         0x9F => '\u{2022}', // • Bullet
         // [Task #509] 0xA0 → · U+00B7 (Middle dot) — 한컴 PDF 정답지 시각 정합.
         // ▪ U+25AA (Black small square) 영역 아님 (synam-001 사용 영역).
         0xA0 => '\u{00B7}', // · Middle dot
-        0xA1 => '\u{26AA}', // ⚪ Medium white circle
+        // 표시·텍스트 추출용 대응이다. 실제 전진·잉크는 독립 한컴 Print의 Wingdings
+        // 고리 윤곽을 implicit_symbol이 소유하며 ○ 글꼴의 가는 원으로 그리지 않는다.
+        // ⚪(U+26AA)는 대체 글꼴에서 작은 점처럼 보여 점검표 표시가 달라진다.
+        0xA1 => '\u{25CB}', // ○ White circle
         0xA2 => '\u{25CB}', // ○ (Heavy large circle → 근사값)
         0xA3 => '\u{25CB}', // ○ (Very heavy white circle → 근사값)
         0xA4 => '\u{25C9}', // ◉ Fisheye
@@ -13034,6 +14000,8 @@ pub fn map_pua_bullet_char(ch: char) -> char {
         0x46 => '\u{261E}', // ☞ White right pointing index
         0x47 => '\u{261D}', // ☝ White up pointing index
         0x48 => '\u{261F}', // ☟ White down pointing index
+        // 독립 한컴 Print의 Wingdings bdash2. 일반 전각 빈 상자와 구별한다.
+        0xFA => '\u{1F8AD}', // 폭 2/3의 흰 화살표 몸통
         // 체크마크 (0xFB~0xFE)
         0xFB => '\u{2717}', // ✗ Ballot X (근사값)
         0xFC => '\u{2714}', // ✔ Heavy check mark

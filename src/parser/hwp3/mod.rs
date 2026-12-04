@@ -145,6 +145,128 @@ pub(crate) fn check_record_count(count: usize) -> Result<(), io::Error> {
     Ok(())
 }
 
+/// 같은 축 시작 좌표별로 반대 축의 열린 겹침 구간을 색인한다.
+///
+/// 좌표를 정렬한 tree의 각 node에 자식 구간의 합집합을 저장한다. 최소 시작 좌표 이후의
+/// 첫 겹침은 O(log² n)에 찾으며, 후보를 일정 개수만 확인한 뒤 "이웃 없음"으로 바꾸지 않는다.
+/// HWP3 셀 개수는 word이므로 tree 깊이는 최대 16이고 저장 구간 수는 O(n log n)이다.
+struct Hwp3CellStartIndex {
+    starts: Vec<i32>,
+    leaf_base: usize,
+    intervals: Vec<Vec<(i32, i32)>>,
+}
+
+impl Hwp3CellStartIndex {
+    fn new(geo: &[(i32, i32, i32, i32)], horizontal: bool) -> Self {
+        let start = |i: usize| if horizontal { geo[i].0 } else { geo[i].1 };
+        let mut order: Vec<usize> = (0..geo.len()).collect();
+        order.sort_unstable_by_key(|&i| start(i));
+        let mut starts = Vec::new();
+        let mut groups: Vec<Vec<(i32, i32)>> = Vec::new();
+        for i in order {
+            let coordinate = start(i);
+            if starts.last() != Some(&coordinate) {
+                starts.push(coordinate);
+                groups.push(Vec::new());
+            }
+            let interval = if horizontal {
+                (geo[i].1, geo[i].3)
+            } else {
+                (geo[i].0, geo[i].2)
+            };
+            groups.last_mut().expect("coordinate group").push(interval);
+        }
+        let leaf_base = starts.len().max(1).next_power_of_two();
+        let mut intervals = vec![Vec::new(); leaf_base * 2];
+        for (i, mut group) in groups.into_iter().enumerate() {
+            group.sort_unstable();
+            intervals[leaf_base + i] = Self::merge_intervals(&group, &[]);
+        }
+        for node in (1..leaf_base).rev() {
+            intervals[node] = Self::merge_intervals(&intervals[node * 2], &intervals[node * 2 + 1]);
+        }
+        Self {
+            starts,
+            leaf_base,
+            intervals,
+        }
+    }
+
+    fn merge_intervals(left: &[(i32, i32)], right: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        let mut merged: Vec<(i32, i32)> = Vec::with_capacity(left.len() + right.len());
+        let (mut l, mut r) = (0, 0);
+        while l < left.len() || r < right.len() {
+            let next = if r == right.len() || (l < left.len() && left[l] <= right[r]) {
+                let item = left[l];
+                l += 1;
+                item
+            } else {
+                let item = right[r];
+                r += 1;
+                item
+            };
+            if let Some(last) = merged.last_mut() {
+                // 끝점만 맞닿은 구간을 합치면 그 점에 놓인 0높이/0폭 셀의 엄격 겹침
+                // 판정이 달라진다. 원래의 b0 < a1 && b1 > a0 계약을 유지한다.
+                if next.0 < last.1 || next == *last {
+                    last.1 = last.1.max(next.1);
+                    continue;
+                }
+            }
+            merged.push(next);
+        }
+        merged
+    }
+
+    fn next_start(&self, minimum: i32, low: i32, high: i32) -> Option<i32> {
+        let from = self
+            .starts
+            .partition_point(|&coordinate| coordinate < minimum);
+        self.find_first(1, 0, self.leaf_base, from, low, high)
+    }
+
+    fn find_first(
+        &self,
+        node: usize,
+        left: usize,
+        right: usize,
+        from: usize,
+        low: i32,
+        high: i32,
+    ) -> Option<i32> {
+        if right <= from || left >= self.starts.len() {
+            return None;
+        }
+        let intervals = &self.intervals[node];
+        let end = intervals.partition_point(|&(begin, _)| begin < high);
+        if end == 0 || intervals[end - 1].1 <= low {
+            return None;
+        }
+        if right - left == 1 {
+            return Some(self.starts[left]);
+        }
+        let middle = left + (right - left) / 2;
+        self.find_first(node * 2, left, middle, from, low, high)
+            .or_else(|| self.find_first(node * 2 + 1, middle, right, from, low, high))
+    }
+}
+
+/// 같은 행(열)에 걸친 다음 이웃의 시작 변. 기존 40HU 끝 변 반올림 계약은 유지한다.
+fn hwp3_next_cell_starts(geo: &[(i32, i32, i32, i32)], horizontal: bool) -> Vec<Option<i32>> {
+    const SLACK: i32 = 40;
+    let index = Hwp3CellStartIndex::new(geo, horizontal);
+    geo.iter()
+        .map(|&(x0, y0, x1, y1)| {
+            let (start, end, low, high) = if horizontal {
+                (x0, x1, y0, y1)
+            } else {
+                (y0, y1, x0, x1)
+            };
+            index.next_start((end - SLACK).max(start + 1), low, high)
+        })
+        .collect()
+}
+
 // HWP3 spec (한글문서파일구조3.0.md:248) doc_info offset 122 "빈줄감춤"(0 이외=on).
 fn hwp3_hide_empty_line(doc_info: &Hwp3DocInfo) -> bool {
     doc_info.hide_empty_line != 0
@@ -858,7 +980,7 @@ fn hwp3_para_shape_border_fill(
         bf.fill.solid = Some(crate::model::style::SolidFill {
             background_color: color,
             pattern_color: 0,
-            pattern_type: 0,
+            pattern_type: -1,
         });
     }
     Some(bf)
@@ -895,15 +1017,16 @@ const HWP3_SQUARE_WRAP_TEXT_GAP_HU: i32 = 640;
 
 fn hwp3_square_wrap_occupied_width(
     width: i32,
+    left: i32,
     right: i32,
     use_decrypted_layout_contract: bool,
 ) -> i32 {
     if use_decrypted_layout_contract {
         width
     } else {
-        // 배치 단계가 그림 왼쪽 바깥 여백을 원점에 반영한다. 여기서는
-        // 글줄을 막는 오른쪽 바깥 여백만 더해 중복 반영을 피한다.
-        width.saturating_add(right)
+        // 한컴의 HWP5·HWPX 변환본과 같이 저장 줄 시작은 그림의 왼쪽 바깥 여백,
+        // 폭, 오른쪽 바깥 여백을 모두 지난 자리다. 배치는 저장 줄을 그대로 쓴다.
+        width.saturating_add(left).saturating_add(right)
     }
 }
 
@@ -1424,44 +1547,40 @@ fn parse_hwp3_object_dispatch(
             return Ok(Some(true));
         }
 
-        let mut xs_raw = Vec::new();
-        let mut ys_raw = Vec::new();
-
-        for i in 0..cell_count as usize {
-            let offset = i * 27;
-            let cell_info = &cell_buf[offset..offset + 27];
-            let x = (&cell_info[4..6]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
-            let y = (&cell_info[6..8]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
-            let w = (&cell_info[8..10]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
-            let h = (&cell_info[10..12]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
-            xs_raw.push(x);
-            xs_raw.push(x + w);
-            ys_raw.push(y);
-            ys_raw.push(y + h);
-        }
-
-        xs_raw.sort_unstable();
-        ys_raw.sort_unstable();
-
-        let mut xs = Vec::new();
-        for &x in &xs_raw {
-            if let Some(&last) = xs.last() {
-                if i32::abs(x - last) < 40 {
-                    continue;
-                }
-            }
-            xs.push(x);
-        }
-
-        let mut ys = Vec::new();
-        for &y in &ys_raw {
-            if let Some(&last) = ys.last() {
-                if i32::abs(y - last) < 40 {
-                    continue;
-                }
-            }
-            ys.push(y);
-        }
+        // 격자 경계는 셀 왼쪽 변 x 전부(허용치 없음)와 표 오른쪽 끝, 위쪽 변 y 전부와 표 아래쪽 끝이다.
+        // 오른쪽·아래쪽 변은 경계를 만들지 않는다 — 셀 높이 합이 틀보다 짧은 칸이 가짜 행을 만들고,
+        // 1단위 어긋난 변을 허용치로 묶으면 다른 열이 합쳐진다. 셀이 끝나는 자리는 같은 행에 걸친
+        // 오른쪽 이웃의 왼쪽 변(아래는 아래 이웃의 위쪽 변)이다. 한컴 HWP3→HWPX 변환본
+        // (samples/hwp3-sample16-hwp5.hwpx 의 "접 수 번 호"·"사업책임자(주계약자)"·"투입인력 개인별 경력사항
+        // 확인서", hwp3-table-cell-order 한컴 2020 재저장본)의 rowCnt·colCnt·셀 앵커와 일치한다.
+        let geo: Vec<(i32, i32, i32, i32)> = (0..cell_count as usize)
+            .map(|i| {
+                let c = &cell_buf[i * 27..i * 27 + 27];
+                let x = (&c[4..6]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
+                let y = (&c[6..8]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
+                let w = (&c[8..10]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
+                let h = (&c[10..12]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
+                (x, y, x + w, y + h)
+            })
+            .collect();
+        let right = geo.iter().map(|g| g.2).max().unwrap_or(0);
+        let bottom = geo.iter().map(|g| g.3).max().unwrap_or(0);
+        let mut xs: Vec<i32> = geo
+            .iter()
+            .map(|g| g.0)
+            .chain(std::iter::once(right))
+            .collect();
+        let mut ys: Vec<i32> = geo
+            .iter()
+            .map(|g| g.1)
+            .chain(std::iter::once(bottom))
+            .collect();
+        xs.sort_unstable();
+        xs.dedup();
+        ys.sort_unstable();
+        ys.dedup();
+        let next_x = hwp3_next_cell_starts(&geo, true);
+        let next_y = hwp3_next_cell_starts(&geo, false);
 
         table.col_count = if xs.len() > 1 {
             (xs.len() - 1) as u16
@@ -1485,22 +1604,14 @@ fn parse_hwp3_object_dispatch(
             let w = (&cell_info[8..10]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
             let h = (&cell_info[10..12]).read_u16::<LittleEndian>().unwrap_or(0) as i32 * 4;
 
-            let c1 = xs
-                .iter()
-                .position(|&val| (val - x).abs() < 40)
-                .unwrap_or(cell_info[1] as usize);
-            let c2 = xs
-                .iter()
-                .position(|&val| (val - (x + w)).abs() < 40)
-                .unwrap_or(c1 + 1);
-            let r1 = ys
-                .iter()
-                .position(|&val| (val - y).abs() < 40)
-                .unwrap_or(cell_info[0] as usize);
-            let r2 = ys
-                .iter()
-                .position(|&val| (val - (y + h)).abs() < 40)
-                .unwrap_or(r1 + 1);
+            let c1 = xs.binary_search(&x).unwrap_or(cell_info[1] as usize);
+            let c2 = next_x[i]
+                .and_then(|v| xs.binary_search(&v).ok())
+                .unwrap_or(xs.len() - 1);
+            let r1 = ys.binary_search(&y).unwrap_or(cell_info[0] as usize);
+            let r2 = next_y[i]
+                .and_then(|v| ys.binary_search(&v).ok())
+                .unwrap_or(ys.len() - 1);
 
             cell.row = r1 as u16;
             cell.col = c1 as u16;
@@ -1555,7 +1666,7 @@ fn parse_hwp3_object_dispatch(
                 fill.solid = Some(crate::model::style::SolidFill {
                     background_color: color,
                     pattern_color: 0,
-                    pattern_type: 0,
+                    pattern_type: -1,
                 });
                 border_fill.fill = fill;
             }
@@ -2061,6 +2172,7 @@ fn parse_hwp3_object_dispatch(
         line.common.horz_rel_to = horz_rel_to;
         line.common.vert_rel_to = vert_rel_to;
         line.common.treat_as_char = base_pos == 0;
+        line.common.affect_line_spacing = info_buf[60] == 1;
 
         line.common.horizontal_offset =
             ((&info_buf[10..12]).read_i16::<LittleEndian>().unwrap_or(0) as i32 * 4) as u32;
@@ -2081,6 +2193,8 @@ fn parse_hwp3_object_dispatch(
 
         line.drawing.border_line.width = thickness as i32 * 4;
         line.drawing.border_line.color = color as u32;
+        // HWP3 표 47에는 선 종류 필드가 없다. 저장한 굵기의 연속선을 그린다.
+        line.drawing.border_line.attr = u32::from(thickness != 0);
 
         if shade > 0 && shade <= 100 {
             let mut fill = crate::model::style::Fill::default();
@@ -2090,7 +2204,7 @@ fn parse_hwp3_object_dispatch(
             fill.solid = Some(crate::model::style::SolidFill {
                 background_color: fill_color,
                 pattern_color: 0,
-                pattern_type: 0,
+                pattern_type: -1,
             });
             line.drawing.fill = fill;
         }
@@ -2156,11 +2270,16 @@ fn parse_hwp3_object_dispatch(
             0,
             use_decrypted_layout_contract,
         )?;
+        if is_endnote {
+            paragraph::normalize_saved_endnote_marker_size(nested_paragraphs, doc_char_shapes);
+        }
     } else if ch == 29 {
         // 상호 참조
         if header_val1 < 1000000 {
             info_buf.resize(header_val1 as usize, 0);
-            let _ = body_cursor.read_exact(info_buf.as_mut_slice());
+            if let Err(_) = body_cursor.read_exact(info_buf.as_mut_slice()) {
+                return Ok(Some(true));
+            }
         }
     } else if ch == 5 {
         // [Task #877] 필드 코드 (spec §10.1, 표 33): 가변 길이 8 + n bytes.
@@ -2316,6 +2435,19 @@ fn parse_object_control_char(
     if let Some(break_char_loop) = early_return {
         return Ok((i, utf16_len, break_char_loop));
     }
+    // 날짜 코드(8, 표 38, 96바이트)는 문단 리스트·별도 정보 없이 문단 글자 배열 안에
+    // 통째로 실린 고정 크기 특수 문자라, 문단 정보의 글자 수(hchar 단위)가 구조체 전체
+    // (48 hchar)를 센다 — 한/글 저장본 41868(국세청 서식)의 머리말 문단이 글자 수 49 =
+    // 날짜 코드 48 + 문단 끝 1 이다. 위 8바이트 머리(4 hchar)만 세면 문단 끝 뒤의 바이트를
+    // 글자로 읽어 본문 전체가 어긋난다. 날짜 형식(7)은 같은 모양이지만 한/글 저장본
+    // 근거가 아직 없어 종전 계산을 둔다.
+    let fixed_hchars = if ch == 8 { 96 / 2 } else { 4 };
+    // 여기서 `i` 는 머리 4 hchar 다음 자리다. 나머지 hchar 도 같은 IR 위치에 묶는다.
+    let rest = fixed_hchars - 4;
+    for slot in hwp3_char_to_utf16_pos.iter_mut().skip(i).take(rest) {
+        *slot = utf16_len;
+    }
+    i += rest;
 
     let is_non_tac_table = ch == 10
         && parsed_table
@@ -3483,6 +3615,7 @@ fn parse_paragraph_list_inner(
                     let h_off = pic.common.horizontal_offset as i32;
                     let pic_w = hwp3_square_wrap_occupied_width(
                         pic.common.width as i32,
+                        pic.common.margin.left as i32,
                         pic.common.margin.right as i32,
                         use_decrypted_layout_contract,
                     );
@@ -3803,6 +3936,10 @@ fn parse_paragraph_list_inner(
         } else {
             para.line_segs = line_segs;
         }
+        // [#9426] HWP3 줄 정보에는 하이픈 표지가 없다. 한/글의 HWP3 가져오기는 하이픈(24)
+        // 자리에서 나뉜 줄에 HWP5 LineSeg bit 19 를 세우고, 그 비트가 있어야 줄 끝 하이픈을
+        // 그린다. 비트 없이 저장하면 한/글은 같은 줄 나눔에서 하이픈을 지운다.
+        para.sync_auto_hyphenation_tags();
 
         // TAC 표의 줄 높이는 표 자체 높이지만 뒤 간격은 원래 글자 줄의
         // 간격이다. 표 높이에 배율을 곱하거나 일반 HWP3의 간격을 0으로
@@ -4088,6 +4225,7 @@ fn parse_paragraph_list_inner(
                         let h_off = cm.horizontal_offset as i32;
                         let pic_w = hwp3_square_wrap_occupied_width(
                             cm.width as i32,
+                            cm.margin.left as i32,
                             cm.margin.right as i32,
                             use_decrypted_layout_contract,
                         );
@@ -4671,12 +4809,10 @@ fn parse_hwp3_inner(
     }
 
     let max_id = pic_name_to_id.values().max().copied().unwrap_or(0);
+    // 그림 번호마다 연결 레코드 자리를 먼저 채우고, 문서 안에 담긴 그림이 제 자리를 덮는다.
+    // 남은 자리(연결 그림)는 저장 스트림이 없다(`is_link_slot` — 저장할 때 건너뛴다).
     let mut doc_bin_data_content: Vec<crate::model::bin_data::BinDataContent> = (0..max_id)
-        .map(|_| crate::model::bin_data::BinDataContent {
-            id: 0,
-            extension: String::new(),
-            data: Vec::new().into(),
-        })
+        .map(|_| crate::model::bin_data::link_slot())
         .collect();
 
     for content in temp_bin_data_content {
@@ -5161,10 +5297,10 @@ fn normalize_hwp3_note_line_vpos(paragraph: &mut crate::model::paragraph::Paragr
 ///
 /// 대상을 양쪽에서 잠근다 — 문서가 장식을 켰고(`suffix`), 첫 글자가 **자동 번호의
 /// 8유닛 자리표시자**이며(`char_offsets` 가 `0, 8` 로 시작), 그 다음 글자가 바로 그
-/// 장식 문자일 때만 한 글자를 뗀다. 범위 정보를 가진 문단(구역 태그·필드·제목 표시·
-/// 형광펜)은 건드리지 않는다 — 이 문단들에는 해당 채널이 없고, 있으면 오프셋을 함께
-/// 옮겨야 해서 이 수정의 범위가 아니다.
-fn strip_hwp3_note_number_suffix_literal(
+/// 장식 문자일 때만 한 글자를 떼고 자동 번호에 장식을 설정한다.
+/// 리터럴이 없는 문단에서는 자동 번호에 장식만 설정한다. 범위 정보를 가진
+/// 문단(구역 태그·필드·제목 표시·형광펜)의 리터럴은 오프셋과 함께 보존한다.
+fn normalize_hwp3_note_number_suffix(
     paragraphs: &mut [crate::model::paragraph::Paragraph],
     suffix: char,
 ) {
@@ -5176,18 +5312,13 @@ fn strip_hwp3_note_number_suffix_literal(
     let Some(para) = paragraphs.first_mut() else {
         return;
     };
-    if !matches!(
-        para.controls.first(),
-        Some(Control::AutoNumber(an))
-            if matches!(an.number_type, AutoNumberType::Footnote | AutoNumberType::Endnote)
-    ) {
+    let Some(Control::AutoNumber(marker)) = para.controls.first_mut() else {
         return;
-    }
-    if !para.range_tags.is_empty()
-        || !para.field_ranges.is_empty()
-        || !para.title_marks.is_empty()
-        || !para.markpen_marks.is_empty()
-    {
+    };
+    if !matches!(
+        marker.number_type,
+        AutoNumberType::Footnote | AutoNumberType::Endnote
+    ) {
         return;
     }
     // 자리표시자는 글자 하나지만 저장본에서 확장 컨트롤 8 코드유닛을 차지한다(#3504).
@@ -5200,6 +5331,14 @@ fn strip_hwp3_note_number_suffix_literal(
         return;
     }
     if chars.next() != Some(suffix) {
+        marker.suffix_char = suffix;
+        return;
+    }
+    if !para.range_tags.is_empty()
+        || !para.field_ranges.is_empty()
+        || !para.title_marks.is_empty()
+        || !para.markpen_marks.is_empty()
+    {
         return;
     }
 
@@ -5218,6 +5357,8 @@ fn strip_hwp3_note_number_suffix_literal(
         *offset = offset.saturating_sub(removed_units);
     }
     para.char_count = para.char_count.saturating_sub(removed_units);
+    // 자동 번호가 문서 옵션의 장식을 한 번 그리도록 리터럴을 옮긴다.
+    marker.suffix_char = suffix;
     for shape in &mut para.char_shapes {
         if shape.start_pos > removed_at {
             shape.start_pos = shape.start_pos.saturating_sub(removed_units);
@@ -5243,10 +5384,7 @@ fn fixup_hwp3_notes_in_controls(
                 state.footnote_number = state.footnote_number.saturating_add(1);
                 footnote.after_decoration_letter = ')' as u16;
                 footnote.number_shape = 0;
-                strip_hwp3_note_number_suffix_literal(
-                    &mut footnote.paragraphs,
-                    state.number_suffix,
-                );
+                normalize_hwp3_note_number_suffix(&mut footnote.paragraphs, state.number_suffix);
                 fixup_hwp3_notes_in_paragraphs(&mut footnote.paragraphs, state);
             }
             Control::Endnote(endnote) => {
@@ -5255,7 +5393,7 @@ fn fixup_hwp3_notes_in_controls(
                 state.endnote_number = state.endnote_number.saturating_add(1);
                 endnote.after_decoration_letter = ')' as u16;
                 endnote.number_shape = 0;
-                strip_hwp3_note_number_suffix_literal(&mut endnote.paragraphs, state.number_suffix);
+                normalize_hwp3_note_number_suffix(&mut endnote.paragraphs, state.number_suffix);
                 for paragraph in &mut endnote.paragraphs {
                     normalize_hwp3_note_line_vpos(paragraph);
                 }
@@ -5435,6 +5573,12 @@ fn ensure_hwp3_default_outline_numbering(
     for (head, number_format) in numbering.heads.iter_mut().zip(formats) {
         *head = NumberingHead {
             number_format,
+            // HWP3 개요 번호(표 62)는 실제 번호 뒤에서 본문이 이어진다.
+            // 한컴 변환본도 번호를 본문 앞의 문자로 저장한다. 변환한 번호 정의는
+            // 참조 한 자리 칸이 아닌 현재 번호의 전진을 공통 조판에서 소비한다.
+            attr: 1 << 2,
+            // HWP3 기본 개요는 문단 글자 모양을 따르며 문서의 0번을 참조하지 않는다.
+            char_shape_id: u32::MAX,
             ..Default::default()
         };
     }

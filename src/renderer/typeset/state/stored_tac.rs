@@ -34,16 +34,9 @@ impl TypesetState {
                 });
         }
         let dpi = self.data.layout.dpi;
-        let source_origin_hu =
-            if crate::renderer::stored_page_origin::stored_first_margin_is_page_relative(
-                para, next, styles, dpi,
-            ) {
-                0
-            } else {
-                crate::renderer::float_placement::stored_table_column_origin(
-                    para, next, false, None, dpi,
-                )?
-            };
+        let source_origin_hu = crate::renderer::float_placement::stored_table_column_origin(
+            para, next, false, None, styles, dpi,
+        )?;
         Some(StoredColumnFrame {
             source_origin_hu,
             column_anchor_y: self.data.vpos_col_anchor,
@@ -55,6 +48,7 @@ impl TypesetState {
         &mut self,
         para_index: usize,
         paragraphs: &[Paragraph],
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
     ) {
         if self.data.col_count == 1 {
             self.data.vpos_prev_layout_para = Some(para_index);
@@ -95,7 +89,7 @@ impl TypesetState {
                     // Whole paragraph-following tables keep the column's
                     // source axis in paint. A table opening the column owns
                     // the same initial origin as build_single_column.
-                    self.seed_whole_table_column_origin(para_index, paragraphs);
+                    self.seed_whole_table_column_origin(para_index, paragraphs, styles);
                 } else {
                     self.data.vpos_page_base = None;
                     self.data.vpos_lazy_base = None;
@@ -113,6 +107,7 @@ impl TypesetState {
         &mut self,
         para_index: usize,
         paragraphs: &[Paragraph],
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
     ) {
         if let Some(&PageItem::Table {
             para_index: first,
@@ -138,6 +133,7 @@ impl TypesetState {
                         self.data
                             .paragraph_float_placements
                             .get(&(first, control_index)),
+                        styles,
                         self.data.layout.dpi,
                     )
                 });
@@ -261,7 +257,12 @@ impl TypesetState {
             // layout의 단 초기 base와 같은 첫 완전한 표의 저장 줄을 읽는다.
             // PartialTable에는 소비된 컷이 있고, 문단 시작의 들여쓰기·앞 간격은
             // 별도 계약이므로 이 표 원점 조회에 섞지 않는다.
-            stored_table_column_base: self.data.current_items.first().and_then(|item| {
+            // [#8845] 저장 줄 없는 문단 뒤 낡은 간격을 거절해 기준을 옮긴 단에서는 단 첫
+            // 표의 옛 기준이 현재 사다리가 아니다. 옮긴 지연 기준을 쓴다.
+            stored_table_column_base: (!self.data.vpos_rebased_after_unstored_forward)
+                .then_some(())
+                .and_then(|_| self.data.current_items.first())
+                .and_then(|item| {
                 let PageItem::Table { para_index, .. } = item else {
                     return None;
                 };
@@ -271,7 +272,10 @@ impl TypesetState {
                     .filter(|seg| {
                         seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
                     })
-                    .map(|seg| seg.vertical_pos)
+                    // [#8843] 단 첫 표의 축도 커서가 거절한 합성 줄 뒤 앞 점프만큼 함께 옮긴다.
+                    // 그러지 않으면 뒤 저장 TAC 표가 거절한 빈자리를 되살린다(36355707 1쪽:
+                    // 가린 문단 뒤 1920HU — 한/글 Print 는 순차 흐름).
+                    .map(|seg| seg.vertical_pos + self.data.synthetic_forward_rejected_hu)
             }),
         }
     }

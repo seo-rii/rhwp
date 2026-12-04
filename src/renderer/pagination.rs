@@ -22,10 +22,16 @@ pub(crate) fn page_starts_with_hidden_empty_lines(
     para: &Paragraph,
     items: &[PageItem],
     hidden: &std::collections::HashSet<usize>,
+    source_prefix_already_suppressed: bool,
+    stored_ladder_keeps_line: bool,
 ) -> bool {
     // 저장 줄이 없는 빈 문단은 실제 줄 상자를 소유할 수 있다. 저장 쪽의
     // 숨김 표식으로 추정하지 않고 기존 빈 문단 배치에 맡긴다.
-    !para.line_segs.is_empty()
+    !source_prefix_already_suppressed
+        && !para.line_segs.is_empty()
+        // 한/글이 저장한 사다리가 이 빈 줄의 전진을 이미 계상했으면 한/글은 이 줄을 감추지
+        // 않았다. 저장 조판을 그대로 따른다.
+        && !stored_ladder_keeps_line
         // 명시 쪽·구역 나누기를 소유한 문단은 사용자가 만든 줄 상자를
         // 유지한다. 저장 조판에서 추정한 자동 경계만 숨김 대상이 될 수 있다.
         && (!matches!(
@@ -39,6 +45,60 @@ pub(crate) fn page_starts_with_hidden_empty_lines(
             .chars()
             .all(|c| c.is_control() || c.is_whitespace())
         && page_has_only_hidden_empty_lines(items, hidden)
+}
+
+/// 쪽 첫 빈 문단의 저장 줄을 다음 문단의 저장 첫 줄이 「이 줄 위치 + 줄 높이 + 줄간격 + 이
+/// 문단 뒤 간격 + 다음 문단 앞 간격」에서 이어받으면, 한/글은 이 빈 줄을 감추지 않고 줄 상자를
+/// 남겼다(빈 줄 감추기 구역에서도 한/글 2020 Print 가 이 자리에 다음 내용을 둔다: 과업지시서
+/// 2쪽 빈 줄 0 + 1800 + 1080 = 「목 차」 2880, 시장구조조사 100쪽 0 + 1000 + 300 + 앞 간격
+/// 3320 = 「제3절 소결」 4620). 감춘 줄이면 다음 줄은 이 줄의 전진 없이 이어진다. 합성 줄과
+/// 파서가 누적해 만든 사다리(`saved_ladder` 거짓 — HWP3 원본)는 저장 증거가 아니다.
+pub(crate) fn stored_ladder_keeps_empty_line(
+    saved_ladder: bool,
+    para: &Paragraph,
+    next: Option<&Paragraph>,
+    para_styles: &[crate::renderer::style_resolver::ResolvedParaStyle],
+    dpi: f64,
+) -> bool {
+    use crate::model::paragraph::LineSeg;
+    if !saved_ladder {
+        return false;
+    }
+    let (Some(next), [line]) = (next, para.line_segs.as_slice()) else {
+        return false;
+    };
+    let Some(next_line) = next.line_segs.first() else {
+        return false;
+    };
+    if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || next_line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || para.stored_text_partition_is_dirty()
+        || next.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || next.cell_format_vpos_dirty
+    {
+        return false;
+    }
+    let spacing = |p: &Paragraph, before: bool| {
+        para_styles
+            .get(p.para_shape_id as usize)
+            .map_or(0, |style| {
+                crate::renderer::px_to_hwpunit(
+                    if before {
+                        style.spacing_before
+                    } else {
+                        style.spacing_after
+                    },
+                    dpi,
+                )
+            })
+    };
+    let kept_end = i64::from(line.vertical_pos)
+        + i64::from(line.line_height)
+        + i64::from(line.line_spacing)
+        + i64::from(spacing(para, false))
+        + i64::from(spacing(next, true));
+    (i64::from(next_line.vertical_pos) - kept_end).abs() <= 1
 }
 
 pub(crate) fn page_has_only_hidden_empty_lines(
@@ -90,9 +150,26 @@ pub fn estimate_footnote_note_height(footnote: &Footnote, dpi: f64) -> f64 {
     }
 }
 
+/// 각주 구분선 띠의 상한(0.25mm).
+///
+/// [#8997] oracle10k 142 문서 2,921 쪽의 한컴 Print 벡터 좌표에서 첫 각주 줄 위끝 − 구분선
+/// 중심 − 「구분선 아래」 간격이 굵기 0.32·0.48·1.12·1.92·2.72px 모두 같은 0.95px 였다
+/// (rhwp 는 굵기 전체를 더했다). 쪽 아래에 붙는 구역의 위끝은 이 띠로 정해진다.
+/// 띠는 굵기(최소 0.5px)와 이 상한 중 작은 값이다 — 상한을 가는 선에도 그대로 쓰면
+/// 0.48px 이하 문서 7건에서 쪽이 늘었다(한컴 쪽수와 어긋남).
+pub(crate) const FOOTNOTE_SEPARATOR_BAND_MM: f64 = 0.25;
+
+pub(crate) fn footnote_separator_band_px(shape: &FootnoteShape, dpi: f64) -> f64 {
+    super::layout::border_width_to_px(shape.separator_line_width)
+        .max(0.5)
+        .min(FOOTNOTE_SEPARATOR_BAND_MM * dpi / 25.4)
+}
+
+/// 각주 구역에서 구분선이 차지하는 높이: 구분선 위 + 구분선 띠 + 구분선 아래 간격.
+/// 굵은 구분선의 굵기 전체는 이 높이에 들지 않는다([`FOOTNOTE_SEPARATOR_BAND_MM`]).
 pub fn footnote_separator_overhead_px(shape: &FootnoteShape, dpi: f64) -> f64 {
     super::hwpunit_to_px(shape.separator_above_margin_hu() as i32, dpi)
-        + super::layout::border_width_to_px(shape.separator_line_width).max(0.5)
+        + footnote_separator_band_px(shape, dpi)
         + super::hwpunit_to_px(shape.separator_below_margin_hu() as i32, dpi)
 }
 
@@ -187,20 +264,22 @@ fn same_cell_path(a: &[TableFootnotePathEntry], b: &[TableFootnotePathEntry]) ->
         })
 }
 
-fn resolve_endnote_at<'a>(
+pub(crate) fn resolve_endnote_at<'a>(
     host: &'a Paragraph,
     control_index: usize,
     cell_path: &[TableFootnotePathEntry],
 ) -> Option<&'a Endnote> {
     let mut control = host.controls.get(control_index)?;
     for step in cell_path {
-        let Control::Table(table) = control else {
-            return None;
+        // 표는 셀, 글상자는 셀 0의 글상자 문단을 지난다.
+        let paragraphs = match control {
+            Control::Table(table) => &table.cells.get(step.cell_index)?.paragraphs,
+            Control::Shape(shape) if step.cell_index == 0 => {
+                &shape.drawing()?.text_box.as_ref()?.paragraphs
+            }
+            _ => return None,
         };
-        control = table
-            .cells
-            .get(step.cell_index)?
-            .paragraphs
+        control = paragraphs
             .get(step.cell_para_index)?
             .controls
             .get(step.control_index)?;
@@ -212,8 +291,8 @@ fn resolve_endnote_at<'a>(
 }
 
 /// [#7860] 본문 문단 하나가 소유한 미주를 문서 순서로 모은다. 본문 컨트롤의 미주와
-/// 표 셀(중첩 표 포함) 안 미주를 컨트롤 순서대로 내려가며 모은다. 글상자 안 미주는
-/// 아직 다루지 않는다.
+/// 표 셀(중첩 표 포함)·글상자 안 미주를 컨트롤 순서대로 내려가며 모은다. 글상자는
+/// 셀 0 하나인 단계다(미주 번호 매기기와 같은 범위).
 pub(crate) fn paragraph_endnote_refs(
     section_index: usize,
     para_index: usize,
@@ -273,6 +352,27 @@ pub(crate) fn paragraph_endnote_refs_with_storage<'a, S: crate::storage::Storage
                             walk_with_storage(&cell_para.controls, path, Some(top), out, storage)?;
                             path.pop();
                         }
+                    }
+                }
+                Control::Shape(shape) => {
+                    let Some(text_box) = shape.drawing().and_then(|d| d.text_box.as_ref()) else {
+                        continue;
+                    };
+                    if let Some(last) = path.last_mut() {
+                        last.control_index = control_index;
+                    }
+                    let top = top_control_index.unwrap_or(control_index);
+                    for (cell_para_index, box_para) in text_box.paragraphs.iter().enumerate() {
+                        storage.push(
+                            path,
+                            TableFootnotePathEntry {
+                                cell_index: 0,
+                                cell_para_index,
+                                control_index: usize::MAX,
+                            },
+                        )?;
+                        walk_with_storage(&box_para.controls, path, Some(top), out, storage)?;
+                        path.pop();
                     }
                 }
                 _ => {}
@@ -718,15 +818,42 @@ impl ActiveHeaderFooter {
             if *para_idx > page_last_para {
                 continue;
             }
+            // 새 양쪽 선언은 이전 홀수·짝수 선언을 대체한다. 빈 머리말도
+            // 유효한 재정의이며, 복제 실패 전에 기존 선택을 지우지 않는다.
+            let reference = crate::storage::try_clone(hf_ref, storage)?;
+            // 같은 문단의 홀짝 선언은 양쪽 선언보다 구체적이다(#3234).
+            // 뒤 문단의 양쪽 재정의만 이전 선언을 닫는다. 같은 문단 안의
+            // 컨트롤 등장 순서는 우선순위를 바꾸지 않는다.
+            let same_paragraph_defines = |specific| {
+                entries.iter().any(|(owner, _, header, scope)| {
+                    owner == para_idx && header == is_header && *scope == specific
+                })
+            };
             let slot = match (is_header, apply_to) {
-                (true, HeaderFooterApply::Both) => &mut self.header_both,
+                (true, HeaderFooterApply::Both) => {
+                    if !same_paragraph_defines(HeaderFooterApply::Even) {
+                        self.header_even = None;
+                    }
+                    if !same_paragraph_defines(HeaderFooterApply::Odd) {
+                        self.header_odd = None;
+                    }
+                    &mut self.header_both
+                }
                 (true, HeaderFooterApply::Even) => &mut self.header_even,
                 (true, HeaderFooterApply::Odd) => &mut self.header_odd,
-                (false, HeaderFooterApply::Both) => &mut self.footer_both,
+                (false, HeaderFooterApply::Both) => {
+                    if !same_paragraph_defines(HeaderFooterApply::Even) {
+                        self.footer_even = None;
+                    }
+                    if !same_paragraph_defines(HeaderFooterApply::Odd) {
+                        self.footer_odd = None;
+                    }
+                    &mut self.footer_both
+                }
                 (false, HeaderFooterApply::Even) => &mut self.footer_even,
                 (false, HeaderFooterApply::Odd) => &mut self.footer_odd,
             };
-            *slot = Some(crate::storage::try_clone(hf_ref, storage)?);
+            *slot = Some(reference);
         }
         Ok(())
     }
@@ -949,6 +1076,10 @@ pub struct FootnoteFragment {
     pub end_line: usize,
     pub draw_separator: bool,
     pub draw_number: bool,
+    /// 너비가 다른 단으로 이어받아 다시 나눈 조각이면 다시 나누기 시작한 (각주 문단, UTF-16 위치).
+    /// 그 글자부터 뒤 줄을 조각이 그려지는 각주 영역 폭으로 다시 나눈 줄 목록이
+    /// `start_line..end_line`의 축이다(`footnote_frames::refold_note_paragraphs`).
+    pub refold: Option<(usize, u32)>,
 }
 crate::storage::clone_copy!(FootnoteFragment);
 
@@ -1003,6 +1134,7 @@ pub struct ColumnContent {
     pub float_pushed_line_spacings:
         std::collections::HashMap<usize, super::float_placement::FloatPushedFirstLine>,
     /// [#7696] 쪽·종이 기준 자리차지 그림·도형의 밴드가 밀어 확정한 문단 시작(단 상대 px).
+    /// [#8753] 어울림 표 옆 차선에서 흡수 문단 뒤를 잇는 문단의 시작도 같은 계약이다.
     /// 측정(typeset)이 확정하고 배치(layout)가 그 문단의 시작으로 소비한다.
     pub page_band_flow_starts: std::collections::HashMap<usize, f64>,
     /// #6812: 텍스트와 TAC 표가 공유하는 확정 줄 결과(단 상대 좌표).
@@ -1073,8 +1205,9 @@ pub struct OverlayRowFragment {
     pub opening_height: f64,
     pub remaining_height: f64,
     pub owns_stored_frame: bool,
+    pub fully_consumed: bool,
 }
-crate::storage::clone_fields!(OverlayRowFragment, {end_cut, opening_height, remaining_height, owns_stored_frame});
+crate::storage::clone_fields!(OverlayRowFragment, {end_cut, opening_height, remaining_height, owns_stored_frame, fully_consumed});
 
 /// [#4568] 쪽을 넘긴 overlay 표의 잔여 행 조각.
 #[derive(Debug, Clone)]
@@ -1122,21 +1255,16 @@ crate::storage::clone_fields!(WrapAroundPara, {para_index, table_para_index, has
 pub struct WrapAnchorRef {
     /// anchor 문단 인덱스 (그림/표 보유)
     pub anchor_para_index: usize,
-    /// anchor wrap zone column_start (HWPUNIT)
+    /// anchor wrap zone column_start (HWPUNIT). 그림 바깥 여백을 포함한 저장 글 시작이다.
     pub anchor_cs: i32,
     /// anchor wrap zone segment_width (HWPUNIT)
     pub anchor_sw: i32,
-    /// [Task #722] anchor image 의 outer margin_right (HWPUNIT).
-    /// 한컴 viewer 는 inter-image-text gap 으로 image margin_right 를 추가 적용.
-    /// paragraph_layout 의 wrap_anchor 처리에서 cs px 에 +margin_right_px,
-    /// sw px 에서 -margin_right_px 보정 (text 시작 위치와 가용 폭 정합).
-    pub anchor_image_margin_right: i32,
     /// 줄 단위 배제 밴드 — Some((top, bottom)) 이면 문단 시작 기준 상대 y(px)가
     /// 이 구간과 교차하는 줄에만 anchor cs/sw 를 적용한다(출석부 형상). None 이면
     /// 기존처럼 문단 전체에 적용.
     pub band_y_range: Option<(f64, f64)>,
 }
-crate::storage::clone_fields!(WrapAnchorRef, {anchor_para_index, anchor_cs, anchor_sw, anchor_image_margin_right, band_y_range});
+crate::storage::clone_fields!(WrapAnchorRef, {anchor_para_index, anchor_cs, anchor_sw, band_y_range});
 
 /// A spanning cell carries accepted content independently of page-end blank space.
 #[derive(Debug, Clone, PartialEq)]
@@ -1241,6 +1369,8 @@ pub enum PageItem {
         /// 직전 조각에서 내용이 모두 소비된 시작 행의 남은 빈 물리 밴드 높이(px).
         /// `start_cut`은 해당 셀 내용을 숨기고 이 값은 테두리/셀 기하만 보존한다.
         start_row_height_override: Option<f64>,
+        /// 앞 조각이 예약한 자식 행의 미소비 물리 높이. 부모 행 컷과 독립적이다.
+        remaining_child_row: Option<Box<(usize, f64)>>,
         /// 앞 조각의 실제 병합 점유를 반영해 예약에서 확정한 행 높이.
         /// 비어 있으면 기존 측정 경로이며 paint는 확정값을 다시 분배하지 않는다.
         /// [#7531] 쪽을 넘어온 걸침 칸의 끝 행에서 앞 쪽 빈 띠만큼 덜 높이 `(행, px)`.
@@ -1317,6 +1447,7 @@ impl crate::storage::CloneWithStorage for PageItem {
                 row_cursor_is_nested,
                 end_row_height_override,
                 start_row_height_override,
+                remaining_child_row,
                 straddle_row_relief,
                 straddle_page_bands,
                 fragment_row_heights,
@@ -1341,6 +1472,7 @@ impl crate::storage::CloneWithStorage for PageItem {
                     start_row_height_override,
                     storage,
                 )?,
+                remaining_child_row: crate::storage::try_clone(remaining_child_row, storage)?,
                 straddle_row_relief: crate::storage::try_clone(straddle_row_relief, storage)?,
                 straddle_page_bands: crate::storage::try_clone(straddle_page_bands, storage)?,
                 fragment_row_heights: crate::storage::try_clone(fragment_row_heights, storage)?,
@@ -1588,6 +1720,7 @@ impl PageItem {
                 row_cursor_is_nested,
                 end_row_height_override,
                 start_row_height_override,
+                remaining_child_row,
                 straddle_row_relief,
                 straddle_page_bands,
                 fragment_row_heights,
@@ -1606,6 +1739,7 @@ impl PageItem {
                 row_cursor_is_nested: *row_cursor_is_nested,
                 end_row_height_override: *end_row_height_override,
                 start_row_height_override: *start_row_height_override,
+                remaining_child_row: remaining_child_row.clone(),
                 straddle_row_relief: straddle_row_relief.clone(),
                 straddle_page_bands: straddle_page_bands.clone(),
                 fragment_row_heights: fragment_row_heights.clone(),
@@ -1890,7 +2024,6 @@ impl PaginationResult {
                                             as usize,
                                         anchor_cs: v.anchor_cs,
                                         anchor_sw: v.anchor_sw,
-                                        anchor_image_margin_right: v.anchor_image_margin_right,
                                         band_y_range: v.band_y_range,
                                     },
                                 )
@@ -2010,8 +2143,10 @@ crate::storage::clone_fields!(PaginationOpts, {hide_empty_line, respect_vpos_res
 #[derive(Debug, Clone, Copy, Default)]
 struct PaginationSourceContext {
     source_uses_inline_field_reset: bool,
+    saved_vertical_ladder: bool,
     hwp3_converted_missing_lineseg: bool,
     stored_geometry_policy: crate::model::provenance::StoredGeometryPolicy,
+    stored_body_layout: bool,
 }
 crate::storage::clone_copy!(PaginationSourceContext);
 
@@ -2023,15 +2158,20 @@ impl PaginationSourceContext {
             source_uses_inline_field_reset: profile.hwpx_stored_layout()
                 || hwp3_converted_missing_lineseg,
             hwp3_converted_missing_lineseg,
+            saved_vertical_ladder: profile.saved_vertical_ladder(),
             stored_geometry_policy: profile.stored_geometry_policy(),
+            stored_body_layout: !profile.session_edited()
+                && (profile.hwp5_stored_pagination_layout() || profile.hwpx_stored_layout()),
         }
     }
 
     fn from_public_variant(is_hwp3_variant: bool) -> Self {
         Self {
             source_uses_inline_field_reset: is_hwp3_variant,
+            saved_vertical_ladder: !is_hwp3_variant,
             hwp3_converted_missing_lineseg: is_hwp3_variant,
             stored_geometry_policy: is_hwp3_variant.into(),
+            stored_body_layout: false,
         }
     }
 }
@@ -2115,6 +2255,8 @@ impl Paginator {
 }
 
 mod engine;
+mod stored_empty_prefix;
+pub(crate) use stored_empty_prefix::has_two_suppressed_before;
 mod state;
 
 #[cfg(test)]

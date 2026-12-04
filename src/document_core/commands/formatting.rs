@@ -599,7 +599,7 @@ impl DocumentCore {
                         "\"borderRight\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderTop\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderBottom\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
-                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0",
+                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1",
                         "}}"
                     ),
                     char_shape_id
@@ -773,7 +773,7 @@ impl DocumentCore {
                         "\"borderRight\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderTop\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderBottom\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
-                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0",
+                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1",
                         "}}"
                     ),
                     char_shape_id
@@ -795,7 +795,7 @@ impl DocumentCore {
                 "\"borderRight\":{\"type\":0,\"width\":0,\"color\":\"#000000\"},",
                 "\"borderTop\":{\"type\":0,\"width\":0,\"color\":\"#000000\"},",
                 "\"borderBottom\":{\"type\":0,\"width\":0,\"color\":\"#000000\"},",
-                "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0"
+                "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1"
             ).to_string();
         }
         let bf = self
@@ -830,7 +830,7 @@ impl DocumentCore {
                     "\"borderRight\":{\"type\":0,\"width\":0,\"color\":\"#000000\"},",
                     "\"borderTop\":{\"type\":0,\"width\":0,\"color\":\"#000000\"},",
                     "\"borderBottom\":{\"type\":0,\"width\":0,\"color\":\"#000000\"},",
-                    "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0"
+                    "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1"
                 ).to_string()
             }
         }
@@ -910,7 +910,7 @@ impl DocumentCore {
                         "\"borderRight\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderTop\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderBottom\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
-                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0"
+                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1"
                     )
                 )
             }
@@ -922,7 +922,7 @@ impl DocumentCore {
                     "\"borderRight\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                     "\"borderTop\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                     "\"borderBottom\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
-                    "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0"
+                    "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1"
                 )
             )
         };
@@ -987,11 +987,31 @@ impl DocumentCore {
                 let korean_break_unit = (a1 >> 7) & 0x01;
                 let border_connect = (a1 >> 28) & 1 != 0;
                 let border_ignore_margin = (a1 >> 29) & 1 != 0;
+                let raw_lengths = raw_ps.map_or_else(String::new, |raw| {
+                    format!(
+                        concat!(
+                            r#""marginLeftRaw":{},"marginRightRaw":{},"indentRaw":{},"#,
+                            r#""spacingBeforeRaw":{},"spacingAfterRaw":{},"#
+                        ),
+                        raw.margin_left,
+                        raw.margin_right,
+                        raw.indent,
+                        raw.spacing_before,
+                        raw.spacing_after
+                    )
+                });
+                let resolved_left = if is_hwp3_native {
+                    ps.margin_left + ps.indent.min(0.0)
+                } else {
+                    ps.margin_left
+                };
                 format!(
                     concat!(
                         "{{\"alignment\":\"{}\",\"lineSpacing\":{:.1},\"lineSpacingType\":\"{:?}\",",
                         "\"marginLeft\":{:.1},\"marginRight\":{:.1},\"indent\":{:.1},",
                         "\"spacingBefore\":{:.1},\"spacingAfter\":{:.1},\"paraShapeId\":{},",
+                        "{}\"marginLeftPx\":{},\"marginRightPx\":{},\"indentPx\":{},",
+                        "\"spacingBeforePx\":{},\"spacingAfterPx\":{},",
                         "\"headType\":\"{}\",\"paraLevel\":{},\"numberingId\":{},",
                         "\"widowOrphan\":{},\"keepWithNext\":{},\"keepLines\":{},\"pageBreakBefore\":{},",
                         "\"fontLineHeight\":{},\"singleLine\":{},",
@@ -1009,6 +1029,8 @@ impl DocumentCore {
                     raw_ps.map(|r| crate::renderer::hwpunit_to_px(r.spacing_before, self.dpi)).unwrap_or(ps.spacing_before),
                     raw_ps.map(|r| crate::renderer::hwpunit_to_px(r.spacing_after, self.dpi)).unwrap_or(ps.spacing_after),
                     para_shape_id,
+                    raw_lengths, resolved_left, ps.margin_right, ps.indent,
+                    ps.spacing_before, ps.spacing_after,
                     head_str, ps.para_level, ps.numbering_id,
                     widow_orphan, keep_with_next, keep_lines, page_break_before,
                     font_line_height, single_line,
@@ -1037,7 +1059,7 @@ impl DocumentCore {
                         "\"borderRight\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderTop\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
                         "\"borderBottom\":{{\"type\":0,\"width\":0,\"color\":\"#000000\"}},",
-                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":0,",
+                        "\"fillType\":\"none\",\"fillColor\":\"#ffffff\",\"patternColor\":\"#000000\",\"patternType\":-1,",
                         "\"borderSpacing\":[0,0,0,0],",
                         "\"borderConnect\":false,\"borderIgnoreMargin\":false}}"
                     ),
@@ -1156,6 +1178,47 @@ impl DocumentCore {
         new_id as i32
     }
 
+    /// 글자 서식의 `fontName`(글꼴 이름)을 언어 슬롯별 `font_ids` 로 풀어 `mods` 에 넣는다.
+    ///
+    /// 호출자가 글꼴 ID 를 미리 알 수 없는 경우(CLI·에이전트)를 위한 축이다. 이름이 문서에 없으면
+    /// HTML 붙여넣기와 같은 `find_or_register_font_ids` 로 슬롯마다 등록하고, 등록이 일어나면
+    /// DocInfo 패스스루(`raw_stream`)를 무효화해 저장본에 새 글꼴이 실리게 한다.
+    /// `fontId`·`fontIds` 와 함께 주면 어느 쪽이 이길지 모호하므로 오류로 돌린다.
+    pub(crate) fn resolve_font_name_mods(
+        &mut self,
+        mods: &mut crate::model::style::CharShapeMods,
+    ) -> Result<(), HwpError> {
+        let Some(name) = mods.font_name.take() else {
+            return Ok(());
+        };
+        if mods.font_id.is_some() || mods.font_ids.is_some() {
+            return Err(HwpError::RenderError(
+                "fontName 은 fontId·fontIds 와 함께 쓸 수 없음".to_string(),
+            ));
+        }
+        let before: Vec<usize> = self
+            .document
+            .doc_info
+            .font_faces
+            .iter()
+            .map(|slot| slot.len())
+            .collect();
+        let ids = self.find_or_register_font_ids(&name).ok_or_else(|| {
+            HwpError::RenderError(format!("글꼴 이름을 등록할 수 없음: {}", name.trim()))
+        })?;
+        let after = self
+            .document
+            .doc_info
+            .font_faces
+            .iter()
+            .map(|slot| slot.len());
+        if !after.eq(before.iter().copied()) {
+            self.document.doc_info.raw_stream_dirty = true;
+        }
+        mods.font_ids = Some(ids);
+        Ok(())
+    }
+
     /// 글자 서식 적용 (네이티브) — 본문 문단
     pub fn apply_char_format_native(
         &mut self,
@@ -1176,6 +1239,7 @@ impl DocumentCore {
         }
 
         let mut mods = parse_char_shape_mods(props_json);
+        self.resolve_font_name_mods(&mut mods)?;
         // border/fill JSON이 있으면 BorderFill 생성/재사용하여 border_fill_id 설정
         if json_has_border_keys(props_json) {
             let bf_id = self.create_border_fill_from_json(props_json);
@@ -1359,7 +1423,19 @@ impl DocumentCore {
         end_offset: usize,
         props_json: &str,
     ) -> Result<String, HwpError> {
+        // 실패한 주소는 글꼴·테두리를 등록하기 전에 거부한다.
+        let base_ids = self
+            .get_cell_paragraph_ref(
+                sec_idx,
+                parent_para_idx,
+                control_idx,
+                cell_idx,
+                cell_para_idx,
+            )
+            .ok_or_else(|| HwpError::RenderError("셀 문단을 찾을 수 없음".to_string()))?
+            .char_shape_ids_in_range(start_offset, end_offset);
         let mut mods = parse_char_shape_mods(props_json);
+        self.resolve_font_name_mods(&mut mods)?;
         if json_has_border_keys(props_json) {
             let bf_id = self.create_border_fill_from_json(props_json);
             mods.border_fill_id = Some(bf_id);
@@ -1367,16 +1443,6 @@ impl DocumentCore {
 
         // 선택 안의 원본 모양 각각에 속성을 병합한다.
         {
-            let para = self
-                .get_cell_paragraph_ref(
-                    sec_idx,
-                    parent_para_idx,
-                    control_idx,
-                    cell_idx,
-                    cell_para_idx,
-                )
-                .ok_or_else(|| HwpError::RenderError("셀 문단을 찾을 수 없음".to_string()))?;
-            let base_ids = para.char_shape_ids_in_range(start_offset, end_offset);
             let ids = self.document.modified_char_shape_ids(base_ids, &mods);
 
             // 셀 문단에 범위 적용
@@ -1472,15 +1538,16 @@ impl DocumentCore {
             );
         }
 
-        let mut mods = parse_char_shape_mods(props_json);
-        if json_has_border_keys(props_json) {
-            let bf_id = self.create_border_fill_from_json(props_json);
-            mods.border_fill_id = Some(bf_id);
-        }
         let base_ids = {
             let para = self.get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?;
             para.char_shape_ids_in_range(start_offset, end_offset)
         };
+        let mut mods = parse_char_shape_mods(props_json);
+        self.resolve_font_name_mods(&mut mods)?;
+        if json_has_border_keys(props_json) {
+            let bf_id = self.create_border_fill_from_json(props_json);
+            mods.border_fill_id = Some(bf_id);
+        }
         let ids = self.document.modified_char_shape_ids(base_ids, &mods);
         {
             let para = self.get_cell_paragraph_mut_by_path(sec_idx, parent_para_idx, path)?;
@@ -2654,7 +2721,23 @@ impl DocumentCore {
                 if idx < para.ctrl_data_records.len() {
                     para.ctrl_data_records.remove(idx);
                 }
+                // 뒤 누름틀의 컨트롤 번호도 하나 당긴다.
+                for range in &mut para.field_ranges {
+                    if range.control_idx > idx {
+                        range.control_idx -= 1;
+                    }
+                }
                 para.forget_para_text_if_emptied();
+                Self::remap_active_field_root_control(
+                    &mut self.active_field,
+                    section_idx,
+                    para_idx,
+                    |index| match index.cmp(&idx) {
+                        std::cmp::Ordering::Less => Some(index),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(index - 1),
+                    },
+                );
             }
         } else {
             let ph = PageHide {
@@ -2672,6 +2755,11 @@ impl DocumentCore {
                 // 새 컨트롤 삽입 (문단 맨 앞)
                 para.controls.insert(0, Control::PageHide(ph));
                 para.ctrl_data_records.insert(0, None);
+                // 문단 맨 앞에 끼우므로 누름틀의 컨트롤 번호가 모두 하나 밀린다.
+                for range in &mut para.field_ranges {
+                    range.control_idx += 1;
+                }
+                self.shift_active_field_for_control_insert(section_idx, para_idx, 0);
             }
         }
 
@@ -2710,6 +2798,271 @@ impl DocumentCore {
             }
         }
         Ok("{\"ok\":true,\"exists\":false}".to_string())
+    }
+
+    /// 문서 전체 쪽 번호의 쪽에 적용되는 감추기 조판 부호를 문서 순서로 돌려준다(마지막 것이 그 쪽을
+    /// 정한다). 본문 문단 시작 쪽이 아니라 조판처럼 조판 부호가 놓인 줄의 쪽을 따르므로 앞 쪽에서
+    /// 이어지는 문단 가운데와 표 셀 안의 것도 찾는다.
+    pub fn get_page_hides_on_page_native(
+        &self,
+        page: u32,
+    ) -> Result<String, crate::error::HwpError> {
+        use crate::model::control::Control;
+        let (section_idx, sources) = self.page_hide_sources_on_page(page)?;
+        let mut items = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let para = self.page_hide_source_paragraph(section_idx, source)?;
+            let Some(Control::PageHide(ph)) = para.controls.get(source.control) else {
+                continue;
+            };
+            let path: Vec<String> = source
+                .path
+                .iter()
+                .map(|(ci, cell, cpi)| {
+                    format!(
+                        "{{\"controlIndex\":{},\"cellIndex\":{},\"cellParaIndex\":{}}}",
+                        ci, cell, cpi
+                    )
+                })
+                .collect();
+            items.push(format!(
+                "{{\"para\":{},\"cellPath\":[{}],\"controlIdx\":{},\"hideHeader\":{},\"hideFooter\":{},\"hideMasterPage\":{},\"hideBorder\":{},\"hideFill\":{},\"hidePageNum\":{}}}",
+                source.para,
+                path.join(","),
+                source.control,
+                ph.hide_header,
+                ph.hide_footer,
+                ph.hide_master_page,
+                ph.hide_border,
+                ph.hide_fill,
+                ph.hide_page_num
+            ));
+        }
+        Ok(format!(
+            "{{\"ok\":true,\"section\":{},\"hides\":[{}]}}",
+            section_idx,
+            items.join(",")
+        ))
+    }
+
+    /// 한/글 12.30 쪽 > 감추기처럼 쪽의 감추기를 정한다. 그 쪽의 감추기 조판 부호를 모두 지우고, 하나라도
+    /// 켜면 캐럿 자리(본문 문단 또는 `cell_path` 의 셀 문단의 `char_offset`, 글자 기준)에 새로 넣는다.
+    /// 한/글도 거듭 설정하면 앞 부호를 캐럿 자리로 옮겨 그 쪽에 하나만 남긴다.
+    pub fn set_page_hide_on_page_native(
+        &mut self,
+        page: u32,
+        para_idx: usize,
+        cell_path: &[(usize, usize, usize)],
+        char_offset: usize,
+        ph: crate::model::control::PageHide,
+    ) -> Result<String, crate::error::HwpError> {
+        use crate::error::HwpError;
+        use crate::model::control::Control;
+        let (section_idx, mut sources) = self.page_hide_sources_on_page(page)?;
+        if para_idx >= self.document.sections[section_idx].paragraphs.len() {
+            return Err(HwpError::RenderError("문단 범위 초과".to_string()));
+        }
+        // Resolve the complete destination before removing any existing page marks.
+        let target = if cell_path.is_empty() {
+            &self.document.sections[section_idx].paragraphs[para_idx]
+        } else {
+            self.resolve_paragraph_by_path(section_idx, para_idx, cell_path)?
+        };
+        if char_offset > target.text.chars().count() {
+            return Err(HwpError::RenderError("글자 위치 범위 초과".into()));
+        }
+        let mut cell_path = cell_path.to_vec();
+        // 한 문단 안에서 뒤 조판 부호부터 지워야 앞 컨트롤 번호가 그대로 남는다.
+        sources.sort_by_key(|source| {
+            let mut key = vec![source.para];
+            key.extend(
+                source
+                    .path
+                    .iter()
+                    .flat_map(|&(ci, cell, cpi)| [ci, cell, cpi]),
+            );
+            key.push(source.control);
+            std::cmp::Reverse(key)
+        });
+        let mut reflow: Vec<(usize, Vec<(usize, usize, usize)>)> = Vec::new();
+        for source in &sources {
+            self.page_hide_source_paragraph_mut(section_idx, source)?
+                .remove_control(source.control);
+            // 본문 문단의 조판 부호를 빼면 활성 누름틀의 뿌리 컨트롤 번호도 당긴다.
+            if source.path.is_empty() {
+                Self::remap_active_field_root_control(
+                    &mut self.active_field,
+                    section_idx,
+                    source.para,
+                    |index| match index.cmp(&source.control) {
+                        std::cmp::Ordering::Less => Some(index),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(index - 1),
+                    },
+                );
+            }
+            // 캐럿 셀 경로가 지난 문단에서 앞 컨트롤이 빠지면 경로의 표 번호를 당긴다.
+            if source.para == para_idx {
+                for k in 0..cell_path.len() {
+                    if source.path[..] == cell_path[..k] && source.control < cell_path[k].0 {
+                        cell_path[k].0 -= 1;
+                    }
+                }
+            }
+            reflow.push((source.para, source.path.clone()));
+        }
+        let mut inserted = None;
+        let any = ph.hide_header
+            || ph.hide_footer
+            || ph.hide_master_page
+            || ph.hide_border
+            || ph.hide_fill
+            || ph.hide_page_num;
+        if any {
+            let paragraph = if cell_path.is_empty() {
+                &mut self.document.sections[section_idx].paragraphs[para_idx]
+            } else {
+                self.get_cell_paragraph_mut_by_path(section_idx, para_idx, &cell_path)?
+            };
+            let insert_idx = crate::document_core::helpers::find_control_text_positions(paragraph)
+                .iter()
+                .position(|&pos| pos > char_offset)
+                .unwrap_or(paragraph.controls.len());
+            paragraph.align_ctrl_data_records();
+            paragraph.controls.insert(insert_idx, Control::PageHide(ph));
+            paragraph.ctrl_data_records.insert(insert_idx, None);
+            paragraph.shift_for_inline_control_insert(insert_idx, char_offset);
+            paragraph.char_count += 8;
+            paragraph.control_mask |= 1u32 << 0x0015;
+            paragraph.has_para_text = true;
+            if cell_path.is_empty() {
+                self.shift_active_field_for_control_insert(section_idx, para_idx, insert_idx);
+            }
+            inserted = Some(insert_idx);
+            reflow.push((para_idx, cell_path.clone()));
+        }
+        reflow.sort();
+        reflow.dedup();
+        self.document.sections[section_idx].raw_stream = None;
+        for (para, path) in reflow {
+            match path.last() {
+                None => self.reflow_paragraph(section_idx, para),
+                Some(&(_, _, cell_para)) => {
+                    self.reflow_cell_paragraph_by_path(section_idx, para, &path, cell_para)
+                }
+            }
+        }
+        if let Some(control) = inserted {
+            let paragraph = if cell_path.is_empty() {
+                &mut self.document.sections[section_idx].paragraphs[para_idx]
+            } else {
+                self.get_cell_paragraph_mut_by_path(section_idx, para_idx, &cell_path)?
+            };
+            // 폭 없는 조판 부호가 줄 끝에 붙으면 앞 줄(앞 쪽)에 매핑된다. 캐럿이 놓인 다음 줄 첫머리에 둔다.
+            if let Some(&at) = paragraph.control_utf16_positions().get(control) {
+                for seg in paragraph.line_segs.iter_mut().skip(1) {
+                    if seg.text_start == at + 8 {
+                        seg.text_start = at;
+                    }
+                }
+            }
+        }
+        self.recompose_section(section_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+        Ok(crate::document_core::helpers::json_ok())
+    }
+
+    fn page_hide_sources_on_page(
+        &self,
+        page: u32,
+    ) -> Result<(usize, Vec<crate::renderer::page_number::PageHideSource>), crate::error::HwpError>
+    {
+        let mut offset = 0usize;
+        for (section_idx, pr) in self.pagination.iter().enumerate() {
+            let local = (page as usize).wrapping_sub(offset);
+            if local < pr.pages.len() {
+                let mut sources = crate::renderer::page_number::page_hide_sources(
+                    &pr.pages,
+                    &self.document.sections[section_idx].paragraphs,
+                );
+                // 한/글 12.30은 표 셀 안 감추기를 표가 처음 놓인 쪽에 적용하지만(조판), 감추기 창은
+                // 조판 부호가 실제로 놓인 쪽에서 읽고 고친다. 나뉜 표의 둘째 쪽 셀에 넣은 것은 그 쪽에서 보인다.
+                // 중첩 표 안의 것은 그 중첩 표가 놓인 바깥 셀 자리로 찾는다(중첩 표는 쪽을 나누지 않는다).
+                for source in &mut sources {
+                    let Some(&(ci, cell, cpi)) = source.path.first() else {
+                        continue;
+                    };
+                    let outer = crate::renderer::page_number::PageHideSource {
+                        path: source.path[..1].to_vec(),
+                        control: source.path.get(1).map_or(source.control, |step| step.0),
+                        ..source.clone()
+                    };
+                    let para = self.page_hide_source_paragraph(section_idx, &outer)?;
+                    let Some(&at) =
+                        crate::document_core::helpers::find_control_text_positions(para)
+                            .get(outer.control)
+                    else {
+                        continue;
+                    };
+                    if let Some(&placed) = self
+                        .find_pages_for_cell_position(
+                            section_idx,
+                            source.para,
+                            ci,
+                            cell,
+                            Some((cpi, at)),
+                        )?
+                        .first()
+                    {
+                        source.page = (placed as usize).wrapping_sub(offset);
+                    }
+                }
+                sources.retain(|source| source.page == local);
+                return Ok((section_idx, sources));
+            }
+            offset += pr.pages.len();
+        }
+        Err(crate::error::HwpError::PageOutOfRange(page))
+    }
+
+    fn page_hide_source_paragraph(
+        &self,
+        section_idx: usize,
+        source: &crate::renderer::page_number::PageHideSource,
+    ) -> Result<&crate::model::paragraph::Paragraph, crate::error::HwpError> {
+        use crate::model::control::Control;
+        let missing =
+            || crate::error::HwpError::RenderError("감추기 자리를 찾을 수 없습니다".to_string());
+        let mut para = self.document.sections[section_idx]
+            .paragraphs
+            .get(source.para)
+            .ok_or_else(missing)?;
+        for &(ci, cell, cpi) in &source.path {
+            let Some(Control::Table(table)) = para.controls.get(ci) else {
+                return Err(missing());
+            };
+            para = table
+                .cells
+                .get(cell)
+                .and_then(|cell| cell.paragraphs.get(cpi))
+                .ok_or_else(missing)?;
+        }
+        Ok(para)
+    }
+
+    fn page_hide_source_paragraph_mut(
+        &mut self,
+        section_idx: usize,
+        source: &crate::renderer::page_number::PageHideSource,
+    ) -> Result<&mut crate::model::paragraph::Paragraph, crate::error::HwpError> {
+        if source.path.is_empty() {
+            return self.document.sections[section_idx]
+                .paragraphs
+                .get_mut(source.para)
+                .ok_or_else(|| crate::error::HwpError::RenderError("문단 범위 초과".to_string()));
+        }
+        self.get_cell_paragraph_mut_by_path(section_idx, source.para, &source.path)
     }
 
     /// 구역의 쪽 번호 매기기(`pgnp`)를 읽는다 (#7635).

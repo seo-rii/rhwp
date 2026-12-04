@@ -230,8 +230,11 @@ pub(crate) fn compose_paragraph_in_context_with_storage<S: crate::storage::Stora
         storage,
     )
 }
-pub(crate) fn compose_paragraph_for_metric_requests(para: &Paragraph) -> ComposedParagraph {
-    compose_paragraph_scoped(para, true, None)
+pub(crate) fn compose_paragraph_for_metric_requests(
+    para: &Paragraph,
+    styles: &ResolvedStyleSet,
+) -> ComposedParagraph {
+    compose_paragraph_scoped(para, true, styles.legacy_body_symbols.then_some(styles))
 }
 
 fn compose_paragraph_scoped(
@@ -261,6 +264,18 @@ fn try_compose_paragraph_scoped<S: crate::storage::Storage>(
     )
 }
 
+fn try_compose_paragraph_with_table_owner<S: crate::storage::Storage>(
+    para: &Paragraph,
+    protect_metrics: bool,
+    metric_styles: Option<&ResolvedStyleSet>,
+    table_owner: caption_paragraph::BlockTableOwner,
+    storage: &S,
+) -> Result<ComposedParagraph, S::Error> {
+    try_compose_paragraph_with_owners(
+        para, protect_metrics, metric_styles, table_owner, &[], storage,
+    )
+}
+
 fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
     para: &Paragraph,
     protect_metrics: bool,
@@ -268,14 +283,36 @@ fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
     frame_tables: &[(usize, u32)],
     storage: &S,
 ) -> Result<ComposedParagraph, S::Error> {
+    try_compose_paragraph_with_owners(
+        para,
+        protect_metrics,
+        metric_styles,
+        caption_paragraph::BlockTableOwner::PageItems,
+        frame_tables,
+        storage,
+    )
+}
+
+// 캡션 문단의 소유권과 실제 프레임이 발행한 표 소속을 함께 소비한다.
+// 어느 경로도 선언 폭으로 다시 판정해 이미 배정한 표를 블록 줄로 옮기지 않는다.
+fn try_compose_paragraph_with_owners<S: crate::storage::Storage>(
+    para: &Paragraph,
+    protect_metrics: bool,
+    metric_styles: Option<&ResolvedStyleSet>,
+    table_owner: caption_paragraph::BlockTableOwner,
+    frame_tables: &[(usize, u32)],
+    storage: &S,
+) -> Result<ComposedParagraph, S::Error> {
     // [Task #991] HWP5 parser 의 inline marker 누락 보정 (rendering 전용)
     let synth_para = try_synthesize_marker_paragraph(para, storage)?;
     let para = synth_para.as_ref().unwrap_or(para);
 
-    let mut lines = try_compose_lines(para, storage)?;
+    let legacy_symbols = metric_styles.is_some_and(|styles| styles.legacy_body_symbols);
+    let mut lines = try_compose_lines(para, legacy_symbols, storage)?;
     if let Some(styles) = metric_styles {
         punctuation_slots::try_resolve_run_slots(
             &mut lines,
+            &para.text,
             styles,
             crate::renderer::para_has_no_stored_line_segs(para),
             storage,
@@ -294,7 +331,7 @@ fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
                     Some((pos, inline_picture_size_hu(p).0, i))
                 }
                 Control::Shape(s) if s.common().treat_as_char => {
-                    Some((pos, s.common().width as i32, i))
+                    Some((pos, inline_shape_width_hu(s), i))
                 }
                 Control::Equation(eq) if eq.common.treat_as_char => {
                     // HWP 저장값을 사용 — 한컴 편집기가 실제 폰트로 계산한 정확한 너비
@@ -307,10 +344,11 @@ fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
                 Control::Form(f) if f.common.treat_as_char => Some((pos, f.width as i32, i)),
                 Control::Table(t)
                     if t.common.treat_as_char
-                        && (frame_tables.iter().any(|&(owner, _)| owner == i)
-                        || super::height_measurer::is_tac_table_inline_in_para(
-                            t, seg_width, para,
-                        )) =>
+                        && (table_owner == caption_paragraph::BlockTableOwner::Paragraph
+                            || frame_tables.iter().any(|&(owner, _)| owner == i)
+                            || super::height_measurer::is_tac_table_inline_in_para(
+                                t, seg_width, para,
+                            )) =>
                 {
                     // [#5785 후속] 선언 폭 우선.
                     let table_width: u32 = t.flow_width_hu();
@@ -426,6 +464,7 @@ fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
         } else {
             storage.copy_slice(&para.tab_extended)?
         },
+        is_caption: table_owner == caption_paragraph::BlockTableOwner::Paragraph,
         horizontal_shaping: None,
         frame_geometry: None,
     };
@@ -433,10 +472,19 @@ fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
     if let Some(styles) = metric_styles {
         equation_line_metrics::try_refresh_equation_rows(&mut composed, para, styles, storage)?;
         empty_line_metrics::refresh_with_storage(&mut composed, para, styles, storage)?;
-        inline_picture_metrics::refresh_picture_rows_with_storage(&mut composed, para, styles, storage)?;
+        inline_picture_metrics::refresh_picture_rows_with_storage(
+            &mut composed,
+            para,
+            styles,
+            storage,
+        )?;
     }
 
-    supplemental_clusters::preserve_literal_spaces_with_storage(&mut composed, &para.literal_figure_spaces, storage)?;
+    supplemental_clusters::preserve_literal_spaces_with_storage(
+        &mut composed,
+        &para.literal_figure_spaces,
+        storage,
+    )?;
 
     // CharOverlap 글자를 조합된 텍스트에 삽입
     try_inject_char_overlap_text(&mut composed, para, metric_styles, storage)?;
@@ -444,10 +492,10 @@ fn try_compose_paragraph_scoped_with_frame_tables<S: crate::storage::Storage>(
     // PUA 테두리 숫자(사각형/원형 안의 숫자) → CharOverlap 런으로 변환
     try_convert_pua_enclosed_numbers(&mut composed, storage)?;
 
-    // Hanyang-PUA 옛한글 / 한컴 PUA와 legacy 제품명 표시 문자열 변환 (렌더링·측정용)
+    // Hanyang-PUA 옛한글 / 한컴 PUA의 표시 문자열 변환 (렌더링·측정용)
     // 제어 표기의 소프트 하이픈만 줄 끝에 표시한다. 모델 글자와 offset은 유지한다.
     let soft_hyphen_control = para.control_mask & (1u32 << 0x0018) != 0;
-    try_convert_pua_display_text(&mut composed, soft_hyphen_control, metric_styles, storage)?;
+    try_convert_pua_display_text(&mut composed, para, soft_hyphen_control, metric_styles, storage)?;
 
     // Keep existing display projection intact; inserted control text has no source span.
     if protect_metrics {
@@ -592,8 +640,101 @@ pub(crate) fn tac_host_trailing_spacing(
 /// 다음 문단을 현재 프레임에서 재조판하면 저장 vpos가 간격의 나머지를
 /// 복원하지 않는다. 마지막 저장 TAC 줄은 후행 간격 전량을 흐름에 남긴다.
 fn successor_lacks_stored_text_axis(para: &Paragraph) -> bool {
-    para.stored_text_partition_is_dirty()
-        || crate::renderer::para_has_no_stored_line_segs(para)
+    para.stored_text_partition_is_dirty() || crate::renderer::para_has_no_stored_line_segs(para)
+}
+
+/// [#8544] 다음 문단의 첫 저장 줄이 이 TAC 줄의 `vpos + lh + ls` 에서 정확히 시작하면, 한/글은 표 줄
+/// 간격 전량을 흐름에 남긴 것이다(같은 문단 뒤 줄의 `stored_successor_owns_full_gap` 과 같은 증거를
+/// 문단 경계에서도 쓴다). #8543 합성 leading_shape_line(한/글 2020·2024 Print): 표 A 줄 3705+7812+600 = 표 B
+/// 문단 12117, 표 B 위끝 = 저장 vpos + 바깥 위 여백.
+fn stored_successor_closes_full_gap(seg: &LineSeg, next: &Paragraph) -> bool {
+    seg.line_spacing > 0
+        && !next.stored_text_partition_is_dirty()
+        && next.line_segs.first().is_some_and(|first| {
+            first.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                && seg
+                    .vertical_pos
+                    .checked_add(seg.line_height)
+                    .and_then(|end| end.checked_add(seg.line_spacing))
+                    == Some(first.vertical_pos)
+        })
+}
+
+/// 완전한 TAC 저장 줄 뒤에서 후속 문단의 저장 축이 다시 시작하면,
+/// 그 새 축은 앞 줄의 나머지 반간격을 복원할 수 없다. 줄 상자와 바깥
+/// 여백의 소유가 확인된 원본 줄은 후행 간격 전량을 현재 흐름에 남긴다.
+/// 원점 0에서 다시 시작하는 저장 축과 실제 한 줄을 혼자 소유한 TAC 상자를 확인한다.
+/// 좌표 감소만으로 새 축을 추정하지 않는다. 양수 원점의 닫힘은 별도 공통 계약으로 검증한다.
+fn stored_successor_restarts_owned_tac_frame(
+    para: &Paragraph,
+    seg: &LineSeg,
+    next: &Paragraph,
+) -> bool {
+    if para.cell_format_vpos_dirty
+        || next.cell_format_vpos_dirty
+        || next.stored_text_partition_is_dirty()
+        || seg.vertical_pos < 0
+        || seg.line_spacing <= 0
+        || !para
+            .line_segs
+            .last()
+            .is_some_and(|last| std::ptr::eq(last, seg))
+    {
+        return false;
+    }
+    next.line_segs.first().is_some_and(|first| {
+        first.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+            && first.line_height > 0
+            && (first.vertical_pos == 0
+                || stored_split_float_before_tac_reset(next)
+                || stored_successor_tac_line_follows_split_float(next, seg, first))
+    }) && para.controls.iter().enumerate().any(|(index, _)| {
+        stored_owned_tac_line(para, index)
+            .is_some_and(|(_, owner)| std::ptr::eq(owner, seg))
+    })
+}
+
+/// 행 나눔 표의 앵커 뒤에서 글줄에 속한 표가 새 쪽의 저장 축을 연다.
+pub(crate) fn stored_split_float_before_tac_reset(para: &Paragraph) -> bool {
+    let [Control::Table(float), Control::Table(_)] = para.controls.as_slice() else {
+        return false;
+    };
+    let [anchor, opening] = para.line_segs.as_slice() else {
+        return false;
+    };
+    para.text.is_empty()
+        && !para.stored_text_partition_is_dirty()
+        && !para.cell_format_vpos_dirty
+        && anchor.vertical_pos > 0
+        && opening.vertical_pos == 0
+        && control_slot_line_index(para, 0) == Some(0)
+        && stored_owned_tac_line(para, 1).is_some_and(|(owner, _)| owner == 1)
+        && crate::renderer::float_placement::is_para_topbottom_float(&float.common)
+        && float.common.flow_with_text
+        && crate::renderer::float_placement::signed_hwpunit(float.common.vertical_offset) < 0
+        && float.caption.is_none()
+        && float.layout_page_break() == crate::model::table::TablePageBreak::RowBreak
+        && float.row_count > 1
+}
+
+/// 다음 문단의 첫 저장 줄은 앞 부동 표의 여러 조각을 지난 뒤의 인라인 표가 소유할 수 있다.
+fn stored_successor_tac_line_follows_split_float(
+    next: &Paragraph,
+    previous: &LineSeg,
+    line: &LineSeg,
+) -> bool {
+    let [Control::Table(float), Control::Table(_)] = next.controls.as_slice() else {
+        return false;
+    };
+    line.vertical_pos > 0
+        && line.vertical_pos < previous.vertical_pos
+        && crate::renderer::float_placement::is_para_topbottom_float(&float.common)
+        && float.common.flow_with_text
+        && float.caption.is_none()
+        && float.layout_page_break() == crate::model::table::TablePageBreak::RowBreak
+        && crate::renderer::typeset::rowbreak_table_has_internal_saved_vpos_reset(float)
+        && stored_owned_tac_line(next, 1)
+            .is_some_and(|(_, owner)| std::ptr::eq(owner, line))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,6 +745,10 @@ pub(crate) fn tac_host_trailing_spacing_at_boundary(
     seg: &LineSeg,
     hwpx_stored_layout: bool,
     native_stored_layout: bool,
+    // [#8544] 다음 문단 저장 vpos 가 간격 전량을 닫을 때 전량을 남기는 규칙. 한/글 2020·2024
+    // (13.0.0.3901) Print 로 확인한 기본(2022 계열) 경로에서만 켠다. `--compat 2024` 는 #5524 Δ1
+    // 리비전(앞 앵커 줄 회수)을 모델링하며 그 리비전의 이 경계 동작은 아직 확인하지 못했다.
+    stored_successor_full_gap: bool,
     dpi: f64,
 ) -> f64 {
     if native_stored_layout
@@ -613,7 +758,11 @@ pub(crate) fn tac_host_trailing_spacing_at_boundary(
             .line_segs
             .last()
             .is_some_and(|last| std::ptr::eq(last, seg))
-        && next_para.is_some_and(successor_lacks_stored_text_axis)
+        && next_para.is_some_and(|next| {
+            successor_lacks_stored_text_axis(next)
+                || (stored_successor_full_gap && stored_successor_closes_full_gap(seg, next))
+                || stored_successor_restarts_owned_tac_frame(para, seg, next)
+        })
     {
         crate::renderer::hwpunit_to_px(seg.line_spacing, dpi)
     } else {
@@ -644,9 +793,8 @@ pub(crate) fn tac_successor_uses_reflow_spacing(
             .line_segs
             .last()
             .is_some_and(|last| std::ptr::eq(last, seg))
-        && next_para.is_some_and(|next| {
-            next.controls.is_empty() && successor_lacks_stored_text_axis(next)
-        })
+        && next_para
+            .is_some_and(|next| next.controls.is_empty() && successor_lacks_stored_text_axis(next))
 }
 
 /// 재구성한 표 줄의 옛 vpos와 독립 후속 줄의 새 로컬 축을 구분한다.
@@ -751,6 +899,12 @@ pub(crate) fn tac_next_line_full_spacing(
         && !para.stored_text_partition_is_dirty()
         && !para.cell_format_vpos_dirty
         && seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0;
+    if stored_host
+        && next_para
+            .is_some_and(|next| stored_successor_restarts_owned_tac_frame(para, seg, next))
+    {
+        return true;
+    }
     // 다음 흐름 개체가 도형이어도 같은 문단의 저장 줄 간격을 소유한다.
     // 표 개수만 세어 마지막 표로 판단하면 두 줄 사이의 거리를 절반으로 줄인다.
     // 같은 vpos의 수평 조각과 편집/합성 사다리는 이 닫힘의 근거가 아니다.

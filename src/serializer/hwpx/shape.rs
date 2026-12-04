@@ -1110,7 +1110,7 @@ where
 // =====================================================================
 
 /// `<hp:lineShape>` — `parse_line_shape_attr` 의 역매핑.
-/// alpha 는 파서 미적재 → "0" 고정 방출. headStyle/tailStyle 은 bit 10~21 에서 복원한다(#2956).
+/// alpha 는 한컴처럼 0~255 정수다. headStyle/tailStyle 은 bit 10~21 에서 복원한다(#2956).
 pub(crate) fn write_line_shape<W: Write>(
     w: &mut Writer<W>,
     bl: &ShapeBorderLine,
@@ -1151,12 +1151,13 @@ where
         2 => "SQUARE",
         _ => "ROUND",
     };
-    let head_fill_b = bl.attr & 0x8000_0000 != 0;
-    let tail_fill_b = bl.attr & 0x4000_0000 != 0;
+    // HWP5와 렌더러처럼 시작(head) 채움은 bit 30, 끝(tail) 채움은 bit 31이다.
+    let head_fill_b = bl.attr & 0x4000_0000 != 0;
+    let tail_fill_b = bl.attr & 0x8000_0000 != 0;
     let headfill = bool01(head_fill_b);
     let tailfill = bool01(tail_fill_b);
-    let head_style = arrow_style_str((bl.attr >> 10) & 0x3F, head_fill_b);
-    let tail_style = arrow_style_str((bl.attr >> 16) & 0x3F, tail_fill_b);
+    let head_style = arrow_style_str((bl.attr >> 10) & 0x3F);
+    let tail_style = arrow_style_str((bl.attr >> 16) & 0x3F);
     let head_sz = arrow_size_str((bl.attr >> 22) & 0x0F);
     let tail_sz = arrow_size_str((bl.attr >> 26) & 0x0F);
     let outline = match bl.outline_style {
@@ -1164,6 +1165,7 @@ where
         2 => "INNER",
         _ => "NORMAL",
     };
+    let alpha = xml_value(storage, bl.alpha)?;
     empty_tag_with_storage(
         w,
         "hp:lineShape",
@@ -1179,24 +1181,23 @@ where
             ("headSz", head_sz),
             ("tailSz", tail_sz),
             ("outlineStyle", outline),
-            ("alpha", "0"),
+            ("alpha", &alpha),
         ],
         storage,
     )
 }
 
 /// HWP5 화살표 모양 값(hwplib LineArrowShape, `arrow_type_from_hwp` 참조) →
-/// OWPML Core `ArrowType` 역매핑. fill 은 채움 여부(bit 30/31)다.
-fn arrow_style_str(v: u32, fill: bool) -> &'static str {
+/// OWPML Core `ArrowType` 역매핑. 채움은 headfill·tailfill(bit 30/31)이 따로 맡는다.
+/// 한/글 12.30은 채운 마름모·원·사각형도 `EMPTY_*`와 채움 1로 저장하고, `FILLED_*` 이름은
+/// 읽지 못해 화살표를 그리지 않는다.
+fn arrow_style_str(v: u32) -> &'static str {
     match v {
         1 => "ARROW",
         2 => "SPEAR",
         3 => "CONCAVE_ARROW",
-        4 if fill => "FILLED_DIAMOND",
         4 => "EMPTY_DIAMOND",
-        5 if fill => "FILLED_CIRCLE",
         5 => "EMPTY_CIRCLE",
-        6 if fill => "FILLED_BOX",
         6 => "EMPTY_BOX",
         _ => "NORMAL",
     }
@@ -1249,14 +1250,14 @@ where
     let hatch = color_to_hex_with_storage(solid.pattern_color, storage)?;
     let alpha = fill_alpha_str_with_storage(alpha, storage)?;
     start_tag(w, "hc:fillBrush", storage)?;
-    if solid.pattern_type >= 1 {
+    if let Some(style) = solid.hatch() {
         empty_tag(
             w,
             "hc:winBrush",
             &[
                 ("faceColor", &face),
                 ("hatchColor", &hatch),
-                ("hatchStyle", hatch_style_str(solid.pattern_type)),
+                ("hatchStyle", style.owpml_name()),
                 ("alpha", &alpha),
             ],
             storage,
@@ -1424,22 +1425,8 @@ fn fill_alpha_str_with_storage<S: crate::storage::Storage>(
 where
     S::Error: std::fmt::Display,
 {
-    super::utils::xml_value(storage, alpha as f64 / 255.0)
-}
-
-/// `hatch_style` (1~6) → OWPML hatchStyle. `parse_hatch_style` 의 역매핑.
-fn hatch_style_str(pattern_type: i32) -> &'static str {
-    match pattern_type {
-        1 => "HORIZONTAL",
-        2 => "VERTICAL",
-        3 => "BACK_SLASH",
-        4 => "SLASH",
-        5 => "CROSS",
-        6 => "CROSS_DIAGONAL",
-        // 계약(1~6) 밖의 값은 무늬 정보가 없다는 뜻이므로 임의의 무늬로
-        // 둔갑시키지 않고 가장 무난한 HORIZONTAL 로 방출한다.
-        _ => "HORIZONTAL",
-    }
+    // 한컴 12.30처럼 0~255 정수로 쓴다(투명도 30% → 77).
+    super::utils::xml_value(storage, alpha)
 }
 
 /// `<hp:shadow>` — `parse_shape_shadow_attr` 의 역매핑.
@@ -1669,7 +1656,7 @@ where
     )
 }
 
-/// ColorRef (0xAABBGGRR) → "#RRGGBB" / "#AARRGGBB". 0xFFFFFFFF → "none".
+/// ColorRef (0xAABBGGRR) → "#RRGGBB" / "#AARRGGBB". 0xFFFFFFFF → "#FFFFFFFF" (한글 2018 호환).
 /// `parse_color_str` 의 역매핑 (header.rs `color_hex` 와 동일 규칙).
 pub(crate) fn color_to_hex(c: ColorRef) -> String {
     color_to_hex_with_storage(c, &crate::storage::Unbounded).expect("unbounded color")
@@ -1681,9 +1668,6 @@ pub(super) fn color_to_hex_with_storage<S: crate::storage::Storage>(
 where
     S::Error: std::fmt::Display,
 {
-    if c == 0xFFFFFFFF {
-        return super::utils::xml_value(storage, "none");
-    }
     let a = ((c >> 24) & 0xFF) as u8;
     let r = (c & 0xFF) as u8;
     let g = ((c >> 8) & 0xFF) as u8;
@@ -1858,13 +1842,14 @@ mod tests {
         assert_eq!(line_shape_style(none_with_flat_end_cap), "NONE");
     }
 
-    /// #2956: attr 에 파싱된 화살표 끝 모양(bit 16~21, 채움 bit 30)이 저장 시
-    /// "NORMAL" 로 하드코딩되지 않고 보존돼야 한다.
+    /// #2956: attr 에 파싱된 화살표 끝 모양(bit 16~21, 채움 bit 31)이 저장 시
+    /// "NORMAL" 로 하드코딩되지 않고 보존돼야 한다. 끝 채움은 HWP5·렌더러처럼 bit 31이다
+    /// (한/글 12.30이 채운 시작·빈 끝 화살표를 HWP에 bit 30만 켜서 저장한다).
     #[test]
     fn task2956_line_shape_arrow_style_preserved() {
         use crate::model::style::ShapeBorderLine;
-        // tail = FILLED_DIAMOND(4) + tail_fill(bit30)
-        let attr = (4u32 << 16) | (1 << 30);
+        // tail = 채운 마름모: 모양 4 + tail_fill(bit31)
+        let attr = (4u32 << 16) | (1 << 31);
         let bl = ShapeBorderLine {
             attr,
             ..Default::default()
@@ -1873,7 +1858,7 @@ mod tests {
         write_line_shape(&mut w, &bl).expect("write_line_shape");
         let xml = String::from_utf8(w.into_inner()).unwrap();
         assert!(
-            xml.contains("tailStyle=\"FILLED_DIAMOND\""),
+            xml.contains("tailStyle=\"EMPTY_DIAMOND\"") && xml.contains("tailfill=\"1\""),
             "화살표 끝 모양이 소실됨: {xml}"
         );
     }
@@ -2441,17 +2426,32 @@ mod tests {
     }
 
     #[test]
-    fn task_m100_hatch_style_str_covers_all_six() {
-        // 계약(1~6) 값 6개를 모두 명시적으로 매핑하는지 확인한다.
-        // 이전에는 6이 catch-all(_) 분기에 얹혀 있어, 계약 밖의 값(예: 손상된
-        // 원본의 pattern_type=99)도 CROSS_DIAGONAL 로 둔갑했다.
-        assert_eq!(hatch_style_str(1), "HORIZONTAL");
-        assert_eq!(hatch_style_str(2), "VERTICAL");
-        assert_eq!(hatch_style_str(3), "BACK_SLASH");
-        assert_eq!(hatch_style_str(4), "SLASH");
-        assert_eq!(hatch_style_str(5), "CROSS");
-        assert_eq!(hatch_style_str(6), "CROSS_DIAGONAL");
-        assert_eq!(hatch_style_str(99), "HORIZONTAL");
+    fn hatch_style_follows_hancom_hwp_to_hwpx_save() {
+        // 한컴 2024가 무늬 0~5인 HWP를 HWPX로 저장한 값과 같아야 한다 (#8978).
+        // 무늬 없음(-1)·범위 밖(6, 99)은 hatchStyle 을 쓰지 않는다.
+        let expected = [
+            (0, Some("HORIZONTAL")),
+            (1, Some("VERTICAL")),
+            (2, Some("SLASH")),
+            (3, Some("BACK_SLASH")),
+            (4, Some("CROSS")),
+            (5, Some("CROSS_DIAGONAL")),
+            (6, None),
+            (99, None),
+            (-1, None),
+        ];
+        for (pattern_type, name) in expected {
+            let solid = crate::model::style::SolidFill {
+                background_color: 0x00FF_FFFF,
+                pattern_color: 0,
+                pattern_type,
+            };
+            assert_eq!(
+                solid.hatch().map(|h| h.owpml_name()),
+                name,
+                "{pattern_type}"
+            );
+        }
     }
 
     /// [#4669] 재방출 `id` 는 파서가 보존한 원문(hwpx_ole_id)을 되쓰고 `instid`

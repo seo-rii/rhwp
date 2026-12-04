@@ -115,7 +115,7 @@ pub struct AdapterReport {
     pub master_page_autonum_placeholder_removed: u32,
     /// HWPX 바탕쪽 line shape rendering matrix를 HWP5 size ratio contract로 보정한 횟수
     pub master_page_line_rendering_size_ratio_materialized: u32,
-    /// HWPX 희소 바탕쪽을 HWP5 `Both`/`Odd` 저장 슬롯으로 명시화한 구역 수 (#3930)
+    /// HWPX 바탕쪽 종류를 보존하며 HWP5 Both/Even/Odd 저장 순서로 정렬한 구역 수
     pub master_page_apply_slots_materialized: u32,
     /// [#2767] 캡션이 있는 그림(gso `$pic`) CTRL_HEADER 의 한컴 캡션 비트(bit 29,
     /// 0x2000_0000) 보강 횟수. 표는 이미 `materialize_table_ctrl_header_attr` 로
@@ -2986,7 +2986,13 @@ pub(crate) fn try_convert_if_hwpx_source<S: crate::storage::Storage>(
     {
         // [#8310] 한컴 HWPX(rhwp 출처 표식 없음)는 원본 저장 줄 계약을 지닌 변환본으로
         // 표시한다. rhwp HWP3 출처 HWPX 는 HWP3 native 규칙으로 열리므로 종전 값을 둔다.
-        let marker: &[u8] = if doc
+        // [#9039] HWP 에서 온 HWPX 계보(`rhwp-hwpx-origin`)는 원래의 `/RhwpHwpxOrigin` 값을 되돌린다.
+        let carried = doc
+            .hwpx_aux_entry(crate::model::document::HWPX_ORIGIN_HWPX_MARKER_PATH)
+            .map(<[u8]>::to_vec);
+        let marker: &[u8] = if let Some(carried) = carried.as_deref() {
+            carried
+        } else if doc
             .hwpx_aux_entry(crate::model::document::HWP3_ORIGIN_HWPX_MARKER_PATH)
             .is_some()
         {

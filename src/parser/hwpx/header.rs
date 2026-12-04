@@ -7,12 +7,14 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::model::document::{DocInfo, DocProperties, RawRecord};
+use crate::model::document_compatibility::CompatibilityTarget;
 use crate::model::style::*;
 use crate::parser::tags;
 
 use super::utils::{
-    attr_str, local_name, parse_bool, parse_color, parse_gradient_type, parse_hatch_style,
-    parse_i16, parse_i32, parse_i8, parse_u16, parse_u32, parse_u8, skip_element,
+    attr_str, local_name, parse_bool, parse_color, parse_fill_alpha_byte, parse_gradient_type,
+    parse_hatch_style, parse_i16, parse_i32, parse_i8, parse_u16, parse_u32, parse_u8,
+    skip_element,
 };
 use super::HwpxError;
 
@@ -254,6 +256,22 @@ pub(super) fn parse_hwpx_header_with_plain_margin_units(
     // compatibleDocument/docOption/trackchageConfig 등은 본문과 무관한 전역
     // 설정이라 헤더 재생성 시 splice 로 무손실 복원한다.
     doc_info.hwpx_head_tail = extract_head_tail(xml);
+    let target = match doc_info.hwpx_head_tail.as_deref() {
+        Some(tail) => parse_compatibility_target(tail, 0),
+        None => parse_compatibility_target(xml, 1),
+    };
+    let track_change = doc_info
+        .extra_records
+        .iter()
+        .position(|r| r.tag_id == tags::HWPTAG_TRACKCHANGE);
+    if target.is_some() || track_change.is_some() {
+        // linkinfo만 있는 구형 헤더도 한컴의 기본 호환 레코드 두 개를 생성한다.
+        let before = track_change.unwrap_or(doc_info.extra_records.len());
+        target
+            .unwrap_or_default()
+            .preset()
+            .insert_hwpx_records(&mut doc_info, before);
+    }
     doc_info.memo_properties_xml = extract_memo_properties(xml);
 
     Ok((doc_info, doc_props))
@@ -288,6 +306,31 @@ fn extract_head_tail(xml: &str) -> Option<String> {
     let start = xml.find(REF_END)? + REF_END.len();
     let end = xml[start..].find(HEAD_END)? + start;
     Some(xml[start..end].to_string())
+}
+
+/// `<head>`의 직접 자식만 읽는다. 다른 요소의 문자열·주석·하위 동명 요소는 무관하다.
+fn parse_compatibility_target(xml: &str, parent_depth: usize) -> Option<CompatibilityTarget> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    loop {
+        let event = reader.read_event().ok()?;
+        match &event {
+            Event::Start(node) | Event::Empty(node)
+                if depth == parent_depth
+                    && local_name(node.name().as_ref()) == b"compatibleDocument" =>
+            {
+                return node
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == "targetProgram")
+                    .and_then(|a| CompatibilityTarget::from_xml(&attr_str(&a)));
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
 }
 
 fn parse_doc_option_linkinfo(e: &quick_xml::events::BytesStart, doc_info: &mut DocInfo) {
@@ -340,17 +383,6 @@ fn parse_doc_option_linkinfo(e: &quick_xml::events::BytesStart, doc_info: &mut D
         data: vec![0; 16],
     });
 
-    doc_info.extra_records.push(RawRecord {
-        tag_id: tags::HWPTAG_COMPATIBLE_DOCUMENT,
-        level: 0,
-        data: vec![0; 4],
-    });
-    doc_info.extra_records.push(RawRecord {
-        tag_id: tags::HWPTAG_LAYOUT_COMPATIBILITY,
-        level: 1,
-        data: vec![0; 20],
-    });
-
     let mut track_change = vec![0; 1032];
     track_change[..4].copy_from_slice(&56_u32.to_le_bytes());
     doc_info.extra_records.push(RawRecord {
@@ -388,40 +420,33 @@ fn parse_track_change_config(e: &quick_xml::events::BytesStart, doc_info: &mut D
 }
 
 fn parse_memo_shape(e: &quick_xml::events::BytesStart, doc_info: &mut DocInfo) {
-    let mut width = 0u32;
-    let mut line_width = 0u8;
-    let mut line_type = 0u8;
-    let mut line_color = 0u32;
-    let mut fill_color = 0u32;
-    let mut active_color = 0u32;
-    let mut memo_type = 0u32;
+    use crate::model::memo_shape::MemoShape;
+    let mut shape = MemoShape {
+        width: 0,
+        line_type: 0,
+        line_width: 0,
+        line_color: 0,
+        fill_color: 0,
+        active_color: 0,
+        memo_type: 0,
+    };
 
     for attr in e.attributes().flatten() {
         match attr.key.as_ref().as_bytes() {
-            b"width" => width = parse_u32(&attr),
-            b"lineWidth" => line_width = parse_u8(&attr),
-            b"lineType" => line_type = parse_memo_line_type(&attr_str(&attr)),
-            b"lineColor" => line_color = parse_color(&attr),
-            b"fillColor" => fill_color = parse_color(&attr),
-            b"activeColor" => active_color = parse_color(&attr),
-            b"memoType" => memo_type = parse_memo_type(&attr_str(&attr)),
+            b"width" => shape.width = parse_u32(&attr),
+            b"lineWidth" => shape.line_width = parse_u8(&attr),
+            b"lineType" => shape.line_type = parse_memo_line_type(&attr_str(&attr)),
+            b"lineColor" => shape.line_color = parse_color(&attr),
+            b"fillColor" => shape.fill_color = parse_color(&attr),
+            b"activeColor" => shape.active_color = parse_color(&attr),
             _ => {}
         }
     }
 
-    let mut data = Vec::with_capacity(22);
-    data.extend_from_slice(&width.to_le_bytes());
-    data.push(line_type);
-    data.push(line_width);
-    data.extend_from_slice(&line_color.to_le_bytes());
-    data.extend_from_slice(&fill_color.to_le_bytes());
-    data.extend_from_slice(&active_color.to_le_bytes());
-    data.extend_from_slice(&memo_type.to_le_bytes());
-
     doc_info.extra_records.push(RawRecord {
         tag_id: tags::HWPTAG_MEMO_SHAPE,
         level: 1,
-        data,
+        data: shape.to_record(),
     });
     doc_info.memo_shape_count = doc_info
         .extra_records
@@ -430,32 +455,10 @@ fn parse_memo_shape(e: &quick_xml::events::BytesStart, doc_info: &mut DocInfo) {
         .count() as u32;
 }
 
+/// HWPX memoPr `lineType`의 HWP5 MEMO_SHAPE 값. OWPML 이름의 차례가 HWP 값이다
+/// (0 NONE, 1 SOLID, 2 DOT, 3 DASH …, 한컴 12.30 저장본으로 확인, `model::memo_shape`).
 fn parse_memo_line_type(value: &str) -> u8 {
-    match value {
-        // HWPX memoPr lineType uses the OWPML name, but HWP5 MEMO_SHAPE stores
-        // the Hancom memo line enum where 0 means "no/unknown" and SOLID is 1.
-        "SOLID" => 1,
-        "DOT" => 13,
-        "DASH_DOT" => 2,
-        "DASH" => 3,
-        "DASH_DOT_DOT" => 4,
-        "LONG_DASH" => 5,
-        "CIRCLE" => 6,
-        "DOUBLE_SLIM" => 7,
-        "SLIM_THICK" => 8,
-        "THICK_SLIM" => 9,
-        "SLIM_THICK_SLIM" => 10,
-        "WAVE" => 11,
-        "DOUBLE_WAVE" => 12,
-        _ => 0,
-    }
-}
-
-fn parse_memo_type(value: &str) -> u32 {
-    match value {
-        "NOMAL" | "NORMAL" | "" => 0,
-        _ => 0,
-    }
+    crate::model::memo_shape::line_type_from_name(value)
 }
 
 // ─── beginNum ───
@@ -975,12 +978,15 @@ fn parse_para_shape(
         }
     }
 
+    let mut plain_line_spacing = false;
     if !is_empty_event(e) {
         let mut buf = Vec::new();
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Empty(ref ce)) => {
-                    parse_para_shape_child(ce, &mut ps);
+                    if parse_para_shape_child(ce, &mut ps) == ParaShapeChildKind::LineSpacing {
+                        plain_line_spacing = true;
+                    }
                 }
                 Ok(Event::Start(ref ce)) => {
                     match parse_para_shape_child(ce, &mut ps) {
@@ -996,6 +1002,7 @@ fn parse_para_shape(
                             // HwpUnitChar case를 우선 적용, 없으면 default 사용
                             parse_para_shape_switch(reader, &mut ps, physical_plain_margin)?;
                         }
+                        ParaShapeChildKind::LineSpacing => plain_line_spacing = true,
                         ParaShapeChildKind::Other => {}
                     }
                 }
@@ -1011,6 +1018,17 @@ fn parse_para_shape(
             }
             buf.clear();
         }
+    }
+
+    // switch 밖 평문 `<hh:lineSpacing>` 의 고정·최소·여백 값은 평문 여백과 같은 단위 계약을 따른다.
+    // 패키지 xmlVersion 1.4 이상은 물리 HWPUNIT 이라 공통 IR(2× 스케일)로 올리고, 이전 판본은
+    // 저장 IR 값 그대로다. 웹한글기안기 인쇄 실측: 고정 2000 은 1.4 에서 20pt, 1.2 에서 10pt,
+    // 여백 500 은 1.4 에서 5pt, 1.2 에서 2.5pt 를 띄운다(HWP5 저장값 4000 → 20pt 와 같은 IR).
+    if plain_line_spacing
+        && physical_plain_margin
+        && ps.line_spacing_type != LineSpacingType::Percent
+    {
+        ps.line_spacing = ps.line_spacing.saturating_mul(2);
     }
 
     // [Task #1058 후속] line_spacing_v2 (UINT32, 5.0.2.5 이상) 보정.
@@ -1039,6 +1057,7 @@ fn parse_para_shape(
 enum ParaShapeChildKind {
     Margin,
     Switch,
+    LineSpacing,
     Other,
 }
 
@@ -1107,7 +1126,7 @@ fn parse_para_shape_child(
                     _ => {}
                 }
             }
-            ParaShapeChildKind::Other
+            ParaShapeChildKind::LineSpacing
         }
         b"border" => {
             for attr in ce.attributes().flatten() {
@@ -1342,12 +1361,7 @@ fn parse_para_shape_switch(
     let mut def_next: Option<i32> = None;
     let mut def_line_spacing_type: Option<LineSpacingType> = None;
     let mut def_line_spacing: Option<i32> = None;
-    // case 원본 값(1× 스케일)을 임시 저장 ([#3368] default 채택 판정용)
-    let mut case_margin_left: Option<i32> = None;
-    let mut case_margin_right: Option<i32> = None;
-    let mut case_indent: Option<i32> = None;
-    let mut case_prev: Option<i32> = None;
-    let mut case_next: Option<i32> = None;
+    // 고정 줄간격의 정수 직렬화 정밀도는 여백의 CHAR/HWPUNIT 표지와 별개다.
     let mut case_line_spacing: Option<i32> = None;
 
     loop {
@@ -1414,23 +1428,18 @@ fn parse_para_shape_switch(
                                         match tag_name {
                                             b"left" => {
                                                 ps.margin_left = val2x;
-                                                case_margin_left = Some(val);
                                             }
                                             b"right" => {
                                                 ps.margin_right = val2x;
-                                                case_margin_right = Some(val);
                                             }
                                             b"intent" => {
                                                 ps.indent = val2x;
-                                                case_indent = Some(val);
                                             }
                                             b"prev" => {
                                                 ps.spacing_before = val2x;
-                                                case_prev = Some(val);
                                             }
                                             b"next" => {
                                                 ps.spacing_after = val2x;
-                                                case_next = Some(val);
                                             }
                                             _ => {}
                                         }
@@ -1540,27 +1549,17 @@ fn parse_para_shape_switch(
             ps.line_spacing = v;
         }
     } else {
-        // [#3368] case 와 default 가 반감 관계면 default 의 원본값을 채택한다.
-        // (홀수 값은 case 인코딩으로 표현되지 않아 case×2 로는 1 만큼 어긋난다.)
-        if let Some(v) = exact_value_from_default(case_margin_left, def_margin_left) {
-            ps.margin_left = v;
-        }
-        if let Some(v) = exact_value_from_default(case_margin_right, def_margin_right) {
-            ps.margin_right = v;
-        }
-        if let Some(v) = exact_value_from_default(case_indent, def_indent) {
-            ps.indent = v;
-        }
-        if let Some(v) = exact_value_from_default(case_prev, def_prev) {
-            ps.spacing_before = v;
-        }
-        if let Some(v) = exact_value_from_default(case_next, def_next) {
-            ps.spacing_after = v;
-        }
+        // 여백의 홀수 비트는 정밀도가 아니라 CHAR 단위다(#6875, #7816).
+        // 선택한 case의 명시 HWPUNIT을 홀수 fallback으로 덮으면 다른 길이가 된다.
+        // fallback은 이전 캐시 문맥의 독립 인증 자료로만 보존한다(#7765).
+        ps.hwpx_default_horizontal_margins = match (def_margin_left, def_margin_right, def_indent) {
+            (Some(left), Some(right), Some(indent)) => Some([left, right, indent]),
+            _ => None,
+        };
         let ls_exact = match ps.line_spacing_type {
             // PERCENT 는 비율이라 반감 대상이 아니다(방출측도 양쪽에 같은 값을 쓴다).
             LineSpacingType::Percent => None,
-            _ => exact_value_from_default(case_line_spacing, def_line_spacing),
+            _ => exact_line_spacing_from_default(case_line_spacing, def_line_spacing),
         };
         if let Some(v) = ls_exact {
             ps.line_spacing = v;
@@ -1584,25 +1583,10 @@ fn parse_para_shape_switch(
     Ok(())
 }
 
-/// `<switch>` 의 `case`(HwpUnitChar, 1× 스케일) 와 `default`(IR 과 같은 2× 스케일) 가
-/// 반감 관계일 때 `default` 에 남아 있는 원본값을 돌려준다. 그 외에는 `None`.
-///
-/// [#3368] 홀수 2× 값은 `case` 인코딩(정수 나눗셈)으로 표현할 수 없어, `case × 2` 로만
-/// 되읽으면 1 만큼 어긋난다 (`ml 101 → case 50 → 100`). 원본값은 `default` 에 그대로
-/// 남으므로 반감 관계가 확인되면 그쪽을 채택해 왕복을 고정점으로 만든다.
-///
-/// 판정식은 `|default − case × 2| ≤ 1` 이다. 음수 반내림 방향이 한컴(내림:
-/// `default -519 → case -260`) 과 우리 writer(0 방향 절단: `default -2621 → case -1310`)
-/// 에서 서로 달라 양쪽을 함께 받아야 한다. `default == case × 2` 인 짝수 값은 기존
-/// 결과와 같으므로 실제로 값이 바뀌는 것은 홀수 `default` 뿐이다.
-///
-/// 두 분기에 **같은 값**을 쓴 문서(반감 없음)는 `case != default` 조건으로 제외해
-/// 기존 `case × 2` 해석을 그대로 유지한다. 한컴 원본 표본 262개 실측 기준 margin 쌍
-/// 분포는 반감 16,248(그중 홀수 default 37) · 동일값 21 · 그 외 0 이며, lineSpacing 은
-/// PERCENT 가 동일값, FIXED/AT_LEAST 가 반감으로 같은 규칙을 따른다. 즉 이 정정으로
-/// 값이 바뀌는 한컴 원본 필드는 37개뿐이고, 모두 한컴이 `default` 에 적어 둔 값으로
-/// 되돌아간다.
-fn exact_value_from_default(case: Option<i32>, default: Option<i32>) -> Option<i32> {
+/// 고정/최소/여백 줄간격에서 정수 반감으로 잃은 정밀도를 복원한다(#3368).
+/// `|default − case × 2| ≤ 1`인 경우만 받아 음수 내림과 0 방향 절단을 모두 보존한다.
+/// 여백에는 적용하지 않는다. 여백의 홀수 비트는 명시 CHAR 단위 표지다(#7765).
+fn exact_line_spacing_from_default(case: Option<i32>, default: Option<i32>) -> Option<i32> {
     let (case, default) = (case?, default?);
     // i64 승격은 오버플로 없이 gap 을 계산하기 위한 것이다.
     let gap = i64::from(default) - i64::from(case) * 2;
@@ -1669,6 +1653,9 @@ fn parse_border_fill(
                 } else {
                     bf.attr |= 1 << 13;
                 }
+            }
+            b"breakCellSeparateLine" => {
+                bf.break_cell_separate_line = parse_bool(&attr);
             }
             // [#2973] 필드와 함께 attr bit0(표 24 3D 효과)도 동기화한다 — 방출측
             // (#2965)이 attr 비트에서 읽으므로, centerLine(bit13)과 같은 패턴.
@@ -1752,10 +1739,10 @@ fn parse_border_fill(
                             for attr in ce.attributes().flatten() {
                                 match attr.key.as_ref().as_bytes() {
                                     b"faceColor" => {
-                                        if attr_str(&attr).eq_ignore_ascii_case("none") {
-                                            face_is_none = true;
-                                        }
                                         solid.background_color = parse_color(&attr);
+                                        // 한글 2018은 같은 색 없음 값을 #FFFFFFFF로 저장한다.
+                                        face_is_none = solid.background_color == 0xffff_ffff
+                                            || attr_str(&attr).eq_ignore_ascii_case("none");
                                     }
                                     b"hatchColor" => solid.pattern_color = parse_color(&attr),
                                     b"hatchStyle" => {
@@ -1766,10 +1753,9 @@ fn parse_border_fill(
                                         }
                                     }
                                     b"alpha" => {
-                                        // HWPX alpha: 0.0=완전투명 ~ 1.0=불투명 (float string)
-                                        let val = attr_str(&attr);
-                                        if let Ok(f) = val.parse::<f64>() {
-                                            bf.fill.alpha = (f.clamp(0.0, 1.0) * 255.0) as u8;
+                                        if let Some(alpha) = parse_fill_alpha_byte(&attr_str(&attr))
+                                        {
+                                            bf.fill.alpha = alpha;
                                         }
                                     }
                                     _ => {}
@@ -1801,9 +1787,9 @@ fn parse_border_fill(
                                     b"blur" | b"step" => grad.blur = parse_i16(&attr),
                                     b"stepCenter" => grad.step_center = parse_u8(&attr),
                                     b"alpha" => {
-                                        let val = attr_str(&attr);
-                                        if let Ok(f) = val.parse::<f64>() {
-                                            bf.fill.alpha = (f.clamp(0.0, 1.0) * 255.0) as u8;
+                                        if let Some(alpha) = parse_fill_alpha_byte(&attr_str(&attr))
+                                        {
+                                            bf.fill.alpha = alpha;
                                         }
                                     }
                                     _ => {}
@@ -3483,30 +3469,33 @@ mod tests {
   </hh:refList>
 </hh:head>"##;
 
-        let (doc_info, _) = parse_hwpx_header(xml).unwrap();
-        let bf = &doc_info.border_fills[0];
+        for color in ["none", "#FFFFFFFF", "#ffffffff"] {
+            let xml = xml.replace("faceColor=\"none\"", &format!("faceColor=\"{color}\""));
+            let (doc_info, _) = parse_hwpx_header(&xml).unwrap();
+            let bf = &doc_info.border_fills[0];
 
-        // 렌더는 빈 채우기.
-        assert_eq!(
-            bf.fill.fill_type,
-            FillType::None,
-            "빈 winBrush 는 렌더상 채움 없음"
-        );
-        // 직렬화 복원을 위해 solid 데이터는 보존.
-        let solid = bf
-            .fill
-            .solid
-            .as_ref()
-            .expect("winBrush solid 데이터 보존 필요");
-        assert_eq!(
-            solid.background_color, 0xFFFF_FFFF,
-            "faceColor=none 센티넬 보존"
-        );
-        assert_eq!(
-            solid.pattern_color, 0xFF00_0000,
-            "hatchColor=#FF000000 보존"
-        );
-        assert_eq!(solid.pattern_type, -1, "무늬 없음");
+            // 렌더는 빈 채우기.
+            assert_eq!(
+                bf.fill.fill_type,
+                FillType::None,
+                "빈 winBrush 는 렌더상 채움 없음"
+            );
+            // 직렬화 복원을 위해 solid 데이터는 보존.
+            let solid = bf
+                .fill
+                .solid
+                .as_ref()
+                .expect("winBrush solid 데이터 보존 필요");
+            assert_eq!(
+                solid.background_color, 0xFFFF_FFFF,
+                "faceColor=none 센티넬 보존"
+            );
+            assert_eq!(
+                solid.pattern_color, 0xFF00_0000,
+                "hatchColor=#FF000000 보존"
+            );
+            assert_eq!(solid.pattern_type, -1, "무늬 없음");
+        }
     }
 
     #[test]

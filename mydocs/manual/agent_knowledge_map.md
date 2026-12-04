@@ -29,7 +29,7 @@ Native/fresh WASM TSV를 같은 조건·페이지로 비교한다. **2%p 초과 
 | 측정일 | 2026-08-11 |
 | 자기서술 출처 | `rhwp capabilities` · `rhwp capabilities --mcp` · `mcp-serve` 의 `tools/list` |
 | 표면 규모 | CLI 명령 **98개**(그중 `--json` 계약 **65개**, batch 축 **9개**) · MCP 도구 **181개**(무상태 163 + 세션 전용 18) |
-| 봉투 필드 | `capabilities.commands[].recordFields` 합집합 **325개** · §2 전수 사전 **334개**(자기서술 밖 실측·참조 필드 포함) |
+| 봉투 필드 | `capabilities.commands[].recordFields` 합집합 **338개** · §2 전수 사전 **346개**(자기서술 밖 실측·참조 필드 포함) |
 | 표본 | `samples/` tracked 파일 **895개** 중 실측한 것만 §7 에 적었다 |
 
 **재확인하는 법** — 이 지도를 믿기 전에 손에 든 바이너리로 다시 찍어 본다.
@@ -113,11 +113,13 @@ IR·provenance·plan 네 축을 한 번에 조립하고, 빠진 축은 `missingA
 | 문구 일괄 치환 | `edit replace-text` (`hwp_replace_text`) | `replacedCount` | [서식 가이드 §3](form_filling_guide.md#3-replace-text-심화) |
 | k 번째만 치환 | `edit replace-text --occurrence k` | `occurrence`·`replacedCount:1` | 같은 절 |
 | 체크박스 켜기 | `edit replace-text --find □ --replace ☑ --occurrence k` (`hwp_set_checkbox`) | `replacedCount` | 같은 절 |
-| 도장·서명 붙이기 | `edit insert-image` (`hwp_insert_image`) | `binDataId`·`overflow` | [CLI 매뉴얼](cli_commands.md) §edit insert-image |
+| 도장·서명 붙이기 | `edit insert-image` (`hwp_insert_image`) | `binDataId`·`section`/`paragraph`/`ctrl`·`overflow` | [CLI 매뉴얼](cli_commands.md) §edit insert-image |
 | 도형 묶기 | `edit group-shapes` (`hwp_group_shapes`) | `count`·`paragraph`/`ctrl` | [CLI 매뉴얼](cli_commands.md) §edit group-shapes |
-| 본문 문단 좌표에 그림 넣기 | `edit insert-picture` (`hwp_insert_picture`) | `binDataId`·`section`/`paragraph`/`offset` | [CLI 매뉴얼](cli_commands.md) §edit insert-picture |
+| 본문 문단 좌표에 그림 넣기 | `edit insert-picture` (`hwp_insert_picture`) | `binDataId`·`section`/`paragraph`/`ctrl`/`offset` | [CLI 매뉴얼](cli_commands.md) §edit insert-picture |
 | 본문 그림 지우기 | `edit delete-picture` (`hwp_delete_picture`) | `section`/`paragraph`/`ctrl` | [CLI 매뉴얼](cli_commands.md) §edit delete-picture |
 | 본문 그림 속성 바꾸기 | `edit set-picture` (`hwp_set_picture`) | `section`/`paragraph`/`ctrl` | [CLI 매뉴얼](cli_commands.md) §edit set-picture |
+| 떠 있는 그림을 다른 문단·표 칸으로 옮기기 | `edit move-picture` (`hwp_move_picture`) | `toSection`/`toParagraph`/`toCtrl`·`cellCtrl` | [CLI 매뉴얼](cli_commands.md) §edit move-picture |
+| 본문 도형 속성 바꾸기 | `edit set-shape` (`hwp_set_shape`) | `section`/`paragraph`/`ctrl` | [CLI 매뉴얼](cli_commands.md) §edit set-shape |
 | 없는 자리에 글자 넣기 | `edit insert-text` (`hwp_insert_text`) | `insertedChars`·`section`/`paragraph`/`offset` | [CLI 매뉴얼](cli_commands.md) §edit insert-text |
 | 개인정보 마스킹 | `edit redact` (`hwp_redact`) | `findingCount`·`redactedCount` | [보안 소비자 가이드](../tech/agent_security/consumer_guide.md) |
 | 메타데이터 제거 | `edit sanitize` (`hwp_sanitize`) | `removedCount`·`removed[]` | 같은 문서 |
@@ -324,10 +326,10 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 `edit set-cell` 은 `oldText` 때문에 `untrustedContent:true`,
 `edit fill-fields`·`replace-text` 는 `false` 다(실측).
 
-### 2-2. 전수 사전 — 344개 필드
+### 2-2. 전수 사전 — 346개 필드
 
-`capabilities` 의 `recordFields` 고유 **334개**와 그 밖의 실측·참조 필드를 합친
-342개다. `등장 명령` 은 자기서술
+`capabilities` 의 `recordFields` 고유 **338개**와 그 밖의 실측·참조 필드를 합친
+346개다. `등장 명령` 은 자기서술
 기준이며, 실제 봉투에는 조건부로 더 실리는 필드가 있다(§2-5).
 
 #### 신원·스키마
@@ -763,6 +765,8 @@ Gym은 에이전트 능력 벤치마크다. 결과만으로 한컴 조판 동등
 | `backend` | string | PDF 백엔드(`svg`·`direct`) 또는 PNG 백엔드(`native-skia`) | `export-pdf`·`export-png` |
 | `comparisonProfile` | string | 출력 프로필(`screen`·`print`). 기본 screen, PDF 시각 비교는 print | `export-png` |
 | `layoutGeneration` | string | 적용한 한컴 호환 조판 세대(`2022`·`2024`) | `export-png` |
+| `printPngRgb555` | bool | `--print-png-rgb555`로 고색수 불투명 PNG에 인쇄 장치색 변환을 요청했는가 | `export-png` |
+| `printPngFullColor` | bool | `--print-png-full-color`로 Print JPEG 변환 전 불투명 PNG의 원본 RGB 유지를 요청했는가 | `export-png` |
 | `mime` | string | 썸네일 MIME. **`.png` 로 저장해도 원본이 GIF 면 `image/gif`** (실측) | `thumbnail` |
 | `doclangVersion` | string | DocLang 판본 | `export-doclang` |
 | `assetsDir` / `assetCount` | string / number | 이진 자원 폴더와 개수 | `export-doclang` |

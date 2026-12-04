@@ -18,7 +18,13 @@ use crate::model::shape::{Caption, CaptionDirection, ShapeObject};
 use crate::renderer::layout_frame::LayoutFrame;
 pub use crate::renderer::layout_frame::ParagraphBox;
 
+mod caption_paragraph;
+mod object_host_tail;
+pub(crate) use object_host_tail::{composed_object_tail, composed_tac_row};
 mod frame_geometry;
+pub(crate) use caption_paragraph::{
+    compose_caption_paragraph, compose_caption_paragraph_with_storage,
+};
 mod inline_table_frame;
 mod nested_table_frames;
 mod vertical_cell_lines;
@@ -44,12 +50,13 @@ pub(crate) use inline_picture_metrics::{
     inline_picture_ascent_ratio, inline_picture_occupied_size_hu, inline_picture_size_hu,
 };
 pub(crate) use stored_tac_host_frame::stored_tac_host_frame;
+pub(crate) use stored_word_tail::hidden_field_guide_fits_one_row;
 pub(crate) use stored_word_tail::{
     project_current_body_box_rows, project_current_body_box_rows_with_storage,
-    project_current_marker_height_rows, project_current_marker_height_rows_with_storage,
+    project_current_marker_geometry_rows, project_current_marker_geometry_rows_with_storage,
     project_current_source_program_rows, project_current_source_program_rows_with_storage,
     project_stored_soft_wraps, project_stored_soft_wraps_with_storage,
-    projects_current_marker_geometry,
+    projects_current_marker_geometry, stored_fixed_bullet_keeps_rows,
 };
 mod note_line_slots;
 mod punctuation_slots;
@@ -139,9 +146,9 @@ impl ComposedTextRun {
         if let Some(origin) = self.neutral_space_origin {
             punctuation_slots::apply_space_origin(&mut style, styles, self.char_style_id, origin);
         }
-        if mapped_symbol_fonts::owns_shadowed_circle_font(self) {
+        if mapped_symbol_fonts::owns_mapped_symbol_font(self) {
             // 표시 기호 한 글자만 실제 프로그램을 선택한다. 본문과 IR의 글꼴은 보존한다.
-            let mut family = storage.string(mapped_symbol_fonts::SHADOWED_CIRCLE_FONT)?;
+            let mut family = storage.string(mapped_symbol_fonts::MAPPED_SYMBOL_FONT)?;
             storage.push_char(&mut family, ',')?;
             storage.push_str(&mut family, &style.font_family)?;
             style.font_family = family;
@@ -191,6 +198,7 @@ pub(crate) use conjoining_jamo::{
     project_stored_rows_with_selected_program_with_storage,
 };
 mod equation_line_metrics;
+pub(crate) use equation_line_metrics::saved_single_equation_owns_line;
 mod mapped_symbol_fonts;
 mod stored_row_fragments;
 mod text_metric_origin;
@@ -248,6 +256,8 @@ crate::storage::clone_fields!(InlineControl, {line_index, control_index, control
 /// 구성된 문단
 #[derive(Debug, Clone)]
 pub struct ComposedParagraph {
+    /// 캡션은 셀 주소를 쓰지만 셀 배치 후처리가 없으므로 스스로 글줄의 그림을 그린다.
+    pub(crate) is_caption: bool,
     /// 줄별 텍스트
     pub lines: Vec<ComposedLine>,
     /// 문단 스타일 ID
@@ -273,7 +283,7 @@ pub struct ComposedParagraph {
     pub(crate) horizontal_shaping:
         Option<std::sync::Arc<crate::renderer::shaping_paragraph::HorizontalShapingLineOutcome>>,
 }
-crate::storage::clone_fields!(ComposedParagraph, {lines, para_style_id, inline_controls, numbering_text, tac_controls, footnote_positions, tab_extended, frame_geometry, horizontal_shaping});
+crate::storage::clone_fields!(ComposedParagraph, {is_caption, lines, para_style_id, inline_controls, numbering_text, tac_controls, footnote_positions, tab_extended, frame_geometry, horizontal_shaping});
 
 /// Renderer-session cache for the expensive stored single-line overflow probe.
 ///
@@ -345,13 +355,17 @@ include!("composer/pua_surface.inc.rs");
 mod empty_line_metrics;
 pub(crate) mod inline_box_rows;
 mod line_breaking;
-pub(crate) use line_breaking::try_reflow_line_segs;
-pub(crate) use line_breaking::{condense_space_savings_px, overflowing_space_cut};
+pub(crate) use line_breaking::{composed_line_text_starts, try_reflow_line_segs};
+pub(crate) use line_breaking::{
+    condense_space_budget_for_px, overflowing_space_cut, whole_space_savings_hwp,
+};
 
 mod picture_anchor_projection;
 pub(crate) use line_breaking::{
-    control_is_square_float_object, control_is_width_neutral_marker, frame_metrics_for_line,
+    can_break_after_text_token, control_is_line_content_marker, control_is_square_float_object,
+    control_is_width_neutral_marker, frame_metrics_for_line, is_footnote_text_host,
     paragraph_end_font_size_px, text_word_ranges, text_word_ranges_with_storage,
+    word_compat_empty_paragraph_font_size, word_compat_line_font_size,
 };
 pub mod lineseg_compare;
 
@@ -359,10 +373,11 @@ pub(crate) use line_breaking::{
     control_owns_body_band, is_line_end_forbidden, is_line_start_forbidden,
     layout_container_picture_band, layout_paragraph_in_frame,
     layout_paragraph_in_frame_with_storage, layout_picture_anchor_in_frame, layout_picture_band,
-    paragraph_flow_end, recalculate_section_vpos, reflow_line_segs,
-    reflow_line_segs_after_cell_split, reflow_line_segs_after_cell_text_edit,
-    reflow_line_segs_in_stored_section, restamp_indentation, row_is_carved_from_box,
-    supports_picture_band_frame_controls, tokenize_paragraph, BreakToken, StoredRowMissPolicy,
+    paragraph_flow_end, recalculate_section_vpos, recalculate_section_vpos_with_start,
+    reflow_line_segs, reflow_line_segs_after_cell_split, reflow_line_segs_after_cell_text_edit,
+    reflow_line_segs_from, reflow_line_segs_in_stored_section, restamp_indentation,
+    row_is_carved_from_box, supports_picture_band_frame_controls, tokenize_paragraph, BreakToken,
+    SectionReflowStart, StoredRowMissPolicy,
 };
 
 #[cfg(test)]

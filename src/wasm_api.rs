@@ -14,6 +14,9 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use web_sys::HtmlCanvasElement;
 
+#[cfg(target_arch = "wasm32")]
+mod canvas2d_outline_preview;
+
 use crate::document_core::helpers::parse_removed_para_meta;
 use crate::document_core::{
     DeferredPaginationJobState, DeferredPaginationStepResult, DocumentCore, DEFAULT_FALLBACK_FONT,
@@ -244,7 +247,7 @@ fn render_page_to_canvas_filtered_with_profile_impl(
         canvas.set_height(scaled_canvas_extent(tree.page_height, scale));
 
         let mut renderer = WebCanvasRenderer::new(canvas)?;
-        renderer.set_hft_outline_fonts(&document.hft_outline_fonts);
+        renderer.set_hft_outline_fonts(&document.legacy_font_outlines);
         renderer.show_paragraph_marks = document.show_paragraph_marks;
         renderer.show_control_codes = document.show_control_codes;
         renderer.set_scale(scale);
@@ -311,7 +314,7 @@ fn render_page_patch_to_canvas_filtered_with_profile_impl(
     }
 
     let mut renderer = WebCanvasRenderer::new(canvas)?;
-    renderer.set_hft_outline_fonts(&document.hft_outline_fonts);
+    renderer.set_hft_outline_fonts(&document.legacy_font_outlines);
     renderer.show_paragraph_marks = document.show_paragraph_marks;
     renderer.show_control_codes = document.show_control_codes;
     renderer.set_scale(scale);
@@ -497,10 +500,41 @@ impl From<DocumentCore> for HwpDocument {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TableFormulaOptions {
+    section_idx: u32,
+    parent_para_idx: u32,
+    control_idx: u32,
+    target_row: u32,
+    target_col: u32,
+    formula: String,
+    #[serde(default)]
+    write_result: bool,
+}
+
 /// 네이티브(비-WASM) 환경용 래퍼 메서드.
-///
 /// 테스트 및 CLI 환경에서 `HwpDocument::from_bytes()` 등을 직접 호출할 수 있도록 한다.
 impl HwpDocument {
+    fn evaluate_table_formula_options(&mut self, options_json: &str) -> Result<String, HwpError> {
+        if !options_json.trim_start().starts_with('{') {
+            return Err(HwpError::RenderError(
+                "표 계산식 옵션은 JSON 객체여야 함".into(),
+            ));
+        }
+        let options: TableFormulaOptions = serde_json::from_str(options_json)
+            .map_err(|e| HwpError::RenderError(format!("표 계산식 옵션 오류: {e}")))?;
+        self.core.evaluate_table_formula(
+            options.section_idx as usize,
+            options.parent_para_idx as usize,
+            options.control_idx as usize,
+            options.target_row as usize,
+            options.target_col as usize,
+            &options.formula,
+            options.write_result,
+        )
+    }
+
     pub fn from_bytes(data: &[u8]) -> Result<HwpDocument, HwpError> {
         DocumentCore::from_bytes(data).map(|core| HwpDocument { core })
     }
@@ -835,7 +869,27 @@ impl HwpDocument {
         .map_err(JsValue::from)
     }
 
-    /// 실제 FontFace의 원본 HFT 프로그램을 paint 전용으로 등록한다. 재조판하지 않는다.
+    /// 인쇄용 글꼴 윤곽을 연결할 때 사용하는 원본 글꼴 선언과 현재 환경.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = getHftOutlineFontContext)]
+    pub fn get_hft_outline_font_context(&self) -> Result<String, JsValue> {
+        let faces: Vec<Vec<_>> = self
+            .document()
+            .doc_info
+            .font_faces
+            .iter()
+            .map(|language| {
+                language
+                    .iter()
+                    .map(|face| (face.name.as_str(), face.alt_type == 2))
+                    .collect()
+            })
+            .collect();
+        serde_json::to_string(&(faces, self.resolved_font_environment()))
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// FontFace에 적재한 글꼴을 인쇄용 윤곽으로 등록한다. 쪽 배치는 그대로 유지한다.
     #[wasm_bindgen(js_name = registerHftOutlineFont)]
     pub fn register_hft_outline_font(
         &mut self,
@@ -847,10 +901,84 @@ impl HwpDocument {
             .map_err(JsValue::from)
     }
 
+    /// FontFace에 적재된 SFNT 조각들을 같은 family의 실제 조회 순서로 등록한다.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = registerHftOutlineFontCandidates)]
+    pub fn register_hft_outline_font_candidates(
+        &mut self,
+        family: &str,
+        programs: js_sys::Array,
+    ) -> Result<bool, JsValue> {
+        use wasm_bindgen::JsCast;
+        if programs.length() == 0 || programs.length() > 64 {
+            return Err(JsValue::from_str("outline font candidate limit exceeded"));
+        }
+        let mut total = 0usize;
+        let mut bytes = Vec::new();
+        for program in programs.iter() {
+            let array = program
+                .dyn_into::<js_sys::Uint8Array>()
+                .map_err(|_| JsValue::from_str("outline font candidate must be Uint8Array"))?;
+            total = total.saturating_add(array.length() as usize);
+            if array.length() == 0 || array.length() > 32 * 1024 * 1024 || total > 64 * 1024 * 1024
+            {
+                return Err(JsValue::from_str("outline font byte limit exceeded"));
+            }
+            bytes.push(array.to_vec());
+        }
+        let candidates: Vec<_> = bytes.iter().map(|bytes| (bytes.as_slice(), 0)).collect();
+        self.register_hft_outline_font_candidates_native(family, &candidates)
+            .map_err(JsValue::from)
+    }
+
     /// 호스트가 실제 FontFace에 적재한 프로그램의 호환 글리프 지원을 등록한다.
     #[wasm_bindgen(js_name = clearTextFontFamily)]
     pub fn clear_text_font_family_wasm(&mut self, family: &str) {
         self.clear_text_font_family_native(family);
+    }
+
+    /// 쪽별 host paint 자원만 해제한다. 측정·coverage·문서 상태는 유지한다.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = clearTextFontOutline)]
+    pub fn clear_text_font_outline_wasm(&mut self, family: &str) {
+        self.legacy_font_outlines.clear_outline_family(family);
+    }
+
+    /// TTC 원본 신원을 보존한 paint 후보. FontFace용 정규화 사본과 구분한다.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = registerHftOutlineFontFaces)]
+    pub fn register_hft_outline_font_faces(
+        &mut self,
+        family: &str,
+        programs: js_sys::Array,
+    ) -> Result<bool, JsValue> {
+        use wasm_bindgen::JsCast;
+        if programs.length() == 0 || programs.length() > 64 {
+            return Err(JsValue::from_str("outline font candidate limit exceeded"));
+        }
+        let mut total = 0usize;
+        let mut faces = Vec::new();
+        for program in programs.iter() {
+            let array = js_sys::Reflect::get(&program, &JsValue::from_str("bytes"))?
+                .dyn_into::<js_sys::Uint8Array>()
+                .map_err(|_| JsValue::from_str("outline font bytes must be Uint8Array"))?;
+            let index = js_sys::Reflect::get(&program, &JsValue::from_str("faceIndex"))?
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f64 && v.fract() == 0.0)
+                .ok_or_else(|| JsValue::from_str("invalid outline face index"))?;
+            total = total.saturating_add(array.length() as usize);
+            if array.length() == 0 || array.length() > 32 * 1024 * 1024 || total > 64 * 1024 * 1024
+            {
+                return Err(JsValue::from_str("outline font byte limit exceeded"));
+            }
+            faces.push((array.to_vec(), index as u32));
+        }
+        let candidates: Vec<_> = faces
+            .iter()
+            .map(|(bytes, index)| (bytes.as_slice(), *index))
+            .collect();
+        self.register_hft_outline_font_candidates_native(family, &candidates)
+            .map_err(JsValue::from)
     }
 
     #[wasm_bindgen(js_name = registerTextFontGlyphCoverage)]
@@ -947,18 +1075,33 @@ impl HwpDocument {
             let mut programs = Vec::with_capacity(values.len());
             let mut total_bytes = 0usize;
             for value in values {
-                if !value.is_instance_of::<js_sys::Uint8Array>() {
+                let (source, face_index) = if value.is_instance_of::<js_sys::Uint8Array>() {
+                    (value, 0)
+                } else {
+                    let source = js_sys::Reflect::get(&value, &JsValue::from_str("bytes"))?;
+                    let index = js_sys::Reflect::get(&value, &JsValue::from_str("faceIndex"))?
+                        .as_f64()
+                        .filter(|index| {
+                            index.is_finite()
+                                && *index >= 0.0
+                                && *index <= f64::from(u32::MAX)
+                                && index.fract() == 0.0
+                        })
+                        .ok_or_else(|| JsValue::from_str("OTF provider faceIndex must be a u32"))?;
+                    (source, index as u32)
+                };
+                if !source.is_instance_of::<js_sys::Uint8Array>() {
                     return Err(JsValue::from_str(
                         "OTF provider must return Uint8Array, an array of Uint8Array, or null",
                     ));
                 }
-                let array = js_sys::Uint8Array::new(&value);
+                let array = js_sys::Uint8Array::new(&source);
                 let length = array.length() as usize;
                 total_bytes = total_bytes.saturating_add(length);
                 if length > 32 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
                     return Err(JsValue::from_str("OTF provider program exceeds limit"));
                 }
-                programs.push((array.to_vec(), 0));
+                programs.push((array.to_vec(), face_index));
             }
             prepared.insert(
                 (
@@ -981,6 +1124,16 @@ impl HwpDocument {
                 .unwrap_or_default()
         })
         .map_err(JsValue::from)
+    }
+
+    /// 원본 SFNT/TTC 바이트와 선택 face를 함께 받는 공급 계약의 기능 탐지 경계.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = prepareNativeOtfFontFaces)]
+    pub fn prepare_native_otf_font_faces_wasm(
+        &mut self,
+        provider: &js_sys::Function,
+    ) -> Result<bool, JsValue> {
+        self.prepare_native_otf_fonts_wasm(provider)
     }
 
     #[wasm_bindgen(js_name = registerNativePuaFont)]
@@ -1118,6 +1271,33 @@ impl HwpDocument {
         self.invalidate_page_tree_cache();
     }
 
+    /// 편집 화면에 그림을 그리는지 반환한다.
+    #[wasm_bindgen(js_name = getShowPictures)]
+    pub fn get_show_pictures(&self) -> bool {
+        self.show_pictures
+    }
+
+    /// 한컴 보기 > 그림. 끄면 그림 개체는 회색 파선 자리 상자로, 쪽·셀 배경 그림은 빼고 그린다.
+    /// 도형 면을 채운 그림·차트·수식은 그대로다. 인쇄할 때는 켜고 그린다.
+    #[wasm_bindgen(js_name = setShowPictures)]
+    pub fn set_show_pictures(&mut self, enabled: bool) {
+        self.show_pictures = enabled;
+        self.invalidate_page_tree_cache();
+    }
+
+    /// 편집 화면의 바탕쪽을 흐리게 그릴지 반환한다.
+    #[wasm_bindgen(js_name = getDimMasterPages)]
+    pub fn get_dim_master_pages(&self) -> bool {
+        self.dim_master_pages
+    }
+
+    /// 편집 화면(`renderPageToCanvas`)에서 바탕쪽을 흐리게 그릴지 설정한다. 한컴은 편집 화면의
+    /// 바탕쪽을 본문보다 흐리게 보이고 미리 보기·인쇄에서는 본래 모양으로 그린다.
+    #[wasm_bindgen(js_name = setDimMasterPages)]
+    pub fn set_dim_master_pages(&mut self, enabled: bool) {
+        self.dim_master_pages = enabled;
+    }
+
     #[wasm_bindgen(js_name = setClipEnabled)]
     pub fn set_clip_enabled(&mut self, enabled: bool) {
         self.clip_enabled = enabled;
@@ -1218,13 +1398,36 @@ impl HwpDocument {
             canvas.set_height(scaled_canvas_extent(tree.page_height, scale));
 
             let mut renderer = WebCanvasRenderer::new(canvas)?;
-            renderer.set_hft_outline_fonts(&self.hft_outline_fonts);
+            renderer.set_hft_outline_fonts(&self.legacy_font_outlines);
             renderer.show_paragraph_marks = self.show_paragraph_marks;
             renderer.show_control_codes = self.show_control_codes;
+            renderer.dim_master_pages = self.dim_master_pages;
             renderer.set_scale(scale);
             renderer.render_page(&tree).map_err(JsValue::from)?;
             Ok(())
         })
+    }
+
+    /// 같은 preview의 paint 자원 준비에 필요한 트리. 일반 쪽 캐시는 변경하지 않는다.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = getHeaderFooterEditPreviewLayerTree)]
+    pub fn get_header_footer_edit_preview_layer_tree(
+        &self,
+        page_num: u32,
+        section_idx: u32,
+        is_header: bool,
+        apply_to: u8,
+    ) -> Result<String, JsValue> {
+        let tree = self
+            .build_header_footer_edit_preview_tree(
+                page_num,
+                section_idx as usize,
+                is_header,
+                apply_to,
+            )
+            .map_err(JsValue::from)?;
+        let mut builder = crate::paint::LayerBuilder::new(crate::paint::RenderProfile::Screen);
+        Ok(builder.build(&tree).to_json())
     }
 
     /// 구역 첫 페이지에 요청한 머리말/꼬리말 정의를 가상 투영해 Canvas 2D로 렌더링한다.
@@ -1259,7 +1462,7 @@ impl HwpDocument {
         canvas.set_height(scaled_canvas_extent(tree.root.bbox.height, scale));
 
         let mut renderer = WebCanvasRenderer::new(canvas)?;
-        renderer.set_hft_outline_fonts(&self.hft_outline_fonts);
+        renderer.set_hft_outline_fonts(&self.legacy_font_outlines);
         renderer.show_paragraph_marks = self.show_paragraph_marks;
         renderer.show_control_codes = self.show_control_codes;
         renderer.set_scale(scale);
@@ -1305,6 +1508,21 @@ impl HwpDocument {
     ) -> Result<(), JsValue> {
         render_patch_boundary::render_page_to_canvas_filtered_with_profile(
             self, page_num, canvas, scale, layer_kind, profile,
+        )
+    }
+
+    /// Explicit Canvas2D outline preview with actual selection diagnostics.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = renderPageToCanvasStrictOutlineWithProfile)]
+    pub fn render_page_to_canvas_strict_outline_with_profile(
+        &self,
+        page_num: u32,
+        canvas: &HtmlCanvasElement,
+        scale: f64,
+        profile: &str,
+    ) -> Result<String, JsValue> {
+        render_patch_boundary::render_page_to_canvas_strict_outline_with_profile(
+            self, page_num, canvas, scale, profile,
         )
     }
 
@@ -1363,7 +1581,7 @@ impl HwpDocument {
         canvas.set_height(scaled_canvas_extent(tree.root.bbox.height, scale));
 
         let mut renderer = WebCanvasRenderer::new(canvas)?;
-        renderer.set_hft_outline_fonts(&self.hft_outline_fonts);
+        renderer.set_hft_outline_fonts(&self.legacy_font_outlines);
         renderer.show_paragraph_marks = self.show_paragraph_marks;
         renderer.show_control_codes = self.show_control_codes;
         renderer.set_scale(scale);
@@ -1486,6 +1704,18 @@ impl HwpDocument {
         self.core
             .set_font_environment(environment)
             .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// 인쇄 작업 문맥을 선택한다. 일반 화면과 원본 문서에는 반영하지 않는다.
+    #[wasm_bindgen(js_name = setPrintJobContext)]
+    pub fn set_print_job_context_json(&mut self, json: Option<String>) -> Result<(), JsValue> {
+        let context = json
+            .as_deref()
+            .map(crate::document_core::PrintJobContext::from_json)
+            .transpose()
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        self.core.set_print_job_context(context);
+        Ok(())
     }
 
     /// CanvasKit direct replay 정책 진단을 JSON 문자열로 반환한다.
@@ -2150,6 +2380,57 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// Studio의 커서 좌표는 인라인 개체도 한 자리로 센다. 문자 범위 API와 구별한다.
+    #[wasm_bindgen(js_name = replaceTextAtCellCaretByPath)]
+    pub fn replace_text_at_cell_caret_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        offset: u32,
+        count: u32,
+        text: &str,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.replace_text_in_cell_by_path(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            offset as usize,
+            count as usize,
+            text,
+            true,
+        )
+        .map_err(Into::into)
+    }
+
+    #[wasm_bindgen(js_name = getTextAtCellCaretByPath)]
+    pub fn get_text_at_cell_caret_by_path(
+        &self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        offset: u32,
+        count: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        let (start, length, _) = self.cell_caret_text_range(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            offset as usize,
+            count as usize,
+        )?;
+        self.get_text_in_cell_by_path(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            start,
+            length,
+        )
+        .map_err(Into::into)
+    }
+
     #[wasm_bindgen(js_name = deleteTextInCellByPath)]
     pub fn delete_text_in_cell_by_path_api(
         &mut self,
@@ -2227,6 +2508,11 @@ impl HwpDocument {
             .map_err(|e| e.into())
     }
 
+    /// 경로 기반: 셀/글상자 문단의 글자를 반환한다 (중첩 표/글상자 지원).
+    ///
+    /// `path_json`: `[{"controlIndex":N,"cellIndex":N,"cellParaIndex":N}, ...]` — 본문 문단
+    /// `parent_para_idx`에서 시작해 바깥부터 한 단계씩 적는다. 마지막 단계가 읽을 칸과 칸 문단이다.
+    /// 형식과 중첩 예시는 `getTableDimensionsByPath` 설명을 본다.
     #[wasm_bindgen(js_name = getTextInCellByPath)]
     pub fn get_text_in_cell_by_path_api(
         &self,
@@ -2274,6 +2560,45 @@ impl HwpDocument {
         apply_to: u8,
     ) -> Result<String, JsValue> {
         self.create_header_footer_native(section_idx as usize, is_header, apply_to)
+            .map_err(|e| e.into())
+    }
+
+    /// 바탕쪽(양 쪽·짝수 쪽·홀수 쪽) 생성 — 빈 문단 1개 포함.
+    ///
+    /// options: `{"applyTo":0|1|2}`. 반환: `{"ok":true,"applyTo":16+n}`.
+    /// 바탕쪽 문단은 머리말·꼬리말 편집 API에 그 `applyTo`(16 + 바탕쪽 번호)를 주어 편집한다.
+    #[wasm_bindgen(js_name = createMasterPage)]
+    pub fn create_master_page(
+        &mut self,
+        section_idx: u32,
+        options_json: &str,
+    ) -> Result<String, JsValue> {
+        self.create_master_page_native(section_idx as usize, options_json)
+            .map_err(|e| e.into())
+    }
+
+    /// 바탕쪽 삭제. `apply_to`는 16 + 바탕쪽 번호.
+    #[wasm_bindgen(js_name = deleteMasterPage)]
+    pub fn delete_master_page(
+        &mut self,
+        section_idx: u32,
+        apply_to: u8,
+    ) -> Result<String, JsValue> {
+        self.delete_master_page_native(section_idx as usize, apply_to)
+            .map_err(|e| e.into())
+    }
+
+    /// 구역의 바탕쪽 목록. 반환: `{"ok":true,"masterPages":[{index,applyTo,isExtension,overlap,replaceBase,pageNumber,paraCount}]}`
+    #[wasm_bindgen(js_name = getMasterPages)]
+    pub fn get_master_pages(&self, section_idx: u32) -> Result<String, JsValue> {
+        self.get_master_pages_native(section_idx as usize)
+            .map_err(|e| e.into())
+    }
+
+    /// 쪽에서 고칠 바탕쪽. 반환: `{"ok":true,"found":true,"sectionIndex":N,"applyTo":16+n}` 또는 `{"ok":true,"found":false}`
+    #[wasm_bindgen(js_name = getMasterPageEditTarget)]
+    pub fn get_master_page_edit_target(&self, page_num: u32) -> Result<String, JsValue> {
+        self.get_master_page_edit_target_native(page_num)
             .map_err(|e| e.into())
     }
 
@@ -2873,6 +3198,12 @@ impl HwpDocument {
         self.has_table_transpose_clipboard_native()
     }
 
+    /// 행/열 바꿈 복사 버퍼를 둘째 자리와 맞바꾼다.
+    #[wasm_bindgen(js_name = swapTableTransposeClipboard)]
+    pub fn swap_table_transpose_clipboard(&mut self) {
+        self.swap_table_transpose_clipboard_native()
+    }
+
     /// 캐럿 위치에서 문단을 분할한다 (Enter 키).
     ///
     /// char_offset 이후의 텍스트가 새 문단으로 이동한다.
@@ -3099,6 +3430,58 @@ impl HwpDocument {
         )
     }
 
+    /// 주소 문단(`getBookmarks`의 `place` 꼴 JSON)의 글자 자리에서 앞(`forward`면 뒤)으로 가장 가까운
+    /// 선택 가능 컨트롤을 찾는다. 표 셀·글상자·캡션·각주·미주·머리말·꼬리말 안이면 그 영역을 먼저 훑고
+    /// 그 영역을 가진 컨트롤로 나온다. 결과의 `place`는 그 컨트롤이 든 문단 주소이고, 필드면 그 범위를 준다.
+    /// `from_control`이 0 이상이면 글자 자리 대신 그 컨트롤 앞(뒤) 형제부터 찾는다.
+    #[wasm_bindgen(js_name = findNearestControlAt)]
+    pub fn find_nearest_control_at(
+        &self,
+        place_json: &str,
+        char_offset: u32,
+        from_control: i32,
+        forward: bool,
+    ) -> Result<String, JsValue> {
+        self.core
+            .find_nearest_control_at_native(
+                &crate::document_core::queries::parse_bookmark_place(place_json)?,
+                char_offset as usize,
+                usize::try_from(from_control).ok(),
+                forward,
+            )
+            .map_err(|e| e.into())
+    }
+
+    /// 지정한 누름틀이 글자 위치를 포함하면 해당 필드 정보와 현재 범위를 반환한다.
+    #[wasm_bindgen(js_name = getFieldInfoForControlAt)]
+    pub fn get_field_info_for_control_at(
+        &self,
+        place_json: &str,
+        control_idx: u32,
+        char_offset: u32,
+    ) -> Result<String, JsValue> {
+        let place = crate::document_core::queries::parse_bookmark_place(place_json)?;
+        Ok(self
+            .core
+            .field_info_for_control_at(&place, control_idx as usize, char_offset as usize))
+    }
+
+    /// 주소 문단(`place` 꼴 JSON)의 `control_idx` 누름틀을 활성 필드로 둔다. 같은 글자 자리의 여러 누름틀 가운데
+    /// 고른 것에 입력이 들게 한다. 바뀌었으면 true다.
+    #[wasm_bindgen(js_name = setActiveFieldAt)]
+    pub fn set_active_field_at(
+        &mut self,
+        place_json: &str,
+        control_idx: u32,
+    ) -> Result<bool, JsValue> {
+        self.core
+            .set_active_field_at(
+                &crate::document_core::queries::parse_bookmark_place(place_json)?,
+                control_idx as usize,
+            )
+            .map_err(|e| e.into())
+    }
+
     /// 문단 내 컨트롤의 텍스트 위치 배열을 반환한다.
     #[wasm_bindgen(js_name = getControlTextPositions)]
     pub fn get_control_text_positions(&self, section_idx: u32, para_idx: u32) -> String {
@@ -3225,6 +3608,9 @@ impl HwpDocument {
     }
 
     /// 경로 기반: 셀/글상자 내 문단 수를 반환한다 (중첩 표/글상자 지원).
+    ///
+    /// `path_json`: `[{"controlIndex":N,"cellIndex":N,"cellParaIndex":N}, ...]`. 마지막 단계의
+    /// `cellIndex`가 셀을 고른다. 형식과 중첩 예시는 `getTableDimensionsByPath` 설명을 본다.
     #[wasm_bindgen(js_name = getCellParagraphCountByPath)]
     pub fn get_cell_paragraph_count_by_path(
         &self,
@@ -3244,6 +3630,9 @@ impl HwpDocument {
     }
 
     /// 경로 기반: 셀 내 문단의 글자 수를 반환한다 (중첩 표 지원).
+    ///
+    /// `path_json`: `[{"controlIndex":N,"cellIndex":N,"cellParaIndex":N}, ...]`. 마지막 단계가
+    /// 셀과 그 셀의 문단을 고른다. 형식과 중첩 예시는 `getTableDimensionsByPath` 설명을 본다.
     #[wasm_bindgen(js_name = getCellParagraphLengthByPath)]
     pub fn get_cell_paragraph_length_by_path(
         &self,
@@ -5358,6 +5747,34 @@ impl HwpDocument {
             .map_err(|e| e.into())
     }
 
+    /// 직선 끝점 이동의 경로 변형: 표 셀·글상자·머리말/꼬리말 안 직선 (글로벌 HWPUNIT 좌표).
+    /// `cell_path_json`은 `setCellShapePropertiesByPath`와 같은 경로다.
+    #[wasm_bindgen(js_name = moveLineEndpointByPath)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_line_endpoint_by_path(
+        &mut self,
+        sec: u32,
+        parent_para: u32,
+        cell_path_json: &str,
+        ci: u32,
+        sx: i32,
+        sy: i32,
+        ex: i32,
+        ey: i32,
+    ) -> Result<String, JsValue> {
+        self.move_line_endpoint_by_path_native(
+            sec as usize,
+            parent_para as usize,
+            cell_path_json,
+            ci as usize,
+            sx,
+            sy,
+            ex,
+            ey,
+        )
+        .map_err(|e| e.into())
+    }
+
     /// `moveLineEndpoint` 의 options object 변형 (#1413).
     ///
     /// options JSON 키: `{ sec, para, ci, sx, sy, ex, ey }` (좌표는 i32). positional 과 동일 동작.
@@ -5372,6 +5789,44 @@ impl HwpDocument {
             json_i32(options_json, "sy").unwrap_or(0),
             json_i32(options_json, "ex").unwrap_or(0),
             json_i32(options_json, "ey").unwrap_or(0),
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// 꺾인·곡선 연결선의 가운데 점(안쪽 제어점 둘)을 그 축으로 옮긴다 (HWPUNIT 거리).
+    /// 축은 `getShapeProperties`의 `connectorMidAxis`("x"·"y")이며, 그 축의 거리만 쓴다.
+    #[wasm_bindgen(js_name = moveConnectorMidpoint)]
+    pub fn move_connector_midpoint(
+        &mut self,
+        sec: u32,
+        para: u32,
+        ci: u32,
+        dx: i32,
+        dy: i32,
+    ) -> Result<String, JsValue> {
+        self.move_connector_midpoint_native(sec as usize, para as usize, ci as usize, dx, dy)
+            .map_err(|e| e.into())
+    }
+
+    /// 가운데 점 이동의 경로 변형: 표 셀·글상자·머리말/꼬리말 안 연결선.
+    /// `cell_path_json`은 `setCellShapePropertiesByPath`와 같은 경로다.
+    #[wasm_bindgen(js_name = moveConnectorMidpointByPath)]
+    pub fn move_connector_midpoint_by_path(
+        &mut self,
+        sec: u32,
+        parent_para: u32,
+        cell_path_json: &str,
+        ci: u32,
+        dx: i32,
+        dy: i32,
+    ) -> Result<String, JsValue> {
+        self.move_connector_midpoint_by_path_native(
+            sec as usize,
+            parent_para as usize,
+            cell_path_json,
+            ci as usize,
+            dx,
+            dy,
         )
         .map_err(|e| e.into())
     }
@@ -5398,6 +5853,27 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 표 셀·글상자(중첩 포함) 문단에 각주를 넣는다. `path_json`은 `...ByPath` API의 셀 경로이고
+    /// 마지막 단계 문단이 각주 번호를 둘 문단, `char_offset`은 그 문단의 글자 자리다.
+    /// 반환: `{"ok":true,"controlIdx":N,"footnoteNumber":N}`
+    #[wasm_bindgen(js_name = insertFootnoteByPath)]
+    pub fn insert_footnote_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        char_offset: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.insert_footnote_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            char_offset as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 미주를 삽입한다.
     #[wasm_bindgen(js_name = insertEndnote)]
     pub fn insert_endnote(
@@ -5409,6 +5885,27 @@ impl HwpDocument {
         self.insert_endnote_native(
             section_idx as usize,
             para_idx as usize,
+            char_offset as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// 표 셀·글상자(중첩 포함) 문단에 미주를 넣는다. `path_json`은 `...ByPath` API의 셀 경로이고
+    /// 마지막 단계 문단이 미주 번호를 둘 문단, `char_offset`은 그 문단의 글자 자리다.
+    /// 반환: `{"ok":true,"controlIdx":N,"endnoteNumber":N}`
+    #[wasm_bindgen(js_name = insertEndnoteByPath)]
+    pub fn insert_endnote_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        char_offset: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.insert_endnote_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
             char_offset as usize,
         )
         .map_err(|e| e.into())
@@ -5465,6 +5962,26 @@ impl HwpDocument {
         self.promote_ole_equation_native(
             section_idx as usize,
             para_idx as usize,
+            control_idx as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// 셀 경로로 표 셀·글상자(중첩 포함) 안 각주·미주 정보를 조회한다. `path_json`의 마지막 단계
+    /// 문단이 주석 번호가 든 문단이고, `control_idx`는 그 문단의 주석 컨트롤이다.
+    #[wasm_bindgen(js_name = getFootnoteInfoByPath)]
+    pub fn get_footnote_info_by_path(
+        &self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        control_idx: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.get_footnote_info_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
             control_idx as usize,
         )
         .map_err(|e| e.into())
@@ -5690,6 +6207,42 @@ impl HwpDocument {
             char_offset as usize,
         )
         .map_err(|e| e.into())
+    }
+
+    /// 표 셀·글상자(중첩 포함) 안 미주 안의 커서 렉트. `path_json`은 미주 번호가 든 문단까지의
+    /// 셀 경로(`...ByPath` API 꼴), `control_idx`는 그 문단의 미주 컨트롤이다.
+    #[wasm_bindgen(js_name = getCursorRectInNoteByPath)]
+    pub fn get_cursor_rect_in_note_by_path(
+        &self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        control_idx: u32,
+        note_para_idx: u32,
+        char_offset: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.get_cursor_rect_in_note_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            control_idx as usize,
+            note_para_idx as usize,
+            char_offset as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// 구역 끝·문서 끝에 모아 그린 미주 가상 문단(히트 테스트의 문단 번호)의 원본 미주 주소.
+    /// 반환: `{"ok":true,"sectionIdx","paraIdx","notePath","noteControlIdx","noteParaIdx"}`, 아니면 `{"ok":false}`.
+    #[wasm_bindgen(js_name = getEndnoteSourceAt)]
+    pub fn get_endnote_source_at(
+        &self,
+        section_idx: u32,
+        virtual_para_idx: u32,
+    ) -> Result<String, JsValue> {
+        self.get_endnote_source_at_native(section_idx as usize, virtual_para_idx as usize)
+            .map_err(|e| e.into())
     }
 
     /// 각주/미주 내부 문단 속성 조회
@@ -6021,8 +6574,8 @@ impl HwpDocument {
 
     /// 문서의 메모를 문서 순서대로 반환한다.
     ///
-    /// 반환: `[{id,index,author,date,text,place,sectionIndex,paraIndex,
-    /// startCharIdx,endCharIdx,path,page,editable,readOnlyReason}]`
+    /// 반환: `[{id,index,parentId,author,date,text,place,sectionIndex,paraIndex,
+    /// startCharIdx,endCharIdx,path,page,editable,readOnlyReason}]`. parentId는 댓글의 부모 메모 번호다.
     #[wasm_bindgen(js_name = getMemoList)]
     pub fn get_memo_list(&self) -> String {
         self.get_memo_list_json()
@@ -6089,6 +6642,36 @@ impl HwpDocument {
     pub fn remove_memo(&mut self, id: u32) -> Result<String, JsValue> {
         self.core
             .remove_memo(id)
+            .map_err(|e| JsValue::from_str(&e.to_json()))
+    }
+
+    /// 메모에 댓글을 단다(한컴 12.30 메모 풍선의 댓글). 부모와 같은 기준 글에 메모를 달고 관계를 적는다.
+    /// 댓글의 댓글은 맨 위 메모의 댓글이 된다. `json` = insertMemo와 같다. 지운 부모의 댓글은 함께 지운다.
+    ///
+    /// 반환: `{"ok":true,"id":N,"index":N}`. getMemoList의 `parentId`가 부모 메모 번호다.
+    #[wasm_bindgen(js_name = insertMemoReply)]
+    pub fn insert_memo_reply(&mut self, parent_id: u32, json: &str) -> Result<String, JsValue> {
+        self.core
+            .insert_memo_reply_json_native(parent_id, json)
+            .map_err(|e| JsValue::from_str(&e.to_json()))
+    }
+
+    /// 구역이 쓰는 메모 모양(한컴 입력 > 메모 > 메모 모양).
+    ///
+    /// 반환: `{width,lineType,lineWidth,lineColor,fillColor,activeColor}`. 너비는 HWPUNIT,
+    /// 선 종류는 0(선 없음)~11(삼중선), 선 굵기는 한컴 굵기 목록(0.1~5.0mm, 0.5mm 없음) 순번이다.
+    #[wasm_bindgen(js_name = getMemoShape)]
+    pub fn get_memo_shape(&self, section_idx: u32) -> Result<String, JsValue> {
+        self.core
+            .get_memo_shape_json(section_idx as usize)
+            .map_err(|e| JsValue::from_str(&e.to_json()))
+    }
+
+    /// 메모 모양을 한 구역(`section_idx`) 또는 모든 구역(`-1`)에 준다. `json`은 getMemoShape 형식이다.
+    #[wasm_bindgen(js_name = setMemoShape)]
+    pub fn set_memo_shape(&mut self, section_idx: i32, json: &str) -> Result<String, JsValue> {
+        self.core
+            .set_memo_shape_json(usize::try_from(section_idx).ok(), json)
             .map_err(|e| JsValue::from_str(&e.to_json()))
     }
 
@@ -6170,18 +6753,35 @@ impl HwpDocument {
     ///
     /// options JSON 키: `{ sec, tablePara, tableCi, cellIdx, cellPara, formCi, value: object }`.
     /// positional 과 동일 동작.
+    /// 여섯 주소는 모두 필수 u32 정수이며, value는 JSON 객체여야 한다.
     #[wasm_bindgen(js_name = setFormValueInCellEx)]
     pub fn set_form_value_in_cell_ex(&mut self, options_json: &str) -> Result<String, JsValue> {
-        use crate::document_core::helpers::{json_object, json_u32};
-        let value_json = json_object(options_json, "value").unwrap_or_else(|| "{}".to_string());
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Options {
+            sec: u32,
+            table_para: u32,
+            table_ci: u32,
+            cell_idx: u32,
+            cell_para: u32,
+            form_ci: u32,
+            value: serde_json::Map<String, serde_json::Value>,
+        }
+
+        if !options_json.trim_start().starts_with('{') {
+            return Err(HwpError::RenderError("표 셀 양식 옵션은 JSON 객체여야 함".into()).into());
+        }
+        let options: Options = serde_json::from_str(options_json)
+            .map_err(|error| HwpError::RenderError(format!("표 셀 양식 옵션 오류: {error}")))?;
+        let value_json = serde_json::Value::Object(options.value).to_string();
         self.core
             .set_form_value_in_cell_native(
-                json_u32(options_json, "sec").unwrap_or(0) as usize,
-                json_u32(options_json, "tablePara").unwrap_or(0) as usize,
-                json_u32(options_json, "tableCi").unwrap_or(0) as usize,
-                json_u32(options_json, "cellIdx").unwrap_or(0) as usize,
-                json_u32(options_json, "cellPara").unwrap_or(0) as usize,
-                json_u32(options_json, "formCi").unwrap_or(0) as usize,
+                options.sec as usize,
+                options.table_para as usize,
+                options.table_ci as usize,
+                options.cell_idx as usize,
+                options.cell_para as usize,
+                options.form_ci as usize,
                 &value_json,
             )
             .map_err(|e| e.into())
@@ -6758,10 +7358,72 @@ impl HwpDocument {
         self.table_edit_at_cursor(list_id, op).map_err(|e| e.into())
     }
 
+    /// 문서 요약(제목·주제·지은이·날짜·키워드·기타·마지막 저장한 사람·만든 날짜·마지막 저장한 날짜) —
+    /// 한컴 파일 > 문서 정보의 문서 요약·문서 통계 탭.
+    #[wasm_bindgen(js_name = getDocumentSummary)]
+    pub fn get_document_summary(&self) -> String {
+        self.core.document_summary_json()
+    }
+
+    /// 문서 요약을 고친다. JSON 에 든 칸만 바꾸고 HWP·HWPX 저장 자리를 함께 쓴다.
+    #[wasm_bindgen(js_name = setDocumentSummary)]
+    pub fn set_document_summary(&mut self, json: &str) -> Result<String, JsValue> {
+        self.core
+            .set_document_summary_json(json)
+            .map_err(|e| e.into())
+    }
+
+    /// 문서에 든 그림 파일(BinData) — 삽입·연결, 경로, 처음 그리는 쪽. 문서 정보 > 그림 정보.
+    #[wasm_bindgen(js_name = getBinDataList)]
+    pub fn get_bin_data_list(&self) -> String {
+        self.core.bin_data_infos_json()
+    }
+
+    /// 문서의 저작권 표시(`{type, flag, lang}` 또는 `null`). 문서 정보 > 저작권.
+    #[wasm_bindgen(js_name = getLicenseMark)]
+    pub fn get_license_mark(&self) -> String {
+        self.core.license_mark_json()
+    }
+
+    /// 표·그림·글상자 수(본문·머리말·꼬리말·바탕쪽). 문서 정보 > 문서 통계.
+    #[wasm_bindgen(js_name = getObjectCount)]
+    pub fn get_object_count(&self) -> String {
+        self.core.object_count_json()
+    }
+
     /// 문서가 담은 컨트롤 사슬 — `HeadCtrl`·`LastCtrl` 과 `Next`·`Prev` 가 딛는다.
     #[wasm_bindgen(js_name = getControls)]
     pub fn get_controls(&self) -> String {
         self.controls_json()
+    }
+
+    /// 한컴 조판 부호 지우기·찾아가기의 자리 — `kinds_json`(한컴 목록 이름 배열) 갈래를
+    /// 본문·표 셀·글상자·캡션·머리말·꼬리말·각주·미주까지 문서 차례로 준다.
+    #[wasm_bindgen(js_name = getControlCodes)]
+    pub fn get_control_codes(&self, kinds_json: &str) -> Result<String, JsValue> {
+        let kinds: Vec<String> =
+            serde_json::from_str(kinds_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&self.core.control_codes_native(&kinds))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// 한컴 조판 부호 지우기. `indices_json` 이 `null` 이면 갈래의 자리를 모두, 배열이면
+    /// `getControlCodes` 가 준 차례 번호의 것만 지운다. `{"ok":true,"count":n}`.
+    #[wasm_bindgen(js_name = eraseControlCodes)]
+    pub fn erase_control_codes(
+        &mut self,
+        kinds_json: &str,
+        indices_json: &str,
+    ) -> Result<String, JsValue> {
+        let kinds: Vec<String> =
+            serde_json::from_str(kinds_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let indices: Option<Vec<usize>> =
+            serde_json::from_str(indices_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let count = self
+            .core
+            .erase_control_codes_native(&kinds, indices.as_deref())
+            .map_err(JsValue::from)?;
+        Ok(format!("{{\"ok\":true,\"count\":{count}}}"))
     }
 
     /// 컨트롤 하나를 지운다 — 웹한글컨트롤 `DeleteCtrl`.
@@ -6931,6 +7593,26 @@ impl HwpDocument {
     ) -> Result<String, JsValue> {
         self.set_text_box_at(para_in_list as usize, control_index as usize, attach)
             .map_err(|e| e.into())
+    }
+
+    /// 표 셀·글상자·머리말/꼬리말 안 도형에 글상자를 붙이거나 뗀다(경로는 `setCellShapePropertiesByPath`와 같다).
+    #[wasm_bindgen(js_name = setTextBoxAtByPath)]
+    pub fn set_text_box_at_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        cell_path_json: &str,
+        inner_control_idx: u32,
+        attach: bool,
+    ) -> Result<String, JsValue> {
+        self.set_text_box_at_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            cell_path_json,
+            inner_control_idx as usize,
+            attach,
+        )
+        .map_err(|e| e.into())
     }
 
     /// 개체에 캡션을 붙인다 — 웹한글컨트롤 `Run("ShapeObjAttachCaption")`.
@@ -7228,6 +7910,10 @@ impl HwpDocument {
 
     /// 경로 기반 셀 정보 조회 (중첩 표용).
     ///
+    /// `path_json`: `[{"controlIndex":N,"cellIndex":N,"cellParaIndex":N}, ...]`. 마지막 단계의
+    /// `controlIndex`가 표, `cellIndex`가 조회할 칸이며 세 필드가 모두 필요하다. 형식과 중첩
+    /// 예시는 `getTableDimensionsByPath` 설명을 본다.
+    ///
     /// 반환: JSON `{"row":N,"col":N,"rowSpan":N,"colSpan":N}`
     #[wasm_bindgen(js_name = getCellInfoByPath)]
     pub fn get_cell_info_by_path(
@@ -7241,6 +7927,19 @@ impl HwpDocument {
     }
 
     /// 경로 기반 표 차원 조회 (중첩 표용).
+    ///
+    /// `path_json`은 본문 문단 `parent_para_idx`에서 시작해 표까지 내려가는 단계의 배열이다.
+    /// `[{"controlIndex":N,"cellIndex":N,"cellParaIndex":N}, ...]`
+    /// - `controlIndex`: 현재 문단의 컨트롤 번호(표·글상자 등).
+    /// - `cellIndex`: 그 표의 칸 번호(행 우선, 0부터). 글상자는 글상자 번호(독립 글상자는 0).
+    /// - `cellParaIndex`: 그 칸(글상자) 안 문단 번호.
+    ///
+    /// 이 API는 표 자체를 가리키므로 **마지막 단계에는 `controlIndex`만 필요**하다. 마지막 단계의
+    /// `cellIndex`·`cellParaIndex`는 생략할 수 있고, 주어져도 쓰지 않는다. 앞 단계(바깥 표의 칸을
+    /// 지나는 단계)는 세 필드가 모두 필요하다.
+    ///
+    /// 예: 본문 문단 3의 컨트롤 1(바깥 표) → 그 표 칸 2의 문단 0에 든 컨트롤 0(안쪽 표)
+    /// `getTableDimensionsByPath(0, 3, '[{"controlIndex":1,"cellIndex":2,"cellParaIndex":0},{"controlIndex":0}]')`
     ///
     /// 반환: JSON `{"rowCount":N,"colCount":N,"cellCount":N}`
     #[wasm_bindgen(js_name = getTableDimensionsByPath)]
@@ -7259,6 +7958,9 @@ impl HwpDocument {
     }
 
     /// 경로 기반 표 셀 바운딩박스 조회 (중첩 표용).
+    ///
+    /// `path_json` 형식은 `getTableDimensionsByPath`와 같다. 표 자체를 가리키므로 마지막 단계에는
+    /// `controlIndex`만 필요하고 `cellIndex`·`cellParaIndex`는 생략할 수 있다(주어져도 쓰지 않음).
     ///
     /// 반환: JSON 배열 `[{"cellIdx":N,"row":N,"col":N,...,"x":F,"y":F,"w":F,"h":F}, ...]`
     #[wasm_bindgen(js_name = getTableCellBboxesByPath)]
@@ -8441,7 +9143,13 @@ impl HwpDocument {
         if let Some(clipboard) = &mut self.core.clipboard {
             remap_paragraphs(&mut clipboard.paragraphs);
         }
-        if let Some(transpose) = &mut self.core.table_transpose_clipboard {
+        for transpose in [
+            &mut self.core.table_transpose_clipboard,
+            &mut self.core.aside_table_transpose_clipboard,
+        ]
+        .into_iter()
+        .flatten()
+        {
             for paragraphs in transpose.data.cells.iter_mut().flatten() {
                 remap_paragraphs(paragraphs);
             }
@@ -8559,6 +9267,11 @@ impl HwpDocument {
             attr: 1 << 3,
             ..Default::default()
         }; // a,b,c
+
+        // 합성 기본 목록은 문서의 0번 모양을 참조하지 않고 본문을 따른다.
+        for head in &mut n.heads {
+            head.char_shape_id = u32::MAX;
+        }
         self.core.document.doc_info.numberings.push(n);
         // 새 번호 정의는 DocInfo 원본 스트림에 없어 HWP 저장이 모델에서 다시 쓰게 한다.
         self.core.document.doc_info.raw_stream_dirty = true;
@@ -8623,6 +9336,9 @@ impl HwpDocument {
 
         n.start_number = json_i32(json, "startNumber").unwrap_or(1) as u16;
         n.level_start_numbers = [n.start_number as u32; crate::model::style::NUMBERING_LEVELS];
+        for head in &mut n.heads {
+            head.char_shape_id = u32::MAX;
+        }
         self.core.document.doc_info.numberings.push(n);
         // 새 번호 정의는 DocInfo 원본 스트림에 없어 HWP 저장이 모델에서 다시 쓰게 한다.
         self.core.document.doc_info.raw_stream_dirty = true;
@@ -8643,6 +9359,20 @@ impl HwpDocument {
     ) -> Result<u32, JsValue> {
         self.core
             .set_numbering_char_shape_native(numbering_id, level as usize, json.as_deref())
+            .map_err(|e| e.into())
+    }
+
+    /// 문단 번호 정의의 10수준 값을 통째로 바꾼다(한/글 '문단 번호/개요 번호 사용자 정의 모양').
+    ///
+    /// numberingId는 1부터이고 0이면 새로 만든다. 고친 정의는 번호가 그대로라 그 번호를 가리키는
+    /// 문단 모양·구역 개요 번호가 함께 바뀐다(한/글 개요 번호 모양처럼). json은
+    /// `{"levels":[{"format":"^1.","numberFormat":0,"start":1,"align":0,"useInstWidth":true,
+    /// "autoIndent":true,"widthAdjust":0,"textOffset":50,"charShape":null}, …]}`(수준 10개 또는 7개).
+    /// 반환값: Numbering ID (1-based)
+    #[wasm_bindgen(js_name = setNumbering)]
+    pub fn set_numbering(&mut self, numbering_id: u16, json: &str) -> Result<u16, JsValue> {
+        self.core
+            .set_numbering_native(numbering_id, json)
             .map_err(|e| e.into())
     }
 
@@ -8690,6 +9420,7 @@ impl HwpDocument {
             bullet_char: bullet_ch,
             attr: 1 << 3, // 자동 내어쓰기 (한/글 기본 머리 모양)
             text_distance: 50,
+            char_shape_id: u32::MAX,
             ..Default::default()
         };
         self.core.document.doc_info.bullets.push(b);
@@ -8821,20 +9552,11 @@ impl HwpDocument {
     /// `evaluateTableFormula` 의 options object 변형 (#1413).
     ///
     /// options JSON 키: `{ sectionIdx, parentParaIdx, controlIdx, targetRow, targetCol,
-    /// formula: string, writeResult? }`. positional 과 동일 동작.
+    /// formula: string, writeResult? }`. `writeResult`를 생략하면 읽기 전용이다.
+    /// 필수 주소는 0 이상의 u32 정수이며, 누락되거나 잘못된 옵션은 계산 전에 거절한다.
     #[wasm_bindgen(js_name = evaluateTableFormulaEx)]
     pub fn evaluate_table_formula_ex(&mut self, options_json: &str) -> Result<String, JsValue> {
-        use crate::document_core::helpers::{json_bool, json_str, json_u32};
-        self.core
-            .evaluate_table_formula(
-                json_u32(options_json, "sectionIdx").unwrap_or(0) as usize,
-                json_u32(options_json, "parentParaIdx").unwrap_or(0) as usize,
-                json_u32(options_json, "controlIdx").unwrap_or(0) as usize,
-                json_u32(options_json, "targetRow").unwrap_or(0) as usize,
-                json_u32(options_json, "targetCol").unwrap_or(0) as usize,
-                &json_str(options_json, "formula").unwrap_or_default(),
-                json_bool(options_json, "writeResult").unwrap_or(false),
-            )
+        self.evaluate_table_formula_options(options_json)
             .map_err(|e| e.into())
     }
 
@@ -9210,6 +9932,53 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 쪽(문서 전체 쪽 번호)에 적용되는 감추기 조판 부호 목록.
+    /// `{ok, section, hides:[{para, cellPath, controlIdx, hideHeader, …}]}` — 마지막 것이 그 쪽을 정한다.
+    #[wasm_bindgen(js_name = getPageHidesOnPage)]
+    pub fn get_page_hides_on_page(&self, page: u32) -> Result<String, JsValue> {
+        self.get_page_hides_on_page_native(page)
+            .map_err(|e| e.into())
+    }
+
+    /// 한/글 쪽 > 감추기: 쪽의 감추기 조판 부호 하나를 고치거나, 없으면 캐럿 자리(본문 문단
+    /// `para` 또는 그 문단 표의 `cell_path_json` 셀 문단, `char_offset`)에 넣는다. 모두 끄면 지운다.
+    #[wasm_bindgen(js_name = setPageHideOnPage)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_page_hide_on_page(
+        &mut self,
+        page: u32,
+        para: u32,
+        cell_path_json: &str,
+        char_offset: u32,
+        hide_header: bool,
+        hide_footer: bool,
+        hide_master: bool,
+        hide_border: bool,
+        hide_fill: bool,
+        hide_page_num: bool,
+    ) -> Result<String, JsValue> {
+        let path = if cell_path_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            DocumentCore::parse_cell_path(cell_path_json).map_err(JsValue::from)?
+        };
+        self.set_page_hide_on_page_native(
+            page,
+            para as usize,
+            &path,
+            char_offset as usize,
+            crate::model::control::PageHide {
+                hide_header,
+                hide_footer,
+                hide_master_page: hide_master,
+                hide_border,
+                hide_fill,
+                hide_page_num,
+            },
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 감추기 조회
     #[wasm_bindgen(js_name = getPageHide)]
     pub fn get_page_hide(&self, sec: u32, para: u32) -> Result<String, JsValue> {
@@ -9523,6 +10292,32 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// cellPath가 가리키는 셀의 논리 캐럿 범위(글자와 글자처럼 취급한 개체가 한 칸씩)를 내부
+    /// 클립보드에 복사한다. 수식 같은 개체 바로 뒤에서 시작한 선택은 그 개체를 담지 않는다.
+    #[wasm_bindgen(js_name = copySelectionInCellByPathLogical)]
+    pub fn copy_selection_in_cell_by_path_logical(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        start_cell_para_idx: u32,
+        start_logical: u32,
+        end_cell_para_idx: u32,
+        end_logical: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.copy_selection_in_cell_by_path_logical_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            start_cell_para_idx as usize,
+            start_logical as usize,
+            end_cell_para_idx as usize,
+            end_logical as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 컨트롤 객체(표, 이미지, 도형)를 내부 클립보드에 복사한다.
     ///
     /// [Task #1161] `cell_path_json` 이 빈 문자열/`"[]"` 면 본문, 그 외에는 셀/글상자
@@ -9587,6 +10382,24 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 내부 클립보드를 본문 논리 캐럿(`insertTextLogical` 과 같은 축)에 붙인다.
+    ///
+    /// 각주·글자처럼 취급한 개체 바로 뒤에서도 그 뒤에 붙인다. 반환값은 `pasteInternal` 과 같다.
+    #[wasm_bindgen(js_name = pasteInternalLogical)]
+    pub fn paste_internal_logical(
+        &mut self,
+        section_idx: u32,
+        para_idx: u32,
+        logical_offset: u32,
+    ) -> Result<String, JsValue> {
+        self.paste_internal_logical_native(
+            section_idx as usize,
+            para_idx as usize,
+            logical_offset as usize,
+        )
+        .map_err(|error| error.into())
+    }
+
     /// 순수 서식 글 조각을 본문 논리 캐럿의 누름틀 안팎 소속으로 붙인다.
     #[wasm_bindgen(js_name = pasteInternalTextLogical)]
     pub fn paste_internal_text_logical(
@@ -9644,6 +10457,26 @@ impl HwpDocument {
             parent_para_idx as usize,
             &path,
             char_offset as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// 내부 클립보드를 cellPath가 가리키는 셀 문단의 논리 캐럿에 붙인다. 반환값은
+    /// `pasteInternalInCellByPath` 와 같다(`charOffset`은 글자 자리).
+    #[wasm_bindgen(js_name = pasteInternalInCellByPathLogical)]
+    pub fn paste_internal_in_cell_by_path_logical(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        logical_offset: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.paste_internal_in_cell_by_path_logical_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            logical_offset as usize,
         )
         .map_err(|e| e.into())
     }
@@ -9920,6 +10753,28 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// HTML을 cellPath가 가리키는 셀 문단의 논리 캐럿에 붙인다. 반환값은
+    /// `pasteHtmlInCellByPath` 와 같다(`charOffset`은 글자 자리).
+    #[wasm_bindgen(js_name = pasteHtmlInCellByPathLogical)]
+    pub fn paste_html_in_cell_by_path_logical(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        logical_offset: u32,
+        html: &str,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.paste_html_in_cell_by_path_logical_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            logical_offset as usize,
+            html,
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 문단별 줄 폭 측정 진단 (WASM)
     #[wasm_bindgen(js_name = measureWidthDiagnostic)]
     pub fn measure_width_diagnostic(
@@ -9949,14 +10804,22 @@ impl HwpViewer {
     #[wasm_bindgen(constructor)]
     pub fn new(document: HwpDocument) -> Self {
         let page_count = document.page_count();
-        let scheduler = RenderScheduler::new(page_count);
+        let mut scheduler = RenderScheduler::new(page_count);
+        let heights: Vec<f64> = document
+            .core
+            .pagination
+            .iter()
+            .flat_map(|result| &result.pages)
+            .map(|page| page.layout.page_height)
+            .collect();
+        scheduler.set_page_heights(&heights);
         Self {
             document,
             scheduler,
         }
     }
 
-    /// 뷰포트 업데이트 (스크롤/리사이즈 시 호출)
+    /// 확대된 문서의 CSS px 단위로 뷰포트를 업데이트한다 (쪽 간격은 기준 배율에서 10px).
     #[wasm_bindgen(js_name = updateViewport)]
     pub fn update_viewport(&mut self, scroll_x: f64, scroll_y: f64, width: f64, height: f64) {
         let event = RenderEvent::ViewportChanged(Viewport {
@@ -9964,7 +10827,7 @@ impl HwpViewer {
             scroll_y,
             width,
             height,
-            zoom: self.scheduler_zoom(),
+            zoom: self.scheduler.zoom(),
         });
         self.scheduler.on_event(&event);
     }
@@ -10021,12 +10884,6 @@ impl HwpViewer {
     #[wasm_bindgen(js_name = renderPageHtml)]
     pub fn render_page_html(&self, page_num: u32) -> Result<String, JsValue> {
         self.document.render_page_html(page_num)
-    }
-}
-
-impl HwpViewer {
-    fn scheduler_zoom(&self) -> f64 {
-        1.0
     }
 }
 
@@ -10365,6 +11222,77 @@ impl HwpDocument {
     ) -> Result<String, JsValue> {
         self.core
             .rename_bookmark_native(sec as usize, para as usize, ctrl_idx as usize, new_name)
+            .map_err(|e| e.into())
+    }
+
+    /// 주소 문단(`getBookmarks`의 `place` 꼴 JSON: 본문·표 셀·글상자·캡션·각주·미주·머리말·꼬리말·바탕쪽)의
+    /// 글자 자리에 보통 책갈피를 넣는다.
+    #[wasm_bindgen(js_name = addBookmarkAt)]
+    pub fn add_bookmark_at(
+        &mut self,
+        place_json: &str,
+        char_offset: u32,
+        name: &str,
+    ) -> Result<String, JsValue> {
+        self.core
+            .add_bookmark_at_native(
+                &crate::document_core::queries::parse_bookmark_place(place_json)?,
+                char_offset as usize,
+                name,
+            )
+            .map_err(|e| e.into())
+    }
+
+    /// 주소 문단의 `start`부터 같은 문단 목록 `end_para` 문단의 `end`까지를 블록 책갈피로 감싼다.
+    #[wasm_bindgen(js_name = addBlockBookmark)]
+    pub fn add_block_bookmark(
+        &mut self,
+        place_json: &str,
+        start: u32,
+        end_para: u32,
+        end: u32,
+        name: &str,
+    ) -> Result<String, JsValue> {
+        self.core
+            .add_block_bookmark_native(
+                &crate::document_core::queries::parse_bookmark_place(place_json)?,
+                start as usize,
+                end_para as usize,
+                end as usize,
+                name,
+            )
+            .map_err(|e| e.into())
+    }
+
+    /// 주소 문단의 보통·블록 책갈피 이름을 바꾼다.
+    #[wasm_bindgen(js_name = renameBookmarkAt)]
+    pub fn rename_bookmark_at(
+        &mut self,
+        place_json: &str,
+        ctrl_idx: u32,
+        new_name: &str,
+    ) -> Result<String, JsValue> {
+        self.core
+            .rename_bookmark_at_native(
+                &crate::document_core::queries::parse_bookmark_place(place_json)?,
+                ctrl_idx as usize,
+                new_name,
+            )
+            .map_err(|e| e.into())
+    }
+
+    /// 주소 문단의 보통·블록 책갈피를 지운다. 블록은 감싼 글을 남긴다.
+    #[wasm_bindgen(js_name = deleteBookmarkAt)]
+    pub fn delete_bookmark_at(
+        &mut self,
+        place_json: &str,
+        ctrl_idx: u32,
+    ) -> Result<String, JsValue> {
+        self.core
+            .delete_bookmark_at_native(
+                &crate::document_core::queries::parse_bookmark_place(place_json)?,
+                ctrl_idx as usize,
+            )
             .map_err(|e| e.into())
     }
 }

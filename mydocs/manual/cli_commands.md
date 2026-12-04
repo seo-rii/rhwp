@@ -264,6 +264,12 @@ rhwp --password '문서비밀번호' export-text protected.hwp -o output/
 
 ## 1. 내보내기 (Export)
 
+쪽별 산출 파일 이름은 `<원본 stem>_<NNN>.<확장자>`(한 쪽이면 `<원본 stem>.<확장자>`)다.
+`export-svg`·`export-png`·`export-text`·`export-markdown`(이미지 폴더 `_assets` 포함)·
+`export-kitty`·`export-sixel`·`thumbnail`·`export-pdf` 기본 이름은 접미사·확장자를 보존한 채
+전체가 255바이트(ext4·APFS 이름 한도) 안에 들도록 stem 을 UTF-8 문자 경계에서 줄인다(#9010).
+같은 입력이면 같은 이름이다.
+
 ### `export-svg <파일> [옵션]`
 HWP/HWPX → SVG.
 - `--json` (#3287): 산출물 **매니페스트**를 stdout 에 JSON 으로 출력한다(렌더 동작 무변경).
@@ -299,6 +305,8 @@ HWP/HWPX → SVG.
 - `--profile <프로필>` — layer 출력 프로필(공통 옵션 참조). 생략 시에도
   `render_page_svg_native`가 `RenderProfile::Screen`의 `PageLayerTree`를 직접 재생한다.
   인쇄 등가 산출물이 필요하면 `--profile print`(또는 `high-quality`)를 명시한다.
+  `--print-job-context <JSON 파일>`은 인쇄 프로필에서 문서의 자동 바닥글 설정을 재현한다.
+  JSON의 `fileName`에는 인쇄 작업의 파일명만, `printedAt`에는 시간대가 포함된 RFC 3339 일시를 넣는다.
   font style/embedding도 같은 screen layer tree를 소비하며, production routing은
   `RHWP_RENDER_PATH` 같은 환경변수로 legacy backend를 고르지 않는다.
   **제약**: `--font-style`/`--embed-fonts` 와 함께 사용할 수 없다(오류 종료).
@@ -306,6 +314,9 @@ HWP/HWPX → SVG.
 ### `export-png <파일> [옵션]` *(native-skia feature 필요)*
 HWP/HWPX → PNG(Skia raster, AI 파이프라인/VLM 연동). 상세: [export_png_command.md](export_png_command.md)
 - `-o`, `-p`, `--font-path` (공통/폰트). `-p`는 0부터 시작하며 여러 번 지정할 수 있다.
+  - Native는 `--font-path`·`RHWP_FONT_PATH`의 `ttf`·`otf`·`ttc`를 경로 순서대로 최대 256개,
+    파일 하나 32 MiB까지 싣는다. 파일은 복사하지 않고 매핑해 공유하므로 전체 바이트 합계 제한은
+    없다(#8597). 한도를 넘어 싣지 않은 파일은 stderr에 `WARN: Native 글꼴 ...`과 이유를 남긴다.
 - `--json` — 전체 쪽수와 실제 PNG 경로·bytes·출력 backend/profile의 JSON manifest만 stdout에 출력.
 - `--metadata-only` — PNG를 만들지 않고 전체 쪽수 JSON만 출력.
 - `--render-tree-output <폴더>` — 같은 문서·글꼴 환경의 선택 쪽 render tree를 함께 저장.
@@ -315,6 +326,10 @@ HWP/HWPX → PNG(Skia raster, AI 파이프라인/VLM 연동). 상세: [export_pn
 - `--vlm-target <프리셋>` — claude / gpt4v-low / gpt4v-high(gpt4v) / gemini / qwen-vl(qwen) / llava
 - `--profile <프로필>` — **기본 `screen`**. 인쇄 비교에는 `--profile print`를 명시한다.
   Print에서는 편집 화면 안내문·미지정 그림 placeholder를 제외한다.
+- `--print-job-context <JSON 파일>` — `--profile print`에서 문서의 자동 바닥글을 재현한다.
+  인쇄 작업 정보의 JSON 형식은 위 SVG 명령과 같다.
+- `--print-png-rgb555` — `--profile print`에서 JPEG로 전달하는 고색수 불투명 PNG에
+  한컴 Print 장치의 RGB555 변환을 적용한다. 독립 인쇄에서 이 변환을 확인한 경우 지정한다.
 - `--compat 2022|2024` — 목표 한글 조판 세대. [조판 세대](#조판-세대-compat)
 
 > 네이티브 `gpu` 옵션과 `export-png-gpu`·`gpu-info` 명령은 제거되었습니다.
@@ -323,9 +338,15 @@ HWP/HWPX → PNG(Skia raster, AI 파이프라인/VLM 연동). 상세: [export_pn
 
 ### `export-pdf <파일> [옵션]`
 HWP/HWPX → PDF (svg2pdf + pdf-writer).
-- `--json` (#3596): 산출물 매니페스트를 stdout 에 JSON 으로 출력한다(렌더 동작 무변경).
-  `{"schemaVersion":"1.0","source","format":"pdf","backend","output","bytes","pageCount","renderedCount"}`
-  실패 경로의 stdout 은 비운다(export-svg 규약).
+- `--json` (#3596): PDF 산출물의 매니페스트를 stdout에 JSON으로 출력한다.
+  `pageCount`는 원본 전체 쪽 수, `requestedCount`는 요청한 쪽 수, `renderedCount`는
+  PDF에 실제로 기록한 쪽 수다. `pageResults`의 `sourcePage`와 `outputPage`는 0부터 시작한다.
+  SVG 변환은 `status`에 `embeddingEnabled`, `pathsRequested`, `pathsFallback`,
+  `skippedSubsetError`를 기록한다. 특히 `pathsFallback` 쪽의 글자는 윤곽선으로 출력된다.
+  Direct 변환에서 기록한 쪽의 상태는 `rendered`다.
+- 일부 쪽만 SVG PDF에 기록하면 파일을 보존하고 종료 코드 1을 반환한다. JSON에서는
+  `exportStatus: "partial"`과 생략한 쪽의 `outputPage: null`을 확인할 수 있다.
+  전체 쪽을 기록하면 `exportStatus`는 `complete`다. PDF 생성 자체가 실패하면 stdout은 비운다.
 - `-o <파일>`, `--output <파일>` — 출력 PDF 파일(기본 `output/<입력명>.pdf`)
 - `-p <번호>`, `--page <번호>` — 0-based 단일 페이지 선택. 생략하면 전체 문서를 다중 페이지 PDF로 내보낸다.
 - `--compat 2022|2024` — 목표 한글 조판 세대. [조판 세대](#조판-세대-compat)
@@ -347,6 +368,11 @@ HWP/HWPX → PDF (svg2pdf + pdf-writer).
     `RHWP_WEBFONT_OFFLINE=1`은 해시를 확인한 기존 캐시만 사용하며 네트워크 요청을 하지 않는다.
     JSON `nativeFontSupply.resources`는 공급 URL·원본 SHA-256·Native 변환본 SHA-256·크기를
     구분한다. 이는 공급 준비 기록이며 개별 글리프의 최종 선택 증거는 아니다.
+  - Native `export-png --json`의 `nativeFontSupply.localFallbacks`는 실제 텍스트 face 선택을
+    관측한 요청/해결 이름·출처·스타일과 미해결 요청을 별도로 기록한다.
+    관측 상한 초과·일부 쪽 실패는 `partial`, `--metadata-only`는 `notRendered`다.
+    [실제 대체 글꼴 관측](export_png_command.md#json의-실제-대체-글꼴-관측)을 따른다.
+    이 진단 때문에 실제 환경의 `mappings`나 glyph 선택을 바꾸지 않는다.
   - SVG의 비임베딩·style 출력은 준비한 웹폰트의 `local()` 우선 CSS 참조를 함께 기록한다.
     외부에서 SVG를 열 때는 해당 호스트의 글꼴이나 CDN 접근이 필요하다. subset·full 임베딩은
     기존 임베딩 정책을 유지한다. 캐시의 글꼴 파일을 시스템에 설치하거나 출력에 자동 첨부하지 않는다.
@@ -354,6 +380,9 @@ HWP/HWPX → PDF (svg2pdf + pdf-writer).
   `direct`는 `PageLayerTree → PDF` direct/vector 경로. `direct`는 `native-skia` feature로
   빌드한 native CLI가 필요하며, 해당 feature 없이 빌드된 CLI에서 `--backend direct`를 쓰면
   종료코드 1과 함께 오류 메시지를 반환한다.
+  Direct PDF의 실패는 `--json`을 지정하면 stderr에 `pdfDiagnostic` JSON으로 출력한다.
+  `sourcePage`는 원본 쪽, `selectionIndex`는 내보내기 요청 안의 순서이며 모두 0부터 시작한다.
+  `stage`는 사전 검사·디코딩·재생 등을 구분한다. `suggestedBackend`가 있으면 해당 백엔드로 다시 요청할 수 있다.
 - `--raster-dpi <DPI>` — `direct` backend fallback raster DPI(기본값: 144). `direct` backend
   에서만 사용할 수 있다.
 - `--fallback-serif <family>` — PDF serif generic fallback family
@@ -999,9 +1028,13 @@ rhwp explore 편람.hwp --json | jq -r '.menu[0] | "\(.command)  # \(.why)"'
 평문을 뽑아 외부에서 찾으면 주소가 소멸해 근거 제시가 불가능한데, rhwp 는 조판 엔진이
 있어 "몇 쪽"에 답할 수 있다. 파서/렌더 무변경 읽기 질의.
 - `--json` 봉투: `{"schemaVersion":"1.0","source","query","caseSensitive","matchCount","totalMatchCount","truncated","omittedCount","matches":[…]}`
-- 매치: `{section,paragraph,page?,charOffset,length,text,context,cell?}`
+- 매치: `{section,paragraph,page?,charOffset,length,text,context,cell?,textbox?,nestedDepth?,cellPath?}`
   - `page` 는 0부터 시작하는 글로벌 페이지. 조판에 배치되지 않은 문단이면 생략된다.
-  - `cell` 은 표 셀 안의 매치일 때 `{control,cell,paragraph}` 좌표
+  - `cell` 은 표 셀 안의 매치일 때 `{control,cell,paragraph}` 좌표. 표 안의 표 매치면
+    **최외곽 칸 문단**이다(`nestedDepth` ≥ 1 로 표시)
+  - `cellPath` 는 표 안의 표·글상자 안 표 매치의 정확한 칸 경로(#8989). 바깥 → 안쪽 순서의
+    `[{kind:"tableCell"|"textBox",control,cell?,paragraph}]` 로, `fields` 의 `location.nested`
+    와 같은 꼴이다. 마지막 단계가 매치가 든 칸과 그 칸 문단이다. 본문 표 한 단계 매치에는 없다
   - `context` 는 매치 앞뒤 발췌(각 40자)
 - 검색 범위는 본문 + 표 셀 + 글상자 (`search_query::search_all` 과 동일)
 - **매치 0건은 오류가 아니다** — `matchCount:0`, 종료 코드 0 (1은 런타임 실패 전용)
@@ -1035,7 +1068,7 @@ rhwp export-png 편람.hwp -p "$(rhwp search 편람.hwp "위임전결" --json | 
 `search` 가 검색어에 대해 한 일을 데이터 값에 대해 한다 — 평문을 뽑아 밖에서 정규식을
 돌리면 값은 얻어도 주소가 소멸해 근거 제시가 불가능하다. 파서/렌더 무변경 읽기 질의.
 - `--json` 봉투: `{"schemaVersion":"1.0","source","kind","itemCount","totalItemCount","truncated","counts","items":[…]}`
-- 항목: `{kind,raw,normalized,currency?,unit?,section,paragraph,page?,charOffset,length,cell?,textbox?}`
+- 항목: `{kind,raw,normalized,currency?,unit?,section,paragraph,page?,charOffset,length,cell?,textbox?,nestedDepth?,cellPath?}`
   - `raw` 는 문서에 적힌 그대로, `normalized` 는 기계용 값이다
   - `counts` 는 **요청한 종류의 문서 전체 건수**(`--limit` 절단 전). 요청하지 않은
     종류의 키는 넣지 않는다 — `"amount":0` 은 "금액이 없다"로 오독되기 때문이다
@@ -1055,8 +1088,9 @@ rhwp export-png 편람.hwp -p "$(rhwp search 편람.hwp "위임전결" --json | 
     (`'26.8.2`)는 세기를 추정하지 않고, 한글 수사 금액(`일금 백이십삼만원`)은 v1 범위 밖이다
   - 금액은 정수 연산으로만 배수를 반영한다(`1.5억원` → `150000000`). 정수로 떨어지지
     않으면 추정하지 않고 `null` 이다
-- 추출 범위는 본문 + 표 셀 + 글상자. 표 셀·글상자 값에는 `cell`/`textbox` 좌표가 붙고,
-  분할 표는 그 행이 실제로 렌더되는 쪽을 쓴다(#3403). 페이지 인덱스는 `search` 와 같은
+- 추출 범위는 본문 + 표 셀(표 안의 표 포함) + 글상자(글상자 안 표 포함). 표 셀·글상자 값에는
+  `cell`/`textbox` 좌표가 붙는다. 중첩 칸 값은 `search` 와 같이 `cell` 이 최외곽 칸이고
+  `nestedDepth`·`cellPath`(#8989)로 정확한 칸을 준다. 분할 표는 그 행이 실제로 렌더되는 쪽을 쓴다(#3403). 페이지 인덱스는 `search` 와 같은
   `build_paragraph_page_index` 를 재사용한다
 - **0건은 오류가 아니다** — `itemCount:0`, 종료 코드 0 (1은 런타임 실패 전용)
 - `--limit N` 은 컨텍스트 상한이다. 절단돼도 `totalItemCount`·`truncated:true` 로 총량이 보인다
@@ -1439,7 +1473,8 @@ MCP `hwp_insert_table`은 `atField`, `widths`, `alignments`, `repeatHeader`로 �
 각주/미주 문단에서 글자를 지운다. 코어 `delete_text_in_footnote_native`. `--count` 는 1 이상.
 
 ### `edit group-shapes <파일> --targets P,C;P,C [--section N] [-o <출력>] [--dry-run] [--verify] [--json]`
-같은 구역의 도형/그림을 하나로 묶는다. 코어 `group_shapes_native`. `--targets` 는
+같은 구역의 같은 쪽에 배치된 도형·그림을 하나로 묶는다. 코어 `group_shapes_native`.
+대상 개체의 배치 쪽을 확인할 수 없거나 여러 쪽에 걸쳐 선택하면 문서를 수정하기 전에 거절한다. `--targets`는
 `para,ctrl;para,ctrl` (0 기준, 2개 이상). `--target P,C` 를 여러 번 써도 같다.
 
 ### `edit add-bookmark <파일> --name <이름> [--section N] [--para N] [--offset N] [-o <출력>] [--dry-run] [--verify] [--json]` (#5026)
@@ -1478,6 +1513,9 @@ MCP `hwp_insert_table`은 `atField`, `widths`, `alignments`, `repeatHeader`로 �
 
 ### `edit apply-char-format <파일> --props <JSON> [--section N] [--para N] [--offset N] [--count N] [-o <출력>] [--dry-run] [--verify] [--json]`
 본문 문단 글자 범위에 글자 서식을 적용한다. 코어 `apply_char_format_native`. `--props` 필수(예: `{"bold":true}`). `--count` 생략 시 문단 끝까지.
+글꼴은 ID(`fontId`·`fontIds`) 대신 이름 `fontName`(예: `{"fontName":"HY헤드라인M"}`)으로도 줄 수 있다. 문서 글꼴 목록에
+없으면 언어 슬롯마다 새로 등록하고 일곱 슬롯 모두 그 이름을 가리킨다. `fontId`·`fontIds` 와 함께 주면 거부한다.
+`apply-char-format-in-cell`·머리말/꼬리말 글자 서식도 같은 키를 받는다.
 
 ### `edit apply-para-format <파일> --props <JSON> [--section N] [--para N] [-o <출력>] [--dry-run] [--verify] [--json]`
 본문 문단에 문단 서식을 적용한다. 코어 `apply_para_format_native`. `--props` 필수(예: `{"alignment":"center"}`).
@@ -1535,9 +1573,11 @@ MCP `hwp_insert_table`은 `atField`, `widths`, `alignments`, `repeatHeader`로 �
 - `-o, --output <파일>` — 출력 파일(기본 `<입력명>_image.<입력과 같은 확장자>`, §edit 산출 형식)
 - `--dry-run` — 파일을 쓰지 않고 배치 예정만 보고
 - `--verify` — 저장 직후 IR 자기검증(차이 시 exit 3)
-- `--json` 봉투: `{"schemaVersion":"1.0","source","image","page","x","y","width","height","binDataId","dryRun","changedPages","overflow":[{"page","paperWidthHu","paperHeightHu","rightHu","bottomHu","overflowXHu","overflowYHu"}],"output"?,"outputFormat"?,"verify"?}`
+- `--json` 봉투: `{"schemaVersion":"1.0","source","image","page","x","y","width","height","binDataId","section","paragraph","ctrl","dryRun","changedPages","overflow":[{"page","paperWidthHu","paperHeightHu","rightHu","bottomHu","overflowXHu","overflowYHu"}],"output"?,"outputFormat"?,"verify"?}`
   - `binDataId` 는 실제로 저장했을 때만 값이 실린다(방금 삽입한 그림의 BinData 참조 —
     같은 그림 재사용이나 산출물 감사용 주소). `overflow` 는 넘칠 때만 원소 1개, 아니면 `[]`.
+  - `section`·`paragraph`·`ctrl` 은 그림을 붙인 문단과 그 안의 컨트롤 번호다. `ctrl` 은
+    실제로 저장했을 때만 값이 실리고 `--dry-run` 이면 `null` 이다.
 - 그림 설명(대체 텍스트)은 삽입한 파일명을 그대로 쓴다(한컴 개체 속성에 노출).
 - 실패 시 원본 불변, 산출 형식은 `edit` 5종과 같은 §edit 산출 형식 규약을 따른다.
 
@@ -1547,21 +1587,29 @@ rhwp edit insert-image 신청서_filled.hwp --image samples/images/moogung.jpg \
   -o 제출본.hwp --json | jq '{output, overflow}'
 ```
 
-### `edit insert-picture <파일> --image <그림> [--section N] [--para N] [--offset N] [--width N] [--height N] [--x N] [--y N] [-o <출력>] [--dry-run] [--verify] [--json]`
+### `edit insert-picture <파일> --image <그림> [--section N --para N | --table N --row N --col N [--cell-para N]] [--offset N] [--width N] [--height N] [--x N] [--y N] [-o <출력>] [--dry-run] [--verify] [--json]`
 문단 좌표에 **본문 그림**을 끼운다. `insert-image` 는 도장·서명용 쪽 좌표(용지 기준 floating)
 축이고, 이 명령은 `search` 와 같은 구역·문단·문자 오프셋에 코어 `insert_picture_native` 만
 배선한다. 새 편집 로직은 없다. 그림 바이트는 파일 그대로 넘긴다.
 
 - `--image <그림>` (필수) — `png`·`jpg`·`jpeg`·`bmp`·`tif`·`tiff`. 확장자·내용 둘 다 검사.
 - `--section` / `--para` / `--offset` — 0 기준. 생략하면 0.
+- `--table` / `--row` / `--col` [`--cell-para`] — 주면 본문 최상위 표(`export-tables` 의 `index`)의
+  그 칸 문단 안에 넣는다(코어 `insert_picture_in_cell_native`). 그림이 칸과 함께 움직인다.
+  `--section`/`--para` 와 함께 쓰면 exit 2. `--offset` 은 칸 문단 안 문자 오프셋, `--x`/`--y` 는 칸
+  문단 기준 거리다.
 - `--width` / `--height` — HWPUNIT. 생략 시 원본 픽셀 ×75, 한쪽만 주면 비율 유지.
 - `--x` / `--y` — 용지 기준 위치(HWPUNIT, 기본 0).
-- `--json` 봉투: `image`·`section`·`paragraph`·`offset`·`x`·`y`·`width`·`height`·`binDataId`.
+- `--json` 봉투: `image`·`section`·`paragraph`·`offset`·`x`·`y`·`width`·`height`·`binDataId`·`ctrl`.
+  `section`·`paragraph`·`ctrl` 을 `set-picture`·`delete-picture` 에 그대로 넘긴다. `--dry-run`
+  이면 그림을 넣지 않으므로 `ctrl` 은 `null` 이다. 표 칸에 넣으면 `section`·`paragraph` 는 표를
+  담은 본문 문단이고, `table`·`row`·`col`·`cellPara` 와 칸 문단 안 번호 `cellCtrl` 을 싣는다. 이때
+  `ctrl` 은 `null` 이다(본문 문단 기준 번호가 아니므로 `set-picture` 에 넘기지 않는다).
 
 ```bash
 rhwp edit insert-picture 공문.hwp --image assets/logo/logo-16.png \
   --section 0 --para 0 --offset 0 --width 1200 --height 1200 \
-  -o 그림본.hwp --json | jq '{section, paragraph, offset, binDataId}'
+  -o 그림본.hwp --json | jq '{section, paragraph, ctrl, binDataId}'
 ```
 
 ### `edit delete-picture <파일> --section N --para N --ctrl N [-o <출력>] [--dry-run] [--verify] [--json]`
@@ -1574,12 +1622,91 @@ rhwp edit delete-picture 그림본.hwp --section 0 --para 0 --ctrl 0 -o 지움.h
 
 ### `edit set-picture <파일> --section N --para N --ctrl N --props <JSON> [-o <출력>] [--dry-run] [--verify] [--json]`
 본문 그림 속성을 바꾼다. 코어 `set_picture_properties_native`. `--section`/`--para`/`--ctrl`/
-`--props` 필수. 인덱스는 문서를 스캔해 Picture 컨트롤을 고른다. `--props` 예:
-`{"brightness":50}`, `{"treatAsChar":true}`, `{"hasCaption":true}`.
+`--props` 필수. 인덱스는 문서를 스캔해 Picture 컨트롤을 고르거나 `insert-picture --json` 결과의
+`section`·`paragraph`·`ctrl` 을 쓴다. `--props` 예:
+`{"brightness":50}`, `{"treatAsChar":true}`, `{"textWrap":"TopAndBottom","horzAlign":"Center"}`.
+
+`--props` 는 JSON 객체여야 하고, 아래 키와 값만 받는다. 모르는 키나 허용하지 않는 값이 하나라도
+있으면 문서를 쓰지 않고 exit 2 로 끝난다(`--dry-run` 도 같다). 열거 값은 대소문자를 구분한다.
+`set-hf-picture` 의 `--props` 도 같은 키를 받는다(캡션 만들기는 지원하지 않는다).
+동일 키를 두 번 쓴 JSON은 거부한다. Unicode escape로 쓴 키·값도 JSON 의미대로 해석하며,
+검사에서 확인한 값과 실제 저장에 적용하는 값이 같다. 이 규칙은 `set-hf-picture`·`set-shape`에도 적용된다.
+
+| 키 | 값 |
+|---|---|
+| `width`, `height` | 0 이상 정수(HWPUNIT) |
+| `treatAsChar`, `restrictInPage`, `allowOverlap`, `sizeProtect`, `horzFlip`, `vertFlip` | `true`/`false` |
+| `textWrap` | `Square`, `Tight`, `Through`, `TopAndBottom`, `BehindText`, `InFrontOfText` |
+| `vertRelTo` | `Paper`, `Page`, `Para` |
+| `horzRelTo` | `Paper`, `Page`, `Column`, `Para` |
+| `vertAlign` | `Top`, `Center`, `Bottom` |
+| `horzAlign` | `Left`, `Center`, `Right` |
+| `vertOffset`, `horzOffset`, `cropLeft`, `cropTop`, `cropRight`, `cropBottom`, `borderWidth` | 정수 (i32) |
+| `brightness`, `contrast` | -128~127 정수 |
+| `transparency` | 0~100 정수 |
+| `effect` | `RealPic`, `GrayScale`, `BlackWhite`, `Pattern8x8` |
+| `rotationAngle`, `paddingLeft`/`Top`/`Right`/`Bottom`, `outerMarginLeft`/`Top`/`Right`/`Bottom` | 정수 (i16) |
+| `borderColor` | 0 이상 정수 |
+| `description` | 문자열 |
+| `hasCaption` | `true` 면 캡션을 만들고 `false` 면 지운다 |
+| `captionDirection` | `Left`, `Right`, `Top`, `Bottom` (`"hasCaption": true` 와 함께) |
+| `captionVertAlign` | `Top`, `Center`, `Bottom` (`"hasCaption": true` 와 함께) |
+| `captionWidth`, `captionSpacing`, `captionIncludeMargin` | 정수·정수·`true`/`false` (`"hasCaption": true` 와 함께) |
 
 ```bash
 rhwp edit set-picture 그림본.hwp --section 0 --para 0 --ctrl 0 \
   --props '{"brightness":50}' -o 조정본.hwp --json
+```
+
+### `edit move-picture <파일> --section N --para N --ctrl N (--to-para N [--to-section N] | --table N --row N --col N [--cell-para N]) [--to-offset N] [--x N] [--y N] [-o <출력>] [--dry-run] [--verify] [--json]`
+본문의 떠 있는 그림(글자처럼 취급 아님)을 다른 본문 문단이나 표 칸 문단으로 옮긴다. 코어
+`relocate_floating_picture_native`. 그림이 기준으로 삼는 문단(조판 부호)이 옮긴 자리로 바뀌므로
+그림이 그 문단·칸과 함께 움직인다. 그림 데이터(BinData)는 그대로 둔다.
+
+- `--section`/`--para`/`--ctrl` (필수) — 옮길 그림. 글자처럼 취급하는 그림이나 그림이 아닌 컨트롤이면
+  exit 1 이다(`--dry-run` 도 같다).
+- 옮길 자리는 `--to-para`(본문 문단, `--to-section` 생략 시 같은 구역)와 `--table`/`--row`/`--col`
+  (표 칸 문단) 중 하나다. 둘 다 없거나 둘 다 주면 exit 2.
+- `--to-offset` — 옮길 문단 안 문자 오프셋(기본 0).
+- `--x`/`--y` — 그림의 가로·세로 기준에서의 거리(HWPUNIT, 음수 허용). 생략하면 본문 문단으로 옮길
+  때는 기존 값을 그대로 쓰고, 표 칸으로 옮길 때는 0 이다. 표 칸으로 옮기면 세로 기준이 문단,
+  가로 기준이 단으로 바뀐다.
+- `--json` 봉투: `section`·`paragraph`·`ctrl`(옮기기 전), `toSection`·`toParagraph`·`toOffset`·`toCtrl`
+  (옮긴 뒤), `table`·`row`·`col`·`cellPara`·`cellCtrl`, `x`·`y`. 표 칸으로 옮기면 `toCtrl` 은 `null`
+  이고 칸 문단 안 번호를 `cellCtrl` 에 싣는다. `--dry-run` 이면 `toCtrl`·`cellCtrl` 은 `null` 이다.
+
+```bash
+rhwp edit move-picture 그림본.hwp --section 0 --para 3 --ctrl 0 --to-para 8 -o 옮김.hwp --json
+rhwp edit move-picture 그림본.hwp --section 0 --para 3 --ctrl 0 --table 0 --row 1 --col 2 -o 칸.hwp --json
+```
+
+### `edit set-shape <파일> --section N --para N --ctrl N --props <JSON> [-o <출력>] [--dry-run] [--verify] [--json]`
+본문 도형(사각형·타원·선·호·다각형·글상자 등) 속성을 바꾼다. 코어 `set_shape_properties_native`.
+`--props` 는 `set-picture` 와 같은 방식으로 검사한다. JSON 객체가 아니거나 모르는 키·허용하지 않는
+값이 하나라도 있으면 문서를 쓰지 않고 exit 2 로 끝난다. 도형 컨트롤을 가리키지 않으면 exit 1 이다.
+
+| 키 | 값 |
+|---|---|
+| `width`, `height`, `vertOffset`, `horzOffset` | 0 이상 정수(HWPUNIT) |
+| `treatAsChar`, `restrictInPage`, `allowOverlap`, `sizeProtect`, `horzFlip`, `vertFlip`, `restoreStoredZero` | `true`/`false` |
+| `textWrap`, `vertRelTo`, `horzRelTo`, `vertAlign`, `horzAlign` | `set-picture` 와 같다 |
+| `dropCapStyle` | `None`, `DoubleLine`, `TripleLine`, `Margin` |
+| `outerMarginLeft`/`Top`/`Right`/`Bottom`, `rotationAngle` | 정수 (i16) |
+| `description` | 문자열 |
+| `borderColor`, `fillBgColor`, `fillPatColor`, `shadowColor` | 0 이상 정수 (색) |
+| `borderWidth`, `fillPatType`, `shadowOffsetX`, `shadowOffsetY` | 정수 (i32) |
+| `lineType`, `arrowStart`, `arrowEnd` | 0~63 정수 |
+| `lineEndShape`, `arrowStartSize`, `arrowEndSize` | 0~15 정수 |
+| `fillType` | `none`, `solid`, `gradient`, `image` |
+| `fillAlpha`, `roundRate` | 0~255 정수 (`roundRate` 는 사각형에만 적용) |
+| `gradientType`, `gradientAngle`, `gradientCenterX`, `gradientCenterY`, `gradientBlur` | 정수 (i16) |
+| `shadowType` | 0 이상 정수 |
+| `tbMarginLeft`/`Right`/`Top`/`Bottom`, `tbVerticalAlign` | 정수 (i16) / `Top`, `Center`, `Bottom` (글상자에만 적용) |
+| `hasCaption`, `caption*` | `set-picture` 와 같다 |
+
+```bash
+rhwp edit set-shape 도형본.hwp --section 0 --para 2 --ctrl 0 \
+  --props '{"textWrap":"TopAndBottom","horzAlign":"Center"}' -o 조정본.hwp --json
 ```
 
 ### `edit ungroup-shape <파일> --section N --para N --ctrl N [-o <출력>] [--dry-run] [--verify] [--json]`
@@ -1724,6 +1851,10 @@ rhwp edit sanitize 배포본.hwp -o /tmp/재확인.hwp --json | jq .removedCount
 ### `export-hwpx <입력.hwp|.hwpx> [출력.hwpx] [--verify] [--verify-pages] [--output-password-stdin]` (#1868, #1638)
 HWP 문서를 HWPX(ZIP+XML)로 변환 저장. `convert`(배포용 해제)와 별개의 포맷 변환 명령.
 - 입력 포맷 자동 감지(HWP5/HWP3/HWPX — HWPX 입력은 재직렬화).
+- v0.9.1 등 구버전 rhwp로 변환한 HWPX의 완전 투명 채움이 불투명하게 보이면
+  `rhwp export-hwpx old.hwpx recovered.hwpx --recover-legacy-alpha`를 실행한다.
+  이 옵션은 옛 파일의 채움 값 `1`을 `255`로 복원한다. 한컴에서 작성한 HWPX의 정수 `1`은
+  투명도 1/255이므로 일반 열기를 사용한다. 복원 후에는 모든 편집기에서 일반 열기로 재사용한다.
 - 출력 생략 시 입력과 같은 폴더에 `<입력 stem>.hwpx`. 입력==출력 경로면 거부(원본 보호).
 - `--verify` — 변환 후 산출물을 재파싱하여 원본 IR과 산출물 IR 차이를 검출한다.
   차이가 있으면 산출물은 남기고 종료 코드 3으로 실패한다.
@@ -1976,6 +2107,9 @@ HWP5 → IR → HWP5 roundtrip 무손실 검증(#1552). 재조립 `.rt.hwp` 와 
   `stored-line-escape`(저장 줄을 재현한 줄의 글자가 **남의** 저장 줄 baseline 에 앉음 — 상자를
   넘거나 겹치지 않는 배치 이탈, #7061) ·
   `empty_page`(콘텐츠 없는 중간 쪽 — 항상 "가능성 신호").
+- 본문에 수용된 글줄이 소유한 문단 배경의 선언된 후행 밴드는 독립 콘텐츠의 `overflow`와
+  구분한다. 소유 글줄이 본문을 넘거나 채움이 선언 밴드를 초과하면 계속 검출한다.
+  같은 위치의 독립 도형과 실제 용지 밖 채움(`off-canvas`)도 기존대로 검사한다.
 - 기본 종료 코드는 0(판정=데이터, 도구 실패 아님). `--strict` 만 확정 신호
   (overflow·off-canvas·overlap·text-overlap·stored-line-escape)를 종료 코드 3으로 낸다 — `empty_page` 는 `--strict` 로도
   실패를 유발하지 않는다(의도된 빈 쪽과 기하만으로 구분 불가). `text-overlap` 을 확정에 넣는

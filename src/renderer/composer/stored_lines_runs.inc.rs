@@ -1,11 +1,15 @@
 /// 문단의 텍스트를 줄별로 분할하고, 각 줄 내에서 CharShapeRef 경계에 따라 분할한다.
 fn try_compose_lines<S: crate::storage::Storage>(
     para: &Paragraph,
+    legacy_symbols: bool,
     storage: &S,
 ) -> Result<Vec<ComposedLine>, S::Error> {
+    // The projected character still occupies exactly one source scalar. Split styles and
+    // LineSegs using the original HWP UTF-16 offsets, even when that character grows.
+    let body_chars = || crate::model::provenance::body_chars(&para.text, legacy_symbols);
     if para.line_segs.is_empty() {
         // LineSeg가 없으면 텍스트를 ComposedLine 으로 분할
-        if para.text.is_empty() {
+        if crate::renderer::tac_table_host_text_is_line_tail(para) {
             return storage.vec(0);
         }
         let default_style_id = para
@@ -23,7 +27,7 @@ fn try_compose_lines<S: crate::storage::Storage>(
         // 평균 43~46 chars/line. 기존 35 는 conservative — 매 paragraph +1 line
         // 발생 → 페이지 수 inflate (sample16-hwp5.hwp: 64 reference 대비 +3).
         // 45 로 조정하여 HWP3 정합 개선 (+1 까지 축소, 잔존 ParaShape 데이터 차이).
-        let chars: Vec<char> = storage.collect(para.text.chars())?;
+        let chars: Vec<char> = storage.collect(body_chars())?;
         const CHARS_PER_LINE: usize = 45;
         let mut lines = storage.vec(0)?;
         let total = chars.len();
@@ -169,8 +173,7 @@ fn try_compose_lines<S: crate::storage::Storage>(
         }
         // 이 줄의 텍스트 추출
         let line_text = storage.chars(
-            para.text
-                .chars()
+            body_chars()
                 .skip(text_start)
                 .take(text_end - text_start),
         )?;
@@ -810,7 +813,8 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
     if super::equation_tac_flow::uses_equation_only_flow(para, comp)
         || (para.char_offsets.is_empty() && !empty_control_stream)
         || comp.lines.len() != para.line_segs.len()
-        || comp.lines.len() < 2
+        || comp.lines.is_empty()
+        || (comp.lines.len() == 1 && !computed_rows)
         || comp
             .lines
             .iter()
@@ -844,7 +848,13 @@ pub(crate) fn composed_tac_line_assignment_with_storage<S: crate::storage::Stora
                     .get(owner + 1)
                     .is_some_and(|next| *pos >= next.char_start)
             });
-    Ok((collapsed_boundary || empty_control_stream).then_some(assignments))
+    // 현재 재조판이 발행한 단일 글줄도 제어 슬롯의 소속이 확정돼 있다.
+    // 이를 별도 인라인 painter로 보내면 같은 줄의 들여쓰기와 개체 바깥
+    // 상자 기준선을 다시 추정한다. 여러 줄·실제 프레임과 같은 공통 줄
+    // 배치가 확정된 소속과 메트릭을 그대로 소비하게 한다.
+    let computed_single_row =
+        computed_rows && comp.lines.len() == 1 && !comp.tac_controls.is_empty();
+    Ok((collapsed_boundary || empty_control_stream || computed_single_row).then_some(assignments))
 }
 
 /// 보이는 다음 글자와 확장 제어 슬롯이 같은 논리 위치여도 원시 줄 소속은 다를 수 있다.

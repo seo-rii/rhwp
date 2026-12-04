@@ -1,16 +1,21 @@
 #import "RhwpMetalPlugin.h"
 #import <CoreGraphics/CoreGraphics.h>
+#if !TARGET_OS_IOS
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#endif
 #import <Metal/Metal.h>
 
 #include "MetalFrameLifetime.hpp"
+#include "MetalNativeApi.hpp"
 #include "TextureCloseRouting.hpp"
+#include "RhwpProducerReadyEvents.hpp"
+#include "../../common/gpu_cache_metrics.h"
+#include "../../common/cache_trim.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <functional>
 #include <exception>
 #include <map>
@@ -34,22 +39,9 @@ ImmutableFrameCredits& Credits() {
 std::atomic<int> activeProducers{0};
 std::atomic<uint64_t> nextDeviceGeneration{1};
 NSDictionary* StampValue(const Stamp& stamp);
+bool Unsigned(id value, uint64_t& output, uint64_t maximum);
 
-struct NativeApi {
-  using Capabilities = char* (*)();
-  using Create = char* (*)(const void*, const void*, uint64_t, const uint8_t*, size_t);
-  using Render = char* (*)(uint64_t, const void*, const uint8_t*, size_t);
-  using Request = char* (*)(uint64_t, const uint8_t*, size_t);
-  using Presentation = char* (*)(const uint8_t*, size_t);
-  using Free = void (*)(char*);
-  Capabilities capabilities = nullptr;
-  Create create = nullptr;
-  Render render = nullptr;
-  Request request = nullptr;
-  Presentation presentation = nullptr;
-  Presentation checkFrame = nullptr;
-  Free freeString = nullptr;
-
+struct NativeApi : rhwp::metal::MetalApiSymbols {
   NSDictionary* read(char* response) const {
     if (!response) return nil;
     const size_t size = strnlen(response, 64 * 1024 + 1);
@@ -63,37 +55,6 @@ struct NativeApi {
     return result;
   }
 };
-
-template <class T> bool LoadSymbol(void* library, const char* name, T& output) {
-  void* address = dlsym(library, name);
-  static_assert(sizeof(address) == sizeof(output), "unsupported loader ABI");
-  std::memcpy(&output, &address, sizeof(output));
-  return output != nullptr;
-}
-
-std::shared_ptr<NativeApi> LoadApi(const std::string& path) {
-  // Only producer threads load code. The same canonical dylib is used by the
-  // legacy owner dispatcher; P89 snapshot IDs must not cross library copies.
-  static std::mutex mutex;
-  static std::string pinnedPath;
-  static std::shared_ptr<NativeApi> pinned;
-  std::lock_guard<std::mutex> lock(mutex);
-  if (pinned) return pinnedPath == path ? pinned : nullptr;
-  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (!library) return {};
-  auto api = std::make_shared<NativeApi>();
-  const bool loaded = LoadSymbol(library, "rhwp_metal_capabilities", api->capabilities) &&
-      LoadSymbol(library, "rhwp_metal_presenter_create", api->create) &&
-      LoadSymbol(library, "rhwp_metal_presenter_render", api->render) &&
-      LoadSymbol(library, "rhwp_metal_presenter_request", api->request) &&
-      LoadSymbol(library, "rhwp_metal_frame_check", api->checkFrame) &&
-      LoadSymbol(library, "rhwp_presentation_request", api->presentation) &&
-      LoadSymbol(library, "rhwp_string_free", api->freeString);
-  if (!loaded) { dlclose(library); return {}; }
-  pinnedPath = path;
-  pinned = api;  // Deliberately never dlclose a live native/TLS module.
-  return api;
-}
 
 struct SnapshotLease {
   uint64_t id;
@@ -109,6 +70,7 @@ struct SnapshotLease {
   }
 };
 
+#if !TARGET_OS_IOS
 struct PixelResources {
   CVPixelBufferRef buffer = nullptr;
   CVMetalTextureRef cvTexture = nullptr;
@@ -118,6 +80,7 @@ struct PixelResources {
     if (buffer) CVPixelBufferRelease(buffer);
   }
 };
+#endif
 struct Job {
   uint64_t sequence = 0;
   Stamp stamp;
@@ -130,8 +93,39 @@ struct Job {
 };
 struct PublishedFrame {
   std::shared_ptr<Job> job;
+#if !TARGET_OS_IOS
   std::shared_ptr<PixelResources> pixels;
+#endif
+  rhwp::metrics::CacheMetrics cacheMetrics;
 };
+
+rhwp::metrics::CacheMetrics CaptureMetalCacheMetrics(const std::shared_ptr<NativeApi>& api, uint64_t presenter) noexcept {
+  try {
+    static const uint8_t command[] = "{\"op\":\"info\"}";
+    NSDictionary* response = api->read(api->request(presenter, command, sizeof(command) - 1));
+    NSDictionary* info = response[@"info"];
+    if (![response[@"ok"] boolValue] || ![info isKindOfClass:[NSDictionary class]]) return {};
+    return rhwp::metrics::capture([&](bool target, const char* key) -> std::optional<uint64_t> {
+      NSDictionary* values = info[target ? @"managedTargets" : @"tiles"];
+      if (![values isKindOfClass:[NSDictionary class]]) return {};
+      id value = values[[NSString stringWithUTF8String:key]];
+      if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+          CFNumberIsFloatType((__bridge CFNumberRef)value) || [value longLongValue] < 0) return {};
+      return [value unsignedLongLongValue];
+    });
+  } catch (...) { return {}; }
+}
+
+NSDictionary* MetalCacheMetricsValue(const rhwp::metrics::CacheMetrics& sample, const Stamp& stamp) {
+  if (sample.empty()) return nil;
+  NSMutableDictionary* counters = [NSMutableDictionary dictionary];
+  for (size_t index = 0; index < rhwp::metrics::kCounters.size(); ++index) {
+    if (sample.values[index])
+      counters[[NSString stringWithUTF8String:rhwp::metrics::kCounters[index].name]] = @(*sample.values[index]);
+  }
+  return @{@"schemaVersion":@1,@"backend":@"metalGanesh",@"scope":@"publishedFramePostRenderSnapshot",
+    @"stamp":StampValue(stamp),@"counters":counters};
+}
 
 struct State {
   State(uint64_t generation, std::string path, std::shared_ptr<int> slot, bool closeAckRequired = false)
@@ -146,14 +140,16 @@ struct State {
   const bool closeAckRequired;
   bool closed = false, ready = false, finished = false, inFlight = false, unregistered = false;
   uint64_t staleDrops = 0;
-  std::string error;
+  std::string error, errorCode;
   std::shared_ptr<NativeApi> api;
+  rhwp::cache::TrimMailbox cacheTrim;
   std::shared_ptr<Job> pending;
   std::shared_ptr<PublishedFrame> current;
   std::map<uint64_t, std::weak_ptr<SnapshotLease>> leases;
   Stamp acceptedStamp;
   std::vector<uint64_t> acceptedSnapshots;
   std::function<void()> notify;
+  std::function<void(uint64_t, const Stamp&)> producerReady;
 
   bool enqueue(const std::shared_ptr<Job>& job) {
     std::shared_ptr<Job> oldPending;
@@ -197,6 +193,7 @@ struct State {
     {
       std::lock_guard<std::mutex> lock(mutex);
       closed = true;
+      cacheTrim.cancel();
       ready = false;
       gate.close();
       oldPending = std::move(pending);
@@ -204,13 +201,68 @@ struct State {
     }
     changed.notify_one();
   }
-  void fail(NSString* message) {
+  void fail(NSString* message, const std::string& code = "nativeTextureError") {
     std::lock_guard<std::mutex> lock(mutex);
     const char* text = message.UTF8String;
     error = text ? std::string(text).substr(0, 2048) : "Metal producer failed";
+    errorCode = code.substr(0, 64);
   }
 };
 
+bool MetalBackendReady(const std::shared_ptr<State>& state, const rhwp::metal::MetalApiLoad<NativeApi>& loaded,
+                       id<MTLDevice> device, id<MTLCommandQueue> queue) {
+  const auto& api = loaded.api;
+  if (!api) {
+    state->fail([NSString stringWithUTF8String:loaded.message], loaded.code);
+    return false;
+  }
+  NSDictionary* caps = api->read(api->capabilities());
+  uint64_t abi = 0;
+  id available = caps[@"available"];
+  if (![caps[@"ok"] boolValue] || !Unsigned(caps[@"abiVersion"], abi, INT64_MAX) ||
+      ![available isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)available) != CFBooleanGetTypeID()) {
+    state->fail(@"Native Metal capability reply is invalid.");return false;
+  }
+  if (abi != 1) {state->fail(@"Native Metal ABI is unsupported.", "unsupported");return false;}
+  if (![available boolValue]) {state->fail(@"native-skia-metal is disabled.", "featureDisabled");return false;}
+  if (!device) {state->fail(@"A Metal device is unavailable.", "backendUnavailable");return false;}
+  if (!queue) {state->fail(@"Metal command queue allocation failed.", "resourceError");return false;}
+  return true;
+}
+
+uint64_t CreateMetalPresenter(const std::shared_ptr<State>& state, const std::shared_ptr<NativeApi>& api,
+                              id<MTLDevice> device, id<MTLCommandQueue> queue) {
+  NSDictionary* created = api->read(api->create((__bridge const void*)device,
+      (__bridge const void*)queue, state->generation, nullptr, 0));
+  if (![created[@"ok"] boolValue]) {
+    NSString* message = [created[@"error"] isKindOfClass:[NSString class]] ? created[@"error"] : @"Native Metal presenter creation failed.";
+    NSString* code = [created[@"code"] isKindOfClass:[NSString class]] ? created[@"code"] : @"nativeTextureError";
+    state->fail(message, code.UTF8String ?: "nativeTextureError");return 0;
+  }
+  uint64_t presenter = 0;
+  if (!Unsigned(created[@"presenter"], presenter, INT64_MAX) || !presenter)
+    state->fail(@"Native Metal presenter identity is invalid.");
+  return presenter;
+}
+
+void RunCacheTrim(const std::shared_ptr<State>& state, const std::shared_ptr<NativeApi>& api,
+                  uint64_t presenter, const rhwp::cache::TrimReceipt& trim) {
+  try {
+    const std::string request = "{\"op\":\"trimCache\",\"targetBytes\":" + std::to_string(trim.target) + "}";
+    NSDictionary* result = api->read(api->request(presenter, reinterpret_cast<const uint8_t*>(request.data()), request.size()));
+    uint64_t before=0,after=0,trimmed=0,target=0;
+    id busy=result[@"busy"];
+    if (![result[@"ok"] boolValue] || !Unsigned(result[@"before"],before,rhwp::cache::kMaxTrimBytes) ||
+        !Unsigned(result[@"after"],after,rhwp::cache::kMaxTrimBytes) ||
+        !Unsigned(result[@"trimmed"],trimmed,rhwp::cache::kMaxTrimBytes) ||
+        !Unsigned(result[@"targetBytes"],target,rhwp::cache::kMaxTrimBytes) || target != trim.target ||
+        ![busy isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)busy) != CFBooleanGetTypeID())
+      throw std::runtime_error("invalid Native cache trim receipt");
+    state->cacheTrim.finish(trim.request,before,after,trimmed,[busy boolValue]);
+  } catch (...) {state->cacheTrim.fail(trim.request);}
+}
+
+#if !TARGET_OS_IOS
 std::shared_ptr<PixelResources> CreatePixels(id<MTLDevice> device, CVMetalTextureCacheRef cache,
                                           const Job& job) {
   auto pixels = std::make_shared<PixelResources>();
@@ -248,22 +300,17 @@ std::shared_ptr<PixelResources> CreatePixels(id<MTLDevice> device, CVMetalTextur
 
 void RunProducer(const std::shared_ptr<State>& state) {
   @autoreleasepool {
-    auto api = LoadApi(state->path);
+    const auto loaded = rhwp::metal::LoadMetalApi<NativeApi>(state->path);
+    const auto& api = loaded.api;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     CVMetalTextureCacheRef cache = nullptr;
     uint64_t presenter = 0;
-    if (api && device && queue) {
-      NSDictionary* capabilities = api->read(api->capabilities());
-      if ([capabilities[@"ok"] boolValue] && [capabilities[@"available"] boolValue] &&
-          [capabilities[@"abiVersion"] unsignedLongLongValue] == 1 &&
-          CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cache) == kCVReturnSuccess) {
-        NSDictionary* created = api->read(api->create((__bridge const void*)device,
-            (__bridge const void*)queue, state->generation, nullptr, 0));
-        if ([created[@"ok"] boolValue]) presenter = [created[@"presenter"] unsignedLongLongValue];
-      }
+    if (MetalBackendReady(state, loaded, device, queue)) {
+      if (CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cache) == kCVReturnSuccess)
+        presenter = CreateMetalPresenter(state, api, device, queue);
+      else state->fail(@"CVMetalTextureCache allocation failed.", "resourceError");
     }
-    if (!presenter) state->fail(@"Metal feature/device/presenter is unavailable; use the CPU reference path.");
     {
       std::lock_guard<std::mutex> lock(state->mutex);
       state->api = api;
@@ -271,13 +318,15 @@ void RunProducer(const std::shared_ptr<State>& state) {
     }
     while (presenter) {
       std::shared_ptr<Job> job;
+      std::optional<rhwp::cache::TrimReceipt> trim;
       {
         std::unique_lock<std::mutex> lock(state->mutex);
-        state->changed.wait(lock, [&] {return state->closed || state->pending != nullptr;});
+        state->changed.wait(lock, [&] {return state->closed || state->pending != nullptr || state->cacheTrim.queued();});
         if (state->closed) break;
-        job = std::move(state->pending);
-        state->inFlight = true;
+        trim=state->cacheTrim.take();
+        if(!trim) {job = std::move(state->pending);state->inFlight = true;}
       }
+      if(trim) { @autoreleasepool {RunCacheTrim(state,api,presenter,*trim);} continue; }
       @autoreleasepool {
         auto pixels = CreatePixels(device, cache, *job);
         if (!pixels) {
@@ -308,14 +357,17 @@ void RunProducer(const std::shared_ptr<State>& state) {
             state->fail(@"Metal replay failed; target quarantined without GPU-completion evidence.");
             state->close();
           } else {
+            const auto measured = CaptureMetalCacheMetrics(api, presenter);
             std::lock_guard<std::mutex> lock(state->mutex);
             if (state->gate.current(job->sequence, job->stamp)) {
               auto frame = std::make_shared<PublishedFrame>();
               frame->job = job;
               frame->pixels = pixels;
+              frame->cacheMetrics = measured;
               job->credit->retain_until_process_exit(pixels);
               state->current = std::move(frame);
               state->error.clear();
+              state->errorCode.clear();
             }
             // Stale, never-exposed successful targets can safely return credit.
           }
@@ -324,10 +376,14 @@ void RunProducer(const std::shared_ptr<State>& state) {
       // Evict unused cache bindings after local unpublished resources drop;
       // published/quarantined CVMetalTexture references remain strongly held.
       CVMetalTextureCacheFlush(cache, 0);
+      bool published = false;
       {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->inFlight = false;
+        published = !state->closed && state->current && state->current->job == job &&
+            state->gate.current(job->sequence, job->stamp);
       }
+      if (published && state->producerReady) state->producerReady(job->sequence, job->stamp);
       if (state->notify) state->notify();
     }
     if (presenter) {
@@ -345,12 +401,47 @@ void RunProducer(const std::shared_ptr<State>& state) {
   }
 }
 
+#endif
+
 bool Unsigned(id value, uint64_t& output, uint64_t maximum = INT64_MAX) {
   if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return false;
   const char type = [value objCType][0];
   if (type == 'f' || type == 'd' || [value longLongValue] < 0 || [value unsignedLongLongValue] > maximum) return false;
   output = [value unsignedLongLongValue];
   return true;
+}
+NSDictionary* CacheTrimValue(uint64_t texture,uint64_t generation,const rhwp::cache::TrimReceipt& trim) {
+  return @{@"textureId":@(texture),@"deviceGeneration":@(generation),@"requestId":@(trim.request),
+    @"targetBytes":@(trim.target),@"before":@(trim.before),@"after":@(trim.after),@"trimmed":@(trim.trimmed),
+    @"pending":@(trim.pending),@"busy":@(trim.busy),@"reason":[NSString stringWithUTF8String:trim.reason],
+    @"scope":@"managedGpuTargets"};
+}
+NSDictionary* CacheTrimCall(const std::shared_ptr<State>& state,uint64_t texture,NSDictionary* args,bool poll) {
+  uint64_t generation=0,request=0,target=0;
+  if(!Unsigned(args[@"deviceGeneration"],generation,INT64_MAX) || generation!=state->generation ||
+     !Unsigned(args[@"requestId"],request,INT64_MAX) || !request ||
+     (!poll && args[@"targetBytes"] && !Unsigned(args[@"targetBytes"],target,rhwp::cache::kMaxTrimBytes)))
+    throw std::invalid_argument("cache trim needs matching device generation, positive request ID and bounded target bytes");
+  rhwp::cache::TrimReceipt receipt;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if(state->closed || !state->ready) throw std::invalid_argument("cache trim owner is closed or not ready");
+    receipt=poll ? state->cacheTrim.poll(request) : state->cacheTrim.enqueue(request,target);
+  }
+  if(!poll)state->changed.notify_one();
+  return CacheTrimValue(texture,generation,receipt);
+}
+NSDictionary* CacheTrimGroupValue(uint64_t group,uint64_t generation,NSArray* members) {
+  uint64_t before=0,after=0,trimmed=0;bool pending=false,busy=false;
+  for(NSDictionary* member in members) {
+    before += [member[@"before"] unsignedLongLongValue];after += [member[@"after"] unsignedLongLongValue];
+    trimmed += [member[@"trimmed"] unsignedLongLongValue];pending=pending||[member[@"pending"] boolValue];busy=busy||[member[@"busy"] boolValue];
+  }
+  NSDictionary* first=members[0];
+  return @{@"textureId":@(group),@"groupId":@(group),@"deviceGeneration":@(generation),
+    @"requestId":first[@"requestId"],@"targetBytes":first[@"targetBytes"],@"before":@(before),@"after":@(after),
+    @"trimmed":@(trimmed),@"pending":@(pending),@"busy":@(busy),@"members":members,
+    @"reason":pending?@"queued":busy?@"memberBusy":@"completed",@"scope":@"managedGpuTargets"};
 }
 bool Number(id value, double& output) {
   if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return false;
@@ -422,6 +513,13 @@ NSDictionary* CreditStatus() {
 }  // namespace
 
 #include "MetalNativeView.hpp"
+#if TARGET_OS_IOS
+@implementation RhwpMetalPlugin
++ (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
+  [RhwpMetalViewPlugin registerWithRegistrar:registrar];
+}
+@end
+#else
 
 namespace {
 struct CVCloseState { uint64_t textureId; std::shared_ptr<State> state; };
@@ -432,6 +530,7 @@ NSDictionary* CVLimits(bool negotiated) {
   limits[@"closeAcknowledgementRequired"] = @(negotiated);
   limits[@"consumerGpuCompletionVerified"] = @NO;
   limits[@"closeAckRefundsFrameCredit"] = @NO;
+  limits[@"cacheTrim"] = @YES;
   if (negotiated) {
     limits[@"maxRetainedCloseRecords"] = @2;
     limits[@"maxClosedReceipts"] = @2;
@@ -441,6 +540,7 @@ NSDictionary* CVLimits(bool negotiated) {
 NSDictionary* CVStatus(uint64_t textureId, const std::shared_ptr<State>& state, bool registered) {
   std::lock_guard<std::mutex> lock(state->mutex);
   NSString* error = [[NSString alloc] initWithBytes:state->error.data() length:state->error.size() encoding:NSUTF8StringEncoding];
+  NSString* code = state->error.empty() ? @"" : [[NSString alloc] initWithBytes:state->errorCode.data() length:state->errorCode.size() encoding:NSUTF8StringEncoding];
   NSMutableArray* ids = [NSMutableArray arrayWithCapacity:state->acceptedSnapshots.size()];
   for (const auto snapshot : state->acceptedSnapshots) [ids addObject:@(snapshot)];
   return @{@"textureId":@(textureId),@"deviceGeneration":@(state->generation),
@@ -448,7 +548,8 @@ NSDictionary* CVStatus(uint64_t textureId, const std::shared_ptr<State>& state, 
     @"ready":@(state->ready),@"closed":@(state->closed),@"ownerFinished":@(state->finished),
     @"pending":@(state->pending!=nullptr),@"inFlight":@(state->inFlight),@"hasFrame":@(state->current!=nullptr),
     @"staleFramesDropped":@(state->staleDrops),@"textureUnregisteredNotification":@(state->unregistered),
-    @"error":error?:@"",@"acceptedStamp":StampValue(state->acceptedStamp),@"acceptedSnapshots":ids,
+    @"error":error?:@"",@"errorCode":code?:@"",@"acceptedStamp":StampValue(state->acceptedStamp),@"acceptedSnapshots":ids,
+    @"producerDiagnostics":state->current ? (MetalCacheMetricsValue(state->current->cacheMetrics, state->current->job->stamp) ?: (id)[NSNull null]) : (id)[NSNull null],
     @"limits":CVLimits(state->closeAckRequired)};
 }
 NSDictionary* CVRetireAck(uint64_t textureId, uint64_t generation) {
@@ -508,6 +609,7 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
 
 @implementation RhwpMetalPlugin {
   id<FlutterTextureRegistry> _registry;
+  RhwpProducerReadyEvents* _readyEvents;
   NSMutableDictionary<NSNumber*, RhwpMetalTexture*>* _textures;
   std::shared_ptr<State> _lastClosed;
   uint64_t _lastClosedId;
@@ -518,6 +620,8 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
   RhwpMetalPlugin* plugin = [[RhwpMetalPlugin alloc] init];
   plugin->_registry = registrar.textures;
   plugin->_textures = [NSMutableDictionary dictionary];
+  plugin->_readyEvents = [[RhwpProducerReadyEvents alloc] initWithMessenger:registrar.messenger
+      name:@"rhwp_native/texture_macos/events"];
   FlutterMethodChannel* channel = [FlutterMethodChannel methodChannelWithName:@"rhwp_native/texture_macos"
       binaryMessenger:registrar.messenger];
   [registrar addMethodCallDelegate:plugin channel:channel];
@@ -525,6 +629,8 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
 - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
   try {
     [self handleCall:call result:result];
+  } catch (const std::invalid_argument& error) {
+    result([FlutterError errorWithCode:@"invalidArgument" message:[NSString stringWithUTF8String:error.what()] details:nil]);
   } catch (const std::exception&) {
     result([FlutterError errorWithCode:@"nativeAllocation" message:@"The bounded native request could not be allocated." details:nil]);
   }
@@ -570,6 +676,7 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
     const int64_t textureId = [_registry registerTexture:texture];
     if (!textureId) {state->close();result([FlutterError errorWithCode:@"registration" message:@"Flutter rejected the texture registration." details:nil]);return;}
     try {
+      state->producerReady = ProducerReadyCallback(_readyEvents, uint64_t(textureId));
       if (negotiated && !_closeRecords.insert(generation,
           std::make_shared<CVCloseState>(CVCloseState{static_cast<uint64_t>(textureId),state})))
         throw std::runtime_error("bounded texture close registry is full");
@@ -602,6 +709,7 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
       throw;
     }
     result(@{@"textureId":@(textureId),@"deviceGeneration":@(generation),@"initializing":@YES,
+      @"producerReadyEvents":@YES,
       @"closeAcknowledgementRequired":@(negotiated),@"limits":CVLimits(negotiated)});
     return;
   }
@@ -649,6 +757,9 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
   else if (route == TextureCloseRoute::legacyClosed) {state = _lastClosed;texture = nil;}
   if (!state) {result([FlutterError errorWithCode:@"closed" message:@"Unknown texture or expired acknowledged close receipt." details:nil]);return;}
   const bool registered = texture && (!state->closeAckRequired || _closeRecords.registered(state->generation));
+  if ([call.method isEqualToString:@"trimCache"] || [call.method isEqualToString:@"trimCacheStatus"]) {
+    result(CacheTrimCall(state,textureId,arguments,[call.method isEqualToString:@"trimCacheStatus"]));return;
+  }
   if ([call.method isEqualToString:@"retireAck"]) {
     bool complete;
     {std::lock_guard<std::mutex> lock(state->mutex);complete=state->closed&&state->finished&&!state->inFlight;}
@@ -688,6 +799,7 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
   } else {result(FlutterMethodNotImplemented);}
 }
 - (void)dealloc {
+  [_readyEvents shutdown];
   NSDictionary<NSNumber*, RhwpMetalTexture*>* textures = [_textures copy];
   id<FlutterTextureRegistry> registry = _registry;
   for (RhwpMetalTexture* texture in textures.allValues) ([texture state])->close();
@@ -695,3 +807,5 @@ NSDictionary* CVClosedStatus(const CVCloseReceipt& receipt) {
   if ([NSThread isMainThread]) unregister(); else dispatch_async(dispatch_get_main_queue(), unregister);
 }
 @end
+
+#endif

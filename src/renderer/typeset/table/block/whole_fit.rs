@@ -349,13 +349,20 @@ impl TypesetEngine {
                     self.dpi,
                 )
             })?;
-        // 저장한 본문 좌표를 현재 단 영역 좌표로 한 번 변환한다.
-        placement.anchor_y -= st.current_zone_y_offset;
-        placement.table_top -= st.current_zone_y_offset;
-        placement.occupied_bottom -= st.current_zone_y_offset;
+        // 앞 실제 쪽이 소비한 원본 prefix는 이 단에서 다시 점유하지 않는다.
+        // 같은 변환 결과를 fit·예약·paint가 사용한다.
+        let consumed =
+            crate::renderer::typeset::stored_reset_ownership::consumed_prefix_before_float(
+                st, paragraphs, para_idx,
+            )
+            .map_or(0.0, |origin| hwpunit_to_px(origin, self.dpi));
+        let origin = st.current_zone_y_offset + consumed;
+        placement.anchor_y -= origin;
+        placement.table_top -= origin;
+        placement.occupied_bottom -= origin;
         placement.stored_successor_line_origin = placement
             .stored_successor_line_origin
-            .map(|origin| origin - st.current_zone_y_offset);
+            .map(|end| end - origin);
         (placement.table_top >= 0.0).then_some(placement)
     }
 
@@ -368,6 +375,7 @@ impl TypesetEngine {
         table: &crate::model::table::Table,
         host_before: f64,
         table_and_caption_height: f64,
+        anchor_offset_consumed: bool,
     ) -> Option<crate::renderer::float_placement::ParagraphFloatPlacement> {
         // This plan opens a column from its flow origin. Within a populated
         // column the saved paragraph anchor owns the table and caption; the
@@ -382,6 +390,7 @@ impl TypesetEngine {
             host_before,
             table_and_caption_height,
             None,
+            anchor_offset_consumed,
         )
     }
 
@@ -396,6 +405,7 @@ impl TypesetEngine {
         host_before: f64,
         table_and_caption_height: f64,
         resolved_origin: Option<crate::renderer::float_placement::ParagraphFloatPlacement>,
+        anchor_offset_consumed: bool,
     ) -> Option<crate::renderer::float_placement::ParagraphFloatPlacement> {
         use crate::renderer::float_placement as placement;
         let opens = placement::stored_hwpx_cut_owns_outer_frame(
@@ -439,14 +449,19 @@ impl TypesetEngine {
         {
             return None;
         }
-        let offset_consumed = st.current_items.is_empty()
-            && st.current_height < 1.0
-            && placement::para_offset_consumed_by_page_break(
-                para,
-                table,
-                st.base_available_height(),
-                self.dpi,
-            );
+        // [#9060] 앞 쪽에서 첫 유닛을 받지 못해 이월한 표는 그 쪽의 앵커에서 이미 문단
+        // 거리를 썼다. 새 쪽에서는 본문 위끝 + 바깥 위 여백 + 위 캡션에서 연다(한/글
+        // 2020·2024 Print 합성 M2_full 3쪽 164px, ODA 보고서 148쪽 164px). 앵커가 실제로
+        // 이 쪽 위끝에 놓인 표(쪽 나눔·흐름으로 넘어온 문단)는 거리를 그대로 쓴다.
+        let offset_consumed = anchor_offset_consumed
+            || st.current_items.is_empty()
+                && st.current_height < 1.0
+                && placement::para_offset_consumed_by_page_break(
+                    para,
+                    table,
+                    st.base_available_height(),
+                    self.dpi,
+                );
         let top = st.current_height
             + host_before
             + if offset_consumed {
@@ -648,6 +663,17 @@ impl TypesetEngine {
             .cells
             .iter()
             .any(|cell| cell.row == 0 && cell.row_span > 1);
+        // 저장 원본 프레임이 아니므로 host 줄과 바깥 여백도 물리 예산에 남는다.
+        // 그림 전용 재조판 셀의 내용 하한과 같은 소유 질의를 사용한다.
+        let near_measured_occupied_height = if table
+            .cells
+            .iter()
+            .any(crate::renderer::height_measurer::unstored_square_picture_cell_owns_padding)
+        {
+            table_total
+        } else {
+            ft.effective_height
+        };
         let near_measured_rowbreak_fits = !table.common.treat_as_char
             && matches!(
                 table.layout_page_break(),
@@ -663,7 +689,7 @@ impl TypesetEngine {
                 || has_leading_rowspan_band)
             && declared_object_total > host_spacing_total
             && st.current_height + declared_object_total <= available
-            && st.current_height + ft.effective_height
+            && st.current_height + near_measured_occupied_height
                 <= available + NEAR_MEASURED_ROWBREAK_FIT_PX;
         // HWPX CELL(RowBreak) TAC 표는 일반적으로 선언 높이가 current fragment의
         // source-owned table frame이다. 단, 단일 빈 host의 유일한 non-synthetic

@@ -382,6 +382,11 @@ impl LayoutEngine {
         if start >= end || end >= units.len() {
             return (stored, stored);
         }
+        if let Some(spacing) =
+            self.mixed_child_next_paragraph_spacing(table, cell, units, start, end, styles)
+        {
+            return (stored.max(spacing), stored.max(spacing));
+        }
         let original_slot = !last.reflowed_line_slot
             && cell.paragraphs.get(last.para_idx).is_some_and(|para| {
                 !para.stored_text_partition_is_dirty()
@@ -424,7 +429,12 @@ impl LayoutEngine {
         } else {
             0.0
         };
-        (stored.max(capacity), stored.max(occupied))
+        let child_closing =
+            self.stored_transparent_child_closing_advance(table, cell, units, start, end, styles);
+        (
+            stored.max(capacity),
+            stored.max(occupied).max(child_closing),
+        )
     }
 
     /// 저장 줄이 증언한 컷의 수용량만 완화한다. 새 줄의 잉크 높이로 용량을 늘리지 않는다.

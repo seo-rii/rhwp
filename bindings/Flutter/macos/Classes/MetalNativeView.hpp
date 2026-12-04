@@ -2,8 +2,19 @@
 // loader, bounded request parser, snapshot leases and full-stamp generation gate.
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+typedef UIView RhwpPlatformView;
+static NSString* const kMetalChannel = @"rhwp_native/metal_view_ios";
+static NSString* const kMetalViewBackend = @"uikitMetalLayer";
+#else
 #import <AppKit/NSAnimationContext.h>
+typedef NSView RhwpPlatformView;
+static NSString* const kMetalChannel = @"rhwp_native/metal_view_macos";
+static NSString* const kMetalViewBackend = @"appkitMetalLayer";
+#endif
 #include "MetalViewLifecycle.hpp"
+#include "MetalTileGroup.hpp"
 #include <chrono>
 
 namespace {
@@ -14,15 +25,19 @@ using rhwp::metal::DrawableLifecycle;
 class ScopedMetalViewAnimations {
  public:
   ScopedMetalViewAnimations() {
+#if !TARGET_OS_IOS
     [NSAnimationContext beginGrouping];
     [NSAnimationContext currentContext].duration = 0;
     [NSAnimationContext currentContext].allowsImplicitAnimation = NO;
+#endif
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
   }
   ~ScopedMetalViewAnimations() {
     [CATransaction commit];
+#if !TARGET_OS_IOS
     [NSAnimationContext endGrouping];
+#endif
   }
   ScopedMetalViewAnimations(const ScopedMetalViewAnimations&) = delete;
   ScopedMetalViewAnimations& operator=(const ScopedMetalViewAnimations&) = delete;
@@ -30,9 +45,11 @@ class ScopedMetalViewAnimations {
 struct MetalViewState {
   explicit MetalViewState(std::shared_ptr<State> owner) : owner(std::move(owner)) {}
   std::shared_ptr<State> owner;
+  // Set once before either group owner starts; no owning cycle.
+  std::weak_ptr<MetalViewState> tilePeer;
   // All fields below are serialized by owner->mutex. AppKit mutations stay on main.
   __strong CAMetalLayer* layer = nil;
-  __weak NSView* view = nil;
+  __weak RhwpPlatformView* view = nil;
   __strong id<MTLDevice> device = nil;
   DrawableLifecycle flow;
   rhwp::metal::VisibilityGate visibility;
@@ -41,18 +58,30 @@ struct MetalViewState {
   uint64_t viewIdentifier = 0, drawableTimeouts = 0, sizeMismatches = 0;
   uint64_t renderedSequence = 0;
   Stamp renderedStamp;
+  rhwp::metrics::CacheMetrics cacheMetrics;
   uint32_t drawableWidth = 0, drawableHeight = 0;
+  double drawableDeviceScale = 0;
 };
 struct MetalViewReceipt { __strong NSDictionary* status = nil; };
 std::atomic<uint64_t> nextMetalViewHandle{1};
+NSString* MetalModulePath(id input) {
+  if (![input isKindOfClass:[NSString class]]) return nil;
+#if TARGET_OS_IOS
+  return [input length] == 0 ? @"" : nil;
+#else
+  return [input isAbsolutePath] && [input length] <= 4096 ? [input stringByResolvingSymlinksInPath] : nil;
+#endif
+}
 NSDictionary* MetalViewLimits() {
-  return @{@"backend":@"appkitMetalLayer",@"presentationKind":@"nativeView",@"maxViews":@2,
+  return @{@"backend":kMetalViewBackend,@"presentationKind":@"nativeView",@"maxViews":@2,
     @"maximumDrawableCount":@3,@"maxTargetBytes":@(kMaxFrameBytes),
     @"continuousPresentationSupported":@YES,@"drawableReuseManagedByCoreAnimation":@YES,
     @"consumerGpuCompletionVerified":@NO,@"wholeFrameReadbacks":@0,
     @"nativeCoverSupported":@YES,@"nativeCoverRequired":@YES,
     @"closeAcknowledgementRequired":@YES,@"maxRetainedCloseRecords":@2,@"maxClosedReceipts":@2,
-    @"experimental":@YES,@"requiresTargetQualification":@YES};
+    @"tileGroups":@YES,@"sharedSnapshotLeases":@YES,@"maxTileGroupTiles":@2,@"maxTileGroupSnapshots":@4,
+    @"maxTileGroups":@1,@"maxRetainedSnapshotIdsPerOwner":@32,
+    @"cacheTrim":@YES,@"experimental":@YES,@"requiresTargetQualification":@YES};
 }
 bool MetalJobCurrent(const std::shared_ptr<NativeApi>& api, const std::shared_ptr<Job>& job) {
   NSDictionary* checked = api->read(api->checkFrame(
@@ -100,23 +129,17 @@ void RetryMetalViewJob(const std::shared_ptr<MetalViewState>& view, const std::s
 }
 void StopMetalView(const std::shared_ptr<MetalViewState>& view);
 void UpdateMetalViewGeometry(const std::shared_ptr<MetalViewState>& view);
+void CoverMetalViews(const std::shared_ptr<MetalViewState>& view);
 void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
   @autoreleasepool {
     auto state = view->owner;
-    auto api = LoadApi(state->path);
+    const auto loaded = rhwp::metal::LoadMetalApi<NativeApi>(state->path);
+    const auto& api = loaded.api;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     uint64_t presenter = 0;
-    if (api && device && queue) {
-      NSDictionary* caps = api->read(api->capabilities());
-      if ([caps[@"ok"] boolValue] && [caps[@"available"] boolValue] &&
-          [caps[@"abiVersion"] unsignedLongLongValue] == 1) {
-        NSDictionary* created = api->read(api->create((__bridge const void*)device,
-            (__bridge const void*)queue, state->generation, nullptr, 0));
-        if ([created[@"ok"] boolValue]) presenter = [created[@"presenter"] unsignedLongLongValue];
-      }
-    }
-    if (!presenter) state->fail(@"Native Metal feature/device/queue is unavailable; use the CPU reference path.");
+    if (MetalBackendReady(state, loaded, device, queue))
+      presenter = CreateMetalPresenter(state, api, device, queue);
     {
       std::lock_guard<std::mutex> lock(state->mutex);
       state->api = api;
@@ -126,15 +149,16 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
     dispatch_async(dispatch_get_main_queue(), ^{UpdateMetalViewGeometry(view);});
     while (presenter) {
       std::shared_ptr<Job> job;
+      std::optional<rhwp::cache::TrimReceipt> trim;
       CAMetalLayer* layer = nil;
       {
         std::unique_lock<std::mutex> lock(state->mutex);
-        state->changed.wait(lock, [&] {return state->closed || (state->pending && view->layerReady);});
+        state->changed.wait(lock, [&] {return state->closed || state->cacheTrim.queued() || (state->pending && view->layerReady);});
         if (state->closed) break;
-        job = std::move(state->pending);
-        layer = view->layer;
-        state->inFlight = true;
+        trim=state->cacheTrim.take();
+        if(!trim) {job = std::move(state->pending);layer = view->layer;state->inFlight = true;}
       }
+      if(trim) { @autoreleasepool {RunCacheTrim(state,api,presenter,*trim);} continue; }
       @autoreleasepool {
         id<CAMetalDrawable> drawable = nil;
         bool nativeSubmitted = false;
@@ -190,6 +214,7 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
         if (!MetalProducerComplete(rendered, *job, state->generation)) {
           QuarantineMetalView(view, job, drawable, queue, layer, @"Native Metal completion was not proved; drawable/producer quarantined.");
         }
+        const auto measured = CaptureMetalCacheMetrics(api, presenter);
         {
           std::lock_guard<std::mutex> lock(state->mutex);
           view->flow.producer_complete(job->sequence);
@@ -217,6 +242,7 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
           QuarantineMetalView(view, job, drawable, queue, layer, @"Core Animation presentation command did not complete; owner quarantined.");
         }
         std::shared_ptr<Job> oldDisplayed;
+        bool published = false;
         {
           std::lock_guard<std::mutex> lock(state->mutex);
           if (!state->closed && state->gate.current(job->sequence, job->stamp)) {
@@ -225,12 +251,16 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
             view->displayed = job;
             view->renderedSequence = job->sequence;
             view->renderedStamp = job->stamp;
+            view->cacheMetrics = measured;
+            published = true;
             state->error.clear();
+            state->errorCode.clear();
           } else {
             view->flow.discard_completed(job->sequence);
           }
           state->inFlight = false;
         }
+        if (published && state->producerReady) state->producerReady(job->sequence, job->stamp);
         } catch (const std::exception&) {
           if (nativeSubmitted) QuarantineMetalView(view, job, drawable, queue, layer,
               @"Native Metal view allocation/decoding failed after submission; owner quarantined.");
@@ -294,7 +324,10 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
 }
 @end
 
-@interface RhwpNativeMetalView : NSView
+@interface RhwpNativeMetalView : RhwpPlatformView
+#if TARGET_OS_IOS
+    <FlutterPlatformView>
+#endif
 - (instancetype)initWithState:(std::shared_ptr<MetalViewState>)state;
 - (void)updateMetalGeometry;
 - (void)detachMetalLayer;
@@ -303,10 +336,16 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
   std::shared_ptr<MetalViewState> _metalState;
 }
 - (instancetype)initWithState:(std::shared_ptr<MetalViewState>)state {
-  if ((self = [super initWithFrame:NSZeroRect])) {
+  if ((self = [super initWithFrame:CGRectZero])) {
     _metalState = std::move(state);
     ScopedMetalViewAnimations immediate;
+#if TARGET_OS_IOS
+    self.userInteractionEnabled = NO;
+    self.isAccessibilityElement = NO;
+    self.accessibilityElementsHidden = YES;
+#else
     self.wantsLayer = YES;
+#endif
     self.hidden = YES;
     auto owner = _metalState->owner;
     std::shared_ptr<int> slot;
@@ -319,19 +358,33 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
     layer.presentsWithTransaction = NO;
     layer.opacity = 1;
     layer.opaque = YES;
+#if !TARGET_OS_IOS
     layer.wantsExtendedDynamicRangeContent = NO;
+#endif
     CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     layer.colorspace = color;
     if (color) CGColorSpaceRelease(color);
+#if TARGET_OS_IOS
+    [self.layer addSublayer:layer];
+#else
     self.layer = layer;
+#endif
     {std::lock_guard<std::mutex> lock(owner->mutex);_metalState->layer = layer;_metalState->view = self;}
   }
   return self;
 }
+#if TARGET_OS_IOS
+- (UIView*)view { return self; }
+- (void)layoutSubviews { [super layoutSubviews]; [self updateMetalGeometry]; }
+- (void)didMoveToWindow { [super didMoveToWindow]; [self updateMetalGeometry]; }
+- (void)traitCollectionDidChange:(UITraitCollection*)previous {
+  [super traitCollectionDidChange:previous];
+  [self updateMetalGeometry];
+}
+#else
 - (BOOL)isFlipped { return YES; }
 - (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
 - (BOOL)acceptsFirstResponder { return NO; }
-- (void)setHidden:(BOOL)hidden { ScopedMetalViewAnimations immediate; [super setHidden:hidden]; }
 - (void)setFrameSize:(NSSize)size {
   ScopedMetalViewAnimations immediate;
   [super setFrameSize:size];
@@ -339,6 +392,8 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
 }
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self updateMetalGeometry]; }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self updateMetalGeometry]; }
+#endif
+- (void)setHidden:(BOOL)hidden { ScopedMetalViewAnimations immediate; [super setHidden:hidden]; }
 - (void)updateMetalGeometry {
   if (!_metalState) return;
   ScopedMetalViewAnimations immediate;
@@ -346,63 +401,124 @@ void RunMetalView(const std::shared_ptr<MetalViewState>& view) {
   CAMetalLayer* layer = nil;
   id<MTLDevice> device = nil;
   {std::lock_guard<std::mutex> lock(owner->mutex);if(owner->closed)return;layer=_metalState->layer;device=_metalState->device;}
+#if TARGET_OS_IOS
+  const double deviceScale = self.window ? self.traitCollection.displayScale : 0;
+  const auto checkedSize = rhwp::metal::DrawableSize::FromBacking(
+      std::ceil(self.bounds.size.width * deviceScale), std::ceil(self.bounds.size.height * deviceScale));
+  layer.frame = self.bounds;
+#else
   const NSRect backing = [self convertRectToBacking:self.bounds];
   const auto checkedSize = rhwp::metal::DrawableSize::FromBacking(backing.size.width, backing.size.height);
-  const bool geometry = self.window && checkedSize.has_value();
-  const auto width = checkedSize ? checkedSize->width : 0;
-  const auto height = checkedSize ? checkedSize->height : 0;
+  const double deviceScale = self.window ? self.window.backingScaleFactor : 0;
+#endif
+  const bool geometry = self.window && checkedSize.has_value() &&
+      std::isfinite(deviceScale) && deviceScale > 0 && deviceScale <= 16;
+  const auto width = geometry ? checkedSize->width : 0;
+  const auto height = geometry ? checkedSize->height : 0;
+  bool changed;
+  {std::lock_guard<std::mutex> lock(owner->mutex);
+    changed = _metalState->drawableWidth != width || _metalState->drawableHeight != height ||
+        _metalState->drawableDeviceScale != (geometry ? deviceScale : 0);}
+  if (changed) CoverMetalViews(_metalState);
   if (layer && device && geometry) {
     layer.device = device;
-    layer.contentsScale = self.window.backingScaleFactor;
+    layer.contentsScale = deviceScale;
     layer.drawableSize = CGSizeMake(width, height);
   }
   {std::lock_guard<std::mutex> lock(owner->mutex);
     _metalState->layerReady = !owner->closed && layer && device && geometry;
     _metalState->drawableWidth = geometry ? static_cast<uint32_t>(width) : 0;
-    _metalState->drawableHeight = geometry ? static_cast<uint32_t>(height) : 0;}
+    _metalState->drawableHeight = geometry ? static_cast<uint32_t>(height) : 0;
+    _metalState->drawableDeviceScale = geometry ? deviceScale : 0;}
   owner->changed.notify_one();
 }
 - (void)detachMetalLayer {
   ScopedMetalViewAnimations immediate;
   self.hidden = YES;
+#if TARGET_OS_IOS
+  for (CALayer* child in [self.layer.sublayers copy]) {
+    if ([child isKindOfClass:RhwpOwnedMetalLayer.class]) [child removeFromSuperlayer];
+  }
+#else
   self.layer = nil;
   self.wantsLayer = NO;
+#endif
 }
 - (void)dealloc { if (_metalState) StopMetalView(_metalState); }
 @end
 
 namespace {
+void CoverMetalViews(const std::shared_ptr<MetalViewState>& view) {
+  RhwpPlatformView* first = nil;
+  RhwpPlatformView* second = nil;
+  auto peer = view->tilePeer.lock();
+  if (peer) {
+    std::scoped_lock lock(view->owner->mutex, peer->owner->mutex);
+    view->visibility.invalidate();
+    peer->visibility.invalidate();
+    first = view->view;
+    second = peer->view;
+  } else {
+    std::lock_guard<std::mutex> lock(view->owner->mutex);
+    view->visibility.invalidate();
+    first = view->view;
+  }
+  ScopedMetalViewAnimations immediate;
+  first.hidden = YES;
+  second.hidden = YES;
+}
 void UpdateMetalViewGeometry(const std::shared_ptr<MetalViewState>& view) {
-  NSView* nativeView = nil;
+  RhwpPlatformView* nativeView = nil;
   {std::lock_guard<std::mutex> lock(view->owner->mutex);nativeView=view->view;}
   if ([nativeView isKindOfClass:[RhwpNativeMetalView class]]) [(RhwpNativeMetalView*)nativeView updateMetalGeometry];
 }
-NSDictionary* MetalViewStatus(const std::shared_ptr<MetalViewState>& view, bool registered) {
+// Caller holds the owner lock; group callers hold both owners and supply the
+// same complete-batch readiness decision to both member receipts.
+NSDictionary* MetalViewStatusLocked(const std::shared_ptr<MetalViewState>& view,
+                                    bool registered, bool hasFrame) {
   auto owner=view->owner;
-  std::shared_ptr<Job> displayed;std::shared_ptr<NativeApi> api;
-  {std::lock_guard<std::mutex> lock(owner->mutex);displayed=view->displayed;api=owner->api;}
-  const bool current=displayed&&api&&MetalJobCurrent(api,displayed);
-  std::unique_lock<std::mutex> lock(owner->mutex);
-  const bool hasFrame=current&&!owner->closed&&owner->gate.current(displayed->sequence,displayed->stamp)&&view->displayed==displayed;
-  if(!hasFrame)view->visibility.invalidate();
   NSMutableArray* ids=[NSMutableArray arrayWithCapacity:owner->acceptedSnapshots.size()];
   for(const auto id:owner->acceptedSnapshots)[ids addObject:@(id)];
   NSString* error=[[NSString alloc] initWithBytes:owner->error.data() length:owner->error.size() encoding:NSUTF8StringEncoding];
-  NSDictionary* status=@{@"ready":@(owner->ready&&view->layerReady),@"apiReady":@(owner->ready),@"closed":@(owner->closed),@"ownerFinished":@(owner->finished),
+  NSString* code=owner->error.empty()?@"":[[NSString alloc] initWithBytes:owner->errorCode.data() length:owner->errorCode.size() encoding:NSUTF8StringEncoding];
+  return @{@"ready":@(owner->ready&&view->layerReady),@"apiReady":@(owner->ready),@"closed":@(owner->closed),@"ownerFinished":@(owner->finished),
     @"registered":@(registered),@"pending":@(owner->pending!=nullptr),@"inFlight":@(owner->inFlight),
     @"hasFrame":@(hasFrame),@"renderedStamp":hasFrame?StampValue(view->renderedStamp):@{},
+    @"producerDiagnostics":hasFrame ? (MetalCacheMetricsValue(view->cacheMetrics, view->renderedStamp) ?: (id)[NSNull null]) : (id)[NSNull null],
     @"acceptedStamp":StampValue(owner->acceptedStamp),@"acceptedSnapshots":ids,@"deviceGeneration":@(owner->generation),
+    @"closeAcknowledgementRequired":@YES,
     @"presentationKind":@"nativeView",@"viewBound":@(view->bound),@"layerReady":@(view->layerReady),
     @"nativeViewLayerDetached":@(view->layerDetached),@"covered":@(view->visibility.covered()),
     @"visibilitySerial":@(view->visibility.serial()),
     @"drawableWidth":@(view->drawableWidth),@"drawableHeight":@(view->drawableHeight),
+    @"drawableDeviceScale":@(view->drawableDeviceScale),
+#if TARGET_OS_IOS
+    @"backend":@"metalGanesh", @"metalDevice":view->device.name ?: @"",
+    @"simulator":@(TARGET_OS_SIMULATOR != 0),
+#endif
     @"frames":@(view->flow.scheduled()),@"discardedFrames":@(view->flow.discarded()),
     @"quarantined":@(view->flow.quarantined()),@"drawableTimeouts":@(view->drawableTimeouts),
     @"sizeMismatches":@(view->sizeMismatches),@"staleFramesDropped":@(owner->staleDrops),
-    @"wholeFrameReadbacks":@0,@"error":error?:@"",@"limits":MetalViewLimits()};
-  NSView* staleView=hasFrame?nil:view->view;
+    @"wholeFrameReadbacks":@0,@"error":error?:@"",@"errorCode":code?:@"",@"limits":MetalViewLimits()};
+}
+bool MetalViewCurrentLocked(const std::shared_ptr<MetalViewState>& view) {
+  auto owner = view->owner;
+  auto displayed = view->displayed;
+  return displayed && owner->api && !owner->closed && view->layerReady &&
+      view->drawableWidth == static_cast<uint32_t>(displayed->width) &&
+      view->drawableHeight == static_cast<uint32_t>(displayed->height) &&
+      view->drawableDeviceScale == displayed->stamp.device_scale &&
+      owner->gate.current(displayed->sequence, displayed->stamp) &&
+      view->renderedStamp == displayed->stamp && MetalJobCurrent(owner->api, displayed);
+}
+NSDictionary* MetalViewStatus(const std::shared_ptr<MetalViewState>& view, bool registered) {
+  std::unique_lock<std::mutex> lock(view->owner->mutex);
+  const bool hasFrame = MetalViewCurrentLocked(view);
+  if (!hasFrame) view->visibility.invalidate();
+  NSDictionary* status = MetalViewStatusLocked(view, registered, hasFrame);
+  RhwpPlatformView* staleView = hasFrame ? nil : view->view;
   lock.unlock();
-  staleView.hidden=YES;
+  staleView.hidden = YES;
   return status;
 }
 NSDictionary* MetalRetireAck(uint64_t handle) {
@@ -413,8 +529,9 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
   auto owner = view->owner;
   owner->close();
   auto detach = ^{
+    CoverMetalViews(view);
     std::shared_ptr<Job> oldDisplayed;
-    NSView* nativeView = nil;
+    RhwpPlatformView* nativeView = nil;
     {std::lock_guard<std::mutex> lock(owner->mutex);
       view->flow.close();view->visibility.close();view->layerReady=false;view->layerDetached=true;
       nativeView=view->view;view->view=nil;view->layer=nil;oldDisplayed=std::move(view->displayed);}
@@ -427,42 +544,67 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
 
 @interface RhwpMetalViewPlugin : NSObject <FlutterPlugin, FlutterPlatformViewFactory>
 - (void)handleCall:(FlutterMethodCall*)call result:(FlutterResult)result;
+- (void)handleTileGroupCall:(FlutterMethodCall*)call result:(FlutterResult)result;
 @end
 @implementation RhwpMetalViewPlugin {
+  RhwpProducerReadyEvents* _readyEvents;
   rhwp::metal::RetirementRegistry<MetalViewState,MetalViewReceipt> _views;
+  rhwp::tiles::Identity _tileGroup;
+  __strong NSDictionary* _tileTerminal;
+  std::array<uint64_t, 2> _unexposedCreations;
 }
 + (void)registerWithRegistrar:(id<FlutterPluginRegistrar>)registrar {
   RhwpMetalViewPlugin* plugin = [[RhwpMetalViewPlugin alloc] init];
-  FlutterMethodChannel* channel = [FlutterMethodChannel methodChannelWithName:@"rhwp_native/metal_view_macos"
+  plugin->_readyEvents = [[RhwpProducerReadyEvents alloc] initWithMessenger:registrar.messenger
+      name:[kMetalChannel stringByAppendingString:@"/events"]];
+  FlutterMethodChannel* channel = [FlutterMethodChannel methodChannelWithName:kMetalChannel
       binaryMessenger:registrar.messenger];
   [registrar addMethodCallDelegate:plugin channel:channel];
   [registrar registerViewFactory:plugin withId:@"rhwp_native/metal_view"];
 }
 - (NSObject<FlutterMessageCodec>*)createArgsCodec { return [FlutterStandardMessageCodec sharedInstance]; }
-- (NSView*)createWithViewIdentifier:(int64_t)viewId arguments:(id)args {
+- (RhwpNativeMetalView*)bindView:(int64_t)viewId arguments:(id)args {
   uint64_t handle = 0;
   if (![NSThread isMainThread] || viewId < 0 || ![args isKindOfClass:[NSDictionary class]] ||
-      !Unsigned(args[@"handle"], handle) || !handle) return [[NSView alloc] initWithFrame:NSZeroRect];
-  if (!_views.registered(handle)) return [[NSView alloc] initWithFrame:NSZeroRect];
+      !Unsigned(args[@"handle"], handle) || !handle || !_views.registered(handle)) return nil;
   auto state = _views.lookup(handle);
   {std::lock_guard<std::mutex> lock(state->owner->mutex);
-    if (state->bound || state->owner->closed) return [[NSView alloc] initWithFrame:NSZeroRect];
+    if (state->bound || state->owner->closed) return nil;
     state->bound=true;state->viewIdentifier=static_cast<uint64_t>(viewId);}
   return [[RhwpNativeMetalView alloc] initWithState:state];
 }
+#if TARGET_OS_IOS
+- (NSObject<FlutterPlatformView>*)createWithFrame:(CGRect)frame viewIdentifier:(int64_t)viewId arguments:(id)args {
+  RhwpNativeMetalView* view = [self bindView:viewId arguments:args] ?: [[RhwpNativeMetalView alloc] initWithFrame:frame];
+  view.userInteractionEnabled = NO;
+  view.frame = frame;
+  return view;
+}
+#else
+- (NSView*)createWithViewIdentifier:(int64_t)viewId arguments:(id)args {
+  return [self bindView:viewId arguments:args] ?: [[NSView alloc] initWithFrame:NSZeroRect];
+}
+#endif
 - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
   try { [self handleCall:call result:result]; }
+  catch (const std::invalid_argument& error) {result([FlutterError errorWithCode:@"arguments" message:[NSString stringWithUTF8String:error.what()] details:nil]);}
   catch (const std::exception&) {result([FlutterError errorWithCode:@"nativeAllocation" message:@"Native Metal view allocation failed." details:nil]);}
 }
 - (void)handleCall:(FlutterMethodCall*)call result:(FlutterResult)result {
-  if (![NSThread isMainThread]) {result([FlutterError errorWithCode:@"platformThread" message:@"AppKit view calls require the platform thread." details:nil]);return;}
+  if (![NSThread isMainThread]) {result([FlutterError errorWithCode:@"platformThread" message:@"Metal view calls require the platform thread." details:nil]);return;}
   if ([call.method isEqualToString:@"capabilities"]) {result(MetalViewLimits());return;}
   if (![call.arguments isKindOfClass:[NSDictionary class]]) {result([FlutterError errorWithCode:@"arguments" message:@"Expected an argument map." details:nil]);return;}
   NSDictionary* arguments = call.arguments;
+  if ([call.method isEqualToString:@"createGroup"] || [call.method isEqualToString:@"submitGroup"] ||
+      [call.method isEqualToString:@"statusGroup"] || [call.method isEqualToString:@"closeGroup"] ||
+      [call.method isEqualToString:@"retireGroupAck"] || [call.method isEqualToString:@"setCoveredGroup"] ||
+      (([call.method isEqualToString:@"trimCache"] || [call.method isEqualToString:@"trimCacheStatus"]) && arguments[@"groupId"])) {
+    [self handleTileGroupCall:call result:result];return;
+  }
   if ([call.method isEqualToString:@"create"]) {
     NSString* input=arguments[@"libraryPath"];
-    if (![input isKindOfClass:[NSString class]] || !input.isAbsolutePath || input.length>4096) {
-      result([FlutterError errorWithCode:@"arguments" message:@"Absolute libraryPath and at most two native views are required." details:nil]);return;}
+    NSString* path = MetalModulePath(input);
+    if (!path) {result([FlutterError errorWithCode:@"arguments" message:@"Invalid Native module identity." details:nil]);return;}
     if(_views.size()>=2){result([FlutterError errorWithCode:@"backpressure" message:@"Two native views or unacknowledged close records are retained." details:nil]);return;}
     auto slot=std::shared_ptr<int>(new int(0),[](int* value){if(*value)--activeProducers;delete value;});
     int active=activeProducers.load();
@@ -473,9 +615,9 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
     while(generation<=INT64_MAX&&!nextDeviceGeneration.compare_exchange_weak(generation,generation+1)){}
     uint64_t handle=nextMetalViewHandle.load();
     while(handle<=INT64_MAX&&!nextMetalViewHandle.compare_exchange_weak(handle,handle+1)){}
-    NSString* path=input.stringByResolvingSymlinksInPath;
     if(!generation||generation>INT64_MAX||!handle||handle>INT64_MAX||!path.UTF8String){result([FlutterError errorWithCode:@"generation" message:@"Native view identity is exhausted or path invalid." details:nil]);return;}
     auto owner=std::make_shared<State>(generation,path.UTF8String,std::move(slot));
+    owner->producerReady = ProducerReadyCallback(_readyEvents, handle);
     auto view=std::make_shared<MetalViewState>(owner);
     if(!_views.insert(handle,view)){result([FlutterError errorWithCode:@"backpressure" message:@"Native view registry capacity is exhausted." details:nil]);return;}
     try {std::thread([view] {
@@ -484,10 +626,14 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
     }).detach();}
     catch(const std::exception&){_views.erase_unstarted(handle);owner->close();throw;}
     result(@{@"textureId":@(handle),@"deviceGeneration":@(generation),@"initializing":@YES,@"ready":@NO,
+      @"producerReadyEvents":@YES,
       @"presentationKind":@"nativeView",@"viewType":@"rhwp_native/metal_view",@"limits":MetalViewLimits()});return;
   }
   uint64_t handle = 0;
   if(!Unsigned(arguments[@"textureId"],handle)||!handle){result([FlutterError errorWithCode:@"arguments" message:@"Invalid native view handle." details:nil]);return;}
+  if (_tileGroup.valid() && (handle == _tileGroup.textures[0] || handle == _tileGroup.textures[1])) {
+    result([FlutterError errorWithCode:@"contextChanged" message:@"Tile members must be submitted, covered and retired through their group." details:nil]);return;
+  }
   auto view=_views.lookup(handle);
   if(!view){
     const auto* receipt=_views.receipt(handle);
@@ -498,6 +644,9 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
     result([FlutterError errorWithCode:@"closed" message:@"Unknown native view or expired acknowledged close receipt." details:nil]);return;
   }
   auto owner=view->owner;
+  if([call.method isEqualToString:@"trimCache"] || [call.method isEqualToString:@"trimCacheStatus"]) {
+    result(CacheTrimCall(owner,handle,arguments,[call.method isEqualToString:@"trimCacheStatus"]));return;
+  }
   if([call.method isEqualToString:@"status"]){result(MetalViewStatus(view,_views.registered(handle)));return;}
   if([call.method isEqualToString:@"retireAck"]){
     bool complete;
@@ -515,13 +664,13 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
   if([call.method isEqualToString:@"submit"]){
     uint64_t clear = 0;
     if(!Unsigned(arguments[@"clearColor"],clear,UINT32_MAX)||(clear>>24)!=0xff){
-      result([FlutterError errorWithCode:@"arguments" message:@"AppKit Metal presentation requires an opaque ARGB clear color." details:nil]);return;
+      result([FlutterError errorWithCode:@"arguments" message:@"Metal presentation requires an opaque ARGB clear color." details:nil]);return;
     }
     auto job=ParseJob(arguments,owner->generation,false);
     if(!job){result([FlutterError errorWithCode:@"arguments" message:@"Invalid full stamp, placements, or bounded geometry." details:nil]);return;}
     const bool accepted=_views.registered(handle)&&owner->enqueue(job);
     if(accepted){
-      NSView* nativeView=nil;
+      RhwpPlatformView* nativeView=nil;
       {std::lock_guard<std::mutex> lock(owner->mutex);view->visibility.invalidate();nativeView=view->view;}
       nativeView.hidden=YES;
     }
@@ -535,11 +684,9 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
     result(@{@"closed":@YES,@"ownerCompletionPending":@(!finished),@"limits":MetalViewLimits()});return;
   }
   if([call.method isEqualToString:@"setCovered"]){
-    std::shared_ptr<Job> displayed;std::shared_ptr<NativeApi> api;
-    {std::lock_guard<std::mutex> lock(owner->mutex);displayed=view->displayed;api=owner->api;}
-    const bool current=displayed&&api&&MetalJobCurrent(api,displayed);
     std::unique_lock<std::mutex> lock(owner->mutex);
-    const bool hasFrame=current&&!owner->closed&&owner->gate.current(displayed->sequence,displayed->stamp)&&view->displayed==displayed;
+    const auto displayed=view->displayed;
+    const bool hasFrame=MetalViewCurrentLocked(view);
     if(!hasFrame)view->visibility.invalidate();
     id covered=arguments[@"covered"];
     if(![covered isKindOfClass:[NSNumber class]]||CFGetTypeID((__bridge CFTypeRef)covered)!=CFBooleanGetTypeID()){
@@ -551,7 +698,7 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
     const bool stampMatches=hasFrame&&[arguments[@"stamp"] isKindOfClass:[NSDictionary class]]&&
       [arguments[@"stamp"] isEqual:StampValue(displayed->stamp)];
     const bool accepted=view->visibility.apply(serial,wantCover,stampMatches);
-    NSView* nativeView=view->view;
+    RhwpPlatformView* nativeView=view->view;
     const bool hide=view->visibility.covered();
     const auto appliedSerial=view->visibility.serial();
     NSDictionary* renderedStamp=hasFrame?StampValue(view->renderedStamp):@{};
@@ -562,5 +709,6 @@ void StopMetalView(const std::shared_ptr<MetalViewState>& view) {
   }
   result(FlutterMethodNotImplemented);
 }
-- (void)dealloc {for(const auto& item:_views.records())StopMetalView(item.second.value);}
+#include "MetalTileGroupMethods.inc"
+- (void)dealloc {[_readyEvents shutdown];for(const auto& item:_views.records())StopMetalView(item.second.value);}
 @end

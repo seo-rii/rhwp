@@ -16,6 +16,7 @@ use std::io::Write;
 use quick_xml::Writer;
 
 use crate::model::document::{DocInfo, DocProperties, Document};
+use crate::model::document_compatibility::DocumentCompatibility;
 use crate::model::style::{
     border_width_mm_str, para_line_wrap_str, Alignment, BorderFill, BorderLine, BorderLineType,
     CenterLine, CharShape, DiagonalLine, FillType, Font, HeadType, LineSpacingType, Numbering,
@@ -117,7 +118,16 @@ where
     // parse_memo_shape가 만드는 extra_records(HWPTAG_MEMO_SHAPE, hwpx→hwp5
     // 변환 전용)는 여기서 쓰이지 않는다. 원본 verbatim splice로 hwpx→hwpx
     // 라운드트립 시 memoPr 소실을 막는다(#3xxx).
-    if let Some(memo_properties) = &doc.doc_info.memo_properties_xml {
+    // 원문이 없으면(HWP 출처, 메모 모양을 고친 문서) 메모 모양 레코드로 쓴다.
+    let memo_shapes = crate::model::memo_shape::memo_shapes(&doc.doc_info);
+    let memo_properties = match &doc.doc_info.memo_properties_xml {
+        Some(original) => Some(std::borrow::Cow::Borrowed(original.as_str())),
+        None if !memo_shapes.is_empty() => Some(std::borrow::Cow::Owned(
+            crate::model::memo_shape::memo_properties_xml(&memo_shapes),
+        )),
+        None => None,
+    };
+    if let Some(memo_properties) = memo_properties {
         w.get_mut()
             .write_all(memo_properties.as_bytes())
             .map_err(|e| SerializeError::XmlError(format!("memoProperties splice: {e}")))?;
@@ -125,7 +135,7 @@ where
     end_tag(&mut w, "hh:refList", storage)?;
 
     // 문서 설정 tail: 원본 HWPX 가 있으면 그대로 splice(compatibleDocument/
-    // docOption/trackchageConfig 무손실 보존), 없으면 하드코딩 폴백.
+    // docOption/trackchageConfig 무손실 보존), HWP 원본이면 DocInfo에서 생성한다.
     match &doc.doc_info.hwpx_head_tail {
         Some(tail) => {
             w.get_mut()
@@ -133,7 +143,11 @@ where
                 .map_err(|e| SerializeError::XmlError(format!("head tail splice: {e}")))?;
         }
         None => {
-            write_compatible_document(&mut w, storage)?;
+            write_compatible_document(
+                &mut w,
+                DocumentCompatibility::from_records(&doc.doc_info),
+                storage,
+            )?;
             write_doc_option(&mut w, storage)?;
             write_track_change_config(&mut w, doc.doc_info.track_change_flags(), storage)?;
         }
@@ -437,7 +451,7 @@ where
             ("threeD", three_d),
             ("shadow", shadow),
             ("centerLine", center_line_type(bf)),
-            ("breakCellSeparateLine", "0"),
+            ("breakCellSeparateLine", bool01(bf.break_cell_separate_line)),
         ],
         storage,
     )?;
@@ -690,24 +704,7 @@ fn color_hex<S: crate::storage::Storage>(c: ColorRef, storage: &S) -> Result<Str
 where
     S::Error: std::fmt::Display,
 {
-    // ColorRef = u32. HWP 내부 저장: 상위 바이트가 비투명 플래그(0이면 유효 색상).
-    // 0xFFFFFFFF = 투명/없음 센티넬 → "none"
-    if c == 0xFFFFFFFF {
-        return xml_value(storage, "none");
-    }
-    // HWPX는 "#RRGGBB" 또는 "#AARRGGBB".
-    let a = ((c >> 24) & 0xFF) as u8;
-    let r = (c & 0xFF) as u8;
-    let g = ((c >> 8) & 0xFF) as u8;
-    let b = ((c >> 16) & 0xFF) as u8;
-    if a == 0 {
-        xml_value(storage, format_args!("#{:02X}{:02X}{:02X}", r, g, b))
-    } else {
-        xml_value(
-            storage,
-            format_args!("#{:02X}{:02X}{:02X}{:02X}", a, r, g, b),
-        )
-    }
+    super::shape::color_to_hex_with_storage(c, storage)
 }
 
 // =====================================================================
@@ -1342,11 +1339,11 @@ where
     // margin + lineSpacing 은 한컴 원본과 동일하게 <hp:switch>(case/default)로 감싼다.
     //
     // [#4898] 단, 원본 HWPX 가 switch 없이 평문으로 적었으면 그 표기를 지킨다. 한글은
-    // 패키지 xmlVersion 1.4 이상의 물리 여백만 공통 IR의 절반으로 되쓴다.
-    // 고정 줄간격은 여백과 별도 계약이므로 기존 평문 저장값을 유지한다.
+    // 패키지 xmlVersion 1.4 이상의 물리 여백·고정/최소/여백 줄간격을 공통 IR의 절반으로
+    // 되쓴다(파서가 같은 판본 규칙으로 2배 해 읽는다).
     if ps.hwpx_plain_para_margin {
         write_para_margin(w, ps, ps.hwpx_plain_para_margin_physical, storage)?;
-        write_para_line_spacing(w, ps, false, storage)?;
+        write_para_line_spacing(w, ps, ps.hwpx_plain_para_margin_physical, storage)?;
     } else {
         write_para_margin_switch(w, ps, storage)?;
     }
@@ -1629,6 +1626,7 @@ where
 // =====================================================================
 fn write_compatible_document<W: Write, S: crate::storage::Storage>(
     w: &mut Writer<W>,
+    compat: DocumentCompatibility,
     storage: &S,
 ) -> Result<(), SerializeError>
 where
@@ -1637,15 +1635,19 @@ where
     start_tag_attrs(
         w,
         "hh:compatibleDocument",
-        &[("targetProgram", "HWP201X")],
+        &[("targetProgram", compat.target.xml_name())],
         storage,
     )?;
-    // 한컴 산출물(2014 저장 빈 문서 · samples/hwpx/ref/ref_empty.hwpx)과 같이 자기닫힘으로
-    // 쓴다. 종전의 <hh:char/><hh:paragraph/><hh:section/><hh:object/><hh:field/> 다섯은
-    // HWP5 LayoutCompatibility 레코드의 필드 묶음 이름이지 HWPX 요소가 아니며, 엄격한
-    // 소비자(한글 2014)는 이 다섯이 있으면 열기에서 종료한다. 원본 꼬리를 splice 하는
-    // 경로(`write_header_splices_doc_settings_tail_verbatim`)와 같은 꼴이 된다.
-    empty_tag(w, "hh:layoutCompatibility", &[], storage)?;
+    let mut flags = compat.xml_layout_flags().peekable();
+    if flags.peek().is_none() {
+        empty_tag(w, "hh:layoutCompatibility", &[], storage)?;
+    } else {
+        start_tag(w, "hh:layoutCompatibility", storage)?;
+        for name in flags {
+            empty_tag(w, name, &[], storage)?;
+        }
+        end_tag(w, "hh:layoutCompatibility", storage)?;
+    }
     end_tag(w, "hh:compatibleDocument", storage)?;
     Ok(())
 }
@@ -2338,9 +2340,23 @@ mod tests {
 
         assert!(
             xml.contains(
-                r##"<hc:fillBrush><hc:winBrush faceColor="none" hatchColor="#FF000000" alpha="0"/></hc:fillBrush>"##
+                r##"<hc:fillBrush><hc:winBrush faceColor="#FFFFFFFF" hatchColor="#FF000000" alpha="0"/></hc:fillBrush>"##
             ),
-            "보존된 빈 winBrush 가 faceColor=none 으로 복원되어야 함: {xml}"
+            "보존된 빈 winBrush 가 한글 2018 호환 색 없음 값으로 복원되어야 함: {xml}"
+        );
+        let header = format!(
+            r#"<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core"><hh:refList><hh:borderFills itemCnt="1">{xml}</hh:borderFills></hh:refList></hh:head>"#
+        );
+        let (parsed, _) = crate::parser::hwpx::header::parse_hwpx_header(&header).unwrap();
+        assert_eq!(parsed.border_fills[0].fill.fill_type, FillType::None);
+        assert_eq!(
+            parsed.border_fills[0]
+                .fill
+                .solid
+                .as_ref()
+                .unwrap()
+                .background_color,
+            0xffff_ffff
         );
     }
 

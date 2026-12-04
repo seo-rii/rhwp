@@ -213,6 +213,21 @@ impl LayoutEngine {
                 )
             })
         });
+        // 문단의 일부 줄만 이 쪽에 낸 항목도 그 줄에 실린 그림의 줄 전진을 이미 소비한다.
+        // 줄 높이를 여기서 다시 더하면 같은 그림 줄이 두 번 전진한다(07612 52쪽 문단 240:
+        // 저장 vpos 0 으로 되감긴 줄 1 의 글자처럼 취급한 그림 — 뒤 문단 241 이 338px 아래로).
+        let owner_line = control_line_seg_index(para, control_index);
+        let line_owner_item = has_full_para_item
+            || page_content.column_contents.iter().any(|cc| {
+                cc.items.iter().any(|it| {
+                    matches!(
+                        it,
+                        PageItem::PartialParagraph { para_index: pi, start_line, end_line }
+                            if *pi == para_index
+                                && owner_line.is_some_and(|line| *start_line <= line && line < *end_line)
+                    )
+                })
+            });
         // [Task #418/#376] paragraph_layout 의 빈 문단 + TAC Picture 분기에서
         // 이미 ImageNode 가 emit 되어 inline_shape_position 이 등록된 경우,
         // 여기서 또 push 하면 이중 emit 이 된다. 등록된 경우 push 를 스킵하고
@@ -285,6 +300,8 @@ impl LayoutEngine {
                     control_index: Some(control_index),
                     crop,
                     original_size_hu,
+                    soft_edge_radius_hu: pic.effects.soft_edge_radius,
+                    outer_shadow: pic.outer_shadow(),
                     effect: pic.image_attr.effect,
                     brightness: pic.image_attr.brightness,
                     contrast: pic.image_attr.contrast,
@@ -296,8 +313,10 @@ impl LayoutEngine {
                     text_wrap: Some(pic.common.text_wrap),
                     external_path: pic.image_attr.external_path.clone(),
                     content_inset: utils::picture_content_inset(pic),
-                    pre_rotation_ratio: crate::renderer::image_geometry::picture_pre_rotation_ratio(pic),
- source_rect: crate::renderer::image_geometry::picture_source_rect(pic),
+                    pre_rotation_ratio: crate::renderer::image_geometry::picture_pre_rotation_ratio(
+                        pic,
+                    ),
+                    source_rect: crate::renderer::image_geometry::picture_source_rect(pic),
                     ..ImageNode::new(bin_data_id, image_data)
                 }),
                 BoundingBox::new(pic_x + margin_left, pic_y + margin_top, pic_w, pic_h),
@@ -306,8 +325,7 @@ impl LayoutEngine {
             // col_node.children에 들어있으면 그 앞에 끼워넣어 z-order 보존
             // (인라인 TAC 그림은 박스 프레임 시각이고 InFrontOfText 표가
             //  본문 콘텐츠로 그 위에 그려져야 함).
-            let border_node =
-                self.make_picture_border_node(tree, pic, img_node.bbox, img_node.id);
+            let border_node = self.make_picture_border_node(tree, pic, img_node.bbox, img_node.id);
             let insert_pos = col_node.children.iter().position(|c| {
                 matches!(&c.node_type, RenderNodeType::Table(t)
                     if t.para_index == Some(para_index))
@@ -340,7 +358,7 @@ impl LayoutEngine {
                 // [Task #1151 v9 결함 D] 가로 분배 시퀀스의 중간 picture 는 result_y
                 // 진행 안 함 (y_offset 유지). 시퀀스 마지막 picture 또는 단일 picture
                 // 에서만 advance — 다음 paragraph 가 가로 분배 영역 아래로 진행.
-                if !has_full_para_item {
+                if !line_owner_item {
                     let line_advance = para
                         .line_segs
                         .first()
@@ -361,7 +379,7 @@ impl LayoutEngine {
                     // 중간 picture: result_y = y_offset (그대로 유지, line 4527 의 default)
                 }
             }
-        } else if !has_real_text && !has_full_para_item {
+        } else if !has_real_text && !line_owner_item {
             // [Task #418/#376] paragraph_layout 가 이미 emit 함 — push 스킵, result_y 만 갱신
             // [Task #462] 동일하게 LINE_SEG 기반 advance 사용
             // [Task #1151 v9 결함 D] 가로 분배 시퀀스의 중간 picture 는 result_y
@@ -419,16 +437,30 @@ impl LayoutEngine {
                     text_direction: 0,
                 }],
             };
+            // 캡션은 실제로 그려진 그림 왼쪽에서 시작한다. 글줄이 그린 그림은 등록 자리가
+            // 정렬 계산과 달라 그 자리를 쓴다(한컴 12.30: 글자처럼 취급 그림 바로 아래).
+            let image_x = registered_inline_pos
+                .map(|(registered_x, _)| registered_x)
+                .unwrap_or(pic_x + margin_left);
+            let ext_left = hwpunit_to_px(
+                caption.margin_extension_left(&pic.common.margin) as i32,
+                self.dpi,
+            );
+            let ext_w = hwpunit_to_px(
+                caption.text_width(pic.common.width, &pic.common.margin) as i32
+                    - pic.common.width as i32,
+                self.dpi,
+            )
+            .max(0.0);
             self.layout_caption(
                 tree,
                 col_node,
                 caption,
                 styles,
                 col_area,
-                pic_x,
-                pic_w,
+                image_x - ext_left,
+                pic_w + ext_w,
                 cap_y,
-                &mut self.auto_counter.borrow_mut(),
                 bin_data_content,
                 Some(cell_ctx),
                 CaptionOwner::new(

@@ -180,6 +180,24 @@ impl TypesetEngine {
                     || (required.is_finite()
                         && avail_for_rows.is_finite()
                         && required - avail_for_rows <= roundoff);
+                // 이월 게이트가 첫 rowspan 묶음을 0행 뒤에서 자르기로 정했고 0행 칸들의
+                // 내용과 안 여백이 남은 공간에 들면, 0행은 선언이 넘쳐도 쪽 바닥에서 닫힌다
+                // (#8105 행 수용 규칙과 같은 계약). 걸친 병합 칸의 남은 선언은 다음 조각이
+                // 잇는다(한/글 2020: HPV 코호트 보고서 18쪽 9×9 표 0행 2500HU 가 2229HU 로
+                // 닫히고, 19쪽 첫 행은 병합 칸 5000HU 의 나머지 2771HU 다).
+                let opening_rest = (avail_for_rows - consumed - cs_before).max(0.0);
+                if !fits
+                    && r == 0
+                    && r == cursor_row
+                    && v.opening_block_cuts_after_first_row
+                    && mt.row_cells_content_fit(r, opening_rest)
+                {
+                    consumed += cs_before + opening_rest;
+                    r += 1;
+                    end_row = r;
+                    end_row_height_override = Some(opening_rest);
+                    return true;
+                }
                 if r == cursor_row || fits {
                     consumed += cs_before + h;
                     r += 1;
@@ -306,6 +324,16 @@ impl TypesetEngine {
                         self.dpi,
                     );
                     let closing_box = rest - v.unreserved_outer_bottom - fragment_bottom_inset;
+                    // 저장 HWPX의 자리차지 어울림 표도 noAdjust가 지정한
+                    // 물리 하단에 내용이 들어오면 해당 행을 이 쪽에서 닫는다.
+                    let stored_closing_frame = st.profile.hwp5_stored_pagination_layout()
+                        || (st.profile.hwpx_stored_layout()
+                            && (table.attr | table.raw_table_record_attr) & 0x08 != 0
+                            && crate::renderer::float_placement::square_float_outer_margin_top_hu(
+                                table,
+                            )
+                            .is_some()
+                            && layout_engine.table_uses_stored_fragment_coordinates(table));
                     if v.is_continuation
                         && !source_certified_band
                         && !table::scan::row::retains_blank_tail(&probe, visible_height, rest)
@@ -318,7 +346,7 @@ impl TypesetEngine {
                             .iter()
                             .any(|cell| cell.row as usize == r && cell.row_span <= 1)
                         && visible_height <= closing_box
-                        && st.profile.hwp5_stored_pagination_layout()
+                        && stored_closing_frame
                         && !st.profile.session_edited()
                     {
                         consumed += cs_before + closing_box;
@@ -356,6 +384,65 @@ impl TypesetEngine {
                         return false;
                     }
                 }
+                // [#8891] 표 중간에서 병합 칸이 **시작하는** 행. 그 칸의 저장 글줄이 칸 안에서 쪽
+                // 프레임을 다시 시작했다면(vpos 되감김) 저장본은 그 칸을 이 쪽 경계에서 나눴다.
+                // 이 행에서 닫히는 일반 칸 내용이 남은 공간에 들면 행을 쪽 바닥에서 닫고, 병합
+                // 칸의 나머지는 걸침 셀 원장이 다음 조각에 잇는다(한/글 2020: HPV 코호트 보고서
+                // 77쪽 구역 2 표 20행 선언 1650HU → 1560HU, 병합 칸 첫 줄만 77쪽). 되감김 기록이
+                // 없으면 내용이 들어도 행을 통째로 넘긴다(1480000-201900510 113쪽 27행).
+                if mt.allows_row_break_split()
+                    && can_intra_split
+                    && r > cursor_row
+                    && !has_prior_rowspan_cover
+                    && !row_has_nested
+                    && rest > 0.0
+                    && row_start_cut.is_empty()
+                    && table
+                        .cells
+                        .iter()
+                        .any(|cell| cell.row as usize == r && cell.row_span > 1)
+                {
+                    let table::scan::row::RowBandProbe {
+                        probe,
+                        visible_height,
+                    } = row_query.probe_band(row_start_cut, rest);
+                    let ordinary_fit = table
+                        .cells
+                        .iter()
+                        .filter(|cell| cell.row as usize == r && cell.row_span <= 1)
+                        .all(|cell| {
+                            mt.cells
+                                .iter()
+                                .find(|m| m.row == cell.row as usize && m.col == cell.col as usize)
+                                .is_some_and(|m| {
+                                    m.total_content_height + m.padding_top + m.padding_bottom < rest
+                                })
+                        });
+                    let span_records_page_reset = table
+                        .cells
+                        .iter()
+                        .filter(|cell| cell.row as usize == r && cell.row_span > 1)
+                        .any(|cell| {
+                            layout_engine.cell_records_internal_page_reset(cell, table, styles)
+                        });
+                    if std::env::var("RHWP_DIAG_SCAN").is_ok() {
+                        eprintln!(
+                            "DIAG_SCAN SPAN_OPEN_BAND r={r} h={h:.1} rest={rest:.1} visible={visible_height:.1} fully={} ordinary_fit={ordinary_fit} reset={span_records_page_reset}",
+                            probe.fully_consumed
+                        );
+                    }
+                    if span_records_page_reset
+                        && ordinary_fit
+                        && probe.fully_consumed
+                        && visible_height <= rest + 0.5
+                    {
+                        consumed += cs_before + rest;
+                        r += 1;
+                        end_row = r;
+                        end_row_height_override = Some(rest);
+                        return false;
+                    }
+                }
                 // [#2236 진단] rowspan 행 경계 정지 — 동작 불변.
                 if std::env::var("RHWP_DIAG_SCAN").is_ok() {
                     eprintln!(
@@ -375,7 +462,10 @@ impl TypesetEngine {
             // (`cut_row_h`)로 자르되, #3820의 native HWP5 rewind 형상에서 온전한
             // 행을 남길지 판단할 때는 renderer가 paint할 footprint를 사용한다.
             let row_start_cut: &[usize] = if r == cursor_row { &start_cut } else { &[] };
-            let row_total = row_query.whole_row_height(row_start_cut, whole_row_fit_h);
+            let row_total = v
+                .deferred_opening_row_height
+                .filter(|_| r == cursor_row)
+                .unwrap_or_else(|| row_query.whole_row_height(row_start_cut, whole_row_fit_h));
             // 온전한 행 후보에는 rowspan 잔여 내용도 예약한다. 아래에서 실제
             // end_cut을 선택하면 row_cut_content_height로 분할 높이를 다시 측정하고,
             // 렌더러도 같은 end_cut을 받아 잔여 전체 높이 보정을 생략한다.
@@ -692,13 +782,28 @@ impl TypesetEngine {
             // Stored vpos-frame resets are source-owned physical fragment boundaries.
             // First take the ordinary budget cut, then extend only to the end of
             // the recorded source frame when that exact CellUnit boundary is known.
-            let (mut res, mut budget) = layout_engine.advance_row_cut_for_physical_band(
-                table,
-                r,
-                row_start_cut,
-                (avail_for_rows - consumed - cs_before + source_cell_rounding_slack).max(0.0),
-                styles,
-            );
+            let stored_nested_page_band = (!start_cut_is_block)
+                .then_some(v.reflow_blank_avail_for_rows)
+                .flatten()
+                .and_then(|limit| {
+                    layout_engine.advance_stored_nested_page_band(
+                        table,
+                        r,
+                        row_start_cut,
+                        (limit.min(avail_for_rows) - consumed - cs_before).max(0.0),
+                        v.remaining_child_row,
+                        styles,
+                    )
+                });
+            let (mut res, mut budget) = stored_nested_page_band.unwrap_or_else(|| {
+                layout_engine.advance_row_cut_for_physical_band(
+                    table,
+                    r,
+                    row_start_cut,
+                    (avail_for_rows - consumed - cs_before + source_cell_rounding_slack).max(0.0),
+                    styles,
+                )
+            });
             if std::env::var("RHWP_DIAG_SCAN").is_ok() {
                 eprintln!(
                     "DIAG_SCAN CUT_BASE r={} cursor={} avail={:.3} prior={:.3} cs={:.3} padding={:.3} content_budget={:.3} cut_budget={:.3} height={:.3} fully={} end_cut={:?}",
@@ -829,6 +934,47 @@ impl TypesetEngine {
                 r, budget, padding, res.consumed_height, res.fully_consumed, res.end_cut
             );
             }
+            // 한 쪽의 기존 각주 위에서 가른 첫 조각은 표의 종료 바깥 여백을
+            // 아직 소비하지 않는다. 칸 모두의 저장 되감김이 선언 상자를 닫고
+            // 그 상자가 각주 영역 전에 들어갈 때에만 원본 컷과 물리 높이를 받는다.
+            let existing_note_opening_band = (!is_continuation
+                && cursor_row == 0
+                && r > cursor_row
+                && row_start_cut.is_empty()
+                && st.profile.hwp5_stored_pagination_layout()
+                && !st.profile.session_edited()
+                && !v.source_frame_origin_unverified
+                && v.existing_note_opening_rows.is_some()
+                && v.unreserved_outer_bottom > 0.0
+                && res.consumed_height > 0.0
+                && !res.fully_consumed)
+                .then(|| {
+                    layout_engine.stored_joint_row_opening_height(
+                        table,
+                        r,
+                        whole_row_fit_h,
+                        row_start_cut,
+                        &res.end_cut,
+                        styles,
+                    )
+                })
+                .flatten()
+                .filter(|height| {
+                    let frame_end = consumed + cs_before + height;
+                    frame_end > avail_for_rows
+                        && frame_end <= avail_for_rows + v.unreserved_outer_bottom
+                        && frame_end <= v.avail_for_rows
+                        && v.existing_note_opening_rows
+                            .is_some_and(|rows| frame_end <= rows)
+                });
+            if let Some(height) = existing_note_opening_band {
+                consumed += cs_before + height;
+                end_row = r + 1;
+                split_end_limit = res.consumed_height;
+                split_end_cut = res.end_cut;
+                end_row_height_override = Some(height);
+                return false;
+            }
             // Native HWP5의 empty-host → 1×1 child → 내부 표 형상은 child 본문의
             // 앞 몇 줄만 쪽 끝에 두면 실제 ink가 다음 internal table보다 한 쪽 먼저
             // 누출한다. 선행 묶음 전체가 새 본문에는 들어가는 경우에만, 현재 row를
@@ -915,6 +1061,38 @@ impl TypesetEngine {
                 }
             }
             if res.fully_consumed {
+                // 온전한 끝 행이 저장 쪽의 하단을 넘으면 같은 컷이 수용한
+                // 내용으로 물리 상자를 닫는다. 선언의 빈 잔여는 다음 쪽으로 넘기지 않는다.
+                let closing_band = (v.blank_row_available_height() - consumed - cs_before).max(0.0);
+                if v.owns_continued_source_bottom
+                    && is_continuation
+                    && r == cursor_row
+                    && r + 1 == row_count
+                    && !start_cut_is_block
+                    && !row_start_cut.is_empty()
+                    && !rowspan_touched[r]
+                    && row_total > closing_band
+                    && res.consumed_height > 0.0
+                    && layout_engine.row_aligned_content_bottom(
+                        table,
+                        r,
+                        res.consumed_height + padding,
+                        closing_band,
+                        styles,
+                    ) <= closing_band
+                {
+                    if std::env::var_os("RHWP_DIAG_SCAN").is_some() {
+                        eprintln!(
+                            "DIAG_SCAN CLOSING_SOURCE_BAND r={r} physical={closing_band:.6} content={:.6}",
+                            res.consumed_height + padding
+                        );
+                    }
+                    plain_cut_owns_blank_band = true;
+                    consumed += cs_before + closing_band;
+                    end_row = r + 1;
+                    end_row_height_override = Some(closing_band);
+                    return false;
+                }
                 // 선언 첫 조각과 실제 본문 잔여가 같은 끝을 증언하면,
                 // 완결한 행 내용은 그 상자 안에서 닫는다. 후속 쪽에서
                 // 이 행의 빈 선언 꼬리를 다시 소비하지 않는다.
@@ -1369,6 +1547,19 @@ impl TypesetEngine {
             // 분할 행의 표시 높이(per-cell content+visible pad). advance_row_cut 의
             // consumed_height 는 패딩을 제외하므로, 좁은 #2439 strict 경로의 orphan
             // 판정은 렌더러가 실제로 그리는 이 높이를 사용한다(content 24px + pad 3.8px).
+            if !res.fully_consumed && !res.hit_hard_break && !rowspan_touched[r] {
+                let available = (v.blank_row_available_height() - consumed - cs_before).max(0.0);
+                if let Some(band) = layout_engine.reflow_nested_opening_minimum_band(
+                    table,
+                    r,
+                    row_start_cut,
+                    &res.end_cut,
+                    available,
+                    styles,
+                ) {
+                    res.physical_height = Some(band.parent_height);
+                }
+            }
             let split_total = saved_opening_frame_height.unwrap_or_else(|| {
                 res.physical_height.unwrap_or_else(|| {
                     layout_engine.row_cut_content_height(

@@ -31,6 +31,9 @@ struct PngExportArgs<'a> {
     dpi: Option<f64>,
     render_profile: rhwp::paint::RenderProfile,
     hangul2024_compat: bool,
+    print_png_rgb555: bool,
+    print_png_full_color: bool,
+    print_bmp_full_color: bool,
     json: bool,
     metadata_only: bool,
     render_tree_output: Option<String>,
@@ -53,6 +56,9 @@ fn parse_export_png_args<'a>(args: &'a [String]) -> Result<PngExportArgs<'a>, i3
     // 고품질 출력은 명시적인 `--profile high-quality`로 선택한다.
     let mut render_profile = rhwp::paint::RenderProfile::Screen;
     let mut hangul2024_compat = false;
+    let mut print_png_rgb555 = false;
+    let mut print_png_full_color = false;
+    let mut print_bmp_full_color = false;
     let mut json = false;
     let mut metadata_only = false;
     let mut render_tree_output = None;
@@ -60,6 +66,18 @@ fn parse_export_png_args<'a>(args: &'a [String]) -> Result<PngExportArgs<'a>, i3
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--print-bmp-full-color" => {
+                print_bmp_full_color = true;
+                i += 1;
+            }
+            "--print-png-rgb555" => {
+                print_png_rgb555 = true;
+                i += 1;
+            }
+            "--print-png-full-color" => {
+                print_png_full_color = true;
+                i += 1;
+            }
             "--render-tree-output" => {
                 let Some(directory) = args.get(i + 1) else {
                     eprintln!("오류: --render-tree-output 뒤에 폴더 경로가 필요합니다.");
@@ -231,6 +249,24 @@ fn parse_export_png_args<'a>(args: &'a [String]) -> Result<PngExportArgs<'a>, i3
         return Err(EXIT_USAGE);
     };
 
+    if print_png_rgb555 && render_profile != rhwp::paint::RenderProfile::Print {
+        eprintln!("오류: --print-png-rgb555는 --profile print와 함께 사용합니다.");
+        return Err(EXIT_USAGE);
+    }
+    if print_png_full_color
+        && (print_png_rgb555 || render_profile != rhwp::paint::RenderProfile::Print)
+    {
+        eprintln!(
+            "오류: --print-png-full-color는 --profile print에서 단독 PNG 색상 정책으로 사용합니다."
+        );
+        return Err(EXIT_USAGE);
+    }
+
+    if print_bmp_full_color && render_profile != rhwp::paint::RenderProfile::Print {
+        eprintln!("오류: --print-bmp-full-color는 --profile print와 함께 사용합니다.");
+        return Err(EXIT_USAGE);
+    }
+
     Ok(PngExportArgs {
         file_path,
         output_dir,
@@ -242,6 +278,9 @@ fn parse_export_png_args<'a>(args: &'a [String]) -> Result<PngExportArgs<'a>, i3
         dpi,
         render_profile,
         hangul2024_compat,
+        print_png_rgb555,
+        print_png_full_color,
+        print_bmp_full_color,
         json,
         metadata_only,
         render_tree_output,
@@ -254,9 +293,40 @@ fn png_font_environment_metadata(
     core: &rhwp::DocumentCore,
     source_data: &[u8],
     supply: &super::OutputFontSupply,
+    observed: Option<&rhwp::renderer::skia::NativeFontFallbackReport>,
+    render_complete: bool,
 ) -> serde_json::Value {
     if let Some(report) = &supply.report {
         metadata["nativeFontSupply"] = report.clone();
+    }
+    if let Some(observed) = observed {
+        let metadata_only = metadata["metadataOnly"].as_bool() == Some(true);
+        if !metadata["nativeFontSupply"].is_object() {
+            metadata["nativeFontSupply"] = serde_json::json!({});
+        }
+        let report = &mut metadata["nativeFontSupply"];
+        let mut local = serde_json::json!(observed);
+        if metadata_only {
+            local["state"] = "notRendered".into();
+        } else if !render_complete {
+            local["state"] = "partial".into();
+        }
+        report["localFallbacks"] = local;
+        // Output metadata only: never feed observed choices back into the
+        // supply mappings that own layout and paint selection.
+        let mut generic: std::collections::BTreeSet<String> = report["genericFallbacks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        generic.extend(
+            observed
+                .records
+                .iter()
+                .map(|record| record.requested.clone()),
+        );
+        report["genericFallbacks"] = serde_json::json!(generic);
     }
     if let Some(environment) = core.resolved_font_environment() {
         metadata["fontEnvironment"] = serde_json::json!(environment);
@@ -278,8 +348,12 @@ fn png_font_environment_metadata(
 pub(crate) fn export_png(args: &[String]) -> i32 {
     use rhwp::document_core::queries::rendering::PngExportOptions;
 
-    let (filtered_args, font_environment) = match super::font_environment_args(args) {
+    let (mut filtered_args, font_environment) = match super::font_environment_args(args) {
         Ok(options) => options,
+        Err(code) => return code,
+    };
+    let print_job_context = match super::print_job_context_arg(&mut filtered_args) {
+        Ok(context) => context,
         Err(code) => return code,
     };
     let PngExportArgs {
@@ -293,6 +367,9 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
         dpi,
         render_profile,
         hangul2024_compat,
+        print_png_rgb555,
+        print_png_full_color,
+        print_bmp_full_color,
         json,
         metadata_only,
         render_tree_output,
@@ -300,6 +377,10 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
         Ok(options) => options,
         Err(code) => return code,
     };
+    if print_job_context.is_some() && render_profile != rhwp::paint::RenderProfile::Print {
+        eprintln!("오류: --print-job-context는 --profile print와 함께 사용합니다.");
+        return EXIT_USAGE;
+    }
 
     let data = match fs::read(file_path) {
         Ok(d) => d,
@@ -317,6 +398,13 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
     if hangul2024_compat {
         core.set_hangul2024_compat(true);
     }
+    if print_png_full_color {
+        core.set_print_png_full_color(true);
+    } else {
+        core.set_print_png_rgb555(print_png_rgb555);
+    }
+    core.set_print_bmp_full_color(print_bmp_full_color);
+    core.set_print_job_context(print_job_context);
     // 실제 공급 글꼴은 SVG/PDF와 같은 환경에서 측정·쪽수·paint에 사용한다.
     // Skia에만 font_paths를 넘기면 원본 HFT 호환 폭으로 조판한 뒤 TrueType
     // 글리프를 그려, 전각 작은따옴표의 잉크가 뒤 글자와 겹칠 수 있다.
@@ -356,7 +444,8 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
         )
     } else {
         rhwp::document_core::queries::png_export::NativePngExporter::system_defaults()
-    };
+    }
+    .with_font_fallback_reporting(json);
 
     if let Err(error) = exporter.prepare_document(&mut core) {
         eprintln!("오류: 실제 PUA 글꼴 공급 실패: {error}");
@@ -405,7 +494,9 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
                     }),
                     &core,
                     &data,
-                    &font_supply
+                    &font_supply,
+                    exporter.font_fallback_report().as_ref(),
+                    false,
                 ),
                 "export-png"
             )
@@ -434,9 +525,9 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
         match result {
             Ok(png_bytes) => {
                 let png_filename = if total_pages == 1 {
-                    format!("{}.png", file_stem)
+                    super::output_file_name(&file_stem, ".png")
                 } else {
-                    format!("{}_{:03}.png", file_stem, page_num + 1)
+                    super::output_file_name(&file_stem, &format!("_{:03}.png", page_num + 1))
                 };
                 let png_path = output_path.join(&png_filename);
                 if let Err(e) = fs::write(&png_path, &png_bytes) {
@@ -498,6 +589,9 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
                         "backend": "native-skia",
                         "comparisonProfile": profile,
                         "layoutGeneration": if hangul2024_compat { "2024" } else { "2022" },
+                        "printPngRgb555": print_png_rgb555,
+                        "printPngFullColor": print_png_full_color,
+                        "printBmpFullColor": print_bmp_full_color,
                         "outputDir": output_dir,
                         "pageCount": page_count,
                         "renderedCount": success,
@@ -505,7 +599,9 @@ pub(crate) fn export_png(args: &[String]) -> i32 {
                     }),
                     &core,
                     &data,
-                    &font_supply
+                    &font_supply,
+                    exporter.font_fallback_report().as_ref(),
+                    success == total_pages,
                 ),
                 "export-png"
             )

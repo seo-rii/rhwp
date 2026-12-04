@@ -10,6 +10,9 @@ mod clone_identity;
 // 덧말·글자 겹침 넣기와 고치기.
 mod compose_controls;
 pub use compose_controls::ComposeHost;
+// 한컴 조판 부호 지우기·찾아가기의 갈래별 자리.
+mod control_codes;
+pub use control_codes::ControlCode;
 // [#5769] 삭제의 참 역연산 — 조각 저장소. DeleteFragment 타입이 DocumentCore
 // 필드로 쓰이므로 pub(crate).
 pub(crate) mod delete_fragment;
@@ -24,11 +27,15 @@ mod formatting;
 mod formatting_runs;
 mod header_footer_ops;
 mod html_import;
+mod master_page_ops;
 mod numbering_char_shape;
+mod numbering_define;
 mod object_ops;
 pub(crate) mod paragraph_block;
 mod paragraph_format_path;
-pub use object_ops::{TableColumnWidths, TableCreationOptions};
+pub use object_ops::{
+    check_picture_props, check_shape_props, TableColumnWidths, TableCreationOptions,
+};
 pub(crate) mod picture_transform_journal;
 // [#3565] 대형 문서 결함을 이분법으로 좁히기 위한 쪽 범위 추출.
 pub mod page_extract;

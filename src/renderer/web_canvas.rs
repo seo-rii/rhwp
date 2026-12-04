@@ -9,11 +9,15 @@ use super::contextual_text;
 #[cfg(target_arch = "wasm32")]
 mod cubic_reduction;
 #[cfg(target_arch = "wasm32")]
+mod glyph_outline;
+#[cfg(target_arch = "wasm32")]
 mod image_coverage;
 #[cfg(target_arch = "wasm32")]
 mod image_reduction;
 #[cfg(target_arch = "wasm32")]
 mod metafile_print;
+#[cfg(target_arch = "wasm32")]
+mod outline_selection;
 mod print_image_sampling;
 #[cfg(target_arch = "wasm32")]
 mod print_jpeg;
@@ -110,7 +114,11 @@ use super::composer::{
 use super::layout::split_into_clusters;
 
 #[cfg(target_arch = "wasm32")]
-mod hft_outline;
+mod faux_bold_outline;
+#[cfg(target_arch = "wasm32")]
+mod implicit_symbol;
+#[cfg(target_arch = "wasm32")]
+mod legacy_font_outline;
 #[cfg(target_arch = "wasm32")]
 mod middle_dot;
 #[cfg(target_arch = "wasm32")]
@@ -421,6 +429,8 @@ pub struct WebCanvasRenderer {
     pub show_paragraph_marks: bool,
     /// 조판부호 표시 여부
     pub show_control_codes: bool,
+    /// 바탕쪽을 흐리게 그릴지(편집 화면)
+    pub dim_master_pages: bool,
     /// 줌 스케일 (1.0 = 100%)
     scale: f64,
     /// 다층 레이어 필터 (Task #516, 기본 All 은 기존 동작 보존)
@@ -447,7 +457,7 @@ pub struct WebCanvasRenderer {
     active_decoration_trim: usize,
     suppress_text_glyphs: bool,
     metric_descriptor_mismatch: std::cell::Cell<bool>,
-    hft_outline_fonts: Option<super::hft_outline::HftOutlineFonts>,
+    legacy_font_outlines: Option<super::legacy_font_outline::HftOutlineFonts>,
     hft_outline_enabled: bool,
     print_text_geometry: bool,
     high_quality_images: bool,
@@ -456,6 +466,9 @@ pub struct WebCanvasRenderer {
     print_area_sampling: bool,
     print_stroke_adjustment: bool,
     print_device_clip: bool,
+    strict_glyph_outline_replay: bool,
+    outline_replay: outline_selection::OutlineReplay,
+    outline_replay_failed: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -473,6 +486,7 @@ impl WebCanvasRenderer {
             height: canvas.height() as f64,
             show_paragraph_marks: false,
             show_control_codes: false,
+            dim_master_pages: false,
             scale: 1.0,
             layer_filter: LayerFilter::All,
             transparent_page_background: false,
@@ -484,7 +498,7 @@ impl WebCanvasRenderer {
             active_decoration_trim: 0,
             suppress_text_glyphs: false,
             metric_descriptor_mismatch: std::cell::Cell::new(false),
-            hft_outline_fonts: None,
+            legacy_font_outlines: None,
             hft_outline_enabled: false,
             print_text_geometry: false,
             high_quality_images: false,
@@ -493,16 +507,37 @@ impl WebCanvasRenderer {
             print_area_sampling: false,
             print_stroke_adjustment: false,
             print_device_clip: false,
+            strict_glyph_outline_replay: false,
+            outline_replay: outline_selection::OutlineReplay::default(),
+            outline_replay_failed: false,
         })
     }
 
-    pub(crate) fn set_hft_outline_fonts(&mut self, fonts: &super::hft_outline::HftOutlineFonts) {
-        self.hft_outline_fonts = Some(fonts.clone());
+    pub(crate) fn set_hft_outline_fonts(
+        &mut self,
+        fonts: &super::legacy_font_outline::HftOutlineFonts,
+    ) {
+        self.legacy_font_outlines = Some(fonts.clone());
     }
 
     /// 줌 스케일 설정 (1.0 = 100%, 2.0 = 200%)
     pub fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
+    }
+
+    /// Enables proven outline alternatives for an explicit development preview.
+    pub fn set_strict_glyph_outline_replay(&mut self, enabled: bool) {
+        self.strict_glyph_outline_replay = enabled;
+    }
+
+    pub fn get_text_variant_selection_diagnostics(
+        &self,
+    ) -> &[super::layer_renderer::TextVariantSelectionReport] {
+        &self.outline_replay.reports
+    }
+
+    pub fn text_variant_selection_diagnostics_dropped(&self) -> usize {
+        self.outline_replay.reports_dropped
     }
 
     /// 다층 레이어 필터 설정 (Task #516, Stage 5.2)
@@ -568,6 +603,12 @@ impl WebCanvasRenderer {
 
     /// 레이어 트리를 Canvas에 렌더링
     pub fn render_layer_tree(&mut self, tree: &PageLayerTree) {
+        self.outline_replay_failed = false;
+        self.outline_replay = if self.strict_glyph_outline_replay {
+            outline_selection::prepare_tree(tree, self.scale)
+        } else {
+            outline_selection::OutlineReplay::default()
+        };
         self.print_stroke_adjustment = tree.profile == crate::paint::RenderProfile::Print;
         self.print_device_clip = tree.uses_raster_clip_coverage();
         self.high_quality_images = matches!(
@@ -613,6 +654,7 @@ impl WebCanvasRenderer {
             self.partial_context_saved = false;
         }
         self.transparent_page_background = false;
+        self.outline_replay.release_prepared();
     }
 
     /// 개별 노드 렌더링
@@ -725,8 +767,9 @@ impl WebCanvasRenderer {
             }
         }
 
-        // 자식 노드 재귀 렌더링
-        for child in &node.children {
+        // 레이어·SVG·Native와 같은 단의 앵커 paint 순서를 소비한다.
+        // 문서 순서대로만 그리면 겹친 채우기의 경계가 OS별 AA에서 달라진다.
+        for child in super::paint_order::children(node) {
             self.render_node(child);
         }
 
@@ -954,7 +997,12 @@ impl WebCanvasRenderer {
                 self.ctx.set_font("10px sans-serif");
                 let _ = self.ctx.fill_text(label, bbox.x, bbox.y + 10.0);
             }
-            PaintOp::GlyphRun { .. } | PaintOp::GlyphOutline { .. } => {}
+            PaintOp::GlyphOutline { .. } => {
+                if let Some(prepared) = self.outline_replay.prepared(op) {
+                    self.outline_replay_failed |= prepared.draw(&self.ctx).is_err();
+                }
+            }
+            PaintOp::GlyphRun { .. } => {}
         }
     }
 
@@ -1255,6 +1303,11 @@ impl WebCanvasRenderer {
         style: &LineStyle,
         width: f64,
     ) {
+        if style.alpha != 0 {
+            self.ctx.save();
+            self.ctx
+                .set_global_alpha(self.ctx.global_alpha() * super::alpha_to_opacity(style.alpha));
+        }
         let color = color_to_css(style.color);
         let (lx1, ly1, lx2, ly2) = (x1, y1, x2, y2);
         let dx = x2 - x1;
@@ -1358,7 +1411,11 @@ impl WebCanvasRenderer {
             &super::arrow::line_heads((x1, y1, x2, y2), style),
             &color,
             width,
+            0,
         );
+        if style.alpha != 0 {
+            self.ctx.restore();
+        }
     }
 
     fn render_ellipse(
@@ -1443,7 +1500,9 @@ impl WebCanvasRenderer {
                 self.ctx.set_text_align("start");
             }
         }
-        if let Some(ref data) = img.data {
+        // 빈 payload는 원본 그림 칸만 보존하며 decode할 이미지 자원이 아니다.
+        // 비어 있지 않은 손상 데이터는 기존 decode/오류 경로를 그대로 거친다.
+        if let Some(data) = img.data.as_ref().filter(|data| !data.is_empty()) {
             let preserve_color_watermark = img.is_real_picture_watermark_tone_preset();
             let is_watermark_image = crate::renderer::image_resolver::is_watermark_image(img);
             let mut baked_watermark = false;
@@ -1548,6 +1607,7 @@ impl WebCanvasRenderer {
                 &super::arrow::connector_heads(path),
                 &color_to_css(style.color),
                 style.width,
+                style.alpha,
             );
         }
         if restore_transform {
@@ -1575,10 +1635,14 @@ impl WebCanvasRenderer {
     }
 
     fn render_footnote_marker(&mut self, bbox: &BoundingBox, marker: &FootnoteMarkerNode) {
-        let sup_size = FootnoteMarkerNode::font_size(marker.base_font_size);
-        let font = format!("{:.1}px {}", sup_size, marker.font_family);
+        if let Some(run) = marker.source_run.as_deref() {
+            self.render_text_run(bbox, run);
+            return;
+        }
+        let style = marker.paint_style();
+        let font = format!("{:.1}px {}", style.font_size, style.font_family);
         self.ctx.set_font(&font);
-        self.ctx.set_fill_style_str(&color_to_css(marker.color));
+        self.ctx.set_fill_style_str(&color_to_css(style.color));
         let y = bbox.y + marker.baseline;
         let _ = self.ctx.fill_text(&marker.text, bbox.x, y);
     }
@@ -1707,14 +1771,21 @@ impl WebCanvasRenderer {
                 } else {
                     None
                 };
-                if let Some([a, b, c, d, e, f]) = transform {
+                // 한컴 12.30 편집 화면의 바탕쪽 글은 검정이 회색 148로 보인다(불투명도 0.42).
+                let dim = self.dim_master_pages && matches!(group_kind, GroupKind::MasterPage);
+                if transform.is_some() || dim {
                     self.ctx.save();
+                }
+                if let Some([a, b, c, d, e, f]) = transform {
                     let _ = self.ctx.transform(a, b, c, d, e, f);
+                }
+                if dim {
+                    self.ctx.set_global_alpha(self.ctx.global_alpha() * 0.42);
                 }
                 for child in children {
                     self.render_layer_node(child, active_layer);
                 }
-                if transform.is_some() {
+                if transform.is_some() || dim {
                     self.ctx.restore();
                 }
             }
@@ -1759,6 +1830,9 @@ impl WebCanvasRenderer {
             }
             LayerNodeKind::Leaf { ops } => {
                 for op in ops {
+                    if self.outline_replay.suppresses_fallback(op) {
+                        continue;
+                    }
                     // Task #1197: 다층 레이어 필터 — RenderNode.layer 또는 이미지 wrap 기반
                     // replay plane 에 따라 skip.
                     if !self.should_render_op(op, active_layer) {
@@ -1958,8 +2032,9 @@ impl WebCanvasRenderer {
         tile_ctx.set_stroke_style_str(&fg);
         tile_ctx.set_line_width(1.0);
 
-        match info.pattern_type {
-            1 => {
+        use crate::model::style::HatchStyle;
+        match HatchStyle::from_pattern_type(info.pattern_type) {
+            Some(HatchStyle::Horizontal) => {
                 // 가로줄 (- - - -)
                 tile_ctx.begin_path();
                 tile_ctx.move_to(0.0, 0.0);
@@ -1968,7 +2043,7 @@ impl WebCanvasRenderer {
                 tile_ctx.line_to(s, s);
                 tile_ctx.stroke();
             }
-            2 => {
+            Some(HatchStyle::Vertical) => {
                 // 세로줄 (|||||)
                 tile_ctx.begin_path();
                 tile_ctx.move_to(0.0, 0.0);
@@ -1977,21 +2052,21 @@ impl WebCanvasRenderer {
                 tile_ctx.line_to(s, s);
                 tile_ctx.stroke();
             }
-            3 => {
+            Some(HatchStyle::Rising) => {
                 // 대각선 (/////)
                 tile_ctx.begin_path();
                 tile_ctx.move_to(s, 0.0);
                 tile_ctx.line_to(0.0, s);
                 tile_ctx.stroke();
             }
-            4 => {
+            Some(HatchStyle::Falling) => {
                 // 역대각선 (\\\\\)
                 tile_ctx.begin_path();
                 tile_ctx.move_to(0.0, 0.0);
                 tile_ctx.line_to(s, s);
                 tile_ctx.stroke();
             }
-            5 => {
+            Some(HatchStyle::Cross) => {
                 // 십자 (+++++)
                 tile_ctx.begin_path();
                 tile_ctx.move_to(0.0, 0.0);
@@ -2006,7 +2081,7 @@ impl WebCanvasRenderer {
                 tile_ctx.line_to(s, s);
                 tile_ctx.stroke();
             }
-            6 => {
+            Some(HatchStyle::DiagonalCross) => {
                 // 격자 (xxxxx)
                 tile_ctx.begin_path();
                 tile_ctx.move_to(0.0, 0.0);
@@ -2017,8 +2092,8 @@ impl WebCanvasRenderer {
                 tile_ctx.line_to(0.0, s);
                 tile_ctx.stroke();
             }
-            _ => {
-                // 알 수 없는 패턴: 배경색만 (이미 채움)
+            None => {
+                // 무늬 없음: 배경색만 (이미 채움)
             }
         }
 
@@ -2226,6 +2301,17 @@ impl WebCanvasRenderer {
         true
     }
 
+    /// 면과 획이 달라도 상위 레이어의 불투명도는 양쪽에 곱한다.
+    fn begin_shape_fill(&self, style: &ShapeStyle) -> Option<f64> {
+        if style.opacity == 1.0 && style.stroke_alpha == 0 {
+            return None;
+        }
+        let parent = self.ctx.global_alpha();
+        self.ctx.save();
+        self.ctx.set_global_alpha(parent * style.opacity);
+        Some(parent)
+    }
+
     /// 그라데이션을 포함한 사각형 그리기
     fn draw_rect_with_gradient(
         &mut self,
@@ -2237,11 +2323,7 @@ impl WebCanvasRenderer {
         style: &ShapeStyle,
         gradient: Option<&GradientFillInfo>,
     ) {
-        let need_opacity = style.opacity < 1.0;
-        if need_opacity {
-            self.ctx.save();
-            self.ctx.set_global_alpha(style.opacity);
-        }
+        let parent_alpha = self.begin_shape_fill(style);
         // 그림자는 fill에만 적용 (stroke 전에 해제)
         self.apply_shadow(style);
 
@@ -2282,6 +2364,10 @@ impl WebCanvasRenderer {
             }
             self.clear_shadow(style); // stroke 전에 그림자 해제
             if let Some(stroke) = style.stroke_color {
+                if let Some(parent) = parent_alpha {
+                    self.ctx
+                        .set_global_alpha(parent * super::alpha_to_opacity(style.stroke_alpha));
+                }
                 self.ctx.set_stroke_style_str(&color_to_css(stroke));
                 self.ctx
                     .set_line_width(style.stroke_dash.canvas_width(style.stroke_width));
@@ -2310,6 +2396,10 @@ impl WebCanvasRenderer {
             }
             self.clear_shadow(style); // stroke 전에 그림자 해제
             if let Some(stroke) = style.stroke_color {
+                if let Some(parent) = parent_alpha {
+                    self.ctx
+                        .set_global_alpha(parent * super::alpha_to_opacity(style.stroke_alpha));
+                }
                 self.ctx.set_stroke_style_str(&color_to_css(stroke));
                 self.ctx
                     .set_line_width(style.stroke_dash.canvas_width(style.stroke_width));
@@ -2321,7 +2411,7 @@ impl WebCanvasRenderer {
             }
         }
 
-        if need_opacity {
+        if parent_alpha.is_some() {
             self.ctx.restore();
         }
     }
@@ -2336,6 +2426,11 @@ impl WebCanvasRenderer {
         style: &ShapeStyle,
         gradient: Option<&GradientFillInfo>,
     ) {
+        if let Some(commands) = super::ellipse::patterned_outline(cx, cy, rx, ry, style) {
+            self.draw_path_with_gradient(&commands, style, gradient);
+            return;
+        }
+        let parent_alpha = self.begin_shape_fill(style);
         self.apply_shadow(style);
         self.ctx.begin_path();
         let _ = self
@@ -2364,6 +2459,10 @@ impl WebCanvasRenderer {
         }
 
         if let Some(stroke) = style.stroke_color {
+            if let Some(parent) = parent_alpha {
+                self.ctx
+                    .set_global_alpha(parent * super::alpha_to_opacity(style.stroke_alpha));
+            }
             self.ctx.set_stroke_style_str(&color_to_css(stroke));
             self.ctx
                 .set_line_width(style.stroke_dash.canvas_width(style.stroke_width));
@@ -2374,6 +2473,9 @@ impl WebCanvasRenderer {
             self.ctx.set_line_cap("butt");
         }
         self.clear_shadow(style);
+        if parent_alpha.is_some() {
+            self.ctx.restore();
+        }
     }
 
     /// 그라데이션을 포함한 패스 그리기
@@ -2383,22 +2485,23 @@ impl WebCanvasRenderer {
         style: &ShapeStyle,
         gradient: Option<&GradientFillInfo>,
     ) {
+        let parent_alpha = self.begin_shape_fill(style);
         self.apply_shadow(style);
         self.ctx.begin_path();
         let mut min_x = f64::MAX;
         let mut min_y = f64::MAX;
         let mut max_x = f64::MIN;
         let mut max_y = f64::MIN;
-        // ArcTo 변환을 위해 현재 경로 위치 추적
-        let mut cur_x = 0.0_f64;
-        let mut cur_y = 0.0_f64;
+        let mut current = (0.0, 0.0);
+        // 빈 Canvas 경로는 첫 lineTo의 끝점 또는 첫 Bézier의 제어점에서 시작한다.
+        let mut subpath_start = None;
 
         for cmd in commands {
             match cmd {
                 PathCommand::MoveTo(x, y) => {
                     self.ctx.move_to(*x, *y);
-                    cur_x = *x;
-                    cur_y = *y;
+                    current = (*x, *y);
+                    subpath_start = Some(current);
                     min_x = min_x.min(*x);
                     min_y = min_y.min(*y);
                     max_x = max_x.max(*x);
@@ -2406,8 +2509,8 @@ impl WebCanvasRenderer {
                 }
                 PathCommand::LineTo(x, y) => {
                     self.ctx.line_to(*x, *y);
-                    cur_x = *x;
-                    cur_y = *y;
+                    current = (*x, *y);
+                    subpath_start.get_or_insert(current);
                     min_x = min_x.min(*x);
                     min_y = min_y.min(*y);
                     max_x = max_x.max(*x);
@@ -2415,8 +2518,8 @@ impl WebCanvasRenderer {
                 }
                 PathCommand::CurveTo(cp1x, cp1y, cp2x, cp2y, x, y) => {
                     self.ctx.bezier_curve_to(*cp1x, *cp1y, *cp2x, *cp2y, *x, *y);
-                    cur_x = *x;
-                    cur_y = *y;
+                    current = (*x, *y);
+                    subpath_start.get_or_insert((*cp1x, *cp1y));
                     min_x = min_x.min(*x);
                     min_y = min_y.min(*y);
                     max_x = max_x.max(*x);
@@ -2425,26 +2528,27 @@ impl WebCanvasRenderer {
                 PathCommand::ArcTo(rx, ry, x_rot, large_arc, sweep, x, y) => {
                     // SVG arc → cubic bezier 변환
                     let beziers = super::svg_arc_to_beziers(
-                        cur_x, cur_y, *rx, *ry, *x_rot, *large_arc, *sweep, *x, *y,
+                        current.0, current.1, *rx, *ry, *x_rot, *large_arc, *sweep, *x, *y,
                     );
                     for bcmd in &beziers {
                         if let PathCommand::CurveTo(cp1x, cp1y, cp2x, cp2y, ex, ey) = bcmd {
                             self.ctx
                                 .bezier_curve_to(*cp1x, *cp1y, *cp2x, *cp2y, *ex, *ey);
+                            subpath_start.get_or_insert((*cp1x, *cp1y));
                             min_x = min_x.min(*ex);
                             min_y = min_y.min(*ey);
                             max_x = max_x.max(*ex);
                             max_y = max_y.max(*ey);
                         } else if let PathCommand::LineTo(lx, ly) = bcmd {
                             self.ctx.line_to(*lx, *ly);
+                            subpath_start.get_or_insert((*lx, *ly));
                             min_x = min_x.min(*lx);
                             min_y = min_y.min(*ly);
                             max_x = max_x.max(*lx);
                             max_y = max_y.max(*ly);
                         }
                     }
-                    cur_x = *x;
-                    cur_y = *y;
+                    current = (*x, *y);
                     min_x = min_x.min(*x);
                     min_y = min_y.min(*y);
                     max_x = max_x.max(*x);
@@ -2452,6 +2556,9 @@ impl WebCanvasRenderer {
                 }
                 PathCommand::ClosePath => {
                     self.ctx.close_path();
+                    if let Some(start) = subpath_start {
+                        current = start;
+                    }
                 }
             }
         }
@@ -2488,6 +2595,10 @@ impl WebCanvasRenderer {
         }
 
         if let Some(stroke) = style.stroke_color {
+            if let Some(parent) = parent_alpha {
+                self.ctx
+                    .set_global_alpha(parent * super::alpha_to_opacity(style.stroke_alpha));
+            }
             self.ctx.set_stroke_style_str(&color_to_css(stroke));
             self.ctx
                 .set_line_width(style.stroke_dash.canvas_width(style.stroke_width));
@@ -2504,6 +2615,9 @@ impl WebCanvasRenderer {
             self.ctx.set_shadow_offset_x(0.0);
             self.ctx.set_shadow_offset_y(0.0);
             self.ctx.set_shadow_blur(0.0);
+        }
+        if parent_alpha.is_some() {
+            self.ctx.restore();
         }
     }
 
@@ -2616,6 +2730,11 @@ impl LayerRenderer for WebCanvasRenderer {
             HwpError::RenderError(format!("invalid PageLayerTree text contract: {error}"))
         })?;
         self.render_layer_tree(tree);
+        if self.outline_replay_failed {
+            return Err(HwpError::RenderError(
+                "Canvas2D outline replay failed".into(),
+            ));
+        }
         if self.metric_descriptor_mismatch.get() {
             return Err(HwpError::RenderError(
                 "Canvas metric descriptor changed; prepare font metrics again".into(),
@@ -2707,6 +2826,7 @@ impl Renderer for WebCanvasRenderer {
         let old_hangul_font = font_setup.old_hangul_descriptor();
         self.ctx.set_font(font);
 
+        let symbol_sources = super::implicit_symbol::sources(&metric_source, text, style);
         // 클러스터 분할
         let clusters = contextual_text::coalesce(split_into_clusters(text));
 
@@ -2757,6 +2877,7 @@ impl Renderer for WebCanvasRenderer {
             if has_effect {
                 self.draw_text_with_effects(
                     &clusters,
+                    symbol_sources.as_deref(),
                     &char_positions,
                     visual_positions.as_ref(),
                     x,
@@ -2797,6 +2918,17 @@ impl Renderer for WebCanvasRenderer {
                     let cluster_str = painted.as_ref();
                     // 공백의 저장 전진폭·장식은 유지하되 글꼴의 잘못된 NBSP 윤곽선은 그리지 않는다.
                     if super::text_glyph_visibility::is_nonprinting_cluster(cluster_str) {
+                        continue;
+                    }
+                    if implicit_symbol::paint(
+                        &self.ctx,
+                        symbol_sources.as_deref(),
+                        *char_idx,
+                        style,
+                        x + cluster_x(*char_idx, cluster_str),
+                        y,
+                        false,
+                    ) {
                         continue;
                     }
                     if let Some((cx, cy, rx, ry)) =
@@ -2922,6 +3054,7 @@ impl Renderer for WebCanvasRenderer {
                                 y,
                                 style,
                                 font_size,
+                                self.print_stroke_adjustment,
                             );
                         } else {
                             let _ = self.ctx.fill_text(cluster_str, char_x, y);
@@ -2958,18 +3091,25 @@ impl Renderer for WebCanvasRenderer {
                             .measure_text(cluster_str)
                             .map_or(0.0, |metrics| metrics.width());
                         let scale = super::halfwidth_punct_paint_scale(advance, glyph_width);
+                        let stroke_space = self.ctx.get_transform().ok();
                         self.ctx.save();
                         self.ctx.translate(char_x, y).unwrap_or(());
                         self.ctx.scale(scale, 1.0).unwrap_or(());
                         self.apply_synthetic_italic(synthetic_italic);
-                        Self::fill_positioned_text(
-                            &self.ctx,
-                            cluster_str,
-                            0.0,
-                            0.0,
-                            style,
-                            font_size,
-                        );
+                        let painted = stroke_space.as_ref().is_some_and(|space| {
+                            self.draw_faux_bold_outline(cluster_str, style, font_size, space)
+                        });
+                        if !painted {
+                            Self::fill_positioned_text(
+                                &self.ctx,
+                                cluster_str,
+                                0.0,
+                                0.0,
+                                style,
+                                font_size,
+                                self.print_stroke_adjustment,
+                            );
+                        }
                         self.ctx.restore();
                     } else {
                         let cluster_advance = {
@@ -2989,18 +3129,31 @@ impl Renderer for WebCanvasRenderer {
                         // 문맥 shaping의 내부 전진·결합은 브라우저가 결정한다.
                         // 저장 원점은 유지하며 낱글자 폭의 합으로 다시 압축하지 않는다.
                         let contextual = contextual_text::is_contextual(cluster_str);
+                        let mut missing_font = None;
                         let fit = if measured_descriptor.is_some() || contextual {
                             None
                         } else if cluster_advance > 0.0 {
                             self.ctx.measure_text(glyph_text).ok().and_then(|metrics| {
                                 let ink_width = metrics.actual_bounding_box_left()
                                     + metrics.actual_bounding_box_right();
+                                if ink_width == 0.0
+                                    && super::text_glyph_visibility::visible_missing_sign(ch)
+                                    && glyph_text.len() == ch.len_utf8()
+                                {
+                                    missing_font = self.visible_fallback_font(glyph_text, style);
+                                    if missing_font.is_some() {
+                                        return None;
+                                    }
+                                }
                                 super::canvas_cluster_fit(
                                     style,
                                     cluster_str,
                                     cluster_advance,
                                     metrics.width() * ratio,
-                                    Some(ink_width * ratio),
+                                    Some((
+                                        -metrics.actual_bounding_box_left() * ratio,
+                                        ink_width * ratio,
+                                    )),
                                     pin_ascii_advance,
                                 )
                             })
@@ -3009,13 +3162,29 @@ impl Renderer for WebCanvasRenderer {
                         };
                         let (fit_scale, fit_dx) = fit.unwrap_or((1.0, 0.0));
 
+                        // 합성 굵기의 stroke는 장평·맞춤·기울임 전 공간의 등방 선 굵기다.
+                        let stroke_space = self.ctx.get_transform().ok();
                         self.ctx.save();
                         self.ctx.translate(char_x + fit_dx, y).unwrap_or(());
                         self.ctx.scale(ratio * fit_scale, 1.0).unwrap_or(());
                         self.apply_synthetic_italic(synthetic_italic);
-                        if !self.draw_hft_outline(glyph_text, style, font_size) {
+                        if let Some(descriptor) = &missing_font {
+                            self.ctx.set_font(descriptor);
+                        }
+                        let painted = missing_font.is_none()
+                            && (self.draw_hft_outline(glyph_text, style, font_size)
+                                || stroke_space.as_ref().is_some_and(|space| {
+                                    self.draw_faux_bold_outline(glyph_text, style, font_size, space)
+                                }));
+                        if !painted {
                             Self::fill_positioned_text(
-                                &self.ctx, glyph_text, 0.0, 0.0, style, font_size,
+                                &self.ctx,
+                                glyph_text,
+                                0.0,
+                                0.0,
+                                style,
+                                font_size,
+                                self.print_stroke_adjustment,
                             );
                         }
                         self.ctx.restore();
@@ -3052,10 +3221,29 @@ impl Renderer for WebCanvasRenderer {
                 // [#5730] 아래 밑줄은 기준선 + 0.17em (한글 2022 프로브 실측, 고정
                 // 2.0px 은 큰 글꼴에서 디센더 관통). 선 모양 내부 기하는 캔버스 경로
                 // 현행 유지 — 오프셋만 SVG/Skia 와 같은 계약을 쓴다.
+                // 이중·삼중선(shape 7~10)은 SVG/Skia 와 같은 em 비례 표(`underline_multi_lines`)를
+                // 소비한다. 고정 px 기하는 큰 글꼴에서 굵은 선을 가늘게 그렸다([#9698] 2016 본예산
+                // 교육자료 1쪽 제목: 가는+굵은 이중선의 굵은 선 2.53px 를 1.2px 로 그림).
+                let multi =
+                    crate::renderer::text_decoration::underline_multi_lines(style.underline_shape)
+                        .filter(|_| style.underline != UnderlineType::Top);
                 if let Some(top) =
                     crate::renderer::text_decoration::underline_geometry(style, font_size)
                 {
                     self.draw_top_underline_canvas(x, y, x + text_width, &ul_color, &top, left);
+                } else if let Some(lines) = multi {
+                    for (dy_em, width_em) in lines {
+                        let ly = y + font_size * dy_em;
+                        self.draw_single_canvas_line(
+                            x,
+                            ly,
+                            x + text_width,
+                            ly,
+                            &ul_color,
+                            (font_size * width_em).max(0.3),
+                            &[],
+                        );
+                    }
                 } else {
                     let ul_y = match style.underline {
                         UnderlineType::Top => y - font_size + 1.0,
@@ -3079,11 +3267,7 @@ impl Renderer for WebCanvasRenderer {
             if style.strikethrough {
                 let text_width = decoration_width;
                 let strike_y = y - font_size * 0.3;
-                let st_color = if style.strike_color != 0 {
-                    color_to_css(style.strike_color)
-                } else {
-                    color_to_css(style.color)
-                };
+                let st_color = color_to_css(style.strike_color);
                 self.draw_line_shape_canvas(
                     x,
                     strike_y,
@@ -3259,6 +3443,12 @@ impl Renderer for WebCanvasRenderer {
             return;
         }
         let _sampling = self.image_sampling_scope(data, None, w, h);
+        if self.high_quality_images
+            && self.ctx.image_smoothing_enabled()
+            && image_reduction::draw_metafile_surface(&self.ctx, data, (x, y, w, h))
+        {
+            return;
+        }
         // 독립 Print의 장치 프레임이 표본을 소유하면 그 프레임을 먼저 재생한다.
         // 일반 비트맵 준비가 JPEG를 PNG로 바꾸면 프레임 선언까지 사라진다.
         // Native Skia와 같은 순서이며, 재생할 수 없는 변환은 기존 경로로 간다.
@@ -3335,6 +3525,11 @@ impl Renderer for WebCanvasRenderer {
                 w,
                 h,
             );
+            let _coverage = image_coverage::DestinationCoverage::for_print(
+                &self.ctx,
+                (x, y, w, h),
+                self.render_profile,
+            );
             let _ = self
                 .ctx
                 .draw_image_with_html_canvas_element_and_dw_and_dh(&canvas, x, y, w, h);
@@ -3359,6 +3554,11 @@ impl Renderer for WebCanvasRenderer {
                     f64::from(img.natural_height()),
                     w,
                     h,
+                );
+                let _coverage = image_coverage::DestinationCoverage::for_print(
+                    &self.ctx,
+                    (x, y, w, h),
+                    self.render_profile,
                 );
                 let _ = self
                     .ctx
@@ -3402,8 +3602,11 @@ impl Renderer for WebCanvasRenderer {
                 (std::borrow::Cow::Borrowed(data), mime_type)
             };
 
+        // 브라우저는 JPEG EXIF 방향을 적용해 돌려 그린다. 한/글처럼 바이트 그대로 그리게 방향을 1로 둔다.
+        let upright = crate::renderer::image_resolver::upright_jpeg(&render_data);
+        let render_data = upright.as_deref().unwrap_or(&render_data);
         // Base64 인코딩 및 data URL 생성
-        let base64_data = base64::engine::general_purpose::STANDARD.encode(&*render_data);
+        let base64_data = base64::engine::general_purpose::STANDARD.encode(render_data);
         let data_url = format!("data:{};base64,{}", render_mime, base64_data);
 
         if let Ok(img) = HtmlImageElement::new() {
@@ -3427,6 +3630,11 @@ impl Renderer for WebCanvasRenderer {
                     f64::from(img.natural_height()),
                     w,
                     h,
+                );
+                let _coverage = image_coverage::DestinationCoverage::for_print(
+                    &self.ctx,
+                    (x, y, w, h),
+                    self.render_profile,
                 );
                 let _ = self
                     .ctx
@@ -3556,6 +3764,11 @@ impl WebCanvasRenderer {
             {
                 return;
             }
+            let _coverage = image_coverage::DestinationCoverage::for_print(
+                &self.ctx,
+                (dx, dy, dw, dh),
+                self.render_profile,
+            );
             let _ = self
                 .ctx
                 .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
@@ -3575,6 +3788,11 @@ impl WebCanvasRenderer {
 
         if let Some(img) = cached {
             if img.complete() && img.natural_width() > 0 {
+                let _coverage = image_coverage::DestinationCoverage::for_print(
+                    &self.ctx,
+                    (dx, dy, dw, dh),
+                    self.render_profile,
+                );
                 let _ = self
                     .ctx
                     .draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
@@ -3588,6 +3806,45 @@ impl WebCanvasRenderer {
         self.draw_image(data, dx, dy, dw, dh);
     }
 
+    // When no installed face covers a sign, Canvas may use the primary face's
+    // empty .notdef even if a declared fallback has a visible missing glyph.
+    fn visible_fallback_font(&self, text: &str, style: &TextStyle) -> Option<String> {
+        // A mapped glyph may intentionally be empty. A verified owner keeps it.
+        if self.legacy_font_outlines.as_ref().is_some_and(|fonts| {
+            fonts
+                .pua_coverage
+                .text_faces
+                .select(
+                    &super::canvas_text_font::family_chain(style),
+                    text,
+                    style.is_visually_bold(),
+                    style.italic,
+                )
+                .is_some_and(|face| face.predecessors_known)
+        }) {
+            return None;
+        }
+        let ctx = &self.ctx;
+        let active = ctx.font();
+        let (prefix, _) = active.split_once("px ")?;
+        let families = super::internal_font_family_members(&style.font_family);
+        ctx.save();
+        let result = families
+            .into_iter()
+            .skip(1)
+            .map(super::css_single_quoted_font_family)
+            .chain(std::iter::once(String::from("sans-serif")))
+            .find_map(|family| {
+                let descriptor = format!("{prefix}px {family}");
+                ctx.set_font(&descriptor);
+                let metrics = ctx.measure_text(text).ok()?;
+                (metrics.actual_bounding_box_left() + metrics.actual_bounding_box_right() > 0.0)
+                    .then_some(descriptor)
+            });
+        ctx.restore();
+        result
+    }
+
     fn fill_positioned_text(
         ctx: &web_sys::CanvasRenderingContext2d,
         text: &str,
@@ -3595,6 +3852,7 @@ impl WebCanvasRenderer {
         y: f64,
         style: &TextStyle,
         font_size: f64,
+        print_stroke_adjustment: bool,
     ) {
         if let Some(explicit) = style.text_paint {
             ctx.save();
@@ -3626,6 +3884,9 @@ impl WebCanvasRenderer {
         }
         let _ = ctx.fill_text(text, x, y);
         if let Some(width) = super::faux_bold_stroke_width(style, font_size) {
+            let width = ctx.get_transform().ok().map_or(width, |space| {
+                faux_bold_outline::width_for_profile(width, &space, print_stroke_adjustment)
+            });
             ctx.save();
             ctx.set_stroke_style_str(&color_to_css(style.color));
             ctx.set_line_width(width);
@@ -3638,6 +3899,7 @@ impl WebCanvasRenderer {
     fn draw_text_with_effects(
         &self,
         clusters: &[(usize, String)],
+        symbol_sources: Option<&[char]>,
         char_positions: &[f64],
         visual_positions: Option<&super::text_direction::VisualTextPositions<'_>>,
         x: f64,
@@ -3667,7 +3929,14 @@ impl WebCanvasRenderer {
                 ctx.set_line_width(if stroke {
                     line_width
                 } else {
-                    faux_width.unwrap_or(0.0)
+                    let width = faux_width.unwrap_or(0.0);
+                    ctx.get_transform().ok().map_or(width, |space| {
+                        faux_bold_outline::width_for_profile(
+                            width,
+                            &space,
+                            self.print_stroke_adjustment,
+                        )
+                    })
                 });
             }
             for (char_idx, cluster_str) in clusters {
@@ -3714,6 +3983,18 @@ impl WebCanvasRenderer {
                     + dx;
                 let char_y = y + dy;
 
+                if implicit_symbol::paint(
+                    ctx,
+                    symbol_sources,
+                    *char_idx,
+                    style,
+                    char_x,
+                    char_y,
+                    stroke,
+                ) {
+                    continue;
+                }
+
                 if cs == "․"
                     && middle_dot::paint_onepoint(ctx, style, font_size, char_x, char_y, stroke)
                 {
@@ -3732,22 +4013,28 @@ impl WebCanvasRenderer {
                     continue;
                 }
 
+                // 외곽선 pass가 아닌 합성 굵기는 본문과 같은 윤곽 fill+stroke로 그린다(#8430).
+                let stroke_space = (!stroke && faux_width.is_some())
+                    .then(|| ctx.get_transform().ok())
+                    .flatten();
+                ctx.save();
+                ctx.translate(char_x, char_y).unwrap_or(());
                 if has_ratio || synthetic_italic {
-                    ctx.save();
-                    ctx.translate(char_x, char_y).unwrap_or(());
                     ctx.scale(ratio, 1.0).unwrap_or(());
                     self.apply_synthetic_italic(synthetic_italic);
+                }
+                let outlined = stroke_space.as_ref().is_some_and(|space| {
+                    self.draw_faux_bold_outline_with_color(
+                        glyph_text, style, font_size, space, fill_color,
+                    )
+                });
+                if !outlined {
                     let _ = ctx.fill_text(glyph_text, 0.0, 0.0);
                     if paint_stroke {
                         let _ = ctx.stroke_text(glyph_text, 0.0, 0.0);
                     }
-                    ctx.restore();
-                } else {
-                    let _ = ctx.fill_text(glyph_text, char_x, char_y);
-                    if paint_stroke {
-                        let _ = ctx.stroke_text(glyph_text, char_x, char_y);
-                    }
                 }
+                ctx.restore();
             }
         };
 
@@ -4357,7 +4644,7 @@ impl WebCanvasRenderer {
                 })
         };
         let original_size_hu = if is_wmf {
-            super::metafile_geometry::wmf_crop_reference(original_size_hu)
+            super::metafile_geometry::wmf_crop_reference(original_size_hu, Some(data), crop)
         } else {
             original_size_hu
         };
@@ -4442,37 +4729,13 @@ impl WebCanvasRenderer {
                     }
                 };
 
-                let (ix, iy) = match mode {
-                    ImageFillMode::LeftTop => (bbox.x, bbox.y),
-                    ImageFillMode::CenterTop => (bbox.x + (bbox.width - img_width) / 2.0, bbox.y),
-                    ImageFillMode::RightTop => (bbox.x + bbox.width - img_width, bbox.y),
-                    ImageFillMode::LeftCenter => {
-                        (bbox.x, bbox.y + (bbox.height - img_height) / 2.0)
-                    }
-                    ImageFillMode::Center => (
-                        bbox.x + (bbox.width - img_width) / 2.0,
-                        bbox.y + (bbox.height - img_height) / 2.0,
-                    ),
-                    ImageFillMode::RightCenter => (
-                        bbox.x + bbox.width - img_width,
-                        bbox.y + (bbox.height - img_height) / 2.0,
-                    ),
-                    ImageFillMode::LeftBottom => (bbox.x, bbox.y + bbox.height - img_height),
-                    ImageFillMode::CenterBottom => (
-                        bbox.x + (bbox.width - img_width) / 2.0,
-                        bbox.y + bbox.height - img_height,
-                    ),
-                    ImageFillMode::RightBottom => (
-                        bbox.x + bbox.width - img_width,
-                        bbox.y + bbox.height - img_height,
-                    ),
-                    ImageFillMode::TileAll
-                    | ImageFillMode::TileHorzTop
-                    | ImageFillMode::TileHorzBottom
-                    | ImageFillMode::TileVertLeft
-                    | ImageFillMode::TileVertRight => (bbox.x, bbox.y),
-                    _ => (bbox.x, bbox.y),
-                };
+                // 정렬 배치 사각형: 넘치는 축은 영역 크기로 줄인다(모든 출력 경로 공용).
+                let (ix, iy, placed_width, placed_height) =
+                    super::image_geometry::aligned_image_fill_rect(
+                        mode,
+                        (bbox.x, bbox.y, bbox.width, bbox.height),
+                        (img_width, img_height),
+                    );
 
                 // Canvas에서 클리핑 적용
                 self.ctx.save();
@@ -4518,8 +4781,8 @@ impl WebCanvasRenderer {
                         }
                     }
                     _ => {
-                        // 배치 모드: 원본 크기로 지정 위치에 배치
-                        self.draw_image(data, ix, iy, img_width, img_height);
+                        // 배치 모드: 공용 배치 사각형에 그린다.
+                        self.draw_image(data, ix, iy, placed_width, placed_height);
                     }
                 }
 
@@ -4536,8 +4799,12 @@ fn draw_arrow_heads(
     heads: &[super::arrow::ArrowHead],
     color: &str,
     stroke_width: f64,
+    alpha: u8,
 ) {
     ctx.save();
+    if alpha != 0 {
+        ctx.set_global_alpha(ctx.global_alpha() * super::alpha_to_opacity(alpha));
+    }
     let _ = ctx.set_line_dash(&js_sys::Array::new());
     for head in heads {
         ctx.begin_path();

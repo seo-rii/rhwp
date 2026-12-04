@@ -41,9 +41,9 @@ use crate::model::HwpUnit16;
 use crate::parser::tags;
 
 use super::utils::{
-    attr_str, local_name, parse_bool, parse_color, parse_gradient_type, parse_hatch_style,
-    parse_i16, parse_i32, parse_i32_wrapping, parse_i8, parse_u16, parse_u32, parse_u8,
-    skip_element,
+    attr_str, local_name, parse_alpha_byte, parse_bool, parse_color, parse_fill_alpha_byte,
+    parse_gradient_type, parse_hatch_style, parse_i16, parse_i32, parse_i32_wrapping, parse_i8,
+    parse_u16, parse_u32, parse_u8, skip_element,
 };
 use super::HwpxError;
 
@@ -362,8 +362,8 @@ fn parse_master_page_start(e: &quick_xml::events::BytesStart, master_page: &mut 
                 master_page.overlap = duplicate;
             }
             b"pageNumber" => master_page.hwpx_page_number = Some(parse_u16(&attr)),
-            // 표지(첫 쪽) 전용 바탕쪽. serializer 는 방출하나 종전엔 미독 →
-            // pageFront="1" 바탕쪽이 왕복 시 "0" 으로 적용 범위가 바뀌었다.
+            // 인쇄할 때 바탕쪽 맨 위로 보내기(한컴 12.30 저장본). serializer 는 방출하나 종전엔 미독 →
+            // pageFront="1" 바탕쪽이 왕복 시 "0" 으로 바뀌었다.
             b"pageFront" => master_page.page_front = attr_str(&attr) != "0",
             _ => {}
         }
@@ -417,12 +417,12 @@ fn build_hwpx_master_page_list_header(master_page: &MasterPage) -> Vec<u8> {
     bytes.extend_from_slice(&master_page.text_height.to_le_bytes());
     bytes.push(master_page.text_ref);
     bytes.push(master_page.num_ref);
-    let kind = master_page
-        .optional_page_number
-        .and_then(|number| number.checked_add(3))
-        .unwrap_or(master_page.ext_flags);
+    // 한컴 12.30 HWP 저장본과 같은 종류 값과 속성(겹치게 하기·맨 위로 보내기)을 둔다.
+    let (kind, attr) = crate::serializer::control::master_page_list_kind(master_page);
     bytes.extend_from_slice(&kind.to_le_bytes());
-    bytes.extend_from_slice(&[0u8; 14]);
+    bytes.extend_from_slice(&[0u8; 2]);
+    bytes.extend_from_slice(&attr.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 8]);
     bytes
 }
 
@@ -999,7 +999,8 @@ fn parse_paragraph_body(
                         let utf16_pos = calc_utf16_len_from_parts(&text_parts);
                         char_shape_changes.push((utf16_pos, current_char_shape_id));
                     }
-                    b"lineBreak" | b"softHyphen" => {
+                    // 줄바꿈은 hp:t의 인라인 요소로만 처리한다.
+                    b"softHyphen" => {
                         text_parts.push("\n".to_string());
                     }
                     b"columnBreak" => {
@@ -2480,6 +2481,9 @@ fn parse_table(
     // 표 내용 파싱 (행/셀)
     let mut buf = Vec::new();
     let mut current_row: u16 = 0;
+    let mut physical_rows = 0usize;
+    let mut inside_row = false;
+    let mut all_cells_inside_rows = true;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -2488,10 +2492,12 @@ fn parse_table(
                 let local = local_name(cname.as_ref());
                 match local {
                     b"tr" => {
-                        // 새 행
+                        physical_rows += 1;
+                        inside_row = true;
                     }
                     b"tc" => {
                         // 셀 파싱
+                        all_cells_inside_rows &= inside_row;
                         let cell = parse_table_cell(ce, reader, current_row)?;
                         table.cells.push(cell);
                     }
@@ -2506,6 +2512,8 @@ fn parse_table(
                 let cname = ce.name();
                 let local = local_name(cname.as_ref());
                 match local {
+                    b"tr" => physical_rows += 1,
+                    b"tc" => all_cells_inside_rows = false,
                     b"sz" => {
                         for attr in ce.attributes().flatten() {
                             match attr.key.as_ref().as_bytes() {
@@ -2638,8 +2646,16 @@ fn parse_table(
                 let eename = ee.name();
                 let local = local_name(eename.as_ref());
                 match local {
-                    b"tr" => current_row += 1,
-                    b"tbl" => break,
+                    b"tr" => {
+                        current_row += 1;
+                        inside_row = false;
+                    }
+                    b"tbl" => {
+                        if physical_rows == 1 && current_row == 1 && all_cells_inside_rows {
+                            normalize_shifted_single_table_row(&mut table);
+                        }
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -2672,6 +2688,43 @@ fn parse_table(
     Ok(table)
 }
 
+/// Recover a sole HWPX row whose addresses include nonexistent leading rows.
+fn normalize_shifted_single_table_row(table: &mut Table) {
+    let Some(row) = table.row_count.checked_sub(1).filter(|row| *row > 0) else {
+        return;
+    };
+    if table.col_count == 0
+        || table.zones.iter().any(|zone| {
+            zone.start_row != row
+                || zone.end_row != row
+                || zone.start_col > zone.end_col
+                || zone.end_col >= table.col_count
+        })
+    {
+        return;
+    }
+
+    // The only serialized row must already have complete, disjoint ownership.
+    let covered_columns = table.cells.iter().try_fold(0u16, |next_column, cell| {
+        if cell.row != row || cell.row_span != 1 || cell.col != next_column || cell.col_span == 0 {
+            return None;
+        }
+        next_column.checked_add(cell.col_span)
+    });
+    if covered_columns != Some(table.col_count) {
+        return;
+    }
+
+    table.row_count = 1;
+    for cell in &mut table.cells {
+        cell.row = 0;
+    }
+    for zone in &mut table.zones {
+        zone.start_row = 0;
+        zone.end_row = 0;
+    }
+}
+
 fn parse_size_criterion(value: &str, allow_column_para: bool) -> SizeCriterion {
     match value {
         "PAPER" => SizeCriterion::Paper,
@@ -2686,9 +2739,9 @@ fn materialize_hwpx_table_attrs(table: &mut Table, table_record_flags: u32) {
     // [#2697·#8335] 번호 범주 비트는 `pack_hwpx_common_obj_attr` 가 numberingType 에서 만든다.
     table.common.attr = pack_hwpx_common_obj_attr(&table.common);
     // HWPX keeps semantic placement in hp:pos, while legacy layout code still reads
-    // table.attr bit0 for some inline-table decisions. Only mirror the minimum
-    // renderer compatibility bit here; the HWP5 storage attr is packed later by
-    // the HWP adapter.
+    // table.attr bit0 for some inline-table decisions. The property API also reads
+    // bits 13/14 for restrictInPage/allowOverlap. The complete HWP5 storage attr
+    // is packed later by the HWP adapter.
     //
     // 순수 HWPX 의 TAC 판정은 `treatAsChar && flowWithText` (#3930) 다. HWP5 원본은
     // CTRL_HEADER bit0 = treatAsChar 만으로 TAC 이다. HWP5-origin HWPX 가 후자
@@ -2705,6 +2758,7 @@ fn materialize_hwpx_table_attrs(table: &mut Table, table_record_flags: u32) {
     } else {
         0
     };
+    table.attr |= table.common.attr & ((1 << 13) | (1 << 14));
     let mut record_attr = match table.page_break {
         TablePageBreak::CellBreak => 0x01,
         TablePageBreak::RowBreak => 0x02,
@@ -3101,6 +3155,10 @@ fn parse_table_cell(
     // 셀에 문단이 없으면 빈 문단 추가
     if cell.paragraphs.is_empty() {
         cell.paragraphs.push(Paragraph::new_empty());
+    }
+
+    if HWPX_HWP5_ORIGIN_SOURCE.with(|source| source.get()) {
+        super::super::shadow_margin_scope::invalidate_legacy_cell_shape_lines(&mut cell);
     }
 
     Ok(cell)
@@ -3522,7 +3580,7 @@ fn parse_picture(
     pic.caption = caption;
     pic.img_dim = img_dim;
     pic.reverse = reverse;
-    pic.lock = lock;
+    pic.set_locked(lock);
 
     Ok(Control::Picture(Box::new(pic)))
 }
@@ -3538,6 +3596,18 @@ fn parse_picture_effects(reader: &mut Reader<&[u8]>) -> Result<PictureEffects, H
             }
             Ok(Event::Empty(ref e)) if local_name(e.name().as_ref()) == b"shadow" => {
                 effects.shadow = Some(parse_picture_shadow_attrs(e));
+            }
+            Ok(Event::Empty(ref e) | Event::Start(ref e))
+                if local_name(e.name().as_ref()) == b"softEdge" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == "radius" {
+                        effects.soft_edge_radius = attr_str(&attr)
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|radius| radius.is_finite() && *radius >= 0.0);
+                    }
+                }
             }
             Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"effects" => break,
             Ok(Event::Eof) => break,
@@ -4276,6 +4346,7 @@ fn parse_line_shape_attr(e: &quick_xml::events::BytesStart) -> ShapeBorderLine {
         match attr.key.as_ref().as_bytes() {
             b"color" => bl.color = parse_color(&attr),
             b"width" => bl.width = parse_i32(&attr),
+            b"alpha" => bl.alpha = parse_alpha_byte(&attr_str(&attr)).unwrap_or(0),
             b"style" => {
                 // 선 스타일 → attr 비트 플래그 (하위 바이트)
                 let style_val: u32 = match attr_str(&attr).as_str() {
@@ -4314,18 +4385,19 @@ fn parse_line_shape_attr(e: &quick_xml::events::BytesStart) -> ShapeBorderLine {
             b"tailStyle" => {
                 bl.attr = (bl.attr & !(0x3F << 16)) | (arrow_shape(&attr_str(&attr)) << 16);
             }
+            // HWP5 선 속성처럼 시작 채움은 bit 30, 끝 채움은 bit 31이다.
             b"headfill" => {
-                if parse_bool(&attr) {
-                    bl.attr |= 0x8000_0000;
-                } else {
-                    bl.attr &= !0x8000_0000;
-                }
-            }
-            b"tailfill" => {
                 if parse_bool(&attr) {
                     bl.attr |= 0x4000_0000;
                 } else {
                     bl.attr &= !0x4000_0000;
+                }
+            }
+            b"tailfill" => {
+                if parse_bool(&attr) {
+                    bl.attr |= 0x8000_0000;
+                } else {
+                    bl.attr &= !0x8000_0000;
                 }
             }
             b"headSz" => {
@@ -4418,9 +4490,8 @@ fn parse_shape_fill_brush(reader: &mut Reader<&[u8]>) -> Result<Fill, HwpxError>
                                     }
                                 }
                                 b"alpha" => {
-                                    let val = attr_str(&attr);
-                                    if let Ok(f) = val.parse::<f64>() {
-                                        fill.alpha = (f.clamp(0.0, 1.0) * 255.0) as u8;
+                                    if let Some(alpha) = parse_fill_alpha_byte(&attr_str(&attr)) {
+                                        fill.alpha = alpha;
                                     }
                                 }
                                 _ => {}
@@ -4442,9 +4513,8 @@ fn parse_shape_fill_brush(reader: &mut Reader<&[u8]>) -> Result<Fill, HwpxError>
                                 b"blur" | b"step" => grad.blur = parse_i16(&attr),
                                 b"stepCenter" => grad.step_center = parse_u8(&attr),
                                 b"alpha" => {
-                                    let val = attr_str(&attr);
-                                    if let Ok(f) = val.parse::<f64>() {
-                                        fill.alpha = (f.clamp(0.0, 1.0) * 255.0) as u8;
+                                    if let Some(alpha) = parse_fill_alpha_byte(&attr_str(&attr)) {
+                                        fill.alpha = alpha;
                                     }
                                 }
                                 _ => {}
@@ -7019,6 +7089,7 @@ fn parse_equation(
     }
 
     let mut equation = Equation {
+        align_equation_rows_independently: false,
         common,
         // [#2727] HWPX lineMode → EQEDIT attribute bit0
         attr: eq_attr,
@@ -7030,6 +7101,7 @@ fn parse_equation(
         eqedit,
         font_name,
         version_info,
+        implicit_legacy_font: false,
         raw_ctrl_data: Vec::new(),
         raw_ctrl_seal: None,
         unpositioned_host_frame_seal: None,
@@ -9174,7 +9246,7 @@ mod tests {
         assert_eq!(table.common.text_wrap, TextWrap::TopAndBottom);
         assert_eq!(table.common.vertical_offset as i32, -2000);
         assert_eq!(table.common.attr, 0x082a_2211);
-        assert_eq!(table.attr, 0x01);
+        assert_eq!(table.attr, 0x2001); // treatAsChar + flowWithText(쪽 영역 제한)
         assert_eq!(table.raw_table_record_attr, 0x0400_000e);
     }
 

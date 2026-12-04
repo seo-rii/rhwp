@@ -12,14 +12,17 @@ mod fill;
 mod fill_shader;
 mod font_catalog;
 mod font_lookup;
+mod font_observation;
+mod font_program;
 mod glyph_replay;
-mod hft_outline;
 mod image_cache;
 mod image_conv;
 mod image_coverage;
 mod image_effect;
+mod legacy_font_outline;
 mod line_replay;
 mod metafile_print;
+mod pdf_fonts;
 mod prepared_page;
 mod print_image_sampling;
 mod rectangle_fill;
@@ -34,6 +37,7 @@ mod text_shaping;
 mod tiled_region;
 
 pub use cache::{NativeSkiaCacheStats, NativeSkiaCacheUsage};
+pub use font_observation::{NativeFontFallbackRecord, NativeFontFallbackReport};
 pub use prepared_page::PreparedSkiaPage;
 pub use region_plan::SkiaRegionPlan;
 pub use renderer::{

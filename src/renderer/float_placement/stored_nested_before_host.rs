@@ -1,4 +1,4 @@
-//! 원본의 빈 호스트 줄 앞에 저장된 표 상자를 측정·배치에서 공유한다.
+//! 원본 호스트 줄 앞에 저장된 표 상자를 측정·배치에서 공유한다.
 
 use super::{
     hwpunit_to_px, is_para_topbottom_float, signed_hwpunit, ParagraphFloatFlow,
@@ -6,6 +6,7 @@ use super::{
 };
 use crate::model::control::Control;
 use crate::model::paragraph::{LineSeg, Paragraph};
+use crate::model::shape::VertAlign;
 use crate::model::table::{Cell, Table};
 use crate::renderer::style_resolver::ResolvedStyleSet;
 
@@ -14,6 +15,22 @@ pub(super) fn original_lines(para: &Paragraph) -> bool {
 }
 
 fn original_line_metrics(para: &Paragraph) -> bool {
+    original_line_metrics_with(para, |line| line.line_spacing >= 0)
+}
+
+/// 음수 줄간격도 저장된 줄 전진이다. 줄 끝(`높이 + 줄간격`)이 줄 윗변 아래에 남는 줄만
+/// 받아, 앞 문단의 저장 끝을 프레임 등식의 시작점으로 쓸 수 있게 한다.
+/// [#9479] 02634 본문 상자 p[4]: lh 1100, ls −220 → 끝 12640 = 뒤 표 바깥 상자 시작.
+fn original_lines_with_signed_spacing(para: &Paragraph) -> bool {
+    para.raw_break_type == 0
+        && original_line_metrics_with(para, |line| {
+            line.line_height
+                .checked_add(line.line_spacing)
+                .is_some_and(|advance| advance > 0)
+        })
+}
+
+fn original_line_metrics_with(para: &Paragraph, spacing: impl Fn(&LineSeg) -> bool) -> bool {
     !para.stored_text_partition_is_dirty()
         && !para.cell_format_vpos_dirty
         && !para.line_segs.is_empty()
@@ -21,7 +38,7 @@ fn original_line_metrics(para: &Paragraph) -> bool {
             line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
                 && line.vertical_pos >= 0
                 && line.line_height > 0
-                && line.line_spacing >= 0
+                && spacing(line)
         })
         && para
             .line_segs
@@ -72,7 +89,15 @@ fn terminal_table_before_host_frame(
         return None;
     }
     let para = paragraphs.get(para_index)?;
-    let previous = paragraphs.get(para_index.checked_sub(1)?)?;
+    // [#8677] 셀의 유일한 문단이면 앞 줄 대신 셀 내용 위(0)가 표 바깥 상자의 시작이다
+    // (docs#762 89쪽: 표만 담은 셀 문단, 호스트 줄 vpos 26096 = 표 바깥 상자 끝).
+    let previous = para_index
+        .checked_sub(1)
+        .map(|index| paragraphs.get(index))
+        .unwrap_or(None);
+    if para_index != 0 && previous.is_none() {
+        return None;
+    }
     let [host] = para.line_segs.as_slice() else {
         return None;
     };
@@ -92,26 +117,30 @@ fn terminal_table_before_host_frame(
         || !para.text.trim().is_empty()
         || control_index != 0
         || !matches!(para.controls.as_slice(), [Control::Table(_)])
-        || !previous.controls.is_empty()
+        || previous.is_some_and(|previous| !previous.controls.is_empty())
         || !original_lines(para)
-        || !original_lines(previous)
+        || previous.is_some_and(|previous| !original_lines(previous))
     {
         return None;
     }
-    let last = previous.line_segs.last()?;
-    let previous_style = styles.para_styles.get(previous.para_shape_id as usize)?;
     let style = styles.para_styles.get(para.para_shape_id as usize)?;
     let offset = hwpunit_to_px(signed_hwpunit(table.common.vertical_offset), dpi);
     let top = hwpunit_to_px(i32::from(table.outer_margin_top), dpi);
     let bottom = hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi);
     let outer = offset + top + table_height + bottom;
-    let preceding = hwpunit_to_px(
-        last.vertical_pos
-            .checked_add(last.line_height)?
-            .checked_add(last.line_spacing)?,
-        dpi,
-    ) + previous_style.spacing_after
-        + style.spacing_before;
+    let preceding = match previous {
+        Some(previous) => {
+            let last = previous.line_segs.last()?;
+            let previous_style = styles.para_styles.get(previous.para_shape_id as usize)?;
+            hwpunit_to_px(
+                last.vertical_pos
+                    .checked_add(last.line_height)?
+                    .checked_add(last.line_spacing)?,
+                dpi,
+            ) + previous_style.spacing_after
+        }
+        None => 0.0,
+    } + style.spacing_before;
     let epsilon = hwpunit_to_px(2, dpi);
     if (table_height - hwpunit_to_px(table.common.height as i32, dpi)).abs() > epsilon
         || (preceding + outer - hwpunit_to_px(host.vertical_pos, dpi)).abs() > epsilon
@@ -155,6 +184,7 @@ pub(crate) fn stored_table_before_host_frame(
         table_height,
         styles,
         dpi,
+        false,
     )
     .or_else(|| {
         terminal_table_before_host_frame(
@@ -170,6 +200,42 @@ pub(crate) fn stored_table_before_host_frame(
     })
 }
 
+/// 첫 글자보다 앞에 저장된 표는 앞뒤 줄이 바깥 상자를 닫을 때만 같은 흐름을 쓴다.
+pub(crate) fn stored_visible_table_before_host_frame(
+    cell: &Cell,
+    para_index: usize,
+    table: &Table,
+    table_height: f64,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> Option<ParagraphFloatPlacement> {
+    if cell.dirty_flag {
+        return None;
+    }
+    stored_table_between_host_frames(
+        &cell.paragraphs,
+        para_index,
+        table,
+        0,
+        0.0,
+        table_height,
+        styles,
+        dpi,
+        true,
+    )
+}
+
+/// [#8560] 뒤 문단이 글자 없는 문단 기준 자리차지 표 하나의 host 여도 그 저장 줄은 뒤 문단의
+/// 시작이다 — 아래 등식(`host 줄 끝 = 뒤 저장 줄`)이 이 host 줄의 종료 진행량을 증명한다. 뒤
+/// host 줄이 자기 표 띠 아래로 밀려 저장됐으면 그 vpos 는 뒤 문단 원점 + 띠라 등식이 깨지므로
+/// 따로 거를 필요가 없다. 안건표지 별지(21138757) 1쪽: 문단 0.8 줄 35780 + 1100 + 660 = 문단
+/// 0.9 줄 37540, 한/글 Print 의 0.9 표 윗변 = 37540 + 오프셋 1685 + 바깥 위 284 HU.
+fn next_textless_para_float_host(next: &Paragraph, next_table: &Table) -> bool {
+    !next_table.common.treat_as_char
+        && is_para_topbottom_float(&next_table.common)
+        && next.text.trim().is_empty()
+}
+
 fn stored_table_between_host_frames(
     paragraphs: &[Paragraph],
     para_index: usize,
@@ -179,6 +245,7 @@ fn stored_table_between_host_frames(
     table_height: f64,
     styles: &ResolvedStyleSet,
     dpi: f64,
+    visible_host: bool,
 ) -> Option<ParagraphFloatPlacement> {
     let para = paragraphs.get(para_index)?;
     let previous = paragraphs.get(para_index.checked_sub(1)?)?;
@@ -195,16 +262,40 @@ fn stored_table_between_host_frames(
         || !is_para_topbottom_float(&table.common)
         || !table.common.flow_with_text
         || (table.common.vertical_offset as i32) < 0
-        || !para.text.trim().is_empty()
+        || (!visible_host && !para.text.trim().is_empty())
+        || (visible_host
+            && (!para
+                .text
+                .chars()
+                .any(|ch| !ch.is_whitespace() && !ch.is_control())
+                || para.char_offsets.is_empty()
+                || para.control_text_positions().first().copied() != Some(0)
+                || table.common.vert_align != VertAlign::Top
+                || table.common.vertical_offset != 0
+                || table.outer_margin_top < 0
+                || table.outer_margin_bottom < 0))
         || control_index != 0
         || !matches!(para.controls.as_slice(), [Control::Table(_)])
         || !previous.controls.is_empty()
         || !(next.controls.is_empty()
             || (next.line_segs.len() == 1
-                && matches!(next.controls.as_slice(), [Control::Table(_)])
-                && crate::renderer::composer::stored_first_tac_line(next).is_some()))
+                && match next.controls.as_slice() {
+                    [Control::Table(next_table)] => {
+                        crate::renderer::composer::stored_first_tac_line(next).is_some()
+                            || (next_textless_para_float_host(next, next_table)
+                                && (!visible_host
+                                    || (next_table.common.flow_with_text
+                                        && next_table.common.vert_align == VertAlign::Top
+                                        && next_table.common.vertical_offset == 0
+                                        && next
+                                            .line_segs
+                                            .first()
+                                            .is_some_and(|line| line.segment_width == 0))))
+                    }
+                    _ => false,
+                }))
         || !original_lines(para)
-        || !original_lines(previous)
+        || !original_lines_with_signed_spacing(previous)
         || !original_lines(next)
     {
         return None;
@@ -214,7 +305,26 @@ fn stored_table_between_host_frames(
         .iter()
         .flat_map(|paragraph| &paragraph.line_segs)
         .collect();
-    if !paragraphs[..=para_index].iter().all(original_lines)
+    // 셀 첫 줄의 단일 단 선언은 저장 좌표를 되감지 않는다.
+    let original_prefix = paragraphs[..=para_index]
+        .iter()
+        .enumerate()
+        .all(|(index, paragraph)| {
+            original_lines(paragraph)
+                // host 앞 문단들의 음수 줄간격은 아래 단조 vpos 검사가 받치는 저장 전진이다.
+                || (index < para_index && original_lines_with_signed_spacing(paragraph))
+                || (visible_host
+                    && index == 0
+                    && paragraph.raw_break_type == 0x02
+                    && matches!(paragraph.controls.as_slice(), [Control::ColumnDef(columns)]
+                        if columns.column_count == 1)
+                    && paragraph
+                        .line_segs
+                        .first()
+                        .is_some_and(|line| line.vertical_pos == 0)
+                    && original_line_metrics(paragraph))
+        });
+    if !original_prefix
         || prefix
             .windows(2)
             .any(|pair| pair[1].vertical_pos < pair[0].vertical_pos)
@@ -225,6 +335,9 @@ fn stored_table_between_host_frames(
     let previous_style = styles.para_styles.get(previous.para_shape_id as usize)?;
     let style = styles.para_styles.get(para.para_shape_id as usize)?;
     let next_style = styles.para_styles.get(next.para_shape_id as usize)?;
+    if visible_host && (style.spacing_before != 0.0 || style.spacing_after != 0.0) {
+        return None;
+    }
     let declared = hwpunit_to_px(table.common.height as i32, dpi);
     let epsilon = hwpunit_to_px(2, dpi);
     let lead = hwpunit_to_px(i32::from(table.outer_margin_top), dpi);
@@ -255,7 +368,7 @@ fn stored_table_between_host_frames(
     Some(ParagraphFloatPlacement {
         flow: ParagraphFloatFlow::NextLine,
         anchor_y,
-        stored_host_origin: None,
+        stored_host_origin: visible_host.then_some(host_origin),
         stored_successor_line_origin: None,
         table_left: None,
         table_top: anchor_y + offset + lead,

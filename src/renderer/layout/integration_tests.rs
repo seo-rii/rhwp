@@ -82,11 +82,16 @@ mod tests {
         let styles = ResolvedStyleSet {
             section_tab_width_bits: Default::default(),
             source_hwp3_native: false,
+            legacy_body_symbols: false,
+            word_compat_target: false,
+            word_spacing: Default::default(),
             source_program_projection_slots: Default::default(),
+            unsubstituted_font_slots: Default::default(),
             isolated_jamo_font: None,
             script_metrics: Default::default(),
             native_pua_fonts: Default::default(),
             display_only_otf_slots: Default::default(),
+            inferred_ttf_requires_selection: false,
             char_overlap_size_bounds: None,
             source_char_shapes: Default::default(),
             resolved_dpi: None,
@@ -107,6 +112,7 @@ mod tests {
                 gradient: None,
                 image_fill: None,
                 diagonal_attr: 0,
+                break_cell_separate_line: false,
                 diagonal: Default::default(),
                 center_line: Default::default(),
             }],
@@ -114,6 +120,7 @@ mod tests {
             bullets: Vec::new(),
             kerning_measurement_context: None,
             horizontal_shaping_context: None,
+            word_line_factors: None,
             supplemental_metrics: None,
         };
 

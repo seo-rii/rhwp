@@ -474,6 +474,14 @@ pub(in crate::renderer::typeset) fn initialize_first_paragraph_origin(
                                     styles,
                                     dpi,
                                 )
+                                || (st.profile.hwp5_stored_pagination_layout()
+                                    && crate::renderer::stored_page_origin::stored_first_paper_picture_is_page_relative(
+                                        first,
+                                        paragraphs.get(para_idx + 1),
+                                        styles,
+                                        st.inline_flow_column().y,
+                                        dpi,
+                                    ))
                             });
                         let clears_page_square_table = (st.profile.hwpx_stored_layout()
                             || st.profile.hwp5_stored_pagination_layout())
@@ -490,11 +498,9 @@ pub(in crate::renderer::typeset) fn initialize_first_paragraph_origin(
                             0
                         } else {
                             seg.vertical_pos
-                                - paragraphs.get(para_idx).map_or(0, |first| {
-                                    crate::renderer::layout::synthesized_first_margin_hu(
-                                        first, styles, dpi,
-                                    )
-                                })
+                                - crate::renderer::layout::unstored_first_margin_hu(
+                                    paragraphs, para_idx, styles, dpi,
+                                )
                         }
                     }),
             );

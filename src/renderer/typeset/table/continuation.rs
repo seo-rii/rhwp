@@ -22,6 +22,7 @@ pub(in crate::renderer::typeset) struct TableContinuationCursor {
     /// 않을 수 있고, 빈 꼬리 조각은 내용을 전부 소비한 뒤에도 공간을 남긴다.
     /// 내용 소유는 `start_cut`, 행 상자의 점유는 이 값으로 각각 보존한다.
     pub(in crate::renderer::typeset) start_row_height_override: Option<f64>,
+    pub(in crate::renderer::typeset) remaining_child_row: Option<(usize, f64)>,
     pub(in crate::renderer::typeset) is_continuation: bool,
     pub(in crate::renderer::typeset) fragments_emitted: usize,
     /// fragment queue에서 이미 page에 등록한 표 각주 수.
@@ -155,6 +156,10 @@ pub(in crate::renderer::typeset) struct BlockTableContinuationPreparedState {
     /// 저장 첫 조각이 비가시 공간만 소비할 때의 공통 행 프레임.
     pub(in crate::renderer::typeset) empty_opening_row_frame:
         Option<crate::renderer::float_placement::StoredEmptyOpeningRowFrame>,
+    /// 새 쪽에서 온전히 수용할 그림·캡션의 원본 물리 행.
+    pub(in crate::renderer::typeset) relocated_picture_caption_rows: Option<[f64; 2]>,
+    /// 실제 이월한 그림 뒤 문단의 (저장 줄 상단, 문단 위 간격 전 흐름 원점).
+    pub(in crate::renderer::typeset) relocated_picture_successor: Option<(f64, f64)>,
     pub(in crate::renderer::typeset) row_count: usize,
     pub(in crate::renderer::typeset) cell_spacing: f64,
     pub(in crate::renderer::typeset) can_intra_split: bool,
@@ -197,8 +202,8 @@ pub(in crate::renderer::typeset) struct BlockTableContinuationPreparedState {
     /// Paint와 공유하는 저장 첫 조각 원점(단 위쪽 기준).
     pub(in crate::renderer::typeset) first_fragment_saved_offset: Option<f64>,
     pub(in crate::renderer::typeset) source_text_first_frame_height: Option<f64>,
-    pub(in crate::renderer::typeset) source_single_cell_row_frames:
-        Option<crate::renderer::float_placement::StoredSingleCellRowFrames>,
+    pub(in crate::renderer::typeset) source_row_frames:
+        Option<crate::renderer::float_placement::StoredRowFrames>,
     /// Both stored fragment heights independently prove this whole-row boundary.
     pub(in crate::renderer::typeset) source_cellbreak_row_end: Option<usize>,
     /// [#7095] 표 host 다음 문단 첫 줄의 저장 vpos(HU)와 그 문단의 문단 위 간격(px).
@@ -207,6 +212,10 @@ pub(in crate::renderer::typeset) struct BlockTableContinuationPreparedState {
     /// 고정 선언 높이보다 실측 내용이 크게 넘치는 native HWP5 RowBreak 표가 마지막
     /// continuation fragment에서 URL 각주를 붙일 때의 실제 경계 완화 여부.
     pub(in crate::renderer::typeset) relax_terminal_table_footnote_fit: bool,
+    /// 같은 빈 문단의 앞 자리차지 표 뒤에 글줄 한 줄 자리가 없어 이 표가 다음 단/쪽으로
+    /// 이월됐다는 이월 시점의 사실. 그 글줄도 함께 밀려 이 표 끝 뒤에 놓이므로, 끝 조각이
+    /// 단/쪽을 꽉 채우면 글줄 몫의 다음 단/쪽이 생긴다.
+    pub(in crate::renderer::typeset) host_line_trails_table: bool,
 }
 
 /// [#2424] 한 continuation iteration이 caller-controlled step에 돌려주는 진행 상태.

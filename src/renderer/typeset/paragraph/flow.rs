@@ -147,6 +147,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
         st,
         para_idx,
         para,
+        paragraphs,
         early_format,
         is_last_in_section,
         available,
@@ -196,6 +197,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
                 dpi,
             ) {
                 st.defer_stored_frame(crate::renderer::typeset::DeferredStoredFrameControl {
+                    target_page: None,
                     following_body_para_index: None,
                     kind: crate::renderer::typeset::DeferredStoredFrameKind::AbsoluteShape,
                     para_index: owner,
@@ -285,7 +287,8 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
             current_page_vpos_base,
             false,
             strict_after_empty_host_float,
-            dpi,
+            st.inline_flow_column().width,
+            engine,
             storage,
         )?;
         return Ok(());
@@ -322,14 +325,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
             - fmt.line_advances_sum(0..line)
             - fmt.line_heights.get(line).copied().unwrap_or(0.0)
     });
-    let own_note_cost = note_levels.last().map_or(0.0, |level| {
-        if note_levels.iter().any(|level| level.blocks_later_lines) {
-            // 앞부분만 들어가는 각주 뒤 줄은 이 쪽에 들어가지 않는다 — 분할로 넘긴다.
-            f64::INFINITY
-        } else {
-            level.cost
-        }
-    });
+    let own_note_cost = note_levels.last().map_or(0.0, |level| level.cost);
     let whole_available = (available - own_note_cost).max(0.0);
     if std::env::var_os("RHWP_DIAG_OWN_NOTES").is_some() && own_note_cost > 0.0 {
         eprintln!(
@@ -415,7 +411,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
         forced_page_break_line,
         native_hwp5_existing_footnote_boundary,
         current_page_vpos_base,
-        dpi,
+        engine,
         storage,
     )?;
 
@@ -424,7 +420,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
 
 /// 문단의 본문 각주와 참조 줄을 모은다. 줄 대응은 저장 줄 상자가 측정 줄과
 /// 일대일일 때만 쓴다(재조판 줄은 저장 text_start 와 다른 컷을 가진다).
-fn collect_own_line_notes(
+pub(super) fn collect_own_line_notes(
     st: &mut TypesetState,
     engine: &TypesetEngine,
     para_idx: usize,
@@ -433,10 +429,36 @@ fn collect_own_line_notes(
     styles: &ResolvedStyleSet,
 ) {
     let mut notes = Vec::new();
-    if fmt.line_count() == 0 || fmt.line_count() != para.line_segs.len() {
+    // 저장 줄이 없는 문단(HWPX 저장은 rhwp가 지은 줄을 내지 않는다)은 측정한 줄의 글자 컷으로
+    // 참조 줄을 찾는다. 다시 열자마자 넘치는 각주도 고친 뒤처럼 줄 단위로 나눈다.
+    let no_stored_host = if para.line_segs.is_empty() {
+        fmt.host_composition.as_deref()
+    } else {
+        None
+    };
+    let composed_lines = fmt
+        .computed_paragraph
+        .as_ref()
+        .or(no_stored_host)
+        .map(|composed| composed.lines.as_slice())
+        .filter(|lines| lines.len() == fmt.line_count());
+    if fmt.line_count() == 0
+        || (fmt.line_count() != para.line_segs.len()
+            && composed_lines.is_none()
+            && !(para.line_segs.is_empty() && fmt.line_count() == 1))
+    {
         st.replace_own_line_notes(notes);
         return;
     }
+    let control_positions = composed_lines.map(|_| para.control_text_positions());
+    let control_line = |control_index: usize| match (composed_lines, &control_positions) {
+        (Some(lines), Some(positions)) => {
+            let position = *positions.get(control_index)?;
+            lines.iter().rposition(|line| line.char_start <= position)
+        }
+        _ if para.line_segs.is_empty() => Some(0),
+        _ => crate::renderer::layout::control_line_seg_index(para, control_index),
+    };
     let stored_profile =
         st.profile.hwpx_stored_layout() || st.profile.hwp5_stored_pagination_layout();
     let measure =
@@ -451,13 +473,12 @@ fn collect_own_line_notes(
         {
             continue;
         }
-        let Some(line) = crate::renderer::layout::control_line_seg_index(para, control_index)
-        else {
+        let Some(line) = control_line(control_index) else {
             continue;
         };
-        let content_height = measure
-            .block_content_height(st, footnote, None)
-            .unwrap_or_else(|| measure.content_height(st, footnote));
+        let block_content_height = measure.block_content_height(st, footnote, None);
+        let content_height =
+            block_content_height.unwrap_or_else(|| measure.content_height(st, footnote));
         let mut lines = Vec::new();
         for note_para in &footnote.paragraphs {
             let composed = crate::renderer::composer::compose_paragraph(note_para);
@@ -472,11 +493,69 @@ fn collect_own_line_notes(
                 )
             }));
         }
-        let stored_split =
+        let mut stored_split =
             crate::renderer::typeset::notes::footnotes::boundary::native_hwp5_footnote_reset_fragments(
                 footnote, engine.dpi,
             )
             .filter(|split| !split.force_next_page);
+        if block_content_height.is_some() {
+            // 각주 안의 블록 표는 표 host 줄의 줄 높이·줄간격 밖을 차지한다. 조각 높이를
+            // 줄 합이 아니라 paint 와 같은 조각 측정에서 받아 비용·배치·예약이 같은 상자를 쓴다
+            // (i628 95쪽 각주 56: 줄 합 219.1px, 저장 사다리·paint·한컴 280.1px).
+            let fragment_height = |start_line: usize, end_line: usize| {
+                measure.block_content_height(
+                    st,
+                    footnote,
+                    Some(crate::renderer::pagination::FootnoteFragment {
+                        start_line,
+                        end_line,
+                        draw_separator: true,
+                        draw_number: start_line == 0,
+                        refold: None,
+                    }),
+                )
+            };
+            if let Some(split) = stored_split.as_mut() {
+                if let (Some(prefix), Some(suffix)) = (
+                    fragment_height(split.prefix.start_line, split.prefix.end_line),
+                    fragment_height(split.suffix.start_line, split.suffix.end_line),
+                ) {
+                    split.prefix_height = prefix;
+                    split.suffix_height = suffix;
+                }
+            }
+            // 줄 단위 앞 조각 `0..end` 의 높이가 paint 조각 측정과 같도록 각 줄 높이에
+            // 그 줄까지의 전진을 싣는다(줄간격은 저장값 유지).
+            let prefix_heights: Option<Vec<f64>> = (1..=lines.len())
+                .map(|end| fragment_height(0, end))
+                .collect();
+            if let Some(prefix_heights) = prefix_heights {
+                let mut previous_end = 0.0;
+                let mut previous_spacing = 0.0;
+                for (line, end_height) in lines.iter_mut().zip(prefix_heights) {
+                    line.0 = (end_height - previous_end - previous_spacing).max(0.0);
+                    previous_end = end_height;
+                    previous_spacing = line.1;
+                }
+            }
+        }
+        // 각 단 아래 각주가 너비가 다른 단으로 넘치면 한/글처럼 그 단 폭으로 다시 나눈다.
+        // 개체가 든 각주는 줄 높이가 개체 측정에 달려 있어 앞 단 줄을 그대로 잇는다.
+        let source = (block_content_height.is_none()
+            && !lines.is_empty()
+            && footnote.paragraphs.iter().all(|note_para| {
+                note_para.controls.iter().all(|control| {
+                    !matches!(
+                        control,
+                        crate::model::control::Control::Table(_)
+                            | crate::model::control::Control::Picture(_)
+                            | crate::model::control::Control::Shape(_)
+                            | crate::model::control::Control::Equation(_)
+                    )
+                })
+            })
+            && st.prepare_note_refold(styles, engine.dpi))
+        .then(|| std::sync::Arc::new(footnote.paragraphs.clone()));
         notes.push(crate::renderer::typeset::OwnLineNote {
             para_index: para_idx,
             line,
@@ -485,6 +564,7 @@ fn collect_own_line_notes(
             content_height,
             lines,
             stored_split,
+            source,
         });
     }
     st.replace_own_line_notes(notes);

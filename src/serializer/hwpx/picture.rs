@@ -89,7 +89,7 @@ where
     let reverse = bool01(pic.reverse);
     // [#2875] 개체 잠금 — 종전 하드코딩 "0" 은 lock="1" 로 저장된 그림의 잠금 정보를
     // 왕복 시 소실시켰다 (#2861 reverse, #2855 hp:tbl lock 과 동일 패턴).
-    let lock = bool01(pic.lock);
+    let lock = bool01(pic.is_locked());
     // [#2697 동형] numberingType 은 IR(common.numbering_type)을 보존한다. 종전 "PICTURE"
     // 하드코딩은 그림에 번호 범주를 변경한(예: NONE) 문서에서 저장 시 원본 속성이 유실됐다.
     // 도형·표 계열은 이미 #1379/#2697 에서 IR 보존으로 정리됐다.
@@ -491,6 +491,14 @@ where
     start_tag_with_storage(w, "hp:effects", storage)?;
     if let Some(shadow) = &pic.effects.shadow {
         write_shadow_with_storage(w, shadow, storage)?;
+    }
+    if let Some(radius) = pic
+        .effects
+        .soft_edge_radius
+        .filter(|radius| radius.is_finite() && *radius >= 0.0)
+    {
+        let radius = xml_value(storage, radius)?;
+        empty_tag_with_storage(w, "hp:softEdge", &[("radius", radius.as_str())], storage)?;
     }
     end_tag_with_storage(w, "hp:effects", storage)?;
     Ok(())
@@ -1171,6 +1179,7 @@ mod tests {
         let mut ctx = SerializeContext::collect_from_document(&doc);
         let mut pic = make_picture(1);
         pic.effects = PictureEffects {
+            soft_edge_radius: None,
             shadow: Some(PictureShadow {
                 style: Some("OUTSIDE".to_string()),
                 alpha: Some("0.8".to_string()),

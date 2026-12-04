@@ -294,6 +294,7 @@ fn test_serialize_para_shape_roundtrip() {
         break_latin_word: None,
         hwpx_plain_para_margin: false,
         hwpx_plain_para_margin_physical: false,
+        hwpx_default_horizontal_margins: None,
     };
 
     let data = serialize_para_shape(&ps);
@@ -430,6 +431,7 @@ fn test_serialize_border_fill_solid() {
             alpha: 0,
         },
         three_d: false,
+        break_cell_separate_line: false,
     };
 
     let data = serialize_border_fill(&bf);
@@ -471,6 +473,7 @@ fn test_serialize_border_fill_preserves_solid_and_image_alpha() {
             alpha: 180,
         },
         three_d: false,
+        break_cell_separate_line: false,
     };
     let data = serialize_border_fill(&bf);
     let mut r = crate::parser::byte_reader::ByteReader::new(&data[FILL_OFFSET..]);
@@ -507,6 +510,7 @@ fn test_serialize_border_fill_cross_centerline_uses_hwp5_center_bits() {
         center_line: CenterLine::Cross,
         fill: Fill::default(),
         three_d: false,
+        break_cell_separate_line: false,
     };
 
     let data = serialize_border_fill(&bf);
@@ -561,6 +565,7 @@ fn test_serialize_border_fill_image_fill_mode_uses_hwp5_values() {
                 alpha: 0,
             },
             three_d: false,
+            break_cell_separate_line: false,
         };
 
         let data = serialize_border_fill(&bf);
@@ -686,6 +691,7 @@ fn test_serialize_doc_info_roundtrip() {
         break_latin_word: None,
         hwpx_plain_para_margin: false,
         hwpx_plain_para_margin_physical: false,
+        hwpx_default_horizontal_margins: None,
     });
     doc_info.styles.push(Style {
         raw_data: None,

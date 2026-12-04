@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib.util
 import base64
-import io
 import json
 import os
 import re
@@ -348,6 +347,35 @@ class LabelFontTests(unittest.TestCase):
             ):
                 self.assertEqual(SWEEP.configured_label_font_paths(), [font_path])
 
+    def test_label_font_skips_loadable_font_without_korean_legend_glyphs(self) -> None:
+        repository = MODULE_PATH.parents[1]
+        latin = repository / "vendor/rhwp-pdf-import-backend/src/fonts/assets/DejaVuSans.ttf"
+        korean = repository / "ttfs/opensource/NotoSansKR-Regular.ttf"
+        with patch.object(SWEEP, "configured_label_font_paths", return_value=[latin, korean]):
+            font = SWEEP.label_font()
+        self.assertEqual(Path(font.path), korean, "로드 성공만으로 한글 라벨을 표시할 수는 없다")
+
+    def test_label_font_falls_back_to_bundled_korean_after_latin_only_candidates(self) -> None:
+        repository = MODULE_PATH.parents[1]
+        latin = repository / "vendor/rhwp-pdf-import-backend/src/fonts/assets/DejaVuSans.ttf"
+        with patch.object(SWEEP, "configured_label_font_paths", return_value=[latin]):
+            font = SWEEP.label_font()
+        self.assertEqual(
+            Path(font.path),
+            repository / "ttfs/opensource/NotoSansKR-Regular.ttf",
+            "기본 라벨 글꼴에 한글이 없으면 저장소의 공개 글꼴을 사용한다",
+        )
+
+    def test_label_font_reports_missing_korean_instead_of_silent_default(self) -> None:
+        with (
+            patch.object(SWEEP, "configured_label_font_paths", return_value=[]),
+            patch.object(SWEEP, "label_font_has_required_glyphs", return_value=False),
+            patch.object(SWEEP.ImageFont, "load_default") as load_default,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "한글 라벨"):
+                SWEEP.label_font()
+            load_default.assert_not_called()
+
     def test_label_font_loads_truetype_before_default_font(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             font_path = Path(temp_dir) / "NanumGothic.ttf"
@@ -355,6 +383,7 @@ class LabelFontTests(unittest.TestCase):
             sentinel = object()
             with (
                 patch.object(SWEEP, "configured_label_font_paths", return_value=[font_path]),
+                patch.object(SWEEP, "label_font_has_required_glyphs", return_value=True),
                 patch.object(SWEEP.ImageFont, "truetype", return_value=sentinel) as truetype,
                 patch.object(SWEEP.ImageFont, "load_default") as load_default,
             ):
@@ -423,7 +452,6 @@ class SelectedRasterTests(unittest.TestCase):
         self.assertEqual(commands[0][2:], ["--pdf", "reference.pdf", "--dpi", "144",
                                          "--prefix", str(Path("out") / "pdf")])
 
-@unittest.skipUnless(shutil.which("pdftoppm"), "Poppler is required for the actual reference raster contract")
 class PdfRasterFillStateTests(unittest.TestCase):
     @staticmethod
     def pdf(content: str) -> bytes:
@@ -469,15 +497,8 @@ class PdfRasterFillStateTests(unittest.TestCase):
 
 
 class EmbeddedFontPreflightTests(unittest.TestCase):
-    def font_bytes(self, *, remove_cmap=False):
-        from fontTools.ttLib import TTFont
-        fixture = MODULE_PATH.parents[1] / 'tests/fixtures/fonts/RHWPExactKerningSmoke.ttf'
-        with TTFont(fixture) as font:
-            if remove_cmap:
-                del font['cmap']
-            data = io.BytesIO()
-            font.save(data)
-            return data.getvalue()
+    def font_bytes(self, name='RHWPExactKerningSmoke.ttf'):
+        return (MODULE_PATH.parents[1] / 'tests/fixtures/fonts' / name).read_bytes()
 
     def svg(self, data):
         encoded = base64.b64encode(data).decode('ascii')
@@ -494,11 +515,16 @@ class EmbeddedFontPreflightTests(unittest.TestCase):
             self.assertGreater(records[0]['unicode_mapping_count'], 0)
 
     def test_pdf_style_font_without_cmap_blocks_capture_and_records_failure(self):
+        from fontTools.ttLib import TTFont
+
         with tempfile.TemporaryDirectory() as temp:
             svg = Path(temp) / 'p001.svg'
-            svg.write_text(self.svg(self.font_bytes(remove_cmap=True)))
+            svg.write_text(self.svg(self.font_bytes('RHWPHostFixture-Preferred.ttf')))
             report = Path(temp) / 'font-check.json'
-            with self.assertRaisesRegex(SystemExit, 'Unicode cmap'):
+            with (
+                patch.object(TTFont, 'getBestCmap', return_value=None),
+                self.assertRaisesRegex(SystemExit, 'Unicode cmap'),
+            ):
                 SWEEP.check_sweep_embedded_fonts([svg], report)
             record = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(record['status'], 'failed')
@@ -511,12 +537,15 @@ class EmbeddedFontPreflightTests(unittest.TestCase):
             self.assertEqual(SWEEP.inspect_svg_embedded_fonts(svg)[0]['status'], 'failed')
 
     def test_wasm_font_policy_cannot_bypass_font_validation(self):
+        from fontTools.ttLib import TTFont
+
         with tempfile.TemporaryDirectory() as temp:
             svg = Path(temp) / 'p001.svg'
             source = '<svg><text x="12" y="34" font-family="Fixture">AV</text></svg>'
-            policy = self.svg(self.font_bytes(remove_cmap=True))
+            policy = self.svg(self.font_bytes('RHWPHostFixture-Preferred.ttf'))
             svg.write_text(SWEEP.apply_svg_font_policy(source, re.findall(r"@font-face\s*\{[^{}]*\}", policy)))
-            self.assertEqual(SWEEP.inspect_svg_embedded_fonts(svg)[0]['status'], 'failed')
+            with patch.object(TTFont, 'getBestCmap', return_value=None):
+                self.assertEqual(SWEEP.inspect_svg_embedded_fonts(svg)[0]['status'], 'failed')
 
     def test_subset_request_is_rejected_even_from_python_api(self):
         with self.assertRaisesRegex(SystemExit, '--embed-fonts=full'):
@@ -590,6 +619,8 @@ class EmbeddedFontPreflightTests(unittest.TestCase):
             handbook.assert_called_once()
 
     def test_font_failure_invalidates_old_passed_summary_before_raster_or_resume(self):
+        from fontTools.ttLib import TTFont
+
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'a.hwp').write_bytes(b'input')
@@ -599,10 +630,11 @@ class EmbeddedFontPreflightTests(unittest.TestCase):
             base = out / 'fixture'
             (base / 'svg').mkdir(parents=True)
             (base / 'render_tree').mkdir()
-            (base / 'svg/p001.svg').write_text(self.svg(self.font_bytes(remove_cmap=True)))
+            (base / 'svg/p001.svg').write_text(self.svg(self.font_bytes('RHWPHostFixture-Preferred.ttf')))
             (base / 'render_tree/p001.json').write_text('{}')
             SWEEP.update_root_summary(out, {'key': 'fixture', 'pr_review_gate': {'status': 'passed'}})
             with (
+                patch.object(TTFont, 'getBestCmap', return_value=None),
                 patch.object(SWEEP, 'sweep_provenance', return_value={}),
                 patch.object(SWEEP, 'run_manifest_for_target', return_value={}),
                 patch.object(SWEEP, 'load_note_shape', return_value={}),

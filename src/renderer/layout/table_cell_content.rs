@@ -708,7 +708,7 @@ impl LayoutEngine {
             (x, para_y)
         } else {
             // 셀 내 비-TAC 도형: horz_align/vert_align 속성 기반 배치
-            use crate::model::shape::{HorzAlign, HorzRelTo, VertAlign, VertRelTo};
+            use crate::model::shape::{HorzAlign, HorzRelTo, TextWrap, VertAlign, VertRelTo};
             let h_offset = hwpunit_to_px(child_common.horizontal_offset as i32, self.dpi);
             let mut vertical_offset = child_common.vertical_offset as i32;
             // 한컴은 머리말 안의 문단 기준 글상자에서 음수 `문단 내 위`를 0처럼 배치한다.
@@ -739,7 +739,19 @@ impl LayoutEngine {
             let x = match child_common.horz_align {
                 HorzAlign::Right | HorzAlign::Outside => ref_x + ref_w - child_w - h_offset,
                 HorzAlign::Center => ref_x + (ref_w - child_w) / 2.0 + h_offset,
-                _ => ref_x + h_offset,
+                _ => {
+                    // 셀 문단과 함께 흐르는 자리차지 도형은 바깥 여백의 왼쪽에서 정렬한다.
+                    // 자식 변환이나 셀 clip을 적용하기 전에 내용 원점을 안쪽으로 옮긴다.
+                    let margin = if child_common.horz_rel_to == HorzRelTo::Para
+                        && child_common.text_wrap == TextWrap::TopAndBottom
+                        && child_common.flow_with_text
+                    {
+                        hwpunit_to_px(i32::from(child_common.margin.left), self.dpi)
+                    } else {
+                        0.0
+                    };
+                    ref_x + h_offset + margin
+                }
             };
             let (ref_y, ref_h) = match child_common.vert_rel_to {
                 VertRelTo::Paper => (0.0, self.current_page_height.get()),
@@ -751,7 +763,12 @@ impl LayoutEngine {
                 VertAlign::Center => ref_y + (ref_h - child_h) / 2.0 + v_offset,
                 _ => ref_y + v_offset,
             };
-            (x, y)
+            let (margin_x, margin_y) =
+                crate::renderer::float_placement::overlay_shape_margin_origin_hu(shape);
+            (
+                x + hwpunit_to_px(margin_x, self.dpi),
+                y + hwpunit_to_px(margin_y, self.dpi),
+            )
         };
 
         let empty_map = std::collections::HashMap::new();
@@ -793,11 +810,30 @@ impl LayoutEngine {
                     Self::object_stable_index(cell_para_i, inner_ci)
                 })
                 .unwrap_or(0);
-            let layer = RenderLayerInfo::new(
+            let mut layer = RenderLayerInfo::new(
                 Some(child_common.text_wrap),
                 child_common.z_order,
                 stable_index,
             );
+            // 종이·쪽 기준 글 앞/뒤 개체는 칸 높이에 들지 않으므로(height_measurer) 칸 클립에
+            // 잘리지 않게 쪽에서 그린다. 한/글 인쇄도 셀 밖까지 그린다. 편집 소유는 노드의 셀
+            // 문맥에 남는다(셀 그림의 쪽 그리기와 같다).
+            if table_cell_ctx.is_some()
+                && matches!(
+                    child_common.text_wrap,
+                    crate::model::shape::TextWrap::InFrontOfText
+                        | crate::model::shape::TextWrap::BehindText
+                )
+                && !matches!(
+                    child_common.vert_rel_to,
+                    crate::model::shape::VertRelTo::Para
+                )
+            {
+                layer.independent_page_paint = cell_node
+                    .children
+                    .get(children_before)
+                    .map(|first| first.id);
+            }
             for child in cell_node.children.iter_mut().skip(children_before) {
                 child.set_layer(layer);
                 child.cell_frame_paint =
@@ -1099,6 +1135,7 @@ impl LayoutEngine {
                         styles,
                     ))
                     .max(self.calc_nested_controls_bottom_height(
+                        table,
                         &composed_paras,
                         &cell.paragraphs,
                         styles,
@@ -1313,6 +1350,8 @@ impl LayoutEngine {
                                     ),
                                     crop,
                                     original_size_hu,
+                                    soft_edge_radius_hu: pic.effects.soft_edge_radius,
+                                    outer_shadow: pic.outer_shadow(),
                                     effect: pic.image_attr.effect,
                                     brightness: pic.image_attr.brightness,
                                     contrast: pic.image_attr.contrast,
@@ -1397,6 +1436,11 @@ impl LayoutEngine {
                                             if super::control_line_seg_index(para, ci).unwrap_or(0)
                                                 == line
                                             {
+
+                                                let width = match para.controls.get(ci) {
+                                                    Some(Control::Shape(shape)) => crate::renderer::composer::inline_shape_occupied_size_hu(shape).0,
+                                                    _ => width,
+                                                };
                                                 let width = hwpunit_to_px(width, self.dpi);
                                                 line_width += width;
                                                 if ci < ctrl_idx {
@@ -1421,7 +1465,11 @@ impl LayoutEngine {
                                                     + hwpunit_to_px(seg.vertical_pos, self.dpi)
                                             },
                                         );
-                                        (inner_area.x + align_offset + preceding_width, y)
+                                        let (left, _, top, _) =
+                                            super::paragraph_layout::tac_object_outer_margins_px(
+                                                shape.common(), self.dpi,
+                                            );
+                                        (inner_area.x + align_offset + preceding_width + left, y + top)
                                     });
                                 shape_area.x = shape_x;
                                 shape_area.width =
@@ -1478,6 +1526,7 @@ impl LayoutEngine {
                 styles,
                 &table_node.children,
                 None,
+                super::table_break_border::AutomaticBreakEdges::default(),
                 self.show_transparent_borders.get(),
             );
             table_node.children.extend(borders);

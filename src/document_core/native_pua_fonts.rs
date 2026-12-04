@@ -12,7 +12,8 @@ pub struct NativePuaFontRequest {
     pub paint_families: Vec<String>,
     pub bold: bool,
     pub italic: bool,
-    /// 원본 슬롯이 명시적 TTF일 때 같은 family의 HFT와 구분한다.
+    /// 같은 이름의 원본 TrueType 프로그램만 허용하는 공급 요청이다.
+    /// 파일의 미분류 글꼴 비트를 TTF 선언으로 바꾸는 필드가 아니다.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub source_ttf: bool,
     /// 리터럴 공백의 프로그램은 PUA 기호 fallback과 별도로 선택한다.
@@ -26,12 +27,11 @@ impl DocumentCore {
         let mut requests = BTreeMap::new();
         for (style_id, style) in self.styles.char_styles.iter().enumerate() {
             for lang in 0..crate::renderer::style_resolver::LANG_COUNT {
-                let source_ttf = style.source_ttf_for_lang(lang);
-                if !self.styles.allows_native_otf_metrics(style_id as u32, lang) {
-                    continue;
-                }
-                let family = style.font_family_for_lang(lang).to_owned();
-                let primary = family.split(',').next().unwrap_or(&family).trim();
+                let source_ttf = self
+                    .styles
+                    .requests_original_truetype(style_id as u32, lang);
+                let family = style.font_family_for_lang(lang);
+                let primary = family.split(',').next().unwrap_or(family).trim();
                 let needs_ttf = source_ttf
                     && crate::renderer::font_metrics_data::find_metric(
                         primary,
@@ -39,21 +39,30 @@ impl DocumentCore {
                         style.italic,
                     )
                     .is_none();
-                if !style.source_hft_for_lang(lang) && !needs_ttf {
-                    continue;
+                let original_request = self.styles.allows_native_otf_metrics(style_id as u32, lang)
+                    && (style.source_hft_for_lang(lang) || needs_ttf);
+                // 검증용 TrueType 공급은 기존 HFT 및 자연 폭 요청과 별도다.
+                let tracking_request = style.requests_h2gtrm_bold_tracking(lang);
+                for source_ttf in [
+                    original_request.then_some(source_ttf),
+                    tracking_request.then_some(true),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    requests
+                        .entry((family.to_owned(), style.bold, style.italic, source_ttf))
+                        .or_insert_with(|| NativePuaFontRequest {
+                            paint_families: crate::renderer::render_font_family_names_for_weight(
+                                family, style.bold,
+                            ),
+                            family: family.to_owned(),
+                            bold: style.bold,
+                            italic: style.italic,
+                            source_ttf,
+                            literal_figure_space: false,
+                        });
                 }
-                requests
-                    .entry((family.clone(), style.bold, style.italic, source_ttf))
-                    .or_insert(NativePuaFontRequest {
-                        paint_families: crate::renderer::render_font_family_names_for_weight(
-                            &family, style.bold,
-                        ),
-                        family,
-                        bold: style.bold,
-                        italic: style.italic,
-                        source_ttf,
-                        literal_figure_space: false,
-                    });
             }
         }
         requests.into_values().collect()
@@ -78,6 +87,14 @@ impl DocumentCore {
         fonts.clear_otf();
         for request in self.native_otf_font_requests() {
             for (bytes, index) in provider(&request) {
+                // 표시용 full name·별칭으로 적재한 fallback을 원본 family의
+                // 자연 전진으로 인증하지 않는다. Native와 WASM 공급자에 같은
+                // 경계를 적용하며, HFT 표시 프로그램의 대체 계약은 유지한다.
+                if request.source_ttf
+                    && !original_program_owns_family(&bytes, index, &request.family)
+                {
+                    continue;
+                }
                 // 범위를 넘거나 읽을 수 없는 face는 원본 HFT 경로를 유지한다.
                 let _ = fonts.register_otf_for_source(
                     &request.family,
@@ -137,17 +154,17 @@ impl DocumentCore {
     /// 뒤늦은 paint-time 검색이나 모든 글자 모양의 글꼴 선등록을 하지 않는다.
     pub fn native_pua_font_requests(&self) -> Vec<NativePuaFontRequest> {
         use super::queries::rendering::{
-            collect_exact_font_slots_from_paragraphs_filtered, ExactFontSlotFilter,
+            collect_exact_font_slots_from_paragraphs_selected, ExactFontSlotSelection,
         };
         let mut requests = BTreeMap::new();
         let mut work = 1_000_000;
         for (filter, literal_figure_space) in [
-            (ExactFontSlotFilter::Pua, false),
-            (ExactFontSlotFilter::LiteralFigureSpace, true),
+            (ExactFontSlotSelection::NativePua(&self.styles), false),
+            (ExactFontSlotSelection::LiteralFigureSpace, true),
         ] {
             let mut slots = HashSet::<ExactFontSlot>::new();
             for section in &self.document.sections {
-                collect_exact_font_slots_from_paragraphs_filtered(
+                collect_exact_font_slots_from_paragraphs_selected(
                     &section.paragraphs,
                     &mut slots,
                     &mut work,
@@ -155,7 +172,7 @@ impl DocumentCore {
                     filter,
                 );
                 for master in &section.section_def.master_pages {
-                    collect_exact_font_slots_from_paragraphs_filtered(
+                    collect_exact_font_slots_from_paragraphs_selected(
                         &master.paragraphs,
                         &mut slots,
                         &mut work,
@@ -304,4 +321,23 @@ impl DocumentCore {
         self.overflow_links_cache.borrow_mut().clear();
         self.paginate_if_needed();
     }
+}
+
+fn original_program_owns_family(bytes: &[u8], index: u32, family: &str) -> bool {
+    let primary = family.split(',').next().unwrap_or("").trim();
+    let Ok(face) = ttf_parser::Face::parse(bytes, index) else {
+        return false;
+    };
+    !primary.is_empty()
+        && face.names().into_iter().any(|name| {
+            matches!(
+                name.name_id,
+                ttf_parser::name_id::FAMILY
+                    | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+                    | ttf_parser::name_id::WWS_FAMILY
+                    | ttf_parser::name_id::POST_SCRIPT_NAME
+            ) && name
+                .to_string()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(primary))
+        })
 }

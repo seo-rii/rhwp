@@ -1,8 +1,16 @@
 //! 관계형·고정형: re-03-latin-only-hancom의 PDF API와 합성 PaintOp의 이미지 픽셀·화살촉 vector/거부 계약.
-//! 주석 갱신: 2026-11-06T12:48:21+09:00; 직전 파일 커밋: 2026-11-06T12:42:57+09:00 (0f7251999437118ce95b8b5571e31571a7ad24a2).
+//! 주석 갱신: 2026-11-24T07:08+09:00. 직전 파일 커밋은 2026-11-24T03:53:50+09:00 (fd888fbff2652310a229520d0ebdd55ac8177375).
+//! #9276은 저장소의 Noto Sans KR 원본으로 PDF 부분 임베딩, 사용 글리프의 윤곽·전진폭과 문자 추출을 검사한다.
 //! 실물 페이지의 조판 좌표를 고정하는 검사가 아니므로 이 assertion의 raw 시각 측정값은 비해당이다.
 //! 합성 알고리즘 계약과 별도의 Native/fresh WASM 실물 검증을 구분한다.
 //! 근거: mydocs/pr/assets/seo_rii_20261030/README.md.
+//! WMF snapshot 공급·미공급 대조·중복 등록·저장 보존은 저장소 소유 MIT 합성 glyph의 관계 검사다.
+//! 실제 WMF 보정의 독립 근거: samples/hwp3-sample16-hwp5-2022.hwp, 12쪽.
+//! 2026-11-12 PDFium 96 DPI·색상 경계 보정 전 2px raw: Native/fresh WASM 각각 100.00000%.
+//! 전체 64쪽 최저: Native 99.99717%, fresh WASM 100.00000%.
+//! 해당 수치는 source ae5c72c710의 전쪽 실행이며 최신 병합 검증 결과와 구분한다.
+//! 근거: mydocs/pr/assets/pr8896/protection/{native,wasm}/sample16-hwp2022/ 및 font-supply/README.md.
+//! Native CI의 기존 render_p37_direct_pdf_export 선택기로 자동 실행하며 새 workflow 호출은 추가하지 않는다.
 #![cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
 
 use rhwp::error::HwpError;
@@ -994,6 +1002,7 @@ mod connector_arrow_regressions {
                         section_index: None,
                         para_index: None,
                         control_index: None,
+                        cell_context: None,
                     }),
                 ),
                 RenderProfile::Print,
@@ -1174,6 +1183,28 @@ mod connector_arrow_regressions {
     }
 
     #[test]
+    fn direct_pdf_records_a_solid_parallel_line_as_two_vector_strokes() {
+        let mut parallel = style(ArrowStyle::None);
+        parallel.width = 6.0;
+        parallel.line_type = LineRenderType::ThinThickDouble;
+        let commands = vector_commands(&layer_trees_to_pdf(&[line(parallel)]).unwrap());
+        assert_eq!(
+            commands
+                .split_whitespace()
+                .filter(|&token| token == "S")
+                .count(),
+            2
+        );
+        let starts: Vec<f64> = commands
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(" m"))
+            .filter_map(|point| point.split_whitespace().nth(1)?.parse().ok())
+            .collect();
+        assert_eq!(starts.len(), 2, "{commands}");
+        assert!(starts[0] < 40.0 && starts[1] > 40.0, "{commands}");
+    }
+
+    #[test]
     fn direct_pdf_keeps_unproved_line_styles_and_connector_tangents_closed() {
         let mut multiline = style(ArrowStyle::Arrow);
         multiline.line_type = LineRenderType::Double;
@@ -1216,7 +1247,7 @@ mod direct_pdf_preflight_contract {
         layer_trees_to_pdf, preflight_direct_pdf, DirectPdfExportOptions, DirectPdfPreflightLimit,
         DirectPdfPreflightLimits, DirectPdfPreflightLocation, DirectPdfPreflightReason as Reason,
     };
-    use rhwp::renderer::render_tree::{BoundingBox, ImageNode, RectangleNode};
+    use rhwp::renderer::render_tree::{BoundingBox, ImageNode, RawSvgNode, RectangleNode};
     use rhwp::renderer::{GradientFillInfo, PatternFillInfo, ShadowStyle, ShapeStyle};
 
     fn bounds() -> BoundingBox {
@@ -1243,6 +1274,34 @@ mod direct_pdf_preflight_contract {
 
     fn leaf(ops: Vec<PaintOp>) -> LayerNode {
         LayerNode::leaf(bounds(), None, ops)
+    }
+
+    #[test]
+    fn placed_svg_is_admitted_and_decoded_by_strict_direct_replay() {
+        let make_page = |source: &[u8]| {
+            page(leaf(vec![PaintOp::image(
+                BoundingBox::new(8.0, 8.0, 32.0, 32.0),
+                ImageNode::new(1, Some(source.to_vec())),
+                None,
+            )]))
+        };
+        let valid = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#;
+        let malformed = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect"#;
+        let options = DirectPdfExportOptions::default();
+        for source in [valid.as_slice(), malformed.as_slice()] {
+            let report = preflight_direct_pdf(
+                &[make_page(source)],
+                &options,
+                DirectPdfPreflightLimits::default(),
+            );
+            assert!(report.is_admitted(), "{:?}", report.issues);
+        }
+        let pdf = layer_trees_to_pdf(&[make_page(valid)]).unwrap();
+        assert!(pdf
+            .windows(b"/Subtype /Image".len())
+            .any(|bytes| bytes == b"/Subtype /Image"));
+        let error = layer_trees_to_pdf(&[make_page(malformed)]).unwrap_err();
+        assert!(error.contains("Skia image decode failed"), "{error}");
     }
 
     #[test]
@@ -1369,6 +1428,74 @@ mod direct_pdf_preflight_contract {
             layer_trees_to_pdf(&pages).unwrap_err(),
             report.issues[0].message
         );
+    }
+
+    #[test]
+    fn source_page_diagnostic_is_stable_across_different_selections() {
+        use rhwp::renderer::pdf::{layer_trees_to_pdf_with_source_pages, DirectPdfFailureStage};
+        let bad = page(leaf(vec![PaintOp::image(
+            bounds(),
+            ImageNode::new(1, Some(b"unrecognized image payload".to_vec())),
+            None,
+        )]));
+        let good = page(leaf(vec![]));
+        let options = DirectPdfExportOptions::default();
+        let selected = layer_trees_to_pdf_with_source_pages(
+            std::slice::from_ref(&bad),
+            &[vec![]],
+            &[],
+            &[129],
+            &options,
+        )
+        .unwrap_err();
+        let combined = layer_trees_to_pdf_with_source_pages(
+            &[good, bad],
+            &[vec![], vec![]],
+            &[],
+            &[128, 129],
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(selected.selection_index, Some(0));
+        assert_eq!(combined.selection_index, Some(1));
+        for failure in [selected, combined] {
+            assert_eq!(failure.source_page, Some(129));
+            assert_eq!(failure.backend, "direct");
+            assert_eq!(failure.stage, DirectPdfFailureStage::Preflight);
+            assert_eq!(failure.reason, Some(Reason::UnsupportedImageFormat));
+            assert_eq!(failure.suggested_backend, Some("svg"));
+            assert!(failure.to_string().contains("원본 130쪽"));
+            let runtime = rhwp::native_host::runtime::NativeRuntimeFailure::from(
+                rhwp::native_host::NativeHostError::DirectPdf(failure.clone()),
+            );
+            assert_eq!(runtime.code, "documentError");
+            assert_eq!(runtime.pdf_diagnostic, Some(failure));
+        }
+    }
+
+    #[test]
+    fn replay_error_reports_source_page_separately_from_static_preflight() {
+        use rhwp::renderer::pdf::{layer_trees_to_pdf_with_source_pages, DirectPdfFailureStage};
+        let bad = page(leaf(vec![PaintOp::raw_svg(
+            BoundingBox::new(8.0, 8.0, 20.0, 20.0),
+            RawSvgNode::new("<path".to_owned()),
+        )]));
+        let options = DirectPdfExportOptions::default();
+        assert!(preflight_direct_pdf(
+            std::slice::from_ref(&bad),
+            &options,
+            DirectPdfPreflightLimits::default(),
+        )
+        .is_admitted());
+        let failure =
+            layer_trees_to_pdf_with_source_pages(&[bad], &[vec![]], &[], &[129], &options)
+                .unwrap_err();
+        assert_eq!(failure.source_page, Some(129));
+        assert_eq!(failure.selection_index, Some(0));
+        assert_eq!(failure.stage, DirectPdfFailureStage::Replay);
+        assert_eq!(failure.reason, None);
+        assert_eq!(failure.suggested_backend, None);
+        assert!(failure.message.contains("raw SVG raster fallback failed"));
     }
 
     #[test]
@@ -1958,5 +2085,374 @@ mod direct_pdf_radial_gradient_contract {
                 .unwrap_err()
                 .contains("non-linear gradient fill"));
         }
+    }
+}
+
+// WMF paint도 같은 명시 공급 snapshot의 소유·중복 등록·저장 보존 계약을 따른다.
+#[cfg(feature = "native-skia")]
+mod metafile_font_snapshot {
+
+    use rhwp::document_core::queries::png_export::NativePngExporter;
+    use rhwp::document_core::queries::rendering::PngExportOptions;
+    use rhwp::{
+        model::{
+            bin_data::BinDataContent,
+            control::Control,
+            image::Picture,
+            paragraph::{CharShapeRef, LineSeg, Paragraph},
+            shape::CommonObjAttr,
+        },
+        paint::RenderProfile,
+        DocumentCore,
+    };
+    const SOURCE_FAMILY: &str = "RHWP Host Fixture";
+    const FONT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fonts/RHWPHostFixture-Regular.ttf"
+    ));
+
+    fn record(function: u16, parameters: &[u8]) -> Vec<u8> {
+        assert!(parameters.len().is_multiple_of(2));
+        [
+            ((3 + parameters.len() / 2) as u32).to_le_bytes().as_slice(),
+            function.to_le_bytes().as_slice(),
+            parameters,
+        ]
+        .concat()
+    }
+
+    fn document(family: &str) -> DocumentCore {
+        let mut wmf = [
+            1u16.to_le_bytes().as_slice(),
+            9u16.to_le_bytes().as_slice(),
+            0x300u16.to_le_bytes().as_slice(),
+            0u32.to_le_bytes().as_slice(),
+            1u16.to_le_bytes().as_slice(),
+            0u32.to_le_bytes().as_slice(),
+            0u16.to_le_bytes().as_slice(),
+        ]
+        .concat();
+        wmf.extend(record(
+            0x020c,
+            &[100i16.to_le_bytes(), 100i16.to_le_bytes()].concat(),
+        ));
+        let mut logfont = [
+            (-30i16).to_le_bytes(),
+            0i16.to_le_bytes(),
+            0i16.to_le_bytes(),
+            0i16.to_le_bytes(),
+            400i16.to_le_bytes(),
+        ]
+        .concat();
+        logfont.extend([0u8; 8]);
+        let mut name = [0u8; 32];
+        name[..family.len()].copy_from_slice(family.as_bytes());
+        logfont.extend(name);
+        wmf.extend(record(0x02fb, &logfont));
+        wmf.extend(record(0x012d, &0u16.to_le_bytes()));
+        wmf.extend(record(0x012e, &24u16.to_le_bytes()));
+        wmf.extend(record(
+            0x0521,
+            &[
+                1u16.to_le_bytes().as_slice(),
+                b"A\0",
+                60i16.to_le_bytes().as_slice(),
+                10i16.to_le_bytes().as_slice(),
+            ]
+            .concat(),
+        ));
+        wmf.extend(record(0, &[]));
+        let words = wmf.len() as u32 / 2;
+        wmf[6..10].copy_from_slice(&words.to_le_bytes());
+        let mut core = DocumentCore::from_bytes(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/saved/blank2010.hwp"
+        )))
+        .unwrap();
+        core.set_hangul2024_compat(false);
+        let mut doc = core.document().clone();
+        let mut picture = Picture {
+            common: CommonObjAttr {
+                treat_as_char: true,
+                width: 7500,
+                height: 7500,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        picture.image_attr.bin_data_id = 1;
+        doc.sections[0].paragraphs = vec![Paragraph {
+            char_count: 1,
+            char_shapes: vec![CharShapeRef {
+                start_pos: 0,
+                char_shape_id: 0,
+            }],
+            line_segs: vec![LineSeg {
+                line_height: 7500,
+                text_height: 7500,
+                baseline_distance: 6000,
+                ..Default::default()
+            }],
+            controls: vec![Control::Picture(Box::new(picture))],
+            ..Default::default()
+        }];
+        doc.bin_data_content = vec![BinDataContent {
+            id: 1,
+            extension: "wmf".into(),
+            data: wmf.into(),
+        }];
+        core.set_document(doc);
+        core
+    }
+
+    #[test]
+    fn png_exporter_supplies_wmf_only_font_from_its_snapshot_and_preserves_source() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = Directory(std::env::temp_dir().join(format!(
+            "rhwp-wmf-snapshot-{}-{}",
+            std::process::id(),
+            serial
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("fixture.ttf"), FONT).unwrap();
+        let exporter = NativePngExporter::new(
+            RenderProfile::Print,
+            PngExportOptions {
+                font_paths: vec![dir.0.clone()],
+                ..Default::default()
+            },
+        );
+        let without_snapshot =
+            NativePngExporter::new(RenderProfile::Print, PngExportOptions::default());
+        let mut automatic = document(SOURCE_FAMILY);
+        let mut explicit = document(SOURCE_FAMILY);
+        let source = rhwp::serializer::serialize_document(automatic.document()).unwrap();
+        let requests: serde_json::Value =
+            serde_json::from_str(&automatic.get_metafile_font_requests_native().unwrap()).unwrap();
+        assert!(
+            requests.as_array().unwrap().iter().any(|x| x["families"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name.as_str() == Some(SOURCE_FAMILY))),
+            "WMF에만 존재하는 가족을 실제로 요청한다"
+        );
+        explicit
+            .register_metafile_font_native(SOURCE_FAMILY, FONT, 0)
+            .unwrap();
+        let expected = without_snapshot.render_page(&explicit, 0).unwrap();
+        let missing = without_snapshot.render_page(&automatic, 0).unwrap();
+        assert!(
+            missing != expected,
+            "원본 공급 파일이 없는 대조군은 기존 fixture 글리프 출력과 다르다"
+        );
+        let supplied = exporter.render_page(&automatic, 0).unwrap();
+        assert!(
+            supplied == expected,
+            "쪽별 공급이 명시적으로 등록한 같은 원본 글꼴을 소비한다"
+        );
+        exporter.prepare_document(&mut automatic).unwrap();
+        assert!(
+            exporter.render_page(&automatic, 0).unwrap() == expected,
+            "같은 snapshot으로 다시 출력해도 같은 글리프를 소비한다"
+        );
+        assert!(
+            without_snapshot.render_page(&automatic, 0).unwrap() == missing,
+            "쪽에 공급한 글꼴은 공급 경로가 없는 다음 출력에 남지 않는다"
+        );
+        assert_eq!(
+            rhwp::serializer::serialize_document(automatic.document()).unwrap(),
+            source,
+            "paint 공급이 저장 IR과 원래 WMF 바이트를 바꾸지 않는다"
+        );
+    }
+}
+
+#[cfg(feature = "pdf-import")]
+#[test]
+fn direct_pdf_exposes_the_wingdings_bullet_between_adjacent_text() {
+    use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
+    use rhwp::renderer::pdf::layer_trees_to_pdf_with_options;
+    use rhwp::renderer::render_tree::{BoundingBox, TextRunNode};
+    use rhwp::renderer::TextStyle;
+
+    let run = TextRunNode {
+        text: "A\u{f09f}한".into(),
+        style: TextStyle {
+            font_family: "Noto Sans KR".into(),
+            font_size: 20.0,
+            ..Default::default()
+        },
+        baseline: 24.0,
+        char_shape_id: None,
+        para_shape_id: None,
+        section_index: None,
+        para_index: None,
+        char_start: None,
+        cell_context: None,
+        is_para_end: true,
+        is_line_break_end: false,
+        rotation: 0.0,
+        is_vertical: false,
+        char_overlap: None,
+        border_fill_id: 0,
+        field_marker: Default::default(),
+        layout_positions: None,
+        display_text: None,
+    };
+    let bounds = BoundingBox::new(0.0, 0.0, 180.0, 48.0);
+    let tree = PageLayerTree::with_profile(
+        bounds.width,
+        bounds.height,
+        LayerNode::leaf(bounds, None, vec![PaintOp::text_run(bounds, run)]),
+        RenderProfile::Print,
+    );
+    let mut options = DirectPdfExportOptions::default();
+    options
+        .font_paths
+        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("ttfs/opensource/NotoSansKR-Regular.ttf"));
+    let bytes = layer_trees_to_pdf_with_options(&[tree], &options).unwrap();
+    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(bytes, Default::default()).unwrap();
+    let extracted: String = pdf.extract_text(0).unwrap().split_whitespace().collect();
+    assert_eq!(extracted, "A•한");
+}
+
+#[cfg(feature = "pdf-import")]
+#[test]
+fn direct_pdf_subsets_the_original_font_without_losing_text_or_metrics() {
+    use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
+    use rhwp::renderer::pdf::layer_trees_to_pdf_with_options;
+    use rhwp::renderer::render_tree::{BoundingBox, TextRunNode};
+    use rhwp::renderer::TextStyle;
+    use ttf_parser::Face;
+
+    let source = include_bytes!("../ttfs/opensource/NotoSansKR-Regular.ttf");
+    let original = Face::parse(source, 0).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ttfs/opensource/NotoSansKR-Regular.ttf");
+    assert!(std::fs::read(&path).unwrap() == source);
+    let text = "Aé한";
+    let run = TextRunNode {
+        text: text.into(),
+        style: TextStyle {
+            font_family: "Noto Sans KR".into(),
+            font_size: 20.0,
+            ..Default::default()
+        },
+        baseline: 20.0,
+        char_shape_id: None,
+        para_shape_id: None,
+        section_index: None,
+        para_index: None,
+        char_start: None,
+        cell_context: None,
+        is_para_end: true,
+        is_line_break_end: false,
+        rotation: 0.0,
+        is_vertical: false,
+        char_overlap: None,
+        border_fill_id: 0,
+        field_marker: Default::default(),
+        layout_positions: None,
+        display_text: None,
+    };
+    let bounds = BoundingBox::new(0.0, 0.0, 180.0, 48.0);
+    let page = PageLayerTree::with_profile(
+        bounds.width,
+        bounds.height,
+        LayerNode::leaf(bounds, None, vec![PaintOp::text_run(bounds, run)]),
+        RenderProfile::Print,
+    );
+    let mut options = DirectPdfExportOptions::default();
+    options.font_paths.push(path.clone());
+    let bytes = layer_trees_to_pdf_with_options(std::slice::from_ref(&page), &options).unwrap();
+    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(bytes, Default::default()).unwrap();
+    let extracted: String = pdf.extract_text(0).unwrap().split_whitespace().collect();
+    assert_eq!(extracted, text);
+    let fonts = pdf.extract_embedded_fonts().unwrap();
+    assert_eq!(fonts.len(), 1, "the specified face supplies every glyph");
+    let embedded = &fonts[0].1;
+    assert!(
+        embedded.len() < source.len() / 4,
+        "unused outlines were embedded"
+    );
+    let face = Face::parse(embedded, 0).unwrap();
+    for ch in text.chars() {
+        let glyph = original.glyph_index(ch).unwrap();
+        assert_eq!(
+            face.glyph_bounding_box(glyph),
+            original.glyph_bounding_box(glyph)
+        );
+        assert_eq!(
+            face.glyph_hor_advance(glyph),
+            original.glyph_hor_advance(glyph)
+        );
+    }
+    assert!(
+        std::fs::read(path).unwrap() == source,
+        "the source font was changed"
+    );
+}
+
+#[cfg(feature = "pdf-import")]
+#[test]
+fn direct_pdf_outline_keeps_headings_and_selected_output_pages() {
+    use pdf_oxide::outline::Destination;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("samples/pr4093/outline_navigation_panel_demo.hwpx");
+    let doc = HwpDocument::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let pdf = doc.render_pages_pdf_direct_native(&[1, 0]).unwrap();
+    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(pdf, Default::default()).unwrap();
+    let items = pdf.get_outline().unwrap().unwrap();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(items[0].title.ends_with("총칙"), "{items:?}");
+    assert!(matches!(items[0].dest, Some(Destination::PageIndex(1))));
+    assert!(items[0].children[0].title.ends_with("목적"));
+    assert!(items[0].children[0].children[0].title.ends_with("배경"));
+    assert!(items[1].title.ends_with("본문 규정"));
+    assert!(matches!(items[1].dest, Some(Destination::PageIndex(0))));
+}
+
+#[cfg(feature = "pdf-import")]
+#[test]
+fn pdf_outlines_do_not_adopt_headings_from_an_omitted_section() {
+    use pdf_oxide::outline::Destination;
+    use rhwp::DocumentCore;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("samples/pr4093/outline_navigation_panel_demo.hwpx");
+    let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let mut document = core.document().clone();
+    let paragraphs = &mut document.sections[0].paragraphs;
+    let body_shape = paragraphs[0].para_shape_id;
+    let heading = paragraphs
+        .iter_mut()
+        .find(|paragraph| paragraph.text == "표가 낀 구간")
+        .unwrap();
+    // Keep the page break so the first heading on page 3 belongs to a
+    // section that starts on the omitted page 2.
+    heading.para_shape_id = body_shape;
+    core.set_document(document);
+
+    for bytes in [
+        core.render_pages_pdf_native(&[0, 2]).unwrap(),
+        core.render_pages_pdf_direct_native(&[0, 2]).unwrap(),
+    ] {
+        let pdf =
+            pdf_oxide::PdfDocument::from_bytes_with_limits(bytes, Default::default()).unwrap();
+        let roots = pdf.get_outline().unwrap().unwrap();
+        assert_eq!(roots.len(), 3, "{roots:?}");
+        assert!(roots[0].title.ends_with("총칙"), "{roots:?}");
+        assert!(roots[1].title.ends_with("표 뒤 하위 개요"), "{roots:?}");
+        assert!(matches!(roots[1].dest, Some(Destination::PageIndex(1))));
+        assert!(roots[2].title.ends_with("부칙"), "{roots:?}");
     }
 }

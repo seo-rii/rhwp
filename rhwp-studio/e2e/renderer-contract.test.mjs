@@ -1,5 +1,5 @@
 // 검사 유형: 관계형·고정형(합성 replay 계약값); 실물 페이지의 절대 px 핀은 추가하지 않는다.
-// 주석 갱신: 2026-11-05T19:53:05+09:00. 직전 파일 변경: 3ddf77af61b10a9ace10224588ad68841e79b2f1, 2026-11-01T14:26:00+09:00.
+// 주석 갱신: 2026-11-12T20:12:56+09:00; 직전 파일 커밋: 31f3cd4aa4, 2026-11-08T15:07:49+09:00.
 // 시각 측정: 2026-11-05, 96 DPI·2px raw. outline.hwp 전1쪽 Native/fresh WASM 각각 100.00%.
 // PDF 명시 TextPaint 대조군 전7쪽도 양쪽 최저 100.00%; 누락·쪽수 차이 없음. producer d53115fabc92bd392044d9b906c599baddb4368d.
 // 근거: mydocs/pr/assets/semanticist21-20261105-next10/validation/post8622/{summary.json,direct-reading.md}.
@@ -14,7 +14,7 @@ import { blake3 } from '@noble/hashes/blake3.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 
 import { comparePngBuffers } from './helpers.mjs';
-import { inspectCanvasKitRuntimeImageFailures } from './renderer-baseline-contract.mjs';
+import { inspectCanvasKitFontFallback, inspectCanvasKitRuntimeImageFailures } from './renderer-baseline-contract.mjs';
 import { makePatternImageReplayApi } from './pattern-image-replay-api.mjs';
 import { assertFootnoteMarkerBaselineReplay } from './footnote-marker-replay-contract.mjs';
 
@@ -762,6 +762,13 @@ try {
   ));
   ({ glyphOutlinePayloadResourceKey: glyphOutlinePayloadResourceKeyRuntime }
     = await vite.ssrLoadModule('/src/view/glyph-outline-payload-status.ts'));
+  const { textRequiresComplexShaping } = await vite.ssrLoadModule('/src/view/canvaskit/nominal-text-replay.ts');
+  assert.equal(textRequiresComplexShaping('\u{1F8AD}'), false,
+    'Wingdings의 bdash2에 대응하는 단독 기호는 공급된 명목 글리프로 재생한다');
+  for (const sequence of ['\u{1F8AD}\u{FE0F}', '\u{1F8AD}\u{200D}\u{1F8AD}', '\u{1F8AD}\u{0301}']) {
+    assert.equal(textRequiresComplexShaping(sequence), true,
+      '변형 선택자·연결자·결합 문자의 shaping 가드를 완화하지 않는다');
+  }
   const wasm = await vite.ssrLoadModule('@wasm/rhwp.js');
   svgGlyphRasterAvailable = typeof wasm.prepareStaticSvgRaster === 'function';
   if (svgGlyphRasterAvailable) {
@@ -836,6 +843,10 @@ function runExecutableTextReplay(op, {
   fillPaintErrorAt = null,
   requirePreparedFontFamilies = false,
   shapedTextAvailable = true,
+  shapedLine,
+  shapedClusters,
+  missingGlyphBounds,
+  lastResortGlyphIds,
 } = {}) {
   const events = [];
   const unsupportedOps = new Set();
@@ -851,6 +862,7 @@ function runExecutableTextReplay(op, {
 
     getGlyphIDs(text, count) {
       events.push({ type: 'font.getGlyphIDs', text, count });
+      if (this.typeface?.face === 'lastResort') return Uint16Array.from(lastResortGlyphIds);
       if (innerGlyphIdsByFace && /^[0-9인]+$/u.test(text)) {
         return Uint16Array.from(innerGlyphIdsByFace[this.typeface?.face] ?? [0]);
       }
@@ -868,6 +880,9 @@ function runExecutableTextReplay(op, {
     }
 
     getGlyphBounds(ids) {
+      if (missingGlyphBounds && ids.length === 1 && ids[0] === 0) {
+        return Float32Array.from(missingGlyphBounds[this.typeface?.face] ?? [0, 0, 0, 0]);
+      }
       return Float32Array.from(Array.from(ids).flatMap(() => [-4, -12, 4, 2]));
     }
 
@@ -888,6 +903,10 @@ function runExecutableTextReplay(op, {
   }
 
   const paragraph = {
+    didExceedMaxLines: () => false,
+    unresolvedCodepoints: () => [],
+    getShapedLines: () => shapedLine ? [shapedLine] : [],
+    getGlyphInfoAt: index => shapedClusters?.[index] ?? null,
     layout(width) {
       events.push({ type: 'paragraph.layout', width });
     },
@@ -988,8 +1007,11 @@ function runExecutableTextReplay(op, {
   };
   const fallbackTypeface = { face: 'fallback' };
   const symbolTypeface = symbolGlyphIds ? { face: 'symbol' } : null;
+  const manager = shapedTextAvailable ? { countFamilies: () => 1, getFamilyName: () => 'Physical test face' } : null;
   const renderer = new CanvasKitLayerRendererRuntime({
     Font: FakeFont,
+    FontWeight: { Normal: 400, Bold: 700 },
+    FontSlant: { Upright: 0, Italic: 1 },
     StrokeCap: { Round: 'round' },
     StrokeJoin: { Round: 'round' },
     PathEffect: {
@@ -1008,9 +1030,10 @@ function runExecutableTextReplay(op, {
     XYWHRect(x, y, width, height) {
       return { x, y, width, height };
     },
-  }, 'default', {}, fallbackTypeface, symbolTypeface, shapedTextAvailable ? {} : null,
+  }, 'default', {}, fallbackTypeface, symbolTypeface, manager,
   'Noto Sans KR', 'fonts/NotoSansKR-Regular.woff2', requirePreparedFontFamilies);
   renderer.unsupportedOps = unsupportedOps;
+  if (lastResortGlyphIds) renderer.additionalMathFallbackTypeface = { face: 'lastResort' };
   if (usePreparedTypeface) {
     renderer.findPreparedTypeface = (fontFamily) => ({
       typeface: preparedFaces
@@ -1018,14 +1041,14 @@ function runExecutableTextReplay(op, {
         : fontFamily === 'RHWP Old Hangul'
         ? null
         : { face: 'primary' },
-      fontManager: shapedTextAvailable ? {} : null,
+      fontManager: manager,
       fontFamily,
     });
   }
   const recordTextRunCoverageGaps = renderer.recordTextRunCoverageGaps.bind(renderer);
-  renderer.recordTextRunCoverageGaps = (textRun, codePoints) => {
+  renderer.recordTextRunCoverageGaps = (...args) => {
     events.push({ type: 'coverage.record' });
-    return recordTextRunCoverageGaps(textRun, codePoints);
+    return recordTextRunCoverageGaps(...args);
   };
   let fillPaintCreates = 0;
   renderer.makeFillPaint = (color) => {
@@ -1201,6 +1224,8 @@ function runExecutableGradientFillReplay() {
     gradientType: 2,
     centerX: 50,
     centerY: 50,
+    // 소비자는 bounds/중심 비율이 아니라 공통 생산자가 확정한 물리 원을 쓴다.
+    radialCircle: [7, 3, 13],
     colors: ['#ff0000', '#0000ff'],
     positions: [0, 1],
   };
@@ -2181,6 +2206,12 @@ assert.equal(
   1,
   'radial gradientFill replay should use a CanvasKit radial shader',
 );
+assert.deepEqual(
+  gradientFillReplay.events.filter((event) => event.type === 'shader.radial')
+    .map(({ center, radius }) => ({ center, radius })),
+  [{ center: [7, 3], radius: 13 }],
+  '원형 shader는 긴 축 반경을 재계산하지 않고 paint JSON의 물리 원을 소비한다',
+);
 assert.equal(
   gradientFillReplay.events.filter((event) => event.type === 'shader.delete').length,
   gradientFillReplay.events.filter((event) => event.type === 'shader.linear' || event.type === 'shader.radial').length,
@@ -2355,7 +2386,7 @@ for (const [label, body, baselinePattern] of [
 }
 requireSnippet(
   renderTextRunBody,
-  /MAX_TEXT_RUN_CODE_POINTS[\s\S]*?this\.recordTextRunCoverageGaps\(op, replayCodePoints\)[\s\S]*?const primaryGlyphIds = font\.getGlyphIDs[\s\S]*?const drawPass[\s\S]*?const runGlyphIds = new Uint16Array[\s\S]*?this\.drawCachedGlyphs\(/,
+  /MAX_TEXT_RUN_CODE_POINTS[\s\S]*?this\.recordTextRunCoverageGaps\(op, replayCodePoints, positionedSyloti\)[\s\S]*?const primaryGlyphIds = font\.getGlyphIDs[\s\S]*?const drawPass[\s\S]*?const runGlyphIds = new Uint16Array[\s\S]*?this\.drawCachedGlyphs\(/,
   'textRun replay should validate coverage once and reuse positioned glyphs across paint passes',
 );
 requireSnippet(
@@ -2550,6 +2581,61 @@ assert.equal(
   false,
   'unsupported complex-script effect combinations must fail before partial drawing',
 );
+
+// Cluster origins come from HWP while mark offsets and substituted glyph IDs come from SkParagraph.
+const positionedSyloti = {
+  type: 'textRun', bbox: { x: 3, y: 4, width: 60, height: 20 }, baseline: 15,
+  text: 'ꠇ꠆꠆', displayText: 'ꠇ꠆◌꠆', displayPositions: [0, 13, 28, 42, 42],
+  style: { fontSize: 20, ratio: 1.5, bold: true, italic: true },
+};
+const scriptCluster = (start, left) => ({
+  graphemeClusterTextRange: { start, end: start + 2 }, graphemeLayoutBounds: [left, 0, left + 10, 20],
+});
+const shapedLine = { baseline: 16, runs: [{
+  glyphs: Uint16Array.of(121, 122, 123, 124), offsets: Uint32Array.of(0, 3, 6, 9, 12),
+  positions: Float32Array.of(0, 16, 6, 14, 11, 16, 18, 15, 21, 16),
+}] };
+const shapedClusters = [scriptCluster(0, 0), scriptCluster(0, 0), scriptCluster(2, 11), scriptCluster(2, 11)];
+const shapedInk = runExecutableTextReplay(positionedSyloti, { shapedLine, shapedClusters });
+const ink = shapedInk.events.find(e => e.type === 'canvas.drawGlyphs');
+assert.deepEqual(ink?.glyphIds, [121, 122, 123, 124]);
+assert.deepEqual(ink?.positions, [0, 0, 9, -2, 28, 0, 38.5, -1]);
+assert.deepEqual([ink?.x, ink?.y], [3, 19]);
+assert.deepEqual(shapedInk.events.find(e => e.type === 'paragraphStyle.create')?.style.textStyle.fontStyle,
+  { weight: 700, slant: 1 });
+assert.equal(shapedInk.unsupportedOps.size, 0);
+const astralPrefix = runExecutableTextReplay({ ...positionedSyloti, text: '𝟘꠆',
+  displayText: '𝟘◌꠆', displayPositions: [0, 19, 32, 32] }, {
+  shapedLine: { baseline: 16, runs: [{ glyphs: Uint16Array.of(91, 92, 93),
+    offsets: Uint32Array.of(0, 4, 7, 10), positions: Float32Array.of(0, 16, 8, 16, 13, 16, 15, 16) }] },
+  shapedClusters: [scriptCluster(0, 0), scriptCluster(0, 0), scriptCluster(2, 8), scriptCluster(2, 8)],
+});
+assert.deepEqual(astralPrefix.events.find(e => e.type === 'canvas.drawGlyphs')?.positions,
+  [0, 0, 19, 0, 26.5, 0], 'UTF-8 cluster offsets must resolve to scalar origins after a surrogate pair');
+for (const options of [{ shapedTextAvailable: false }, { shapedLine, shapedClusters: [] }]) {
+  const missingShaping = runExecutableTextReplay(positionedSyloti, options);
+  assert.ok(missingShaping.unsupportedOps.has('textRun:scriptTextRequiresShaping'));
+  assert.ok(!missingShaping.events.some(e => e.type.startsWith('canvas.draw')));
+}
+const missingSign = { type: 'textRun', text: '\uA832',
+  bbox: { x: 2, y: 12, width: 14, height: 20 }, positions: [0, 14], style: { fontSize: 16 } };
+for (const [bounds, visible] of [[[1, -8, 9, 0], true], [[0, 0, 0, 0], false]]) {
+  const result = runExecutableTextReplay(missingSign, { usePreparedTypeface: true,
+    glyphIds: [0], fallbackGlyphIds: [0], missingGlyphBounds: { fallback: bounds } });
+  assert.equal(result.unsupportedOps.has('textRun:glyphMapping'), !visible);
+  if (visible) {
+    const fallback = result.events.find(e => e.type === 'canvas.drawGlyphs');
+    assert.deepEqual(fallback?.glyphIds, [0]);
+    assert.deepEqual(fallback?.positions, [0, 0]);
+  }
+}
+for (const id of [0, 77]) {
+  const result = runExecutableTextReplay(missingSign, { usePreparedTypeface: true,
+    glyphIds: [0], fallbackGlyphIds: [0], lastResortGlyphIds: [id],
+    missingGlyphBounds: { lastResort: [1, -9, 11, 0] } });
+  assert.equal(result.unsupportedOps.has('textRun:glyphMapping'), false);
+  assert.deepEqual(result.events.find(e => e.type === 'canvas.drawGlyphs')?.glyphIds, [id]);
+}
 
 const textEffectReplay = runExecutableTextReplay({
   type: 'textRun',
@@ -3643,8 +3729,9 @@ assert(
   'browser baseline must settle resources and capture the requested page at intrinsic scale',
 );
 assert(
-  rendererBaselineSource.includes('getCanvasKitReplayPlan?.(')
-    && rendererBaselineSource.includes('targetProfile,')
+  rendererBaselineSource.includes('getCanvasKitReplayPlan(')
+    && rendererBaselineSource.includes('window.__wasm.withPortableMetrics(() =>')
+    && rendererBaselineSource.includes('getCanvasKitReplayPlan(targetPageIndex, mode, targetProfile)')
     && rendererBaselineSource.includes("code: 'replayPlanUnavailable'")
     && rendererBaselineSource.includes("code: 'replayPlanEmpty'")
     && rendererBaselineSource.includes("code: 'replayPlanContractMismatch'")
@@ -3867,3 +3954,57 @@ assert.ok(
 );
 
 console.log('renderer backend contract guard passed');
+
+// CI harness classification only; never permits missing-font readiness or unrelated failures.
+const fontFallbackEvidence = {
+  runtime: {
+    activeBackend: 'canvas2d', backendFallbackReason: 'canvaskitResourcePreparationFailed',
+    request: { backend: { backend: 'canvaskit' } },
+    selection: { requestedBackend: 'canvaskit', effectiveBackend: 'canvas2d',
+      selectionReason: 'canvaskitResourcePreparationFailed', fallbackReason: 'canvaskitResourcePreparationFailed',
+      initializationError: null, selectionError: 'CanvasKit font family가 준비되지 않았습니다: Missing Face' },
+  },
+  fontPlan: { complete: true, requiredFontFamilies: ['Missing Face'], unavailableFonts: ['Missing Face'] },
+};
+assert.deepEqual(inspectCanvasKitFontFallback({}, 'canvaskit-default', fontFallbackEvidence), {
+  reason: 'canvaskitResourcePreparationFailed', missingFonts: ['Missing Face'], actualBackend: 'canvas2d',
+});
+assert.equal(inspectCanvasKitFontFallback({ canvaskitReadinessGate: true }, 'canvaskit-default', fontFallbackEvidence), null);
+assert.equal(inspectCanvasKitFontFallback({}, 'canvas2d', fontFallbackEvidence), null);
+for (const mutate of [
+  evidence => { evidence.fontPlan.complete = false; },
+  evidence => { evidence.fontPlan.unavailableFonts = []; },
+  evidence => { evidence.fontPlan.requiredFontFamilies = []; },
+  evidence => { evidence.runtime.activeBackend = 'canvaskit'; },
+  evidence => { evidence.runtime.selection.initializationError = 'GPU failed'; },
+  evidence => { evidence.replayPlanError = 'portable diagnostics failed'; },
+  evidence => { evidence.canvaskitRender = { lastRenderError: 'paint failed' }; },
+  evidence => { evidence.canvaskitRender = { imageFailures: ['decode failed'] }; },
+  evidence => { evidence.runtime.selection.selectionError = 'unrelated image preparation failed'; },
+  evidence => { evidence.runtime.selection.selectionError += ', Unverified Face'; },
+  evidence => { evidence.runtime.backendFallbackReason = 'unknown'; },
+  evidence => { evidence.runtime.selection.effectiveBackend = 'canvaskit'; },
+]) {
+  const evidence = structuredClone(fontFallbackEvidence);
+  mutate(evidence);
+  assert.equal(inspectCanvasKitFontFallback({}, 'canvaskit-default', evidence), null);
+}
+
+
+// #8664: 원문·소유는 남기되 명시적 크기 0/전진 0인 run에는 잉크가 없다.
+const zeroSizeTextOp = {
+  type: 'textRun', bbox: { x: 75, y: 115, width: 0, height: 12 },
+  text: 'Z'.repeat(137), baseline: 9.6, rotation: 0,
+  positions: new Array(138).fill(0), style: { fontSize: 0, ratio: 0 },
+};
+const zeroSizeReplay = runExecutableTextReplay(zeroSizeTextOp);
+assert.equal(zeroSizeReplay.error, null);
+assert.equal(zeroSizeReplay.unsupportedOps.size, 0, '명시적 크기 0은 유효한 잉크 없는 replay다');
+assert.equal(zeroSizeReplay.events.some(event => event.type.startsWith('canvas.draw') || event.type === 'font.getGlyphIDs'), false,
+  '숨은 원문을 대체 글리프로 그리지 않는다');
+for (const style of [{ fontSize: 12, ratio: 0 }, { fontSize: -1, ratio: 0 },
+  { fontSize: 0, ratio: -1 }, { fontSize: NaN, ratio: 0 }, { fontSize: 0, ratio: Infinity }]) {
+  const replay = runExecutableTextReplay({ ...zeroSizeTextOp, style });
+  assert.equal(replay.unsupportedOps.has('textRun:invalidGeometry'), true,
+    '음수·비유한 값과 크기 있는 장평 0은 거절한다');
+}

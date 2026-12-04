@@ -349,6 +349,12 @@ PR 생성은 별도 승인을 받는다. GitHub 설정을 직접 바꾸는 O1·O
 - push에서 검증이 끝난 reference-only 변경을 다시 full lane으로 실행할 이유가 없다면 event filter에서
   억제한다. PR 설정을 그대로 복사하지 않는다.
 
+Draft PR의 자동 검증은 job 조건에서 생략한다. Draft에서 Ready for review로 전환하면 같은 커밋도
+`ready_for_review` 이벤트로 검증한다. 다시 Draft로 전환하면 `converted_to_draft` 이벤트가 같은 PR의
+동시 실행 그룹에서 진행 중인 검증을 취소한다. Draft의 생략된 집계는 `Draft Build & Test`로 표시해
+필수 검사 `Build & Test`와 구분한다. CI Impact Policy는 live PR의 Draft 상태를 확인한 뒤 판정하며,
+기본 브랜치에 변경이 반영되면 이 조건이 활성화된다.
+
 ### 7.2 `paths-ignore` 의미
 
 `paths-ignore`는 변경 파일이 **모두** ignore pattern에 맞을 때만 workflow를 억제한다. 한 commit에
@@ -399,6 +405,55 @@ CI 영향 분류와 trigger mirror는 다음 파일에 있다.
 
 관련 파일을 바꾼 경우 실제 존재하는 테스트만 선택해 실행하고, 변경 기록에 명령과 결과를 적는다. 경로
 필터 변경에는 적어도 classifier·policy의 Node test와 해당 CI·CodeQL workflow Python test를 포함한다.
+
+### 7.4.1 frontend Canvas와 Native PDF 검증의 분리 (#9097)
+
+`frontend_canvas_required`는 알려진 Studio 화면 소스와 직접 Canvas 글꼴 회귀를 선택한다.
+이 축이 켜지면 Frontend package gates에서 standard release + wasm-opt WASM을 한 번 만들고
+기존 package 검사와 Canvas 검사에 재사용한다. 개발용 WASM 빌드는 같은 job에서 실행하지 않는다.
+
+`scripts/frontend-canvas-gates.mjs`는 빌드 manifest의 최적화·모드·JS/WASM hash를 확인하고,
+실제 브라우저 초기화 응답을 같은 hash와 대조한다. #9077의 실제 setter/원시 setter 대조,
+기존 legacy/layer Canvas 비교와 선택 CanvasKit readiness를 실행한다. Native CLI·PDF를 빌드하거나
+내보내지 않는다. 기존 browser baseline 실행기의 `readiness-only` 선택 계약을 사용한다.
+
+`render_required`는 기존 전체 Render Diff를 계속 선택한다. Rust renderer·WASM/글꼴 입력·PDF,
+Studio 공개 자원·package/build 설정·알 수 없는 경로는 해당 전체 축을 유지하며,
+frontend Canvas와 혼합되면 필요한 두 축을 합친다. 분류 실패·누락은 full lane으로 닫는다.
+일반 command·unit 변경의 기존 선택 경로는 유지한다. 모든 `.ts` 변경의 시각 검사를 끄는 규칙은 아니다.
+
+정책 v9는 `fc` 축을 status에 포함한다. Canvas 축을 선택한 CI는 최적화 빌드와 실제 브라우저
+step이 각각 completed/success여야 하며, package job의 success만으로 대체하지 않는다.
+review-only 재사용에서는 검증한 code candidate와 실행 신원을 확인하는 기존 계약을 유지한다.
+처음 정책을 바꾸는 PR은 trusted base의 기존 분류에 따라 Full CI가 실행될 수 있다.
+그 실행 시간을 frontend-only 선택 실행의 개선 실측으로 보고하지 않는다.
+
+#### Render Diff와 Visual Sweep 결과 찾기
+
+Actions 실행의 해당 시도에서 `Canvas visual diff` 작업 요약을 열면 비교 종류, 기존 판정 또는 참고 결과,
+실제 비교한 문서·쪽, 근거 파일의 경로와 SHA-256을 확인할 수 있다. 같은 색인은 `render-diff-artifacts`의
+`output/render-diff-build/evidence.md`에 포함된다. 요약의 다운로드 링크는 해당 작업이 올린 artifact ID를
+가리킨다. Canvas legacy/layer, Direct/compatibility PDF, CanvasKit readiness는 각각 기존 gate 결과를
+기록한다. Canvas와 compatibility PDF raster 비교는 참고용이다.
+
+`build.json`의 source SHA는 실제 WASM 빌드에 사용한 checkout을 뜻한다. PR head와 합친 커밋을 빌드하면
+두 SHA가 다를 수 있다. `consumption/`에는 브라우저가 받은 WASM 해시, `native-build.txt`에는 Native PDF
+CLI의 빌드 소스와 실행 파일 해시가 있다. 이전 artifact는 남아 있는 기록만 표시한다.
+
+ZIP이나 압축을 푼 디렉터리에 같은 색인 명령을 실행할 수 있다. 아래 예는 run `44925877031`의 첫 번째 시도다.
+
+```sh
+python3 scripts/render_diff_evidence.py render-diff-artifacts.zip \
+  --run-url https://github.com/edwardkim/rhwp/actions/runs/44925877031/attempts/1 \
+  --pr-head f0f9fc76b4306aef9571467e1a3453eee6e68ff4 \
+  --tested-sha 83835e4daf912fc4af47c69f415a72bf61b6aa94 --json-output evidence.json
+```
+
+실제로 실행한 [Print Visual Sweep](verification/visual_sweep_guide.md)의 실루엣 결과를 함께 찾으려면
+입력 루트 아래 결과 디렉터리를 `--print-sweep <상대 경로>`로 지정한다. Native와 fresh WASM에 대해
+반복 지정할 수 있다. Print 출처가 기록된 완료 manifest와 쪽 목록·raw 일치율이 같은 `silhouette.tsv`가 함께 있어야
+두 파일이 표시된다. 기준 PDF의 인쇄 출처와 PR 판정은 Visual Sweep 절차에 따라 확인한다.
+색인 명령은 기존 파일만 읽으므로 비교·빌드·캡처를 다시 실행할 필요가 없다.
 
 ### 7.5 workflow PR의 후행 review 기록
 
@@ -698,6 +753,43 @@ gh workflow run cache-generation-sweep.yml --repo edwardkim/rhwp \
   현재 runner 존재의 근거로 쓰지 않는다.
 - runner 추가·삭제·label 변경은 O4이며, 동시 쓰기 경로·도구 설치·cache·메모리 격리를 먼저 설계한다.
 
+#### 10.2.1 Linux 제품 작업의 OS 기준
+
+제품 CI의 빌드·검사·archive producer/consumer, WASM·확장·Pages 빌드, CodeQL 분석과
+Oracle·layout advisory의 제품 실행은 `ubuntu-24.04`를 사용한다. metadata·정책 감사·게시
+제어 작업과 별도 Gym benchmark의 `ubuntu-latest`는 제품 baseline으로 간주하지 않는다.
+CLI 배포의 기존 `ubuntu-24.04`/`ubuntu-24.04-arm`과 macOS·Windows matrix는 유지한다.
+Rust·Node 버전 고정과 OS 고정은 별개다. OS를 고정해도 같은 LTS 이미지의 도구·패키지가
+갱신될 수 있으므로 실제 runner image version·도구 버전과 source SHA를 결과에 남긴다.
+
+Fuzz smoke와 Full Renderer Sweep은 schedule·기본 수동 실행에서 24.04를 사용한다.
+기존 `workflow_dispatch`의 `runner_image=ubuntu-26.04`만 명시적 호환성 대조로 허용한다.
+허용값 밖의 입력이나 선택 불일치는 checkout 전에 실패하며 자동 26.04 job은 추가하지 않는다.
+새 OS의 runner 가용성은 live 실행으로 확인한다. GitHub workflow 실행은 승인 뒤 수행한다.
+
+Fuzz의 sanitizer build와 run은 모두 `--codegen-units 16`을 사용한다. 같은 source·nightly의
+로컬 대조에서 기본 단일 단위의 peak RSS는 16.64 GiB, 분할은 13.18 GiB였다. 이는
+[표준 runner의 16 GB RAM](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)에
+맞추기 위한 빌드 자원 보완이며, 원격 exit 143의 OOM 원인을 확정하는 근거는 아니다.
+ASan·coverage·debug/overflow 검사, 기본 60초·입력별 30초·RSS 2 GiB는 유지한다.
+RSS 2 GiB는 퍼징 프로세스의 제한이며 컴파일러 메모리 한도가 아니다. 빌드 단계에서
+`free -m`·`nproc`와 GNU time의 실제 peak RSS를 남긴다. cache 상태·host/proc-macro
+재사용·CPU 차이를 기록하고 로컬 시간만으로 원격 완료나 같은 퍼징 throughput을 단정하지 않는다.
+
+네이티브 build cache의 key와 restore prefix에는 `ubuntu-24.04` 또는 선택한 OS를 넣는다.
+일반 `Linux-` prefix로 이전 OS의 산출물을 복원하지 않는다. 기존 cache를 삭제할 필요는 없으며,
+새 namespace의 첫 실행은 cold build와 cache 생성 비용을 관찰한다.
+
+Native host Linux 패키지는 24.04에서 빌드하고 `scripts/verify-linux-abi.py`로 실제 ELF의
+glibc 요구 버전이 2.39 이하인지 로드 전에 검사한다. 이후 기존 capability·패키징·headless
+편집·저장·재열기 검증을 수행한다. 자세한 명령과 소비 의존성은
+[Native 패키징 안내](../../bindings/Native/examples/PACKAGING.md)를 따른다.
+
+devel 반영만으로 main의 schedule·태그 배포 workflow가 바뀌지는 않는다. main 승격은 별도
+승인된 PR과 해당 source 검증으로 진행하고, 성공한 devel 검사나 로컬 Docker 실행을
+main·GitHub runner 실행 성공으로 대신하지 않는다. Fuzz의 과거 exit 143은 종료 계기가
+확정되지 않았으므로 OS 기준 보완을 그 종료 원인의 입증이나 영구 해결로 기록하지 않는다.
+
 ### 10.3 Git LFS
 
 LFS quota와 smudge 실패는 Actions cache 문제와 별개다. pointer만 있는 파일을 정상 blob으로 오인하거나,
@@ -788,3 +880,13 @@ gh workflow enable <workflow-file> --repo edwardkim/rhwp
 새 GitHub 운영 절차가 생기면 먼저 이 문서의 기존 등급과 수명주기로 표현할 수 있는지 확인한다. 별도
 매뉴얼이 필요하면 이 문서에 경계와 라우팅만 추가한다. 정보구조 또는 canonical 관계를 바꾸면
 [문서 링크와 메타데이터 로컬 검사](markdown_link_check_guide.md)를 실행한다.
+
+## PR CI 요약 코멘트
+
+devel 대상 PR에는 CI, CodeQL, Render Diff의 현재 head·run·attempt를 확인한 보고 코멘트 하나를 유지한다. 실패 job과 실제 완료된 시각 검증 단계는 GitHub 실행 기록에 연결한다. 검증 항목, 결과, 리뷰 포인트, 근거를 한 표에 표시한다. 실패 단계와 취소 작업을 먼저 표시하고 해당 head에서 확인한 실행만 포함한다. «최근 실행 갱신»은 표에 포함된 GitHub 실행의 가장 최근 updated_at을 UTC로 표시한다. 이 코멘트의 게시 여부는 병합 판정에 사용하지 않는다.
+
+Render Diff는 `output/render-diff-build/evidence.json`(schema_version 1)을 수치와 출처의 공통 색인으로 쓴다. `run_id`, `run_attempt`, `pr_head`, `tested_sha`로 실행을 구별한다. `comparisons`의 검사별 `metrics`, `pages`, `evidence` 및 `files`의 경로별 SHA-256을 사용하면 Markdown 없이 결과를 읽을 수 있다. 빌드와 실행 증거는 `build`, `native_build`, `consumption`에 기록한다. 실제 측정이 확인된 Print만 포함하며, 측정 커밋과 TSV 해시·쪽·점수가 일치해야 한다.
+
+새로 생성한 색인의 `pr_event_base`는 PR 이벤트에 기록된 기준 SHA이고, `tested_tree`는 실제 측정 checkout의 tree SHA다. `tested_merge_first_parent`는 측정 커밋에 부모가 두 개 있고 두 번째 부모가 제출 head와 일치할 때 기록한다. 이벤트 base가 실행 사이에 전진할 수 있으므로 두 값을 별도로 대조한다. PR merge로 확인할 수 없으면 첫 부모는 `null`이며, 과거 색인에는 세 필드가 없을 수 있다.
+
+보고 workflow는 현재 attempt가 올린 소형 `render-diff-index-<run_id>-<attempt>`의 JSON만 읽는다. 압축을 디스크에 풀거나 PR 코드를 실행하지 않는다. 결과 파일이 없는 완료 단계는 결과 미확인으로 표시한다. 기본 브랜치 반영 뒤 실제 PR에서 최초 코멘트 ID와 재실행 뒤 ID가 같은지 확인한다.

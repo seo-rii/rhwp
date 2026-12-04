@@ -82,8 +82,11 @@ fn snap_base_left(edge: i32, pitch: i32) -> i32 {
 pub struct ParagraphBox {
     horizontal: Range<i32>,
     origin_is_derivable: bool,
+    /// 표 칸의 "한 줄로 입력"(`lineWrap=SQUEEZE`). 한/글은 저장 줄 하나에 글을 자간으로
+    /// 밀어 넣고 넘치면 겹쳐 찍는다 — 저장 줄이 상자보다 크게 넘쳐도 줄을 다시 나누지 않는다.
+    line_wrap_squeeze: bool,
 }
-crate::storage::clone_fields!(ParagraphBox, {horizontal, origin_is_derivable});
+crate::storage::clone_fields!(ParagraphBox, {horizontal, origin_is_derivable, line_wrap_squeeze});
 
 impl ParagraphBox {
     /// A column-relative box: `[margin_left, column_width - margin_right]`, the
@@ -92,6 +95,7 @@ impl ParagraphBox {
         Self {
             horizontal,
             origin_is_derivable: true,
+            line_wrap_squeeze: false,
         }
     }
 
@@ -178,6 +182,19 @@ impl ParagraphBox {
     /// `segment_width` still comes from the column box and still takes the
     /// geometry pitch, which is the exposure Task 3 measured. Fixing the
     /// empty-list marker placement is the prerequisite for removing this.
+    /// 칸의 줄바꿈 방식을 싣는다. `true` 는 "한 줄로 입력"(SQUEEZE) 칸이다.
+    pub(crate) fn with_line_wrap_squeeze(self, line_wrap_squeeze: bool) -> Self {
+        Self {
+            line_wrap_squeeze,
+            ..self
+        }
+    }
+
+    /// 저장 줄이 상자보다 넘쳐도 그 줄 나눔을 유지하는 "한 줄로 입력" 칸 상자인가.
+    pub(crate) fn line_wrap_squeeze(&self) -> bool {
+        self.line_wrap_squeeze
+    }
+
     pub(crate) fn with_derivable_origin(self, origin_is_derivable: bool) -> Self {
         Self {
             origin_is_derivable: self.origin_is_derivable && origin_is_derivable,
@@ -216,6 +233,7 @@ impl ParagraphBox {
         Self {
             horizontal,
             origin_is_derivable: true,
+            line_wrap_squeeze: false,
         }
     }
 
@@ -282,6 +300,11 @@ impl ParagraphBox {
             .with_derivable_origin(matches!(head_type, HeadType::None | HeadType::Outline))
     }
 
+    /// 원점을 발행할 수 없는 목록의 폭만으로 원점까지 인증하지 않는다.
+    pub(crate) fn origin_is_derivable(&self) -> bool {
+        self.origin_is_derivable
+    }
+
     /// The box after the geometry pitch — the single source for both the
     /// published record and the carved frame.
     pub(crate) fn effective(&self) -> Range<i32> {
@@ -338,6 +361,7 @@ impl ParagraphBox {
         // [#7408] `effective()` 가 원점을 접었으면 그 사실을 프레임이 알아야 한다.
         // 모르면 저장 행의 **참 원점**을 접힌 0 과 그대로 견주어 반드시 어긋난다.
         frame.origin_is_authoritative = self.origin_is_derivable;
+        frame.line_wrap_squeeze = self.line_wrap_squeeze;
         frame
     }
 
@@ -466,6 +490,7 @@ pub(crate) struct LayoutFrame {
     pub(crate) minimum_width: i32,
     /// 저장 HWPX의 KoPub 양쪽 정렬 줄은 공백을 글꼴 전진폭까지 줄일 수 있다.
     pub(crate) kopub_justified_space: bool,
+    pub(crate) line_wrap_squeeze: bool,
     /// [#7408] horizontal.start가 이 문단의 실제 원점인지 나타낸다.
     /// ParagraphBox가 목록 문단 원점을 보류하면 effective()는 0..width로 접지만,
     /// 저장 LineSeg는 실제 column_start를 유지한다. 같은 폭을 원점 차이로 기각하면
@@ -477,7 +502,7 @@ pub(crate) struct LayoutFrame {
     /// [`ParagraphBox::content_width_px`]가 내용 폭을 4 HWPUNIT 격자로 내린다(#7412).
     rows: Vec<PhysicalRow>,
 }
-crate::storage::clone_fields!(LayoutFrame, {horizontal, top, exclusions, current_intervals, next_geometry_event, minimum_width, kopub_justified_space, origin_is_authoritative, rows});
+crate::storage::clone_fields!(LayoutFrame, {horizontal, top, exclusions, current_intervals, next_geometry_event, minimum_width, kopub_justified_space, line_wrap_squeeze, origin_is_authoritative, rows});
 
 /// Snapshot for operations that only carve geometry and append physical rows.
 /// Previously committed rows and immutable frame geometry remain in the frame.
@@ -500,6 +525,7 @@ impl LayoutFrame {
             next_geometry_event: None,
             minimum_width: MINIMUM_USABLE_INTERVAL_HWP,
             kopub_justified_space: false,
+            line_wrap_squeeze: false,
             origin_is_authoritative: true,
             rows: Vec::new(),
         }
@@ -1174,6 +1200,7 @@ mod tests {
             next_geometry_event: None,
             minimum_width: 1,
             kopub_justified_space: false,
+            line_wrap_squeeze: false,
             origin_is_authoritative: true,
             rows: Vec::new(),
         }

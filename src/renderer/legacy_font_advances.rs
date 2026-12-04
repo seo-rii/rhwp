@@ -4,10 +4,13 @@
 //! 휴먼명조의 굵은 한글은 일반 전진보다 약 5% 넓다. 표시할 TTF의
 //! 윤곽선 폭을 바꾸지 않고 글자 사이의 전진에만 반영한다.
 
+pub(super) mod tracking;
+
 use super::style_resolver::ResolvedStyleSet;
-use super::TextStyle;
+use super::{LatinSlotMetrics, TextStyle};
 use crate::model::document::Document;
 use crate::model::style::NativeFontProgram;
+use tracking::is_verified_family;
 
 pub(crate) const HUMAN_HFT_METRIC_FACE: &str = "HumanMyeongJo-HFT";
 pub(crate) const HANYANG_HFT_METRIC_FACE: &str = "한양신명조 (HFT)";
@@ -17,9 +20,7 @@ const MALGUN_BOLD_DECORATION_METRIC_FACE: &str = "MalgunGothic-HancomBoldDecorat
 /// 같은 원본 HFT 프로그램의 2020·2024 Print에서 확인된 굵기 전진이다.
 /// 실제 공급 프로그램의 소유 확인은 글리프 측정 단계에서 별도로 수행한다.
 pub(crate) fn has_verified_hft_bold_tracking_source(face: &crate::model::style::Font) -> bool {
-    !face.is_embedded
-        && face.alt_type == 2
-        && matches!(face.name.trim(), "신명 중고딕" | "Sinmyeong Junggothic")
+    !face.is_embedded && face.alt_type == 2 && is_verified_family(&face.name)
 }
 
 pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedStyleSet) {
@@ -116,6 +117,23 @@ pub(crate) fn measurement_bold(
 /// 독립 Print의 Type3 /Widths는 일반 폭과 같고 TJ만 약0.05em 더 전진한다.
 pub(crate) fn has_bold_tracking(style: &TextStyle) -> bool {
     style.bold && style.metric_font_family.as_deref() == Some(HANYANG_HFT_METRIC_FACE)
+}
+
+pub(crate) fn uses_hanyang_bracket_ink_without_tracking(
+    style: &TextStyle,
+    latin: Option<&LatinSlotMetrics>,
+    ch: char,
+) -> bool {
+    // 채점 기준 HWP5의 독립 한컴 2020·2024 Print에서 굵은 대괄호는
+    // 윤곽에 획을 더하면서 자체 전진을 유지한다. 숫자는 같은 family라도
+    // sample16의 날짜처럼 Type3 굵기 전진을 쓰므로 기존 계약을 유지한다.
+    style.bold
+        && !style.italic
+        && !style.source_hwp3_hft_bold
+        && matches!(ch, '[' | ']')
+        && latin.map_or(style.metric_font_family.as_deref(), |slot| {
+            slot.metric_font_family.as_deref()
+        }) == Some(HANYANG_HFT_METRIC_FACE)
 }
 
 fn fixed_ascii_face(face: Option<&str>) -> bool {

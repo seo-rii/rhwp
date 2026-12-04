@@ -3,20 +3,19 @@
 //! 원본 PNG의 straight RGB를 보존한다. 색·마스크는 각각 장치 표본을 낸 뒤
 //! 합성하므로, backend의 PNG 디코딩으로 투명 픽셀 아래 색을 먼저 잃지 않는다.
 
-#[path = "print_alpha_core.rs"]
-mod core;
-use core::{bayer_rank, print_color};
-
 use std::io::Cursor;
 
-use super::{memoized, print_codec, print_tone, Conversion};
+use super::{
+    memoized,
+    print_alpha_core::{bayer_rank, print_color},
+    print_codec, print_tone, Conversion,
+};
 use crate::model::image::ImageEffect;
 use crate::paint::{ResolvedImageKind, ResolvedImagePayload};
 use crate::renderer::render_tree::ImageNode;
 
-pub(super) fn eligible(image: &ImageNode) -> bool {
-    image.hancom2024_print_bitmap
-        && image.effect == ImageEffect::RealPic
+pub(super) fn eligible_picture(image: &ImageNode) -> bool {
+    image.effect == ImageEffect::RealPic
         && image.brightness == 0
         && image.contrast == 0
         && image.opacity == 1.0
@@ -33,6 +32,10 @@ pub(super) fn eligible(image: &ImageNode) -> bool {
         && image.data.as_deref().is_some_and(|data| {
             data.starts_with(b"\x89PNG\r\n\x1a\n") && !super::png_sampling::pdf_source(data)
         })
+}
+
+pub(super) fn eligible(image: &ImageNode) -> bool {
+    image.hancom2024_print_bitmap && eligible_picture(image)
 }
 
 pub(super) fn payload(image: &ImageNode, width_points: f64) -> Option<ResolvedImagePayload> {
@@ -66,20 +69,39 @@ pub(super) fn payload(image: &ImageNode, width_points: f64) -> Option<ResolvedIm
     })
 }
 
-/// 색과 coverage를 따로 표본화하는 공통 payload를 생성한다.
-/// 복원한 straight RGB와 원본 PArgb의 색 전달 계약은 호출자가 구분한다.
-pub(super) fn encode_planes(
-    rgba: image::RgbaImage,
-    quality: u8,
-    color: impl Fn(u8, u8) -> u8,
+/// PNG의 부드러운 가장자리 Print는 무손실 RGB 평면과 1bit 마스크를 따로 보낸다.
+/// 색은 효과 전 원 alpha의 전달색이며, 새 coverage로 다시 premultiply하지 않는다.
+pub(super) fn encode_effect_planes(
+    mut pixels: image::RgbaImage,
+    coverage: &image::GrayImage,
 ) -> Option<Vec<u8>> {
-    encode_planes_with_palette(rgba, quality, true, color)
+    if pixels.dimensions() != coverage.dimensions() {
+        return None;
+    }
+    for ((x, y, pixel), alpha) in pixels.enumerate_pixels_mut().zip(coverage.pixels()) {
+        let opaque = alpha[0] == 255 || alpha[0] > bayer_rank(x, y);
+        let source_alpha = pixel[3];
+        for channel in &mut pixel.0[..3] {
+            *channel = if opaque {
+                print_color(*channel, source_alpha)
+            } else {
+                255
+            };
+        }
+        pixel[3] = if opaque { 255 } else { 0 };
+    }
+    let mut bytes = Cursor::new(Vec::new());
+    pixels.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+    let mut bytes = bytes.into_inner();
+    super::png_sampling::mark_print_separate_alpha(&mut bytes);
+    Some(bytes)
 }
 
-pub(super) fn encode_planes_with_palette(
+/// 색과 coverage를 따로 표본화하는 공통 RGB555 payload를 생성한다.
+/// 복원한 straight RGB와 원본 PArgb의 색 전달 계약은 호출자가 구분한다.
+pub(super) fn encode_planes(
     mut rgba: image::RgbaImage,
     quality: u8,
-    quantize: bool,
     color: impl Fn(u8, u8) -> u8,
 ) -> Option<Vec<u8>> {
     let (width, height) = rgba.dimensions();
@@ -93,9 +115,7 @@ pub(super) fn encode_planes_with_palette(
         }
         pixel[3] = 255;
     }
-    if quantize {
-        super::print_rgb555::quantize(rgba.as_mut(), width, height)?;
-    }
+    super::print_rgb555::quantize(rgba.as_mut(), width, height)?;
     let jpeg = print_codec::encode_rgb(image::DynamicImage::ImageRgba8(rgba).to_rgb8(), quality)?;
     let pixels = print_tone::decode_jpeg_fill_rgb(&jpeg)?.into_raw();
     let mut combined = Vec::with_capacity(mask.len() * 4);
