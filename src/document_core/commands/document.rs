@@ -238,16 +238,41 @@ impl DocumentCore {
     }
 
     fn from_bytes_inner(data: &[u8], password: Option<&[u8]>) -> Result<DocumentCore, HwpError> {
+        Ok(Self::from_bytes_while(data, password, &|| true)?.expect("open is never cancelled"))
+    }
+
+    /// Build a private candidate that the caller can discard at any checkpoint.
+    pub(crate) fn from_bytes_while(
+        data: &[u8],
+        password: Option<&[u8]>,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<DocumentCore>, HwpError> {
+        if !keep_opening() {
+            return Ok(None);
+        }
         let source_format = crate::parser::detect_format(data);
         #[cfg(feature = "pdf-import")]
         if source_format == crate::parser::FileFormat::Pdf {
             let options = crate::parser::pdf::PdfImportOptions::with_password(password)
                 .map_err(|e| HwpError::InvalidFile(format!("PDF 오류: {e}")))?;
-            return Self::from_pdf_bytes(data, &options);
+            let result = Self::from_pdf_bytes(data, &options);
+            return if keep_opening() {
+                result.map(Some)
+            } else {
+                Ok(None)
+            };
         }
-        let parsed = crate::parser::parse_document_for_core(data, password, false)
-            .map_err(|e| HwpError::InvalidFile(e.to_string()))?;
-        Self::from_parsed_document(parsed, source_format)
+        let parsed = crate::parser::parse_document_for_core(data, password, false);
+        if !keep_opening() {
+            return Ok(None);
+        }
+        let parsed = parsed.map_err(|e| HwpError::InvalidFile(e.to_string()))?;
+        Self::from_parsed_document_with_storage_while(
+            parsed,
+            source_format,
+            &crate::storage::Unbounded,
+            keep_opening,
+        )
     }
 
     fn from_parsed_document(
@@ -268,6 +293,25 @@ impl DocumentCore {
         source_format: crate::parser::FileFormat,
         storage: &S,
     ) -> Result<DocumentCore, HwpError>
+    where
+        S::Error: std::fmt::Display,
+    {
+        let keep_opening = || true;
+        let core = Self::from_parsed_document_with_storage_while(
+            parsed,
+            source_format,
+            storage,
+            &keep_opening,
+        )?;
+        Ok(core.expect("open is never cancelled"))
+    }
+
+    fn from_parsed_document_with_storage_while<S: crate::storage::Storage>(
+        parsed: crate::parser::ParsedDocument,
+        source_format: crate::parser::FileFormat,
+        storage: &S,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<DocumentCore>, HwpError>
     where
         S::Error: std::fmt::Display,
     {
@@ -386,7 +430,13 @@ impl DocumentCore {
             && !hwp5_origin_hwpx
             && !hwpx_with_hwp_line_rules
             && !document.layout_profile().hwp3_native_layout();
+        if !keep_opening() {
+            return Ok(None);
+        }
         let validation_report = Self::validate_linesegs(&document, check_textrun_reflow);
+        if !keep_opening() {
+            return Ok(None);
+        }
 
         // lineSegArray가 없는 문단에 대해 합성 LineSeg 생성.
         // XML 파서는 linesegarray 부재 문단의 line_segs 를 빈 채 보존하므로(#1380)
@@ -526,15 +576,24 @@ impl DocumentCore {
             validation_report,
         };
 
+        if !keep_opening() {
+            return Ok(None);
+        }
         tac_cache_repair::repair(&mut doc.document, &doc.styles, DEFAULT_DPI);
         doc.rebuild_embedded_exact_font_sources();
         doc.repair_reparsed_split_cell_cache();
-        doc.try_recompose_all_with_horizontal_shaping(storage)
-            .map_err(|error| {
-                HwpError::InvalidFile(format!("PDF 오류: PDF composition: {error}"))
-            })?;
-        doc.paginate_with_storage(storage)
-            .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF pagination: {error}")))?;
+        if !doc
+            .try_recompose_all_with_horizontal_shaping(storage, keep_opening)
+            .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF composition: {error}")))?
+        {
+            return Ok(None);
+        }
+        if !doc
+            .paginate_with_storage(storage, keep_opening)
+            .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF pagination: {error}")))?
+        {
+            return Ok(None);
+        }
 
         // [#4488/#4495] 로드 픽스업(손상 lineseg 제거·빈 문단 reflow·안내문 제거)과
         // 첫 paginate 의 materialization(그림 img_dim 등)까지 끝난 뒤 본문을 다시
@@ -543,10 +602,13 @@ impl DocumentCore {
         // 이후 본문 변경은 편집 명령(raw_stream 무효화 동반) 또는 공개 모델 직접
         // 변경(봉인이 잡아야 할 대상)뿐이다.
         doc.document.seal_body_raw_provenance();
+        if !keep_opening() {
+            return Ok(None);
+        }
         doc.capture_loaded_source_frames_with_storage(storage)
             .map_err(storage_error)?;
         storage.bytes(0).map_err(storage_error)?;
-        Ok(doc)
+        Ok(keep_opening().then_some(doc))
     }
 
     /// 비표준 lineseg 감지 (#177).

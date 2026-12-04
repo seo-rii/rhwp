@@ -195,6 +195,17 @@ impl NativeDocumentSession {
     }
 
     pub fn open_bytes(bytes: &[u8], password: Option<&[u8]>) -> Result<Self, NativeHostError> {
+        Ok(Self::open_bytes_while(bytes, password, &|| true)?.expect("open is never cancelled"))
+    }
+
+    fn open_bytes_while(
+        bytes: &[u8],
+        password: Option<&[u8]>,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, NativeHostError> {
+        if !keep_opening() {
+            return Ok(None);
+        }
         if bytes.is_empty() {
             return Err(NativeHostError::InvalidArgument("empty document".into()));
         }
@@ -203,19 +214,29 @@ impl NativeDocumentSession {
                 "document or password exceeds limit".into(),
             ));
         }
-        let mut core = DocumentCore::new_empty();
-        core.load_bytes(bytes, password)?;
+        let Some(core) = DocumentCore::from_bytes_while(bytes, password, keep_opening)? else {
+            return Ok(None);
+        };
         let mut session = Self::from_core(core);
         session.saved_revision = Some(0);
-        Ok(session)
+        Ok(keep_opening().then_some(session))
     }
 
     /// Open an explicitly chosen recovery payload as an unsaved document.
     /// The recovery artifact is not a user save checkpoint or a source path.
     pub fn open_recovery_bytes(bytes: &[u8]) -> Result<Self, NativeHostError> {
-        let mut session = Self::open_bytes(bytes, None)?;
-        session.saved_revision = None;
-        Ok(session)
+        Ok(Self::open_recovery_bytes_while(bytes, &|| true)?.expect("open is never cancelled"))
+    }
+
+    fn open_recovery_bytes_while(
+        bytes: &[u8],
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, NativeHostError> {
+        let candidate = Self::open_bytes_while(bytes, None, keep_opening)?;
+        Ok(candidate.map(|mut session| {
+            session.saved_revision = None;
+            session
+        }))
     }
 
     pub fn document(&self) -> &DocumentCore {

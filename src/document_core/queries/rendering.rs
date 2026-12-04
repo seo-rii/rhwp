@@ -1272,8 +1272,8 @@ impl DocumentCore {
     }
 
     pub(crate) fn recompose_all_with_horizontal_shaping(&mut self) {
-        match self.try_recompose_all_with_horizontal_shaping(&crate::storage::Unbounded) {
-            Ok(()) => (),
+        match self.try_recompose_all_with_horizontal_shaping(&crate::storage::Unbounded, &|| true) {
+            Ok(_) => (),
             Err(never) => match never {},
         }
     }
@@ -1281,9 +1281,13 @@ impl DocumentCore {
     pub(crate) fn try_recompose_all_with_horizontal_shaping<S: crate::storage::Storage>(
         &mut self,
         storage: &S,
-    ) -> Result<(), S::Error> {
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<bool, S::Error> {
         let mut sections = storage.vec(self.document.sections.len())?;
         for section in &self.document.sections {
+            if !keep_opening() {
+                return Ok(false);
+            }
             sections.push(
                 crate::renderer::composer::try_compose_section_with_horizontal_shaping(
                     section,
@@ -1294,7 +1298,7 @@ impl DocumentCore {
         }
         storage.bytes(0)?;
         self.composed = sections;
-        Ok(())
+        Ok(keep_opening())
     }
 
     /// 현재 문서에서 실제 텍스트 run이 참조하는 embedded face만 exact slot registry에
@@ -5568,8 +5572,8 @@ impl DocumentCore {
     /// 측정 통일(B). `paginate_pass` 의 `force_break_before` 훅과 `LayoutOverflow` 의
     /// section_index/is_first_in_column 계측은 측정 통일 작업의 진단·후속용으로 유지한다.
     pub(crate) fn paginate(&mut self) {
-        match self.paginate_with_storage(&crate::storage::Unbounded) {
-            Ok(v) => v,
+        match self.paginate_with_storage(&crate::storage::Unbounded, &|| true) {
+            Ok(_) => (),
             Err(never) => match never {},
         }
     }
@@ -5577,7 +5581,8 @@ impl DocumentCore {
     pub(crate) fn paginate_with_storage<S: crate::storage::Storage>(
         &mut self,
         storage: &S,
-    ) -> Result<(), S::Error> {
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<bool, S::Error> {
         self.pending_pagination_job = None;
         let sec_count = self.document.sections.len().max(1);
         let empty_breaks: Vec<std::collections::HashSet<usize>> = {
@@ -5586,27 +5591,28 @@ impl DocumentCore {
             out
         };
         self.body_page_field_error = None;
-        self.paginate_pass_with_storage(&empty_breaks, storage)?;
-        self.settle_body_page_fields(&empty_breaks);
+        if !self.paginate_pass_with_storage(&empty_breaks, storage, keep_opening)?
+            || !self.settle_body_page_fields_while(&empty_breaks, keep_opening)
+        {
+            return Ok(false);
+        }
         // [#2424] full path가 최신 dirty state를 반영했으므로 deferred target을 소비한다.
         // 이후 resumable job도 shadow result commit 성공 시 같은 수명 규칙을 적용한다.
         self.deferred_pagination_descriptor = None;
 
-        Ok(())
+        Ok(keep_opening())
     }
 
-    pub(super) fn paginate_pass(&mut self, force_breaks: &[std::collections::HashSet<usize>]) {
-        match self.paginate_pass_with_storage(force_breaks, &crate::storage::Unbounded) {
-            Ok(v) => v,
-            Err(never) => match never {},
-        }
-    }
-
-    pub(crate) fn paginate_pass_with_storage<S: crate::storage::Storage>(
+    /// Only a private open candidate may stop with partially rebuilt layout.
+    pub(super) fn paginate_pass_with_storage<S: crate::storage::Storage>(
         &mut self,
         force_breaks: &[std::collections::HashSet<usize>],
         storage: &S,
-    ) -> Result<(), S::Error> {
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<bool, S::Error> {
+        if !keep_opening() {
+            return Ok(false);
+        }
         // [#4968 R4C-3] 이번 pass의 모든 fresh-layout 경로가 동일한 exact-source
         // generation을 읽는다. 등록 source가 없으면 None으로 K0 fast path를 고정한다.
         self.ensure_exact_font_measurement_contexts();
@@ -5692,7 +5698,7 @@ impl DocumentCore {
                 crate::storage::try_clone(&measured.tables, storage)?,
             )?;
             storage.push(&mut self.measured_sections, measured)?;
-            return Ok(());
+            return Ok(keep_opening());
         }
 
         // 벡터 크기 동기화
@@ -5792,6 +5798,9 @@ impl DocumentCore {
         let mut issue2424_typeset_elapsed = std::time::Duration::ZERO;
         let mut issue2424_postprocess_elapsed = std::time::Duration::ZERO;
         for (idx, section) in self.document.sections.iter().enumerate() {
+            if !keep_opening() {
+                return Ok(false);
+            }
             let _tabs = self
                 .styles
                 .section_tab_scope(section.section_def.default_tab_spacing, self.dpi);
@@ -5902,6 +5911,9 @@ impl DocumentCore {
             };
             if let Some(started) = issue2424_measure_started {
                 issue2424_measure_elapsed += started.elapsed();
+            }
+            if !keep_opening() {
+                return Ok(false);
             }
 
             let issue2424_typeset_started = issue2424_profile_enabled.then(std::time::Instant::now);
@@ -6092,6 +6104,9 @@ impl DocumentCore {
                 next_reflow_cache.epoch = self.render_normalization.document_epoch;
                 result
             };
+            if !keep_opening() {
+                return Ok(false);
+            }
             self.reflow_cache[idx] = next_reflow_cache;
             // The per-section fit trace is bounded; also cap the document-wide
             // derived cache when a document contains many short sections.
@@ -6493,10 +6508,13 @@ impl DocumentCore {
 
         // 편집으로 높이가 바뀐 글자처럼 취급 표의 저장 줄을 맞췄으면 그 줄로 다시 나눈다.
         // 다시 나눌 때는 측정 높이가 그대로라 한 번만 반복한다.
-        if self.sync_tac_host_rows(&tac_host_rows) {
-            return self.paginate_pass_with_storage(force_breaks, storage);
+        if !keep_opening() {
+            return Ok(false);
         }
-        Ok(())
+        if self.sync_tac_host_rows(&tac_host_rows) {
+            return self.paginate_pass_with_storage(force_breaks, storage, keep_opening);
+        }
+        Ok(true)
     }
 
     /// 글로벌 페이지 번호로 해당 페이지와 문단/구성 목록을 찾는다.

@@ -132,6 +132,10 @@ fn execute(
 ) -> Result<NativeRuntimeOutput, NativeHostError> {
     use NativeRuntimeCommand as C;
     use NativeRuntimeOutput as O;
+    let keep_opening = || {
+        phase.load(Ordering::Acquire) != CANCELLED
+            && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+    };
     match command {
         C::New { replace } => {
             replacement(owner, replace)?;
@@ -149,12 +153,23 @@ fn execute(
             password,
         } => {
             replacement(owner, replace)?;
-            let session = NativeDocumentSession::open_bytes(&bytes, password.as_deref())?;
+            let Some(session) = NativeDocumentSession::open_bytes_while(
+                &bytes,
+                password.as_deref(),
+                &keep_opening,
+            )?
+            else {
+                return Ok(O::Cancelled);
+            };
             Ok(publish_open(owner, id, session, phase))
         }
         C::OpenRecovery { replace, bytes } => {
             replacement(owner, replace)?;
-            let session = NativeDocumentSession::open_recovery_bytes(&bytes)?;
+            let Some(session) =
+                NativeDocumentSession::open_recovery_bytes_while(&bytes, &keep_opening)?
+            else {
+                return Ok(O::Cancelled);
+            };
             Ok(publish_open(owner, id, session, phase))
         }
         C::OpenDocumentSnapshot { replace, snapshot } => {
@@ -1372,6 +1387,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn candidate_open_observes_cancellation_after_parsing() {
+        let bytes = include_bytes!("../../../saved/blank2010.hwp");
+        let checkpoints = std::cell::Cell::new(0);
+        let candidate = NativeDocumentSession::open_bytes_while(bytes, None, &|| {
+            let seen = checkpoints.get() + 1;
+            checkpoints.set(seen);
+            // Continue through parsing and stop inside Core initialization.
+            seen < 5
+        })
+        .unwrap();
+        assert!(candidate.is_none());
+        assert_eq!(checkpoints.get(), 5);
+        let complete = NativeDocumentSession::open_bytes(bytes, None).unwrap();
+        assert_eq!(complete.document().page_count(), 1);
+    }
+
+    #[test]
     fn claimed_open_and_recovery_cancel_only_before_owner_publication() {
         let mut original = NativeDocumentSession::new_blank().unwrap();
         let bytes = original
@@ -1385,23 +1417,26 @@ mod tests {
             snapshot_origin: None,
         });
         let mut runtime = NativeRuntime::spawn(NativeRuntimeConfig::default()).unwrap();
-        // Drive the real request and parser while controlling exactly when the
-        // host cancels. The background worker remains idle on its own receiver.
+        // Drive the real request while controlling exactly when the host
+        // cancels. The background worker remains idle on its own receiver.
         let (sender, requests) = mpsc::sync_channel(1);
         let _idle_sender = runtime.sender.replace(sender);
         for recovery in [false, true] {
             for cancel_before_publish in [true, false] {
                 let before = owner.as_ref().unwrap().info();
                 let replace = Some(before.target());
+                // A cancelled request must return before parsing even invalid input.
+                let bytes = if cancel_before_publish {
+                    vec![0]
+                } else {
+                    bytes.clone()
+                };
                 let command = if recovery {
-                    NativeRuntimeCommand::OpenRecovery {
-                        replace,
-                        bytes: bytes.clone(),
-                    }
+                    NativeRuntimeCommand::OpenRecovery { replace, bytes }
                 } else {
                     NativeRuntimeCommand::Open {
                         replace,
-                        bytes: bytes.clone(),
+                        bytes,
                         password: None,
                     }
                 };

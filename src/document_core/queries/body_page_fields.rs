@@ -106,6 +106,17 @@ fn collect_owners(
 
 impl DocumentCore {
     pub(super) fn settle_body_page_fields(&mut self, force_breaks: &[HashSet<usize>]) {
+        self.settle_body_page_fields_while(force_breaks, &|| true);
+    }
+
+    pub(super) fn settle_body_page_fields_while(
+        &mut self,
+        force_breaks: &[HashSet<usize>],
+        keep_opening: &dyn Fn() -> bool,
+    ) -> bool {
+        if !keep_opening() {
+            return false;
+        }
         let candidates = fields(self);
         if candidates.is_empty()
             && self.document.sections.iter().all(|s| {
@@ -114,11 +125,15 @@ impl DocumentCore {
                     .all(|p| p.layout_field_values.is_empty())
             })
         {
-            return;
+            return true;
         }
-        if let Err(error) = self.resolve_body_page_fields(&candidates, force_breaks) {
-            self.body_page_field_error = Some(error.to_string());
-            self.invalidate_page_tree_cache();
+        match self.resolve_body_page_fields(&candidates, force_breaks, keep_opening) {
+            Ok(complete) => complete,
+            Err(error) => {
+                self.body_page_field_error = Some(error.to_string());
+                self.invalidate_page_tree_cache();
+                true
+            }
         }
     }
 
@@ -126,7 +141,8 @@ impl DocumentCore {
         &mut self,
         candidates: &BTreeMap<FieldKey, BodyField>,
         force_breaks: &[HashSet<usize>],
-    ) -> Result<(), HwpError> {
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<bool, HwpError> {
         let mut seen = HashSet::new();
         for _ in 0..MAX_FIELD_RESOLUTION_PASSES {
             let total_pages = self.page_count();
@@ -134,6 +150,9 @@ impl DocumentCore {
             let mut global_page = 0;
             for (section, pagination) in self.pagination.iter().enumerate() {
                 for page in &pagination.pages {
+                    if !keep_opening() {
+                        return Ok(false);
+                    }
                     let mut partial = BTreeMap::new();
                     for item in page.column_contents.iter().flat_map(|column| &column.items) {
                         let para = item.para_index();
@@ -191,6 +210,9 @@ impl DocumentCore {
             }
             let mut changed_sections = Vec::new();
             for (section_index, section) in self.document.sections.iter_mut().enumerate() {
+                if !keep_opening() {
+                    return Ok(false);
+                }
                 let mut changed = false;
                 for (para_index, para) in section.paragraphs.iter_mut().enumerate() {
                     let values: Vec<_> = next
@@ -210,7 +232,7 @@ impl DocumentCore {
                 }
             }
             if changed_sections.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             let state: Vec<_> = next.into_iter().collect();
             if !seen.insert(state) {
@@ -219,9 +241,20 @@ impl DocumentCore {
                 ));
             }
             for section in changed_sections {
+                if !keep_opening() {
+                    return Ok(false);
+                }
                 self.recompose_section(section);
             }
-            self.paginate_pass(force_breaks);
+            match self.paginate_pass_with_storage(
+                force_breaks,
+                &crate::storage::Unbounded,
+                keep_opening,
+            ) {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(never) => match never {},
+            }
         }
         Err(HwpError::RenderError(format!(
             "본문 쪽번호 표시값이 {MAX_FIELD_RESOLUTION_PASSES}회 안에 수렴하지 않았습니다"
