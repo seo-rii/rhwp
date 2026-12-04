@@ -2,11 +2,50 @@
 """Check Native header and footer editing, undo, and HWP/HWPX persistence."""
 
 import argparse
+import re
+from io import BytesIO
+from pathlib import Path
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 from native_equation_contract import NativeWorker, caret
 
 
-def run(library):
+def check_word_stories(data):
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    relationship = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    r = "{" + relationship + "}"
+    with ZipFile(BytesIO(data)) as archive:
+        doc = ET.fromstring(archive.read("word/document.xml"))
+        sect = doc.find(f"{w}body/{w}sectPr")
+        rels = {n.get("Id"): n for n in ET.fromstring(archive.read("word/_rels/document.xml.rels"))}
+        types = {n.get("PartName"): n.get("ContentType") for n in ET.fromstring(archive.read("[Content_Types].xml"))}
+        for kind, root, text in (("header", "hdr", "머리말 😀"), ("footer", "ftr", "꼬리말")):
+            refs = sect.findall(w + kind + "Reference")
+            assert len(refs) == 1 and refs[0].get(w + "type") == "default", refs
+            rel = rels[refs[0].get(r + "id")]
+            assert rel.get("Type") == relationship + "/" + kind
+            name = "word/" + rel.get("Target")
+            assert types["/" + name].endswith(f"wordprocessingml.{kind}+xml")
+            part = ET.fromstring(archive.read(name))
+            assert part.tag == w + root and "".join(part.itertext()) == text
+            assert text not in "".join(doc.itertext())
+
+
+def with_section_change(source, change):
+    result = BytesIO()
+    with ZipFile(BytesIO(source)) as original, ZipFile(result, "w") as modified:
+        for entry in original.infolist():
+            data = original.read(entry)
+            if entry.filename == "Contents/section0.xml":
+                updated = change(data)
+                assert updated != data
+                data = updated
+            modified.writestr(entry, data)
+    return result.getvalue()
+
+
+def run(library, proof=None):
     with NativeWorker(library) as worker:
         assert worker.host.call("capabilities")["headerFooterEdit"]
 
@@ -48,16 +87,51 @@ def run(library):
         assert texts(False) == ["꼬리말"]
         for file_format in ("hwp", "hwpx"):
             prepared = accepted(op="prepareSave", target=target, format=file_format)
-            data = worker.copy_buffer(prepared)
+            source = worker.copy_buffer(prepared)
             accepted(op="acknowledgeSave", documentId=target["documentId"], token=prepared["token"])
-            opened = worker.wait(worker.open_bytes(data, replace=target))["info"]
+            opened = worker.wait(worker.open_bytes(source, replace=target))["info"]
             target = {key: opened[key] for key in ("documentId", "revision")}
             assert texts(True) == ["머리말 😀"]
             assert texts(False) == ["꼬리말"]
+            before_export = accepted(op="info")["info"]
+            data = worker.copy_buffer(accepted(op="exportDocumentMarkup", target=target,
+                                               format="docx", maxOutputBytes=1024 * 1024))
+            check_word_stories(data)
+            assert accepted(op="info")["info"] == before_export
+            if proof:
+                proof.mkdir(parents=True, exist_ok=True)
+                (proof / f"stories-from-{file_format}.docx").write_bytes(data)
+
+        footer_text = "<hp:t>꼬리말</hp:t>".encode()
+        page_field = (b'<hp:ctrl><hp:autoNum num="1" numType="PAGE"><hp:autoNumFormat type="DIGIT" '
+                      b'userChar="" prefixChar="" suffixChar="" supscript="0"/></hp:autoNum></hp:ctrl>')
+        numbered = with_section_change(source, lambda xml: xml.replace(footer_text, footer_text + page_field, 1))
+        opened = worker.wait(worker.open_bytes(numbered, replace=target))["info"]
+        target = {key: opened[key] for key in ("documentId", "revision")}
+        data = worker.copy_buffer(accepted(op="exportDocumentMarkup", target=target,
+                                           format="docx", maxOutputBytes=1024 * 1024))
+        with ZipFile(BytesIO(data)) as z:
+            w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            fields = ET.fromstring(z.read("word/footer1.xml")).findall(".//" + w + "fldSimple")
+            assert [field.get(w + "instr") for field in fields] == ["PAGE"]
+        if proof:
+            (proof / "stories-with-page-field.docx").write_bytes(data)
+
+        # A parity-specific definition cannot be emitted as the section default.
+        odd = with_section_change(source, lambda xml: re.sub(
+            rb'(<hp:header\b[^>]*applyPageType=")BOTH"', rb'\1ODD"', xml, count=1))
+        opened = worker.wait(worker.open_bytes(odd, replace=target))["info"]
+        target = {key: opened[key] for key in ("documentId", "revision")}
+        rejected = worker.wait(worker.submit({"op": "exportDocumentMarkup", "target": target,
+                                               "format": "docx", "maxOutputBytes": 1024 * 1024}))
+        assert not rejected["ok"] and "buffer" not in rejected, rejected
+        assert accepted(op="info")["info"] == opened
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True)
-    run(parser.parse_args().library)
+    parser.add_argument("--proof", type=Path)
+    args = parser.parse_args()
+    run(args.library, args.proof)
     print("Native header/footer editing, undo, and HWP/HWPX persistence passed")
