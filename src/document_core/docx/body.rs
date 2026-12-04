@@ -80,7 +80,8 @@ pub(super) fn story_xml(
         // editable page fields, and reject objects which would need a separate part.
         if paragraph.controls.iter().any(|c| {
             !matches!(c, Control::AutoNumber(n)
-            if matches!(n.number_type, AutoNumberType::Page | AutoNumberType::TotalPage))
+            if matches!(n.number_type, AutoNumberType::Page | AutoNumberType::TotalPage)
+                && n.format == 0 && !n.superscript && n.prefix_char == '\0' && n.suffix_char == '\0')
         }) {
             return Err(unsupported("개체를 포함한 머리말·꼬리말"));
         }

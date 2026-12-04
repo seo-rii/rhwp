@@ -2,6 +2,7 @@
 """Check Native header and footer editing, undo, and HWP/HWPX persistence."""
 
 import argparse
+import re
 from io import BytesIO
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -29,6 +30,19 @@ def check_word_stories(data):
             part = ET.fromstring(archive.read(name))
             assert part.tag == w + root and "".join(part.itertext()) == text
             assert text not in "".join(doc.itertext())
+
+
+def with_section_change(source, change):
+    result = BytesIO()
+    with ZipFile(BytesIO(source)) as original, ZipFile(result, "w") as modified:
+        for entry in original.infolist():
+            data = original.read(entry)
+            if entry.filename == "Contents/section0.xml":
+                updated = change(data)
+                assert updated != data
+                data = updated
+            modified.writestr(entry, data)
+    return result.getvalue()
 
 
 def run(library, proof=None):
@@ -73,9 +87,9 @@ def run(library, proof=None):
         assert texts(False) == ["꼬리말"]
         for file_format in ("hwp", "hwpx"):
             prepared = accepted(op="prepareSave", target=target, format=file_format)
-            data = worker.copy_buffer(prepared)
+            source = worker.copy_buffer(prepared)
             accepted(op="acknowledgeSave", documentId=target["documentId"], token=prepared["token"])
-            opened = worker.wait(worker.open_bytes(data, replace=target))["info"]
+            opened = worker.wait(worker.open_bytes(source, replace=target))["info"]
             target = {key: opened[key] for key in ("documentId", "revision")}
             assert texts(True) == ["머리말 😀"]
             assert texts(False) == ["꼬리말"]
@@ -87,6 +101,16 @@ def run(library, proof=None):
             if proof:
                 proof.mkdir(parents=True, exist_ok=True)
                 (proof / f"stories-from-{file_format}.docx").write_bytes(data)
+
+        # A parity-specific definition cannot be emitted as the section default.
+        odd = with_section_change(source, lambda xml: re.sub(
+            rb'(<hp:header\b[^>]*applyPageType=")BOTH"', rb'\1ODD"', xml, count=1))
+        opened = worker.wait(worker.open_bytes(odd, replace=target))["info"]
+        target = {key: opened[key] for key in ("documentId", "revision")}
+        rejected = worker.wait(worker.submit({"op": "exportDocumentMarkup", "target": target,
+                                               "format": "docx", "maxOutputBytes": 1024 * 1024}))
+        assert not rejected["ok"] and "buffer" not in rejected, rejected
+        assert accepted(op="info")["info"] == opened
 
 
 if __name__ == "__main__":
