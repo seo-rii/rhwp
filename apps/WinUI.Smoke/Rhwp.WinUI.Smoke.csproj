@@ -7,6 +7,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The PowerShell probe compiles this with the external Windows desktop sampler. -->
+    <Compile Remove="ImePaintTransition.cs" />
     <Compile Include="../WinUI/ChatScrollState.cs" Link="ChatScrollState.cs" />
     <Compile Include="../WinUI/LocalAgentDocumentTools*.cs" />
     <Compile Include="../WinUI/LocalAgentChat.cs" Link="LocalAgentChat.cs" />
