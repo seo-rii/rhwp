@@ -244,6 +244,8 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertBookmark" />
                     <MenuFlyoutItem x:Name="InsertFootnoteMenuItem" Text="각주…" Click="OnInsertReferenceClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertFootnote" />
+                    <MenuFlyoutItem x:Name="InsertFieldMenuItem" Text="누름틀…" Click="OnInsertFieldClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertField" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem x:Name="SymbolMenuItem" Text="문자표…" IsEnabled="False" Click="OnInsertSymbolClicked"
                                     AutomationProperties.AutomationId="InsertSymbols">
@@ -267,6 +269,8 @@
                     </MenuFlyoutItem>
                     <MenuFlyoutItem x:Name="PageBorderFillMenuItem" Text="쪽 테두리/배경…" Click="OnPageBorderFillClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="PageBorderFill" />
+                    <MenuFlyoutItem x:Name="PageRestartNumberMenuItem" Text="새 쪽 번호로 시작…" Click="OnRestartPageNumberClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="RestartPageNumber" />
                     <MenuFlyoutItem x:Name="PageBreakMenuItem" Text="쪽 나누기" Click="OnLayoutBreakClicked"
                                     Visibility="Collapsed" IsEnabled="False" KeyboardAcceleratorTextOverride="Ctrl+Enter"
                                     AutomationProperties.AutomationId="InsertPageBreak" />

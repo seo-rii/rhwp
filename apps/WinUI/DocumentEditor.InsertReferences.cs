@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -30,44 +32,117 @@ public sealed partial class DocumentEditor
         InsertHyperlinkMenuItem.Visibility = visibility;
         InsertBookmarkMenuItem.Visibility = visibility;
         InsertFootnoteMenuItem.Visibility = visibility;
+        InsertFieldMenuItem.Visibility = visibility;
+        PageRestartNumberMenuItem.Visibility = visibility;
         InsertHyperlinkMenuItem.IsEnabled = DocumentActionsAvailable && ReferenceRange(hyperlink: true) is not null;
         bool bodyCaret = DocumentActionsAvailable && ReferenceRange(hyperlink: false) is not null;
         InsertBookmarkMenuItem.IsEnabled = bodyCaret;
         InsertFootnoteMenuItem.IsEnabled = bodyCaret;
+        InsertFieldMenuItem.IsEnabled = bodyCaret;
+        PageRestartNumberMenuItem.IsEnabled = bodyCaret;
     }
 
     private async void OnInsertReferenceClicked(object sender, RoutedEventArgs args)
     {
-        await SettleDirectInputAsync();
         bool hyperlink = ReferenceEquals(sender, InsertHyperlinkMenuItem);
         bool bookmark = ReferenceEquals(sender, InsertBookmarkMenuItem);
-        if (!DocumentActionsAvailable || Root.XamlRoot is not { } root || ReferenceRange(hyperlink) is not { } requested)
-            return;
-
-        var input = new TextBox
+        await RunReferenceDialogAsync(hyperlink, async root =>
         {
-            Header = hyperlink ? "링크 주소" : bookmark ? "책갈피 이름" : "각주 내용",
-            MaxLength = hyperlink ? 2048 : bookmark ? 256 : 2048,
-        };
-        var dialog = new ContentDialog
+            var input = new TextBox
+            {
+                Header = hyperlink ? "링크 주소" : bookmark ? "책갈피 이름" : "각주 내용",
+                MaxLength = hyperlink ? 2048 : bookmark ? 256 : 2048,
+            };
+            string title = hyperlink ? "하이퍼링크 삽입" : bookmark ? "책갈피 삽입" : "각주 삽입";
+            var dialog = CreateReferenceDialog(root, title, input, "삽입");
+            input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled =
+                !string.IsNullOrWhiteSpace(input.Text) && !input.Text.Any(char.IsControl);
+
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+                return null;
+
+            string value = input.Text.Trim();
+            return hyperlink ? new { kind = "hyperlink", url = value }
+                : bookmark ? new { kind = "bookmark", name = value }
+                : new { kind = "footnote", text = value };
+        });
+    }
+
+    private async void OnInsertFieldClicked(object sender, RoutedEventArgs args)
+    {
+        await RunReferenceDialogAsync(hyperlink: false, async root =>
+        {
+            const int maxNameBytes = 256;
+            const int maxGuideBytes = 2048;
+            var name = new TextBox { Header = $"이름 (최대 {maxNameBytes}바이트)", MaxLength = maxNameBytes };
+            var guide = new TextBox
+            {
+                Header = $"안내 문구 (선택, 최대 {maxGuideBytes}바이트)",
+                Text = "입력하세요",
+                MaxLength = maxGuideBytes,
+            };
+            var content = new StackPanel { Spacing = 10 };
+            content.Children.Add(name);
+            content.Children.Add(guide);
+            var dialog = CreateReferenceDialog(root, "누름틀 삽입", content, "삽입");
+
+            bool CanInsert() => !string.IsNullOrWhiteSpace(name.Text) &&
+                !name.Text.Any(char.IsControl) && !guide.Text.Any(char.IsControl) &&
+                Encoding.UTF8.GetByteCount(name.Text.Trim()) <= maxNameBytes &&
+                Encoding.UTF8.GetByteCount(guide.Text) <= maxGuideBytes;
+
+            name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = CanInsert();
+            guide.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = CanInsert();
+            return await dialog.ShowAsync() == ContentDialogResult.Primary && CanInsert()
+                ? new { kind = "field", name = name.Text.Trim(), guide = guide.Text }
+                : null;
+        });
+    }
+
+    private async void OnRestartPageNumberClicked(object sender, RoutedEventArgs args)
+    {
+        await RunReferenceDialogAsync(hyperlink: false, async root =>
+        {
+            var input = new TextBox { Header = "시작 번호 (1–65535)", Text = "1" };
+            var dialog = CreateReferenceDialog(root, "새 쪽 번호로 시작", input, "적용");
+
+            bool TryReadNumber(out ushort number) =>
+                ushort.TryParse(input.Text, NumberStyles.None, CultureInfo.InvariantCulture, out number) &&
+                number > 0;
+
+            dialog.IsPrimaryButtonEnabled = TryReadNumber(out _);
+            input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = TryReadNumber(out _);
+            return await dialog.ShowAsync() == ContentDialogResult.Primary && TryReadNumber(out ushort number)
+                ? new { kind = "pageNumber", number }
+                : null;
+        });
+    }
+
+    private static ContentDialog CreateReferenceDialog(XamlRoot root, string title, UIElement content,
+        string primaryButtonText) =>
+        new()
         {
             XamlRoot = root,
-            Title = hyperlink ? "하이퍼링크 삽입" : bookmark ? "책갈피 삽입" : "각주 삽입",
-            Content = input,
-            PrimaryButtonText = "삽입",
+            Title = title,
+            Content = content,
+            PrimaryButtonText = primaryButtonText,
             CloseButtonText = "취소",
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
         };
-        input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled =
-            !string.IsNullOrWhiteSpace(input.Text) && !input.Text.Any(char.IsControl);
+
+    private async Task RunReferenceDialogAsync(bool hyperlink, Func<XamlRoot, Task<object?>> showDialog)
+    {
+        await SettleDirectInputAsync();
+        if (!DocumentActionsAvailable || Root.XamlRoot is not { } root || ReferenceRange(hyperlink) is not { } requested)
+            return;
 
         editorBusy = true;
         RefreshButtons();
+        object? action;
         try
         {
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-                return;
+            action = await showDialog(root);
         }
         catch (Exception error)
         {
@@ -81,13 +156,9 @@ public sealed partial class DocumentEditor
             RestorePageEditFocus();
         }
 
-        if (!DocumentActionsAvailable)
+        if (action is null || !DocumentActionsAvailable)
             return;
 
-        string value = input.Text.Trim();
-        object action = hyperlink ? new { kind = "hyperlink", url = value }
-            : bookmark ? new { kind = "bookmark", name = value }
-            : new { kind = "footnote", text = value };
         await EnqueueDirectEdit(async () =>
         {
             if (ReferenceRange(hyperlink) is not { } current || current.Page.Target != requested.Page.Target ||
