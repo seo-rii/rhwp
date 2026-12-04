@@ -302,7 +302,11 @@ jobs:
               rustup run 1.93.1 cargo build --locked --manifest-path bindings/Native/Cargo.toml \
               --features native-skia-metal --lib --target aarch64-apple-darwin --target-dir "$seed_target"
           )
-          native="$seed_target/aarch64-apple-darwin/debug/librhwp_native_ffi.dylib"
+          built_native="$seed_target/aarch64-apple-darwin/debug/librhwp_native_ffi.dylib"
+          native="$RUNNER_TEMP/rhwp-p107-native.dylib"
+          # Cargo may hardlink its exported dylib to deps/. Review an independent, byte-identical file.
+          cp "$built_native" "$native"
+          cmp "$built_native" "$native"
           python3 -B bindings/Flutter/tool/review_p107_macos.py \
             --repository "$source" --expected-head 40e1301ddabb6290a4ed06c5791e8fd4960403f5 \
             --framework "$FLUTTER_MACOS_FRAMEWORK" --native "$native" \
