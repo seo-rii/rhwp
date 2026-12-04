@@ -31,15 +31,26 @@ impl<'a> SectionStories<'a> {
         for (index, paragraph) in section.paragraphs.iter().enumerate() {
             check_cancelled(cancelled)?;
             for ctrl in &paragraph.controls {
-                let (slot, apply, content) = match ctrl {
-                    Control::Header(h) => {
-                        (&mut stories.header, h.apply_to, h.paragraphs.as_slice())
-                    }
-                    Control::Footer(f) => {
-                        (&mut stories.footer, f.apply_to, f.paragraphs.as_slice())
-                    }
+                let (slot, apply, content, list_attr, text_height) = match ctrl {
+                    Control::Header(h) => (
+                        &mut stories.header,
+                        h.apply_to,
+                        h.paragraphs.as_slice(),
+                        h.list_attr,
+                        h.text_height,
+                    ),
+                    Control::Footer(f) => (
+                        &mut stories.footer,
+                        f.apply_to,
+                        f.paragraphs.as_slice(),
+                        f.list_attr,
+                        f.text_height,
+                    ),
                     _ => continue,
                 };
+                if text_height != 0 && (list_attr >> 21) & 3 != 0 {
+                    return Err(unsupported("수직 정렬된 머리말·꼬리말"));
+                }
                 if index != 0 || apply != HeaderFooterApply::Both || slot.replace(content).is_some()
                 {
                     return Err(unsupported("쪽별 또는 구역 중간의 머리말·꼬리말"));

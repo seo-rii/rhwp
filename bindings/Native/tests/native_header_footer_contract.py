@@ -102,6 +102,21 @@ def run(library, proof=None):
                 proof.mkdir(parents=True, exist_ok=True)
                 (proof / f"stories-from-{file_format}.docx").write_bytes(data)
 
+        footer_text = "<hp:t>꼬리말</hp:t>".encode()
+        page_field = (b'<hp:ctrl><hp:autoNum num="1" numType="PAGE"><hp:autoNumFormat type="DIGIT" '
+                      b'userChar="" prefixChar="" suffixChar="" supscript="0"/></hp:autoNum></hp:ctrl>')
+        numbered = with_section_change(source, lambda xml: xml.replace(footer_text, footer_text + page_field, 1))
+        opened = worker.wait(worker.open_bytes(numbered, replace=target))["info"]
+        target = {key: opened[key] for key in ("documentId", "revision")}
+        data = worker.copy_buffer(accepted(op="exportDocumentMarkup", target=target,
+                                           format="docx", maxOutputBytes=1024 * 1024))
+        with ZipFile(BytesIO(data)) as z:
+            w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            fields = ET.fromstring(z.read("word/footer1.xml")).findall(".//" + w + "fldSimple")
+            assert [field.get(w + "instr") for field in fields] == ["PAGE"]
+        if proof:
+            (proof / "stories-with-page-field.docx").write_bytes(data)
+
         # A parity-specific definition cannot be emitted as the section default.
         odd = with_section_change(source, lambda xml: re.sub(
             rb'(<hp:header\b[^>]*applyPageType=")BOTH"', rb'\1ODD"', xml, count=1))
