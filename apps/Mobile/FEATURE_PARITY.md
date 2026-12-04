@@ -13,6 +13,7 @@
 | 문서에 들어 있는 그림 원본 꺼내기 | 그림 속성에서 **원본 그림 내보내기**, 최대 16 MiB | 그림 속성에서 원본 저장 |
 | 그림의 배치 기준과 캡션 편집 | Native 지원 시 **그림 속성 → 배치와 캡션**. 문단 기준과 위치, 본문 배치, 단순 텍스트 캡션 편집 | Native 지원 시 GTK·AppKit 그림 속성에서 같은 배치와 캡션을 편집 |
 | 여러 셀을 블록으로 선택해 테두리·배경 변경 | **표 속성 → 셀 테두리와 배경**. 행·열 범위와 작은 표의 터치 미리 보기, 각 셀·바깥·안쪽·한 셀처럼 적용 | 표 속성에서 선택 범위의 테두리·배경 변경 |
+| 행·열 삽입과 삭제, 셀 병합·나누기·병합 해제 | **표 속성 → 표 구조 편집**. 중첩 표 편집은 해당 기능을 제공하는 Native 필요 | GTK는 행·열 삽입과 삭제, AppKit은 셀 나누기와 병합 해제도 지원 |
 | 선택한 표·그림 개체 삭제 | 개체 속성에서 **표 삭제** 또는 **그림 삭제**, 실행 취소 지원 | 개체 속성에서 삭제, 실행 취소 지원 |
 | 도형의 채우기·선, 글상자 내부 텍스트와 배치 편집 | **도형 속성 → 선과 채우기** 및 **글상자 편집**. **도형 배치**에서 기준과 위치, 본문 배치 편집. 고급 채우기 옵션은 후속 항목 | GTK·AppKit에서 선·바탕색, 글상자와 도형 배치를 편집. 기준, 가로·세로 위치, 본문 배치와 겹침을 지정 |
 | 머리말·꼬리말 편집 | **편집 → 머리말·꼬리말**, 태블릿은 **삽입** 도구 모음. 현재 쪽에 표시되는 일반 텍스트 문단을 편집 | GTK·AppKit에서 현재 쪽의 유효 범위와 상속된 정의를 편집. 필드·개체 문단은 읽기 전용 |
@@ -25,10 +26,8 @@
 
 Windows 쪽 비교 지점은 `apps/WinUI/SymbolPicker.cs`, `EquationTemplates.cs`, `TableObjectDialog.cs`, `DocumentEditor.PictureExport.cs`, `DocumentEditor.CellAppearance.cs`, `DocumentEditor.ObjectDeletion.cs`, `DocumentEditor.ShapeProperties.cs`, `DocumentEditor.HeaderFooter.cs`이다. 기존 수식 재편집은 모바일·데스크톱에서 요청된 기능이다. Windows에서 확인한 수식 기능은 삽입 대화상자와 서식 검색이다.
 
-표 구조 편집 메뉴는 Native가 셀 선택과 격자 편집 기능을 제공할 때 활성화된다. 이 조건에서 GTK는 현재 셀을 기준으로 행·열을 삽입하거나 삭제할 수 있다. AppKit은 셀 나누기와 병합 해제도 제공한다. 이 앱 스택은 셀 범위 서식을 지원한다. 행·열의 구조 변경에는 별도의 격자 편집 기능이 필요하다.
+셀 범위 서식과 구조 편집에는 Native가 병합 셀까지 확장한 선택을 사용한다. 보호 셀이 포함된 범위는 읽기 전용이다. 비연속 셀 선택과 AppKit·GTK의 중첩 표 구조 편집은 후속 작업이다.
 
-셀 범위 서식은 Native가 병합 셀까지 확장한 선택에 적용한다. 보호 셀이 포함된 범위는 읽기 전용이며, 적용한 변경은 한 번에 실행 취소할 수 있다. 비연속 셀 선택과 표 구조 변경은 별도 항목이다.
-
-HWP·HWPX 왕복은 Flutter의 Android·iOS 위젯과 실제 Native 연동, GTK의 X11 화면과 AT-SPI, AppKit의 Swift와 Native 연동에서 확인했다. 헤드리스 Wayland에서 GTK 화면 표시와 AT-SPI 등록을 확인했다. Galaxy Tab S8의 GPU 선택과 확대·드래그 지연, iOS의 소프트 키보드·VoiceOver, macOS의 Retina·VoiceOver, Linux의 Wayland 편집·Orca 인수가 남아 있다.
+HWP·HWPX 왕복은 Flutter의 Android·iOS 위젯과 실제 Native 연동, GTK의 X11 화면과 AT-SPI, AppKit의 Swift와 Native 연동에서 확인했다. 헤드리스 GNOME Wayland에서 GTK 한글 IME와 Orca 낭독, AT-SPI 선택의 본문 연동을 확인했다. Galaxy Tab S8의 GPU 선택과 확대·드래그 지연, iOS의 소프트 키보드·VoiceOver, macOS의 Retina·VoiceOver, Linux 물리 GPU 성능 검증이 남아 있다.
 
 [앱 작업 추적 이슈 #8701](https://github.com/edwardkim/rhwp/issues/8701)
