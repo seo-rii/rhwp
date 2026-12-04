@@ -44,13 +44,13 @@ internal sealed class EquationDialog
     private bool composing;
 
     public EquationDialog(XamlRoot root, DispatcherQueue dispatcher, NativeWorkerDispatcher worker,
-        NativeEquationLimits limits)
+        NativeEquationLimits limits, EquationInput? existing = null)
     {
         this.worker = worker;
         this.limits = limits;
         script = new TextBox
         {
-            Header = "한글 수식 스크립트", PlaceholderText = "예  {a + b} over {c}",
+            Text = existing?.Script ?? "", Header = "한글 수식 스크립트", PlaceholderText = "예  {a + b} over {c}",
             AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = 96,
             MaxLength = limits.ScriptBytes, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false,
             FontFamily = new FontFamily("Consolas"),
@@ -60,7 +60,7 @@ internal sealed class EquationDialog
         {
             Header = "글자 크기 (pt)", Minimum = (double)limits.MinimumSize / UnitsPerPoint,
             Maximum = (double)limits.MaximumSize / UnitsPerPoint,
-            Value = (double)Math.Clamp(10 * UnitsPerPoint, limits.MinimumSize, limits.MaximumSize) / UnitsPerPoint,
+            Value = (double)Math.Clamp(existing?.FontSize ?? 10 * UnitsPerPoint, limits.MinimumSize, limits.MaximumSize) / UnitsPerPoint,
             SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
             HorizontalAlignment = HorizontalAlignment.Left, Width = 128,
         };
@@ -133,7 +133,7 @@ internal sealed class EquationDialog
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
 
         var formatting = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { size } };
-        if (limits.SupportsColor)
+        if (limits.SupportsColor && existing is null)
         {
             color = 0;
             formatting.Children.Add(CreateColorControl());
@@ -144,7 +144,8 @@ internal sealed class EquationDialog
         };
         dialog = new ContentDialog
         {
-            XamlRoot = root, Title = "수식 삽입", PrimaryButtonText = "삽입", CloseButtonText = "취소",
+            XamlRoot = root, Title = existing is null ? "수식 삽입" : "수식 편집",
+            PrimaryButtonText = existing is null ? "삽입" : "적용", CloseButtonText = "취소",
             IsPrimaryButtonEnabled = false, Content = content,
         };
         AutomationProperties.SetAutomationId(dialog, "EquationDialog");
@@ -156,6 +157,7 @@ internal sealed class EquationDialog
         dialog.Opened += (_, _) =>
         {
             active = true;
+            RefreshInput();
             script.Focus(FocusState.Programmatic);
         };
         dialog.Closing += (_, _) =>

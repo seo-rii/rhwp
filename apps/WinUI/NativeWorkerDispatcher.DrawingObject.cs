@@ -47,7 +47,8 @@ internal sealed record NativeDrawingShapeObject(NativeDrawingShapeAddress Addres
         return dx * dx + dy * dy < 1;
     }
 }
-internal sealed record NativeDrawingObjectHit(NativePictureObject? Picture, NativeDrawingShapeObject? Shape);
+internal sealed record NativeDrawingObjectHit(NativePictureObject? Picture, NativeDrawingShapeObject? Shape,
+    NativeEquationObject? Equation = null);
 
 internal sealed partial class NativeWorkerDispatcher
 {
@@ -117,15 +118,28 @@ internal sealed partial class NativeWorkerDispatcher
         CancellationToken cancellation) => Dispatch<NativeDrawingObjectHit?>(token =>
     {
         ulong handle = EnsureWorker();
-        if (!drawingObjectSelectionAvailable && !includePictures)
+        if (!drawingObjectSelectionAvailable && !EquationPropertiesAvailable && !includePictures)
             return null;
 
-        object query = drawingObjectSelectionAvailable
+        object query = EquationPropertiesAvailable
+            ? new { op = "pictureObjectAt", target = page.Target, page.Page, x, y, includeShapes = drawingObjectSelectionAvailable, includeEquations = true }
+            : drawingObjectSelectionAvailable
             ? new { op = "pictureObjectAt", target = page.Target, page.Page, x, y, includeShapes = true }
             : new { op = "pictureObjectAt", target = page.Target, page.Page, x, y };
         JsonElement reply = Submit(handle, query, token, interactive: true);
         ValidateDrawingObjectReply(page, reply);
 
+        if (EquationPropertiesAvailable && reply.TryGetProperty("equation", out JsonElement eq) &&
+            eq.ValueKind != JsonValueKind.Null)
+        {
+            NativeEquationObject equation = Read<NativeEquationObject>(eq);
+            if (equation.Address is null || equation.Properties is null ||
+                equation.Bounds is not { Width: > 0, Height: > 0 } bounds ||
+                !double.IsFinite(bounds.X) || !double.IsFinite(bounds.Y) ||
+                !double.IsFinite(bounds.Width) || !double.IsFinite(bounds.Height))
+                throw new InvalidDataException("Native 수식 위치를 읽을 수 없습니다.");
+            return new(null, null, equation);
+        }
         if (drawingObjectSelectionAvailable && reply.TryGetProperty("shape", out JsonElement value) &&
             value.ValueKind != JsonValueKind.Null)
         {

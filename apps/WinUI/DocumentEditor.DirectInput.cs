@@ -173,9 +173,15 @@ public sealed partial class DocumentEditor
         args.Handled = SelectFromPageTap(args.PointerDeviceType, args.GetPosition(PageCanvas), args.GetPosition(Root));
     }
 
-    private void OnPageDoubleTapped(object sender, DoubleTappedRoutedEventArgs args)
+    private async void OnPageDoubleTapped(object sender, DoubleTappedRoutedEventArgs args)
     {
         args.Handled = SelectFromPageTap(args.PointerDeviceType, args.GetPosition(PageCanvas), args.GetPosition(Root));
+        if (args.Handled && lastPageClick is { Previous: not null } click)
+        {
+            await pendingDirectEdits;
+            if (click.Equation is not null)
+                await ShowDoubleClickedObjectPropertiesAsync(click);
+        }
     }
 
     private bool SelectFromPageTap(PointerDeviceType device, Point canvasPoint, Point rootPoint)
@@ -216,6 +222,13 @@ public sealed partial class DocumentEditor
             return;
         }
 
+        if (selectedEquation is { } equation && args.Key is VirtualKey.F2 or VirtualKey.Enter &&
+            !IsKeyPressed(VirtualKey.Control) && !IsKeyPressed(VirtualKey.Menu) && !IsKeyPressed(VirtualKey.Shift))
+        {
+            args.Handled = true;
+            _ = EditSelectedEquationAsync(equation);
+            return;
+        }
         if (selectedShape is { } shape && worker.ShapeTextAvailable && args.Key is VirtualKey.F2 or VirtualKey.Enter &&
             !IsKeyPressed(VirtualKey.Control) && !IsKeyPressed(VirtualKey.Menu) && !IsKeyPressed(VirtualKey.Shift))
         {
@@ -238,7 +251,7 @@ public sealed partial class DocumentEditor
         }
 
         bool exitObject = args.Key == VirtualKey.Escape &&
-            (selectedTable is not null || selectedPicture is not null || selectedShape is not null);
+            (selectedTable is not null || selectedPicture is not null || selectedShape is not null || selectedEquation is not null);
         if ((!exitObject && (args.Key != VirtualKey.F2 || IsKeyPressed(VirtualKey.Control))) ||
             !DocumentActionsAvailable || page is not PageInfo current)
             return;
@@ -384,6 +397,14 @@ public sealed partial class DocumentEditor
                     SelectShapeObject(context, preservePointer: click is not null);
                     return false;
                 }
+            }
+            else if (drawing.Equation is { } equation)
+            {
+                var context = new EquationContext(current, equation);
+                if (click is not null)
+                    click.Equation = context;
+                SelectEquation(context, preservePointer: click is not null);
+                return false;
             }
             else if (drawing.Picture is { } picture)
             {

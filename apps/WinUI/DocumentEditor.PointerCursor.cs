@@ -101,7 +101,7 @@ public sealed partial class DocumentEditor
                     NativeTableResizeEdge? edge = drawing is null ? await ReadEdgeAsync(at) : null;
                     if (!Current(at)) continue;
                     InputSystemCursorShape? cursor = edge is null ? null : DocumentCanvas.TableCursorShape(edge.Axis);
-                    if (edge is null && drawing?.Picture is null && (drawing?.Shape is not { } shape ||
+                    if (edge is null && drawing?.Picture is null && drawing?.Equation is null && (drawing?.Shape is not { } shape ||
                         worker.ShapeTextAvailable && IsShapeInterior(shape, p)))
                     {
                         var text = await worker.HitTestAsync(at.Sheet, p.X, p.Y, token);

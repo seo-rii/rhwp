@@ -125,6 +125,12 @@ if (args is ["--blank-tab-contract-only"])
     return;
 }
 
+if (args is ["--equation-properties-contract"] or ["--equation-properties-contract", "--legacy"])
+{
+    await EquationPropertiesSmoke.RunAsync(expectSupport: args.Length == 1);
+    return;
+}
+
 if (args is ["--drawing-interaction-contract-only"])
 {
     DrawingInteractionSmoke.Run();

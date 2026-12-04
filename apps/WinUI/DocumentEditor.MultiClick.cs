@@ -18,6 +18,7 @@ public sealed partial class DocumentEditor
         public int Count { get; } = (Previous?.Count ?? 0) + 1;
         public TableContext? Table { get; set; }
         public PictureContext? Picture { get; set; }
+        public EquationContext? Equation { get; set; }
         public ShapeContext? Shape { get; set; }
         public TextPosition? TextHit { get; set; }
 
@@ -94,6 +95,12 @@ public sealed partial class DocumentEditor
         {
             lastPageClick = null;
             await ShowShapePropertiesAsync(shape);
+        }
+        else if (click is { Equation: { } equation, Previous.Equation: { } previousEquation } &&
+            equation.Equation.Address == previousEquation.Equation.Address && ReferenceEquals(equation, selectedEquation))
+        {
+            lastPageClick = null;
+            await EditSelectedEquationAsync(equation);
         }
         else if (click is { Picture: { } picture, Previous.Picture: { } previousPicture } &&
             ReferenceEquals(selectedPicture, picture) && IsCurrentPicture(previousPicture) &&

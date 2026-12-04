@@ -539,6 +539,7 @@ public sealed partial class DocumentEditor : UserControl
             ? $"구역 {index + 1} / {total}" : "";
         string mode = shown is null ? "" :
             selectedPicture is not null ? "그림 선택" :
+            selectedEquation is not null ? "수식 선택" :
             selectedShape is not null ? "도형 선택" :
             selectedTable is not null ? "표 선택" :
             selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :

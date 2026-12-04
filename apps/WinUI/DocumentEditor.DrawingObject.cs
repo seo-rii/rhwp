@@ -80,21 +80,23 @@ public sealed partial class DocumentEditor
 
     private void DrawShapeObjectSelection()
     {
-        if (selectedShape is not { } current)
+        PageInfo? selectedPage = selectedShape?.Page ?? selectedEquation?.Page;
+        if (selectedPage is null)
             return;
-        if (!IsCurrentShape(current) || continuousPages is not { } layout ||
-            !layout.TryGet(current.Page.Page, out PagePlacement sheet))
+        if (closing || page is not { } active || selectedPage.Target != active.Target ||
+            selectedPage.FontGeneration != active.FontGeneration || continuousPages is not { } layout ||
+            !layout.TryGet(selectedPage.Page, out PagePlacement sheet))
         {
             ClearShapeObjectSelection();
             return;
         }
 
-        if (!current.BoundsKnown)
+        if (selectedShape is { BoundsKnown: false })
         {
             ShapeObjectOverlay.Children.Clear();
             return;
         }
-        CaretBounds bounds = current.Shape.Bounds;
+        CaretBounds bounds = selectedShape?.Shape.Bounds ?? selectedEquation!.Equation.Bounds;
         double width = bounds.Width * zoom;
         double height = bounds.Height * zoom;
         var outline = new Rectangle
@@ -110,12 +112,13 @@ public sealed partial class DocumentEditor
 
     private void ClearShapeObjectSelection()
     {
-        if (selectedShape is null)
+        if (selectedShape is null && selectedEquation is null)
             return;
         selectedShape = null;
+        selectedEquation = null;
         CancelObjectPropertiesOnSelectionChange();
         ShapeObjectOverlay.Children.Clear();
-        if (StatusText.Text == ShapeSelectedStatus)
+        if (StatusText.Text is ShapeSelectedStatus or "수식 선택됨")
             StatusText.Text = "";
         RefreshDocumentStatusBar(page);
     }

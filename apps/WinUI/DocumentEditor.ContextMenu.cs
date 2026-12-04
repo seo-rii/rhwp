@@ -46,6 +46,7 @@ public sealed partial class DocumentEditor
         bool textContext = false;
         TableContext? tableContext = null;
         PictureContext? pictureContext = null;
+        EquationContext? equationContext = null;
         ShapeContext? shapeContext = null;
         bool canEditShapeText = false;
         await EnqueueDirectEdit(async () =>
@@ -66,6 +67,11 @@ public sealed partial class DocumentEditor
                 {
                     pictureContext = pictureAtKey;
                     PlaceAt(pictureAtKey.Page.Page, pictureAtKey.Picture.Bounds);
+                }
+                else if (selectedEquation is { } equationAtKey)
+                {
+                    equationContext = equationAtKey;
+                    PlaceAt(equationAtKey.Page.Page, equationAtKey.Equation.Bounds);
                 }
                 else if (selectedShape is { } shapeAtKey)
                 {
@@ -137,6 +143,12 @@ public sealed partial class DocumentEditor
                         CancellationToken.None) is { Editable: true, CanEditText: true };
                 return;
             }
+            if (hit?.Equation is { } equation)
+            {
+                equationContext = new(current, equation);
+                SelectEquation(equationContext, preservePointer: false);
+                return;
+            }
             if (hit?.Picture is { } picture)
             {
                 pictureContext = new(current, picture);
@@ -188,6 +200,12 @@ public sealed partial class DocumentEditor
             menu.Items.Add(ContextAction("셀 서식…", "ContextCellAppearance",
                 async (_, _) => await ShowCellAppearanceAsync("cell"), true));
 
+        if (equationContext is { } hitEquation)
+        {
+            menu.Items.Add(ContextAction("수식 편집…", "ContextEditEquation",
+                async (_, _) => await EditSelectedEquationAsync(hitEquation), CanEditEquation(hitEquation)));
+            menu.Items.Add(new MenuFlyoutSeparator());
+        }
         if (pictureContext is { } picture && IsCurrentPicture(picture))
         {
             if (worker.OriginalPictureAvailable)

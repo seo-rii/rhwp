@@ -181,6 +181,7 @@ internal sealed partial class NativeWorkerDispatcher
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
         tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
+        EquationPropertiesAvailable = HasCapability(capabilities, "equationObjectProperties");
         ShapePropertiesAvailable = HasCapability(capabilities, "shapeObjectProperties");
         ShapeTextAvailable = HasCapability(capabilities, "shapeTextEditing");
         OriginalPictureAvailable = HasCapability(capabilities, "exportPictureOriginal");

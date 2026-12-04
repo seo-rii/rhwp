@@ -14,6 +14,7 @@ public sealed partial class DocumentEditor
         bool objectSelected = selectedPicture is { } picture && IsCurrentPicture(picture) ||
             selectedTable is { } table && IsSelectedTable(table.Context) && IsCurrentTablePage(table.Context.Page);
         FormatObjectPropertiesMenuItem.IsEnabled = InsertObjectPropertiesMenuItem.IsEnabled = available && (objectSelected ||
+            selectedEquation is { } eq && CanEditEquation(eq) ||
             (worker.ShapePropertiesAvailable && selectedShape is { } shape && IsCurrentShape(shape)));
         DeleteObjectMenuItem.IsEnabled = available && (objectSelected ||
             selectedTableCells is { Phase: CellSelectionPhase.WholeTable } cells && IsCurrentTablePage(cells.Sheet));
@@ -48,7 +49,9 @@ public sealed partial class DocumentEditor
         if (!DocumentActionsAvailable)
             return;
 
-        if (selectedShape is { } shape)
+        if (selectedEquation is { } equation)
+            await EditSelectedEquationAsync(equation);
+        else if (selectedShape is { } shape)
             await ShowShapePropertiesAsync(shape);
         else if (selectedPicture is { } picture)
             await ShowPicturePropertiesAsync(picture);

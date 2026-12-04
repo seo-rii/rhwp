@@ -4,8 +4,20 @@ namespace Rhwp.WinUI;
 
 internal sealed record NativeEquationLimits(int ScriptBytes, int MinimumSize, int MaximumSize, bool SupportsColor);
 
+internal sealed record NativeEquationAddress(uint Section, uint Paragraph, uint Control);
+internal sealed record NativeEquationProperties(string? Script, uint FontSize);
+internal sealed record NativeEquationObject(NativeEquationAddress Address, CaretBounds Bounds, bool Editable,
+    NativeEquationProperties Properties);
+
 internal sealed partial class NativeWorkerDispatcher
 {
+    internal bool EquationPropertiesAvailable { get; private set; }
+
+    internal Task<EditResult> UpdateEquationAsync(DocumentTarget expected, NativeEquationAddress address,
+        string script, int fontSize, CancellationToken cancellation) => Dispatch(token =>
+            AdoptEditOutcome(expected, SubmitEditCommand(expected,
+                new { command = "updateEquationObject", equation = address, properties = new { script, fontSize } }, token)), cancellation);
+
     private static NativeEquationLimits? ReadEquationLimits(JsonElement capabilities)
     {
         if (!HasCapability(capabilities, "insertEquation"))
