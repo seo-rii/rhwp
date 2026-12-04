@@ -262,11 +262,13 @@ impl DocumentCore {
                 Ok(None)
             };
         }
-        let parsed = crate::parser::parse_document_for_core(data, password, false);
+        let parsed = crate::parser::parse_document_for_core_while(data, password, keep_opening);
         if !keep_opening() {
             return Ok(None);
         }
-        let parsed = parsed.map_err(|e| HwpError::InvalidFile(e.to_string()))?;
+        let Some(parsed) = parsed.map_err(|e| HwpError::InvalidFile(e.to_string()))? else {
+            return Ok(None);
+        };
         Self::from_parsed_document_with_storage_while(
             parsed,
             source_format,

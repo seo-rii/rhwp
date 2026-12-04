@@ -499,14 +499,21 @@ pub(crate) fn parse_hwpx_with_reservation(
     data: &[u8],
     reservation: Option<std::sync::Arc<dyn crate::storage::Reservation>>,
 ) -> Result<Document, HwpxError> {
-    parse_hwpx_package(data, reservation, false)
+    Ok(
+        parse_hwpx_package_while(data, reservation, false, &|| true)?
+            .expect("parse is never cancelled"),
+    )
 }
 
-fn parse_hwpx_package(
+fn parse_hwpx_package_while(
     data: &[u8],
     reservation: Option<std::sync::Arc<dyn crate::storage::Reservation>>,
     recover_legacy_alpha: bool,
-) -> Result<Document, HwpxError> {
+    keep_opening: &dyn Fn() -> bool,
+) -> Result<Option<Document>, HwpxError> {
+    if !keep_opening() {
+        return Ok(None);
+    }
     // 1. ZIP 컨테이너 열기
     let mut reader = reader::HwpxReader::open_with_reservation(data, reservation.clone())?;
 
@@ -541,6 +548,9 @@ fn parse_hwpx_package(
     ];
     let mut hwpx_aux_entries: Vec<(String, Vec<u8>)> = Vec::new();
     for path in HWPX_AUX_PATHS {
+        if !keep_opening() {
+            return Ok(None);
+        }
         let entry = if matches!(*path, "version.xml" | "settings.xml") {
             reader.read_xml_bytes_limited(path, reader::MAX_XML_SIZE)
         } else if *path == "Preview/PrvImage.png" {
@@ -565,6 +575,9 @@ fn parse_hwpx_package(
         .filter(|n| n.starts_with("Scripts/"))
         .collect();
     for path in script_paths {
+        if !keep_opening() {
+            return Ok(None);
+        }
         let entry = if path.to_ascii_lowercase().ends_with(".xml") {
             reader.read_xml_bytes_limited(&path, reader::MAX_XML_SIZE)
         } else {
@@ -767,6 +780,9 @@ fn parse_hwpx_package(
         .take(loaded_section_count)
         .enumerate()
     {
+        if !keep_opening() {
+            return Ok(None);
+        }
         let section_xml = reader.read_file(section_href)?;
         let stored_xml_digest = hwp3_page_ownership
             .as_ref()
@@ -782,8 +798,8 @@ fn parse_hwpx_package(
                 Vec::new()
             }
         };
-        match section::parse_hwpx_section(&section_xml) {
-            Ok(mut section) => {
+        match section::parse_hwpx_section_while(&section_xml, keep_opening) {
+            Ok(Some(mut section)) => {
                 if can_restore_page_ownership {
                     if let (Some(ownership), Some(xml_digest)) =
                         (&hwp3_page_ownership, &stored_xml_digest)
@@ -841,6 +857,7 @@ fn parse_hwpx_package(
                 }
                 sections.push(section);
             }
+            Ok(None) => return Ok(None),
             Err(e @ HwpxError::DrawingTextStructure(_)) => return Err(e),
             Err(e) => {
                 eprintln!("경고: {} 파싱 실패: {}", section_href, e);
@@ -849,6 +866,9 @@ fn parse_hwpx_package(
         }
     }
 
+    if !keep_opening() {
+        return Ok(None);
+    }
     // [#6868 잔여] 구역 경계를 넘는 누름틀의 종료 마커를 잇는다 — 구역 하나를 파싱하는
     // 동안에는 앞 구역에서 열린 필드를 볼 수 없다.
     section::link_orphan_field_ends_across_sections(&mut sections);
@@ -906,6 +926,9 @@ fn parse_hwpx_package(
     // 5-1. Chart/*.xml (OOXML 차트) 로딩 — bin_data_id = 60000+N, extension="ooxml_chart"
     // section 파서에서 <hp:chart chartIDRef="Chart/chartN.xml">를 만나면 동일 ID의 OleShape 생성
     for n in 1..=64u16 {
+        if !keep_opening() {
+            return Ok(None);
+        }
         let path = format!("Chart/chart{}.xml", n);
         match reader.read_file_bytes(&path) {
             Ok(data) => {
@@ -1031,7 +1054,7 @@ fn parse_hwpx_package(
     // 개체 번호는 autoNum 필드의 저장 캐시나 필드 개수가 아니라 실제 소유 개체의
     // numberingType과 순번에서 결정한다. 각주·쪽 번호의 별도 저장 계약은 유지한다.
     super::auto_numbers::assign_object_numbers(&mut doc);
-    Ok(doc)
+    Ok(Some(doc))
 }
 
 /// 비밀번호와 함께 HWPX를 연다.
@@ -1040,22 +1063,30 @@ fn parse_hwpx_package(
 /// `parse_hwpx` 경로로 들어간다. 비암호 HWPX에 비밀번호를 넘기면 원본 바이트를
 /// 다시 쓰지 않고 종전 파서 결과를 그대로 반환한다.
 pub fn parse_hwpx_with_password(data: &[u8], password: &[u8]) -> Result<Document, HwpxError> {
-    parse_hwpx_for_open(data, Some(password), false)
+    Ok(
+        parse_hwpx_for_open_while(data, Some(password), false, &|| true)?
+            .expect("parse is never cancelled"),
+    )
 }
 
-pub(super) fn parse_hwpx_for_open(
+pub(super) fn parse_hwpx_for_open_while(
     data: &[u8],
     password: Option<&[u8]>,
     recover_legacy_alpha: bool,
-) -> Result<Document, HwpxError> {
+    keep_opening: &dyn Fn() -> bool,
+) -> Result<Option<Document>, HwpxError> {
+    if !keep_opening() {
+        return Ok(None);
+    }
     let decrypted = match password {
         Some(password) => crypto::decrypt_hwpx_package(data, password)?,
         None => None,
     };
-    parse_hwpx_package(
+    parse_hwpx_package_while(
         decrypted.as_deref().unwrap_or(data),
         None,
         recover_legacy_alpha,
+        keep_opening,
     )
 }
 

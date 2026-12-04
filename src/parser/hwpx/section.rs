@@ -49,6 +49,17 @@ use super::HwpxError;
 
 /// section*.xml을 파싱하여 Section 모델로 변환한다.
 pub fn parse_hwpx_section(xml: &str) -> Result<Section, HwpxError> {
+    Ok(parse_hwpx_section_while(xml, &|| true)?.expect("parse is never cancelled"))
+}
+
+/// Discard the private section when the open request stops between body paragraphs.
+pub(super) fn parse_hwpx_section_while(
+    xml: &str,
+    keep_opening: &dyn Fn() -> bool,
+) -> Result<Option<Section>, HwpxError> {
+    if !keep_opening() {
+        return Ok(None);
+    }
     let mut section = Section::default();
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
@@ -66,6 +77,9 @@ pub fn parse_hwpx_section(xml: &str) -> Result<Section, HwpxError> {
                 let local = local_name(ename.as_ref());
                 match local {
                     b"p" => {
+                        if !keep_opening() {
+                            return Ok(None);
+                        }
                         // 최상위 문단
                         let (para, sec_def_opt) = parse_paragraph(e, &mut reader)?;
                         if let Some(sec_def) = sec_def_opt {
@@ -83,9 +97,12 @@ pub fn parse_hwpx_section(xml: &str) -> Result<Section, HwpxError> {
         buf.clear();
     }
 
+    if !keep_opening() {
+        return Ok(None);
+    }
     link_orphan_field_ends_recursive(&mut section.paragraphs);
 
-    Ok(section)
+    Ok(Some(section))
 }
 
 /// [#6868] 중첩 문단 목록까지 내려가며 목록마다 따로 짝을 잇는다.
@@ -10863,6 +10880,27 @@ mod tests {
         let xml = r#"<?xml version="1.0"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"/>"#;
         let section = parse_hwpx_section(xml).unwrap();
         assert!(section.paragraphs.is_empty());
+    }
+
+    #[test]
+    fn open_can_stop_between_body_paragraphs() {
+        let xml = r#"<hs:sec>
+            <hp:p><hp:run><hp:t>first</hp:t></hp:run></hp:p>
+            <hp:p><hp:run><hp:t>second</hp:t></hp:run></hp:p>
+        </hs:sec>"#;
+        let checkpoints = std::cell::Cell::new(0);
+        let section = parse_hwpx_section_while(xml, &|| {
+            let seen = checkpoints.get() + 1;
+            checkpoints.set(seen);
+            seen < 3
+        })
+        .unwrap();
+        assert!(section.is_none());
+        assert_eq!(checkpoints.get(), 3);
+
+        let complete = parse_hwpx_section(xml).unwrap();
+        assert_eq!(complete.paragraphs[0].text, "first");
+        assert_eq!(complete.paragraphs[1].text, "second");
     }
 
     /// #2916: `<hp:equation>`의 `<hp:script>` 본문이 CDATA 섹션으로 인코딩된 경우
