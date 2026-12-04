@@ -35,6 +35,7 @@ internal sealed partial class NativeWorkerDispatcher
     private ulong? worker;
     private DocumentTarget? target;
     private bool workerWaitAvailable;
+    internal bool EditorViewMarksAvailable { get; private set; }
 
     public NativeWorkerDispatcher()
     {
@@ -65,6 +66,11 @@ internal sealed partial class NativeWorkerDispatcher
 
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation) =>
         Dispatch(token => Render(EnsureWorker(), info, viewport, token), cancellation);
+
+    internal Task SetEditorViewMarksAsync(DocumentTarget expected, bool paragraphMarks, bool controlCodes,
+        bool transparentBorders) => Dispatch(token => AdoptInfo(Submit(EnsureWorker(),
+            new { op = "setEditorViewMarks", target = expected, paragraphMarks, controlCodes, transparentBorders },
+            token), expected), CancellationToken.None);
 
     internal Task<(PageInfo Page, PageFrame? Frame)> MeasureAndRenderTileAsync(PageInfo document,
         PagePlacement placement, PageViewport viewport, CancellationToken cancellation) =>
@@ -182,6 +188,7 @@ internal sealed partial class NativeWorkerDispatcher
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
         tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
+        EditorViewMarksAvailable = HasCapability(capabilities, "editorViewMarks");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
         EquationPropertiesAvailable = HasCapability(capabilities, "equationObjectProperties");
         ShapePropertiesAvailable = HasCapability(capabilities, "shapeObjectProperties");

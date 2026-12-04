@@ -347,7 +347,10 @@ public sealed partial class DocumentEditor : UserControl
             if (closing || request.IsCancellationRequested)
                 return false;
             if (priorPage?.Target.DocumentId != result?.Target.DocumentId)
+            {
                 historyWindow?.Cancel();
+                editorViewMarks = default;
+            }
             ClearPage();
             if (resetZoom)
             {
@@ -526,6 +529,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshInsertActions();
         RefreshPageSetupAction();
         RefreshHeaderFooterActions();
+        RefreshEditorViewMarks(available);
         RefreshEditorMenuActions(available);
     }
 

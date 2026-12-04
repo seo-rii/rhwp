@@ -293,6 +293,14 @@
                                           KeyboardAcceleratorTextOverride="Ctrl+F1" AutomationProperties.AutomationId="ShowToolbarMenu" />
                     <MenuFlyoutItem Text="빠른 실행 설정…" Click="OnCustomizeQuickActions"
                                     AutomationProperties.AutomationId="CustomizeQuickActions" />
+                    <MenuFlyoutSubItem x:Name="EditorViewMarksMenu" Text="편집 기호 표시" Visibility="Collapsed">
+                        <ToggleMenuFlyoutItem x:Name="ParagraphMarksMenuItem" Text="문단 부호"
+                                              Click="OnEditorViewMarksClicked" AutomationProperties.AutomationId="ShowParagraphMarks" />
+                        <ToggleMenuFlyoutItem x:Name="ControlCodesMenuItem" Text="조판 부호"
+                                              Click="OnEditorViewMarksClicked" AutomationProperties.AutomationId="ShowControlCodes" />
+                        <ToggleMenuFlyoutItem x:Name="TransparentBordersMenuItem" Text="투명 선"
+                                              Click="OnEditorViewMarksClicked" AutomationProperties.AutomationId="ShowTransparentBorders" />
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
                     <MenuFlyoutSubItem x:Name="ViewPageNavigationMenu" Text="쪽 이동" IsEnabled="False"
                                        AutomationProperties.AutomationId="ViewPageNavigation">
