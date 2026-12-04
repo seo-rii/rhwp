@@ -82,6 +82,90 @@ pub struct NativePictureObjectProperties {
     pub locked: bool,
     pub placement: Option<NativePicturePlacement>,
     pub caption: Option<NativePictureCaption>,
+    pub transform: NativePictureTransform,
+    pub crop_extent_width: i32,
+    pub crop_extent_height: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativePictureTransform {
+    rotation_angle: i16,
+    horz_flip: bool,
+    vert_flip: bool,
+    crop_left: i32,
+    crop_top: i32,
+    crop_right: i32,
+    crop_bottom: i32,
+}
+
+impl NativePictureTransform {
+    fn read(picture: &Picture) -> Self {
+        let (crop_left, crop_top, crop_right, crop_bottom) =
+            DocumentCore::picture_crop_ui_amounts(picture);
+        Self {
+            rotation_angle: picture.shape_attr.rotation_angle,
+            horz_flip: picture.shape_attr.horz_flip,
+            vert_flip: picture.shape_attr.vert_flip,
+            crop_left,
+            crop_top,
+            crop_right,
+            crop_bottom,
+        }
+    }
+
+    fn changes(
+        &self,
+        picture: &Picture,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, NativeHostError> {
+        let before = Self::read(picture);
+        if self.rotation_angle != before.rotation_angle {
+            if !can_resize(picture) {
+                return Err(NativeHostError::Unsupported(
+                    "rotation requires editable absolute picture dimensions".into(),
+                ));
+            }
+            if !(-360..=360).contains(&self.rotation_angle) {
+                return Err(NativeHostError::InvalidArgument(
+                    "picture angle must be within -360..=360 degrees".into(),
+                ));
+            }
+        }
+        if (
+            self.crop_left,
+            self.crop_top,
+            self.crop_right,
+            self.crop_bottom,
+        ) != (
+            before.crop_left,
+            before.crop_top,
+            before.crop_right,
+            before.crop_bottom,
+        ) {
+            let (width, height) = DocumentCore::picture_crop_extent_hu(picture);
+            if [
+                self.crop_left,
+                self.crop_top,
+                self.crop_right,
+                self.crop_bottom,
+            ]
+            .into_iter()
+            .any(|value| value < 0)
+                || i64::from(self.crop_left) + i64::from(self.crop_right) >= i64::from(width)
+                || i64::from(self.crop_top) + i64::from(self.crop_bottom) >= i64::from(height)
+            {
+                return Err(NativeHostError::InvalidArgument(
+                    "crop margins must leave part of the picture visible".into(),
+                ));
+            }
+        }
+        let serde_json::Value::Object(mut changes) = json!(self) else {
+            unreachable!()
+        };
+        let original = json!(before);
+        changes.retain(|key, value| original.get(key) != Some(value));
+        Ok(changes)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -436,6 +520,7 @@ fn picture_from_node(
     let (picture, owner_editable) = address.resolve(core)?;
     let placement = Some(NativePicturePlacement::from_common(&picture.common));
     let caption = read_picture_caption(picture);
+    let (crop_extent_width, crop_extent_height) = DocumentCore::picture_crop_extent_hu(picture);
     Some(NativePictureObject {
         address,
         bounds: NativeInteractionBounds {
@@ -454,6 +539,9 @@ fn picture_from_node(
             locked: picture.common.locked || picture.lock || !owner_editable,
             placement,
             caption,
+            transform: NativePictureTransform::read(picture),
+            crop_extent_width,
+            crop_extent_height,
         },
         can_resize: owner_editable && can_resize(picture),
     })
@@ -968,18 +1056,19 @@ impl NativeEditor {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        self.update_picture_object(revision, address, width, height, None, None)
+        self.update_picture_object(revision, address, (width, height), None, None, None)
     }
 
     pub(super) fn update_picture_object(
         &mut self,
         revision: u64,
         address: NativePictureObjectAddress,
-        width: Option<u32>,
-        height: Option<u32>,
+        dimensions: (Option<u32>, Option<u32>),
         placement: Option<NativePicturePlacement>,
         caption_text: Option<String>,
+        transform: Option<NativePictureTransform>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        let (width, height) = dimensions;
         let (picture, owner_editable) =
             address.resolve(self.session().document()).ok_or_else(|| {
                 NativeHostError::InvalidArgument("picture address is outside the document".into())
@@ -1000,11 +1089,11 @@ impl NativeEditor {
         }
         let width = width.filter(|v| *v != picture.common.width);
         let height = height.filter(|v| *v != picture.common.height);
-        if (placement.is_some() || caption_text.is_some())
+        if (placement.is_some() || caption_text.is_some() || transform.is_some())
             && (!owner_editable || picture.common.locked || picture.lock)
         {
             return Err(NativeHostError::Unsupported(
-                "placement and caption editing require an unlocked picture and owner".into(),
+                "picture properties require an unlocked picture and owner".into(),
             ));
         }
         if placement.as_ref().is_some_and(|value| !value.valid()) {
@@ -1029,14 +1118,25 @@ impl NativeEditor {
         } else {
             None
         };
-        if width.is_none() && height.is_none() && placement.is_none() && caption_text.is_none() {
+        let transforms = transform
+            .map(|value| value.changes(picture))
+            .transpose()?
+            .unwrap_or_default();
+        if width.is_none()
+            && height.is_none()
+            && placement.is_none()
+            && caption_text.is_none()
+            && transforms.is_empty()
+        {
             return Ok(self.outcome(false, false));
         }
         let section = address.section as usize;
         let paragraph = address.paragraph as usize;
         let control = address.control as usize;
         let selection = self.selection().clone();
-        let mut properties = json!({"width": width, "height": height});
+        let mut properties = serde_json::Value::Object(transforms);
+        properties["width"] = json!(width);
+        properties["height"] = json!(height);
         if let Some(placement) = placement {
             let serde_json::Value::Object(fields) = json!(placement) else {
                 unreachable!()

@@ -32,7 +32,9 @@ use super::equation_object::{
 };
 use super::header_footer_edit::NativeHeaderFooterTextEdit;
 use super::page_setup::{NativePageColumnSettings, NativePageSetupSettings};
-use super::picture_object::{NativePictureObjectAddress, NativePicturePlacement};
+use super::picture_object::{
+    NativePictureObjectAddress, NativePicturePlacement, NativePictureTransform,
+};
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
 use super::NativeHostError;
 
@@ -574,6 +576,7 @@ pub enum NativeEditCommand {
         height: Option<u32>,
         placement: Option<NativePicturePlacement>,
         caption_text: Option<String>,
+        transform: Option<NativePictureTransform>,
     },
 }
 
@@ -837,13 +840,14 @@ impl NativeEditor {
                 height,
                 placement,
                 caption_text,
+                transform,
             } => self.update_picture_object(
                 expected_revision,
                 picture,
-                width,
-                height,
+                (width, height),
                 placement,
                 caption_text,
+                transform,
             )?,
             NativeEditCommand::InsertLayoutBreak { column } => {
                 self.insert_layout_break(expected_revision, column)?

@@ -192,9 +192,9 @@ impl NativeEditor {
                 self.update_picture_object(
                     revision,
                     source.clone(),
-                    None,
-                    None,
+                    (None, None),
                     Some(placement),
+                    None,
                     None,
                 )?,
                 source,

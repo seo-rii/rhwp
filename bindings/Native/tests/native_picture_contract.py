@@ -16,6 +16,11 @@ PNG = b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEklEQVR42mN86KbMAANMDEgA"
     "AB/8AU6Xru/FAAAAAElFTkSuQmCC"
 )
+# Four quadrants (red, green, blue, yellow) expose the rendered orientation.
+QUADRANTS = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAGElEQVR4nAXBAQEAAACCIPo/"
+    "2mCBBSPUcEAYBQDU4h5BAAAAAElFTkSuQmCC"
+)
 JPEG = b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U"
     "HRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgN"
@@ -108,7 +113,7 @@ def run(library):
         assert accepted(op="info")["info"]["revision"] == target["revision"]
         assert query() is None
 
-        for image in (PNG, JPEG):
+        for image in (QUADRANTS, JPEG):
             stale = dict(target)
             inserted = insert(image)
             assert inserted["ok"] and inserted["kind"] == "edited", inserted
@@ -150,6 +155,68 @@ def run(library):
                 worker.host.request(reopened, op="cancelSave", token=prepared["token"])
             finally:
                 worker.host.call("close", reopened)
+
+            if "transform" in resized_picture["properties"]:
+                original = resized_picture["properties"]["transform"]
+                transformed = {**original, "rotationAngle": 90, "horzFlip": True, "vertFlip": True,
+                               "cropLeft": 10, "cropTop": 8, "cropRight": 11, "cropBottom": 9}
+                command = {"command": "updatePictureObject", "picture": address, "transform": transformed}
+                if image == QUADRANTS and capabilities["renderTiledRegion"]:
+                    def corners():
+                        frame = accepted(op="renderTiledRegion", target=target, page=0,
+                                         fontGeneration=opened["fontGeneration"], scale=1,
+                                         region={"x": 0, "y": 0, "width": 512, "height": 512})
+                        pixels = worker.copy_buffer(frame)
+                        area = query()["bounds"]
+                        samples = []
+                        for v in (.25, .75):
+                            for u in (.15, .85):
+                                x = int(area["x"] + u * area["width"])
+                                y = int(area["y"] + v * area["height"])
+                                offset = y * frame["stride"] + x * 4
+                                samples.append(tuple(value > 127 for value in pixels[offset:offset + 3]))
+                        return tuple(samples)
+
+                    red, green, blue, yellow = (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0)
+                    assert corners() == (red, green, blue, yellow)
+                    for edit, expected in (
+                            ({"rotationAngle": 90}, (blue, red, yellow, green)),
+                            ({"horzFlip": True}, (green, red, yellow, blue)),
+                            ({"vertFlip": True}, (blue, yellow, red, green)),
+                            ({"cropLeft": resized_picture["properties"]["cropExtentWidth"] // 2},
+                             (green, green, yellow, yellow))):
+                        advance(accepted(op="executeCommand", target=target, command={
+                            **command, "transform": {**original, **edit}})["outcome"])
+                        actual = corners()
+                        assert actual == expected, (edit, actual, expected)
+                        advance(accepted(op="undo", target=target)["outcome"])
+
+                for invalid in ({"rotationAngle": 370}, {"cropTop": -1},
+                                {"cropLeft": resized_picture["properties"]["cropExtentWidth"]}):
+                    refused = call(op="executeCommand", target=target,
+                                   command={**command, "transform": {**transformed, **invalid}})
+                    assert refused["code"] == "invalidArgument" and query() == resized_picture, refused
+                stale = dict(target)
+                changed = advance(accepted(op="executeCommand", target=target, command=command)["outcome"])
+                assert changed["historyChanged"] and query()["properties"]["transform"] == transformed
+                assert call(op="executeCommand", target=stale, command=command)["code"] == "staleRevision"
+                assert not accepted(op="executeCommand", target=target, command=command)["outcome"]["documentChanged"]
+                for fmt in ("hwp", "hwpx"):
+                    with NativeWorker(library) as reader:
+                        opened_copy = reader.wait(reader.open_bytes(save(fmt)))
+                        assert opened_copy["ok"], opened_copy
+                        target_copy = {key: opened_copy["info"][key] for key in ("documentId", "revision")}
+                        copy = reader.wait(reader.submit({"op": "pictureObject", "target": target_copy,
+                                                          "page": 0, "address": address}))
+                        assert copy["ok"] and copy["picture"]["properties"]["transform"] == transformed, (fmt, copy)
+                        extracted = reader.wait(reader.submit({"op": "exportPictureOriginal", "target": target_copy,
+                                                               "address": address}))
+                        assert extracted["ok"] and reader.copy_buffer(extracted) == image
+                advance(accepted(op="undo", target=target)["outcome"])
+                assert query() == resized_picture
+                advance(accepted(op="redo", target=target)["outcome"])
+                assert query()["properties"]["transform"] == transformed
+                advance(accepted(op="undo", target=target)["outcome"])
 
             if capabilities.get("picturePlacement"):
                 settings = {**resized_picture["properties"]["placement"], "allowOverlap": True}
@@ -554,6 +621,11 @@ def cell_insertion(library):
                 assert accepted("info")["info"]["revision"] == target["revision"]
                 protected = query()
                 assert protected["properties"]["locked"] and not protected["canResize"], protected
+                if "transform" in protected["properties"]:
+                    transform = {**protected["properties"]["transform"], "horzFlip": True}
+                    rejected = call("executeCommand", command={"command": "updatePictureObject",
+                                                               "picture": address, "transform": transform})
+                    assert rejected["code"] == "unsupported" and query() == protected, rejected
                 assert call("executeCommand", command=update)["code"] == "unsupported"
                 assert worker.copy_buffer(accepted("exportPictureOriginal", address=address)) == image
                 assert resize(width=1_200)["code"] == "unsupported"
