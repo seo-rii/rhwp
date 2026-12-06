@@ -373,10 +373,11 @@ impl ReplayPreparation {
     pub(super) fn new(
         tree: &PageLayerTree,
         viewport_culling: bool,
+        screen_tile_culling: bool,
     ) -> Result<Self, TextVariantScopeError> {
         validate_text_variant_scope(tree)?;
         Ok(Self {
-            culling: CullingIndex::new(&tree.root, viewport_culling),
+            culling: CullingIndex::new(&tree.root, viewport_culling, screen_tile_culling),
             static_subtree_keys: StaticSubtreeKeys::default(),
             resources: resource_identity(&tree.resources),
             decoded_image_cost: OnceCell::new(),
@@ -396,7 +397,7 @@ pub(super) struct ReplayCacheContext<'a> {
     pub raster_target: bool,
     pub geometric_text: bool,
     pub device_clip: bool,
-    pub skip_empty_clip: bool,
+    pub screen_tile_culling: bool,
     pub bitmap_paper_grid: Option<crate::renderer::bitmap_raster::PrintPaperGrid>,
     pub diagnostics: &'a RefCell<ReplayDiagnostics>,
     decoded_image_cost: &'a OnceCell<usize>,
@@ -449,7 +450,7 @@ impl<'a> ReplayCacheContext<'a> {
             raster_target,
             geometric_text,
             device_clip: tree.uses_raster_clip_coverage(),
-            skip_empty_clip: false,
+            screen_tile_culling: false,
             bitmap_paper_grid: None,
             diagnostics,
             decoded_image_cost: &preparation.decoded_image_cost,
