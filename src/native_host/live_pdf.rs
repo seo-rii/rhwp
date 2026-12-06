@@ -8,7 +8,9 @@ use super::render_snapshot::{NativeRenderSnapshotLimits, MAX_SNAPSHOT_PAYLOAD_BY
 use super::{NativeDocumentSession, NativeHostError};
 use crate::paint::{PageLayerTree, RenderProfile};
 use crate::renderer::hyperlinks::{PdfLink, PdfNamedDestination};
-use crate::renderer::pdf::{check_complete_pdf, write_pdf_pages, DirectPdfExportOptions};
+use crate::renderer::pdf::{
+    check_complete_pdf, pdf_word_document, write_pdf_pages, DirectPdfExportOptions,
+};
 use crate::HwpError;
 
 type PreparedPdfPage = (Arc<PageLayerTree>, Vec<PdfLink>, Vec<PdfNamedDestination>);
@@ -69,7 +71,19 @@ impl NativeDocumentSession {
                 "PDF output exceeds its reserved byte limit or could not be allocated".into(),
             ));
         }
-        result?;
+        let words = result?;
+        pdf_word_document::preserve_words(&mut output.bytes, &words, max_output_bytes, &is_active)
+            .map_err(|error| match error {
+                pdf_word_document::Error::Structure(message) => {
+                    NativeHostError::from(HwpError::RenderError(message.into()))
+                }
+                pdf_word_document::Error::OutputLimit => NativeHostError::LimitExceeded(
+                    "PDF word data exceeds the reserved output byte limit".into(),
+                ),
+            })?;
+        if !is_active() {
+            return Ok(None);
+        }
         check_complete_pdf(&output.bytes).map_err(HwpError::RenderError)?;
         Ok(Some(output.bytes.into_boxed_slice()))
     }

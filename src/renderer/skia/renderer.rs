@@ -502,6 +502,7 @@ pub struct SkiaLayerRenderer {
     font_fallback_observer: Option<super::font_observation::FontFallbackObserver>,
     font_mgr: FontMgr,
     pdf_fonts: Option<super::pdf_fonts::PdfFontCache>,
+    pdf_words: Option<RefCell<super::text_replay::PdfWordCapture>>,
     text_shaper: OnceCell<Option<Shaper>>,
     /// 사용자 지정 경로의 family별 TTC face·스타일 catalog.
     /// SVG 의 `--font-path` 와 같은 패턴으로 ttfs 디렉토리의 한컴 전용 폰트 (HY견명조 등) 도 사용 가능.
@@ -543,6 +544,7 @@ impl SkiaLayerRenderer {
             font_fallback_observer: None,
             font_mgr: font_mgr.clone(),
             pdf_fonts: None,
+            pdf_words: None,
             text_shaper: OnceCell::new(),
             custom_typefaces: TypefaceCatalog::default(),
             bundled_typefaces: TypefaceCatalog::default(),
@@ -562,7 +564,15 @@ impl SkiaLayerRenderer {
     /// Use PDF-specific font programs only while recording a direct PDF.
     pub(crate) fn for_pdf(mut self) -> Self {
         self.pdf_fonts = Some(super::pdf_fonts::PdfFontCache::new());
+        self.pdf_words = Some(RefCell::new(super::text_replay::PdfWordCapture::new()));
         self
+    }
+
+    pub(crate) fn take_pdf_words(&self) -> Vec<String> {
+        self.pdf_words
+            .as_ref()
+            .map(|words| words.borrow_mut().take_page())
+            .unwrap_or_default()
     }
 
     /// Bound each of the picture, glyph and image caches independently. Zero
@@ -1412,6 +1422,7 @@ impl SkiaLayerRenderer {
         };
         let text_replay = SkiaTextReplay {
             pdf_fonts: self.pdf_fonts.as_ref(),
+            pdf_words: self.pdf_words.as_ref(),
             canvas,
             font_fallback_observer: self.font_fallback_observer.as_ref(),
             raster_target: cache_context.raster_target,
@@ -1481,7 +1492,8 @@ impl SkiaLayerRenderer {
                     Ok::<(), HwpError>(())
                 };
                 let current_matrix = canvas.local_to_device_as_3x3();
-                let cache_key = (*cache_hint == CacheHint::StaticSubtree
+                let cache_key = (self.pdf_words.is_none()
+                    && *cache_hint == CacheHint::StaticSubtree
                     && self.picture_cache.borrow().enabled())
                 .then_some(cache_context.seed)
                 .flatten()
