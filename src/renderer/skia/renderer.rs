@@ -1923,6 +1923,7 @@ impl SkiaLayerRenderer {
                                 },
                                 background.gradient.as_deref(),
                                 antialias,
+                                self.pdf_fonts.is_some(),
                             ) {
                                 canvas.draw_rect(rect, &paint);
                             }
@@ -2183,9 +2184,13 @@ impl SkiaLayerRenderer {
                                 bbox.width as f32,
                                 bbox.height as f32,
                             );
-                            if let Some(mut fill) =
-                                shape_fill(bbox, &rect.style, rect.gradient.as_deref(), antialias)
-                            {
+                            if let Some(mut fill) = shape_fill(
+                                bbox,
+                                &rect.style,
+                                rect.gradient.as_deref(),
+                                antialias,
+                                self.pdf_fonts.is_some(),
+                            ) {
                                 if let Some(fill_rect) = super::rectangle_fill::bounds(
                                     canvas,
                                     *bbox,
@@ -2262,6 +2267,7 @@ impl SkiaLayerRenderer {
                                 &ellipse.style,
                                 ellipse.gradient.as_deref(),
                                 antialias,
+                                self.pdf_fonts.is_some(),
                             ) {
                                 canvas.draw_oval(oval, &fill);
                             }
@@ -2332,9 +2338,13 @@ impl SkiaLayerRenderer {
                                 }
                             }
                             let sk_path = builder.detach();
-                            if let Some(fill) =
-                                shape_fill(bbox, &path.style, path.gradient.as_deref(), antialias)
-                            {
+                            if let Some(fill) = shape_fill(
+                                bbox,
+                                &path.style,
+                                path.gradient.as_deref(),
+                                antialias,
+                                self.pdf_fonts.is_some(),
+                            ) {
                                 canvas.draw_path(&sk_path, &fill);
                             }
                             if let Some(stroke) = make_stroke_paint(&path.style) {
