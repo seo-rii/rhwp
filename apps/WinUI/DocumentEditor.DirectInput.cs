@@ -49,6 +49,11 @@ public sealed partial class DocumentEditor
             return;
 
         editorWindowActive = active;
+        if (!active)
+        {
+            viewportPixelScratch = null;
+            worker.SetViewportCacheExpanded(false);
+        }
         CancelKeyboardNavigation();
         if (!active)
         {

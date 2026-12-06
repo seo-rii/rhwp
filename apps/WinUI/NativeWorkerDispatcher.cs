@@ -20,6 +20,8 @@ internal sealed partial class NativeWorkerDispatcher
 {
     private const int MaxDocumentBytes = 128 * 1024 * 1024;
     private const int MaxFrameBytes = PageViewport.MaxRasterDimension * PageViewport.MaxRasterDimension * 4;
+    private const int DefaultViewportCacheBytes = 8 * 1024 * 1024;
+    private const int ExpandedViewportCacheBytes = 24 * 1024 * 1024;
     private const int PollIntervalMs = 10;
     private static readonly JsonSerializerOptions WireJson = new(JsonSerializerDefaults.Web);
     private static readonly Vector128<byte> BgraShuffle = Vector128.Create(
@@ -29,12 +31,15 @@ internal sealed partial class NativeWorkerDispatcher
     private readonly object gate = new();
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closing;
+    private volatile bool expandViewportCache;
     private bool tileSamplingAvailable;
 
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
     private DocumentTarget? target;
     private bool workerWaitAvailable;
+    private ulong? expandedCacheDocument;
+    private bool rasterCacheLimitUnavailable;
     internal bool EditorViewMarksAvailable { get; private set; }
 
     public NativeWorkerDispatcher()
@@ -64,8 +69,27 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
             page, info.PageCount, token), cancellation);
 
-    public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation) =>
-        Dispatch(token => Render(EnsureWorker(), info, viewport, token), cancellation);
+    public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation,
+        byte[]? viewportScratch = null) =>
+        Dispatch(token => Render(EnsureWorker(), info, viewport, token, viewportScratch), cancellation);
+
+    internal void SetViewportCacheExpanded(bool expanded)
+    {
+        if (expandViewportCache == expanded)
+            return;
+
+        expandViewportCache = expanded;
+        if (expanded)
+            return;
+
+        lock (gate)
+        {
+            // Wake an idle dispatcher so a hidden tab returns the extra memory.
+            // A full queue already guarantees a trim check after the next job.
+            if (!closing && requests.Count == 0)
+                requests.TryAdd(TrimViewportCache);
+        }
+    }
 
     internal Task SetEditorViewMarksAsync(DocumentTarget expected, bool paragraphMarks, bool controlCodes,
         bool transparentBorders) => Dispatch(token => AdoptInfo(Submit(EnsureWorker(),
@@ -73,7 +97,7 @@ internal sealed partial class NativeWorkerDispatcher
             token), expected), CancellationToken.None);
 
     internal Task<(PageInfo Page, PageFrame? Frame)> MeasureAndRenderTileAsync(PageInfo document,
-        PagePlacement placement, PageViewport viewport, CancellationToken cancellation) =>
+        PagePlacement placement, PageViewport viewport, CancellationToken cancellation, byte[]? viewportScratch = null) =>
         Dispatch<(PageInfo, PageFrame?)>(token =>
         {
             ulong handle = EnsureWorker();
@@ -83,7 +107,7 @@ internal sealed partial class NativeWorkerDispatcher
             // Let the UI reflow before using any pixels for that page.
             if (measured.Width != placement.Width || measured.Height != placement.Height)
                 return (measured, null);
-            return (measured, Render(handle, measured, viewport, token));
+            return (measured, Render(handle, measured, viewport, token, viewportScratch));
         }, cancellation);
 
     public Task CloseDocumentAsync(CancellationToken cancellation, bool discardChanges = false) =>
@@ -156,7 +180,10 @@ internal sealed partial class NativeWorkerDispatcher
         try
         {
             foreach (Action request in requests.GetConsumingEnumerable())
+            {
                 request();
+                TrimViewportCache();
+            }
 
             if (worker is ulong handle)
                 CloseWorker(handle);
@@ -173,6 +200,40 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     private ulong EnsureWorker() => worker ??= CreateWorker();
+
+    private void TrimViewportCache()
+    {
+        if (closing || expandViewportCache || worker is not ulong handle ||
+            target is not { } current || expandedCacheDocument != current.DocumentId)
+            return;
+
+        try
+        {
+            SetViewportCacheLimit(handle, current, DefaultViewportCacheBytes, CancellationToken.None);
+        }
+        catch (OperationCanceledException) when (closing)
+        {
+        }
+    }
+
+    private void SetViewportCacheLimit(ulong handle, DocumentTarget current, int maxBytes,
+        CancellationToken cancellation)
+    {
+        if (rasterCacheLimitUnavailable)
+            return;
+
+        try
+        {
+            Submit(handle, new { op = "setRasterCacheLimit", target = current, maxBytes },
+                cancellation, interactive: true);
+            expandedCacheDocument = maxBytes == ExpandedViewportCacheBytes ? current.DocumentId : null;
+        }
+        catch (NativeRequestException)
+        {
+            // Older Native libraries can render tiles without exposing this optional command.
+            rasterCacheLimitUnavailable = true;
+        }
+    }
 
     private ulong CreateWorker()
     {
@@ -268,8 +329,13 @@ internal sealed partial class NativeWorkerDispatcher
         return info;
     }
 
-    private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation)
+    private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation,
+        byte[]? viewportScratch = null)
     {
+        if (expandViewportCache && viewport.TilePixels is not null && target == info.Target &&
+            expandedCacheDocument != info.Target.DocumentId)
+            SetViewportCacheLimit(handle, info.Target, ExpandedViewportCacheBytes, cancellation);
+
         RasterWindow window = tileSamplingAvailable ? viewport.Pixels : viewport.UnpaddedPixels;
         RenderRegion region = viewport.Region.Width > 0 && viewport.Region.Height > 0 && viewport.Scale > 0
             ? window.ToNativeRegion(viewport.Scale) : viewport.Region;
@@ -309,7 +375,7 @@ internal sealed partial class NativeWorkerDispatcher
                 throw new InvalidDataException("픽셀 버퍼 크기가 올바르지 않습니다.");
             }
 
-            byte[] bytes = CopyExactBuffer(buffer, length);
+            byte[] bytes = CopyExactBuffer(buffer, length, viewportScratch);
             return new PageFrame(pixelWidth, pixelHeight, originX, originY, viewport.DeviceScale,
                 ToBgra(bytes, pixelWidth, pixelHeight, stride));
         }
@@ -347,7 +413,8 @@ internal sealed partial class NativeWorkerDispatcher
     private static byte[] ToBgra(byte[] rgba, int width, int height, int stride)
     {
         int rowBytes = width * 4;
-        byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
+        int pixelBytes = rowBytes * height;
+        byte[] bgra = stride == rowBytes ? rgba : new byte[pixelBytes];
         if (stride != rowBytes)
             for (int row = 0; row < height; row++)
                 Buffer.BlockCopy(rgba, row * stride, bgra, row * rowBytes, rowBytes);
@@ -356,13 +423,13 @@ internal sealed partial class NativeWorkerDispatcher
         if (Vector128.IsHardwareAccelerated)
         {
             ref byte first = ref MemoryMarshal.GetArrayDataReference(bgra);
-            for (; offset <= bgra.Length - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+            for (; offset <= pixelBytes - Vector128<byte>.Count; offset += Vector128<byte>.Count)
             {
                 Vector128<byte> pixels = Vector128.LoadUnsafe(ref first, (nuint)offset);
                 Vector128.Shuffle(pixels, BgraShuffle).StoreUnsafe(ref first, (nuint)offset);
             }
         }
-        for (; offset < bgra.Length; offset += 4)
+        for (; offset < pixelBytes; offset += 4)
             (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
         return bgra;
@@ -460,9 +527,9 @@ internal sealed partial class NativeWorkerDispatcher
         using var released = Send(new { op = "workerRelease", worker });
     }
 
-    private static byte[] CopyExactBuffer(ulong buffer, int length)
+    private static byte[] CopyExactBuffer(ulong buffer, int length, byte[]? scratch = null)
     {
-        byte[] bytes = new byte[length];
+        byte[] bytes = scratch is not null && scratch.Length >= length ? scratch : new byte[length];
         using var copied = ReadSuccess(RhwpNative.SessionBufferCopy(buffer, bytes));
         if (copied.RootElement.GetProperty("byteLength").GetInt32() != length)
             throw new InvalidDataException("네이티브 버퍼가 잘렸습니다.");
