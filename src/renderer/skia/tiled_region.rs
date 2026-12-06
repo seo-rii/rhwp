@@ -1,7 +1,9 @@
 //! Opt-in region replay on a fixed page-pixel tile grid.
 
 use skia_safe::{surfaces, Image, ImageInfo};
+use std::cell::OnceCell;
 
+use super::cache::CheckedReplayPreparation;
 use super::prepared_page::clear_color;
 use super::{SkiaLayerRenderer, SkiaRegionPlan};
 use crate::error::HwpError;
@@ -166,52 +168,12 @@ impl SkiaLayerRenderer {
         region: RasterRegion,
         options: RasterRenderOptions,
     ) -> LayerRenderResult<RasterRegionPixels> {
-        self.render_tiled_region_with_provider(tree, region, options, |bounds| {
-            self.prepare_tile(tree, bounds, options)
-        })
-    }
-
-    pub(crate) fn prepare_tile(
-        &self,
-        tree: &PageLayerTree,
-        bounds: SkiaTileBounds,
-        options: RasterRenderOptions,
-    ) -> LayerRenderResult<PreparedSkiaTile> {
-        let mut surface = surfaces::raster_n32_premul((
-            bounds.right - bounds.left,
-            bounds.bottom - bounds.top,
-        ))
-        .ok_or_else(|| HwpError::RenderError("Skia tile surface allocation failed".into()))?;
-        let canvas = surface.canvas();
-        canvas.clear(clear_color(options));
-        canvas.translate((-(bounds.left as f32), -(bounds.top as f32)));
-        if options.scale != 1.0 {
-            canvas.scale((options.scale as f32, options.scale as f32));
-        }
-        self.render_prepared_raster(canvas, tree, options.scale as f32)?;
-        let tile = PreparedSkiaTile {
-            image: surface.image_snapshot(),
-            bounds,
-        };
-        debug_assert_eq!(tile.retained_bytes(), bounds.retained_bytes());
-        Ok(tile)
-    }
-
-    /// Both direct replay and session retention use the same tile geometry and
-    /// RGBA copy. Providers must reserve storage before allocating a new tile.
-    pub(crate) fn render_tiled_region_with_provider(
-        &self,
-        tree: &PageLayerTree,
-        region: RasterRegion,
-        options: RasterRenderOptions,
-        tile_provider: impl FnMut(SkiaTileBounds) -> LayerRenderResult<PreparedSkiaTile>,
-    ) -> LayerRenderResult<RasterRegionPixels> {
         self.render_tiled_region_with_provider_cancellable(
             tree,
             region,
             options,
             0,
-            tile_provider,
+            |bounds, replay| replay.rasterize(bounds),
             || true,
         )?
         .ok_or_else(|| HwpError::RenderError("uninterrupted tiled render stopped".into()))
@@ -220,13 +182,17 @@ impl SkiaLayerRenderer {
     /// Poll only between complete native tile operations. Returning false drops
     /// the output window; immutable tiles already returned by the provider may
     /// stay cached. An active Skia replay/read is never forcibly interrupted.
+    /// Providers must reserve storage before rasterizing a new tile.
     pub(crate) fn render_tiled_region_with_provider_cancellable(
         &self,
         tree: &PageLayerTree,
         region: RasterRegion,
         options: RasterRenderOptions,
         sampling_border: u8,
-        mut tile_provider: impl FnMut(SkiaTileBounds) -> LayerRenderResult<PreparedSkiaTile>,
+        mut tile_provider: impl FnMut(
+            SkiaTileBounds,
+            &SkiaTileReplay<'_>,
+        ) -> LayerRenderResult<PreparedSkiaTile>,
         mut should_continue: impl FnMut() -> bool,
     ) -> LayerRenderResult<Option<RasterRegionPixels>> {
         let tile_plan = SkiaTilePlan::new(tree.page_width, tree.page_height, region, options)?;
@@ -234,14 +200,24 @@ impl SkiaLayerRenderer {
         if !should_continue() {
             return Ok(None);
         }
-        let clear = clear_color(options);
+        let replay = SkiaTileReplay {
+            renderer: self,
+            tree,
+            options,
+            preparation: OnceCell::new(),
+        };
         let mut bytes = vec![0; plan.output_bytes()];
-        if clear.a() != 0 {
+        let intersection = plan.intersection();
+        let covers_output = intersection.is_some_and(|(left, top, right, bottom)| {
+            right - left == plan.width() && bottom - top == plan.height()
+        });
+        let clear = clear_color(options);
+        if !covers_output && clear.a() != 0 {
             for pixel in bytes.chunks_exact_mut(4) {
                 pixel.copy_from_slice(&[clear.r(), clear.g(), clear.b(), clear.a()]);
             }
         }
-        if let Some((left, top, right, bottom)) = plan.intersection() {
+        if let Some((left, top, right, bottom)) = intersection {
             if sampling_border != 0 {
                 // Opt-in display tiles expose their existing sampling margin.
                 // Keep a single fixed-grid origin and replay once, even though
@@ -261,7 +237,11 @@ impl SkiaLayerRenderer {
                         "display tile exceeds its fixed-grid sampling margin".into(),
                     ));
                 }
-                tile_provider(bounds)?.copy_region((left, top, right, bottom), plan, &mut bytes)?;
+                tile_provider(bounds, &replay)?.copy_region(
+                    (left, top, right, bottom),
+                    plan,
+                    &mut bytes,
+                )?;
             } else {
                 for tile_y in top / SkiaTilePlan::TILE_SIZE..=(bottom - 1) / SkiaTilePlan::TILE_SIZE
                 {
@@ -275,7 +255,7 @@ impl SkiaLayerRenderer {
                         let y = tile_y * SkiaTilePlan::TILE_SIZE;
                         let bounds =
                             SkiaTileBounds::on_grid(x, y, plan.page_width(), plan.page_height());
-                        let tile = tile_provider(bounds)?;
+                        let tile = tile_provider(bounds, &replay)?;
                         let area = (
                             left.max(x),
                             top.max(y),
@@ -303,5 +283,41 @@ impl SkiaLayerRenderer {
             origin_x: plan.origin_x(),
             origin_y: plan.origin_y(),
         }))
+    }
+}
+
+/// Lazily share immutable page inputs across the tiles rasterized by one request.
+pub(crate) struct SkiaTileReplay<'a> {
+    renderer: &'a SkiaLayerRenderer,
+    tree: &'a PageLayerTree,
+    options: RasterRenderOptions,
+    preparation: OnceCell<CheckedReplayPreparation>,
+}
+
+impl SkiaTileReplay<'_> {
+    pub(crate) fn rasterize(&self, bounds: SkiaTileBounds) -> LayerRenderResult<PreparedSkiaTile> {
+        let mut surface = surfaces::raster_n32_premul((
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+        ))
+        .ok_or_else(|| HwpError::RenderError("Skia tile surface allocation failed".into()))?;
+        let canvas = surface.canvas();
+        canvas.clear(clear_color(self.options));
+        canvas.translate((-(bounds.left as f32), -(bounds.top as f32)));
+        if self.options.scale != 1.0 {
+            canvas.scale((self.options.scale as f32, self.options.scale as f32));
+        }
+        self.renderer.render_prepared_raster(
+            canvas,
+            self.tree,
+            self.options.scale as f32,
+            Some(&self.preparation),
+        )?;
+        let tile = PreparedSkiaTile {
+            image: surface.image_snapshot(),
+            bounds,
+        };
+        debug_assert_eq!(tile.retained_bytes(), bounds.retained_bytes());
+        Ok(tile)
     }
 }
