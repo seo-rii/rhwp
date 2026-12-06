@@ -1,3 +1,4 @@
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -14,7 +15,7 @@ public sealed partial class DocumentEditor
 {
     private readonly Queue<Func<Task>> directActions = new();
     private Task pendingDirectEdits = Task.CompletedTask;
-    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer recoveryTimer;
+    private readonly DispatcherQueueTimer recoveryTimer;
     private bool directEditing;
     private bool directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;
@@ -611,6 +612,13 @@ public sealed partial class DocumentEditor
                             await PaintDirectInputAsync();
                         }
                         lastDirectPaint = Environment.TickCount64;
+                        if (changed && directActions.Count != 0 && !closing)
+                        {
+                            // Let the UI process the painted tile before the next input batch.
+                            var turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            if (DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => turn.TrySetResult()))
+                                await turn.Task;
+                        }
                     }
                     else if (directActions.TryDequeue(out Func<Task>? action))
                     {
@@ -779,8 +787,7 @@ public sealed partial class DocumentEditor
 
         string text = current[compositionInputPrefix.Length..];
         ulong? caretViewport = compositionCaretViewport;
-        EnqueueTextInput(() => version == previewVersion ? SetNativePreviewAsync(text, live: true, caretViewport) :
-            Task.CompletedTask);
+        EnqueueTextInput(() => SetNativePreviewAsync(text, caretViewport, liveVersion: version));
     }
 
     private void OnDirectCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
@@ -801,24 +808,34 @@ public sealed partial class DocumentEditor
         finished?.TrySetResult();
     }
 
-    private async Task SetNativePreviewAsync(string text, bool live, ulong? caretViewport)
+    private async Task SetNativePreviewAsync(string text, ulong? caretViewport, long? liveVersion = null)
     {
-        if (nativePreviewDisabled || previewText == text || page is not PageInfo current)
+        if ((liveVersion.HasValue && liveVersion != previewVersion) || nativePreviewDisabled ||
+            page is not PageInfo current)
             return;
+        if (previewText == text)
+        {
+            // An earlier reply can already contain this text without scheduling its geometry.
+            if (liveVersion.HasValue && editorInfo?.CompositionId is not null &&
+                directGeometry?.Target != current.Target && directCaretUpdatesPending == 0)
+                DeferDirectGeometry(caretViewport);
+            return;
+        }
 
         CancellationToken token = CancellationToken.None;
         try
         {
             if (editorInfo?.CompositionId is null)
             {
-                if (!live || editorInfo?.Selection is not { } selection ||
+                if (!liveVersion.HasValue || editorInfo?.Selection is not { } selection ||
                     !SharesTextLeaf(selection.Anchor, selection.Focus))
                     return;
 
-                // Short compositions may finish before a preedit is drawn. Leave those
-                // as a single committed edit and avoid taking a speculative snapshot.
                 EditResult started = await worker.BeginCompositionAsync(current.Target, token);
                 await RefreshEditedPageAsync(current, started);
+                // The next queued preview or commit can use this composition directly.
+                if (liveVersion != previewVersion)
+                    return;
             }
 
             if (editorInfo?.CompositionId is not ulong composition)
@@ -834,7 +851,7 @@ public sealed partial class DocumentEditor
             return;
         }
 
-        if (live)
+        if (liveVersion == previewVersion)
             DeferDirectGeometry(caretViewport);
     }
 
@@ -856,7 +873,7 @@ public sealed partial class DocumentEditor
             }
             else
             {
-                await SetNativePreviewAsync(text, live: false, caretViewport);
+                await SetNativePreviewAsync(text, caretViewport);
                 if (page is PageInfo current && editorInfo?.CompositionId is ulong composition)
                 {
                     EditResult edit = await worker.CommitCompositionAsync(current.Target, composition, CancellationToken.None);
@@ -1039,7 +1056,10 @@ public sealed partial class DocumentEditor
         await RefreshEditedPageAsync(current, result.Edit);
         if (key is NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward)
         {
-            DeferDirectGeometry(viewport);
+            TextSelection updated = result.Edit.Outcome.Selection;
+            if (result.Edit.Outcome.DocumentChanged || !SamePosition(selection.Anchor, updated.Anchor) ||
+                !SamePosition(selection.Focus, updated.Focus))
+                DeferDirectGeometry(viewport);
             return;
         }
         bool movement = key is NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.MoveUp or
