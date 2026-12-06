@@ -315,12 +315,37 @@ def main():
             parser.error("--probe-library cannot be combined with packaging arguments")
     elif any(value is None for value in (args.library, args.output, args.source_revision)):
         parser.error("packaging requires --library, --output and --source-revision")
+    platform_name = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
+    qualification_output = SOURCE_ROOT / "dist" / f"rhwp-native-host-{platform_name}-{architecture()}"
+    qualify = (args.library is not None and args.output.resolve() == qualification_output.resolve()
+               and os.environ.get("GITHUB_SHA") == args.source_revision)
+    directory = SOURCE_ROOT / "workbench-tools"
     try:
+        if qualify:
+            subprocess.run([sys.executable, str(directory / "product-sources.py"), "verify",
+                            "--revision", args.source_revision], check=True)
         result = (_probe_in_process(args.probe_library) if args.probe_library is not None
                   else package(args.library, args.output, args.source_revision))
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1
+    if qualify:
+        shutil.copyfile(directory / "product-sources.json", args.output / "product-sources.json")
+    if qualify and sys.platform == "win32":
+        # Keep the binary and individual diagnostic records available after a GUI test failure.
+        client = args.output.resolve() / "client"
+        run = subprocess.run([
+            "pwsh", "-NoProfile", "-File", str(directory / "Package-Workbench.ps1"),
+            "-Repository", str(SOURCE_ROOT), "-NativeDll", str(args.library.resolve()), "-Output", str(client),
+        ])
+        evidence = client / "evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.output / "product-sources.json", client / "product-sources.json")
+        (evidence / "runner-exit.json").write_text(
+            json.dumps({"exitCode": run.returncode, "buildRevision": args.source_revision}) + "\n",
+            encoding="utf-8")
+        if run.returncode:
+            print(f"::warning::Windows editor acceptance exited {run.returncode}. See client/evidence/acceptance.json.")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     return 0
 
