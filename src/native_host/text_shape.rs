@@ -563,6 +563,7 @@ impl NativeEditor {
         }
         let core = self.session().document();
         let (spans, editable) = spans(core, selection, cell_block, cells)?;
+        let caret = !cell_block && selection.anchor == selection.focus;
         let (mut para_seen, mut char_seen) = (BTreeSet::new(), BTreeSet::new());
         let (mut paragraphs, mut characters) = (None, None);
         for span in spans {
@@ -575,7 +576,12 @@ impl NativeEditor {
                 );
             }
             let ids = if span.range.is_empty() {
-                vec![para.char_shape_id_at(span.range.start).unwrap_or(0)]
+                let offset = if caret {
+                    span.range.start.saturating_sub(1)
+                } else {
+                    span.range.start
+                };
+                vec![para.char_shape_id_at(offset).unwrap_or(0)]
             } else {
                 para.char_shape_ids_in_range(span.range.start, span.range.end)
             };
@@ -593,7 +599,7 @@ impl NativeEditor {
             _ => Props::new(),
         };
         let mut character = take(characters);
-        if !cell_block && selection.anchor == selection.focus {
+        if caret {
             let mut pending = typing_patch(&self.typing_format);
             if let Some(font) = pending.remove("fontName") {
                 character.insert("fontFamilies".into(), Value::Array(vec![font; 7]));
