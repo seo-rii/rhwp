@@ -1,4 +1,3 @@
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,7 +14,7 @@ public sealed partial class DocumentEditor
 {
     private readonly Queue<Func<Task>> directActions = new();
     private Task pendingDirectEdits = Task.CompletedTask;
-    private readonly DispatcherQueueTimer recoveryTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer recoveryTimer;
     private bool directEditing;
     private bool directQueueRunning;
     private const int MaxDeferredCaretUpdates = 4;
@@ -621,7 +620,8 @@ public sealed partial class DocumentEditor
                         {
                             // Let the UI process the painted tile before the next input batch.
                             var turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                            if (DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => turn.TrySetResult()))
+                            if (DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                                () => turn.TrySetResult()))
                                 await turn.Task;
                         }
                     }
