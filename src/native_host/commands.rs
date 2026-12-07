@@ -1045,9 +1045,8 @@ impl NativeEditor {
         let doc_info = &core.document().doc_info;
         if selection.anchor == selection.focus {
             let paragraph = self.formatting_paragraph()?;
-            let id = paragraph
-                .char_shape_id_at(selection.focus.scalar_offset as usize)
-                .unwrap_or(0);
+            let preceding_offset = (selection.focus.scalar_offset as usize).saturating_sub(1);
+            let id = paragraph.char_shape_id_at(preceding_offset).unwrap_or(0);
             let mut result = shape_formatting(doc_info, paragraph, [id])?;
             self.typing_format.basic.overlay(&mut result);
             return Ok(result);

@@ -186,6 +186,95 @@ def selection_formatting(library):
             worker.host.call("close", handle)
 
 
+def caret_typing_formatting(library):
+    left = ("Gulim", 1100)
+    right = ("Batang", 1800)
+
+    def check_format(formatting, expected):
+        family, size = expected
+        assert formatting["fontNames"] == [{"kind": "uniform", "value": family}] * 7, formatting
+        assert formatting["fontSize"] == {"kind": "uniform", "value": size}, formatting
+
+    for in_cell in (False, True):
+        with NativeWorker(library) as worker:
+            def accepted(**command):
+                result = worker.wait(worker.submit(command))
+                assert result["ok"], result
+                return result
+
+            info = accepted(op="new", replace=None)["info"]
+            target = {key: info[key] for key in ("documentId", "revision")}
+            leaf = {"section": 0, "paragraph": 0, "scalarOffset": 0, "cellPath": []}
+            accepted(op="beginEdit", target=target, selection={"anchor": leaf, "focus": leaf})
+
+            def edit(**command):
+                outcome = accepted(target=target, **command)["outcome"]
+                target["revision"] = outcome["revision"]
+                return outcome
+
+            if in_cell:
+                outcome = edit(op="executeCommand", command={
+                    "command": "createTable", "rows": 1, "columns": 1})
+                leaf = outcome["selection"]["focus"]
+
+            def selection(start, end):
+                return {"anchor": {**leaf, "scalarOffset": start}, "focus": {**leaf, "scalarOffset": end}}
+
+            def select(start, end):
+                selected = selection(start, end)
+                accepted(op="setSelection", target=target, selection=selected)
+                return selected
+
+            def formatting(start, end):
+                return accepted(op="selectionFormatting", target=target, fontGeneration=info["fontGeneration"],
+                                selection=select(start, end))["formatting"]
+
+            original = "가나"
+            edit(op="replace", text=original)
+            for offset, (family, size) in enumerate((left, right)):
+                select(offset, offset + 1)
+                edit(op="executeCommand", command={
+                    "command": "formatCharacters", "fontName": family, "fontSize": size})
+
+            for offset, expected in ((0, left), (1, left), (2, right)):
+                check_format(formatting(offset, offset), expected)
+                details = accepted(op="textShape", target=target, selection=selection(offset, offset),
+                                   cellBlock=False)["values"]["character"]
+                assert details["fontFamilies"] == [expected[0]] * 7, details
+                if offset == 1:
+                    context = accepted(op="imeEditContext", target=target)["context"]
+                    edit(op="applyImeEdit", expected=context, edit={
+                        "kind": "commit", "replacement": {"range": {"start": offset, "end": offset}, "text": "다"}})
+                else:
+                    edit(op="replace", text="다")
+                context = accepted(op="imeEditContext", target=target)["context"]["context"]
+                assert context["text"] == original[:offset] + "다" + original[offset:], context
+                check_format(formatting(offset, offset + 1), expected)
+                left_index = 1 if offset == 0 else 0
+                right_index = 1 if offset == 2 else 2
+                check_format(formatting(left_index, left_index + 1), left)
+                check_format(formatting(right_index, right_index + 1), right)
+
+                for save_format in ("hwp", "hwpx"):
+                    prepared = accepted(op="prepareSave", target=target, format=save_format)
+                    data = worker.copy_buffer(prepared)
+                    accepted(op="cancelSave", documentId=target["documentId"], token=prepared["token"])
+                    handle = worker.host.open_bytes(data)
+                    try:
+                        saved = worker.host.request(handle, op="info")
+                        inserted = selection(offset, offset + 1)
+                        worker.host.request(handle, op="beginEdit", expectedRevision=saved["revision"],
+                                            selection=inserted)
+                        readback = worker.host.request(handle, op="selectionFormatting", selection=inserted,
+                                                      expectedRevision=saved["revision"],
+                                                      fontGeneration=saved["fontGeneration"])
+                        check_format(readback["formatting"], expected)
+                    finally:
+                        worker.host.call("close", handle)
+                edit(op="undo")
+    print("PASS: caret formatting matches inserted text in body and cells after HWP/HWPX reopen")
+
+
 def character_font_color_formatting(library):
     def uniform(value):
         return {"kind": "uniform", "value": value}
@@ -1181,6 +1270,7 @@ if __name__ == "__main__":
     run(library)
     text_unit_selection(library)
     selection_formatting(library)
+    caret_typing_formatting(library)
     character_font_color_formatting(library)
     character_decoration_formatting(library)
     table_navigation(library)
