@@ -91,7 +91,7 @@ public partial class App
         // behind typing, a picker, or another workspace write.
         if (restoringWorkspace || exiting || workspaceWrite.CurrentCount == 0 ||
             windows.Any(window => !window.CanCheckpointWorkspace)) return;
-        await SaveWorkspaceAsync();
+        await SaveWorkspaceAsync(skipUnchangedManifest: true);
     }
 
     internal bool KeepsClosingWorkspace(MainWindow closing) => launchRouter is not null && Preferences.RestoreWorkspaceOnStartup &&
@@ -100,7 +100,8 @@ public partial class App
     internal Task<DocumentSnapshot> LoadWorkspaceSnapshotAsync(WorkspaceSnapshot snapshot) =>
         workspaceStore?.LoadSnapshotAsync(snapshot) ?? throw new IOException("작업공간 저장소를 사용할 수 없습니다.");
 
-    internal async Task<bool> SaveWorkspaceAsync(MainWindow? closing = null, bool forShutdown = false)
+    internal async Task<bool> SaveWorkspaceAsync(MainWindow? closing = null, bool forShutdown = false,
+        bool skipUnchangedManifest = false)
     {
         // An independent fallback window owns its document recovery lease, while
         // the elected editor keeps sole ownership of the shared workspace manifest.
@@ -143,7 +144,7 @@ public partial class App
             Guid? active = states.FirstOrDefault(window => window.Id == recentWindow?.WorkspaceId)?.Id
                 ?? states.FirstOrDefault(window => window.Id == workspaceFallback?.OriginalActiveWindow)?.Id
                 ?? states.LastOrDefault()?.Id;
-            await workspaceStore.SaveAsync(new(1, active, states.ToArray()));
+            await workspaceStore.SaveAsync(new(1, active, states.ToArray()), skipUnchangedManifest);
             return true;
         }
         catch (Exception error) when (!forShutdown)

@@ -59,6 +59,31 @@ internal static class ResponsivePaintSmoke
             PageFrame separate = await worker.RenderAsync(page, measuredViewport, token);
             Check(sameSize == page && firstTile is not null && firstTile.Bgra.AsSpan().SequenceEqual(separate.Bgra),
                 "the first tile of a newly measured page matches separate Native measure and render");
+
+            byte[] scratch = new byte[PageTile.MaxPixelBytes];
+            Array.Fill(scratch, (byte)0x5a);
+            worker.SetViewportCacheExpanded(true);
+            var (_, borrowed) = await worker.MeasureAndRenderTileAsync(page, placement, measuredViewport, token, scratch);
+            Check(borrowed is not null && ReferenceEquals(borrowed.Bgra, scratch) &&
+                scratch.AsSpan(0, borrowed.BgraLength).SequenceEqual(separate.Bgra) && scratch[^1] == 0x5a,
+                "viewport paint reuses the caller's array and only writes the current tile's logical bytes");
+            using (var scratchCancellation = new CancellationTokenSource())
+            {
+                scratchCancellation.Cancel();
+                try
+                {
+                    await worker.RenderAsync(page, measuredViewport, scratchCancellation.Token, scratch);
+                    throw new InvalidOperationException("a cancelled tile request unexpectedly completed");
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+            worker.SetViewportCacheExpanded(false);
+            PageFrame reused = await worker.RenderAsync(page, measuredViewport, token, scratch);
+            Check(ReferenceEquals(reused.Bgra, scratch) && scratch.AsSpan(0, reused.BgraLength).SequenceEqual(separate.Bgra),
+                "a scratch buffer remains usable after cancellation and returning to the default cache size");
+
             var (differentSize, noTile) = await worker.MeasureAndRenderTileAsync(page,
                 placement with { Width = page.Width + 100 }, measuredViewport, token);
             Check(differentSize == page && noTile is null, "a different paper size returns measurements before drawing");

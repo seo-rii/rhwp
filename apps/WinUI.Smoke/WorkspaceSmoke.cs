@@ -29,11 +29,23 @@ internal static class WorkspaceSmoke
             await File.WriteAllTextAsync(unrelated, "do not delete");
             await store.SaveAsync(state);
             Check(!File.Exists(Path.Combine(directory.FullName, orphan.File)) && File.Exists(unrelated), "owned orphan cleanup");
+            string manifest = Path.Combine(directory.FullName, "workspace.json");
+            File.SetLastWriteTimeUtc(manifest, DateTime.UtcNow.AddDays(-1));
+            DateTime originalWriteTime = File.GetLastWriteTimeUtc(manifest);
+            orphan = await store.SaveSnapshotAsync(new(DocumentFormat.Hwp, "not in the published manifest"u8.ToArray()));
+            await store.SaveAsync(state, skipUnchangedManifest: true);
+            Check(File.GetLastWriteTimeUtc(manifest) == originalWriteTime &&
+                !File.Exists(Path.Combine(directory.FullName, orphan.File)), "idle checkpoint leaves the manifest alone and collects orphans");
+
+            WorkspaceWindow current = state.Windows[0];
+            WorkspaceState scrolled = state with { Windows = [current with { Tabs = [tab with { View = view with { Top = 109 } }, current.Tabs[1]] }] };
+            await store.SaveAsync(scrolled, skipUnchangedManifest: true);
+            Check(File.GetLastWriteTimeUtc(manifest) > originalWriteTime, "idle checkpoint publishes a change of the same byte length");
             WorkspaceState restored = (await store.ReadAsync())!;
             Check(restored.ActiveWindow == window && restored.Windows[0].ActiveTab == active &&
                 restored.Windows[0].Tabs.Select(item => item.Id).SequenceEqual([active, lazy]), "window, tab order, active tab");
             WorkspaceView back = restored.Windows[0].Tabs[0].View;
-            Check(back.Zoom == 1.25 && back.Page == 4 && back.Top == 108 && back.Selection!.Focus.ScalarOffset == 3 &&
+            Check(back.Zoom == 1.25 && back.Page == 4 && back.Top == 109 && back.Selection!.Focus.ScalarOffset == 3 &&
                 back.Panels.SequenceEqual(["Chat", "Properties"]) && back.ActivePanel == "Chat", "viewport, selection, panel state");
             WorkspaceCells set = restored.Windows[0].Tabs[1].View.Cells!;
             Check(set.Page == 4 && set.Phase == "Set" && set.Indices!.SequenceEqual([1u, 3u]) &&
@@ -57,6 +69,18 @@ internal static class WorkspaceSmoke
             await store.SaveAsync(WorkspaceState.Empty);
             Check((await store.ReadAsync())!.Windows.Length == 0 && !File.Exists(Path.Combine(directory.FullName, payload.File)) &&
                 File.Exists(unrelated), "disabled/closed workspace removes only its data");
+
+            // A restored process must publish its own first checkpoint even if it
+            // loaded exactly the state left on disk by the previous process.
+            store.Dispose();
+            using var restarted = WorkspaceStore.TryOpen(directory.FullName) ?? throw new Exception("restarted journal ownership");
+            File.SetLastWriteTimeUtc(manifest, originalWriteTime);
+            WorkspaceState initial = (await restarted.ReadAsync())!;
+            await restarted.SaveAsync(initial, skipUnchangedManifest: true);
+            Check(File.GetLastWriteTimeUtc(manifest) > originalWriteTime, "first checkpoint after restart is published");
+            File.SetLastWriteTimeUtc(manifest, originalWriteTime);
+            await restarted.SaveAsync(initial, skipUnchangedManifest: true);
+            Check(File.GetLastWriteTimeUtc(manifest) == originalWriteTime, "later identical checkpoints after restart are skipped");
         }
         finally { directory.Delete(recursive: true); }
     }
