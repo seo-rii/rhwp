@@ -330,6 +330,63 @@ mod image_adjustment_regressions {
         images
     }
 
+    #[test]
+    fn six_hancom_shape_hatches_export_as_tiling_patterns() {
+        // HWP and the matching Hancom 2024 HWPX contain six hatch rows and
+        // a solid control. Both independent Print references are in pdf/issue8978.
+        for bytes in [
+            include_bytes!("../samples/issue8978/fill-patterns-0-6.hwp").as_slice(),
+            include_bytes!("../samples/issue8978/fill-patterns-0-6.hancom2024.hwpx").as_slice(),
+        ] {
+            let doc = rhwp::DocumentCore::from_bytes(bytes).unwrap();
+            let pdf = doc.render_page_pdf_direct_native(0).unwrap();
+            let tiles: Vec<_> = issue_4764_pdf_image_streams(&pdf)
+                .into_iter()
+                .filter(|image| (image.width, image.height) == (8, 8))
+                .collect();
+            assert_eq!(tiles.len(), 6);
+            assert_eq!(
+                pdf.windows(b"/PatternType 1".len())
+                    .filter(|w| *w == b"/PatternType 1")
+                    .count(),
+                6
+            );
+            for hatch in 0..6 {
+                assert!(
+                    tiles
+                        .iter()
+                        .any(
+                            |tile| tile.pixels.chunks_exact(3).enumerate().all(|(i, rgb)| {
+                                let (x, y) = (i % 8, i / 8);
+                                let distance = |phase: usize| (phase % 8).min(8 - phase % 8);
+                                let falling = distance(x + 8 - y);
+                                let rising = distance(x + y);
+                                // The 100 dpi Print image has single diagonals near
+                                // 28 at the center and 184 on their flanks. At a
+                                // crossing the two flanks cover more of the same dot.
+                                let shade = match hatch {
+                                    0 if y == 0 => 0..=0,
+                                    1 if x == 0 => 0..=0,
+                                    4 if x == 0 || y == 0 => 0..=0,
+                                    5 if falling == 0 && rising == 0 => 0..=0,
+                                    5 if falling == 1 && rising == 1 => 110..=160,
+                                    2 if falling == 0 => 1..=50,
+                                    3 if rising == 0 => 1..=50,
+                                    5 if falling.min(rising) == 0 => 1..=50,
+                                    2 if falling == 1 => 160..=212,
+                                    3 if rising == 1 => 160..=212,
+                                    5 if falling.min(rising) == 1 => 160..=212,
+                                    _ => 255..=255,
+                                };
+                                rgb[0] == rgb[1] && rgb[1] == rgb[2] && shade.contains(&rgb[0])
+                            })
+                        ),
+                    "missing hatch {hatch}"
+                );
+            }
+        }
+    }
+
     fn issue_4764_pdf_images_contain_rgb(
         images: &[Issue4764PdfImageStream],
         expected: [u8; 3],
@@ -1253,6 +1310,37 @@ mod direct_pdf_preflight_contract {
 
     fn leaf(ops: Vec<PaintOp>) -> LayerNode {
         LayerNode::leaf(bounds(), None, ops)
+    }
+
+    #[test]
+    fn malformed_hatches_still_fail_preflight_and_export() {
+        for (pattern_type, tile_size) in [
+            (-1, 7.68),
+            (6, 7.68),
+            (0, 0.0),
+            (0, -8.0),
+            (0, f64::NAN),
+            (0, f64::INFINITY),
+            (0, f64::MAX),
+            (0, f64::MIN_POSITIVE),
+        ] {
+            let mut op = rectangle(1.0);
+            let PaintOp::Rectangle { rect, .. } = &mut op else {
+                unreachable!()
+            };
+            rect.style.pattern = Some(PatternFillInfo {
+                pattern_type,
+                tile_size,
+                background_color: 0xffffff,
+                pattern_color: 0,
+            });
+            let pages = [page(leaf(vec![op]))];
+            let report = preflight_direct_pdf(&pages, &Default::default(), Default::default());
+            assert_eq!(report.issues[0].reason, Reason::UnsupportedPatternFill);
+            assert!(layer_trees_to_pdf(&pages)
+                .unwrap_err()
+                .contains("pattern fill"));
+        }
     }
 
     #[test]

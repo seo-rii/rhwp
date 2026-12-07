@@ -2106,7 +2106,7 @@ impl DocumentCore {
         let mut page_links = Vec::with_capacity(page_nums.len());
         let mut destinations = Vec::with_capacity(page_nums.len());
         for &page_num in page_nums {
-            let tree = self.build_page_layer_tree_with_profile(page_num, profile)?;
+            let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
             destinations.push(self.bookmarks_in_layer_tree(&tree)?);
             page_links.push(
                 self.hyperlinks_in_layer_tree(&tree)?
@@ -2116,7 +2116,7 @@ impl DocumentCore {
             );
             layer_trees.push(tree);
         }
-        crate::renderer::pdf::layer_trees_to_pdf_with_annotations(
+        crate::renderer::pdf::shared_layer_trees_to_pdf_with_annotations(
             &layer_trees,
             &page_links,
             &destinations,

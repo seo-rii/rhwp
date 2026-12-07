@@ -801,13 +801,22 @@ mod direct_pdf_validation {
         if let Some(gradient) = gradient {
             validate_gradient(gradient, bbox, page_index, op, inspection);
         }
-        if style.pattern.is_some() {
-            inspection.reject(unsupported(
-                page_index,
-                op,
-                Reason::UnsupportedPatternFill,
-                "pattern fill",
-            ));
+        if let Some(pattern) = &style.pattern {
+            // Native replays one 8-dot tile. A malformed or singular shader
+            // matrix would otherwise silently print the background color.
+            let scale = (pattern.tile_size / 8.0) as f32;
+            if gradient.is_some()
+                || crate::model::style::HatchStyle::from_pattern_type(pattern.pattern_type)
+                    .is_none()
+                || !(scale > 0.0 && scale.is_finite() && scale.recip().is_finite())
+            {
+                inspection.reject(unsupported(
+                    page_index,
+                    op,
+                    Reason::UnsupportedPatternFill,
+                    "pattern fill",
+                ));
+            }
         }
         if style.shadow.is_some() {
             inspection.reject(unsupported(
@@ -2522,6 +2531,16 @@ pub fn layer_trees_to_pdf_with_links(
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
 pub fn layer_trees_to_pdf_with_annotations(
     layer_trees: &[crate::paint::PageLayerTree],
+    links: &[Vec<super::hyperlinks::PdfLink>],
+    destinations: &[Vec<super::hyperlinks::PdfNamedDestination>],
+    options: &DirectPdfExportOptions,
+) -> Result<Vec<u8>, String> {
+    shared_layer_trees_to_pdf_with_annotations(layer_trees, links, destinations, options)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn shared_layer_trees_to_pdf_with_annotations(
+    layer_trees: &[impl std::borrow::Borrow<crate::paint::PageLayerTree>],
     links: &[Vec<super::hyperlinks::PdfLink>],
     destinations: &[Vec<super::hyperlinks::PdfNamedDestination>],
     options: &DirectPdfExportOptions,
