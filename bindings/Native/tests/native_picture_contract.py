@@ -127,10 +127,14 @@ def run(library):
             assert picture["properties"]["treatAsChar"]
             assert (picture["properties"]["width"], picture["properties"]["height"]) == (300, 150)
             bounds = picture["bounds"]
-            hit = accepted(op="pictureObjectAt", target=target, page=0,
-                           x=bounds["x"] + bounds["width"] / 2,
-                           y=bounds["y"] + bounds["height"] / 2)
+            location = {"page": 0, "x": bounds["x"] + bounds["width"] / 2,
+                        "y": bounds["y"] + bounds["height"] / 2}
+            hit = accepted(op="pictureObjectAt", target=target, **location)
             assert hit["picture"] == picture, hit
+            drawing_hit = accepted(op="pictureObjectAt", target=target, includeShapes=True,
+                                   includeEquations=True, **location)
+            assert drawing_hit["picture"] == picture, drawing_hit
+            assert drawing_hit["shape"] is None and "equation" not in drawing_hit, drawing_hit
             assert accepted(op="pictureObjectAt", target=target, page=0, x=0, y=0)["picture"] is None
 
             def resize(**size):
