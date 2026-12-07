@@ -2535,6 +2535,16 @@ pub fn layer_trees_to_pdf_with_annotations(
     destinations: &[Vec<super::hyperlinks::PdfNamedDestination>],
     options: &DirectPdfExportOptions,
 ) -> Result<Vec<u8>, String> {
+    shared_layer_trees_to_pdf_with_annotations(layer_trees, links, destinations, options)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-skia"))]
+pub(crate) fn shared_layer_trees_to_pdf_with_annotations(
+    layer_trees: &[impl std::borrow::Borrow<crate::paint::PageLayerTree>],
+    links: &[Vec<super::hyperlinks::PdfLink>],
+    destinations: &[Vec<super::hyperlinks::PdfNamedDestination>],
+    options: &DirectPdfExportOptions,
+) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     write_layer_trees_pdf_with_annotations(
         layer_trees,
