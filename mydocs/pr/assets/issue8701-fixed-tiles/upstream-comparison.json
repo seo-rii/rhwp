@@ -1,0 +1,59 @@
+{
+  "upstream_devel": "27201dc202fbed61656203ebe584a71ba8c250bf",
+  "candidate": "83ac8c57ea28a7a4b7a581c781f76510a8b02122",
+  "baseline_native_cli_sha256": "6c79f72ab888a077d4708b69f1477e8a4b726b2030382d3e1cc3e2bd394aff66",
+  "candidate_native_cli_sha256": "e098ea23af224c055448aa869004644d5dc20510a852298e8cb6feb34ac7ad46",
+  "baseline_wasm_sha256": "2aa642bad7dd236a49492565766424c65e070abaef4a3eefb2dd8fe5129925b1",
+  "candidate_wasm_sha256": "7b9be39f57e43b309836f3fc967c27160feb06c5e920d659a8ad4270719faeb3",
+  "browser": "HeadlessChrome/158.0.8127.18",
+  "dpi": 96,
+  "render_profile": "print",
+  "raw_silhouette_radius_px": 2,
+  "raw_rational_comparison": true,
+  "rasterizer": {
+    "program": "pypdfium2",
+    "backend": "pdfium",
+    "policy": "pdfium_smooth_rgb_exact_dpi_v2",
+    "antialias": {
+      "text": true,
+      "image": true,
+      "path": true
+    },
+    "coordinate_transform": {
+      "scale": "dpi/72 on both axes",
+      "buffer_extent": "ceil(page_points*dpi/72)",
+      "annotations": true
+    },
+    "script_sha256": "07c52ba9c3bf83d0d8554ea73e22ee441dc79b4009fcd1a130bad00d25f56030",
+    "available": true,
+    "executable": "python3.11",
+    "executable_sha256": "9bee109da0dce17a7c9eeaca9f420cc6770a9fe143b9382d73bd22fe59b21a5f",
+    "library": "libpdfium.so",
+    "library_sha256": "224f8ece41f7e35891f11c10073b7b7062d7a18e9ef870586162a85c46130f7d",
+    "version": "153.0.7999.0",
+    "wrapper_version": "5.13.0",
+    "version_exit_code": 0
+  },
+  "native_font_tree_git": "30416abe06f50644bb3e42bb616a4e4de5618f5c",
+  "documents": [
+    {
+      "document": "tile-hancom2024",
+      "public_input_path": "pdf/issue7642-raster-print-codec-controls-20261017/raster-picture-format-controls.hwpx",
+      "input_sha256": "ee5f5847e60d9ae108c26ae073f3de838b7ee24f759464651f33378635c6adc1",
+      "public_hancom_print_path": "pdf/issue7642-raster-print-codec-controls-20261017/raster-picture-format-controls-2024.pdf",
+      "hancom_print_sha256": "c7db9c701ce2d70015e2c7c97679c8eb48db161ca70d979939be096b51bcf830",
+      "pages": 1
+    },
+    {
+      "document": "tile-hancom2020",
+      "public_input_path": "pdf/issue7642-raster-print-codec-controls-20261017/raster-picture-format-controls.hwpx",
+      "input_sha256": "ee5f5847e60d9ae108c26ae073f3de838b7ee24f759464651f33378635c6adc1",
+      "public_hancom_print_path": null,
+      "hancom_print_sha256": "b4831749996e897339815240b2f5517378777747794610c10a4690d8e2e4b3b8",
+      "pages": 1
+    }
+  ],
+  "compared_page_backend_pairs": 4,
+  "pairs_with_drop_gt_2": 0,
+  "pairs_below_98": 0
+}
