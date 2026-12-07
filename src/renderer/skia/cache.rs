@@ -1,6 +1,6 @@
 //! Renderer-local, bounded replay resources. Keys never outlive this process.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug, Write};
 
@@ -9,8 +9,8 @@ use super::diagnostics::ReplayDiagnostics;
 use super::glyph_replay::gradient_stop_byte_cost;
 use super::replay_policy::ReplayPolicy;
 use crate::paint::{
-    ColorPaintGraphNodeKind, ColorPaintGraphPayload, LayerNode, LayerNodeKind, PageLayerTree,
-    PaintOp, ResourceArena, LAYER_TREE_SCHEMA,
+    validate_text_variant_scope, ColorPaintGraphNodeKind, ColorPaintGraphPayload, LayerNode,
+    LayerNodeKind, PageLayerTree, PaintOp, ResourceArena, TextVariantScopeError, LAYER_TREE_SCHEMA,
 };
 
 pub(super) type CacheKey = [u8; 32];
@@ -178,6 +178,46 @@ fn bounded_debug(value: &impl Debug) -> Option<(CacheKey, usize)> {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct StaticSubtreeIdentity {
+    digest: CacheKey,
+    debug_bytes: usize,
+}
+
+impl StaticSubtreeIdentity {
+    fn with_properties(self, properties: &impl Debug) -> Option<CacheKey> {
+        let (properties_digest, properties_bytes) = bounded_debug(properties)?;
+        // The old Debug tuple included the node and one additional separator.
+        // Keep that exact byte limit when combining the two digests.
+        if self.debug_bytes + properties_bytes + ", ".len() > MAX_KEY_BYTES {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.digest);
+        hasher.update(&properties_digest);
+        Some(*hasher.finalize().as_bytes())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StaticSubtreeKeys {
+    // Like CullingIndex, this map exists only while replaying the same immutable tree.
+    // The retained picture cache still uses content, so equivalent trees can share entries.
+    identities: RefCell<HashMap<*const LayerNode, Option<StaticSubtreeIdentity>>>,
+}
+
+impl StaticSubtreeKeys {
+    pub(super) fn key(&self, node: &LayerNode, properties: &impl Debug) -> Option<CacheKey> {
+        let identity = *self.identities.borrow_mut().entry(node).or_insert_with(|| {
+            bounded_debug(node).map(|(digest, debug_bytes)| StaticSubtreeIdentity {
+                digest,
+                debug_bytes,
+            })
+        });
+        identity?.with_properties(properties)
+    }
+}
+
 pub(super) fn byte_key(kind: &[u8], bytes: &[u8], parameters: &impl Debug) -> Option<CacheKey> {
     if bytes.len() > MAX_RESOURCE_HASH_BYTES {
         return None;
@@ -319,19 +359,48 @@ fn decoded_resource_cost(bytes: &[u8], svg_estimate: usize) -> usize {
     bytes.len().saturating_add(raster_bytes)
 }
 
+pub(super) type CheckedReplayPreparation = Result<ReplayPreparation, TextVariantScopeError>;
+
+/// Page-wide data shared by the tile misses of one immutable replay request.
+pub(super) struct ReplayPreparation {
+    culling: CullingIndex,
+    static_subtree_keys: StaticSubtreeKeys,
+    resources: Option<(CacheKey, usize)>,
+    decoded_image_cost: OnceCell<usize>,
+}
+
+impl ReplayPreparation {
+    pub(super) fn new(
+        tree: &PageLayerTree,
+        viewport_culling: bool,
+        screen_tile_culling: bool,
+    ) -> Result<Self, TextVariantScopeError> {
+        validate_text_variant_scope(tree)?;
+        Ok(Self {
+            culling: CullingIndex::new(&tree.root, viewport_culling, screen_tile_culling),
+            static_subtree_keys: StaticSubtreeKeys::default(),
+            resources: resource_identity(&tree.resources),
+            decoded_image_cost: OnceCell::new(),
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ReplayCacheContext<'a> {
     pub culling: &'a CullingIndex,
+    pub static_subtree_keys: &'a StaticSubtreeKeys,
     pub seed: Option<CacheKey>,
     pub page_bounds: skia_safe::Rect,
     pub page_extent: (f64, f64),
-    pub retained_resource_estimate: usize,
+    encoded_resource_cost: usize,
     pub policy: ReplayPolicy,
     pub raster_target: bool,
     pub geometric_text: bool,
     pub device_clip: bool,
+    pub screen_tile_culling: bool,
     pub bitmap_paper_grid: Option<crate::renderer::bitmap_raster::PrintPaperGrid>,
     pub diagnostics: &'a RefCell<ReplayDiagnostics>,
+    decoded_image_cost: &'a OnceCell<usize>,
 }
 
 impl<'a> ReplayCacheContext<'a> {
@@ -341,14 +410,14 @@ impl<'a> ReplayCacheContext<'a> {
         strict: bool,
         raster_target: bool,
         diagnostics: &'a RefCell<ReplayDiagnostics>,
-        culling: &'a CullingIndex,
+        preparation: &'a ReplayPreparation,
     ) -> Self {
         // Native Print는 인쇄 세대와 무관하게 원본 glyph의 소수 원점·윤곽을
         // 재생한다. 이전 세대의 draw_str 장치 격자는 같은 Print 좌표에서도
         // 획을 옮긴다(#9075). 공유 layer의 세대별 Canvas 정책은 그대로 두고,
         // Screen·벡터 출력에는 이 Native raster 정책을 적용하지 않는다.
         let geometric_text = raster_target && tree.profile == crate::paint::RenderProfile::Print;
-        let resources = resource_identity(&tree.resources);
+        let resources = preparation.resources;
         let seed = resources.as_ref().and_then(|(digest, _)| {
             debug_key(&(
                 "native-skia-replay-v2",
@@ -366,29 +435,42 @@ impl<'a> ReplayCacheContext<'a> {
             ))
         });
         let pixels = tree.page_width * tree.page_height * f64::from(scale).powi(2);
-        // Picture's own estimate excludes retained images/fonts. Include the
-        // arena's decoded image estimates and a viewport per SVG resource.
+        // Include a decoded viewport per SVG resource as well as its source bytes.
         let svg_estimate = (pixels * 4.0 * tree.resources.svg_count() as f64) as usize;
         Self {
-            culling,
+            culling: &preparation.culling,
+            static_subtree_keys: &preparation.static_subtree_keys,
             seed,
             page_bounds: skia_safe::Rect::from_wh(tree.page_width as f32, tree.page_height as f32),
             page_extent: (tree.page_width, tree.page_height),
-            retained_resource_estimate: resources
+            encoded_resource_cost: resources
                 .map_or(usize::MAX, |(_, bytes)| bytes)
                 .saturating_add(svg_estimate),
             policy: ReplayPolicy::new(tree.profile),
             raster_target,
             geometric_text,
             device_clip: tree.uses_raster_clip_coverage(),
+            screen_tile_culling: false,
             bitmap_paper_grid: None,
             diagnostics,
+            decoded_image_cost: &preparation.decoded_image_cost,
         }
     }
 
     pub fn with_hint(mut self, hint: crate::paint::CacheHint) -> Self {
         self.policy = self.policy.with_hint(hint);
         self
+    }
+
+    pub fn retained_resource_estimate(&self, resources: &ResourceArena) -> usize {
+        // Inspect encoded images once, when a recorded picture can be retained.
+        let decoded_bytes = self.decoded_image_cost.get_or_init(|| {
+            resources
+                .image_resources()
+                .map(|(_, bytes)| decoded_resource_cost(bytes, 0).saturating_sub(bytes.len()))
+                .fold(0, usize::saturating_add)
+        });
+        self.encoded_resource_cost.saturating_add(*decoded_bytes)
     }
 }
 
@@ -411,7 +493,7 @@ fn resource_identity(resources: &ResourceArena) -> Option<(CacheKey, usize)> {
     };
     for (id, bytes) in resources.image_resources() {
         mix(0, id.0, bytes)?;
-        retained_bytes = retained_bytes.saturating_add(decoded_resource_cost(bytes, 0));
+        retained_bytes = retained_bytes.saturating_add(bytes.len());
     }
     for (id, fragment) in resources.svg_resources() {
         mix(1, id.0, fragment.as_bytes())?;
