@@ -1,0 +1,59 @@
+{
+  "upstream_devel": "27201dc202fbed61656203ebe584a71ba8c250bf",
+  "candidate": "ec0dd9424d7b3058813355258704345c3fd7c352",
+  "baseline_native_cli_sha256": "6c79f72ab888a077d4708b69f1477e8a4b726b2030382d3e1cc3e2bd394aff66",
+  "candidate_native_cli_sha256": "73f34ebcb54ace7a90110ad74fc920c08f72e1d918fb305cf417dd4030c64cb7",
+  "baseline_wasm_sha256": "2aa642bad7dd236a49492565766424c65e070abaef4a3eefb2dd8fe5129925b1",
+  "candidate_wasm_sha256": "4dcd962aac6bb2ebdba9c68a8539a6e7f8f2e94971b6516dd0428d7321e60b4a",
+  "browser": "HeadlessChrome/158.0.8127.18",
+  "dpi": 96,
+  "render_profile": "print",
+  "raw_silhouette_radius_px": 2,
+  "raw_rational_comparison": true,
+  "rasterizer": {
+    "program": "pypdfium2",
+    "backend": "pdfium",
+    "policy": "pdfium_smooth_rgb_exact_dpi_v2",
+    "antialias": {
+      "text": true,
+      "image": true,
+      "path": true
+    },
+    "coordinate_transform": {
+      "scale": "dpi/72 on both axes",
+      "buffer_extent": "ceil(page_points*dpi/72)",
+      "annotations": true
+    },
+    "script_sha256": "07c52ba9c3bf83d0d8554ea73e22ee441dc79b4009fcd1a130bad00d25f56030",
+    "available": true,
+    "executable": "python3.11",
+    "executable_sha256": "9bee109da0dce17a7c9eeaca9f420cc6770a9fe143b9382d73bd22fe59b21a5f",
+    "library": "libpdfium.so",
+    "library_sha256": "224f8ece41f7e35891f11c10073b7b7062d7a18e9ef870586162a85c46130f7d",
+    "version": "153.0.7999.0",
+    "wrapper_version": "5.13.0",
+    "version_exit_code": 0
+  },
+  "native_font_tree_git": "30416abe06f50644bb3e42bb616a4e4de5618f5c",
+  "documents": [
+    {
+      "document": "conical-center-contract",
+      "public_input_path": "tests/fixtures/gradient/conical-center-contract.hwpx",
+      "input_sha256": "0268b7dd751592d6ce6b089b4148dd4f038183f284410e652a5f1834402bcc48",
+      "public_hancom_print_path": "pdf/issue536/conical-center-contract-2020.pdf",
+      "hancom_print_sha256": "9c2894462a93cb1c88960dfcd9b1e84e90022757540a9e34cab7537c76be9c0f",
+      "pages": 6
+    },
+    {
+      "document": "conical-center-angle90-diagnostic",
+      "public_input_path": "tests/fixtures/gradient/conical-center-angle90-diagnostic.hwpx",
+      "input_sha256": "355a0d5a5e0cb876a9f649440629aa75fef5edd1eb744c183fa1523024f9bf63",
+      "public_hancom_print_path": "pdf/issue536/conical-center-angle90-diagnostic-2020.pdf",
+      "hancom_print_sha256": "6f170edbeee128b509bf3ff539b27bdda1536d210ac2dcc9ae57afdc8413c8c8",
+      "pages": 6
+    }
+  ],
+  "compared_page_backend_pairs": 36,
+  "pairs_with_drop_gt_2": 0,
+  "pairs_below_98": 0
+}

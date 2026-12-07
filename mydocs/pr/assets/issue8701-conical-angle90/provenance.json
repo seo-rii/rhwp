@@ -1,0 +1,294 @@
+{
+  "candidate_source": "ec0dd9424d7b3058813355258704345c3fd7c352",
+  "candidate_native_cli_sha256": "73f34ebcb54ace7a90110ad74fc920c08f72e1d918fb305cf417dd4030c64cb7",
+  "native_cli_hash_verified_at_capture": true,
+  "candidate_wasm_sha256": "4dcd962aac6bb2ebdba9c68a8539a6e7f8f2e94971b6516dd0428d7321e60b4a",
+  "candidate_wasm_glue_sha256": "aa03683d1e6f889c034f7f232f1dd3a940b32417c8f31a7136333fa1d855458d",
+  "fresh_browser_runtime": "HeadlessChrome/158.0.8127.18",
+  "browser_wasm_hash_verified": true,
+  "dpi": 96,
+  "render_profile": "print",
+  "silhouette_radius_px": 2,
+  "comparison_condition": "full page, no exclusion mask, canonical raw score before RGB boundary reconciliation",
+  "visual_gate_helpers_source": "eada9623a7c011ce1b9070a5081d5bc412441023",
+  "fixtures": [
+    {
+      "angle": 0,
+      "input_path": "tests/fixtures/gradient/conical-center-contract.hwpx",
+      "input_sha256": "0268b7dd751592d6ce6b089b4148dd4f038183f284410e652a5f1834402bcc48",
+      "input_bytes": 8750,
+      "print_pdf_path": "pdf/issue536/conical-center-contract-2020.pdf",
+      "print_pdf_sha256": "9c2894462a93cb1c88960dfcd9b1e84e90022757540a9e34cab7537c76be9c0f",
+      "print_pdf_bytes": 19746,
+      "print_engine": 2020,
+      "page_count": 6,
+      "export_type": "Hancom PDF Print (one-up)",
+      "input_origin": "existing six-page 0-degree control from the repository"
+    },
+    {
+      "angle": 90,
+      "input_path": "tests/fixtures/gradient/conical-center-angle90-diagnostic.hwpx",
+      "input_sha256": "355a0d5a5e0cb876a9f649440629aa75fef5edd1eb744c183fa1523024f9bf63",
+      "input_bytes": 8752,
+      "print_pdf_path": "pdf/issue536/conical-center-angle90-diagnostic-2020.pdf",
+      "print_pdf_sha256": "6f170edbeee128b509bf3ff539b27bdda1536d210ac2dcc9ae57afdc8413c8c8",
+      "print_pdf_bytes": 19628,
+      "print_engine": 2020,
+      "page_count": 6,
+      "export_type": "Hancom PDF Print (one-up)",
+      "hancom_version": "11.0.0.9172",
+      "print_method": 0,
+      "print_output_mode": "hancom2020_pdf_driver_one_up",
+      "save_as_fallback": false,
+      "input_origin": "two-color 50-step public diagnostic based on a Hancom Office Hangul 11.0.0.9136 HWPX; only six angle attributes change"
+    }
+  ],
+  "results": [
+    {
+      "angle": 0,
+      "backend": "native",
+      "tsv": "angle0-native-silhouette.tsv",
+      "tsv_sha256": "3b81007748751c1d0977a4659563a94f605255fd43dc5814ba4911ca9d4e52b7",
+      "raw_min_percent": 99.98205,
+      "page_evidence": [
+        {
+          "page": 1,
+          "raw": 99.98822,
+          "candidate_png_sha256": "7c28c3570a9bb243546176658761e7b2a9a67cbcc5990c2eb9a419ab90df628c",
+          "reference_png_sha256": "1fa4d61df3ec72d8ad4bdfbd476dff04a77d7d90b4c349f2f3c1aeb6b65407aa"
+        },
+        {
+          "page": 2,
+          "raw": 99.98957,
+          "candidate_png_sha256": "fb695b98421382622f34a2c9ba4ed306cef27edcd3fc3a6528e52dedc08564c1",
+          "reference_png_sha256": "98cddd04210626d22f5cdf48c69c64f77bed22ca81247bcdb7f628f787f854f6"
+        },
+        {
+          "page": 3,
+          "raw": 99.98205,
+          "candidate_png_sha256": "b4971f2e50a8841107461c5b8db3e6921f20ff986969d7d14a1450e1b811b989",
+          "reference_png_sha256": "4a79922ad6df7c381fb9cea4bd61593e001cae4d0882d87110c958c1570d3b41"
+        },
+        {
+          "page": 4,
+          "raw": 100.0,
+          "candidate_png_sha256": "9ca0765b47060ebbcbcd09dced50e4c7e86dee991a75cb39860f624d8ab5ffc6",
+          "reference_png_sha256": "7b51817f5bac6861961245096ff30ff208c7884999b64f219018f5e1eea2810b"
+        },
+        {
+          "page": 5,
+          "raw": 100.0,
+          "candidate_png_sha256": "0007e68206886e9280d00483998c064191f90ed8e9e9a41a3c98b7e09114cbb1",
+          "reference_png_sha256": "f39719ce3623e207e64a840376fadc6f618f5c7742f727c2f218e06b4bc8217b"
+        },
+        {
+          "page": 6,
+          "raw": 99.9967,
+          "candidate_png_sha256": "93569119f00eed9aaece1f36b51beba6975b94c84289b1345198295f131f1cdd",
+          "reference_png_sha256": "b85eca05744900a09a8f94b477a4e9c34deeeac70be18bde07405d5471496ace"
+        }
+      ]
+    },
+    {
+      "angle": 0,
+      "backend": "fresh-wasm",
+      "tsv": "angle0-fresh-wasm-silhouette.tsv",
+      "tsv_sha256": "3b81007748751c1d0977a4659563a94f605255fd43dc5814ba4911ca9d4e52b7",
+      "raw_min_percent": 99.98207,
+      "page_evidence": [
+        {
+          "page": 1,
+          "raw": 99.98823,
+          "candidate_png_sha256": "f2d404e3e536c78f63e9c2803da250101abb42ef8bf02946972c0be13bedd749",
+          "reference_png_sha256": "1fa4d61df3ec72d8ad4bdfbd476dff04a77d7d90b4c349f2f3c1aeb6b65407aa"
+        },
+        {
+          "page": 2,
+          "raw": 99.98958,
+          "candidate_png_sha256": "17405abde5f7299cb0953e86bb91184e4a94a793f5e0bf9927ede0167d36c9b6",
+          "reference_png_sha256": "98cddd04210626d22f5cdf48c69c64f77bed22ca81247bcdb7f628f787f854f6"
+        },
+        {
+          "page": 3,
+          "raw": 99.98207,
+          "candidate_png_sha256": "aa2145a1089dc2ba125812cb7ae8f718b6575a41e8124af66a664764a7fd63fd",
+          "reference_png_sha256": "4a79922ad6df7c381fb9cea4bd61593e001cae4d0882d87110c958c1570d3b41"
+        },
+        {
+          "page": 4,
+          "raw": 100.0,
+          "candidate_png_sha256": "9c2a82314bce7654af34b2e395130a96d5ada238a9846936cc0e7f46a110c985",
+          "reference_png_sha256": "7b51817f5bac6861961245096ff30ff208c7884999b64f219018f5e1eea2810b"
+        },
+        {
+          "page": 5,
+          "raw": 100.0,
+          "candidate_png_sha256": "061f5d6d331d81bcbea4b8515ab744156f743a5a39066e39b52f8c8be0f40b36",
+          "reference_png_sha256": "f39719ce3623e207e64a840376fadc6f618f5c7742f727c2f218e06b4bc8217b"
+        },
+        {
+          "page": 6,
+          "raw": 99.9967,
+          "candidate_png_sha256": "51159a97b8fa494d85a26d94f509d2f1525ba57167b067ac0acffc50ece59477",
+          "reference_png_sha256": "b85eca05744900a09a8f94b477a4e9c34deeeac70be18bde07405d5471496ace"
+        }
+      ]
+    },
+    {
+      "angle": 90,
+      "backend": "native",
+      "tsv": "angle90-native-silhouette.tsv",
+      "tsv_sha256": "77c10217b97d47f2e7aeb64695f3ecd57b64a8e6efee429c5575c18eed100afd",
+      "raw_min_percent": 99.95014,
+      "page_evidence": [
+        {
+          "page": 1,
+          "raw": 100.0,
+          "candidate_png_sha256": "fb1b1f5e0a4342620dea430ef8d425ea9628282db8fc1345c259c6476884cec2",
+          "reference_png_sha256": "76390a896030b39b626218b75e0dfc2b969e7f4b6f569e5f3f1369b67807fb9f"
+        },
+        {
+          "page": 2,
+          "raw": 100.0,
+          "candidate_png_sha256": "7ac13e3be2a095436597d53e1c05c9dd6140c1cbb6d9e24e14731aa42d784969",
+          "reference_png_sha256": "1bf22268acba3f700f0714ec1179a4475e6f54496d5e502223efa16c24250414"
+        },
+        {
+          "page": 3,
+          "raw": 100.0,
+          "candidate_png_sha256": "7adf5ecbe5aed5faf9b706ca43138e63cd87c531d9563e190a532e5b352855a0",
+          "reference_png_sha256": "ffd2843999c61694c4451d7938729656ba247efd8648a6a1c68d06cecf74780e"
+        },
+        {
+          "page": 4,
+          "raw": 99.95507,
+          "candidate_png_sha256": "010ecd0e1e293233bd9a25bd83bd0fb08e3ebb784780346dbbe01fcdb1525377",
+          "reference_png_sha256": "ce2ad4611592a53520413fd3f75eb3d5458b4b7e84033b841c997f21baaa324f"
+        },
+        {
+          "page": 5,
+          "raw": 99.95014,
+          "candidate_png_sha256": "6afec4453f763c4760ea30d5d18c076e812e19e9f257ead7137c25a4bd5d2bae",
+          "reference_png_sha256": "f4256b8c7d2f7713264c37def63b001ad06738dc9483373d22385545f82cac40"
+        },
+        {
+          "page": 6,
+          "raw": 99.98809,
+          "candidate_png_sha256": "475571ab29680424c0441d443e5a291887f28014b8291a51a46e4f34bfc02429",
+          "reference_png_sha256": "c2511bc3c55ca975d562466e4539cbbbba2846c4e8c79e3ce7f0d1451b708464"
+        }
+      ]
+    },
+    {
+      "angle": 90,
+      "backend": "fresh-wasm",
+      "tsv": "angle90-fresh-wasm-silhouette.tsv",
+      "tsv_sha256": "77c10217b97d47f2e7aeb64695f3ecd57b64a8e6efee429c5575c18eed100afd",
+      "raw_min_percent": 99.95014,
+      "page_evidence": [
+        {
+          "page": 1,
+          "raw": 100.0,
+          "candidate_png_sha256": "7e720ddf80a710639adacf08c9cf87cf3d92d5786b22fe5346ec7bccdd7dafb1",
+          "reference_png_sha256": "76390a896030b39b626218b75e0dfc2b969e7f4b6f569e5f3f1369b67807fb9f"
+        },
+        {
+          "page": 2,
+          "raw": 100.0,
+          "candidate_png_sha256": "3c63a50ba24a485a2d36bf606ab71ede9268c34f7e5e2c7fa88f93dc468f19a3",
+          "reference_png_sha256": "1bf22268acba3f700f0714ec1179a4475e6f54496d5e502223efa16c24250414"
+        },
+        {
+          "page": 3,
+          "raw": 100.0,
+          "candidate_png_sha256": "09069466e51b61b8ebec0358d600140312e6e1ef3018d6a2f5a37e513ebd40dd",
+          "reference_png_sha256": "ffd2843999c61694c4451d7938729656ba247efd8648a6a1c68d06cecf74780e"
+        },
+        {
+          "page": 4,
+          "raw": 99.95507,
+          "candidate_png_sha256": "f89f243c563e3db7273ab9d2c0a04dd000eb2e6101f8c0103553c868d2a520ab",
+          "reference_png_sha256": "ce2ad4611592a53520413fd3f75eb3d5458b4b7e84033b841c997f21baaa324f"
+        },
+        {
+          "page": 5,
+          "raw": 99.95014,
+          "candidate_png_sha256": "918b7b9110a94cc724a3b51d42f9957cb81429bbea6892a7f5384ca1f59205df",
+          "reference_png_sha256": "f4256b8c7d2f7713264c37def63b001ad06738dc9483373d22385545f82cac40"
+        },
+        {
+          "page": 6,
+          "raw": 99.98813,
+          "candidate_png_sha256": "250d75fe4ab8961ec01e22465aa9d1710743d82dee44d2139409899bd2befe83",
+          "reference_png_sha256": "c2511bc3c55ca975d562466e4539cbbbba2846c4e8c79e3ce7f0d1451b708464"
+        }
+      ]
+    }
+  ],
+  "representative_panels": [
+    {
+      "backend": "native",
+      "page": 1,
+      "role": "overlay",
+      "file": "angle90-native-overlay-001.png",
+      "sha256": "6d773ebf275c2505e183477834ce3d7e0a5f174b5d68f8a75f72c7d627e24f8f"
+    },
+    {
+      "backend": "native",
+      "page": 1,
+      "role": "review",
+      "file": "angle90-native-review-001.png",
+      "sha256": "2095857d1e53f8b7d597bc3a9ab7a98b68aabd2994b8badfd6aad701e9ce6087"
+    },
+    {
+      "backend": "native",
+      "page": 6,
+      "role": "overlay",
+      "file": "angle90-native-overlay-006.png",
+      "sha256": "73fa2dda100815dcd90f96dc17b42b0d8818f404c2b5dc5f618ad2b1b6b1276c"
+    },
+    {
+      "backend": "native",
+      "page": 6,
+      "role": "review",
+      "file": "angle90-native-review-006.png",
+      "sha256": "a3f1380426f423d59ed6f78afab8f07d59b9929115f731786f9d0d03e9821cac"
+    },
+    {
+      "backend": "fresh-wasm",
+      "page": 1,
+      "role": "overlay",
+      "file": "angle90-fresh-wasm-overlay-001.png",
+      "sha256": "09e62b33f02b1d4bbfce3dabd8193ee18d19bac4316edd6885a8726f4e9ba91d"
+    },
+    {
+      "backend": "fresh-wasm",
+      "page": 1,
+      "role": "review",
+      "file": "angle90-fresh-wasm-review-001.png",
+      "sha256": "6009ec18143d906e2b95c2fc2e655bfc753a9c44b114b404a46b01dc54ff3bfb"
+    },
+    {
+      "backend": "fresh-wasm",
+      "page": 6,
+      "role": "overlay",
+      "file": "angle90-fresh-wasm-overlay-006.png",
+      "sha256": "25bc917b5356942c7fda9492bccf2cbe76285073b631552e967662aedc86ee62"
+    },
+    {
+      "backend": "fresh-wasm",
+      "page": 6,
+      "role": "review",
+      "file": "angle90-fresh-wasm-review-006.png",
+      "sha256": "419ccb0add7ae5a6fe062a7d3c654ebe9a1b87f5873c628921c687657965a778"
+    }
+  ],
+  "reference_rasterizer": {
+    "program": "pypdfium2",
+    "policy": "pdfium_smooth_rgb_exact_dpi_v2",
+    "version": "153.0.7999.0",
+    "wrapper_version": "5.13.0",
+    "library_sha256": "224f8ece41f7e35891f11c10073b7b7062d7a18e9ef870586162a85c46130f7d",
+    "script_sha256": "07c52ba9c3bf83d0d8554ea73e22ee441dc79b4009fcd1a130bad00d25f56030"
+  }
+}
