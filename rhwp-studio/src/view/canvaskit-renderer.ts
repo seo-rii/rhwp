@@ -5771,6 +5771,20 @@ export class CanvasKitLayerRenderer {
       MakeRadialGradient?: (...args: unknown[]) => unknown;
     };
     const gradientType = gradient.gradientType ?? 1;
+    if (gradientType === 3 && gradient.conicalCenter) {
+      const [cx, cy] = gradient.conicalCenter;
+      const half = positions.map(t => t / 2);
+      const rgba = shaderColors.map(color => new Float32Array(color));
+      const sweepColors = [...rgba, ...rgba.slice().reverse()];
+      if (gradient.angle === 90) {
+        // Hancom Print starts above the center. Advance the clockwise ramp
+        // by a quarter turn, keeping both sides of each hard stop paired.
+        sweepColors.push(...sweepColors.splice(0, sweepColors.length / 4));
+      }
+      return this.canvasKit.Shader.MakeSweepGradient(cx, cy,
+        sweepColors, [...half, ...half.slice().reverse().map(t => 1 - t)],
+        this.canvasKit.TileMode.Clamp);
+    }
     if (gradientType === 4) {
       const cx = bounds.x + bounds.width * ((gradient.centerX ?? 50) / 100);
       const cy = bounds.y + bounds.height * ((gradient.centerY ?? 50) / 100);

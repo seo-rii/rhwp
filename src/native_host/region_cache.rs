@@ -405,20 +405,18 @@ impl NativeDocumentSession {
             scale: scale.to_bits(),
         };
         let renderer = self.renderer();
-        let output = self
-            .renderer()
-            .render_tiled_region_with_provider_cancellable(
-                &tree,
-                region,
-                options,
-                sampling_border,
-                |bounds| {
-                    cache.tile(key, bounds, plan.output_bytes(), || {
-                        renderer.prepare_tile(&tree, bounds, options)
-                    })
-                },
-                should_continue,
-            )?;
+        let output = renderer.render_tiled_region_with_provider_cancellable(
+            &tree,
+            region,
+            options,
+            sampling_border,
+            |bounds, replay| {
+                cache.tile(key, bounds, plan.output_bytes(), || {
+                    replay.rasterize(bounds)
+                })
+            },
+            should_continue,
+        )?;
         Ok(output.map(|output| self.region_frame(output)))
     }
 
