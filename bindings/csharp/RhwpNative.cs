@@ -71,6 +71,15 @@ public static class RhwpNative
         return TakeResultString(rhwp_native_host_request(request, (UIntPtr)request.Length, data, (UIntPtr)data.Length));
     }
 
+    /// <summary>
+    /// Poll once for a worker completion and the latest page counts for a live PDF request.
+    /// When documentPdfProgress is available, progress contains requestId, completedPages
+    /// and totalPages after the page range is known. The normal completion owns the final PDF.
+    /// </summary>
+    public static string WorkerPollWithPageProgress(ulong worker, ulong requestId, uint waitMilliseconds = 0) =>
+        HostRequest(FormattableString.Invariant(
+            $"{{\"op\":\"workerPoll\",\"worker\":{worker},\"waitMs\":{waitMilliseconds},\"progressRequestId\":{requestId}}}"));
+
     [DllImport(NativeLibraryName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr rhwp_native_host_request(byte[] request, UIntPtr requestLength, byte[] data, UIntPtr dataLength);
 

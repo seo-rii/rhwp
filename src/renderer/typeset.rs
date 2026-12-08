@@ -3351,6 +3351,7 @@ mod inline_flow;
 mod notes;
 pub(crate) use notes::endnotes::content::endnote_first_para_render_offset;
 mod paragraph;
+pub(crate) mod reflow;
 mod section;
 mod state;
 mod stored_reset_ownership;
@@ -3956,6 +3957,49 @@ impl TypesetEngine {
             endnote_shape,
             force_break_before,
             endnote_deferral,
+            None,
+            storage,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn typeset_section_with_reflow_with_storage<S: crate::storage::Storage>(
+        &self,
+        paragraphs: &[Paragraph],
+        composed: &[ComposedParagraph],
+        styles: &ResolvedStyleSet,
+        page_def: &PageDef,
+        column_def: &ColumnDef,
+        section_index: usize,
+        measured_tables: &[MeasuredTable],
+        hide_empty_line: bool,
+        profile: crate::model::provenance::LayoutCompatibilityProfile,
+        skip_spacing_before_prededuct: bool,
+        hwp3_origin_page_tolerance: bool,
+        footnote_shape: Option<&FootnoteShape>,
+        endnote_shape: Option<&FootnoteShape>,
+        force_break_before: &std::collections::HashSet<usize>,
+        endnote_deferral: EndnoteDeferral<'_>,
+        reflow: Option<reflow::Run<'_>>,
+        storage: &S,
+    ) -> Result<PaginationResult, S::Error> {
+        self.run_section_with_storage(
+            paragraphs,
+            composed,
+            styles,
+            page_def,
+            column_def,
+            section_index,
+            measured_tables,
+            hide_empty_line,
+            profile,
+            skip_spacing_before_prededuct,
+            hwp3_origin_page_tolerance,
+            footnote_shape,
+            endnote_shape,
+            force_break_before,
+            endnote_deferral,
+            reflow,
             storage,
         )
     }

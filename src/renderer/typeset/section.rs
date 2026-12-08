@@ -37,6 +37,7 @@ impl TypesetEngine {
         endnote_shape: Option<&FootnoteShape>,
         force_break_before: &std::collections::HashSet<usize>,
         endnote_deferral: EndnoteDeferral<'_>,
+        mut reflow: Option<super::reflow::Run<'_>>,
         storage: &S,
     ) -> Result<PaginationResult, S::Error> {
         // [#2424 프로파일] paginate_pass 와 같은 env var 로 하위 단계 게이트.
@@ -161,8 +162,39 @@ impl TypesetEngine {
         }
         let issue2424_loop_started = issue2424_ts_enabled.then(std::time::Instant::now);
 
+        if let Some(run) = reflow.as_mut() {
+            run.output.paragraphs = paragraphs.len();
+            run.output.uniform_ladder = self.uniform_filler_ladder.get();
+            run.output.float_evidence =
+                storage.collect(self.float_carve_evidence.borrow().iter().cloned())?;
+            if matches!(endnote_deferral, EndnoteDeferral::RenderAll(_))
+                || run.previous.is_some_and(|(cache, _, _)| {
+                    cache.paragraphs != paragraphs.len()
+                        || cache.uniform_ladder != run.output.uniform_ladder
+                        || cache.float_evidence != run.output.float_evidence
+                })
+            {
+                run.previous = None;
+            }
+            st.enable_reflow(issue2424_ts_enabled);
+        }
+        let mut checked_reflow = 0;
         let mut placed_through = None;
         for (para_idx, para) in paragraphs.iter().enumerate() {
+            if let Some(run) = reflow.as_mut() {
+                if let Some((page, source)) = st.matching_reflow_boundary(run, &mut checked_reflow)
+                {
+                    let mut result = super::reflow::reuse(st, run, page, source, storage)?;
+                    super::state::finalize::finalize_pages_with_storage(
+                        &mut result.pages,
+                        &hf_entries,
+                        &page_number_pos,
+                        paragraphs,
+                        storage,
+                    )?;
+                    return Ok(result);
+                }
+            }
             if placed_through.is_some_and(|last| para_idx <= last) {
                 continue;
             }
@@ -170,6 +202,7 @@ impl TypesetEngine {
             if st.prefilled_paras.contains(&para_idx) {
                 continue;
             }
+            st.begin_reflow_paragraph(para_idx, variant_prev_para_idx);
             st.apply_deferred_source_frame_body_page_with_storage(para_idx, storage)?;
             st.consume_pending_table_terminal_gap(para_idx, paragraphs, styles, self.dpi);
             if let Some(last) = self.try_place_trailing_float_prefix(
@@ -609,6 +642,16 @@ impl TypesetEngine {
             );
         }
 
+        if let Some(run) = reflow.as_mut() {
+            if let Some(trace) = st.take_reflow_trace() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if issue2424_ts_enabled {
+                    eprintln!("RHWP_REFLOW sec={} visited={} reused_pages=0 source_para={} checkpoints={} rejections={:?}",
+                        section_index, trace.visited, paragraphs.len(), trace.boundaries.len(), trace.rejections);
+                }
+                run.output.boundaries = trace.boundaries;
+            }
+        }
         Ok(st.into_result())
     }
 }

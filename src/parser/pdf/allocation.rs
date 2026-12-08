@@ -481,7 +481,7 @@ impl Allocation<'_> {
         paragraphs: &[crate::model::paragraph::Paragraph],
     ) -> Result<(), PdfImportError> {
         use crate::model::identity::walk::{walk_ref, RefNode};
-        walk_ref(paragraphs, &self, |node| {
+        walk_ref(RefNode::Paragraphs(paragraphs), &self, |node| {
             if let RefNode::Paragraph(para) = node {
                 self.payload::<usize>(para.literal_figure_spaces.len())?;
                 self.payload::<(u32, crate::model::paragraph::SpaceMetric)>(

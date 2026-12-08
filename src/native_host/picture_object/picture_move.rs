@@ -148,6 +148,7 @@ impl NativeEditor {
                         paragraph: source.paragraph,
                         scalar_offset: 0,
                         cell_path: source.cell_path.clone(),
+                        inline_affinity: 0,
                     }),
                     0,
                 )
@@ -272,6 +273,7 @@ impl NativeEditor {
                 paragraph: source.paragraph,
                 scalar_offset: 0,
                 cell_path: source.cell_path.clone(),
+                inline_affinity: 0,
             };
             if core.native_text_paragraph(&origin).is_err() {
                 origin.cell_path.clear();

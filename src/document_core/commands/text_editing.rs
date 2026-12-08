@@ -1472,6 +1472,70 @@ pub(super) fn insert_body_text_with_field_affinity(
     para.inherit_inserted_text_controls(source, char_offset);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyEditPagination {
+    Deferred,
+    Immediate,
+}
+
+/// Replace a range on the same logical axis used by caret geometry. Source
+/// control identities, field references and their raw slots move together.
+fn replace_paragraph_at_logical_boundary(
+    paragraph: &mut Paragraph,
+    from: usize,
+    to: usize,
+    text: &str,
+    active: Option<usize>,
+) -> Result<usize, HwpError> {
+    if from > to || to > logical_paragraph_length(paragraph) {
+        return Err(HwpError::RenderError(
+            "inline text range is outside the paragraph".into(),
+        ));
+    }
+    let start = logical_to_text_offset(paragraph, from).0;
+    let end = logical_to_text_offset(paragraph, to).0;
+    let affinity = from.saturating_sub(super::super::helpers::text_to_logical_offset(
+        paragraph, start,
+    ));
+    let removed: Vec<usize> = paragraph
+        .controls
+        .iter()
+        .zip(paragraph.logical_control_positions())
+        .enumerate()
+        .filter_map(|(index, (control, slot))| {
+            (control.is_logical_inline() && (from..to).contains(&slot)).then_some(index)
+        })
+        .collect();
+    let active = active.map(|index| {
+        index.saturating_sub(removed.iter().filter(|&&removed| removed < index).count())
+    });
+    for &index in removed.iter().rev() {
+        paragraph.remove_control(index);
+    }
+    let mut at_boundary: Vec<(usize, usize)> = paragraph
+        .controls
+        .iter()
+        .zip(paragraph.logical_control_positions())
+        .zip(paragraph.control_scalar_positions())
+        .enumerate()
+        .filter_map(|(index, ((control, logical), scalar))| {
+            (control.is_logical_inline() && scalar == start).then_some((logical, index))
+        })
+        .collect();
+    at_boundary.sort_unstable();
+    let next_control = at_boundary.get(affinity).map(|(_, index)| *index);
+    paragraph.replace_text_at_control_boundary(
+        start,
+        end - start,
+        text,
+        active,
+        affinity > 0,
+        next_control,
+    );
+    paragraph.invalidate_layout_inputs();
+    Ok(end - start)
+}
+
 impl DocumentCore {
     pub fn replace_body_text_local_native(
         &mut self,
@@ -1480,6 +1544,129 @@ impl DocumentCore {
         char_offset: usize,
         delete_count: usize,
         text: &str,
+    ) -> Result<String, HwpError> {
+        self.replace_body_text_local(
+            section_idx,
+            para_idx,
+            char_offset,
+            delete_count,
+            text,
+            None,
+            None,
+            BodyEditPagination::Deferred,
+        )
+    }
+
+    /// Native geometry, save and accessibility queries can run immediately after an edit.
+    pub(crate) fn replace_native_editor_body_text(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        delete_count: usize,
+        text: &str,
+    ) -> Result<String, HwpError> {
+        self.replace_body_text_local(
+            section_idx,
+            para_idx,
+            char_offset,
+            delete_count,
+            text,
+            None,
+            None,
+            BodyEditPagination::Immediate,
+        )
+    }
+
+    pub(crate) fn replace_native_editor_body_logical(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        from: usize,
+        to: usize,
+        text: &str,
+    ) -> Result<String, HwpError> {
+        let value = self
+            .document
+            .sections
+            .get(section)
+            .and_then(|section| section.paragraphs.get(paragraph))
+            .ok_or_else(|| {
+                HwpError::RenderError("inline text paragraph is outside the document".into())
+            })?;
+        if from > to || to > logical_paragraph_length(value) {
+            return Err(HwpError::RenderError(
+                "inline text range is outside the paragraph".into(),
+            ));
+        }
+        let scalar = logical_to_text_offset(value, from).0;
+        let count = logical_to_text_offset(value, to).0.saturating_sub(scalar);
+        self.replace_body_text_local(
+            section,
+            paragraph,
+            scalar,
+            count,
+            text,
+            None,
+            Some((from, to)),
+            BodyEditPagination::Immediate,
+        )
+    }
+
+    /// An IME owns the single provisional scalar it previously inserted. Replacing one
+    /// letter with another of the same UTF-16 width preserves every style, marker and
+    /// control offset. Normal paragraph reflow and pagination still see the new glyph.
+    pub(crate) fn overwrite_body_preedit_scalar(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        offset: usize,
+        previous: char,
+        next: char,
+    ) -> Result<bool, HwpError> {
+        if !previous.is_alphabetic()
+            || !next.is_alphabetic()
+            || previous.len_utf16() != next.len_utf16()
+        {
+            return Ok(false);
+        }
+        let Some((byte, found)) = self
+            .document
+            .sections
+            .get(section)
+            .and_then(|s| s.paragraphs.get(paragraph))
+            .and_then(|p| p.text.char_indices().nth(offset))
+        else {
+            return Ok(false);
+        };
+        if found != previous {
+            return Ok(false);
+        }
+        let mut utf8 = [0; 4];
+        self.replace_body_text_local(
+            section,
+            paragraph,
+            offset,
+            1,
+            next.encode_utf8(&mut utf8),
+            Some(byte..byte + previous.len_utf8()),
+            None,
+            BodyEditPagination::Immediate,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_body_text_local(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        delete_count: usize,
+        text: &str,
+        preedit_bytes: Option<std::ops::Range<usize>>,
+        logical_boundary: Option<(usize, usize)>,
+        pagination: BodyEditPagination,
     ) -> Result<String, HwpError> {
         if section_idx >= self.document.sections.len() {
             return Err(HwpError::RenderError(format!(
@@ -1497,8 +1684,7 @@ impl DocumentCore {
             )));
         }
         let new_chars_count = text.chars().count();
-        if delete_count > 8
-            || new_chars_count > 8
+        if (logical_boundary.is_none() && (delete_count > 8 || new_chars_count > 8))
             || text.chars().any(|ch| matches!(ch, '\r' | '\n' | '\t'))
         {
             return Err(HwpError::RenderError(
@@ -1506,6 +1692,11 @@ impl DocumentCore {
             ));
         }
 
+        if pagination == BodyEditPagination::Immediate && !self.batch_mode {
+            self.styles
+                .composed_run_widths
+                .get_or_insert_with(Default::default);
+        }
         let flow_before = body_paragraph_flow_signature(
             &self.document.sections[section_idx].paragraphs[para_idx],
         );
@@ -1521,14 +1712,16 @@ impl DocumentCore {
         self.document.sections[section_idx].raw_stream = None;
 
         let active = active_field_control(self.active_field.as_ref(), section_idx, para_idx, None);
-        let deleted_count = replace_paragraph_text(
-            &mut self.document.sections[section_idx].paragraphs[para_idx],
-            char_offset,
-            delete_count,
-            text,
-            active,
-            false,
-        );
+        let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
+        let deleted_count = if let Some((from, to)) = logical_boundary {
+            replace_paragraph_at_logical_boundary(paragraph, from, to, text, active)?
+        } else if let Some(bytes) = preedit_bytes {
+            paragraph.text.replace_range(bytes, text);
+            paragraph.invalidate_layout_inputs();
+            delete_count
+        } else {
+            replace_paragraph_text(paragraph, char_offset, delete_count, text, active, false)
+        };
 
         self.reflow_paragraph(section_idx, para_idx);
         let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
@@ -1585,6 +1778,8 @@ impl DocumentCore {
                 self.recompose_paragraph(section_idx, para_idx);
                 self.paginate();
             }
+        } else if pagination == BodyEditPagination::Immediate {
+            self.paginate();
         } else {
             self.refresh_render_normalized_body_paragraph_after_edit(section_idx, para_idx);
         }
@@ -1625,7 +1820,7 @@ impl DocumentCore {
         Ok(super::super::helpers::json_ok_with(&format!(
             "\"charOffset\":{},\"documentPaginationPending\":{},\"flowChanged\":{}",
             new_offset,
-            self.batch_mode || !flow_changed,
+            self.batch_mode || (pagination == BodyEditPagination::Deferred && !flow_changed),
             flow_changed
         )))
     }
@@ -1700,6 +1895,45 @@ impl DocumentCore {
         };
         let caret_utf16 = Self::caret_utf16_at(para, char_idx);
         Self::stamp_document_caret(document, section_idx as u32, para_idx as u32, caret_utf16);
+    }
+
+    pub(crate) fn set_document_caret_with_affinity(
+        document: &mut Document,
+        section: usize,
+        paragraph: usize,
+        scalar: usize,
+        affinity: u32,
+    ) -> Result<(), HwpError> {
+        let value = document
+            .sections
+            .get(section)
+            .and_then(|section| section.paragraphs.get(paragraph))
+            .ok_or_else(|| HwpError::RenderError("saved caret is outside the document".into()))?;
+        let length = value.text.chars().count();
+        let slots = value
+            .controls
+            .iter()
+            .zip(value.control_text_positions())
+            .filter(|(control, at)| control.is_logical_inline() && *at == scalar)
+            .count();
+        if scalar > length || affinity as usize > slots {
+            return Err(HwpError::RenderError(
+                "saved caret affinity is outside the paragraph".into(),
+            ));
+        }
+        if slots == 0 {
+            Self::set_document_caret_position(document, section, paragraph, scalar);
+            return Ok(());
+        }
+        let raw = Self::caret_utf16_at(value, scalar);
+        let unit = crate::model::control::CTRL_CHAR_CODE_UNITS;
+        let caret = if scalar < length || length == 0 {
+            raw.saturating_sub((slots as u32 - affinity).saturating_mul(unit))
+        } else {
+            raw.saturating_add(affinity.saturating_mul(unit))
+        };
+        Self::stamp_document_caret(document, section as u32, paragraph as u32, caret);
+        Ok(())
     }
 
     pub fn insert_text_native(
@@ -3619,19 +3853,34 @@ impl DocumentCore {
         let Some(cell) = table.cells.get_mut(cell_idx) else {
             return;
         };
-        let stop_para = cell.paragraphs.len();
-        // Width reflow deliberately discards the old fragment coordinate frames.
-        for para in &mut cell.paragraphs {
+        Self::rebuild_grid_cell_ladder(&mut cell.paragraphs, styles, dpi, is_hwp3_variant);
+    }
+
+    pub(super) fn rebuild_nested_grid_cell_ladder(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        path: &[(usize, usize, usize)],
+    ) -> Result<(), HwpError> {
+        let styles = self.resolve_render_styles();
+        let dpi = self.dpi;
+        let legacy = self.document.layout_profile().hwp3_layout();
+        let paragraphs = self.get_cell_paragraphs_mut_by_path(section, paragraph, path)?;
+        Self::rebuild_grid_cell_ladder(paragraphs, &styles, dpi, legacy);
+        Ok(())
+    }
+
+    fn rebuild_grid_cell_ladder(
+        paragraphs: &mut [Paragraph],
+        styles: &ResolvedStyleSet,
+        dpi: f64,
+        legacy: bool,
+    ) {
+        // Separate cells carried independent fragment origins before the width change.
+        for para in &mut *paragraphs {
             para.cell_vpos_reset = Some(false);
         }
-        apply_cell_vpos_ladder(
-            &mut cell.paragraphs,
-            0,
-            stop_para,
-            styles,
-            dpi,
-            is_hwp3_variant,
-        );
+        apply_cell_vpos_ladder(paragraphs, 0, paragraphs.len(), styles, dpi, legacy);
     }
 
     /// [#2755] 컨트롤+cell_idx 로부터 셀 폭·좌우 패딩(HWPUNIT)을 해석한다.
@@ -4965,7 +5214,11 @@ impl DocumentCore {
 
         // 조판 갱신
         self.document.sections[section_idx].raw_stream = None;
-        self.rebuild_section(section_idx);
+        if self.batch_mode {
+            self.recompose_section(section_idx);
+        } else {
+            self.rebuild_section(section_idx);
+        }
         // 단 폭이 바뀌면 각주 영역 폭도 바뀐다. 한/글처럼 이미 있는 각주도 새 폭으로 다시 나눈다.
         if wrap_changed {
             self.reflow_body_footnotes(section_idx);
@@ -5282,6 +5535,7 @@ impl DocumentCore {
             if let [new_first, displaced, ..] = &mut paragraphs[..] {
                 new_first.column_type = std::mem::take(&mut displaced.column_type);
                 new_first.raw_break_type = std::mem::take(&mut displaced.raw_break_type);
+                displaced.move_initial_definitions_to(new_first);
             }
         }
 
@@ -6686,6 +6940,63 @@ impl DocumentCore {
         })
     }
 
+    /// Insert sibling paragraphs without splitting an anchor or transferring its controls.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn insert_paragraphs_after_cell_by_path(
+        &mut self,
+        section: usize,
+        host: usize,
+        path: &[(usize, usize, usize)],
+        lines: &[String],
+        style: Option<(u8, u16, u32)>,
+    ) -> Result<(), HwpError> {
+        let &(outer_control, outer_cell, _) = path
+            .first()
+            .ok_or_else(|| HwpError::RenderError("빈 셀 경로".into()))?;
+        let anchor = path.last().unwrap().2;
+        let mut template =
+            Paragraph::new_empty_like(self.get_cell_paragraph_mut_by_path(section, host, path)?);
+        if let Some((style_id, para_shape, char_shape)) = style {
+            template.style_id = style_id;
+            template.para_shape_id = para_shape;
+            template.set_single_char_shape(char_shape);
+        }
+        // A newly inserted paragraph belongs to this cell fragment. Preserve any stored
+        // reset on the following sibling before its predecessor changes.
+        template.cell_vpos_reset = Some(false);
+        let cell = self.get_cell_paragraphs_mut_by_path(section, host, path)?;
+        let first = anchor + 1;
+        if let Some(next) = cell.get(first) {
+            let reset = cell_vpos_resets(&cell[anchor], next);
+            cell[first].cell_vpos_reset = Some(reset);
+        }
+        cell.splice(
+            first..first,
+            lines.iter().map(|line| {
+                let mut paragraph = template.clone();
+                if !line.is_empty() {
+                    paragraph.insert_text_at(0, line);
+                }
+                paragraph
+            }),
+        );
+        for index in first..first + lines.len() {
+            self.reflow_cell_paragraph_by_path(section, host, path, index);
+        }
+        self.recalculate_cell_paragraph_vpos_by_path(section, host, path, anchor, None);
+        self.mark_cell_control_dirty(section, host, outer_control);
+        self.document.sections[section].raw_stream = None;
+        self.mark_section_dirty(section);
+        self.paginate_if_needed();
+        self.event_log.push(DocumentEvent::CellTextChanged {
+            section,
+            para: host,
+            ctrl: outer_control,
+            cell: outer_cell,
+        });
+        Ok(())
+    }
+
     /// 경로 기반 문자 인덱스 삽입. 깊이 1은 기존 셀의 리플로우 경로를 쓴다.
     pub fn insert_text_in_cell_by_path(
         &mut self,
@@ -6822,6 +7133,25 @@ impl DocumentCore {
             "\"charOffset\":{}",
             offset + text.chars().count()
         )))
+    }
+
+    pub(crate) fn replace_native_editor_cell_logical(
+        &mut self,
+        section: usize,
+        paragraph: usize,
+        path: &[(usize, usize, usize)],
+        from: usize,
+        to: usize,
+        text: &str,
+    ) -> Result<String, HwpError> {
+        let active =
+            active_field_control(self.active_field.as_ref(), section, paragraph, Some(path));
+        let leaf = self.get_cell_paragraph_mut_by_path(section, paragraph, path)?;
+        let start = logical_to_text_offset(leaf, from).0;
+        replace_paragraph_at_logical_boundary(leaf, from, to, text, active)?;
+        // Reuse the same reflow, source invalidation and events as scalar cell
+        // edits after the single slot-aware replacement has been performed.
+        self.replace_text_in_cell_by_path(section, paragraph, path, start, 0, "", false)
     }
 
     /// path 기반 셀 내 범위 삭제 (중첩 표 지원). `deleteRangeInCell`(flat)의 cellPath 변형.

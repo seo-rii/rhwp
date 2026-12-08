@@ -4,8 +4,10 @@
 //! 페이지 좌표는 기존 layer tree의 96-DPI 논리 좌표를 그대로 사용한다.
 
 pub mod accessibility;
+pub mod agent_document;
 pub mod clipboard;
 pub mod commands;
+pub mod document_snapshot;
 pub mod editor;
 pub mod fonts;
 #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]
@@ -26,6 +28,7 @@ pub mod history;
 mod live_pdf;
 mod object_deletion;
 pub mod page_border_fill;
+pub mod page_layout;
 pub mod page_setup;
 pub mod paragraph_style;
 pub mod picture_object;
@@ -39,6 +42,7 @@ pub mod search;
 pub mod shape_object;
 pub mod table_cell_selection;
 pub mod table_object;
+pub mod table_resize;
 pub mod view;
 
 use std::marker::PhantomData;
@@ -267,13 +271,11 @@ impl NativeDocumentSession {
 
     pub fn page_size(&self, page: u32) -> Result<NativePageSize, NativeHostError> {
         self.check_page(page)?;
-        let tree = self
-            .core
-            .build_page_layer_tree_with_profile(page, crate::paint::RenderProfile::Screen)?;
+        let (width, height, section) = self.core.screen_page_metrics(page)?;
         Ok(NativePageSize {
-            width: tree.page_width,
-            height: tree.page_height,
-            section: self.core.find_page(page)?.0.section_index as u32,
+            width,
+            height,
+            section: section as u32,
             section_count: self.core.document().sections.len() as u32,
         })
     }

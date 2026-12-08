@@ -55,6 +55,7 @@ fn selection(offset: u32) -> NativeTextSelection {
         paragraph: 0,
         scalar_offset: offset,
         cell_path: vec![],
+        inline_affinity: 0,
     };
     NativeTextSelection {
         anchor: position.clone(),
@@ -570,6 +571,7 @@ fn completed_frame_is_suppressed_after_a_document_replacement_finishes() {
 fn tiled(target: NativeRuntimeTarget) -> Command {
     Command::RenderTiledRegion {
         target,
+        sampling_border: 0,
         font_generation: 0,
         page: 0,
         region: NativeRuntimeRegion {
@@ -598,6 +600,18 @@ fn tiled_runtime_wire_preserves_target_and_rejects_unknown_fields() {
     };
     assert_eq!(region.x, -0.1);
     assert_eq!(scale, 8.0);
+    let mut previous = encoded.clone();
+    assert_eq!(
+        previous.as_object_mut().unwrap().remove("samplingBorder"),
+        Some(0.into())
+    );
+    assert!(matches!(
+        serde_json::from_value::<Command>(previous).unwrap(),
+        Command::RenderTiledRegion {
+            sampling_border: 0,
+            ..
+        }
+    ));
     let mut invalid = encoded;
     invalid["unexpected"] = serde_json::json!(true);
     assert!(serde_json::from_value::<Command>(invalid).is_err());
@@ -658,6 +672,7 @@ fn viewport_command(
     if use_tiles {
         Command::RenderTiledRegion {
             target,
+            sampling_border: 0,
             font_generation: 0,
             page: 0,
             region,

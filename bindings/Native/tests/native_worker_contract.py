@@ -28,6 +28,48 @@ def position(offset=0):
     return {"section": 0, "paragraph": 0, "scalarOffset": offset, "cellPath": []}
 
 
+def guarded_tile_sampling_contract(library):
+    with NativeWorker(library) as worker:
+        assert worker.host.call("capabilities")["workerTileSampling"]
+        info = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))["info"]
+        target = {key: info[key] for key in ("documentId", "revision")}
+        for scale in (1.1, 1.375, 1.6):
+            accepted(worker, {"op": "setRasterCacheLimit", "target": target, "maxBytes": 0})
+            accepted(worker, {"op": "setRasterCacheLimit", "target": target, "maxBytes": 8 * 1024 * 1024})
+            request = dict(op="renderTiledRegion", target=target, fontGeneration=info["fontGeneration"],
+                           page=0, scale=scale, samplingBorder=2,
+                           region=dict(x=0.25 / scale, y=0.25 / scale,
+                                       width=513.5 / scale, height=513.5 / scale))
+            stats_request = dict(op="rasterCacheStats", target=target)
+            before = accepted(worker, stats_request)["stats"]
+            response = accepted(worker, request)
+            guarded = worker.copy_buffer(response)
+            cold = accepted(worker, stats_request)["stats"]
+            assert cold["tileReplays"] - before["tileReplays"] == 1, (before, cold)
+            assert worker.copy_buffer(accepted(worker, request)) == guarded
+            warm = accepted(worker, stats_request)["stats"]
+            assert warm["tileReplays"] == cold["tileReplays"] and warm["tileHits"] - cold["tileHits"] == 1
+            core = dict(request, samplingBorder=0,
+                        region=dict(x=0.25 / scale, y=0.25 / scale,
+                                    width=511.5 / scale, height=511.5 / scale))
+            expected = b"".join(guarded[row * response["stride"]:row * response["stride"] + 512 * 4]
+                                for row in range(512))
+            assert worker.copy_buffer(accepted(worker, core)) == expected, "the owned 512-pixel core changed"
+            del core["samplingBorder"]
+            assert worker.copy_buffer(accepted(worker, core)) == expected, "default tiled rendering changed"
+            for border in (1, 255, -1):
+                try:
+                    worker.submit(dict(request, samplingBorder=border))
+                except NativeCallError:
+                    pass
+                else:
+                    raise AssertionError("unsupported sampling border was accepted")
+            outside = dict(request, region=dict(x=128 / scale, y=0, width=512 / scale, height=512 / scale))
+            rejected = worker.wait(worker.submit(outside))
+            assert not rejected["ok"] and "buffer" not in rejected
+            assert worker.copy_buffer(accepted(worker, request)) == guarded
+
+
 def cell_edit_contract(library):
     with NativeWorker(library) as worker:
         opened = worker.wait(worker.open_bytes(BASIC_TABLE.read_bytes()))
@@ -633,6 +675,7 @@ def run(library):
         pixels = viewer.copy_buffer(frame)
         assert len(pixels) == frame["height"] * frame["stride"]
         viewer.wait_closed()
+    guarded_tile_sampling_contract(library)
     buffer_quota_contract(library)
     viewport_budget_contract(library)
     worker_wait_contract(library)

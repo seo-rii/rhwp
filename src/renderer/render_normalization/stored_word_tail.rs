@@ -1,4 +1,6 @@
 //! 줄 끝 재결합과 같은 원본 물리 프레임의 후속 원점을 함께 발행한다.
+use std::borrow::Cow;
+
 use crate::model::{
     control::Control,
     page::{ColumnDef, PageDef},
@@ -204,6 +206,21 @@ fn normalize_flow(
         Err(never) => match never {},
     }
 }
+/// Borrow the source until an actual projection writes it. Audited imports use
+/// the same storage policy for the first copy as an ordinary section clone.
+fn paragraph_mut<'a, S: crate::storage::Storage>(
+    paragraph: &'a mut Cow<'_, Paragraph>,
+    storage: &S,
+) -> Result<&'a mut Paragraph, S::Error> {
+    if let Cow::Borrowed(source) = paragraph {
+        *paragraph = Cow::Owned(storage.clone_paragraph(source)?);
+    }
+    match paragraph {
+        Cow::Owned(owned) => Ok(owned),
+        Cow::Borrowed(_) => unreachable!(),
+    }
+}
+
 fn normalize_flow_with_storage<S: crate::storage::Storage>(
     original: &[Paragraph],
     styles: &ResolvedStyleSet,
@@ -249,7 +266,9 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
         }
         let mut shift = 0_i32;
         let mut previous_source_vpos = None;
-        let mut result = crate::storage::optional(storage.vec(original.len()), failure)?;
+        // A section (and each nested cell) can pass every projection unchanged.
+        // Keep the output empty until the first modified paragraph is published.
+        let mut result = Vec::new();
         let mut changed = false;
         for (source_index, source) in original.iter().enumerate() {
             if source.column_type != ColumnBreakType::None
@@ -311,8 +330,8 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     }
                 }
             }
-            let mut paragraph = crate::storage::optional(storage.clone_paragraph(source), failure)?;
-            for control in &mut paragraph.controls {
+            let mut paragraph = Cow::Borrowed(source);
+            for (control_index, control) in source.controls.iter().enumerate() {
                 let Control::Table(table) = control else {
                     continue;
                 };
@@ -335,7 +354,7 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                 )? {
                     row_frames = closed;
                 }
-                for cell in &mut table.cells {
+                for (cell_index, cell) in table.cells.iter().enumerate() {
                     if cell.text_direction != 0 || cell.line_wrap != 0 {
                         continue;
                     }
@@ -363,42 +382,45 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     } else {
                         cell.height
                     };
+                    let mut projected = None;
                     if let Some(previous) = previous_margin_styles {
-                        if let Some(projected) =
-                            crate::storage::optional(crate::renderer::composer::stored_margin_context::project_cell_with_storage(
-                                &cell.paragraphs,
-                                inner,
-                                styles,
-                                previous,
-                                dpi, storage,
-                            ), failure)?
-                        {
-                            cell.paragraphs = projected;
-                            changed = true;
-                            continue;
-                        }
+                        projected = crate::storage::optional(
+                            crate::renderer::composer::stored_margin_context::project_cell_with_storage(
+                                &cell.paragraphs, inner, styles, previous, dpi, storage,
+                            ),
+                            failure,
+                        )?;
                     }
-                    let stale = stored_text_exceeds_frame(cell, frame, &padding);
-                    if let Some(projected) = crate::storage::optional(
-                        normalize_flow_with_storage(
-                            &cell.paragraphs,
-                            styles,
-                            Some(inner),
-                            None,
-                            stale,
-                            policy,
-                            dpi,
-                            storage,
-                        ),
-                        failure,
-                    )? {
-                        cell.paragraphs = projected;
+                    if projected.is_none() {
+                        projected = crate::storage::optional(
+                            normalize_flow_with_storage(
+                                &cell.paragraphs,
+                                styles,
+                                Some(inner),
+                                None,
+                                stored_text_exceeds_frame(cell, frame, &padding),
+                                policy,
+                                dpi,
+                                storage,
+                            ),
+                            failure,
+                        )?;
+                    }
+                    if let Some(projected) = projected {
+                        let owned = crate::storage::optional(
+                            paragraph_mut(&mut paragraph, storage),
+                            failure,
+                        )?;
+                        let Control::Table(owner) = &mut owned.controls[control_index] else {
+                            unreachable!("the projection preserves control order and kinds")
+                        };
+                        owner.cells[cell_index].paragraphs = projected;
                         changed = true;
                     }
                 }
             }
             let mut origin_changed = false;
-            for line in &mut paragraph.line_segs {
+            for (index, line) in source.line_segs.iter().enumerate() {
                 let source_vpos = line.vertical_pos;
                 if line.is_first_line_of_page()
                     || line.is_first_line_of_column()
@@ -407,10 +429,16 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     shift = 0;
                 }
                 previous_source_vpos = Some(source_vpos);
-                line.vertical_pos = source_vpos.checked_add(shift)?;
-                origin_changed |= shift != 0;
+                if shift != 0 {
+                    let owned =
+                        crate::storage::optional(paragraph_mut(&mut paragraph, storage), failure)?;
+                    owned.line_segs[index].vertical_pos = source_vpos.checked_add(shift)?;
+                    origin_changed = true;
+                }
             }
             if origin_changed {
+                let paragraph =
+                    crate::storage::optional(paragraph_mut(&mut paragraph, storage), failure)?;
                 paragraph.layout_stored_first_origin = source
                     .layout_stored_first_origin
                     .or_else(|| {
@@ -443,7 +471,7 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                         let old_advance = frame_advance(&paragraph.line_segs)?;
                         let new_advance = frame_advance(&projected.line_segs)?;
                         shift = shift.checked_add(new_advance.checked_sub(old_advance)?)?;
-                        paragraph = projected;
+                        paragraph = Cow::Owned(projected);
                         changed = true;
                     }
                 }
@@ -462,6 +490,8 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     )?
                 {
                     let old_advance = frame_advance(&paragraph.line_segs)?;
+                    let paragraph =
+                        crate::storage::optional(paragraph_mut(&mut paragraph, storage), failure)?;
                     paragraph.line_segs.truncate(1);
                     paragraph.source_line_seg_vertical_pos = None;
                     shift = shift.checked_add(
@@ -526,13 +556,37 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     let old_advance = frame_advance(&paragraph.line_segs)?;
                     let new_advance = frame_advance(&lines)?;
                     shift = shift.checked_add(new_advance.checked_sub(old_advance)?)?;
-                    paragraph.replace_line_segs_with_space_metrics(lines, spaces);
+                    crate::storage::optional(paragraph_mut(&mut paragraph, storage), failure)?
+                        .replace_line_segs_with_space_metrics(lines, spaces);
                     changed = true;
                 }
             }
-            crate::storage::optional(storage.push(&mut result, paragraph), failure)?;
+            if let Cow::Owned(owned) = paragraph {
+                if result.is_empty() {
+                    crate::storage::optional(
+                        storage.reserve(&mut result, original.len()),
+                        failure,
+                    )?;
+                }
+                for unchanged in &original[result.len()..source_index] {
+                    result.push(crate::storage::optional(
+                        storage.clone_paragraph(unchanged),
+                        failure,
+                    )?);
+                }
+                result.push(owned);
+            }
         }
-        changed.then_some(result)
+        if !changed {
+            return None;
+        }
+        for unchanged in &original[result.len()..] {
+            result.push(crate::storage::optional(
+                storage.clone_paragraph(unchanged),
+                failure,
+            )?);
+        }
+        Some(result)
     })
 }
 
@@ -569,4 +623,40 @@ fn stored_text_exceeds_frame(
         }
     }
     !first && end + i64::from(padding.top) + i64::from(padding.bottom) > i64::from(frame_height)
+}
+
+#[cfg(all(test, feature = "pdf-import"))]
+mod projection_tests {
+    use super::*;
+    use crate::parser::pdf::allocation::Allocation;
+    use pdf_oxide::import_limits::ImportBudget;
+
+    #[test]
+    fn unchanged_flow_borrows_paragraphs_without_reserving_an_output_section() {
+        let budget = ImportBudget::new(Default::default()).unwrap();
+        let paragraphs = vec![
+            Paragraph {
+                text: "원본 문단".repeat(30),
+                ..Default::default()
+            };
+            256
+        ];
+        let before = budget.snapshot().decoded_bytes;
+        let projected = normalize_flow_with_storage(
+            &paragraphs,
+            &ResolvedStyleSet::default(),
+            None,
+            None,
+            false,
+            NormalizationPolicy {
+                refresh_markers: false,
+                previous_margin_styles: None,
+            },
+            96.0,
+            &Allocation(&budget),
+        )
+        .unwrap();
+        assert!(projected.is_none());
+        assert_eq!(budget.snapshot().decoded_bytes, before);
+    }
 }

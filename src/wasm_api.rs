@@ -1791,6 +1791,12 @@ impl HwpDocument {
         self.get_page_info_native(page_num).map_err(|e| e.into())
     }
 
+    /// 모든 쪽의 정보를 문서 순서의 JSON 배열로 반환한다.
+    #[wasm_bindgen(js_name = getAllPageInfo)]
+    pub fn get_all_page_info(&self) -> String {
+        self.get_all_page_info_native()
+    }
+
     /// 구역의 용지 설정(PageDef)을 HWPUNIT 원본값으로 반환한다.
     #[wasm_bindgen(js_name = getPageDef)]
     pub fn get_page_def(&self, section_idx: u32) -> Result<String, JsValue> {
@@ -6340,6 +6346,12 @@ impl HwpDocument {
         self.get_field_list_json()
     }
 
+    /// HwpCtrl 커서와 같은 스트림 위치로 필드 목록을 조회한다.
+    #[wasm_bindgen(js_name = getFieldListForCursor)]
+    pub fn get_field_list_for_cursor(&self) -> String {
+        self.get_field_list_for_cursor_json()
+    }
+
     /// field_id로 필드 값을 조회한다.
     ///
     /// 반환: `{ok, value}`
@@ -9156,66 +9168,7 @@ impl HwpDocument {
     /// 반환값: Numbering ID (1-based)
     #[wasm_bindgen(js_name = ensureDefaultNumbering)]
     pub fn ensure_default_numbering(&mut self) -> u16 {
-        let numberings = &self.core.document.doc_info.numberings;
-        if !numberings.is_empty() {
-            return 1; // 이미 있으면 첫 번째 반환
-        }
-        // 기본 7수준 번호 형식 생성 (한컴 기본 패턴)
-        use crate::model::style::{Numbering, NumberingHead};
-        let mut n = Numbering::default();
-        // 1. 가) (1) (가) ① ㄱ) a) — 8~10수준은 비워 둔다.
-        let texts = ["^1.", "^2)", "^3)", "^4)", "^5)", "^6)", "^7)"];
-        for (format, text) in n.level_formats.iter_mut().zip(texts) {
-            *format = text.to_string();
-        }
-        n.start_number = 1;
-        n.level_start_numbers = [1; crate::model::style::NUMBERING_LEVELS];
-        // 수준별 번호 형식 코드 설정
-        // [#7418] 한/글 기본 머리 모양은 자동 내어쓰기(속성 bit3)다 — 둘째 줄부터 본문 시작에 맞춘다.
-        n.heads[0] = NumberingHead {
-            number_format: 0,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // 1,2,3
-        n.heads[1] = NumberingHead {
-            number_format: 8,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // 가,나,다
-        n.heads[2] = NumberingHead {
-            number_format: 0,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // 1,2,3
-        n.heads[3] = NumberingHead {
-            number_format: 8,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // 가,나,다
-        n.heads[4] = NumberingHead {
-            number_format: 1,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // ①②③
-        n.heads[5] = NumberingHead {
-            number_format: 10,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // ㄱ,ㄴ,ㄷ
-        n.heads[6] = NumberingHead {
-            number_format: 5,
-            attr: 1 << 3,
-            ..Default::default()
-        }; // a,b,c
-
-        // 합성 기본 목록은 문서의 0번 모양을 참조하지 않고 본문을 따른다.
-        for head in &mut n.heads {
-            head.char_shape_id = u32::MAX;
-        }
-        self.core.document.doc_info.numberings.push(n);
-        // 새 번호 정의는 DocInfo 원본 스트림에 없어 HWP 저장이 모델에서 다시 쓰게 한다.
-        self.core.document.doc_info.raw_stream_dirty = true;
-        1
+        self.core.ensure_default_numbering_native()
     }
 
     /// JSON으로 지정된 번호 형식으로 Numbering 정의를 생성한다.
@@ -9345,26 +9298,9 @@ impl HwpDocument {
     /// 반환값: Bullet ID (1-based)
     #[wasm_bindgen(js_name = ensureDefaultBullet)]
     pub fn ensure_default_bullet(&mut self, bullet_char_str: &str) -> u16 {
-        let bullet_ch = bullet_char_str.chars().next().unwrap_or('●');
-        // 이미 해당 문자의 Bullet이 있는지 검색
-        let bullets = &self.core.document.doc_info.bullets;
-        for (i, b) in bullets.iter().enumerate() {
-            let mapped = crate::renderer::layout::map_pua_bullet_char(b.bullet_char);
-            if mapped == bullet_ch {
-                return (i + 1) as u16;
-            }
-        }
-        // 없으면 새로 생성
-        use crate::model::style::Bullet;
-        let b = Bullet {
-            bullet_char: bullet_ch,
-            attr: 1 << 3, // 자동 내어쓰기 (한/글 기본 머리 모양)
-            text_distance: 50,
-            char_shape_id: u32::MAX,
-            ..Default::default()
-        };
-        self.core.document.doc_info.bullets.push(b);
-        self.core.document.doc_info.bullets.len() as u16
+        self.core
+            .ensure_default_bullet_native(bullet_char_str.chars().next().unwrap_or('●'))
+            .unwrap_or(0)
     }
 
     /// 특정 문단의 스타일을 조회한다.

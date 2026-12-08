@@ -1,3 +1,5 @@
+// BIN_DATA 관계 검사 갱신 2026-12-01T05:38:28+09:00. 직전 파일 변경 2026-11-23T16:50:07+09:00 (d9dc704e1aa543bb4f3ff3997754ea4b601c0574).
+// 실제 HWP에 붙인 PNG가 Link로 기록된 사례를 기준으로, 레코드 종류와 바로 뒤 필드·기존 압축/접근 비트의 대응을 확인한다.
 use super::*;
 use crate::model::bin_data::{BinDataCompression, BinDataStatus};
 use crate::model::style::{
@@ -371,23 +373,61 @@ fn test_serialize_style_roundtrip() {
 
 #[test]
 fn test_serialize_bin_data_embedding() {
-    let bd = BinData {
-        raw_data: None,
-        attr: 0x0101, // Embedding, Default, Success
-        data_type: BinDataType::Embedding,
-        compression: BinDataCompression::Default,
-        status: BinDataStatus::Success,
-        abs_path: None,
-        rel_path: None,
-        storage_id: 5,
-        extension: Some("jpg".to_string()),
-    };
+    // Rebuilding a record must keep the storage kind and its payload in agreement.
+    // The other attribute bits include the original compression, access and reserved flags.
+    for (data_type, attr, compression, status, ext, expected) in [
+        (
+            BinDataType::Embedding,
+            0x0101,
+            BinDataCompression::Default,
+            BinDataStatus::Success,
+            "jpg",
+            0x0101,
+        ),
+        (
+            BinDataType::Embedding,
+            0x8120,
+            BinDataCompression::NoCompress,
+            BinDataStatus::Success,
+            "png",
+            0x8121,
+        ),
+        (
+            BinDataType::Storage,
+            0x4010,
+            BinDataCompression::Compress,
+            BinDataStatus::NotAccessed,
+            "OLE",
+            0x4012,
+        ),
+    ] {
+        let data = serialize_bin_data(&BinData {
+            attr,
+            data_type,
+            compression,
+            status,
+            storage_id: 5,
+            extension: Some(ext.to_owned()),
+            ..Default::default()
+        });
+        let mut reader = crate::parser::byte_reader::ByteReader::new(&data);
+        assert_eq!(reader.read_u16().unwrap(), expected);
+        assert_eq!(reader.read_u16().unwrap(), 5);
+        assert_eq!(reader.read_hwp_string().unwrap(), ext);
+    }
 
-    let data = serialize_bin_data(&bd);
-    let mut r = crate::parser::byte_reader::ByteReader::new(&data);
-    assert_eq!(r.read_u16().unwrap(), 0x0101);
-    assert_eq!(r.read_u16().unwrap(), 5); // storage_id
-    assert_eq!(r.read_hwp_string().unwrap(), "jpg");
+    let link = serialize_bin_data(&BinData {
+        attr: 0x0101,
+        data_type: BinDataType::Link,
+        status: BinDataStatus::Success,
+        abs_path: Some("picture.png".into()),
+        rel_path: Some("images/picture.png".into()),
+        ..Default::default()
+    });
+    let mut reader = crate::parser::byte_reader::ByteReader::new(&link);
+    assert_eq!(reader.read_u16().unwrap(), 0x0100);
+    assert_eq!(reader.read_hwp_string().unwrap(), "picture.png");
+    assert_eq!(reader.read_hwp_string().unwrap(), "images/picture.png");
 }
 
 #[test]

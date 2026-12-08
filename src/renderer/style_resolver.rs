@@ -661,6 +661,7 @@ fn try_resolve_styles_with_variant<S: storage::Storage>(
         page_number::resolve(doc_info, false);
 
     let mut styles = ResolvedStyleSet {
+        composed_run_widths: None,
         source_hwp3_native: false,
         legacy_body_symbols: false,
         word_compat_target: false,

@@ -73,6 +73,57 @@ def run(library):
         assert initial["editable"] and initial["selectedCellCount"] == 4
         assert appearance(block(a), all=True) == initial
 
+        # The same explicit physical set drives highlight, readback and each edit.
+        assert worker.host.call("capabilities")["nonContiguousTableCells"]
+        def select(anchor, focus, cells):
+            return accepted("tableCellSelection", target=target, page=0, fontGeneration=info["fontGeneration"],
+                            anchor=anchor, focus=focus, cells=cells)["selection"]
+
+        diagonal = [3, 0, 3]
+        chosen = select(b, d, diagonal)
+        assert chosen["cellIndices"] == [0, 3] and chosen["selectedCellCount"] == 2
+        assert chosen["anchor"] == a and chosen["focus"] == d
+        assert not chosen["rectangular"] and not chosen["gridEditable"]
+        first = select(a, a, [0])["bounds"]
+        last = select(d, d, [3])["bounds"]
+        assert len(first) == len(last) == 1 and first != last
+        def rectangles(bounds):
+            return sorted((r["x"], r["y"], r["width"], r["height"]) for r in bounds)
+        assert rectangles(chosen["bounds"]) == rectangles(first + last)
+        assert select(a, b, [0, 1])["rectangular"]
+        props = {"fillColor": "#873bac", "borderLeft": {"color": "#6a15a3"}}
+        apply(whole, props, cells=diagonal, borderScope="outer")
+        command("formatTableCellText", selection=whole, cells=diagonal, characters={"textColor": "#abcdef"})
+        command("formatTextShape", selection=whole, cells=diagonal, cellBlock=True, paragraph={"indent": -280})
+        for index, point in enumerate([a, b, c, d]):
+            selected = index in diagonal
+            props = appearance(block(point))
+            assert (props["values"]["fillColor"] == "#873bac") == selected
+            assert (props["values"]["borderLeft"]["color"] == "#6a15a3") == selected
+            assert (props["formatting"]["textColor"] == {"kind": "uniform", "value": "#abcdef"}) == selected
+            shape = accepted("textShape", target=target, selection=block(point), cellBlock=True)
+            assert (shape["values"]["paragraph"]["indent"] == -280) == selected
+        assert appearance(whole, cells=diagonal)["values"]["fillColor"] == "#873bac"
+        before_rejected = appearance(whole)
+        for operation, code in [
+            ({"command": "editTableGrid", "selection": whole, "cells": diagonal, "action": {"kind": "merge"}}, "unsupported"),
+            ({"command": "formatTableCells", "selection": whole, "cells": [4], "properties": {"paddingTop": 77}}, "invalidArgument"),
+            ({"command": "formatTableCells", "selection": whole, "cells": diagonal, "all": True, "properties": {"paddingTop": 77}}, "invalidArgument"),
+        ]:
+            result = request("executeCommand", target=target, command=operation)
+            assert result["code"] == code, result
+        assert appearance(whole) == before_rejected
+        edit("undo")
+        edit("redo")
+        assert accepted("textShape", target=target, selection=whole, cellBlock=True, cells=diagonal)["values"]["paragraph"]["indent"] == -280
+        for file_format in ("hwp", "hwpx"):
+            data = save(file_format)
+            assert saved_appearance(data, block(d))["values"]["fillColor"] == "#873bac"
+            assert saved_appearance(data, block(b))["values"]["fillColor"] != "#873bac"
+        for _ in range(3):
+            edit("undo")
+        assert appearance(whole) == initial
+
         # Newly created cells still own a persisted paragraph mark. A block edit
         # must style each mark before the user has typed any text.
         apply(top, {"fillColor": "#871463", "borderLeft": {"type": 3, "width": 2}},

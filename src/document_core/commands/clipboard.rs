@@ -1,5 +1,8 @@
 //! 내부 클립보드 + HTML 내보내기 관련 native 메서드
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_fragment;
+
 use super::super::helpers::{
     clipboard_color_to_css, clipboard_escape_html, detect_clipboard_image_mime,
     logical_paragraph_length, logical_to_text_offset, utf16_pos_to_char_idx,
@@ -851,6 +854,21 @@ impl DocumentCore {
         cell_path: &[(usize, usize, usize)],
         control_idx: usize,
     ) -> Result<String, HwpError> {
+        let data = self.copy_control_data(section_idx, para_idx, cell_path, control_idx)?;
+        let result =
+            super::super::helpers::json_ok_with(&format!("\"text\":\"{}\"", data.plain_text));
+        self.clipboard = Some(data);
+        self.paste_cascade_count = 0;
+        Ok(result)
+    }
+
+    pub(crate) fn copy_control_data(
+        &self,
+        section_idx: usize,
+        para_idx: usize,
+        cell_path: &[(usize, usize, usize)],
+        control_idx: usize,
+    ) -> Result<ClipboardData, HwpError> {
         let copied_table_text_reflowed = cell_path.is_empty()
             && self.table_text_reflowed_path_exists(section_idx, para_idx, control_idx);
         // [Task #1161] cell_path 가 비면 본문, 아니면 셀/글상자 안 문단.
@@ -933,18 +951,11 @@ impl DocumentCore {
             _ => "[컨트롤]".to_string(),
         };
 
-        self.clipboard = Some(ClipboardData {
+        Ok(ClipboardData {
             paragraphs: vec![clip_para],
-            plain_text: plain_text.clone(),
+            plain_text,
             copied_table_text_reflowed,
-        });
-        // [Task #1161] 새 컨트롤 복사 → cascade 리셋(다음 첫 붙여넣기부터 누적 시작).
-        self.paste_cascade_count = 0;
-
-        Ok(super::super::helpers::json_ok_with(&format!(
-            "\"text\":\"{}\"",
-            plain_text
-        )))
+        })
     }
 
     /// 내부 클립보드의 내용을 캐럿 위치에 붙여넣는다 (본문 문단).
@@ -1493,7 +1504,7 @@ impl DocumentCore {
             .as_ref()
             .is_some_and(|clipboard| clipboard.copied_table_text_reflowed);
         // 클립보드에서 컨트롤 문단 확인
-        let mut clip_para = match &self.clipboard {
+        let clip_para = match &self.clipboard {
             Some(c) => match c.paragraphs.first() {
                 Some(p) if !p.controls.is_empty() => p.clone(),
                 _ => return Ok("{\"ok\":false,\"error\":\"no control in clipboard\"}".to_string()),
@@ -1501,6 +1512,57 @@ impl DocumentCore {
             None => return Ok("{\"ok\":false,\"error\":\"clipboard empty\"}".to_string()),
         };
 
+        self.paste_detached_control(
+            section_idx,
+            para_idx,
+            char_offset,
+            clip_para,
+            inherit_table_text_reflow,
+        )
+    }
+
+    /// Duplicate an addressed table into a new empty body paragraph without taking ownership of the editing clipboard.
+    pub(crate) fn clone_table_into_body_paragraph(
+        &mut self,
+        source: &crate::document_core::native_interaction::NativeTextPosition,
+        section: usize,
+        paragraph: usize,
+    ) -> Result<(), HwpError> {
+        let path = crate::document_core::native_interaction::legacy_cell_path(&source.cell_path);
+        let (&(control, _, _), owner) = path
+            .split_last()
+            .ok_or_else(|| HwpError::RenderError("source must be a table".into()))?;
+        let mut data = self.copy_control_data(
+            source.section as usize,
+            source.paragraph as usize,
+            owner,
+            control,
+        )?;
+        let data_paragraph = data
+            .paragraphs
+            .pop()
+            .ok_or_else(|| HwpError::RenderError("missing source table".into()))?;
+        if !matches!(data_paragraph.controls.as_slice(), [Control::Table(_)]) {
+            return Err(HwpError::RenderError("source must be a table".into()));
+        }
+        self.paste_detached_control(
+            section,
+            paragraph,
+            0,
+            data_paragraph,
+            data.copied_table_text_reflowed,
+        )?;
+        Ok(())
+    }
+
+    fn paste_detached_control(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        mut clip_para: Paragraph,
+        inherit_table_text_reflow: bool,
+    ) -> Result<String, HwpError> {
         // Validate before touching either the document or cascade state.
         if section_idx >= self.document.sections.len() {
             return Err(HwpError::RenderError(format!(

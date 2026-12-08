@@ -37,6 +37,16 @@ pub(crate) struct SkiaTileBounds {
 }
 
 impl SkiaTileBounds {
+    fn on_grid(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            origin: (x, y),
+            left: (x - SkiaTilePlan::GUARD_PIXELS).max(0),
+            top: (y - SkiaTilePlan::GUARD_PIXELS).max(0),
+            right: (x + SkiaTilePlan::TILE_SIZE + SkiaTilePlan::GUARD_PIXELS).min(width),
+            bottom: (y + SkiaTilePlan::TILE_SIZE + SkiaTilePlan::GUARD_PIXELS).min(height),
+        }
+    }
+
     pub(crate) fn retained_bytes(self) -> usize {
         (self.right - self.left) as usize * (self.bottom - self.top) as usize * 4
     }
@@ -50,6 +60,37 @@ pub(crate) struct PreparedSkiaTile {
 }
 
 impl PreparedSkiaTile {
+    fn copy_region(
+        &self,
+        area: (i32, i32, i32, i32),
+        plan: SkiaRegionPlan,
+        bytes: &mut [u8],
+    ) -> LayerRenderResult<()> {
+        let (left, top, right, bottom) = area;
+        let info = ImageInfo::new(
+            (right - left, bottom - top),
+            skia_safe::ColorType::RGBA8888,
+            skia_safe::AlphaType::Premul,
+            None,
+        );
+        let x = (i64::from(left) - i64::from(plan.origin_x())) as usize;
+        let y = (i64::from(top) - i64::from(plan.origin_y())) as usize;
+        let destination = y
+            .checked_mul(plan.stride())
+            .and_then(|row| x.checked_mul(4).and_then(|col| row.checked_add(col)))
+            .ok_or_else(|| HwpError::ResourceLimit("tile copy offset overflow".into()))?;
+        if !self.image.read_pixels(
+            &info,
+            &mut bytes[destination..],
+            plan.stride(),
+            (left - self.bounds.left, top - self.bounds.top),
+            skia_safe::image::CachingHint::Disallow,
+        ) {
+            return Err(HwpError::RenderError("Skia tile RGBA read failed".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self.image.image_info().compute_min_byte_size()
     }
@@ -169,6 +210,7 @@ impl SkiaLayerRenderer {
             tree,
             region,
             options,
+            0,
             tile_provider,
             || true,
         )?
@@ -183,6 +225,7 @@ impl SkiaLayerRenderer {
         tree: &PageLayerTree,
         region: RasterRegion,
         options: RasterRenderOptions,
+        sampling_border: u8,
         mut tile_provider: impl FnMut(SkiaTileBounds) -> LayerRenderResult<PreparedSkiaTile>,
         mut should_continue: impl FnMut() -> bool,
     ) -> LayerRenderResult<Option<RasterRegionPixels>> {
@@ -199,55 +242,47 @@ impl SkiaLayerRenderer {
             }
         }
         if let Some((left, top, right, bottom)) = plan.intersection() {
-            for tile_y in top / SkiaTilePlan::TILE_SIZE..=(bottom - 1) / SkiaTilePlan::TILE_SIZE {
-                for tile_x in left / SkiaTilePlan::TILE_SIZE..=(right - 1) / SkiaTilePlan::TILE_SIZE
+            if sampling_border != 0 {
+                // Opt-in display tiles expose their existing sampling margin.
+                // Keep a single fixed-grid origin and replay once, even though
+                // the output extends across the neighboring tile's boundary.
+                let x =
+                    (left + (right - left) / 2) / SkiaTilePlan::TILE_SIZE * SkiaTilePlan::TILE_SIZE;
+                let y =
+                    (top + (bottom - top) / 2) / SkiaTilePlan::TILE_SIZE * SkiaTilePlan::TILE_SIZE;
+                let bounds = SkiaTileBounds::on_grid(x, y, plan.page_width(), plan.page_height());
+                if sampling_border != SkiaTilePlan::GUARD_PIXELS as u8
+                    || left < bounds.left
+                    || top < bounds.top
+                    || right > bounds.right
+                    || bottom > bounds.bottom
                 {
-                    if !should_continue() {
-                        return Ok(None);
-                    }
-                    let x = tile_x * SkiaTilePlan::TILE_SIZE;
-                    let y = tile_y * SkiaTilePlan::TILE_SIZE;
-                    let tile_right = (x + SkiaTilePlan::TILE_SIZE).min(plan.page_width());
-                    let tile_bottom = (y + SkiaTilePlan::TILE_SIZE).min(plan.page_height());
-                    let tile = tile_provider(SkiaTileBounds {
-                        origin: (x, y),
-                        left: (x - SkiaTilePlan::GUARD_PIXELS).max(0),
-                        top: (y - SkiaTilePlan::GUARD_PIXELS).max(0),
-                        right: (tile_right + SkiaTilePlan::GUARD_PIXELS).min(plan.page_width()),
-                        bottom: (tile_bottom + SkiaTilePlan::GUARD_PIXELS).min(plan.page_height()),
-                    })?;
-
-                    let copy_left = left.max(x);
-                    let copy_top = top.max(y);
-                    let copy_right = right.min(tile_right);
-                    let copy_bottom = bottom.min(tile_bottom);
-                    let info = ImageInfo::new(
-                        (copy_right - copy_left, copy_bottom - copy_top),
-                        skia_safe::ColorType::RGBA8888,
-                        skia_safe::AlphaType::Premul,
-                        None,
-                    );
-                    let destination_x =
-                        (i64::from(copy_left) - i64::from(plan.origin_x())) as usize;
-                    let destination_y = (i64::from(copy_top) - i64::from(plan.origin_y())) as usize;
-                    let destination = destination_y
-                        .checked_mul(plan.stride())
-                        .and_then(|row| {
-                            destination_x
-                                .checked_mul(4)
-                                .and_then(|col| row.checked_add(col))
-                        })
-                        .ok_or_else(|| {
-                            HwpError::ResourceLimit("tile copy offset overflow".into())
-                        })?;
-                    if !tile.image.read_pixels(
-                        &info,
-                        &mut bytes[destination..],
-                        plan.stride(),
-                        (copy_left - tile.bounds.left, copy_top - tile.bounds.top),
-                        skia_safe::image::CachingHint::Disallow,
-                    ) {
-                        return Err(HwpError::RenderError("Skia tile RGBA read failed".into()));
+                    return Err(HwpError::RenderError(
+                        "display tile exceeds its fixed-grid sampling margin".into(),
+                    ));
+                }
+                tile_provider(bounds)?.copy_region((left, top, right, bottom), plan, &mut bytes)?;
+            } else {
+                for tile_y in top / SkiaTilePlan::TILE_SIZE..=(bottom - 1) / SkiaTilePlan::TILE_SIZE
+                {
+                    for tile_x in
+                        left / SkiaTilePlan::TILE_SIZE..=(right - 1) / SkiaTilePlan::TILE_SIZE
+                    {
+                        if !should_continue() {
+                            return Ok(None);
+                        }
+                        let x = tile_x * SkiaTilePlan::TILE_SIZE;
+                        let y = tile_y * SkiaTilePlan::TILE_SIZE;
+                        let bounds =
+                            SkiaTileBounds::on_grid(x, y, plan.page_width(), plan.page_height());
+                        let tile = tile_provider(bounds)?;
+                        let area = (
+                            left.max(x),
+                            top.max(y),
+                            right.min(x + SkiaTilePlan::TILE_SIZE),
+                            bottom.min(y + SkiaTilePlan::TILE_SIZE),
+                        );
+                        tile.copy_region(area, plan, &mut bytes)?;
                     }
                 }
             }

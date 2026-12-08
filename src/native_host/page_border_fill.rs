@@ -60,84 +60,92 @@ impl NativeDocumentSession {
     }
 }
 
+pub(super) fn prepare_page_border_fill(
+    core: &DocumentCore,
+    section: u32,
+    mut patch: Properties,
+) -> Result<Option<String>, NativeHostError> {
+    let current = read(core, section)?;
+    if patch.is_empty() {
+        return Err(NativeHostError::InvalidArgument(
+            "empty page border change".into(),
+        ));
+    }
+    for (key, value) in &mut patch {
+        let valid = match key.as_str() {
+            "spacingLeft" | "spacingRight" | "spacingTop" | "spacingBottom" => {
+                integer(value, 0, 7087)
+            } // 25 mm
+            "basis" => matches!(value.as_str(), Some("page" | "paper")),
+            "fillArea" => matches!(value.as_str(), Some("paper" | "page" | "border")),
+            "hideBorder" | "hideFill" | "firstPageBorder" | "firstPageFill" => value.is_boolean(),
+            "borderLeft" | "borderRight" | "borderTop" | "borderBottom" => border_edge(value),
+            "fillType" => matches!(value.as_str(), Some("none" | "solid")),
+            "fillColor" | "patternColor" => color(value),
+            "patternType" => integer(value, -1, 5),
+            _ => false,
+        };
+        if !valid {
+            return Err(NativeHostError::InvalidArgument(format!(
+                "invalid page border property {key}"
+            )));
+        }
+        // The core consumes a complete individual edge. Fill in absent edge members
+        // from the actual section, including uncommon imported stroke types.
+        if let Some(parts) = value.as_object_mut() {
+            if let Some(old) = current.get(key).and_then(Value::as_object) {
+                for (member, previous) in old {
+                    parts
+                        .entry(member.clone())
+                        .or_insert_with(|| previous.clone());
+                }
+            }
+        }
+    }
+    let changes_solid = ["fillColor", "patternColor", "patternType"]
+        .iter()
+        .any(|key| patch.contains_key(*key));
+    if changes_solid
+        && patch
+            .get("fillType")
+            .or_else(|| current.get("fillType"))
+            .and_then(Value::as_str)
+            != Some("solid")
+    {
+        return Err(NativeHostError::InvalidArgument(
+            "hatch and color require a solid fill".into(),
+        ));
+    }
+    if patch
+        .iter()
+        .all(|(key, value)| current.get(key) == Some(value))
+    {
+        return Ok(None);
+    }
+    if changes_solid {
+        patch.insert("fillType".into(), Value::from("solid"));
+    }
+    // Using the existing definition as the base preserves shared style resources,
+    // bitmap/gradient fills, diagonal lines and attributes outside this editor.
+    for key in ["borderFillId", "hideFill", "hideBorder"] {
+        if let Some(value) = current.get(key) {
+            patch.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+    Ok(Some(Value::Object(patch).to_string()))
+}
+
 impl NativeEditor {
     pub(super) fn set_page_border_fill(
         &mut self,
         revision: u64,
         section: u32,
-        mut patch: Properties,
+        patch: Properties,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        let current = read(&self.session().core, section)?;
-        if patch.is_empty() {
-            return Err(NativeHostError::InvalidArgument(
-                "empty page border change".into(),
-            ));
-        }
-        for (key, value) in &mut patch {
-            let valid = match key.as_str() {
-                "spacingLeft" | "spacingRight" | "spacingTop" | "spacingBottom" => {
-                    integer(value, 0, 7087)
-                } // 25 mm
-                "basis" => matches!(value.as_str(), Some("page" | "paper")),
-                "fillArea" => matches!(value.as_str(), Some("paper" | "page" | "border")),
-                "hideBorder" | "hideFill" | "firstPageBorder" | "firstPageFill" => {
-                    value.is_boolean()
-                }
-                "borderLeft" | "borderRight" | "borderTop" | "borderBottom" => border_edge(value),
-                "fillType" => matches!(value.as_str(), Some("none" | "solid")),
-                "fillColor" | "patternColor" => color(value),
-                "patternType" => integer(value, -1, 5),
-                _ => false,
-            };
-            if !valid {
-                return Err(NativeHostError::InvalidArgument(format!(
-                    "invalid page border property {key}"
-                )));
-            }
-            // The core consumes a complete individual edge. Fill in absent edge members
-            // from the actual section, including uncommon imported stroke types.
-            if let Some(parts) = value.as_object_mut() {
-                if let Some(old) = current.get(key).and_then(Value::as_object) {
-                    for (member, previous) in old {
-                        parts
-                            .entry(member.clone())
-                            .or_insert_with(|| previous.clone());
-                    }
-                }
-            }
-        }
-        let changes_solid = ["fillColor", "patternColor", "patternType"]
-            .iter()
-            .any(|key| patch.contains_key(*key));
-        if changes_solid
-            && patch
-                .get("fillType")
-                .or_else(|| current.get("fillType"))
-                .and_then(Value::as_str)
-                != Some("solid")
-        {
-            return Err(NativeHostError::InvalidArgument(
-                "hatch and color require a solid fill".into(),
-            ));
-        }
-        if patch
-            .iter()
-            .all(|(key, value)| current.get(key) == Some(value))
-        {
+        let Some(json) = prepare_page_border_fill(&self.session().core, section, patch)? else {
             return Ok(self.outcome(false, false));
-        }
-        if changes_solid {
-            patch.insert("fillType".into(), Value::from("solid"));
-        }
-        // Using the existing definition as the base preserves shared style resources,
-        // bitmap/gradient fills, diagonal lines and attributes outside this editor.
-        for key in ["borderFillId", "hideFill", "hideBorder"] {
-            if let Some(value) = current.get(key) {
-                patch.entry(key).or_insert_with(|| value.clone());
-            }
-        }
+        };
         let selection = self.selection().clone();
-        let json = Value::Object(patch).to_string();
         self.edit_explicit_ranges_transaction(revision, |core| {
             core.set_page_border_fill_native(section as usize, &json)?;
             Ok(selection)

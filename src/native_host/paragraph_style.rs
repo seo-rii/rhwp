@@ -1,8 +1,8 @@
-//! Named paragraph styles for an editable body or top-level table-cell paragraph.
+//! Named styles use the full editing path to a body or table-cell paragraph.
 
 use serde::Serialize;
 
-use crate::document_core::native_interaction::NativeTextSelection;
+use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelection};
 use crate::model::{document::DocInfo, paragraph::Paragraph, style::Style};
 
 use super::{editor::NativeEditOutcome, editor::NativeEditor, NativeHostError};
@@ -21,6 +21,15 @@ pub struct NativeParagraphStyles {
 }
 
 impl NativeParagraphStyles {
+    pub(super) fn for_paragraph(doc_info: &DocInfo, paragraph: &Paragraph) -> Self {
+        let current_style_id = doc_info
+            .styles
+            .get(paragraph.style_id as usize)
+            .filter(|style| is_applicable_style(doc_info, style))
+            .map(|_| paragraph.style_id);
+        Self::from_document(doc_info, current_style_id)
+    }
+
     pub(super) fn from_document(doc_info: &DocInfo, current_style_id: Option<u8>) -> Self {
         let styles = (0..=u8::MAX)
             .map_while(|id| doc_info.styles.get(id as usize).map(|style| (id, style)))
@@ -64,15 +73,7 @@ impl NativeEditor {
         }
         let paragraph = self.paragraph_style_paragraph()?;
         let doc_info = &self.session().document().document().doc_info;
-        let current_style_id = doc_info
-            .styles
-            .get(paragraph.style_id as usize)
-            .filter(|style| is_applicable_style(doc_info, style))
-            .map(|_| paragraph.style_id);
-        Ok(NativeParagraphStyles::from_document(
-            doc_info,
-            current_style_id,
-        ))
+        Ok(NativeParagraphStyles::for_paragraph(doc_info, paragraph))
     }
 
     pub(super) fn apply_paragraph_style(
@@ -101,26 +102,25 @@ impl NativeEditor {
             let focus = &selection.focus;
             let section = focus.section as usize;
             let paragraph = focus.paragraph as usize;
-            if let Some(cell) = focus.cell_path.first() {
-                core.apply_cell_style_native(
+            if focus.cell_path.is_empty() {
+                core.apply_style_native(section, paragraph, style_id)?;
+            } else {
+                core.apply_cell_style_by_path_native(
                     section,
                     paragraph,
-                    cell.control as usize,
-                    cell.cell as usize,
-                    cell.paragraph as usize,
+                    &legacy_cell_path(&focus.cell_path),
                     style_id,
                 )?;
-            } else {
-                core.apply_style_native(section, paragraph, style_id)?;
             }
             Ok(selection)
         })
     }
 
     fn paragraph_style_paragraph(&self) -> Result<&Paragraph, NativeHostError> {
-        if self.selection().focus.cell_path.len() > 1 {
+        let focus = &self.selection().focus;
+        if focus.cell_path.len() > 1 && self.session().document().native_is_shape_text(focus) {
             return Err(NativeHostError::Unsupported(
-                "paragraph styles require body text or a top-level table cell".into(),
+                "paragraph styles on nested text box paragraphs are not supported".into(),
             ));
         }
         self.formatting_paragraph()
@@ -131,4 +131,36 @@ pub(super) fn is_applicable_style(doc_info: &DocInfo, style: &Style) -> bool {
     style.style_type == 0
         && (style.para_shape_id as usize) < doc_info.para_shapes.len()
         && (style.char_shape_id as usize) < doc_info.char_shapes.len()
+}
+
+/// Resolve the names exposed by the document. A localized name and an English alias
+/// can also collide across two different styles.
+pub(super) fn named_paragraph_style<'a>(
+    doc_info: &'a DocInfo,
+    name: &str,
+) -> Result<(u8, &'a Style), NativeHostError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(NativeHostError::InvalidArgument(
+            "invalid paragraph style name".into(),
+        ));
+    }
+    let mut matches = doc_info
+        .styles
+        .iter()
+        .take(256)
+        .enumerate()
+        .filter(|(_, item)| {
+            is_applicable_style(doc_info, item)
+                && (item.local_name == name || item.english_name.eq_ignore_ascii_case(name))
+        });
+    let (index, style) = matches.next().ok_or_else(|| {
+        NativeHostError::InvalidArgument("unknown or unavailable paragraph style".into())
+    })?;
+    if matches.next().is_some() {
+        return Err(NativeHostError::InvalidArgument(
+            "ambiguous paragraph style name".into(),
+        ));
+    }
+    Ok((index as u8, style))
 }

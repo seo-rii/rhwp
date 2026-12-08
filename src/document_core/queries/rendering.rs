@@ -1450,6 +1450,18 @@ impl DocumentCore {
         Ok(tree)
     }
 
+    /// Size and section of a screen page, already resolved by pagination.
+    pub(crate) fn screen_page_metrics(&self, page_num: u32) -> Result<(f64, f64, usize), HwpError> {
+        self.require_portable_metrics()?;
+        let (page, _, _) = self.find_page(page_num)?;
+        self.require_body_page_field_layout()?;
+        Ok((
+            page.layout.page_width,
+            page.layout.page_height,
+            page.section_index,
+        ))
+    }
+
     /// 페이지 레이어 트리를 생성하여 반환한다 (native bridge / backend replay용).
     pub fn build_page_layer_tree(&self, page_num: u32) -> Result<PageLayerTree, HwpError> {
         self.build_page_layer_tree_with_profile(page_num, RenderProfile::Screen)
@@ -3320,9 +3332,28 @@ impl DocumentCore {
 
     /// 페이지 정보 (네이티브 에러 타입)
     pub fn get_page_info_native(&self, page_num: u32) -> Result<String, HwpError> {
+        let (page, _, _) = self.find_page(page_num)?;
+        let mut json = String::new();
+        self.write_page_info_json(page, &mut json);
+        Ok(json)
+    }
+
+    /// 모든 쪽을 구역 순서대로 방문한다. 매 쪽의 구역을 다시 탐색하지 않는다.
+    pub fn get_all_page_info_native(&self) -> String {
+        let mut json = String::from("[");
+        for page in self.pagination.iter().flat_map(|section| &section.pages) {
+            if json.len() > 1 {
+                json.push(',');
+            }
+            self.write_page_info_json(page, &mut json);
+        }
+        json.push(']');
+        json
+    }
+
+    fn write_page_info_json(&self, page_content: &PageContent, json: &mut String) {
         use crate::renderer::hwpunit_to_px;
         use crate::renderer::layout::page_border_rect;
-        let (page_content, _, _) = self.find_page(page_num)?;
         // 표시 크기도 실제 Print paint와 같은 종이 producer를 소비한다.
         // 별도 레이어 트리·그림·글꼴을 만들지 않고 원본 편집 정보는 유지한다.
         let (print_width, print_height) = crate::paint::paper_viewport::PagePaintContext::new(
@@ -3377,7 +3408,8 @@ impl DocumentCore {
             .map(|ca| format!("{{\"x\":{:.1},\"width\":{:.1}}}", ca.x, ca.width))
             .collect::<Vec<_>>()
             .join(",");
-        Ok(format!(
+        write!(
+            json,
             "{{\"pageIndex\":{},\"pageNumber\":{},\"width\":{:.1},\"height\":{:.1},\"sectionIndex\":{},\
             \"printSize\":{{\"width\":{print_width},\"height\":{print_height}}},\
             \"marginLeft\":{:.1},\"marginRight\":{:.1},\"marginTop\":{:.1},\"marginBottom\":{:.1},\
@@ -3418,7 +3450,8 @@ impl DocumentCore {
             page_border_top,
             page_border_bottom,
             cols_json,
-        ))
+        )
+        .expect("writing page info to a String");
     }
 
     /// 구역 정의(SectionDef)를 JSON으로 반환 (네이티브 에러 타입)
@@ -3873,7 +3906,12 @@ impl DocumentCore {
         }
 
         section.raw_stream = None;
-        let page_count = self.recompose_and_paginate();
+        let page_count = if self.batch_mode {
+            self.recompose_section(section_idx);
+            self.page_count()
+        } else {
+            self.recompose_and_paginate()
+        };
         Ok(format!("{{\"ok\":true,\"pageCount\":{}}}", page_count))
     }
 
@@ -4016,9 +4054,13 @@ impl DocumentCore {
         }
 
         // 재조판 + 재페이지네이션
-        self.recompose_all_with_horizontal_shaping();
-        self.mark_all_sections_dirty();
-        self.paginate();
+        if self.batch_mode {
+            self.recompose_section(section_idx);
+        } else {
+            self.recompose_all_with_horizontal_shaping();
+            self.mark_all_sections_dirty();
+            self.paginate();
+        }
         // 각주 영역 폭도 본문 폭을 따르므로 이미 있는 각주를 새 폭으로 다시 나눈다.
         if wrap_changed {
             self.reflow_body_footnotes(section_idx);
@@ -5083,6 +5125,7 @@ impl DocumentCore {
 
     /// 모든 구역을 dirty로 표시한다.
     pub(crate) fn mark_all_sections_dirty(&mut self) {
+        self.reflow_cache.clear();
         for d in &mut self.dirty_sections {
             *d = true;
         }
@@ -5120,6 +5163,7 @@ impl DocumentCore {
         self.mark_all_sections_dirty();
         self.measured_tables.clear();
         self.measured_sections.clear();
+        self.reflow_cache.clear();
         self.dirty_paragraphs.clear();
         self.para_column_map.clear();
         self.invalidate_page_tree_cache();
@@ -5403,6 +5447,11 @@ impl DocumentCore {
                 });
         }
         self.pagination[section_index] = result;
+        // Resumable table jobs publish a different result without taking the
+        // section-loop checkpoints. Never pair that result with an older trace.
+        if let Some(cache) = self.reflow_cache.get_mut(section_index) {
+            *cache = Default::default();
+        }
         if self.measured_tables.len() <= section_index {
             self.measured_tables
                 .resize_with(section_index + 1, Vec::new);
@@ -5604,6 +5653,7 @@ impl DocumentCore {
 
         if self.document.sections.is_empty() {
             self.pagination.clear();
+            self.reflow_cache.clear();
             self.measured_tables.clear();
             self.measured_sections.clear();
             let default_section = Section::default();
@@ -5656,6 +5706,10 @@ impl DocumentCore {
             )?;
         }
         self.pagination.truncate(sec_count);
+        while self.reflow_cache.len() < sec_count {
+            storage.push(&mut self.reflow_cache, Default::default())?;
+        }
+        self.reflow_cache.truncate(sec_count);
         while self.para_column_map.len() < sec_count {
             storage.push(&mut self.para_column_map, Vec::new())?;
         }
@@ -5846,6 +5900,7 @@ impl DocumentCore {
             let use_paginator = std::env::var("RHWP_USE_PAGINATOR")
                 .map(|v| v == "1")
                 .unwrap_or(false);
+            let mut next_reflow_cache = crate::renderer::typeset::reflow::Cache::default();
             let mut result = if use_paginator {
                 let profile = self.document.layout_profile();
                 paginator.paginate_with_measured_profile_with_storage(
@@ -5935,7 +5990,66 @@ impl DocumentCore {
                     std::sync::Arc::clone(&self.render_normalization.overlay),
                 )
                 .with_section_column_spacing_hu(i32::from(section.section_def.column_spacing));
-                typesetter.typeset_section_with_variant_with_storage(
+                // A structural paragraph-index shift, normalized cross-paragraph
+                // projection, non-text control edit, or global style invalidation
+                // retains full typesetting. Dirty text with stable paragraph IDs
+                // may stop only at an exact physical-page continuation checkpoint.
+                let parameters = serde_json::to_vec(&(
+                    &section.section_def.page_def,
+                    &column_def,
+                    &section.section_def.footnote_shape,
+                    &section.section_def.endnote_shape,
+                    section.section_def.hide_empty_line,
+                    section.section_def.default_tab_spacing,
+                    section.section_def.column_spacing,
+                ))
+                .ok();
+                let old_cache = &self.reflow_cache[idx];
+                let dirty = self.dirty_paragraphs[idx].as_deref();
+                let last_dirty = dirty.and_then(|bits| bits.iter().rposition(|dirty| *dirty));
+                let stable_text_edit =
+                    dirty.is_some_and(|bits| {
+                        bits.len() == para_src.len()
+                            && bits.iter().enumerate().filter(|(_, dirty)| **dirty).all(
+                                |(pi, _)| {
+                                    let para = &para_src[pi];
+                                    old_cache.paragraph_styles.get(pi)
+                                        == Some(&(para.para_shape_id, para.style_id))
+                                        && para.controls.iter().all(|control| {
+                                            matches!(
+                                                control,
+                                                crate::model::control::Control::SectionDef(_)
+                                                    | crate::model::control::Control::ColumnDef(_)
+                                            )
+                                        })
+                                },
+                            )
+                    });
+                let previous = last_dirty
+                    .filter(|_| {
+                        norm.is_none()
+                            && stable_text_edit
+                            && !profile.hwp3_layout()
+                            && !profile.hwp3_native_layout()
+                            && self.para_offset.get(idx).copied().unwrap_or(0) == 0
+                            && old_cache.paragraphs == para_src.len()
+                            && old_cache.epoch == self.render_normalization.document_epoch
+                            && parameters
+                                .as_ref()
+                                .is_some_and(|p| *p == old_cache.section_parameters)
+                            && force_breaks.get(idx).is_none_or(|breaks| breaks.is_empty())
+                            && std::env::var("RHWP_REFLOW_CONVERGENCE")
+                                .map_or(true, |value| value != "0")
+                    })
+                    .map(|last| (old_cache, &self.pagination[idx], last));
+                #[cfg(not(target_arch = "wasm32"))]
+                if issue2424_profile_enabled {
+                    eprintln!("RHWP_REFLOW_GATE sec={} previous={} normalized={} stable={} dirty={:?} old_paras={} new_paras={} epoch={} parameters={} checkpoints={}",
+                        idx, previous.is_some(), norm.is_some(), stable_text_edit, last_dirty,
+                        old_cache.paragraphs, para_src.len(), old_cache.epoch == self.render_normalization.document_epoch,
+                        parameters.as_ref().is_some_and(|p| *p == old_cache.section_parameters), old_cache.boundary_count());
+                }
+                let result = typesetter.typeset_section_with_reflow_with_storage(
                     para_src,
                     composed,
                     &self.styles,
@@ -5951,9 +6065,40 @@ impl DocumentCore {
                     Some(&section.section_def.endnote_shape),
                     force_breaks.get(idx).unwrap_or(&empty_breaks),
                     endnote_deferral,
+                    (norm.is_none() && !profile.hwp3_layout() && !profile.hwp3_native_layout())
+                        .then_some(crate::renderer::typeset::reflow::Run {
+                            previous,
+                            output: &mut next_reflow_cache,
+                        }),
                     storage,
-                )?
+                )?;
+                if let Some(parameters) = parameters {
+                    next_reflow_cache.section_parameters = parameters;
+                }
+                next_reflow_cache.paragraph_styles =
+                    storage.collect(para_src.iter().map(|p| (p.para_shape_id, p.style_id)))?;
+                next_reflow_cache.epoch = self.render_normalization.document_epoch;
+                result
             };
+            self.reflow_cache[idx] = next_reflow_cache;
+            // The per-section fit trace is bounded; also cap the document-wide
+            // derived cache when a document contains many short sections.
+            let mut reflow_bytes: usize = self
+                .reflow_cache
+                .iter()
+                .map(|cache| cache.retained_bytes())
+                .sum();
+            if reflow_bytes > 4 * 1024 * 1024 {
+                for (section, cache) in self.reflow_cache.iter_mut().enumerate() {
+                    if section != idx && reflow_bytes > 4 * 1024 * 1024 {
+                        reflow_bytes = reflow_bytes.saturating_sub(cache.retained_bytes());
+                        *cache = Default::default();
+                    }
+                }
+                if reflow_bytes > 4 * 1024 * 1024 {
+                    self.reflow_cache[idx] = Default::default();
+                }
+            }
             if let Some(started) = issue2424_typeset_started {
                 issue2424_typeset_elapsed += started.elapsed();
             }
@@ -5983,59 +6128,9 @@ impl DocumentCore {
             }
             self.measured_sections[idx] = measured;
 
-            // ── 수렴 감지: 이전 페이지네이션과 비교하여 변경 흡수 지점 탐색 ──
-            // 판단 후 검증: 수렴으로 복사한 결과를 full pagination과 비교하여 정합성 확인
-            let offset = self.para_offset.get(idx).copied().unwrap_or(0);
-            if offset != 0 {
-                let old_result = &self.pagination[idx];
-                if let Some(converge_page) = result.find_convergence(old_result, offset) {
-                    let new_page_count = result.pages.len();
-                    let old_page_count = old_result.pages.len();
-                    if converge_page > 0
-                        && converge_page < new_page_count
-                        && converge_page < old_page_count
-                    {
-                        // 검증: full pagination에서 수렴 이후 페이지가 old+offset와 일치하는지 확인
-                        let mut verified = true;
-                        let check_end = result.pages.len().min(old_page_count);
-                        for pi in converge_page..check_end {
-                            let new_page = &result.pages[pi];
-                            let old_page = &old_result.pages[pi];
-                            let new_items: Vec<usize> = storage.collect(
-                                new_page
-                                    .column_contents
-                                    .iter()
-                                    .flat_map(|cc| cc.items.iter().map(|it| it.para_index())),
-                            )?;
-                            let old_items: Vec<usize> = storage.collect(
-                                old_page.column_contents.iter().flat_map(|cc| {
-                                    cc.items
-                                        .iter()
-                                        .map(|it| (it.para_index() as i64 + offset as i64) as usize)
-                                }),
-                            )?;
-                            if new_items != old_items {
-                                eprintln!("CONVERGENCE_VERIFY_FAIL: sec{} page {} new={:?} old+offset={:?}",
-                                    idx, pi + 1, new_items, old_items);
-                                verified = false;
-                                break;
-                            }
-                        }
-                        if result.pages.len() != old_page_count {
-                            verified = false;
-                        }
-
-                        if verified {
-                            eprintln!(
-                                "CONVERGENCE: sec{} page {} 수렴 확인 ({}페이지 재사용 가능)",
-                                idx,
-                                converge_page + 1,
-                                old_page_count - converge_page
-                            );
-                        }
-                    }
-                }
-            }
+            // Exact convergence is consumed inside TypesetEngine, before its
+            // source loop reaches the tail. Full-pass paragraph-ID similarity is
+            // not a sufficient continuation state and is not used for reuse.
 
             // [#5802] 이 구역 정의가 반영되기 **전**의 carry 스냅샷 — 아래 재선택
             // 블록의 슬롯(종류×홀짝) 단위 상속 폴백이 쓴다. 현재 구역 정의까지 섞인
@@ -8586,15 +8681,20 @@ impl DocumentCore {
         self.build_page_tree_with_header_footer_override(page_num, None, true)
     }
 
+    fn require_body_page_field_layout(&self) -> Result<(), HwpError> {
+        if let Some(error) = &self.body_page_field_error {
+            return Err(HwpError::RenderError(error.clone()));
+        }
+        Ok(())
+    }
+
     fn build_page_tree_with_header_footer_override(
         &self,
         page_num: u32,
         header_footer_override: Option<(usize, bool, u8)>,
         show_editor_visuals: bool,
     ) -> Result<PageRenderTree, HwpError> {
-        if let Some(error) = &self.body_page_field_error {
-            return Err(HwpError::RenderError(error.clone()));
-        }
+        self.require_body_page_field_layout()?;
         use crate::model::style::HeadType;
         use crate::renderer::layout::resolve_numbering_id;
         use crate::renderer::pagination::PageItem;

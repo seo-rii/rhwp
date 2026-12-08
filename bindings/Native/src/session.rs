@@ -11,6 +11,7 @@ use rhwp_core::document_core::native_interaction::{
     NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
 };
 use rhwp_core::native_host::accessibility::NativeAccessibilityRequest;
+use rhwp_core::native_host::clipboard::MAX_FRAGMENT_BYTES;
 use rhwp_core::native_host::commands::{
     MAX_CREATE_TABLE_CELLS, MAX_CREATE_TABLE_COLUMNS, MAX_CREATE_TABLE_ROWS,
     MAX_EQUATION_FONT_SIZE, MAX_EQUATION_SCRIPT_BYTES, MAX_SHAPE_SIZE, MIN_EQUATION_FONT_SIZE,
@@ -19,7 +20,8 @@ use rhwp_core::native_host::commands::{
 use rhwp_core::native_host::editor::ime_edit::{NativeImeEdit, NativeImeEditContext};
 use rhwp_core::native_host::editor::{NativeCompositionFocusLoss, NativeEditOutcome, NativeEditor};
 use rhwp_core::native_host::picture_object::{
-    NativePictureObjectAddress, NativePictureOriginal, MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
+    NativePictureInsertOptions, NativePictureObjectAddress, NativePictureOriginal,
+    MAX_PICTURE_BYTES, MAX_PICTURE_SIZE,
 };
 use rhwp_core::native_host::presentation::{NativePresentationId, NativePresentationStamp};
 use rhwp_core::native_host::runtime::{
@@ -212,6 +214,10 @@ enum Request {
         section: u32,
         start: u32,
     },
+    AgentInspect {
+        expected_revision: u64,
+        query: rhwp_core::native_host::agent_document::NativeAgentQuery,
+    },
     ParagraphStyles {
         expected_revision: u64,
         selection: NativeTextSelection,
@@ -234,6 +240,13 @@ enum Request {
         address: NativePictureObjectAddress,
         max_output_bytes: Option<usize>,
     },
+    TableResizeEdge {
+        expected_revision: u64,
+        font_generation: u64,
+        page: u32,
+        point: NativeTableCellPoint,
+        tolerance: f64,
+    },
     TableObject {
         expected_revision: u64,
         position: NativeTextPosition,
@@ -244,12 +257,16 @@ enum Request {
         selection: NativeTextSelection,
         #[serde(default)]
         cell_block: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     TableCellAppearance {
         expected_revision: u64,
         selection: NativeTextSelection,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     TableCellSelection {
         expected_revision: u64,
@@ -264,6 +281,8 @@ enum Request {
         extend: bool,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
     },
     SystemFontFamilies {
         expected_revision: u64,
@@ -292,6 +311,11 @@ enum Request {
     },
     PasteText {
         text: String,
+        expected_revision: u64,
+    },
+    PasteTextRange {
+        text: String,
+        selection: NativeTextSelection,
         expected_revision: u64,
     },
     PasteHtml {
@@ -425,7 +449,7 @@ enum HostRequest {
     },
     WorkerSubmit {
         worker: u64,
-        command: NativeRuntimeCommand,
+        command: Box<NativeRuntimeCommand>,
     },
     WorkerOpen {
         worker: u64,
@@ -436,13 +460,37 @@ enum HostRequest {
         worker: u64,
         replace: Option<NativeRuntimeTarget>,
     },
+    WorkerOpenSnapshot {
+        worker: u64,
+        snapshot: u64,
+        replace: Option<NativeRuntimeTarget>,
+    },
+    WorkerCommitSnapshot {
+        worker: u64,
+        target: NativeRuntimeTarget,
+        snapshot: u64,
+        selection: NativeTextSelection,
+    },
+    ReleaseDocumentSnapshot {
+        snapshot: u64,
+    },
+    WorkerPasteFragment {
+        worker: u64,
+        target: NativeRuntimeTarget,
+    },
     WorkerInsertPicture {
         worker: u64,
         target: NativeRuntimeTarget,
     },
+    WorkerInsertPictureAt {
+        worker: u64,
+        target: NativeRuntimeTarget,
+        options: NativePictureInsertOptions,
+    },
     WorkerPoll {
         worker: u64,
         wait_ms: Option<u64>,
+        progress_request_id: Option<NativeRequestId>,
     },
     WorkerCancel {
         worker: u64,
@@ -526,7 +574,10 @@ pub unsafe extern "C" fn rhwp_native_host_request(
             HostRequest::WorkerOpen { .. } | HostRequest::WorkerOpenRecovery { .. } => {
                 MAX_DOCUMENT_BYTES
             }
-            HostRequest::WorkerInsertPicture { .. } => MAX_PICTURE_BYTES,
+            HostRequest::WorkerPasteFragment { .. } => MAX_FRAGMENT_BYTES,
+            HostRequest::WorkerInsertPicture { .. } | HostRequest::WorkerInsertPictureAt { .. } => {
+                MAX_PICTURE_BYTES
+            }
             _ if data_len != 0 => {
                 return Err(NativeHostError::InvalidArgument(
                     "this request does not accept binary data".into(),
@@ -547,7 +598,7 @@ pub unsafe extern "C" fn rhwp_native_host_request(
             HostRequest::WorkerSubmit { worker, command } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
-                Ok(worker_submit_result(runtime.try_submit(command)))
+                Ok(worker_submit_result(runtime.try_submit(*command)))
             }),
             HostRequest::WorkerOpen { worker,replace,password } => HOST.with(|host| {
                 let mut host=host.borrow_mut();
@@ -559,6 +610,27 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
                 Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::OpenRecovery {replace,bytes:data.to_vec()})))
             }),
+            HostRequest::WorkerOpenSnapshot { worker, snapshot, replace } => HOST.with(|host| {
+                let snapshot = crate::document_snapshot::get(snapshot)?;
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::OpenDocumentSnapshot { replace, snapshot })))
+            }),
+            HostRequest::WorkerCommitSnapshot { worker, target, snapshot, selection } => HOST.with(|host| {
+                let snapshot = crate::document_snapshot::get(snapshot)?;
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::CommitDocumentSnapshot { target, snapshot, selection })))
+            }),
+            HostRequest::ReleaseDocumentSnapshot { snapshot } => {
+                crate::document_snapshot::release(snapshot)?;
+                Ok(json!({"ok":true}))
+            },
+            HostRequest::WorkerPasteFragment { worker, target } => HOST.with(|host| {
+                let mut host = host.borrow_mut();
+                let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::PasteFragment { target, bytes: data.to_vec() })))
+            }),
             HostRequest::WorkerInsertPicture { worker, target } => HOST.with(|host| {
                 let mut host = host.borrow_mut();
                 let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
@@ -567,22 +639,42 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                     bytes: data.to_vec(),
                 })))
             }),
-            HostRequest::WorkerPoll { worker, wait_ms } => HOST.with(|host| {
+            HostRequest::WorkerInsertPictureAt {worker,target,options} => HOST.with(|host| {
                 let mut host=host.borrow_mut();
                 let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::InsertPictureAt {
+                    target,bytes:data.to_vec(),options,
+                })))
+            }),
+            HostRequest::WorkerPoll { worker, wait_ms, progress_request_id } => HOST.with(|host| {
+                let mut host=host.borrow_mut();
+                let runtime=host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                // A successful poll removes the request. Hold its bounded observer across that call.
+                let observer = progress_request_id.and_then(|id| runtime.pdf_progress(id));
                 let wait = Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WORKER_POLL_WAIT_MS));
-                match runtime.recv_timeout(wait) {
-                    Ok(None) => Ok(json!({"ok":true,"completion":null})),
+                let mut failed = false;
+                let completion = match runtime.recv_timeout(wait) {
+                    Ok(None) => Value::Null,
                     Ok(Some(completion)) => {
                         let mut output=match completion.result {
                             Ok(output) => worker_output(&mut host,worker,output),
                             Err(error) => json!({"ok":false,"code":error.code,"error":error.message}),
                         };
+                        // Retaining the finished PDF buffer can also fail at the host boundary.
+                        failed = Some(completion.request_id) == progress_request_id
+                            && output.get("kind").and_then(Value::as_str) != Some("exportedPdf");
                         output["requestId"]=json!(completion.request_id);
-                        Ok(json!({"ok":true,"completion":output}))
+                        output
                     }
-                    Err(error) => Ok(json!({"ok":false,"code":error.code(),"error":error.to_string()})),
+                    Err(error) => return Ok(json!({"ok":false,"code":error.code(),"error":error.to_string()})),
+                };
+                let mut envelope = json!({"ok":true,"completion":completion});
+                if let Some(id) = progress_request_id {
+                    envelope["progress"] = observer.filter(|_| !failed).and_then(|o| o.pages())
+                        .map(|(completed, total)| json!({"requestId":id,"completedPages":completed,"totalPages":total}))
+                        .unwrap_or(Value::Null);
                 }
+                Ok(envelope)
             }),
             HostRequest::WorkerCancel { worker,request_id } => HOST.with(|host| {
                 let host=host.borrow();
@@ -703,6 +795,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 json!({"ok":true,"kind":"selectionFormatting","target":target,
                     "fontGeneration":font_generation,"selection":selection,"formatting":formatting})
             }
+            NativeRuntimeOutput::AgentInspection { target, report } => {
+                json!({"ok":true,"kind":"agentInspection","target":target,"data":serde_json::from_str::<Value>(&report).map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?})
+            }
             NativeRuntimeOutput::DocumentHistory { target, history } => {
                 json!({"ok":true,"kind":"documentHistory","target":target,
                 "sectionCount":history.section_count,"paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs})
@@ -729,6 +824,14 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 header_footer,
             } => {
                 json!({"ok":true,"kind":"headerFooter","target":target,"headerFooter":header_footer})
+            }
+            NativeRuntimeOutput::TableResizeEdge {
+                target,
+                font_generation,
+                page,
+                edge,
+            } => {
+                json!({"ok":true,"kind":"tableResizeEdge","target":target,"fontGeneration":font_generation,"page":page,"edge":edge})
             }
             NativeRuntimeOutput::TableObject {
                 target,
@@ -776,6 +879,15 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             }
             NativeRuntimeOutput::ImeEditContext(context) => {
                 json!({"ok":true,"kind":"imeEditContext","context":context})
+            }
+            NativeRuntimeOutput::ClipboardFragment {
+                target,
+                payload,
+                bytes,
+            } => {
+                let byte_length = bytes.len();
+                let buffer = retain_buffer(host, bytes.into_vec())?;
+                json!({"ok":true,"kind":"clipboardFragment","target":target,"payload":payload,"buffer":buffer,"byteLength":byte_length})
             }
             NativeRuntimeOutput::Clipboard { payload, outcome } => {
                 json!({"ok":true,"kind":"clipboard","payload":payload,"outcome":outcome})
@@ -881,6 +993,29 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 value["kind"] = json!("frame");
                 value["documentId"] = json!(document_id);
                 value
+            }
+            NativeRuntimeOutput::DocumentSnapshot {
+                target,
+                font_generation,
+                snapshot,
+            } => {
+                let byte_length = snapshot.retained_bytes();
+                let handle = crate::document_snapshot::retain(snapshot)?;
+                json!({"ok":true,"kind":"documentSnapshot","target":target,"fontGeneration":font_generation,
+                    "snapshot":handle,"logicalBytes":byte_length})
+            }
+            NativeRuntimeOutput::RecoverySnapshot {
+                target,
+                format,
+                bytes,
+                content_loss,
+            } => {
+                let byte_length = bytes.len();
+                let report: Value =
+                    serde_json::from_str(&content_loss.to_json()).expect("valid content-loss JSON");
+                let buffer = retain_buffer(host, bytes.into_vec())?;
+                json!({"ok":true,"kind":"recoverySnapshot","target":target,"format":format,
+                    "buffer":buffer,"byteLength":byte_length,"report":report})
             }
             NativeRuntimeOutput::PreparedSave {
                 document_id,
@@ -1041,7 +1176,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxCreateTableRows":MAX_CREATE_TABLE_ROWS,
         "maxCreateTableColumns":MAX_CREATE_TABLE_COLUMNS,
         "maxCreateTableCells":MAX_CREATE_TABLE_CELLS,
-        "renderTiledRegion":cfg!(feature="native-skia"),"rasterCacheControls":cfg!(feature="native-skia"),
+        "renderTiledRegion":cfg!(feature="native-skia"),"workerTileSampling":cfg!(feature="native-skia"),"rasterCacheControls":cfg!(feature="native-skia"),
         "cooperativeTiledCancellation":cfg!(feature="native-skia"),"presentation":crate::presentation::capabilities(),"gpuGl":crate::gpu_gl::capabilities(),
         "recoveryOpen":true,
         "tableCellTextClipboard":true,
@@ -1057,25 +1192,48 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfPages":rhwp_core::native_host::runtime::MAX_LIVE_PDF_PAGES,
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
+        capabilities["exportRecoverySnapshot"] = true.into();
+        capabilities["richClipboardFragments"] = true.into();
+        capabilities["maxClipboardFragmentBytes"] = MAX_FRAGMENT_BYTES.into();
+        capabilities["documentSnapshots"] = true.into();
+        capabilities["maxDocumentSnapshots"] = 4.into();
+        capabilities["maxDocumentSnapshotBytes"] = 134_217_728.into();
+        capabilities["insertBodyParagraphs"] = true.into();
+        capabilities["agentPageAuthoring"] = true.into();
+        capabilities["insertCellParagraphs"] = true.into();
+        capabilities["nestedCellParagraphStyles"] = true.into();
+        capabilities["agentParagraphStyles"] = true.into();
+        capabilities["pasteTextRange"] = true.into();
+        capabilities["pasteCellParagraphRange"] = true.into();
+        capabilities["deleteBodyParagraph"] = true.into();
         capabilities["tableCellParagraphSelection"] = true.into();
         capabilities["tableObjectProperties"] = true.into();
+        capabilities["tableEdgeResize"] = true.into();
+        capabilities["addressedTableEdits"] = true.into();
+        capabilities["insertTableAtCell"] = true.into();
         capabilities["deleteTableAndPictureObjects"] = true.into();
+        capabilities["nestedTableObjectDeletion"] = true.into();
         capabilities["maxDocumentMarkupBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_MARKUP_BYTES.into();
         capabilities["documentDocxExport"] = true.into();
         capabilities["documentPdfExport"] = cfg!(feature = "native-skia").into();
+        capabilities["documentPdfProgress"] = cfg!(feature = "native-skia").into();
         capabilities["maxDocumentPdfBytes"] =
             rhwp_core::native_host::runtime::MAX_DOCUMENT_PDF_BYTES.into();
         capabilities["shapeObjectProperties"] = true.into();
         capabilities["shapeTextEditing"] = true.into();
         capabilities["exportPictureOriginal"] = true.into();
         capabilities["tableCellSelection"] = true.into();
+        capabilities["nonContiguousTableCells"] = true.into();
         capabilities["textShapeFormatting"] = true.into();
+        capabilities["characterReliefFormatting"] = true.into();
         capabilities["documentHistory"] = true.into();
         capabilities["tableCellAppearance"] = true.into();
         capabilities["tableGridEditing"] = true.into();
+        capabilities["nestedTableGridEditing"] = true.into();
         capabilities["tableBorderHitTest"] = true.into();
         capabilities["pageSetup"] = true.into();
+        capabilities["documentPageLayout"] = true.into();
         capabilities["pageBorderFill"] = true.into();
         capabilities["pageLayoutCommands"] = true.into();
         capabilities["headerFooterEdit"] = true.into();
@@ -1087,6 +1245,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["characterFontColorFormatting"] = true.into();
         capabilities["characterFontLanguageSlots"] = true.into();
         capabilities["characterMetricsFormatting"] = true.into();
+        capabilities["multiParagraphCharacterFormatting"] = true.into();
         capabilities["characterTypingFormatting"] = true.into();
         capabilities["characterDecorationFormatting"] = true.into();
         capabilities["characterHighlightFormatting"] = true.into();
@@ -1095,8 +1254,12 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["insertShape"] = true.into();
         capabilities["minShapeSize"] = MIN_SHAPE_SIZE.into();
         capabilities["maxShapeSize"] = MAX_SHAPE_SIZE.into();
+        capabilities["agentDocumentInspection"] = true.into();
+        capabilities["agentTextLeaf"] = true.into();
         capabilities["paragraphStyles"] = true.into();
         capabilities["insertPicture"] = true.into();
+        capabilities["insertPictureAt"] = true.into();
+        capabilities["insertPictureAtCell"] = true.into();
         capabilities["insertPictureInCell"] = true.into();
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();
@@ -1195,6 +1358,11 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"kind":"documentHistory","revision":expected_revision,"sectionCount":history.section_count,
                         "paragraphCount":history.paragraph_count,"paragraphs":history.paragraphs}))
                 },
+                Request::AgentInspect { expected_revision, query } => {
+                    let report = session.agent_inspect(expected_revision,query)?;
+                    Ok(json!({"ok":true,"kind":"agentInspection","revision":expected_revision,
+                        "data":serde_json::from_str::<Value>(&report).map_err(|e|NativeHostError::InvalidArgument(e.to_string()))?}))
+                },
                 Request::ParagraphStyles { expected_revision, selection } => {
                     let styles = record.editor_mut()?.paragraph_styles(expected_revision, &selection)?;
                     Ok(json!({"ok":true,"kind":"paragraphStyles","revision":expected_revision,
@@ -1220,22 +1388,26 @@ pub unsafe extern "C" fn rhwp_session_request(
                     value["revision"] = json!(expected_revision);
                     Ok(value)
                 },
+                Request::TableResizeEdge {expected_revision,font_generation,page,point,tolerance}=>{
+                    let edge=session.table_resize_edge(expected_revision,font_generation,page,point,tolerance)?;
+                    Ok(json!({"ok":true,"kind":"tableResizeEdge","revision":expected_revision,"fontGeneration":font_generation,"page":page,"edge":edge}))
+                },
                 Request::TableObject {expected_revision, position, page}=>{
                     let table=session.table_object(expected_revision,&position,page)?;
                     Ok(json!({"ok":true,"kind":"tableObject","revision":expected_revision,
                         "fontGeneration":session.font_generation(),"page":page,"table":table}))
                 },
-                Request::TextShape { expected_revision, selection, cell_block } => {
-                    let (values, editable) = record.editor_mut()?.text_shape(expected_revision, &selection, cell_block)?;
+                Request::TextShape { expected_revision, selection, cell_block, cells } => {
+                    let (values, editable) = record.editor_mut()?.text_shape_for_cells(expected_revision, &selection, cell_block, &cells)?;
                     Ok(json!({"ok":true,"kind":"textShape","revision":expected_revision,"values":values,"editable":editable}))
                 },
-                Request::TableCellAppearance { expected_revision, selection, all } => {
-                    let appearance = session.table_cell_appearance(expected_revision, &selection, all)?;
+                Request::TableCellAppearance { expected_revision, selection, all, cells } => {
+                    let appearance = session.table_cell_appearance_for_cells(expected_revision, &selection, all, &cells)?;
                     Ok(json!({"ok":true,"kind":"tableCellAppearance","revision":expected_revision,"appearance":appearance}))
                 },
-                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all } => {
+                Request::TableCellSelection { expected_revision, font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all, cells } => {
                     let selection = session.table_cell_selection(expected_revision, NativeTableCellQuery {
-                        font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all,
+                        font_generation, page, anchor, focus, point, outer_border_tolerance, movement, extend, all, cells,
                     })?;
                     Ok(json!({"ok":true,"kind":"tableCellSelection","revision":expected_revision,
                         "fontGeneration":font_generation,"page":page,"selection":selection}))
@@ -1258,6 +1430,7 @@ pub unsafe extern "C" fn rhwp_session_request(
                     Ok(json!({"ok":true,"kind":"clipboard","payload":payload,"outcome":outcome}))
                 },
                 Request::PasteText {text,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_text(expected_revision,&text)?)),
+                Request::PasteTextRange {text,selection,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_text_range(expected_revision,&selection,&text)?)),
                 Request::PasteHtml {html,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_html(expected_revision,&html)?)),
                 Request::PrepareSave { format } => {
                     let prepared = record.prepare_save(format)?;

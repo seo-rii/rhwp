@@ -80,6 +80,7 @@ mod tests {
         let composed: Vec<_> = paragraphs.iter().map(compose_paragraph).collect();
 
         let styles = ResolvedStyleSet {
+            composed_run_widths: None,
             section_tab_width_bits: Default::default(),
             source_hwp3_native: false,
             legacy_body_symbols: false,

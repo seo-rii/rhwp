@@ -2,12 +2,15 @@
 """Verify cell selection and transactional grid edits through the Native ABIs."""
 
 import argparse
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 from xml.dom import minidom
+from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from native_equation_contract import NativeWorker, caret, point
+from native_cell_paragraph_commands_contract import open_insertion_form, save_bytes
 
 
 NESTED_FORM = (
@@ -51,6 +54,24 @@ def merged_fixture(data):
     return output.getvalue()
 
 
+def table_cells(data):
+    """Compare each table independently, including paint, paragraph style and text of its own cells."""
+    with ZipFile(BytesIO(data)) as archive:
+        root = ET.fromstring(archive.read("Contents/section0.xml"))
+    tables = []
+    for table in root.findall(".//{*}tbl"):
+        cells = []
+        for cell in table.findall("./{*}tr/{*}tc"):
+            paragraphs = []
+            for paragraph in cell.findall("./{*}subList/{*}p"):
+                runs = tuple((r.get("charPrIDRef"), tuple(t.text or "" for t in r.findall("{*}t")))
+                             for r in paragraph.findall("{*}run"))
+                paragraphs.append((paragraph.get("paraPrIDRef"), paragraph.get("styleIDRef"), runs))
+            cells.append((cell.get("borderFillIDRef"), tuple(paragraphs)))
+        tables.append((table.get("rowCnt"), table.get("colCnt"), tuple(cells)))
+    return tables
+
+
 def verify(library, nested_fixture):
     with NativeWorker(library) as worker:
         def send(**command):
@@ -85,6 +106,7 @@ def verify(library, nested_fixture):
         assert capabilities["tableCellSelection"] is True
         assert capabilities["tableBorderHitTest"] is True
         assert capabilities["tableGridEditing"] is True
+        assert capabilities["nestedTableGridEditing"] is True
         info = accepted(op="new")["info"]
         target = make_target(info)
         font_generation = info["fontGeneration"]
@@ -228,6 +250,77 @@ def verify(library, nested_fixture):
         assert query(anchor=first_label, focus=second_label)["code"] == "invalidArgument"
         second_center = center(select(anchor=second_label)["bounds"][0])
         assert select(anchor=first_label, point=second_center) is None
+
+        assert nested["gridEditable"], nested
+        accepted(op="beginEdit", target=target, selection={"anchor": first_label, "focus": first_label})
+        original = nested["rowCount"], nested["columnCount"]
+        original_cells = table_cells(save_bytes(worker, target))
+        sibling = select(anchor=second_label)
+        outer_point = {**first_label, "scalarOffset": 0, "cellPath": first_label["cellPath"][:-1]}
+        outer = select(anchor=outer_point)
+
+        def same_dimensions(position, expected):
+            value = select(anchor=position)
+            assert (value["rowCount"], value["columnCount"]) == expected, (value, expected)
+
+        def untouched():
+            for pos, sample in [(outer_point, outer), (second_label, sibling)]:
+                same_dimensions(pos, (sample["rowCount"], sample["columnCount"]))
+
+        def unwind():
+            target["revision"] = accepted(op="undo", target=target)["outcome"]["revision"]
+            same_dimensions(first_label, original)
+            untouched()
+
+        for action, expected in (("insertRowAbove", (original[0] + 1, original[1])),
+                                 ("insertColumnLeft", (original[0], original[1] + 1))):
+            inside = grid(action, anchor=first_label, focus=first_label)
+            assert inside["cellPath"][:-1] == first_label["cellPath"][:-1]
+            same_dimensions(inside, expected)
+            untouched()
+            result_cells = table_cells(save_bytes(worker, target))
+            assert len(result_cells) == len(original_cells)
+            changed = [(before, after) for before, after in zip(original_cells, result_cells) if before != after]
+            assert len(changed) == 1, "another table or its containing paragraph changed"
+            before, after = changed[0]
+            assert not (Counter(before[2]) - Counter(after[2])), "a surviving cell lost its paint, style or text"
+            for fmt in ("hwp", "hwpx"):
+                data = save_bytes(worker, target, fmt)
+                with NativeWorker(library) as reopened:
+                    ri = reopened.wait(reopened.open_bytes(data))["info"]
+                    rt = make_target(ri)
+                    for pos, dims in ((inside, expected), (second_label, (sibling["rowCount"], sibling["columnCount"])),
+                                      (outer_point, (outer["rowCount"], outer["columnCount"]))):
+                        check = reopened.wait(reopened.submit(dict(op="tableCellSelection", target=rt, page=0,
+                            fontGeneration=ri["fontGeneration"], anchor=pos)))
+                        assert check["ok"], check
+                        sel = check["selection"]
+                        assert (sel["rowCount"], sel["columnCount"]) == dims, (fmt, sel, dims)
+            unwind()
+
+        # Reuse a real, adjacent inside-table cell returned by the editor, without assuming
+        # that the surrounding form has an unmerged neighbour at a particular cell index.
+        right = select(anchor=first_label, movement="right")["focus"]
+        if right == first_label:
+            right = select(anchor=first_label, movement="down")["focus"]
+        assert right != first_label
+        merged = grid("merge", anchor=first_label, focus=right)
+        assert select(anchor=merged)["focusMerged"]
+        untouched()
+        grid("unmerge", anchor=merged, focus=merged)
+        untouched()
+        unwind()
+        unwind()
+
+    for level in ("ancestor", "leaf"):
+        with NativeWorker(library) as guarded:
+            ref, inner, _ = open_insertion_form(guarded, nested_fixture, level)
+            before = guarded.wait(guarded.submit({"op": "info"}))["info"]
+            request = {"op": "executeCommand", "target": ref, "command": {"command": "editTableGrid",
+                       "selection": {"anchor": inner, "focus": inner}, "all": False, "action": {"kind": "deleteRow"}}}
+            rejected = guarded.wait(guarded.submit(request))
+            assert not rejected["ok"] and rejected["code"] == "unsupported", rejected
+            assert guarded.wait(guarded.submit({"op": "info"}))["info"] == before
 
     print("PASS: Native cell blocks, padding hits, grid edits, history, nested identity, and stale stamps")
 

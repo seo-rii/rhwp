@@ -782,6 +782,72 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
     ),
     // ── 위임 ───────────────────────────────────────────────────────────────
     (
+        "commands/clipboard.rs",
+        "paste_control_native",
+        Exempt::DelegatesTo("paste_detached_control"),
+        "붙여넣을 개체를 확인하고, 구역 원본을 무효화하는 개체 삽입 경로에 넘긴다.",
+    ),
+    (
+        "commands/object_ops/table.rs",
+        "create_table_in_cell_by_path_native",
+        Exempt::DelegatesTo("create_cell_table"),
+        "경로와 삽입 위치를 넘기면 셀에 표를 만드는 함수가 소유 구역을 무효화한다.",
+    ),
+    (
+        "commands/text_editing.rs",
+        "replace_body_text_local_native",
+        Exempt::DelegatesTo("replace_body_text_local"),
+        "같은 본문 바꾸기에서 구역 원본을 무효화하고 호출자에 맞게 조판 시점만 정한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "insert_table_row_native",
+        Exempt::DelegatesTo("edit_table_structure_at"),
+        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "insert_table_column_native",
+        Exempt::DelegatesTo("edit_table_structure_at"),
+        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "delete_table_row_native",
+        Exempt::DelegatesTo("edit_table_structure_at"),
+        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "delete_table_column_native",
+        Exempt::DelegatesTo("edit_table_structure_at"),
+        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "merge_table_cells_native",
+        Exempt::DelegatesTo("merge_table_cells_at"),
+        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "split_table_cell_native",
+        Exempt::DelegatesTo("split_table_cell_at"),
+        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "split_table_cell_into_native",
+        Exempt::DelegatesTo("split_table_cell_into_at"),
+        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "split_table_cells_in_range_native",
+        Exempt::DelegatesTo("split_table_cells_in_range_at"),
+        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
+    ),
+    (
         "commands/object_ops/table.rs",
         "create_table_native",
         Exempt::DelegatesTo("create_table_with_options_native"),

@@ -506,6 +506,18 @@ fn parse_hwp_with_cfb(
         &doc_info,
     )?;
 
+    // A full CFB path, a matching stream and an owning picture in a section written
+    // by rhwp are available only after the standard unencrypted body has been parsed.
+    if !encrypted {
+        bin_data::recover_mislabeled_images(
+            &mut doc_info,
+            &mut cfb,
+            compressed,
+            &sections,
+            &rhwp_line_seg_sections,
+        );
+    }
+
     // 5-7. 미리보기, BinData, 추가 스트림
     // Preview is optional document metadata.  A malformed or disproportionately
     // large thumbnail must not prevent the actual document from opening.
@@ -1368,6 +1380,7 @@ impl DocumentParser for HmlParser {
 }
 
 /// HML 입력에서만 제공되는 열기 메타데이터와 손실 진단.
+#[derive(Clone)]
 pub struct HmlImportMetadata {
     pub hwpml_version: Option<String>,
     pub sub_version: Option<String>,

@@ -14,7 +14,7 @@ use crate::{DocumentCore, HwpError};
 
 use super::commands::MAX_CREATE_TABLE_CELLS;
 use super::editor::{NativeEditOutcome, NativeEditor};
-use super::object_deletion::{object_start, selection_after_delete};
+use super::object_deletion::{editable_selection_near_object, object_start};
 use super::picture_object::NativePicturePlacement;
 use super::{NativeDocumentSession, NativeHostError};
 
@@ -307,26 +307,9 @@ impl NativeEditor {
     pub(super) fn delete_table_object(
         &mut self,
         revision: u64,
-        mut position: NativeTextPosition,
+        position: NativeTextPosition,
     ) -> Result<NativeEditOutcome, NativeHostError> {
-        let core = self.session().document();
-        core.validate_native_text_position(&position)?;
-        let cell = position
-            .cell_path
-            .pop()
-            .ok_or_else(|| invalid("deleting a table requires a position inside the table"))?;
-        let control = cell.control as usize;
-        position.scalar_offset = 0;
-        let owner = core.native_editable_text_paragraph(&position)?;
-        let Some(Control::Table(table)) = owner.controls.get(control) else {
-            return Err(invalid("table address is outside the document"));
-        };
-        if !can_edit_table(table) {
-            return Err(unsupported(
-                "locked tables and tables containing protected cells cannot be deleted",
-            ));
-        }
-        let caret = object_start(owner, position, control)?;
+        let (caret, control) = table_deletion_target(self.session().document(), position)?;
         let section = caret.section as usize;
         let paragraph = caret.paragraph as usize;
         let path = legacy_cell_path(&caret.cell_path);
@@ -338,7 +321,7 @@ impl NativeEditor {
                 let path = DocumentCore::format_path_json(&path);
                 core.delete_cell_table_control_by_path_native(section, paragraph, &path, control)?;
             }
-            selection_after_delete(core, caret)
+            editable_selection_near_object(core, caret)
         })
     }
 
@@ -436,6 +419,43 @@ fn table_properties(
         &address.resolve(core)?.common,
     ));
     Ok(properties)
+}
+
+/// Resolve the exact object and check everything its removal would discard.
+pub(super) fn table_deletion_target(
+    core: &DocumentCore,
+    mut position: NativeTextPosition,
+) -> Result<(NativeTextPosition, usize), NativeHostError> {
+    use crate::model::identity::walk::{walk_ref, RefNode};
+
+    core.validate_native_text_position(&position)?;
+    let cell = position
+        .cell_path
+        .pop()
+        .ok_or_else(|| invalid("deleting a table requires a position inside the table"))?;
+    let control = cell.control as usize;
+    position.scalar_offset = 0;
+    let owner = core.native_editable_text_paragraph(&position)?;
+    let Some(object @ Control::Table(_)) = owner.controls.get(control) else {
+        return Err(invalid("table address is outside the document"));
+    };
+    let mut editable = true;
+    let Ok(()) = walk_ref(
+        RefNode::Control(object),
+        &crate::storage::Unbounded,
+        |node| {
+            if let RefNode::Control(Control::Table(table)) = node {
+                editable &= can_edit_table(table);
+            }
+            Ok(())
+        },
+    );
+    if !editable {
+        return Err(unsupported(
+            "locked tables and tables containing protected cells cannot be deleted",
+        ));
+    }
+    Ok((object_start(owner, position, control)?, control))
 }
 
 pub(super) fn can_edit_table(table: &Table) -> bool {

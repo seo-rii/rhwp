@@ -323,35 +323,11 @@ impl NativeEditor {
             &selected,
             Some(preview_scalars.start..preview_end),
         )?;
-        let composition = self
-            .composition
-            .as_ref()
-            .expect("validated composition context");
-        let baseline = composition.before;
-        let range = composition.replacement_range.clone();
-        let formatting = composition.typing_format.clone();
-        let changed = preview != composition.original_text;
-        let mutation = replacement.changed;
-        let (_, rollback) = self.ime_transaction(usize::from(mutation), mutation, |core, _| {
-            if mutation {
-                core.restore_snapshot_native(baseline)?;
-                if changed {
-                    Self::apply_replacement_with_format(core, &range, &preview, &formatting)?;
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(rollback) = rollback {
-            self.session.core.discard_snapshot_native(rollback);
-        }
+        // Only the incoming delta is new text. The rest of the tracked preview may
+        // retain an existing tab from the original selection.
+        let outcome = self.update_preedit_text(&preview)?;
         self.selection = selected;
-        let composition = self
-            .composition
-            .as_mut()
-            .expect("validated composition context");
-        composition.preview_text = Some(preview);
-        composition.changed = changed;
-        Ok(self.outcome(mutation, false))
+        Ok(self.outcome(outcome.document_changed, false))
     }
 
     fn commit_ime_edit(
@@ -478,8 +454,10 @@ impl NativeEditor {
         let old = self.composition.take();
         if history_changed {
             self.record(HistoryEntry {
-                before: old_before.or(rollback).expect("changing action baseline"),
-                after: after.expect("changing action snapshot"),
+                state: self.snapshot_history_state(
+                    old_before.or(rollback).expect("changing action baseline"),
+                    after.expect("changing action snapshot"),
+                ),
                 selection_before: undo_selection,
                 selection_after: committed_selection.clone(),
             });
@@ -503,6 +481,7 @@ impl NativeEditor {
                 selection_before: committed_selection,
                 replacement_range: preview.range,
                 original_text: preview.original,
+                original_contains_inline: false,
                 preview_text: Some(preview.text),
                 changed: preview.changed,
                 typing_format: preview_format,
@@ -672,6 +651,11 @@ fn native_position(
         .absolute_start_scalar
         .checked_add(u32::try_from(local).map_err(|_| limit("IME scalar position overflow"))?)
         .ok_or_else(|| limit("IME scalar position overflow"))?;
+    position.inline_affinity = if local == 0 {
+        expected.context.start_inline_affinity
+    } else {
+        0
+    };
     Ok(position)
 }
 

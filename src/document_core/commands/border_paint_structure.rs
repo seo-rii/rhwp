@@ -20,6 +20,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod parent_frame;
+
 const UNSUPPORTED: &str = "PDF 경계의 행·열 편집에는 완전한 연속 불투명 실선의 동등성이 필요합니다";
 fn error() -> HwpError {
     HwpError::RenderError(UNSUPPORTED.into())
@@ -27,7 +30,7 @@ fn error() -> HwpError {
 type Rect = [f64; 4];
 pub(super) type Key = (bool, usize, usize); // horizontal, boundary index, interval index
 #[derive(Clone, Copy)]
-pub(super) enum StructureEdit {
+pub(crate) enum StructureEdit {
     InsertRow(u16, bool),
     InsertColumn(u16, bool),
     DeleteRow(u16),
@@ -74,6 +77,7 @@ struct Edge {
     rects: Vec<Rect>,
 }
 struct Proof<'a> {
+    nested: bool,
     table: &'a Table,
     x: Vec<f64>,
     y: Vec<f64>,
@@ -169,6 +173,14 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     ];
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
+fn stroke_band(e: Rect, width: f64) -> Rect {
+    let half = width / 2.;
+    if e[1] == e[3] {
+        [e[0].min(e[2]), e[1] - half, e[0].max(e[2]), e[1] + half]
+    } else {
+        [e[0] - half, e[1].min(e[3]), e[0] + half, e[1].max(e[3])]
+    }
+}
 impl Proof<'_> {
     fn tick(&mut self) -> Result<(), HwpError> {
         self.work += 1;
@@ -261,6 +273,36 @@ impl Proof<'_> {
             ]
         };
         let mask = tag.mask().ok_or_else(error)?;
+        if self.nested {
+            // Also prove the inverse: retiring this crop must not discard any
+            // ink outside its tagged sides. A source path can contain many
+            // separate strokes even when a particular side is fully covered.
+            let cell = [
+                self.x[usize::from(c.col)],
+                self.y[usize::from(c.row)],
+                self.x[usize::from(c.col + c.col_span)],
+                self.y[usize::from(c.row + c.row_span)],
+            ];
+            for e in std::iter::once(s.endpoints).chain(s.segments.iter().copied()) {
+                let Some(ink) = intersect(stroke_band(e, s.width), crop).map(map) else {
+                    continue;
+                };
+                let covered = (0..4).any(|side| {
+                    let cross = usize::from(side >= 2);
+                    let along = 1 - cross;
+                    let center = cell[cross + 2 * (side % 2)];
+                    let half = s.width * scale[cross] / 2.;
+                    mask & (1 << side) != 0
+                        && ink[cross] >= center - half - 1.
+                        && ink[cross + 2] <= center + half + 1.
+                        && ink[along] >= cell[along] - 1.
+                        && ink[along + 2] <= cell[along + 2] + 1.
+                });
+                if !covered {
+                    return Err(error());
+                }
+            }
+        }
         for side in 0..4 {
             if mask & (1 << side) == 0 {
                 continue;
@@ -272,17 +314,22 @@ impl Proof<'_> {
                     (self.x[k.1], self.y[k.2], self.y[k.2 + 1])
                 };
                 let pen = s.width * scale[if k.0 { 1 } else { 0 }];
+                // HWP prints native rules on a 600 dpi grid. A nested PDF
+                // drawing has no authored HWP style: compare the actual ink,
+                // not just the nominal millimetres in the style dialog.
                 let width = border_width_index(pen * 25.4 / 7200.);
-                // One source HWPUNIT of quantization, never a nearest-bucket visual approximation.
-                let width = ((BORDER_WIDTHS[width as usize].0 * 7200. / 25.4 - pen).abs()
-                    <= 1.00001)
-                    .then_some(width);
+                let native_pen = if self.nested {
+                    crate::renderer::layout::border_width_to_px(width) * 7200. / 96.
+                } else {
+                    BORDER_WIDTHS[usize::from(width)].0 * 7200. / 25.4
+                };
+                let width = ((native_pen - pen).abs() <= 1.00001).then_some(width);
                 // PdfStroke already carries the model's ColorRef, like BorderFill.
                 let color = s.color;
                 let edge = self.edges.entry(k).or_insert_with(|| Edge {
                     color,
                     width,
-                    pen: width.map_or(pen, |w| BORDER_WIDTHS[w as usize].0 * 7200. / 25.4),
+                    pen: if width.is_some() { native_pen } else { pen },
                     source_pen: pen,
                     rectangle: false,
                     rects: vec![],
@@ -320,21 +367,7 @@ impl Proof<'_> {
                     if ((if k.0 { center[1] } else { center[0] }) - at).abs() > 1. {
                         continue;
                     }
-                    let band = if k.0 {
-                        [
-                            e[0].min(e[2]),
-                            e[1] - s.width / 2.,
-                            e[0].max(e[2]),
-                            e[1] + s.width / 2.,
-                        ]
-                    } else {
-                        [
-                            e[0] - s.width / 2.,
-                            e[1].min(e[3]),
-                            e[0] + s.width / 2.,
-                            e[1].max(e[3]),
-                        ]
-                    };
+                    let band = stroke_band(e, s.width);
                     if let Some(r) = intersect(band, crop).map(map) {
                         let want = if k.0 {
                             [lo, at - pen / 2., hi, at + pen / 2.]
@@ -596,13 +629,7 @@ fn preserves_layer_order(
     true
 }
 
-fn prepare(doc: &Document, si: usize, pi: usize, ti: usize) -> Result<Option<Prepared>, HwpError> {
-    let Some(parent) = doc.sections.get(si).and_then(|s| s.paragraphs.get(pi)) else {
-        return Ok(None); // Preserve the ordinary API's index/type diagnostics.
-    };
-    let Some(Control::Table(table)) = parent.controls.get(ti) else {
-        return Ok(None);
-    };
+fn retained_paint(parent: &Paragraph, table: &Table) -> (bool, bool) {
     let has_cell = table
         .cells
         .iter()
@@ -616,8 +643,26 @@ fn prepare(doc: &Document, si: usize, pi: usize, ti: usize) -> Result<Option<Pre
         .filter_map(PaintRef::from_control)
         .filter_map(outside_binding)
         .any(|v| v.0 == table.common.instance_id);
+    (has_cell, has_outside)
+}
+
+fn prepare(
+    doc: &Document,
+    si: usize,
+    pi: usize,
+    parent: &Paragraph,
+    ti: usize,
+    nested: bool,
+) -> Result<Option<Prepared>, HwpError> {
+    let Some(Control::Table(table)) = parent.controls.get(ti) else {
+        return Ok(None);
+    };
+    let (has_cell, has_outside) = retained_paint(parent, table);
     if !has_cell && !has_outside {
         return Ok(None);
+    }
+    if nested && has_outside {
+        return Err(error());
     }
     let Grid {
         x,
@@ -634,6 +679,7 @@ fn prepare(doc: &Document, si: usize, pi: usize, ti: usize) -> Result<Option<Pre
         return Err(error());
     }
     let mut proof = Proof {
+        nested,
         table,
         x,
         y,
@@ -673,23 +719,60 @@ fn prepare(doc: &Document, si: usize, pi: usize, ti: usize) -> Result<Option<Pre
         for (pi, p) in cell.paragraphs.iter().enumerate() {
             let mut remove = Vec::new();
             for (i, ctrl) in p.controls.iter().enumerate() {
+                if nested {
+                    // A frame-only PDF fragment can be the other half of an
+                    // edge. A floating drawing can interleave with its ink.
+                    // Neither is owned by the cell-border conversion.
+                    match ctrl {
+                        Control::Picture(p)
+                            if !p.common.treat_as_char && p.common.cell_border_paint.is_none() =>
+                        {
+                            return Err(error())
+                        }
+                        Control::Shape(s)
+                            if !s.common().treat_as_char
+                                && s.common().cell_border_paint.is_none() =>
+                        {
+                            return Err(error())
+                        }
+                        _ => {}
+                    }
+                }
                 let Some(paint) = PaintRef::from_control(ctrl) else {
                     continue;
                 };
                 if paint.common().cell_border_paint.is_none() {
                     continue;
                 }
+                if nested
+                    && (paint
+                        .common()
+                        .cell_border_paint
+                        .is_some_and(|tag| tag.cell_pen.is_some())
+                        || pi != 0
+                        || cell.vertical_align != crate::model::table::VerticalAlign::Top
+                        || !crate::model::border_paint::is_cell_frame_paint(ctrl))
+                {
+                    return Err(error());
+                }
                 let tag = valid_paint(table.common.instance_id, cell, paint, &mut proof.resources)
                     .ok_or_else(error)?;
                 proof.add(ctrl, ci, tag, false)?;
                 remove.push(i);
             }
-            out.cells[ci].paragraphs[pi] = super::border_paint_edit::without(p, &remove, &[]);
+            if !remove.is_empty() {
+                out.cells[ci].paragraphs[pi] = super::border_paint_edit::without(p, &remove, &[]);
+            }
         }
     }
     proof.complete()?;
     let custom = proof.edges.values().any(|e| e.width.is_none());
     if custom {
+        // Restoring a non-native pen needs both the cell and outer paper
+        // frames. A nested table has no proven page-owned outside band.
+        if nested {
+            return Err(error());
+        }
         // Cell paint uses Para/Column anchors. table_cell_content positions a
         // later paragraph or a vertically aligned text block at a different
         // origin. This proof uses the top cell frame, so it cannot authorize
@@ -851,21 +934,87 @@ fn prepare(doc: &Document, si: usize, pi: usize, ti: usize) -> Result<Option<Pre
             }
         }
         fill.raw_data = None;
-        let id = if let Some(i) = doc.doc_info.border_fills.iter().position(|f| f == &fill) {
-            i + 1
-        } else if let Some(i) = fills.iter().position(|f| f == &fill) {
-            doc.doc_info.border_fills.len() + i + 1
-        } else {
-            fills.push(fill);
-            doc.doc_info.border_fills.len() + fills.len()
-        };
-        out.cells[i].border_fill_id = u16::try_from(id).map_err(|_| error())?;
+        out.cells[i].border_fill_id = intern_fill(&doc.doc_info.border_fills, &mut fills, fill)?;
     }
     Ok(Some(Prepared {
         parent: candidate,
         fills,
         bands: None,
     }))
+}
+
+fn intern_fill(
+    existing: &[BorderFill],
+    added: &mut Vec<BorderFill>,
+    fill: BorderFill,
+) -> Result<u16, HwpError> {
+    let id = if let Some(index) = existing.iter().position(|f| f == &fill) {
+        index + 1
+    } else if let Some(index) = added.iter().position(|f| f == &fill) {
+        existing.len() + index + 1
+    } else {
+        added.push(fill);
+        existing.len() + added.len()
+    };
+    u16::try_from(id).map_err(|_| error())
+}
+
+pub(super) enum TopologyChange {
+    Unchanged,
+    Grid,
+    Merge { first: (u16, u16), last: (u16, u16) },
+}
+
+impl Prepared {
+    /// A merged cell has one pen per entire side. Copy the actual perimeter
+    /// instead of moving the primary cell's former internal line to its rim.
+    fn merged_fill(
+        &mut self,
+        ti: usize,
+        first: (u16, u16),
+        last: (u16, u16),
+        existing: &[BorderFill],
+    ) -> Result<u16, HwpError> {
+        let Control::Table(table) = &self.parent.controls[ti] else {
+            return Err(error());
+        };
+        let (r, c) = first;
+        let (end_r, end_c) = last;
+        if r > end_r || c > end_c || end_r >= table.row_count || end_c >= table.col_count {
+            return Err(error());
+        }
+        let at = |row, col| {
+            let cell = &table.cells[table.cell_index_at(row, col).ok_or_else(error)?];
+            let i = usize::from(cell.border_fill_id)
+                .checked_sub(1)
+                .ok_or_else(error)?;
+            existing
+                .get(i)
+                .or_else(|| self.fills.get(i.checked_sub(existing.len())?))
+                .ok_or_else(error)
+        };
+        let mut fill = at(r, c)?.clone();
+        for side in 0..4 {
+            let range = if side < 2 { r..=end_r } else { c..=end_c };
+            let mut border = None;
+            for slot in range {
+                let cell_fill = match side {
+                    0 => at(slot, c),
+                    1 => at(slot, end_c),
+                    2 => at(r, slot),
+                    _ => at(end_r, slot),
+                }?;
+                let pen = cell_fill.borders[side];
+                if border.is_some_and(|prior| prior != pen) {
+                    return Err(error());
+                }
+                border = Some(pen);
+            }
+            fill.borders[side] = border.ok_or_else(error)?;
+        }
+        fill.raw_data = None;
+        intern_fill(existing, &mut self.fills, fill)
+    }
 }
 
 impl DocumentCore {
@@ -922,45 +1071,222 @@ impl DocumentCore {
         Ok(())
     }
 
-    /// Merge/split moves cell paragraphs and changes the logical border owners.
-    /// Until those edits have a source-paint closure, reject before touching the
-    /// model, reflow, events or serializer. Ordinary drawings are not ownership.
-    pub(super) fn ensure_table_cell_topology_supported(
+    /// Check the displayed grid before mapping a pixel crop to a native pen.
+    /// A clipped, scaled, or reflowed cell can have different physical edges
+    /// than its persisted width/height. Only a single complete frame qualifies.
+    fn ensure_nested_paint_frame(
+        &self,
+        si: usize,
+        pi: usize,
+        path: &[(usize, usize, usize)],
+        table: &Table,
+    ) -> Result<(), HwpError> {
+        let (_, parents) = path.split_last().ok_or_else(error)?;
+        for (depth, &(_, ci, _)) in parents.iter().enumerate() {
+            let ancestor = self.resolve_table_by_path(si, pi, &parents[..=depth])?;
+            let host = ancestor.cells.get(ci).ok_or_else(error)?;
+            // Import can retain the outside of a nested rule in a different
+            // paragraph of the parent cell as frame-only paint.
+            if host
+                .paragraphs
+                .iter()
+                .flat_map(|p| &p.controls)
+                .filter_map(PaintRef::from_control)
+                .any(|p| {
+                    let a = p.common();
+                    a.cell_frame_paint
+                        || a.cell_border_paint.is_some()
+                        || a.outside_cell_border_paint.is_some()
+                })
+            {
+                return Err(error());
+            }
+        }
+        self.ensure_nested_grid_geometry(si, pi, path, table)
+    }
+
+    fn ensure_nested_grid_geometry(
+        &self,
+        si: usize,
+        pi: usize,
+        path: &[(usize, usize, usize)],
+        table: &Table,
+    ) -> Result<(), HwpError> {
+        use crate::renderer::render_tree::RenderNodeType as Node;
+        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
+        if self
+            .document
+            .sections
+            .iter()
+            .flat_map(|s| &s.paragraphs)
+            .flat_map(|p| &p.controls)
+            .filter_map(PaintRef::from_control)
+            .filter_map(outside_binding)
+            .any(|b| b.0 == table.common.instance_id)
+        {
+            return Err(error());
+        }
+        let pages = self.find_pages_for_paragraph(si, pi)?;
+        let [page] = pages.as_slice() else {
+            return Err(error());
+        };
+        let frame = grid(table)?;
+        self.with_page_tree_cached(*page, |tree| {
+            let rect = |b: crate::renderer::render_tree::BoundingBox| {
+                [b.x, b.y, b.x + b.width, b.y + b.height]
+            };
+            let mut nodes = vec![(&tree.root, rect(tree.root.bbox))];
+            let mut found = false;
+            while let Some((node, clip)) = nodes.pop() {
+                if !node.visible || node.editor_only {
+                    continue;
+                }
+                let clip = match &node.node_type {
+                    Node::Body {
+                        clip_rect: Some(body),
+                    } => intersect(clip, rect(*body)),
+                    Node::TableCell(cell) if cell.clip => intersect(clip, rect(node.bbox)),
+                    _ => Some(clip),
+                };
+                let Some(clip) = clip else {
+                    continue;
+                };
+                nodes.extend(node.children.iter().map(|child| (child, clip)));
+                let Node::Table(rendered) = &node.node_type else {
+                    continue;
+                };
+                let Some((s, p, c, address)) = rendered.model_address(node) else {
+                    continue;
+                };
+                if (s, p, c) != (si, pi, ti)
+                    || address.len() != parents.len()
+                    || !address
+                        .iter()
+                        .zip(parents)
+                        .all(|(a, b)| (a.control_index, a.cell_index, a.cell_para_index) == *b)
+                {
+                    continue;
+                }
+                if found
+                    || !rect(node.bbox).iter().enumerate().all(|(i, value)| {
+                        if i < 2 {
+                            *value + 1e-6 >= clip[i]
+                        } else {
+                            *value <= clip[i] + 1e-6
+                        }
+                    })
+                {
+                    return Err(error());
+                }
+                found = true;
+                let mut seen = vec![false; table.cells.len()];
+                let same = |px: f64, hu: f64| (px * 7200. / self.dpi - hu).abs() <= 1.00001;
+                for child in &node.children {
+                    let Node::TableCell(rendered) = &child.node_type else {
+                        continue;
+                    };
+                    let i = rendered.model_cell_index.ok_or_else(error)? as usize;
+                    let cell = table.cells.get(i).ok_or_else(error)?;
+                    if std::mem::replace(&mut seen[i], true)
+                        || !child.visible
+                        || rendered.page_fragment
+                        || !same(child.bbox.x - node.bbox.x, frame.x[usize::from(cell.col)])
+                        || !same(child.bbox.y - node.bbox.y, frame.y[usize::from(cell.row)])
+                        || !same(child.bbox.width, f64::from(cell.width))
+                        || !same(child.bbox.height, f64::from(cell.height))
+                    {
+                        return Err(error());
+                    }
+                }
+                if !seen.into_iter().all(|v| v) {
+                    return Err(error());
+                }
+            }
+            if found {
+                Ok(())
+            } else {
+                Err(error())
+            }
+        })
+    }
+
+    pub(super) fn ensure_no_direct_border_paint(
         &self,
         si: usize,
         pi: usize,
         ti: usize,
     ) -> Result<(), HwpError> {
-        let Some(parent) = self
+        if let Some(p) = self
             .document
             .sections
             .get(si)
             .and_then(|s| s.paragraphs.get(pi))
-        else {
-            return Ok(()); // The existing table getter owns index/type errors.
-        };
-        let Some(Control::Table(table)) = parent.controls.get(ti) else {
-            return Ok(());
-        };
-        let has_cell = table
-            .cells
-            .iter()
-            .flat_map(|c| &c.paragraphs)
-            .flat_map(|p| &p.controls)
-            .filter_map(PaintRef::from_control)
-            .any(|p| p.common().cell_border_paint.is_some());
-        let has_outside = parent
-            .controls
-            .iter()
-            .filter_map(PaintRef::from_control)
-            .filter_map(outside_binding)
-            .any(|binding| binding.0 == table.common.instance_id);
-        if has_cell || has_outside {
-            return Err(HwpError::RenderError(
-                "이 표의 원본 테두리를 보존하는 셀 병합·나누기는 아직 지원하지 않습니다".into(),
-            ));
+        {
+            if let Some(Control::Table(t)) = p.controls.get(ti) {
+                if retained_paint(p, t) != (false, false) {
+                    return Err(HwpError::RenderError(
+                        "이 표의 원본 테두리를 보존하는 격자 변경은 아직 지원하지 않습니다".into(),
+                    ));
+                }
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn edit_table_topology_at(
+        &mut self,
+        si: usize,
+        pi: usize,
+        path: &[(usize, usize, usize)],
+        change: TopologyChange,
+        edit: impl FnOnce(&mut Table) -> Result<(), String>,
+    ) -> Result<&Table, HwpError> {
+        let (&(ti, _, _), parents) = path.split_last().ok_or_else(error)?;
+        if !matches!(change, TopologyChange::Unchanged) && parents.is_empty() {
+            self.ensure_no_direct_border_paint(si, pi, ti)?;
+        } else if !matches!(change, TopologyChange::Unchanged) {
+            let parent = self.resolve_paragraph_by_path(si, pi, parents)?;
+            if let Some(Control::Table(table)) = parent.controls.get(ti) {
+                if retained_paint(parent, table) != (false, false) {
+                    self.ensure_nested_paint_frame(si, pi, path, table)?;
+                    let mut prepared =
+                        prepare(&self.document, si, pi, parent, ti, true)?.ok_or_else(error)?;
+                    let merged = if let TopologyChange::Merge { first, last } = change {
+                        Some((
+                            first,
+                            prepared.merged_fill(
+                                ti,
+                                first,
+                                last,
+                                &self.document.doc_info.border_fills,
+                            )?,
+                        ))
+                    } else {
+                        None
+                    };
+                    let Some(Control::Table(mut table)) =
+                        prepared.parent.controls.into_iter().nth(ti)
+                    else {
+                        return Err(error());
+                    };
+                    edit(&mut table).map_err(HwpError::RenderError)?;
+                    if let Some(((r, c), fill)) = merged {
+                        let i = table.cell_index_at(r, c).ok_or_else(error)?;
+                        table.cells[i].border_fill_id = fill;
+                    }
+                    // A rejected command must not publish border fills, change
+                    // the parent's other controls, or consume source ink.
+                    *self.resolve_table_mut_by_cell_path(si, pi, path)? = *table;
+                    self.document.doc_info.border_fills.extend(prepared.fills);
+                    self.document.doc_info.raw_stream_dirty = true;
+                    self.rebuild_resolved_styles();
+                    return self.resolve_table_by_path(si, pi, path);
+                }
+            }
+        }
+        let table = self.resolve_table_mut_by_cell_path(si, pi, path)?;
+        edit(table).map_err(HwpError::RenderError)?;
+        Ok(table)
     }
 
     pub(super) fn mutate_table_structure(
@@ -970,7 +1296,15 @@ impl DocumentCore {
         ti: usize,
         edit: StructureEdit,
     ) -> Result<(u16, u16), HwpError> {
-        if let Some(mut prepared) = prepare(&self.document, si, pi, ti)? {
+        let prepared = self
+            .document
+            .sections
+            .get(si)
+            .and_then(|s| s.paragraphs.get(pi))
+            .map(|parent| prepare(&self.document, si, pi, parent, ti, false))
+            .transpose()?
+            .flatten();
+        if let Some(mut prepared) = prepared {
             let Control::Table(table) = &mut prepared.parent.controls[ti] else {
                 unreachable!()
             };
