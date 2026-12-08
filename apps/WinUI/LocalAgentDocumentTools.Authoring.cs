@@ -22,18 +22,47 @@ internal static partial class LocalAgentDocumentTools
             new { type = "object", properties = new { kind = new { type = "string", @enum = new[] { "cloneTable" } }, table, changes = new { type = "array", maxItems = 400, items = change } },
                 required = new[] { "kind", "table" }, additionalProperties = false },
         };
-        int Index(JsonElement args, string key, int min) => args.TryGetProperty(key, out var n)
-            && n.TryGetInt32(out int value) && value >= min ? value : throw new InvalidDataException($"Invalid {key}.");
-        int From(JsonElement args) => args.TryGetProperty("from", out _) ? Index(args, "from", 0) : 0;
-        tools.Add(new("list_tables", "List body and nested tables in document order. Each table has a one-based number, dimensions, physical cell count, nesting depth and text preview. Continue at nextFrom.",
-            new { type = "object", properties = new { from = index }, additionalProperties = false }, Available,
-            Read: async (worker, page, _, args, token) => await worker.AgentInspectAsync(page.Target, new { kind = "tables", from = From(args) }, token)));
-        tools.Add(new("read_table_structure", "Read physical cells of a table from list_tables, including blank cells, one-based grid coordinates, merged spans, sizes in HWP units, and first-paragraph text. Continue at nextFrom. Use this structure when copying a form.",
-            new { type = "object", properties = new { table, from = index }, required = new[] { "table" }, additionalProperties = false }, Available,
-            Read: async (worker, page, _, args, token) => await worker.AgentInspectAsync(page.Target, new { kind = "tableStructure", table = Index(args, "table", 1), from = From(args) }, token)));
+        var expectedSha256 = new { type = "string", pattern = "^[a-f0-9]{64}$", description = "Context digest returned in next." };
+        tools.Add(new("list_tables", "List body and nested tables in document order, with dimensions, physical cell count, nesting depth and text preview. Use count for a smaller response. Pass next as the next call's arguments until it is null.",
+            new { type = "object", properties = new { from = index, count = ReadIndex(1, 50), expectedSha256 }, additionalProperties = false }, Available,
+            Read: (worker, page, context, args, token) => ReadTableWindow(worker, page, context, args, token, listTables: true)));
+        tools.Add(new("read_table_structure", "Read physical cells including blanks, one-based grid coordinates, merged spans, dimensions in HWP units and a first-paragraph preview. Use count for a smaller response. Pass next as the next call's arguments until it is null.",
+            new { type = "object", properties = new { table, from = index, count = ReadIndex(1, 32), expectedSha256 }, required = new[] { "table" }, additionalProperties = false }, Available,
+            Read: (worker, page, context, args, token) => ReadTableWindow(worker, page, context, args, token, listTables: false)));
         tools.Add(new("append_page", "Append an explicit page break and ordered, editable paragraphs and tables at the document end, even if the cursor is in a table, text is selected, or the final body paragraph contains only an object. One approval and undo. A paragraph accepts text and an optional document style, including an empty line. A table accepts columns and row-major cells. A cloneTable copies an existing table including its borders, widths, merged/empty cells and nested objects. Optional changes replace the first paragraph at distinct one-based top-left coordinates in the copy. Read the source using list_tables and read_table_structure. Existing pages and the source table are preserved.",
             WriteSchema(new { blocks = new { type = "array", minItems = 1, maxItems = 128, items = new { oneOf = variants } } }, "blocks"),
             c => c.CanAuthorPages && (c.Scope == "page" && c.LastBody is not null || c.Scope == "selection" && c.SelectedRange is not null), PageProposal));
+    }
+
+    private static async Task<object> ReadTableWindow(NativeWorkerDispatcher worker, PageInfo page, LocalAgentContext context,
+        JsonElement args, CancellationToken token, bool listTables)
+    {
+        var digest = context.ComputeHash();
+        if (context.Source != page.Target || args.TryGetProperty("expectedSha256", out var expected) && expected.GetString() != digest)
+            throw new InvalidOperationException("The captured document changed. Start the table read again.");
+
+        int maximum = listTables ? 50 : 32;
+        int from = args.TryGetProperty("from", out var start) ? start.GetInt32() : 0;
+        int count = args.TryGetProperty("count", out var size) ? size.GetInt32() : maximum;
+        if (from < 0 || count < 1 || count > maximum)
+            throw new InvalidDataException($"Use a zero-based from and a count between 1 and {maximum}.");
+
+        int table = listTables ? 0 : args.GetProperty("table").GetInt32();
+        if (!listTables && table < 1) throw new InvalidDataException("Use a table number from list_tables.");
+        object query = listTables ? new { kind = "tables", from } : new { kind = "tableStructure", table, from };
+        var report = await worker.AgentInspectAsync(page.Target, query, token);
+        string itemsKey = listTables ? "tables" : "cells";
+        var items = report.GetProperty(itemsKey);
+        int? nextFrom = items.GetArrayLength() > count ? checked(from + count) : report.GetProperty("nextFrom").Deserialize<int?>();
+        object? next = null;
+        if (nextFrom is int offset)
+            next = listTables ? new { from = offset, count, expectedSha256 = digest } : new { table, from = offset, count, expectedSha256 = digest };
+        var result = report.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value);
+        result[itemsKey] = items.EnumerateArray().Take(count).ToArray();
+        result["truncated"] = nextFrom.HasValue;
+        result["nextFrom"] = nextFrom;
+        result["next"] = next;
+        return result;
     }
 
     private static LocalAgentProposal PageProposal(LocalAgentContext context, JsonElement args)

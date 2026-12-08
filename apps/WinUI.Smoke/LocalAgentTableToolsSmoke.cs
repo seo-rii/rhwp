@@ -16,12 +16,14 @@ internal static partial class LocalAgentSmoke
             LocalAgentReview Review(LocalAgentContext context) => new(context) { ReadDocument = (_, tool, source, args, ct) =>
                 tool.Read!(worker, page, source, args, ct) };
             async Task<LocalAgentReview> Observe() => Review(await worker.ReadAgentWritingContextAsync(page, null, token));
+            static JsonElement ReadData(JsonElement reply) =>
+                JsonSerializer.Deserialize<JsonElement>(reply.GetProperty("content")[0].GetProperty("text").GetString()!);
             async Task<JsonElement> Request(LocalAgentReview review, string name, object arguments)
             {
                 var context = review.Context;
                 var args = JsonSerializer.SerializeToElement(arguments).EnumerateObject()
                     .ToDictionary(p => p.Name, p => p.Value.Clone());
-                args.Add("expectedSha256", JsonSerializer.SerializeToElement(context.ComputeHash()));
+                args.TryAdd("expectedSha256", JsonSerializer.SerializeToElement(context.ComputeHash()));
                 string Rpc(int id, string method, object parameters) =>
                     JsonSerializer.Serialize(new { jsonrpc = "2.0", id, method, @params = parameters });
                 string requests = string.Join("\n", Rpc(1,"initialize",new { }), Rpc(2,"tools/list",new { }),
@@ -98,7 +100,28 @@ internal static partial class LocalAgentSmoke
 
             await Apply("insert_table", table);
             Assert(Texts(await Cells()).SequenceEqual(original), "approved insertion saves all four cells");
+            var tableReview = await Observe();
+            JsonElement? tableContinuation = null;
+            if (tableReview.Context.CanAuthorPages)
+            {
+                var first = ReadData(await Request(tableReview, "read_table_structure", new { table = 1, count = 2 }));
+                var next = first.GetProperty("next");
+                var second = ReadData(await Request(tableReview, "read_table_structure", next));
+                var actual = first.GetProperty("cells").EnumerateArray().Concat(second.GetProperty("cells").EnumerateArray())
+                    .Select(cell => cell.GetProperty("firstParagraphText").GetString());
+                Assert(next.GetProperty("from").GetInt32() == 2 && next.GetProperty("count").GetInt32() == 2 &&
+                    second.GetProperty("next").ValueKind == JsonValueKind.Null && actual.SequenceEqual(original),
+                    "bounded MCP table pages preserve all physical cells and end at the last one");
+                tableContinuation = next;
+            }
             await Undo();
+            if (tableContinuation is JsonElement staleNext)
+            {
+                var stale = await Request(await Observe(), "read_table_structure", staleNext);
+                Assert(stale.GetProperty("isError").GetBoolean() &&
+                    stale.GetProperty("content")[0].GetProperty("text").GetString()!.Contains("captured document changed"),
+                    "a table continuation cannot read another document revision");
+            }
             Assert((await Cells()).Length == 0, "one undo removes the entire insertion");
             await Apply("insert_table", table);
             // Choose a non-first outer cell and then an empty inner cell. Filling the new grid
@@ -117,6 +140,14 @@ internal static partial class LocalAgentSmoke
             catch (NotSupportedException) { }
             await Approve(parentReview, await Submit(parentReview, "insert_table", childArgs));
             var nestedReview = await Observe();
+            if (nestedReview.Context.CanAuthorPages)
+            {
+                var outer = ReadData(await Request(nestedReview, "list_tables", new { count = 1 }));
+                var inner = ReadData(await Request(nestedReview, "list_tables", outer.GetProperty("next")));
+                Assert(outer.GetProperty("tables")[0].GetProperty("depth").GetInt32() == 1 &&
+                    inner.GetProperty("tables")[0].GetProperty("depth").GetInt32() == 2 &&
+                    inner.GetProperty("next").ValueKind == JsonValueKind.Null, "table windows include nested tables in order");
+            }
             var empty = nestedReview.Context.Targets!.Single(t => t.Range?.Anchor is { CellPath.Length: 2 } p &&
                 p.CellPath[0].Cell == 1 && p.CellPath[1].Cell == 1 && nestedReview.Context.TextAt(t) == "");
             if (!nestedReview.Context.CanDeleteNestedTableObject)
@@ -145,6 +176,35 @@ internal static partial class LocalAgentSmoke
             var populated = await Cells();
             Assert(AtDepth(populated, 0).SequenceEqual(original) && AtDepth(populated, 1).SequenceEqual(childCells) &&
                 AtDepth(populated, 2).SequenceEqual(inside), "every ancestor, sibling and nested cell serializes at its own depth");
+            var cellReview = await Observe();
+            if (cellReview.Context.CanSearchDocumentLeaf && cellReview.Context.CanInsertCellParagraphs)
+            {
+                const string read = "read_cell_paragraph";
+                var target = cellReview.Context.Targets!.Single(t => cellReview.Context.TextAt(t) == inside[0]);
+                var added = await worker.InsertAgentCellParagraphsAsync(page, target.Range!.Anchor, ["이웃🐙문단"], null, token);
+                page = page with { Target = added.Target };
+                var current = await Observe();
+                var id = current.Context.Targets!.Single(t => current.Context.TextAt(t) == inside[0]).Id;
+                var state = JsonSerializer.Serialize(await worker.GetDocumentInfoAsync(page.Target, token));
+                var part = ReadData(await Request(current, read, new { targetId = id, paragraph = 1, offset = 2, count = 1 }));
+                Assert(part.GetProperty("text").GetString() == "🐙" && part.GetProperty("length").GetInt32() == 5,
+                    "reads the second paragraph of the exact nested cell without splitting a supplementary character");
+                var next = part.GetProperty("next");
+                var tail = ReadData(await Request(current, read, next));
+                Assert(tail.GetProperty("text").GetString() == "문" && tail.GetProperty("offset").GetInt32() == 3,
+                    "cell continuation resumes at the next Unicode scalar");
+                var last = ReadData(await Request(current, read, tail.GetProperty("next")));
+                Assert(last.GetProperty("text").GetString() == "단" && last.GetProperty("next").ValueKind == JsonValueKind.Null,
+                    "final cell window ends pagination");
+                var invalid = await Request(current, read, new { targetId = id, paragraph = 99 });
+                var stale = await Request(cellReview, read, new { targetId = target.Id });
+                var same = ReadData(await Request(current, read, new { targetId = id }));
+                Assert(invalid.GetProperty("isError").GetBoolean() && stale.GetProperty("isError").GetBoolean() &&
+                    same.GetProperty("text").GetString() == inside[0] &&
+                    JsonSerializer.Serialize(await worker.GetDocumentInfoAsync(page.Target, token)) == state,
+                    "invalid and stale reads preserve the native revision, selection and undo state");
+                await Undo();
+            }
             await Undo();
             Assert(Texts(await Cells()).SequenceEqual(Texts(beforeNested)), "one undo removes only the newly populated inner table");
             await Undo();
