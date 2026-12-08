@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record LocalAgentPageImage(uint Page, int Width, int Height, byte[] Png)
+internal sealed record LocalAgentPageImage(uint Page, int Width, int Height, byte[] Png, RenderRegion? NormalizedRegion = null)
 {
     // Claude echoes the base64 image twice in a single 1 MiB stream-json event.
     // Two copies of a 360 KiB PNG leave 64 KiB for the rest of that event.
@@ -21,15 +21,35 @@ internal sealed record LocalAgentPageImage(uint Page, int Width, int Height, byt
         var requested = arguments.GetProperty("page");
         if (requested.ValueKind != JsonValueKind.Number || !requested.TryGetUInt32(out uint number) || number == 0 || number > page.PageCount)
             throw new InvalidDataException($"Choose a page from 1 to {page.PageCount}.");
+        RenderRegion? region = arguments.TryGetProperty("region", out var requestedRegion)
+            ? ParseRegion(requestedRegion) : null;
 
         for (int edge = 1280; ; edge = Math.Max(MinimumEdge, edge * 3 / 4))
         {
             token.ThrowIfCancellationRequested();
-            var frame = await worker.RenderAgentPageAsync(page, number - 1, token, edge).ConfigureAwait(false);
+            var frame = await worker.RenderAgentPageAsync(page, number - 1, token, edge, region).ConfigureAwait(false);
             if (EncodeIfFits(frame, token) is { } png)
-                return new LocalAgentPageImage(number, frame.PixelWidth, frame.PixelHeight, png);
+                return new LocalAgentPageImage(number, frame.PixelWidth, frame.PixelHeight, png, region);
             if (edge == MinimumEdge) throw new InvalidDataException("The rendered image exceeds the tool response limit.");
         }
+    }
+
+    private static RenderRegion ParseRegion(JsonElement region)
+    {
+        if (region.ValueKind != JsonValueKind.Object || region.EnumerateObject().Count() != 4)
+            throw new InvalidDataException("Supply x, y, width and height for the image region.");
+        double Coordinate(string key)
+        {
+            if (!region.TryGetProperty(key, out var value) || value.ValueKind != JsonValueKind.Number ||
+                !value.TryGetDouble(out double number) || !double.IsFinite(number) || number < 0 || number > 1)
+                throw new InvalidDataException($"Use a number between 0 and 1 for region.{key}.");
+            return number;
+        }
+        var box = new RenderRegion(Coordinate("x"), Coordinate("y"), Coordinate("width"), Coordinate("height"));
+        if (box.X + box.Width <= box.X || box.Y + box.Height <= box.Y ||
+            box.X + box.Width > 1 || box.Y + box.Height > 1)
+            throw new InvalidDataException("Choose a nonempty region fully inside the page.");
+        return box;
     }
 
     internal static byte[]? EncodeIfFits(PageFrame frame, CancellationToken token)
