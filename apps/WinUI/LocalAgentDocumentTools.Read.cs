@@ -15,8 +15,12 @@ internal static partial class LocalAgentDocumentTools
         Add("list_fields", "Read form field IDs, names, types, guides and current values. Continue at nextFrom.", from, []);
         Add("list_charts", "Read charts, series, category labels and values. Chart and series numbers start at 1.", from, []);
         Add("read_page_text", "Read a rendered page including table cells. The page number starts at 1. Continue with nextOffset.", new { page = ReadIndex(1), offset = index }, ["page"]);
-        tools.Add(new("read_page_image", "View a page of the open document as a PNG. Use this for scanned pages, figures, and visual layout. Page numbers start at 1.",
-            new { type = "object", properties = new { page = ReadIndex(1) }, required = new[] { "page" }, additionalProperties = false },
+        var origin = new { type = "number", minimum = 0, exclusiveMaximum = 1 };
+        var extent = new { type = "number", exclusiveMinimum = 0, maximum = 1 };
+        var region = new { type = "object", properties = new { x = origin, y = origin, width = extent, height = extent },
+            required = new[] { "x", "y", "width", "height" }, additionalProperties = false };
+        tools.Add(new("read_page_image", "View a page of the open document as a PNG. Page numbers start at 1. For small text, figures or table details, supply a region in fractions of the page from its top-left corner. The entire region must be inside the page.",
+            new { type = "object", properties = new { page = ReadIndex(1), region }, required = new[] { "page" }, additionalProperties = false },
             c => c.Scope == "page" && c.Source is not null && c.FontGeneration is not null, Read: LocalAgentPageImage.ReadAsync));
         tools.Add(new("get_page_layout", "Read paper size, orientation, margins, columns, border and background for the captured page. Paper measurements are in millimeters.",
             new { type = "object", properties = new { }, additionalProperties = false },

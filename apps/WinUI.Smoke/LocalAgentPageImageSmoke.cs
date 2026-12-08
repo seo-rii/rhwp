@@ -40,6 +40,10 @@ internal static partial class LocalAgentSmoke
                     var expected = await worker.RenderAgentPageAsync(page, number - 1, token, Math.Max(width, height));
                     AssertPagePixels(png, expected);
                 }
+                var second = await worker.GetPageAsync(page, 1, token);
+                var crop = new RenderRegion(second.Width / 8, second.Height / 16, second.Width / 8, second.Height / 8);
+                var detail = await worker.RenderAsync(second, new PageViewport(crop, 4, 4), token);
+                AssertPagePixels(await File.ReadAllBytesAsync(Path.Combine(folder, "detail.png"), token), detail);
             }
             finally { await LocalAgentCli.DeleteWorkspaceAsync(folder); }
         }
@@ -90,7 +94,19 @@ internal static partial class LocalAgentSmoke
             else
                 await emit(ClaudeImageEcho(content[0].GetProperty("text").GetString()!, png));
         }
-        foreach (object invalid in new object[] { new { }, new { page = 0 }, new { page = 3_000_000 }, new { page = "1" }, new { page = 1, path = "elsewhere" } })
+        var region = new { x = 0.125, y = 0.0625, width = 0.125, height = 0.125 };
+        var detail = await call("read_page_image", new { page = 2, region });
+        var blocks = detail.GetProperty("content");
+        Assert(!detail.GetProperty("isError").GetBoolean() && blocks.GetArrayLength() == 2 &&
+            blocks[0].GetProperty("text").GetString()!.StartsWith("Document page 2 region x=0.125, y=0.0625", StringComparison.Ordinal) &&
+            blocks[1].GetProperty("mimeType").GetString() == "image/png", "the response identifies the requested page region");
+        await File.WriteAllBytesAsync("detail.png", blocks[1].GetProperty("data").GetBytesFromBase64());
+        foreach (object invalid in new object[] { new { }, new { page = 0 }, new { page = 3_000_000 }, new { page = "1" },
+            new { page = 1, path = "elsewhere" }, new { page = 1, region = "left" },
+            new { page = 1, region = new { x = 0, y = 0, width = 1 } },
+            new { page = 1, region = new { x = 0, y = "0", width = 1, height = 1 } },
+            new { page = 1, region = new { x = 0, y = 0, width = 1, height = 0 } },
+            new { page = 1, region = new { x = 0.9, y = 0, width = 0.5, height = 1 } } })
         {
             var error = await call("read_page_image", invalid);
             Assert(error.GetProperty("isError").GetBoolean() && error.GetProperty("content").EnumerateArray()
