@@ -42,6 +42,9 @@ pub(super) struct ImageReplayCounters {
 
 pub(super) struct ImageResourceCache {
     cache: RefCell<BoundedCache<CachedImageResource>>,
+    // Fixed inline metadata, so classifying an SVG cannot evict a decoded image
+    // even with a one-entry resource budget. Compare the entire content digest.
+    svg_kinds: [Cell<Option<(CacheKey, bool)>>; 16],
     observations: Cell<ImageReplayCounters>,
 }
 
@@ -49,11 +52,15 @@ impl ImageResourceCache {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             cache: RefCell::new(BoundedCache::new(max_entries, max_bytes)),
+            svg_kinds: Default::default(),
             observations: Cell::new(ImageReplayCounters::default()),
         }
     }
 
     pub fn clear(&self) {
+        for slot in &self.svg_kinds {
+            slot.set(None);
+        }
         self.cache.borrow_mut().clear();
         self.observations.set(ImageReplayCounters::default());
     }
@@ -123,5 +130,22 @@ impl ImageResourceCache {
         let mut counters = self.observations.get();
         counters.tile_cap_hits = counters.tile_cap_hits.saturating_add(1);
         self.observations.set(counters);
+    }
+
+    pub fn raster_only_svg(
+        &self,
+        identity: Option<CacheKey>,
+        classify: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(key) = identity.filter(|_| self.cache.borrow().enabled()) else {
+            return classify();
+        };
+        let slot = &self.svg_kinds[usize::from(key[0]) % self.svg_kinds.len()];
+        if let Some((_, value)) = slot.get().filter(|(cached_key, _)| *cached_key == key) {
+            return value;
+        }
+        let value = classify();
+        slot.set(Some((key, value)));
+        value
     }
 }
