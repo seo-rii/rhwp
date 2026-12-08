@@ -6,7 +6,7 @@ use super::renderer::colorref_to_skia;
 use super::SkiaLayerRenderer;
 use crate::error::HwpError;
 use crate::model::ColorRef;
-use crate::paint::{validate_text_variant_scope, PageLayerTree};
+use crate::paint::PageLayerTree;
 use crate::renderer::layer_renderer::LayerRenderResult;
 
 /// Placement of a page on a host-owned Skia canvas.
@@ -31,6 +31,21 @@ impl Default for SkiaSurfaceRenderOptions {
             origin_x: 0.0,
             origin_y: 0.0,
             background_color: None,
+        }
+    }
+}
+
+/// Destination and optional page background for a shared replay.
+pub(crate) struct ReplayCanvas<'a> {
+    pub(super) canvas: &'a Canvas,
+    pub(super) background: Option<skia_safe::Color>,
+}
+
+impl<'a> From<&'a Canvas> for ReplayCanvas<'a> {
+    fn from(canvas: &'a Canvas) -> Self {
+        Self {
+            canvas,
+            background: None,
         }
     }
 }
@@ -117,19 +132,15 @@ impl SkiaLayerRenderer {
         {
             return Err(invalid());
         }
-        // Validate before an optional clear. The shared replay validates again
-        // for its internal callers, which do not all use this host boundary.
-        validate_text_variant_scope(tree).map_err(|error| {
-            HwpError::RenderError(format!("invalid PageLayerTree text contract: {error}"))
-        })?;
-
         let _restore = AutoCanvasRestore::guard(canvas, true);
         canvas.concat(&placement);
         canvas.clip_rect(page, None, false);
-        if let Some(color) = options.background_color {
-            // clear ignores the CTM but respects both the host and page clips.
-            canvas.clear(colorref_to_skia(color, 1.0));
-        }
-        self.render_page_to_canvas_strict(canvas, tree, fallback_raster_scale)
+        let target = ReplayCanvas {
+            canvas,
+            background: options
+                .background_color
+                .map(|color| colorref_to_skia(color, 1.0)),
+        };
+        self.render_page_to_canvas_strict(target, tree, fallback_raster_scale)
     }
 }
