@@ -821,6 +821,9 @@
                         </Grid>
                         <CheckBox x:Name="ChatAutoApprove" Content="이 대화의 문서 수정 자동 승인" MinHeight="28"
                                   Checked="OnChatAutoApproveChanged" Unchecked="OnChatAutoApproveChanged" AutomationProperties.AutomationId="LocalAgentChatAutoApprove"/>
+                        <CheckBox x:Name="ChatReviewImages" Content="큰 수정 후 AI에 쪽 이미지 보내 검토"
+                                  MinHeight="28" Unchecked="OnChatReviewImagesUnchecked"
+                                  AutomationProperties.AutomationId="LocalAgentChatReviewImages" />
                         <Button x:Name="ChatApproveBatch" Visibility="Collapsed" HorizontalAlignment="Stretch"
                                 Click="OnApproveChatBatchClicked" AutomationProperties.AutomationId="LocalAgentChatApproveBatch" />
                         <Button x:Name="ChatPreviewBatch" Content="수정안 묶음 쪽 비교" Visibility="Collapsed" HorizontalAlignment="Stretch"

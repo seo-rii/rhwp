@@ -23,6 +23,8 @@ public sealed partial class DocumentEditor
         private readonly Action<LocalAgentEdit> showEdit;
         private readonly string instruction;
         private readonly Dictionary<int, string> toolNames = [];
+        internal HashSet<uint> ReviewedLayoutPages { get; } = [];
+        private readonly HashSet<string> layoutNotes = new(StringComparer.Ordinal);
         private bool posted, finished, writing;
         private string? notice;
 
@@ -41,6 +43,15 @@ public sealed partial class DocumentEditor
             });
             review.ToolActivity += (call, started) => Post(() => ToolChanged(call, started));
             review.EditChanged += edit => Post(() => showEdit(edit));
+        }
+
+        internal void AddLayoutReview(string message)
+        {
+            if (layoutNotes.Count >= 12 || !layoutNotes.Add(message)) return;
+            var note = ChatText(message, 12, selectable: true);
+            AutomationProperties.SetName(note, message);
+            thread.Children.Add(editor.ChatCard(note));
+            editor.FollowChatEnd();
         }
 
         private void Changed(LocalAgentTranscript.Span span)
