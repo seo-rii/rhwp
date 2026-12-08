@@ -219,11 +219,14 @@ internal static class LocalAgentMcpServer
                         {
                             token.ThrowIfCancellationRequested();
                             if (!review.IsCurrent(context)) throw new InvalidOperationException("The captured document has changed.");
+                            string description = image.NormalizedRegion is { } box
+                                ? FormattableString.Invariant($"Document page {image.Page} region x={box.X}, y={box.Y}, width={box.Width}, height={box.Height} ({image.Width} × {image.Height} pixels).")
+                                : $"Document page {image.Page} ({image.Width} × {image.Height} pixels).";
                             return new
                             {
                                 content = new object[]
                                 {
-                                    new { type = "text", text = $"Document page {image.Page} ({image.Width} × {image.Height} pixels)." },
+                                    new { type = "text", text = description },
                                     new { type = "image", mimeType = "image/png", data = image.Png },
                                 },
                                 isError = false,
