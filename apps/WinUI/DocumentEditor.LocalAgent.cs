@@ -15,9 +15,11 @@ public sealed partial class DocumentEditor
         ClearChatPreview();
         selectionAgentRequest?.Cancel();
         chatRequest?.Cancel();
+        CancelChatImageReview();
         try
         {
-            await Task.WhenAll(selectionAgentRun ?? Task.CompletedTask, chatAgentRun ?? Task.CompletedTask, agentComparisonCleanup);
+            await Task.WhenAll(selectionAgentRun ?? Task.CompletedTask, chatAgentRun ?? Task.CompletedTask,
+                agentComparisonCleanup, chatImageReviewRun);
         }
         catch (OperationCanceledException)
         {

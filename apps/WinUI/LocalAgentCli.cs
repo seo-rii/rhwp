@@ -74,7 +74,7 @@ internal static partial class LocalAgentCli
         LocalAgentModelOptions? options = null) => InWorkspaceAsync(provider, (exe, workspace) =>
     {
         string app = Environment.ProcessPath ?? throw new InvalidOperationException("RHWP 실행 파일을 확인할 수 없습니다.");
-        string[] arguments = ChatProviderArguments(provider, app, Path.GetFileName(workspace), review.Context, options);
+        string[] arguments = ChatProviderArguments(provider, app, Path.GetFileName(workspace), review.Context, options, review.ImageOnly);
         return ExchangeChatAsync(provider, CreateProviderStartInfo(provider, exe, workspace, arguments), prompt, review, onText, cancellation);
     });
 
@@ -86,7 +86,7 @@ internal static partial class LocalAgentCli
         Task server = LocalAgentMcpServer.ServeAsync(session, review, bridge.Token);
         try
         {
-            string response = await RunStreamingAsync(provider, start, prompt, LocalAgentMcpServer.ToolNames(review.Initial), onText, review, cancellation).ConfigureAwait(false);
+            string response = await RunStreamingAsync(provider, start, prompt, LocalAgentMcpServer.ToolNames(review.Initial, review.ImageOnly), onText, review, cancellation).ConfigureAwait(false);
             if (!review.Discovered)
                 throw new InvalidOperationException($"{DisplayName(provider)}에서 RHWP MCP 연결을 확인할 수 없습니다.");
             return new(response, review);
@@ -143,10 +143,10 @@ internal static partial class LocalAgentCli
     }
 
     internal static string[] ChatProviderArguments(LocalAgentProvider provider, string app, string session, LocalAgentContext context,
-        LocalAgentModelOptions? options = null)
+        LocalAgentModelOptions? options = null, bool imageOnly = false)
     {
         var modelArguments = (options ?? new()).Arguments(provider);
-        string[] tools = LocalAgentMcpServer.ToolNames(context);
+        string[] tools = LocalAgentMcpServer.ToolNames(context, imageOnly);
         if (provider == LocalAgentProvider.Codex)
         {
             string[] isolated = ProviderArguments(provider);
@@ -171,7 +171,7 @@ internal static partial class LocalAgentCli
             .. modelArguments, "--restricted", "--tools", "",
             "--setting-sources", "", "--strict-mcp-config", "--mcp-config", config,
             "--permission-mode", "dontAsk", "--allowedTools", string.Join(",", tools.Select(name => $"mcp__rhwp__{name}")),
-            "--no-chrome", "--no-session-persistence", "--max-turns", "128", "--disable-slash-commands",
+            "--no-chrome", "--no-session-persistence", "--max-turns", imageOnly ? "8" : "128", "--disable-slash-commands",
         ];
     }
 

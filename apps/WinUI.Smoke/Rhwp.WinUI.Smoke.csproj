@@ -23,6 +23,7 @@
     <Compile Include="../WinUI/LocalAgentReview.cs" Link="LocalAgentReview.cs" />
     <Compile Include="../WinUI/LocalAgentTranscript.cs" Link="LocalAgentTranscript.cs" />
     <Compile Include="../WinUI/LocalAgentStreaming.cs" Link="LocalAgentStreaming.cs" />
+    <Compile Include="../WinUI/LocalAgentLayoutReview.cs" Link="LocalAgentLayoutReview.cs" />
     <Compile Include="../WinUI/LocalAgentCli.cs" Link="LocalAgentCli.cs" />
     <Compile Include="../WinUI/LocalAgentMcpServer.cs" Link="LocalAgentMcpServer.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.cs" Link="NativeWorkerDispatcher.cs" />

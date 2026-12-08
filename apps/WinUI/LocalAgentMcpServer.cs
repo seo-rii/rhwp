@@ -87,7 +87,7 @@ internal static class LocalAgentMcpServer
     internal static async Task RunAsync(TextReader input, TextWriter output, LocalAgentReview review, CancellationToken token)
     {
         bool initialized = false;
-        var allowed = ToolNames(review.Initial).ToHashSet(StringComparer.Ordinal);
+        var allowed = ToolNames(review.Initial, review.ImageOnly).ToHashSet(StringComparer.Ordinal);
         await foreach (string line in ReadLinesAsync(input, MaxMessageLength, token).ConfigureAwait(false))
         {
             JsonElement? id = null;
@@ -129,7 +129,7 @@ internal static class LocalAgentMcpServer
                         result = new { };
                         break;
                     case "tools/list" when initialized:
-                        result = new { tools = Tools(review.Initial) };
+                        result = new { tools = Tools(review.Initial, allowed, review.ImageOnly) };
                         review.Discovered = true;
                         break;
                     case "tools/call" when initialized:
@@ -151,10 +151,11 @@ internal static class LocalAgentMcpServer
         async Task<object> CallTool(JsonElement parameters)
         {
             string? name = GetString(parameters, "name");
-            var call = name is not null && allowed.Contains(name)
-                ? review.StartTool(name) : null;
+            if (name is null || !allowed.Contains(name))
+                return TextResult("This tool is unavailable for the current request.", isError: true);
+            var call = review.StartTool(name);
             try { return await ExecuteTool(parameters, name, call).ConfigureAwait(false); }
-            finally { if (call is not null) review.FinishTool(call); }
+            finally { review.FinishTool(call); }
         }
 
         async Task<object> ExecuteTool(JsonElement parameters, string? name, LocalAgentToolCall? call)
@@ -279,12 +280,14 @@ internal static class LocalAgentMcpServer
     private static string ProposalTool(LocalAgentContext context) =>
         context.Scope == "page" ? "propose_page_edit" : "propose_replacement";
 
-    internal static string[] ToolNames(LocalAgentContext context) =>
+    internal static string[] ToolNames(LocalAgentContext context, bool imageOnly = false) =>
+        imageOnly ? ["read_page_image"] :
         [.. (context.CanPropose ? new[] { "read_context", ProposalTool(context), "review_edits" } : ["read_context"]),
          .. LocalAgentDocumentTools.For(context).Select(t => t.Name)];
 
-    private static object[] Tools(LocalAgentContext context) =>
-        [.. CoreTools(context), .. LocalAgentDocumentTools.For(context).Select(t => (object)new
+    private static object[] Tools(LocalAgentContext context, HashSet<string> allowed, bool imageOnly) =>
+        [.. (imageOnly ? [] : CoreTools(context)),
+         .. LocalAgentDocumentTools.For(context).Where(t => allowed.Contains(t.Name)).Select(t => (object)new
         {
             name = t.Name, description = t.Description, inputSchema = t.InputSchema,
             annotations = new { readOnlyHint = t.Read is not null, openWorldHint = false },
