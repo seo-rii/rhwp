@@ -330,6 +330,63 @@ mod image_adjustment_regressions {
         images
     }
 
+    #[test]
+    fn six_hancom_shape_hatches_export_as_tiling_patterns() {
+        // HWP and the matching Hancom 2024 HWPX contain six hatch rows and
+        // a solid control. Both independent Print references are in pdf/issue8978.
+        for bytes in [
+            include_bytes!("../samples/issue8978/fill-patterns-0-6.hwp").as_slice(),
+            include_bytes!("../samples/issue8978/fill-patterns-0-6.hancom2024.hwpx").as_slice(),
+        ] {
+            let doc = rhwp::DocumentCore::from_bytes(bytes).unwrap();
+            let pdf = doc.render_page_pdf_direct_native(0).unwrap();
+            let tiles: Vec<_> = issue_4764_pdf_image_streams(&pdf)
+                .into_iter()
+                .filter(|image| (image.width, image.height) == (8, 8))
+                .collect();
+            assert_eq!(tiles.len(), 6);
+            assert_eq!(
+                pdf.windows(b"/PatternType 1".len())
+                    .filter(|w| *w == b"/PatternType 1")
+                    .count(),
+                6
+            );
+            for hatch in 0..6 {
+                assert!(
+                    tiles
+                        .iter()
+                        .any(
+                            |tile| tile.pixels.chunks_exact(3).enumerate().all(|(i, rgb)| {
+                                let (x, y) = (i % 8, i / 8);
+                                let distance = |phase: usize| (phase % 8).min(8 - phase % 8);
+                                let falling = distance(x + 8 - y);
+                                let rising = distance(x + y);
+                                // The 100 dpi Print image has single diagonals near
+                                // 28 at the center and 184 on their flanks. At a
+                                // crossing the two flanks cover more of the same dot.
+                                let shade = match hatch {
+                                    0 if y == 0 => 0..=0,
+                                    1 if x == 0 => 0..=0,
+                                    4 if x == 0 || y == 0 => 0..=0,
+                                    5 if falling == 0 && rising == 0 => 0..=0,
+                                    5 if falling == 1 && rising == 1 => 110..=160,
+                                    2 if falling == 0 => 1..=50,
+                                    3 if rising == 0 => 1..=50,
+                                    5 if falling.min(rising) == 0 => 1..=50,
+                                    2 if falling == 1 => 160..=212,
+                                    3 if rising == 1 => 160..=212,
+                                    5 if falling.min(rising) == 1 => 160..=212,
+                                    _ => 255..=255,
+                                };
+                                rgb[0] == rgb[1] && rgb[1] == rgb[2] && shade.contains(&rgb[0])
+                            })
+                        ),
+                    "missing hatch {hatch}"
+                );
+            }
+        }
+    }
+
     fn issue_4764_pdf_images_contain_rgb(
         images: &[Issue4764PdfImageStream],
         expected: [u8; 3],
@@ -1253,6 +1310,37 @@ mod direct_pdf_preflight_contract {
 
     fn leaf(ops: Vec<PaintOp>) -> LayerNode {
         LayerNode::leaf(bounds(), None, ops)
+    }
+
+    #[test]
+    fn malformed_hatches_still_fail_preflight_and_export() {
+        for (pattern_type, tile_size) in [
+            (-1, 7.68),
+            (6, 7.68),
+            (0, 0.0),
+            (0, -8.0),
+            (0, f64::NAN),
+            (0, f64::INFINITY),
+            (0, f64::MAX),
+            (0, f64::MIN_POSITIVE),
+        ] {
+            let mut op = rectangle(1.0);
+            let PaintOp::Rectangle { rect, .. } = &mut op else {
+                unreachable!()
+            };
+            rect.style.pattern = Some(PatternFillInfo {
+                pattern_type,
+                tile_size,
+                background_color: 0xffffff,
+                pattern_color: 0,
+            });
+            let pages = [page(leaf(vec![op]))];
+            let report = preflight_direct_pdf(&pages, &Default::default(), Default::default());
+            assert_eq!(report.issues[0].reason, Reason::UnsupportedPatternFill);
+            assert!(layer_trees_to_pdf(&pages)
+                .unwrap_err()
+                .contains("pattern fill"));
+        }
     }
 
     #[test]
@@ -2234,4 +2322,297 @@ fn direct_pdf_subsets_the_original_font_without_losing_text_or_metrics() {
         std::fs::read(path).unwrap() == source,
         "the source font was changed"
     );
+}
+
+#[test]
+fn six_conical_print_cells_use_physical_angles_and_export_a_pdf_sweep_shader() {
+    use rhwp::paint::RenderProfile;
+    use rhwp::renderer::skia::SkiaLayerRenderer;
+
+    let doc = rhwp::DocumentCore::from_bytes(include_bytes!(
+        "fixtures/gradient/conical-center-contract.hwpx"
+    ))
+    .unwrap();
+    let quarter_turn = rhwp::DocumentCore::from_bytes(include_bytes!(
+        "fixtures/gradient/conical-center-angle90-diagnostic.hwpx"
+    ))
+    .unwrap();
+    // Independent Hancom 2020 Print, pdf/issue536/conical-center-*-2020.pdf.
+    // At 90 degrees the same colors start at the top instead of the right.
+    let colors: [[u8; 3]; 5] = [
+        [200, 204, 248],
+        [213, 216, 249],
+        [228, 230, 251],
+        [241, 242, 253],
+        [255, 255, 255],
+    ];
+    let pages = [
+        (201, 216, 240, 240, 60),
+        (241, 176, 320, 160, 40),
+        (161, 256, 160, 320, 40),
+        (81, 176, 320, 160, 40),
+        (401, 176, 320, 160, 40),
+        (241, 96, 320, 160, 40),
+    ];
+    for (active_doc, rotated) in [(&doc, false), (&quarter_turn, true)] {
+        assert_eq!(active_doc.page_count(), 6);
+        for (page, (cx, cy, w, h, r)) in pages.into_iter().enumerate() {
+            let tree = active_doc
+                .build_page_layer_tree_with_profile(page as u32, RenderProfile::Print)
+                .unwrap();
+            assert!(tree.to_json().contains("\"conicalCenter\""));
+            let raster = SkiaLayerRenderer::new()
+                .render_pixels_with_options(&tree, Default::default())
+                .unwrap();
+            for radius in [r, r + r / 2] {
+                let diagonal = (f64::from(radius) / 2.0_f64.sqrt()).round() as i32;
+                for (dx, dy, band) in [
+                    (radius, 0, 0),
+                    (diagonal, diagonal, 1),
+                    (0, radius, 2),
+                    (-diagonal, diagonal, 3),
+                    (-radius, 0, 4),
+                    (-diagonal, -diagonal, 3),
+                    (0, -radius, 2),
+                    (diagonal, -diagonal, 1),
+                ] {
+                    let (x, y) = if rotated {
+                        (cx + dy, cy - dx)
+                    } else {
+                        (cx + dx, cy + dy)
+                    };
+                    if !(84..81 + w - 3).contains(&x) || !(99..96 + h - 3).contains(&y) {
+                        continue;
+                    }
+                    let offset = y as usize * raster.stride + x as usize * 4;
+                    for (actual, printed) in
+                        raster.bytes[offset..offset + 3].iter().zip(colors[band])
+                    {
+                        assert!(
+                            actual.abs_diff(printed) <= 2,
+                            "rotated={rotated} page {} at ({x}, {y}): {actual} vs {printed}",
+                            page + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let rotated_pdf = quarter_turn.render_document_pdf_direct_native().unwrap();
+    assert_complete_pdf(&rotated_pdf);
+    let dictionaries = String::from_utf8_lossy(&rotated_pdf);
+    assert!(dictionaries.contains("/ShadingType 1"));
+    assert!(dictionaries.contains("/FunctionType 4"));
+    let pdf = doc.render_document_pdf_direct_native().unwrap();
+    assert_complete_pdf(&pdf);
+    let dictionaries = String::from_utf8_lossy(&pdf);
+    assert!(dictionaries.contains("/ShadingType 1"));
+    assert!(dictionaries.contains("/FunctionType 4"));
+
+    // On the third page Hancom Print's band crossing 104–108 degrees is
+    // RGB 232, 234, 252. A Type 4 constant rounded below the source interval
+    // makes a truncating PDF reader replay the band one level darker.
+    let output = pdf_oxide::PdfDocument::from_bytes_with_limits(pdf, Default::default()).unwrap();
+    let page = output.get_page(2).unwrap();
+    let resources = output
+        .resolve_object(&page.as_dict().unwrap()["Resources"])
+        .unwrap();
+    let patterns = output
+        .resolve_object(&resources.as_dict().unwrap()["Pattern"])
+        .unwrap();
+    let has_band = patterns.as_dict().unwrap().values().any(|pattern| {
+        let pattern = output.resolve_object(pattern).unwrap();
+        let Some(shading) = pattern.as_dict().unwrap().get("Shading") else {
+            return false;
+        };
+        let shading = output.resolve_object(shading).unwrap();
+        let shading = shading.as_dict().unwrap();
+        if shading["ShadingType"].as_integer() != Some(1) {
+            return false;
+        }
+        let function = output.resolve_object(&shading["Function"]).unwrap();
+        let program = String::from_utf8(function.decode_stream_data().unwrap()).unwrap();
+        let tokens: Vec<_> = program.split_ascii_whitespace().collect();
+        tokens.windows(3).any(|triple| {
+            triple.iter().zip([232, 234, 252]).all(|(token, expected)| {
+                token
+                    .parse::<f64>()
+                    .is_ok_and(|value| (value * 255.0) as u8 == expected)
+            })
+        })
+    });
+    assert!(
+        has_band,
+        "the PDF sweep program must preserve the Print band's RGB values"
+    );
+}
+
+#[test]
+fn ninety_degree_conical_print_rotates_the_ramp_about_the_same_center() {
+    use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
+    use rhwp::renderer::layer_renderer::LayerRenderer;
+    use rhwp::renderer::render_tree::{BoundingBox, RectangleNode};
+    use rhwp::renderer::skia::SkiaLayerRenderer;
+    use rhwp::renderer::svg_layer::SvgLayerRenderer;
+    use rhwp::renderer::{expand_gradient_steps, GradientFillInfo, ShapeStyle};
+
+    let tree = |angle| {
+        let bounds = BoundingBox::new(10.5, 8.5, 160.0, 120.0);
+        let (colors, positions) = expand_gradient_steps(&[0x00f8ccc8, 0x00ffffff], &[], 50, 50);
+        let gradient = GradientFillInfo {
+            gradient_type: 3,
+            angle,
+            center_x: 40,
+            center_y: 60,
+            colors,
+            positions,
+        };
+        let shape = RectangleNode::new(0.0, ShapeStyle::default(), Some(Box::new(gradient)));
+        PageLayerTree::with_profile(
+            180.0,
+            140.0,
+            LayerNode::leaf(bounds, None, vec![PaintOp::rectangle(bounds, shape)]),
+            RenderProfile::Print,
+        )
+    };
+
+    let original = tree(0);
+    let rotated = tree(90);
+    for tree in [&original, &rotated] {
+        assert!(tree
+            .to_json()
+            .contains("\"conicalCenter\":[74.500000,80.500000]"));
+    }
+
+    let renderer = SkiaLayerRenderer::new();
+    let original_pixels = renderer
+        .render_pixels_with_options(&original, Default::default())
+        .unwrap();
+    let rotated_pixels = renderer
+        .render_pixels_with_options(&rotated, Default::default())
+        .unwrap();
+    let original_at = |x: i32, y: i32| {
+        let offset = y as usize * original_pixels.stride + x as usize * 4;
+        &original_pixels.bytes[offset..offset + 4]
+    };
+    let rotated_at = |x: i32, y: i32| {
+        let offset = y as usize * rotated_pixels.stride + x as usize * 4;
+        &rotated_pixels.bytes[offset..offset + 4]
+    };
+    // The centers lie on pixel centers, not on pixel edges. Rays away from
+    // band boundaries must move together by a quarter turn toward the top.
+    for (dx, dy) in [(44, 0), (2, 44), (-2, 44), (-44, 0), (3, -31), (-31, -3)] {
+        assert_eq!(original_at(74 + dx, 80 + dy), rotated_at(74 + dy, 80 - dx));
+    }
+    assert_eq!(rotated_at(74, 36), [200, 204, 248, 255]);
+    assert_eq!(rotated_at(74, 124), [255, 255, 255, 255]);
+    assert!(
+        rotated_at(118, 78)[0] < rotated_at(118, 82)[0],
+        "east remains a hard band edge"
+    );
+
+    let first_sector_ray = |tree: &PageLayerTree| {
+        let mut renderer = SvgLayerRenderer::new();
+        renderer.render_page(tree).unwrap();
+        let (_, pattern) = renderer.output().split_once("<pattern ").unwrap();
+        let (pattern, _) = pattern.split_once("</pattern>").unwrap();
+        assert_eq!(pattern.matches("<path ").count(), 49);
+        let (_, path) = pattern.split_once("<path d=\"M74.5 80.5L").unwrap();
+        let (end, _) = path.split_once('A').unwrap();
+        let (x, y) = end.split_once(' ').unwrap();
+        (
+            x.parse::<f64>().unwrap() - 74.5,
+            y.parse::<f64>().unwrap() - 80.5,
+        )
+    };
+    let (east_x, east_y) = first_sector_ray(&original);
+    let (north_x, north_y) = first_sector_ray(&rotated);
+    assert!(east_x > 0.0 && north_y < 0.0);
+    assert!((east_y - north_x).abs() < 1e-9);
+    assert!((east_x + north_y).abs() < 1e-9);
+}
+
+#[test]
+fn conical_print_admission_rejects_unmeasured_ramps_and_rotations() {
+    use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
+    use rhwp::renderer::pdf::{
+        layer_trees_to_pdf, preflight_direct_pdf, DirectPdfPreflightLimits,
+        DirectPdfPreflightReason as Reason,
+    };
+    use rhwp::renderer::render_tree::{BoundingBox, RectangleNode};
+    use rhwp::renderer::{expand_gradient_steps, GradientFillInfo, ShapeStyle};
+
+    let ramp: &[u32] = &[0x00ff00, 0xff0000];
+    let three_colors: &[u32] = &[0x00ff00, 0xffffff, 0xff0000];
+    let unsupported = Some(Reason::UnsupportedGradientType);
+    let collapsed = Some(Reason::InvalidConicalGradientCenter);
+    let large_x = f64::from(1u32 << 27);
+    for (kind, angle, steps, midpoint, colors, x, recognized, rejected) in [
+        (3, 0, 50, 50, ramp, 0.0, true, None),
+        (3, 90, 50, 50, ramp, 0.0, true, None),
+        (3, 45, 50, 50, ramp, 0.0, false, unsupported),
+        (3, -90, 50, 50, ramp, 0.0, false, unsupported),
+        (3, 0, 8, 50, ramp, 0.0, false, unsupported),
+        (3, 0, 50, 20, ramp, 0.0, false, unsupported),
+        (3, 0, 50, 50, three_colors, 0.0, false, unsupported),
+        (3, 90, 8, 50, ramp, 0.0, false, unsupported),
+        (3, 90, 50, 20, ramp, 0.0, false, unsupported),
+        (3, 90, 50, 50, three_colors, 0.0, false, unsupported),
+        (2, 0, 50, 50, ramp, 0.0, false, None),
+        (4, 0, 50, 50, ramp, 0.0, false, unsupported),
+        (3, 0, 50, 50, ramp, large_x, true, collapsed),
+        (3, 90, 50, 50, ramp, large_x, true, collapsed),
+    ] {
+        let bounds = BoundingBox::new(x, 0.0, 120.0, 60.0);
+        let (colors, positions) = expand_gradient_steps(colors, &[], steps, midpoint);
+        let gradient = GradientFillInfo {
+            gradient_type: kind,
+            angle,
+            center_x: 50,
+            center_y: 50,
+            colors,
+            positions,
+        };
+        let op = PaintOp::rectangle(
+            bounds,
+            RectangleNode::new(0.0, ShapeStyle::default(), Some(Box::new(gradient))),
+        );
+        let tree = PageLayerTree::with_profile(
+            120.0,
+            60.0,
+            LayerNode::leaf(bounds, None, vec![op]),
+            RenderProfile::Print,
+        );
+        assert_eq!(tree.to_json().contains("\"conicalCenter\""), recognized);
+        let pages = std::slice::from_ref(&tree);
+        let report = preflight_direct_pdf(
+            pages,
+            &DirectPdfExportOptions::default(),
+            DirectPdfPreflightLimits::default(),
+        );
+        let should_export_conical = recognized && rejected.is_none();
+        assert_eq!(
+            report
+                .issues
+                .iter()
+                .map(|issue| issue.reason)
+                .collect::<Vec<_>>(),
+            rejected.into_iter().collect::<Vec<_>>(),
+            "kind={kind}, angle={angle}, steps={steps}, midpoint={midpoint}, x={x}"
+        );
+        if should_export_conical {
+            assert!(report.is_admitted());
+            // Only this shape can contribute shading or images to the PDF.
+            let pdf = layer_trees_to_pdf(pages).expect("conical-only vector PDF");
+            assert_complete_pdf(&pdf);
+            let dictionaries = String::from_utf8_lossy(&pdf);
+            assert!(dictionaries.contains("/ShadingType 1"));
+            assert!(dictionaries.contains("/FunctionType 4"));
+            assert!(
+                !dictionaries.contains("/ShadingType 3"),
+                "radial substitute"
+            );
+            assert!(!dictionaries.contains("/Subtype /Image"), "raster fallback");
+        }
+    }
 }

@@ -345,7 +345,9 @@ fn execute(
                     include_shapes,
                     include_equations,
                 )? {
-                    Some(DrawingObjectHit::Picture(picture)) => (Some(picture), None, None),
+                    Some(DrawingObjectHit::Picture(picture)) => {
+                        (Some(picture.into_object()), None, None)
+                    }
                     Some(DrawingObjectHit::Shape(shape)) => (None, Some(shape), None),
                     Some(DrawingObjectHit::Equation(mut equation)) => {
                         if equation.editable && matches!(&doc.owner, DocumentOwner::Viewer(_)) {
