@@ -19,6 +19,14 @@ if (args is ["--proofreading-fixture", var proofreadingMode, var proofreadingArg
     return;
 }
 
+if (args is ["--agent-layout-review"] or ["--agent-layout-review-native"])
+{
+    await LocalAgentSmoke.CheckLayoutReviewPolicyAsync();
+    if (args[0].EndsWith("-native", StringComparison.Ordinal))
+        await LocalAgentSmoke.CheckNativeLayoutReviewAsync();
+    return;
+}
+
 if (args is ["--local-agent-formatting-contract-only"] or ["--local-agent-formatting-contract-only", _])
 {
     await LocalAgentFormattingSmoke.RunAsync(args.Length == 2 ? args[1] : null);
@@ -426,6 +434,8 @@ await SearchSmoke.RunAsync(args[1]);
 await ProofreadingSmoke.RunAsync();
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();
+await LocalAgentSmoke.CheckLayoutReviewPolicyAsync();
+await LocalAgentSmoke.CheckNativeLayoutReviewAsync();
 await LocalAgentSmoke.RunAsync();
 if (testLivePdf)
     await LivePdfSmoke.RunAsync(expectExport: true, multipageDocument: args[0]);
