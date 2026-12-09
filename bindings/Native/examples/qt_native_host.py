@@ -677,17 +677,29 @@ class NativeWindow(QMainWindow):
             self.page_load_token = None
             self.rebuild_view()
             return
+        batch = getattr(self.worker, "supports_page_dimensions", False)
         def loaded(result):
             if token is not self.page_load_token:
                 return
             if target != self.geometry_key():
                 self.load_page_size(page, count, load)
                 return
-            size = result["size"]
-            sizes.append({"width": size["width"], "height": size["height"]})
-            self.load_page_size(page + 1, count, load)
+            if batch:
+                dimensions = result["pages"]
+                if len(dimensions) != count:
+                    self.loading_pages = False
+                    self.page_load_token = None
+                    self.pages.clear()
+                    self.fail("받은 쪽 크기의 개수가 문서의 쪽 수와 다릅니다.")
+                    return
+            else:
+                dimensions = [result["size"]]
+            sizes.extend({"width": size["width"], "height": size["height"]} for size in dimensions)
+            self.load_page_size(len(sizes), count, load)
         def request(_):
             if token is self.page_load_token and target == self.geometry_key():
+                if batch:
+                    return {"op": "pageDimensions", "pageCount": count}
                 return {"op": "pageSize", "page": page}
         if not self.enqueue([request], loaded, page_load_token=token):
             self.loading_pages = False
