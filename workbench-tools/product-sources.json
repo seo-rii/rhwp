@@ -1,8 +1,8 @@
 {
-  "core": "b9d525c57e3004d5234c92e523aae8e360245529",
-  "app": "b9d525c57e3004d5234c92e523aae8e360245529",
-  "appTree": "bffa144b95121a98a3283575493d7807273d8796",
-  "coreTree": "bffa144b95121a98a3283575493d7807273d8796",
+  "core": "38f79d8e04ba8f87b9784facc3505698e5310e57",
+  "app": "38f79d8e04ba8f87b9784facc3505698e5310e57",
+  "appTree": "f478c35f9954d9b1f522ef3ad2beb770eeaa1655",
+  "coreTree": "f478c35f9954d9b1f522ef3ad2beb770eeaa1655",
   "inputs": {
     "apps/AppKit": "719dce9e3cb413b239b03de2b73f9bf8fdb19eb3",
     "apps/WinUI": "c9ccf4feec551e040bccc0091d513c6ca2cf2734",
@@ -13,7 +13,7 @@
     "build.rs": "a3103a33faf38a899edb68f64fd0739dd4950787",
     "crates": "a27f3d1c546a224f394aaf48716ea28b1a574d72",
     "data": "0075aad0d0f8d69295e780362c76225cf6fb0b1e",
-    "src": "17fa4d2b0b03c7c0401c04c6be3624fdca27f679",
+    "src": "1e021c27d27523536efc566da2e57f419caf5e4a",
     "template": "00f489a300c2347f81c02b5038d8f744d2a38039",
     "ttfs": "790e77203ea8f9950c4a24c04c870c3c0234880b",
     "vendor": "e4d530bf15c5ba159e7dc16f35c531566d7f26e7",
