@@ -1791,6 +1791,12 @@ impl HwpDocument {
         self.get_page_info_native(page_num).map_err(|e| e.into())
     }
 
+    /// 모든 쪽의 정보를 문서 순서의 JSON 배열로 반환한다.
+    #[wasm_bindgen(js_name = getAllPageInfo)]
+    pub fn get_all_page_info(&self) -> String {
+        self.get_all_page_info_native()
+    }
+
     /// 구역의 용지 설정(PageDef)을 HWPUNIT 원본값으로 반환한다.
     #[wasm_bindgen(js_name = getPageDef)]
     pub fn get_page_def(&self, section_idx: u32) -> Result<String, JsValue> {
@@ -6367,6 +6373,12 @@ impl HwpDocument {
     #[wasm_bindgen(js_name = getFieldList)]
     pub fn get_field_list(&self) -> String {
         self.get_field_list_json()
+    }
+
+    /// HwpCtrl 커서와 같은 스트림 위치로 필드 목록을 조회한다.
+    #[wasm_bindgen(js_name = getFieldListForCursor)]
+    pub fn get_field_list_for_cursor(&self) -> String {
+        self.get_field_list_for_cursor_json()
     }
 
     /// field_id로 필드 값을 조회한다.
