@@ -134,15 +134,18 @@ public sealed partial class DocumentEditor
                 ReferenceEquals(focusBeforeOpening, FocusManager.GetFocusedElement(Root.XamlRoot)))
                 CloseObjectPropertiesButton.Focus(FocusState.Programmatic);
         });
+        var action = ObjectPropertiesAction.Cancel;
         try
         {
-            return await result.Task;
+            action = await result.Task;
+            return action;
         }
         finally
         {
             objectPropertiesPane = null;
             CloseEditorSidePanel(EditorSidePanel.Properties);
-            if (panelSlide.Animation is null || panelSlide.Open)
+            // The new window reuses these fields before the panel finishes sliding closed.
+            if (action == ObjectPropertiesAction.PopOut || panelSlide.Animation is null || panelSlide.Open)
                 ObjectPropertiesFields.Content = null;
         }
     }
