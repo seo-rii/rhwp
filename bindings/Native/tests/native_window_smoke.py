@@ -1471,12 +1471,12 @@ class AdapterTests(unittest.TestCase):
         window.load_page_size(0, 2)
         window.pump()
         window.pending = None
-        window.step_done({"ok": True, "size": {"width": 100, "height": 200}})
+        window.step_done({"ok": True, "size": {"width": 100, "height": 200, "section": 0, "sectionCount": 2}})
         window.pump()
         self.assertEqual(window.pages, [])
         self.assertEqual(published, [])
         window.pending = None
-        window.step_done({"ok": True, "size": {"width": 120, "height": 240}})
+        window.step_done({"ok": True, "size": {"width": 120, "height": 240, "section": 1, "sectionCount": 2}})
         window.pump()
         self.assertEqual(window.pages, [{"width": 100, "height": 200}, {"width": 120, "height": 240}])
         self.assertEqual(published, [window.pages])

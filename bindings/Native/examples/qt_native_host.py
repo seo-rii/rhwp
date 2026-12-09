@@ -683,7 +683,8 @@ class NativeWindow(QMainWindow):
             if target != self.geometry_key():
                 self.load_page_size(page, count, load)
                 return
-            sizes.append(result["size"])
+            size = result["size"]
+            sizes.append({"width": size["width"], "height": size["height"]})
             self.load_page_size(page + 1, count, load)
         def request(_):
             if token is self.page_load_token and target == self.geometry_key():
