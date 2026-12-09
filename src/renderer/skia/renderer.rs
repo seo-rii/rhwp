@@ -1091,9 +1091,9 @@ impl SkiaLayerRenderer {
     /// replay-plane, clip, text-variant, and fallback policy. Surface setup
     /// such as clearing, CSS-pixel scaling, and page finalization remains the
     /// caller's responsibility.
-    pub(crate) fn render_page_to_canvas_strict(
+    pub(crate) fn render_page_to_canvas_strict<'a>(
         &self,
-        canvas: &Canvas,
+        canvas: impl Into<super::surface::ReplayCanvas<'a>>,
         tree: &PageLayerTree,
         fallback_raster_scale: f32,
     ) -> LayerRenderResult<()> {
@@ -1113,9 +1113,9 @@ impl SkiaLayerRenderer {
             .map(|_| ())
     }
 
-    fn render_page_to_canvas_with_options(
+    fn render_page_to_canvas_with_options<'a>(
         &self,
-        canvas: &Canvas,
+        canvas: impl Into<super::surface::ReplayCanvas<'a>>,
         tree: &PageLayerTree,
         fallback_raster_scale: f32,
         strict_resource_failures: bool,
@@ -1132,6 +1132,8 @@ impl SkiaLayerRenderer {
             && tree.profile == crate::paint::RenderProfile::Screen;
         let mut next_text_source_id = 0_u32;
         let diagnostics = RefCell::new(ReplayDiagnostics::new(tree));
+        let target = canvas.into();
+        let canvas = target.canvas;
         let cache_before = self.cache_stats();
         let image_before = self.image_cache.observations();
         let local_preparation = OnceCell::new();
@@ -1172,6 +1174,10 @@ impl SkiaLayerRenderer {
             cache_context.seed = cache_context
                 .seed
                 .and_then(|seed| super::cache::debug_key(&(seed, cache_context.bitmap_paper_grid)));
+        }
+        // Invalid page contracts must leave the host's existing pixels intact.
+        if let Some(background) = target.background {
+            canvas.clear(background);
         }
         let setup_time = setup_start.elapsed();
         let replay_start = Instant::now();
