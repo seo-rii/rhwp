@@ -1,6 +1,7 @@
 """Same-thread client for the native document worker and its nonblocking queue."""
 
 from collections import deque
+from functools import cached_property
 import math
 from pathlib import Path
 import sys
@@ -24,6 +25,10 @@ class NativeWorker:
     def _check_open(self):
         if self._closed:
             raise RuntimeError("native worker is closed")
+
+    @cached_property
+    def supports_page_dimensions(self):
+        return self.host.call("capabilities").get("workerPageDimensions", False)
 
     def submit(self, command):
         self._check_open()

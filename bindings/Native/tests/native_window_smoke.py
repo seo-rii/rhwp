@@ -1471,18 +1471,66 @@ class AdapterTests(unittest.TestCase):
         window.load_page_size(0, 2)
         window.pump()
         window.pending = None
-        window.step_done({"ok": True, "size": {"width": 100, "height": 200}})
+        window.step_done({"ok": True, "size": {"width": 100, "height": 200, "section": 0, "sectionCount": 2}})
         window.pump()
         self.assertEqual(window.pages, [])
         self.assertEqual(published, [])
         window.pending = None
-        window.step_done({"ok": True, "size": {"width": 120, "height": 240}})
+        window.step_done({"ok": True, "size": {"width": 120, "height": 240, "section": 1, "sectionCount": 2}})
         window.pump()
         self.assertEqual(window.pages, [{"width": 100, "height": 200}, {"width": 120, "height": 240}])
         self.assertEqual(published, [window.pages])
         window.finished = True
         window.io.shutdown(wait=True)
         window.close()
+
+    def test_worker_page_dimensions_publish_one_complete_document(self):
+        worker = IdleWorker()
+        worker.supports_page_dimensions = True
+        window = NativeWindow(None, worker=worker)
+        window.timer.stop()
+        window.actions.clear()
+        window.info = {"documentId": 7, "revision": 2}
+        published = []
+        window.rebuild_view = lambda: published.append(list(window.pages))
+        sizes = [{"width": 100 + i, "height": 200 + i} for i in range(383)]
+        try:
+            window.loading_pages = True
+            window.load_page_size(0, len(sizes))
+            window.pump()
+            self.assertEqual(worker.requests, [{"op": "pageDimensions", "pageCount": 383,
+                                                "target": window.target()}])
+            window.pending = None
+            window.step_done({"ok": True, "pages": sizes})
+            window.pump()
+            self.assertEqual(published, [sizes])
+            self.assertEqual(len(worker.requests), 1)
+        finally:
+            window.finished = True
+            window.io.shutdown(wait=True)
+            window.close()
+
+    def test_incomplete_worker_page_dimensions_are_not_published(self):
+        worker = IdleWorker()
+        worker.supports_page_dimensions = True
+        window = NativeWindow(None, worker=worker)
+        window.timer.stop()
+        window.actions.clear()
+        window.info = {"documentId": 7, "revision": 2}
+        try:
+            window.loading_pages = True
+            window.load_page_size(0, 2)
+            window.pump()
+            window.pending = None
+            window.step_done({"ok": True, "pages": [{"width": 100, "height": 200}]})
+            window.pump()
+            self.assertFalse(window.loading_pages)
+            self.assertFalse(window.pages)
+            self.assertTrue(window.errors)
+        finally:
+            window.finished = True
+            window.io.shutdown(wait=True)
+            window.close()
 
     def test_ime_caret_query_during_geometry_load_uses_no_partial_view(self):
         class NotReadyHost:

@@ -695,6 +695,12 @@ fn execute(
                 .page_size(page)
                 .map(|size| O::PageSize { target, page, size })
         }
+        C::PageDimensions { target, page_count } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let pages = doc.session().page_dimensions(page_count)?;
+            Ok(O::PageDimensions { target, pages })
+        }
         C::CaretRect { target, position } => {
             let doc = document(owner)?;
             doc.check(target)?;

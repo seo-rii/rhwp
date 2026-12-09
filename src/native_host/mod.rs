@@ -331,6 +331,25 @@ impl NativeDocumentSession {
         Ok(())
     }
 
+    fn page_dimensions(
+        &self,
+        page_count: u32,
+    ) -> Result<Vec<view::NativeViewSize>, NativeHostError> {
+        if page_count as usize > view::MAX_VIEW_PAGES || self.core.page_count() != page_count {
+            return Err(NativeHostError::InvalidArgument(
+                "unexpected view page count".into(),
+            ));
+        }
+        if page_count == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .core
+            .screen_page_dimensions()?
+            .map(|(width, height)| view::NativeViewSize { width, height })
+            .collect())
+    }
+
     pub fn render_page(&self, page: u32, scale: f64) -> Result<NativeFrame, NativeHostError> {
         self.check_page(page)?;
         Self::check_scale(scale)?;

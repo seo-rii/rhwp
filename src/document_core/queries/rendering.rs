@@ -1466,6 +1466,19 @@ impl DocumentCore {
         ))
     }
 
+    pub(crate) fn screen_page_dimensions(
+        &self,
+    ) -> Result<impl Iterator<Item = (f64, f64)> + '_, HwpError> {
+        // page_count() reports at least one page even before pagination produced it.
+        // Resolve that first page with the same checks as an individual screen query.
+        self.screen_page_metrics(0)?;
+        Ok(self
+            .pagination
+            .iter()
+            .flat_map(|section| &section.pages)
+            .map(|page| (page.layout.page_width, page.layout.page_height)))
+    }
+
     /// 페이지 레이어 트리를 생성하여 반환한다 (native bridge / backend replay용).
     pub fn build_page_layer_tree(&self, page_num: u32) -> Result<PageLayerTree, HwpError> {
         self.build_page_layer_tree_with_profile(page_num, RenderProfile::Screen)

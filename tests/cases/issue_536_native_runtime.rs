@@ -491,6 +491,124 @@ fn typed_geometry_queries_reuse_core_and_reject_stale_revision() {
 }
 
 #[test]
+fn worker_page_dimensions_match_page_size_and_reserve_only_the_requested_count() {
+    use rhwp::native_host::view::{NativeViewSize, MAX_VIEW_PAGES};
+
+    let mut runtime = NativeRuntime::spawn(NativeRuntimeConfig {
+        max_pending_bytes: std::mem::size_of::<NativeViewSize>(),
+        ..Default::default()
+    })
+    .unwrap();
+    let target = new(&mut runtime).target();
+    let Output::PageSize { size, .. } = run(&mut runtime, Command::PageSize { target, page: 0 })
+    else {
+        panic!("expected a page size");
+    };
+    let Output::PageDimensions {
+        pages,
+        target: returned,
+    } = run(
+        &mut runtime,
+        Command::PageDimensions {
+            target,
+            page_count: 1,
+        },
+    )
+    else {
+        panic!("expected view dimensions");
+    };
+    assert_eq!(returned, target);
+    assert_eq!(
+        pages,
+        vec![NativeViewSize {
+            width: size.width,
+            height: size.height
+        }]
+    );
+    for (count, error) in [
+        (2, NativeRuntimeError::ByteCapacity),
+        (
+            MAX_VIEW_PAGES as u32 + 1,
+            NativeRuntimeError::InvalidArgument,
+        ),
+    ] {
+        assert_eq!(
+            runtime
+                .try_submit(Command::PageDimensions {
+                    target,
+                    page_count: count
+                })
+                .unwrap_err()
+                .error,
+            error
+        );
+    }
+    runtime
+        .try_submit(Command::PageDimensions {
+            target,
+            page_count: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        next(&mut runtime).result.unwrap_err().code,
+        "invalidArgument"
+    );
+    let stale = NativeRuntimeTarget {
+        revision: target.revision + 1,
+        ..target
+    };
+    runtime
+        .try_submit(Command::PageDimensions {
+            target: stale,
+            page_count: 1,
+        })
+        .unwrap();
+    assert_eq!(next(&mut runtime).result.unwrap_err().code, "staleRevision");
+}
+
+#[test]
+fn worker_page_dimensions_preserve_mixed_section_geometry() {
+    let mut runtime = NativeRuntime::spawn(Default::default()).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("samples/semanticist21-20261124-rework/b5-adjacent.hwpx");
+    let opened = info(run(
+        &mut runtime,
+        Command::Open {
+            replace: None,
+            bytes: std::fs::read(path).unwrap(),
+            password: None,
+        },
+    ));
+    let target = opened.target();
+    let Output::PageDimensions { pages, .. } = run(
+        &mut runtime,
+        Command::PageDimensions {
+            target,
+            page_count: opened.page_count,
+        },
+    ) else {
+        panic!("expected view dimensions");
+    };
+    assert_eq!(pages.len(), opened.page_count as usize);
+    assert!(pages.windows(2).any(|pair| pair[0] != pair[1]));
+    for (index, dimensions) in pages.iter().enumerate() {
+        let Output::PageSize { size, .. } = run(
+            &mut runtime,
+            Command::PageSize {
+                target,
+                page: index as u32,
+            },
+        ) else {
+            panic!("expected a page size");
+        };
+        assert_eq!(
+            (dimensions.width, dimensions.height),
+            (size.width, size.height)
+        );
+    }
+}
+
+#[test]
 fn close_with_unread_completion_and_drop_never_wait_for_completion_capacity() {
     let mut runtime = NativeRuntime::spawn(NativeRuntimeConfig {
         max_outstanding: 1,

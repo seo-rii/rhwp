@@ -951,6 +951,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::PageSize { target, page, size } => {
                 json!({"ok":true,"kind":"pageSize","target":target,"page":page,"size":size})
             }
+            NativeRuntimeOutput::PageDimensions { target, pages } => {
+                json!({"ok":true,"kind":"pageDimensions","target":target,"pages":pages})
+            }
             NativeRuntimeOutput::CaretRect { target, caret } => {
                 json!({"ok":true,"kind":"caret","target":target,"caret":caret})
             }
@@ -1198,6 +1201,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         "maxLivePdfBytes":rhwp_core::native_host::runtime::MAX_LIVE_PDF_BYTES,
         "pixelFormat":"rgba8Premultiplied","colorSpace":"srgb"});
         capabilities["exportRecoverySnapshot"] = true.into();
+        capabilities["workerPageDimensions"] = true.into();
         capabilities["editorViewMarks"] = cfg!(feature = "native-skia").into();
         capabilities["richClipboardFragments"] = true.into();
         capabilities["maxClipboardFragmentBytes"] = MAX_FRAGMENT_BYTES.into();

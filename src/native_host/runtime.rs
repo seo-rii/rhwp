@@ -387,6 +387,10 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: u32,
     },
+    PageDimensions {
+        target: NativeRuntimeTarget,
+        page_count: u32,
+    },
     CaretRect {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
@@ -536,6 +540,13 @@ impl NativeRuntimeCommand {
     }
 
     fn byte_reservation(&self) -> Result<usize, NativeRuntimeError> {
+        if let Self::PageDimensions { page_count, .. } = self {
+            let count = *page_count as usize;
+            if count > super::view::MAX_VIEW_PAGES {
+                return Err(NativeRuntimeError::InvalidArgument);
+            }
+            return Ok(count * std::mem::size_of::<super::view::NativeViewSize>());
+        }
         if let Self::ExportRenderSnapshot { limits, .. } = self {
             limits
                 .validate()
@@ -1211,6 +1222,10 @@ pub enum NativeRuntimeOutput {
         page: u32,
         size: NativePageSize,
     },
+    PageDimensions {
+        target: NativeRuntimeTarget,
+        pages: Vec<super::view::NativeViewSize>,
+    },
     CaretRect {
         target: NativeRuntimeTarget,
         caret: Option<NativeCaretRect>,
@@ -1300,6 +1315,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             #[cfg(feature = "native-skia")]
             Self::RasterCacheStats { .. } => "RasterCacheStats",
             Self::PageSize { .. } => "PageSize",
+            Self::PageDimensions { .. } => "PageDimensions",
             Self::CaretRect { .. } => "CaretRect",
             Self::HitTest { .. } => "HitTest",
             Self::SelectionRects { .. } => "SelectionRects",
