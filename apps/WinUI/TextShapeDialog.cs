@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -7,6 +6,7 @@ using Microsoft.UI.Xaml.Media;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Windows.UI;
+using Colors = Microsoft.UI.Colors;
 
 namespace Rhwp.WinUI;
 
