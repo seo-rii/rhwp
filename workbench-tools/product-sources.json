@@ -1,12 +1,12 @@
 {
   "core": "8754af0a1a3bfda4679cec0035e99b768e0bac70",
-  "app": "46c0d3d46768af20b510ae59452916c9da11227c",
-  "appTree": "8f6c35e53e37f9b9ee18c40e6383685b4a5535ec",
+  "app": "1a9cee8d2676c61a04fdb515696adabf0aab1ab8",
+  "appTree": "3c8249e98c6894e13218a5f8e4db50a62d8704d7",
   "coreTree": "5a5359301c5064fd6a5eb680f8050448d7e5782a",
   "inputs": {
     "apps/AppKit": "927b05331cf422ba0a3fe16a8efdff5987259f1b",
-    "apps/WinUI": "066977e51834a32500e091cd26bf0ecc52929ad2",
-    "apps/WinUI.Smoke": "e0978a92789cf6bdf08aa1cdc5f23a8d8a8f3f6f",
+    "apps/WinUI": "eadce769c3acd0852342ac9f298a2234f6ca02d7",
+    "apps/WinUI.Smoke": "b9297e351314b5243d9b79e25698538a48b3bccb",
     "bindings/Native": "57944b8e08cee0098435b7385597e112fd0d4b7a",
     "bindings/csharp": "e0276c347cca57a31d14bc0cf62584e273526a3f",
     "bindings/swift": "eabbdf7c28d7c91718821c517cd0a98bcc0bd46d",
