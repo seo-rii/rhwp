@@ -455,6 +455,12 @@ fn execute(
                 header_footer,
             })
         }
+        C::Watermark { target, page } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let watermark = doc.session().watermark(target.revision, page)?;
+            Ok(O::Watermark { target, watermark })
+        }
         C::PageBorderFill { target, page } => {
             let doc = document(owner)?;
             doc.check(target)?;

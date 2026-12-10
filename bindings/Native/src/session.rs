@@ -819,6 +819,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::PageSetup { target, page_setup } => {
                 json!({"ok":true,"kind":"pageSetup","target":target,"pageSetup":page_setup})
             }
+            NativeRuntimeOutput::Watermark { target, watermark } => {
+                json!({"ok":true,"kind":"watermark","target":target,"watermark":watermark})
+            }
             NativeRuntimeOutput::HeaderFooter {
                 target,
                 header_footer,
@@ -1248,6 +1251,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["pageBorderFill"] = true.into();
         capabilities["pageLayoutCommands"] = true.into();
         capabilities["headerFooterEdit"] = true.into();
+        capabilities["watermarkEdit"] = true.into();
         capabilities["insertEquation"] = true.into();
         capabilities["maxEquationScriptBytes"] = MAX_EQUATION_SCRIPT_BYTES.into();
         capabilities["minEquationFontSize"] = MIN_EQUATION_FONT_SIZE.into();

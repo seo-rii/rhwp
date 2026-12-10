@@ -61,7 +61,7 @@ impl DocumentCore {
     /// HWP에서 읽은 바탕쪽은 원본 레코드를 그대로 다시 쓴다. 바탕쪽을 고치기 전에 그 레코드(구역 정의
     /// 자식의 기본 바탕쪽과 구역 끝 목록의 확장 바탕쪽)를 버려 모델에서 저장하게 한다. 구역 끝의 메모
     /// 목록은 그대로 둔다.
-    fn release_raw_master_pages(&mut self, section_idx: usize) -> Result<(), HwpError> {
+    pub(super) fn release_raw_master_pages(&mut self, section_idx: usize) -> Result<(), HwpError> {
         let section = self
             .document
             .sections

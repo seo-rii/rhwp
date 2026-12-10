@@ -52,6 +52,7 @@ use super::table_cell_selection::{
     NativeTableCellMove, NativeTableCellPoint, NativeTableCellSelection, CELL_SELECTION_RESERVATION,
 };
 use super::table_object::NativeTableObject;
+use super::watermark_edit::NativeWatermark;
 use super::NativePageSize;
 use super::{
     NativeDocumentSession, NativeFrame, NativeHostError, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS,
@@ -269,6 +270,10 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: u32,
         is_header: bool,
+    },
+    Watermark {
+        target: NativeRuntimeTarget,
+        page: u32,
     },
     PageBorderFill {
         target: NativeRuntimeTarget,
@@ -1133,6 +1138,10 @@ pub enum NativeRuntimeOutput {
         target: NativeRuntimeTarget,
         header_footer: NativeHeaderFooter,
     },
+    Watermark {
+        target: NativeRuntimeTarget,
+        watermark: NativeWatermark,
+    },
     PageBorderFill {
         target: NativeRuntimeTarget,
         border_fill: NativePageBorderFill,
@@ -1295,6 +1304,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::PageSetup { .. } => "PageSetup",
             Self::PageBorderFill { .. } => "PageBorderFill",
             Self::HeaderFooter { .. } => "HeaderFooter",
+            Self::Watermark { .. } => "Watermark",
             Self::TableObject { .. } => "TableObject",
             Self::TableResizeEdge { .. } => "TableResizeEdge",
             Self::TextShape { .. } => "TextShape",
