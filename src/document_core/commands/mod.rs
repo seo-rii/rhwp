@@ -46,6 +46,7 @@ mod table_ops;
 // 표 안의 표·글상자 안의 표를 셀 경로로 고치는 호출(…ByPath).
 mod table_path_ops;
 mod text_editing;
+mod watermark;
 // [#5769] Stage 4 — 구역 raw 저널. SectionRawCapture 타입이 DocumentCore 필드로
 // 쓰이므로 pub(crate).
 pub(crate) mod section_raw_journal;
