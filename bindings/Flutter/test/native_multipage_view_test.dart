@@ -285,6 +285,147 @@ void main() {
     },
   );
 
+  testWidgets('inline footer is revealed and survives viewport resize', (
+    tester,
+  ) async {
+    final document = await NativeDocument.connect(PagedTransport());
+    final opened = document.newDocument();
+    await pumpUntil(tester, () => document.info != null);
+    await opened;
+    final controller = NativePagedViewportController();
+    NativeDocumentViewport? layout;
+    Widget view(double height) => MaterialApp(
+      home: Center(
+        child: SizedBox(
+          width: 420,
+          height: height,
+          child: NativePagedDocumentView(
+            document: document,
+            controller: controller,
+            editable: false,
+            onViewportReady: (value) => layout = value,
+            pageOverlay: const NativePageOverlay(
+              page: 0,
+              bounds: Rect.fromLTWH(30, 180, 240, 10),
+              placement: NativePageOverlayPlacement.bottom,
+              child: SizedBox(key: ValueKey('footerDraft'), height: 36),
+            ),
+          ),
+        ),
+      ),
+    );
+    final viewport = find.byType(NativePagedDocumentView);
+    final draft = find.byKey(const ValueKey('footerDraft'));
+    await tester.pumpWidget(view(140));
+    await advance(tester);
+    expect(controller.scrollOffset, greaterThan(0));
+    final page = layout!.geometryFor(0);
+    final position = tester.getRect(draft).shift(-tester.getTopLeft(viewport));
+    expect(position.center.dx, closeTo(page.pageBounds.center.dx, 0.01));
+    expect(position.bottom, closeTo(page.origin.dy + 190 * page.zoom, 0.01));
+    await tester.pumpWidget(view(65));
+    await tester.pump();
+    expect(
+      tester.getRect(viewport).intersect(tester.getRect(draft)),
+      tester.getRect(draft),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await document.dispose();
+    controller.dispose();
+    await tester.pump();
+  });
+
+  testWidgets(
+    'page double tap preserves word selection and suspends body input',
+    (tester) async {
+      final transport = ViewTransport()
+        ..capabilities['textUnitSelection'] = true;
+      final document = await NativeDocument.connect(transport);
+      final opened = document.newDocument();
+      await pumpUntil(tester, () => document.info != null);
+      await opened;
+      NativeEditorController? editor;
+      var claims = true;
+      Completer<bool>? pending;
+      final points = <(int, double, double)>[];
+      Widget view({bool inputEnabled = true}) => MaterialApp(
+        home: Center(
+          child: SizedBox(
+            width: 300,
+            height: 200,
+            child: NativeEditorView(
+              document: document,
+              inputEnabled: inputEnabled,
+              touchNavigation: true,
+              onControllerChanged: (value) => editor = value,
+              pageViewports: {
+                1: NativePageViewport.placed(
+                  const NativePageSize(300, 200),
+                  const Size(300, 200),
+                  zoom: .5,
+                  origin: const Offset(30, 50),
+                ),
+              },
+              backgroundBuilder: (_) => const ColoredBox(color: Colors.white),
+              onPageDoubleTap: (page, x, y, stillCurrent) async {
+                expect(stillCurrent(), isTrue);
+                points.add((page, x, y));
+                return pending?.future ?? Future.value(claims);
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpWidget(view());
+      await pumpUntil(tester, () => editor?.ready == true);
+      final point =
+          tester.getTopLeft(find.byType(NativeEditorView)) +
+          const Offset(50, 80);
+      Future<void> doubleTap() async {
+        await tester.tapAt(point);
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.tapAt(point);
+        await advance(tester, 20);
+      }
+
+      Iterable<Map<String, Object?>> wordSelections() =>
+          transport.requests.where(
+            (request) =>
+                request['op'] == 'executeCommand' &&
+                (request['command'] as Map)['command'] == 'selectTextUnit',
+          );
+      await doubleTap();
+      expect(points, [(1, 40.0, 60.0)]);
+      expect(wordSelections(), isEmpty);
+      claims = false;
+      await doubleTap();
+      expect(points, hasLength(2));
+      expect(wordSelections(), hasLength(1));
+
+      pending = Completer<bool>();
+      await doubleTap();
+      expect(points, hasLength(3));
+      final prior = editor;
+      await tester.pumpWidget(view(inputEnabled: false));
+      pending.complete(false);
+      await advance(tester, 20);
+      expect(editor, same(prior));
+      expect(wordSelections(), hasLength(1));
+      final hitCount = transport.requests
+          .where((r) => r['op'] == 'hitTest')
+          .length;
+      await tester.tapAt(point);
+      await advance(tester, 20);
+      expect(
+        transport.requests.where((r) => r['op'] == 'hitTest'),
+        hasLength(hitCount),
+      );
+      await tester.pumpWidget(const SizedBox());
+      await document.dispose();
+      await tester.pump();
+    },
+  );
+
   testWidgets('paged viewport forwards its owned editor lifecycle observer', (
     tester,
   ) async {

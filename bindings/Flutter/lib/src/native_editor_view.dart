@@ -24,6 +24,15 @@ typedef NativePageContextMenu = void Function(
   Offset globalPosition,
 );
 
+/// Return true when a page-area action consumes a double tap. Otherwise the
+/// view selects a word at the captured Native point if it is still current.
+typedef NativePageDoubleTap = Future<bool> Function(
+  int page,
+  double x,
+  double y,
+  bool Function() stillCurrent,
+);
+
 /// The Native cell text address whose table contains the selected word.
 typedef NativeTableSelectionProperties = void Function(
   int page,
@@ -98,7 +107,9 @@ class NativeEditorView extends StatefulWidget {
     this.paintedTypingToken,
     this.touchNavigation = false,
     this.onPagePoint,
+    this.onPageDoubleTap,
     this.onPageContextMenu,
+    this.inputEnabled = true,
     this.onTableSelectionProperties,
     this.readClipboard,
     this.writeClipboard,
@@ -124,7 +135,12 @@ class NativeEditorView extends StatefulWidget {
   final ValueChanged<NativeTypingPreview?>? onTypingPreview;
   final Object? paintedTypingToken;
   final bool touchNavigation;
+
+  /// Allows another editor above this viewport to own focus and input while
+  /// keeping the Native scene and command controller mounted.
+  final bool inputEnabled;
   final void Function(int page, double x, double y)? onPagePoint;
+  final NativePageDoubleTap? onPageDoubleTap;
 
   /// Secondary click on a page, or touch long press on an object.
   final NativePageContextMenu? onPageContextMenu;
@@ -162,6 +178,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
   ({Offset point, Object token, Object? word, bool mouse})? _dragLatest;
   (PointerDeviceKind, int, Offset)? _previousTap;
   Timer? _tapWindow;
+  int _tapEpoch = 0;
   Object? _wordDrag;
   bool _wantsSelectionHandles = false;
   NativeDocumentInfo? _handleGeometryRequestedFor;
@@ -296,7 +313,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
       _dismissSelectionMenu();
       _endHandleDrag();
     }
-    if (!_wantsSelectionHandles ||
+    if (!widget.inputEnabled ||
+        !_wantsSelectionHandles ||
         !_focus.hasFocus ||
         editor == null ||
         !editor.hasNativeSelection ||
@@ -729,12 +747,14 @@ class _NativeEditorViewState extends State<NativeEditorView>
   }
 
   void _requestKeyboard() {
+    if (!widget.inputEnabled) return;
     _inputRequest = _InputRequest.keyboard;
     if (!_focus.hasFocus) _focus.requestFocus();
     _openInput(showAttached: true);
   }
 
   void _focusForMouseSelection() {
+    if (!widget.inputEnabled) return;
     _inputRequest = _InputRequest.attach;
     if (!_focus.hasFocus) _focus.requestFocus();
     _openInput();
@@ -742,7 +762,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
 
   void _openInput({bool showAttached = false}) {
     final editor = _editor;
-    if (_inputRequest == _InputRequest.none ||
+    if (!widget.inputEnabled ||
+        _inputRequest == _InputRequest.none ||
         !_focus.hasFocus ||
         editor == null ||
         !editor.ready) {
@@ -826,7 +847,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+    if (!widget.inputEnabled ||
+        (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
       return KeyEventResult.ignored;
     }
     final editor = _editor;
@@ -996,7 +1018,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
     bool mouseSelection = false,
     bool showSelectionHandles = false,
     Offset? objectMenuAnchor,
+    bool Function()? stillCurrent,
   }) {
+    if (!widget.inputEnabled) return;
     final page = _pageAt(local), editor = _editor;
     if (page == null || editor == null) return;
     final geometry = _geometryFor(page);
@@ -1028,7 +1052,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
     }
 
     void placed() {
-      if (!mounted || !identical(_editor, editor)) return;
+      if (!mounted || !widget.inputEnabled || !identical(_editor, editor)) {
+        return;
+      }
       if (!extend) {
         _wantsSelectionHandles = showSelectionHandles;
         _endHandleDrag();
@@ -1062,7 +1088,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
               wordDrag: wordDrag,
               onTextHit: placed,
               onObjectHit: objectMenu ? objectHit : null,
-              stillCurrent: objectMenu ? currentPoint : null,
+              stillCurrent: objectMenu ? currentPoint : stillCurrent,
             )
           : editor.point(
               page,
@@ -1083,6 +1109,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
   }
 
   void _clearTap() {
+    ++_tapEpoch;
     _tapWindow?.cancel();
     _tapWindow = null;
     _previousTap = null;
@@ -1091,6 +1118,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
   void _tap(TapUpDetails event) {
     final previous = _previousTap;
     _clearTap();
+    if (!widget.inputEnabled) return;
     final touch = event.kind == PointerDeviceKind.touch;
     if (touch && widget.allowTouchCaret?.call() == false) return;
     final page = _pageAt(event.localPosition);
@@ -1100,16 +1128,50 @@ class _NativeEditorViewState extends State<NativeEditorView>
     if (previous != null &&
         (current.$1, current.$2) == (previous.$1, previous.$2) &&
         (current.$3 - previous.$3).distanceSquared <= tolerance * tolerance) {
-      _point(
-        event.localPosition,
-        selectWord: true,
-        showSelectionHandles: touch,
-      );
+      _doubleTap(page, event.localPosition, touch);
       return;
     }
     _previousTap = current;
     _tapWindow = Timer(kDoubleTapTimeout, _clearTap);
     if (touch) _touchPoint(event.localPosition);
+  }
+
+  void _doubleTap(int page, Offset local, bool touch) {
+    final handler = widget.onPageDoubleTap;
+    if (handler == null) {
+      _point(local, selectWord: true, showSelectionHandles: touch);
+      return;
+    }
+    final source = widget.document;
+    final info = source.info;
+    final point = _geometryFor(page)?.toNative(local);
+    if (info == null || point == null) return;
+    final tap = _tapEpoch;
+    bool currentTap() {
+      final current = source.info;
+      return mounted &&
+          widget.inputEnabled &&
+          tap == _tapEpoch &&
+          identical(widget.document, source) &&
+          current?.documentId == info.documentId &&
+          current?.revision == info.revision &&
+          current?.fontGeneration == info.fontGeneration &&
+          _pageAt(local) == page &&
+          _geometryFor(page)?.toNative(local) == point;
+    }
+
+    _perform(() async {
+      if (await handler(page, point.dx, point.dy, currentTap) ||
+          !currentTap()) {
+        return;
+      }
+      _point(
+        local,
+        selectWord: true,
+        showSelectionHandles: touch,
+        stillCurrent: currentTap,
+      );
+    });
   }
 
   void _startWordSelection(LongPressStartDetails event) {
@@ -1134,6 +1196,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
     Object? wordDrag,
     bool mouseSelection = false,
   }) {
+    if (!widget.inputEnabled) return;
     final latestPoint = (
       point: local,
       token: pointerDrag,
@@ -1251,8 +1314,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
           .take(64)
           .map((node) => (node as Map)['text']! as String)
           .join('\n');
-      return Focus(
+      final surface = Focus(
         focusNode: _focus,
+        canRequestFocus: widget.inputEnabled,
         onKeyEvent: _key,
         child: Semantics(
           container: true,
@@ -1445,7 +1509,8 @@ class _NativeEditorViewState extends State<NativeEditorView>
                         fit: StackFit.expand,
                         children: [
                           RepaintBoundary(child: background),
-                          if ((_geometry != null ||
+                          if (widget.inputEnabled &&
+                              (_geometry != null ||
                                   widget.pageViewports != null) &&
                               editor != null)
                             IgnorePointer(
@@ -1470,11 +1535,19 @@ class _NativeEditorViewState extends State<NativeEditorView>
                       ),
                     ),
                   ),
-                  ..._selectionHandleWidgets(context, editor),
+                  if (widget.inputEnabled)
+                    ..._selectionHandleWidgets(context, editor),
                 ],
               ),
             ),
           ),
+        ),
+      );
+      return IgnorePointer(
+        ignoring: !widget.inputEnabled,
+        child: ExcludeSemantics(
+          excluding: !widget.inputEnabled,
+          child: surface,
         ),
       );
     },
@@ -1482,11 +1555,22 @@ class _NativeEditorViewState extends State<NativeEditorView>
   @override
   void didUpdateWidget(NativeEditorView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.touchNavigation && oldWidget.touchNavigation) {
+    if ((!widget.touchNavigation && oldWidget.touchNavigation) ||
+        (!widget.inputEnabled && oldWidget.inputEnabled)) {
       _dismissSelectionMenu();
       _wantsSelectionHandles = false;
       _refreshSelectionHandles();
       _endHandleDrag();
+      if (!widget.inputEnabled) {
+        _clearTap();
+        _closeInput();
+        _focus.unfocus();
+        _pointerDrag = null;
+        _wordDrag = null;
+        _dragLatest = null;
+        _typingPreview = null;
+        _typingOffset = null;
+      }
     }
     final preview = _typingPreview;
     final composing = _editor?.value.composing;
@@ -1525,7 +1609,10 @@ class _NativeEditorViewState extends State<NativeEditorView>
   AutofillScope? get currentAutofillScope => null;
 
   bool get _acceptsPlatformInput =>
-      mounted && _focus.hasFocus && _connection?.attached == true;
+      mounted &&
+      widget.inputEnabled &&
+      _focus.hasFocus &&
+      _connection?.attached == true;
 
   void _clearTyping() {
     if (_typingPreview == null) return;

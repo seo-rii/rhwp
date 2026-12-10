@@ -160,6 +160,30 @@ class _PageImage {
   final Size size;
 }
 
+/// The edge of a Native page-area rectangle used to align an inline editor.
+enum NativePageOverlayPlacement { top, bottom, center }
+
+/// A Flutter editor positioned in Native page pixels, above any renderer.
+///
+/// A null rectangle uses the page edge or center for old Native libraries
+/// that expose header/footer text without its geometry.
+class NativePageOverlay {
+  const NativePageOverlay({
+    required this.page,
+    required this.bounds,
+    required this.placement,
+    required this.child,
+  });
+
+  final int page;
+  final Rect? bounds;
+  final NativePageOverlayPlacement placement;
+  final Widget child;
+
+  (int, Rect?, NativePageOverlayPlacement) get _anchor =>
+      (page, bounds, placement);
+}
+
 /// One multi-page viewport owner for input, CPU regions and optional GPU output.
 /// GPU batches reuse the same authoritative layout without per-page view owners.
 class NativePagedDocumentView extends StatefulWidget {
@@ -178,7 +202,9 @@ class NativePagedDocumentView extends StatefulWidget {
     this.onUserScroll,
     this.onControllerChanged,
     this.onPagePoint,
+    this.onPageDoubleTap,
     this.onPageContextMenu,
+    this.pageOverlay,
     this.onTableSelectionProperties,
     this.readClipboard,
     this.writeClipboard,
@@ -201,7 +227,11 @@ class NativePagedDocumentView extends StatefulWidget {
   final bool allowLargeDocuments;
   final ValueChanged<NativeEditorController?>? onControllerChanged;
   final void Function(int page, double x, double y)? onPagePoint;
+  final NativePageDoubleTap? onPageDoubleTap;
   final NativePageContextMenu? onPageContextMenu;
+
+  /// While an inline editor is open, body text input is suspended.
+  final NativePageOverlay? pageOverlay;
   final NativeTableSelectionProperties? onTableSelectionProperties;
   final NativeClipboardReader? readClipboard;
   final NativeClipboardWriter? writeClipboard;
@@ -274,6 +304,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
   bool _trackpadGesture = false;
   bool _followTouchCaret = false;
   bool _brakeTap = false;
+  (int, Rect?, NativePageOverlayPlacement)? _revealedPageOverlay;
   NativeTypingPreview? _typingPreview;
   Object? _paintedTypingToken;
   _TouchCaret? _touchCaret;
@@ -1140,6 +1171,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
   }
 
   void _caretChanged(Map<String, Object?>? caret) {
+    if (widget.pageOverlay != null) return;
     final page = caret?['page'];
     final x = caret?['x'], y = caret?['y'], height = caret?['height'];
     _touchCaret = page is int && x is num && y is num && height is num
@@ -1193,6 +1225,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
   }
 
   void _caretIntent() {
+    if (widget.pageOverlay != null) return;
     // Interior typing can submit immediately. At a scrollable edge, a wrap
     // or paragraph break can move the line just beyond the current viewport.
     if (_touchGpuActive && !_followTouchCaret) {
@@ -2281,6 +2314,56 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
         : viewport;
   }
 
+  NativePageViewport? _overlayGeometry(
+    NativeDocumentViewport? layout,
+    NativePageOverlay overlay,
+  ) {
+    final page = overlay.page;
+    if (layout == null ||
+        page < 0 ||
+        page >= layout.pages.length ||
+        !layout.hasExactPageSize(page)) {
+      return null;
+    }
+    return layout.geometryFor(page);
+  }
+
+  void _scheduleOverlayReveal() {
+    final overlay = widget.pageOverlay;
+    if (overlay == null || _revealedPageOverlay == overlay._anchor) return;
+    final layout = _layout;
+    if (_overlayGeometry(layout, overlay) == null) return;
+    _revealedPageOverlay = overlay._anchor;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || widget.pageOverlay?._anchor != overlay._anchor) return;
+      final layout = _layout;
+      final geometry = _overlayGeometry(layout, overlay);
+      if (layout == null || geometry == null) {
+        _revealedPageOverlay = null;
+        return;
+      }
+      final target = _PageOverlayLayout.anchor(
+        overlay,
+        geometry.pageBounds,
+        geometry.zoom,
+      );
+      final available = layout.viewport.height;
+      final anchorY = switch (overlay.placement) {
+        NativePageOverlayPlacement.top => target.top,
+        NativePageOverlayPlacement.bottom => target.bottom,
+        NativePageOverlayPlacement.center => target.center.dy,
+      };
+      if (anchorY < 0 || anchorY > available) {
+        final desiredY = switch (overlay.placement) {
+          NativePageOverlayPlacement.top => available * .12,
+          NativePageOverlayPlacement.bottom => available * .88,
+          NativePageOverlayPlacement.center => available * .5,
+        };
+        _controller.scrollTo(layout.scrollOffset + anchorY - desiredY);
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -2388,7 +2471,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
             : output;
       }
 
-      return Listener(
+      final surface = Listener(
         onPointerDown: _usesTouchRasters ? _touchPointerDown : null,
         onPointerSignal: (event) {
           _followTouchCaret = false;
@@ -2443,7 +2526,9 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
                   paintedTypingToken: _paintedTypingToken,
                   onControllerChanged: widget.onControllerChanged,
                   onPagePoint: widget.onPagePoint,
+                  onPageDoubleTap: widget.onPageDoubleTap,
                   onPageContextMenu: widget.onPageContextMenu,
+                  inputEnabled: widget.pageOverlay == null,
                   onTableSelectionProperties: widget.onTableSelectionProperties,
                   readClipboard: widget.readClipboard,
                   writeClipboard: widget.writeClipboard,
@@ -2473,11 +2558,47 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
           ),
         ),
       );
+      final overlay = widget.pageOverlay;
+      if (overlay != null) _scheduleOverlayReveal();
+      final geometry = overlay == null
+          ? null
+          : _overlayGeometry(layout, overlay);
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          surface,
+          if (overlay != null)
+            for (final visible
+                in layout?.visiblePages.values ?? const <NativePageViewport>[])
+              if (visible.pageBounds.overlaps(Offset.zero & size))
+                Positioned.fromRect(
+                  rect: visible.pageBounds.intersect(Offset.zero & size),
+                  child: const IgnorePointer(
+                    child: ColoredBox(color: Color(0x44101722)),
+                  ),
+                ),
+          if (overlay != null)
+            CustomSingleChildLayout(
+              delegate: _PageOverlayLayout(overlay, geometry),
+              child: overlay.child,
+            ),
+        ],
+      );
     },
   );
   @override
   void didUpdateWidget(NativePagedDocumentView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.pageOverlay?._anchor != widget.pageOverlay?._anchor) {
+      _revealedPageOverlay = null;
+      if (widget.pageOverlay != null) {
+        _followTouchCaret = false;
+        _resizeTouchCaret = null;
+        _touchCaret = null;
+        _stopFling();
+        _selectionDragChanged(null);
+      }
+    }
     if (oldWidget.onCurrentPageChanged == null &&
         widget.onCurrentPageChanged != null &&
         _controller._layout != null) {
@@ -2575,6 +2696,78 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView>
     if (widget.controller == null) _controller.dispose();
     super.dispose();
   }
+}
+
+class _PageOverlayLayout extends SingleChildLayoutDelegate {
+  const _PageOverlayLayout(this.overlay, this.geometry);
+  final NativePageOverlay overlay;
+  final NativePageViewport? geometry;
+
+  static Rect anchor(NativePageOverlay overlay, Rect sheet, double scale) {
+    final bounds = overlay.bounds;
+    if (bounds != null &&
+        [
+          bounds.left,
+          bounds.top,
+          bounds.width,
+          bounds.height,
+        ].every((value) => value.isFinite)) {
+      return Rect.fromLTWH(
+        sheet.left + bounds.left * scale,
+        sheet.top + bounds.top * scale,
+        math.max(0.0, bounds.width * scale),
+        math.max(0.0, bounds.height * scale),
+      );
+    }
+    final y = switch (overlay.placement) {
+      NativePageOverlayPlacement.top => sheet.top + sheet.height * .05,
+      NativePageOverlayPlacement.bottom => sheet.bottom - sheet.height * .05,
+      NativePageOverlayPlacement.center => sheet.center.dy,
+    };
+    return Rect.fromLTWH(sheet.left + sheet.width * .1, y, sheet.width * .8, 0);
+  }
+
+  Rect _target(Size size) => anchor(
+    overlay,
+    geometry?.pageBounds ?? (Offset.zero & size),
+    geometry?.zoom ?? 1,
+  );
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    final size = constraints.biggest;
+    final width = math.min(
+      size.width,
+      math.max(_target(size).width, math.min(size.width, 260.0)),
+    );
+    return BoxConstraints.tightFor(width: width).copyWith(
+      maxHeight: math.min(size.height, math.max(120.0, size.height * .72)),
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    final target = _target(size);
+    final left = target.center.dx - childSize.width / 2;
+    final top = switch (overlay.placement) {
+      NativePageOverlayPlacement.top => target.top,
+      NativePageOverlayPlacement.bottom => target.bottom - childSize.height,
+      NativePageOverlayPlacement.center =>
+        target.center.dy - childSize.height / 2,
+    };
+    // Keep the draft and controls reachable during keyboard resize, scroll or
+    // temporary loss of native placement while the renderer rebuilds.
+    return Offset(
+      left.clamp(0.0, math.max(0.0, size.width - childSize.width)),
+      top.clamp(0.0, math.max(0.0, size.height - childSize.height)),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_PageOverlayLayout oldDelegate) =>
+      oldDelegate.overlay._anchor != overlay._anchor ||
+      oldDelegate.geometry?.pageBounds != geometry?.pageBounds ||
+      oldDelegate.geometry?.zoom != geometry?.zoom;
 }
 
 class _PagesPainter extends CustomPainter {
