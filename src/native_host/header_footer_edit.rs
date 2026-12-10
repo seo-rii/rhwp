@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::document_core::native_interaction::NativeTextPosition;
+use crate::document_core::native_interaction::{NativeInteractionBounds, NativeTextPosition};
 use crate::document_core::{header_footer_apply_from_u8, header_footer_apply_to_u8};
 use crate::model::{control::Control, paragraph::Paragraph};
 
@@ -19,6 +19,7 @@ pub struct NativeHeaderFooter {
     apply_to: u8,
     start_position: Option<NativeTextPosition>,
     paragraphs: Vec<NativeHeaderFooterParagraph>,
+    bounds: NativeInteractionBounds,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,6 +130,17 @@ impl NativeDocumentSession {
                 text: String::new(),
             });
         }
+        let area = if is_header {
+            page.layout.header_area
+        } else {
+            page.layout.footer_area
+        };
+        let bounds = NativeInteractionBounds {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+        };
         Ok(NativeHeaderFooter {
             section: u32::try_from(section).map_err(|_| {
                 NativeHostError::LimitExceeded(
@@ -138,6 +150,7 @@ impl NativeDocumentSession {
             apply_to,
             start_position: setup.start_position,
             paragraphs,
+            bounds,
         })
     }
 }

@@ -530,6 +530,10 @@ pub enum NativeEditCommand {
         apply_to: u8,
         paragraphs: Vec<NativeHeaderFooterTextEdit>,
     },
+    SetWatermark {
+        section: u32,
+        text: String,
+    },
     SetTableObjectProperties {
         table: NativeTableObjectAddress,
         properties: NativeTableObjectPropertyChanges,
@@ -867,6 +871,9 @@ impl NativeEditor {
                 apply_to,
                 paragraphs,
             )?,
+            NativeEditCommand::SetWatermark { section, text } => {
+                self.set_watermark(expected_revision, section, &text)?
+            }
             NativeEditCommand::SetTableObjectProperties { table, properties } => {
                 self.set_table_object_properties(expected_revision, table, properties)?
             }
