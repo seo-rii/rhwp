@@ -471,7 +471,22 @@ impl NativeEditor {
         } else {
             None
         };
-        if needs_mutation {
+        let previous_preview = composition.preview_text.clone().filter(|_| was_changed);
+        let collapsed = point == &selection_before.focus && !composition.original_contains_inline;
+        if needs_mutation && collapsed {
+            // A collapsed composition differs from its baseline only by the
+            // preview. Edit that span in place rather than cloning and
+            // restoring the whole document for each IME step.
+            self.check_mutation_capacity()?;
+            self.replace_collapsed_preview(
+                before,
+                &selection_before,
+                previous_preview,
+                text,
+                &formatting,
+                live_scalar,
+            )?;
+        } else if needs_mutation {
             self.check_mutation_capacity()?;
             self.check_snapshot_slots(1)?;
             let rollback = self.session.core.save_snapshot_native();
@@ -558,7 +573,14 @@ impl NativeEditor {
         let composition = self.require_composition(composition_id)?;
         let changed = composition.changed;
         let before = composition.before;
-        if changed {
+        let range = composition.replacement_range.clone();
+        let collapsed = range.anchor == range.focus && !composition.original_contains_inline;
+        let preview = composition.preview_text.clone();
+        let formatting = composition.typing_format.clone();
+        if changed && collapsed {
+            // Removing the preview restores the collapsed baseline exactly.
+            self.replace_collapsed_preview(before, &range, preview, "", &formatting, None)?;
+        } else if changed {
             self.check_mutation_capacity()?;
             self.session.core.restore_snapshot_native(before)?;
             self.session.did_mutate()?;
@@ -875,6 +897,74 @@ impl NativeEditor {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Replace the preview of a collapsed composition in place. Its baseline
+    /// differs from the document only by `current`; errors fall back to
+    /// restoring that baseline and reapplying the previous preview.
+    fn replace_collapsed_preview(
+        &mut self,
+        before: u32,
+        range: &NativeTextSelection,
+        current: Option<String>,
+        text: &str,
+        formatting: &NativeTypingFormat,
+        live_scalar: Option<(char, char)>,
+    ) -> Result<(), NativeHostError> {
+        debug_assert_eq!(range.anchor, range.focus);
+        let point = &range.anchor;
+        let span = match current.as_deref() {
+            Some(preview) => NativeTextSelection {
+                anchor: point.clone(),
+                focus: Self::replacement_end(range, preview)?.focus,
+            },
+            None => range.clone(),
+        };
+        let core = &mut self.session.core;
+        // One body syllable replacing another keeps the run and line geometry.
+        let overwritten = match live_scalar {
+            Some((previous, next)) if Self::check_editable_text_span(core, &span).is_ok() => core
+                .overwrite_body_preedit_scalar(
+                    point.section as usize,
+                    point.paragraph as usize,
+                    point.scalar_offset as usize,
+                    previous,
+                    next,
+                )
+                .map_err(NativeHostError::from),
+            _ => Ok(false),
+        };
+        let result = overwritten
+            .and_then(|overwritten| {
+                if overwritten {
+                    Ok(())
+                } else {
+                    Self::apply_replacement_with_format(core, &span, text, formatting)
+                }
+            })
+            .and_then(|_| self.session.did_mutate().map(|_| ()));
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let restored = self
+            .session
+            .core
+            .restore_snapshot_native(before)
+            .map_err(NativeHostError::from)
+            .and_then(|_| match current.as_deref() {
+                Some(preview) => Self::apply_replacement_with_format(
+                    &mut self.session.core,
+                    range,
+                    preview,
+                    formatting,
+                ),
+                None => Ok(()),
+            })
+            .and_then(|_| self.session.did_mutate().map(|_| ()));
+        Err(match restored {
+            Ok(()) => error,
+            Err(restore_error) => restore_error,
+        })
     }
 
     fn apply_replacement_with_format(
