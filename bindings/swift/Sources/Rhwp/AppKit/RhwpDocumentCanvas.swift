@@ -10,6 +10,7 @@ import AppKit
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     private(set) var pageRects: [CGRect] = []
+    private(set) var displayedState: NativeDocumentState?
     private var sizes: [Int: CGSize] = [:]
     private var sizeRevisions: [Int: UInt64] = [:]
     private let estimatedSize = CGSize(width: 794, height: 1123)
@@ -39,6 +40,7 @@ import AppKit
 
     func invalidate() {
         invalidated = true
+        displayedState = nil
         drawing?.cancel()
         dragTask?.cancel()
         tiles.removeAll()
@@ -46,6 +48,7 @@ import AppKit
 
     func documentChanged() {
         guard let state = session?.state else { return }
+        displayedState = state
         if state.documentID != documentID || state.revision != revision {
             if documentID != state.documentID {
                 tiles.removeAll(); sizes.removeAll(); sizeRevisions.removeAll()
@@ -79,6 +82,7 @@ import AppKit
         lastViewportWidth = width
         let size = CGSize(width: canvasWidth, height: max(y, enclosingScrollView?.contentView.bounds.height ?? 500))
         if frame.size != size { setFrameSize(size) }
+        positionPageContentEditor()
         updateCaret()
     }
 
@@ -95,6 +99,25 @@ import AppKit
         let f = Self.pointsPerPixel, origin = pageRects[page].origin
         return CGRect(x: origin.x + rect.minX * f, y: origin.y + rect.minY * f,
                       width: rect.width * f, height: rect.height * f)
+    }
+
+    func positionPageContentEditor() {
+        guard let mode = editor?.pageContent, pageRects.indices.contains(mode.original.page) else { return }
+        let page = pageRects[mode.original.page].insetBy(dx: 4, dy: 4)
+        guard page.width > 0, page.height > 0 else { return }
+        let bounds: CGRect
+        if let native = mode.original.bounds, let converted = convertFromPage(native, mode.original.page) {
+            bounds = converted
+        } else {
+            let inset = page.height * 0.05
+            let y = mode.original.kind == .header ? page.minY + inset : page.maxY - inset - 34
+            bounds = CGRect(x: page.minX + page.width * 0.1, y: y, width: page.width * 0.8, height: 34)
+        }
+        let width = min(max(bounds.width, 120), page.width)
+        let height = min(max(bounds.height, 34), page.height)
+        let x = min(max(page.minX, bounds.minX), page.maxX - width)
+        let y = min(max(page.minY, bounds.minY), page.maxY - height)
+        mode.frame = CGRect(x: x, y: y, width: width, height: height)
     }
 
     private func intersectingPages(_ rect: CGRect) -> Range<Int> {
@@ -257,6 +280,11 @@ import AppKit
             tile.image.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             NSGraphicsContext.restoreGraphicsState()
         }
+        if let mode = editor?.pageContent, pageRects.indices.contains(mode.original.page) {
+            NSColor.windowBackgroundColor.withAlphaComponent(0.6).setFill()
+            pageRects[mode.original.page].intersection(dirtyRect).fill()
+            return
+        }
         NSColor.selectedTextBackgroundColor.withAlphaComponent(0.45).setFill()
         for item in session?.selectionRects ?? [] {
             guard let page = item["page"] as? Int, let b = item["bounds"] as? [String: Any],
@@ -278,14 +306,25 @@ import AppKit
     }
 
     override func mouseDown(with event: NSEvent) {
+        if let mode = editor?.pageContent {
+            window?.makeFirstResponder(mode.text)
+            return
+        }
+        if editor?.isSelectingPageContent == true {
+            guard event.clickCount >= 3 else { return }
+            editor?.cancelPageContentLookup()
+        }
         let point = convert(event.locationInWindow, from: nil)
         guard let (page, at) = pagePoint(at: point), let session else { return }
         window?.makeFirstResponder(self)
+        if event.clickCount == 2, !event.modifierFlags.contains(.shift),
+           editor?.editPageContentAtPoint(at, on: page) == true { return }
         let unit = event.clickCount >= 3 ? "sentence" : (event.clickCount == 2 ? "word" : nil)
         observe(session.submitSelection(page: page, x: at.x, y: at.y, extend: event.modifierFlags.contains(.shift), unit: unit))
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard editor?.isSelectingPageContent != true else { return }
         autoscroll(with: event)
         dragPoint = convert(event.locationInWindow, from: nil)
         guard dragTask == nil, let session else { return }
@@ -312,6 +351,7 @@ import AppKit
     }
 
     override func keyDown(with event: NSEvent) {
+        guard editor?.isSelectingPageContent != true else { return }
         guard session?.state?.selection != nil else { super.keyDown(with: event); return }
         interpretKeyEvents([event])
     }

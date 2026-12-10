@@ -20,6 +20,29 @@ final class RhwpTests: XCTestCase {
         XCTAssertEqual(result.outputFiles, [URL(fileURLWithPath: "/tmp/page.txt")])
     }
 
+    func testLegacyHeaderStillSupportsExplicitPageEditing() throws {
+        let state = try NativeDocumentState(["documentId": 1, "revision": 2, "fontGeneration": 3, "pageCount": 1])
+        let edit = try NativePageContentEdit(kind: .header, page: 0, state: state, payload: [
+            "section": 0,
+            "applyTo": 0,
+            "paragraphs": [["editable": true, "text": "기존 머리말"]],
+        ])
+
+        XCTAssertNil(edit.bounds)
+        XCTAssertEqual(try edit.command(drafts: [0: "수정한 머리말"])?["command"] as? String, "setHeaderFooterText")
+    }
+
+    func testPageContentContextRequiresSameDocumentRevisionAndFonts() throws {
+        let original = try NativeDocumentState(["documentId": 1, "revision": 2, "fontGeneration": 3, "pageCount": 1])
+        XCTAssertTrue(original.matchesPageContentContext(original))
+        XCTAssertFalse(original.matchesPageContentContext(nil))
+        for value in [["documentId": 0, "revision": 2, "fontGeneration": 3, "pageCount": 1],
+                      ["documentId": 1, "revision": 3, "fontGeneration": 3, "pageCount": 1],
+                      ["documentId": 1, "revision": 2, "fontGeneration": 4, "pageCount": 1]] {
+            XCTAssertFalse(original.matchesPageContentContext(try NativeDocumentState(value)))
+        }
+    }
+
     func testReadTextCallsNativeLibraryWithoutExportingTxt() throws {
         let inputFile = repoRoot().appendingPathComponent("samples/KTX.hwp")
 

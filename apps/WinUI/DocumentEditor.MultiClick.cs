@@ -13,7 +13,7 @@ public sealed partial class DocumentEditor
     private const int DragHeightMetric = 69;
 
     private sealed record PageClick(DocumentTarget Target, uint Page, PointerDeviceType Device, ulong Timestamp,
-        Point Origin, PageClick? Previous)
+        Point Origin, PageClick? Previous, Point? PageLocation)
     {
         public int Count { get; } = (Previous?.Count ?? 0) + 1;
         public TableContext? Table { get; set; }
@@ -41,17 +41,17 @@ public sealed partial class DocumentEditor
     private Size mouseDragTolerance;
     private bool textDragStarted;
 
-    private PageClick? BeginPageClick(PageInfo page, Point position, ulong timestamp)
+    private PageClick? BeginPageClick(PageInfo page, Point position, ulong timestamp, Point? pageLocation = null)
     {
         double scale = Root.XamlRoot?.RasterizationScale ?? 1;
         uint dpi = (uint)Math.Round(96 * scale);
         mouseDownPosition = position;
         mouseDragTolerance = GetMouseTolerance(DragWidthMetric, DragHeightMetric, dpi, scale);
         textDragStarted = false;
-        return RegisterPageClick(page, PointerDeviceType.Mouse, position, timestamp);
+        return RegisterPageClick(page, PointerDeviceType.Mouse, position, timestamp, pageLocation);
     }
 
-    private PageClick? RegisterPageClick(PageInfo page, PointerDeviceType device, Point position, ulong timestamp)
+    private PageClick? RegisterPageClick(PageInfo page, PointerDeviceType device, Point position, ulong timestamp, Point? pageLocation)
     {
 
         if (IsKeyPressed(VirtualKey.Control) || IsKeyPressed(VirtualKey.Shift) || IsKeyPressed(VirtualKey.Menu))
@@ -72,7 +72,7 @@ public sealed partial class DocumentEditor
             WithinMouseTolerance(last.Origin, position, tolerance))
             previous = last;
 
-        return lastPageClick = new PageClick(page.Target, page.Page, device, timestamp, previous?.Origin ?? position, previous);
+        return lastPageClick = new PageClick(page.Target, page.Page, device, timestamp, previous?.Origin ?? position, previous, pageLocation);
     }
 
     private async Task ShowDoubleClickedObjectPropertiesAsync(PageClick click)
@@ -83,13 +83,13 @@ public sealed partial class DocumentEditor
         if (!ReferenceEquals(lastPageClick, click) || !DocumentActionsAvailable)
             return;
 
-        if (click is { Table: { } table, Previous.Table: { } previousTable } &&
+        if (click is { Device: PointerDeviceType.Mouse, Table: { } table, Previous.Table: { } previousTable } &&
             IsSelectedTable(table) && IsSelectedTable(previousTable))
         {
             lastPageClick = null;
             await ShowTableObjectDialogAsync(table, resize: false);
         }
-        else if (click is { Shape: { } shape, Previous.Shape: { } previousShape } &&
+        else if (click is { Device: PointerDeviceType.Mouse, Shape: { } shape, Previous.Shape: { } previousShape } &&
             worker.ShapePropertiesAvailable && ReferenceEquals(selectedShape, shape) && IsCurrentShape(previousShape) &&
             shape.Shape.Address.Matches(previousShape.Shape.Address))
         {
@@ -102,12 +102,18 @@ public sealed partial class DocumentEditor
             lastPageClick = null;
             await EditSelectedEquationAsync(equation);
         }
-        else if (click is { Picture: { } picture, Previous.Picture: { } previousPicture } &&
+        else if (click is { Device: PointerDeviceType.Mouse, Picture: { } picture, Previous.Picture: { } previousPicture } &&
             ReferenceEquals(selectedPicture, picture) && IsCurrentPicture(previousPicture) &&
             picture.Picture.Address.Matches(previousPicture.Picture.Address))
         {
             lastPageClick = null;
             await ShowPicturePropertiesAsync(picture);
+        }
+        else if (click is { Count: 2, PageLocation: { } point, Equation: null, Shape: null, Table: null, Picture: null } &&
+            shapeTextOwner is null && headerFooterEditAvailable &&
+            page is { } current && current.Target == click.Target && current.Page == click.Page)
+        {
+            await BeginPageAreaEditAsync(point.Y < current.Height / 2 ? PageEditArea.Header : PageEditArea.Footer, click);
         }
     }
 

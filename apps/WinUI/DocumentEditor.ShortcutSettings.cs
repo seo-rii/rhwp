@@ -61,6 +61,11 @@ public sealed partial class DocumentEditor
     {
         if (args.Handled || HasActiveComposition || suspendedView is not null ||
             IsKeyPressed(VirtualKey.LeftWindows) || IsKeyPressed(VirtualKey.RightWindows)) return;
+        if (pageAreaEdit is not null)
+        {
+            HandlePageAreaEditKey(args);
+            return;
+        }
         ShortcutGesture gesture = CurrentShortcut(args.Key);
         if (userShortcuts.TryGetValue(gesture, out string? command))
         {

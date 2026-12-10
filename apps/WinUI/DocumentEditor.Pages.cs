@@ -152,6 +152,7 @@ public sealed partial class DocumentEditor
         DrawShapeObjectSelection();
         DrawTableObjectSelection();
         DrawTableCellBlock();
+        LayoutPageAreaEdit();
     }
 
     private Task GoToPageAsync(PageInfo current, uint index, bool preserveSelection = false)

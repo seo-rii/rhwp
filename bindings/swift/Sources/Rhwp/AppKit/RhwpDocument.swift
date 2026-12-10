@@ -23,7 +23,11 @@ public final class RhwpDocument: NSDocument {
     public override class var autosavesInPlace: Bool { false }
     public override class var readableTypes: [String] { [hwpxType, hwpType] }
     public override class var writableTypes: [String] { [hwpxType, hwpType] }
-    public override var isDocumentEdited: Bool { session?.isDirty ?? false }
+    public override var isDocumentEdited: Bool {
+        session?.isDirty == true || windowControllers.contains {
+            ($0 as? RhwpDocumentWindowController)?.hasPageContentDraft == true
+        }
+    }
 
     public nonisolated override func read(from data: Data, ofType typeName: String) throws {
         guard !data.isEmpty, data.count <= 128 * 1024 * 1024 else {
@@ -62,13 +66,17 @@ public final class RhwpDocument: NSDocument {
     }
 
     private func documentChanged() {
-        let dirty = isDocumentEdited
-        if dirty != lastDirty {
-            updateChangeCount(dirty ? .changeDone : .changeCleared)
-            lastDirty = dirty
-        }
+        refreshEditedStatus()
         for controller in windowControllers {
             (controller as? RhwpDocumentWindowController)?.documentChanged()
+        }
+    }
+
+    func refreshEditedStatus() {
+        let dirty = isDocumentEdited
+        if dirty != lastDirty {
+            lastDirty = dirty
+            updateChangeCount(dirty ? .changeDone : .changeCleared)
         }
     }
 
@@ -85,6 +93,9 @@ public final class RhwpDocument: NSDocument {
             do {
                 try await load()
                 guard let session else { throw RhwpNativeHostError.invalidResponse }
+                for controller in windowControllers {
+                    try await (controller as? RhwpDocumentWindowController)?.commitPageContent()
+                }
                 try await session.save(format: typeName == Self.hwpType ? "hwp" : "hwpx", confirmLoss: { [weak self] count in
                     guard let window = self?.windowForSheet else { return false }
                     let alert = NSAlert()

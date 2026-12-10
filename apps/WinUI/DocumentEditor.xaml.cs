@@ -37,7 +37,7 @@ public sealed partial class DocumentEditor : UserControl
     private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
     private bool DocumentActionsAvailable => !closing && !editorBusy && !directQueueRunning && !picking &&
-        documentRequest is null && !HasActiveComposition;
+        documentRequest is null && !HasActiveComposition && pageAreaEdit is null;
 
     public DocumentEditor()
     {
@@ -88,7 +88,7 @@ public sealed partial class DocumentEditor : UserControl
     internal string DocumentTitle => (fileName ?? pendingWorkspaceTab?.Title ?? UntitledDocumentName) +
         (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
     internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
-        documentRequest is null && (!editorBusy || directQueueRunning);
+        documentRequest is null && pageAreaEdit is null && (!editorBusy || directQueueRunning);
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
         dragPointer is null && !PinchOwnsViewport;
 
@@ -487,7 +487,7 @@ public sealed partial class DocumentEditor : UserControl
             _ = RefreshRecentDocumentsAsync();
             _ = LoadTitleBarLogoAsync();
             _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
-                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadHeaderFooterCapabilityAsync);
+                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();

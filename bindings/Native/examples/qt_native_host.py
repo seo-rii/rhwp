@@ -12,8 +12,11 @@ import sys
 import time
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPen
-from PySide6.QtWidgets import QApplication, QFileDialog, QGridLayout, QLabel, QMainWindow, QMessageBox, QScrollBar, QWidget
+from PySide6.QtGui import QAction, QColor, QImage, QKeySequence, QPainter, QPalette, QPen
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QGridLayout, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPlainTextEdit, QScrollArea, QScrollBar, QVBoxLayout, QWidget,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_file_store import read_document, read_recovery
@@ -62,6 +65,16 @@ class NativeAction:
 
 
 @dataclass
+class PageEditMode:
+    kind: str
+    page: int
+    geometry_key: tuple
+    definition: dict
+    panel: QFrame
+    inputs: list
+
+
+@dataclass
 class CachedTile:
     image: QImage
     origin_x: int
@@ -82,6 +95,12 @@ class CanvasInputMixin:
         self.setMinimumSize(200, 150)
 
     def paint_overlays(self, painter):
+        if self.window.page_edit_mode:
+            for page in self.window.view.get("visible", []):
+                rect = page["pageRect"]
+                painter.fillRect(QRectF(rect["x"], rect["y"], rect["width"], rect["height"]),
+                                 QColor(16, 23, 34, 70))
+            return
         if self.window.view and self.window.pages and not self.window.loading_pages:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(50, 120, 230, 75))
@@ -120,9 +139,17 @@ class CanvasInputMixin:
         event.accept()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        if (event.button() == Qt.MouseButton.LeftButton and self.window.page_edit_mode is None
+                and not self.window.page_edit_pending):
             self.setFocus()
             self.window.start_drag(event.position())
+
+    def mouseDoubleClickEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton and
+                self.window.edit_page_at_point(event.position())):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.MouseButton.LeftButton:
@@ -136,6 +163,9 @@ class CanvasInputMixin:
         self.window.key(event)
 
     def inputMethodEvent(self, event):
+        if self.window.page_edit_mode is not None or self.window.page_edit_pending:
+            event.ignore()
+            return
         if event.replacementStart() or event.replacementLength():
             self.window.fail("이 예제는 IME 주변 문자열 치환 offset을 지원하지 않습니다.")
             event.ignore()
@@ -168,7 +198,8 @@ class CanvasInputMixin:
         cursor = context.get("cursorScalar", 0)
         anchor = context.get("anchorScalar")
         values = {
-            Qt.InputMethodQuery.ImEnabled: bool(self.window.info.get("selection")),
+            Qt.InputMethodQuery.ImEnabled: bool(self.window.info.get("selection")) and
+                self.window.page_edit_mode is None and not self.window.page_edit_pending,
             Qt.InputMethodQuery.ImCursorRectangle: self.window.caret_rect(),
             Qt.InputMethodQuery.ImSurroundingText: text,
             Qt.InputMethodQuery.ImCursorPosition: utf16_length(text[:cursor]),
@@ -290,6 +321,16 @@ class NativeWindow(QMainWindow):
         self.preedit_cursor_visible = True
         self.preedit_color = QColor("#202020")
         self.preferred_x = None
+        self.page_edit_mode = None
+        self.page_edit_pending = False
+        capabilities = getattr(self.worker, "capabilities", {})
+        self.page_edit_kinds = {
+            kind: label for kind, label, capability in (
+                ("header", "머리말", "headerFooterEdit"),
+                ("footer", "꼬리말", "headerFooterEdit"),
+                ("watermark", "텍스트 워터마크", "watermarkEdit"),
+            ) if capabilities.get(capability)
+        }
         self.errors = []
         self.paint_count = self.frame_count = 0
         self.saved_path = None
@@ -355,6 +396,25 @@ class NativeWindow(QMainWindow):
         menus["file"].addAction(recovery_action)
         toolbar.addAction(recovery_action)
         self.document_actions["recovery"] = recovery_action
+        self.page_edit_actions = {}
+        if self.page_edit_kinds:
+            page_menu = self.menuBar().addMenu("쪽")
+            for kind, label in self.page_edit_kinds.items():
+                action = page_menu.addAction(f"{label} 편집")
+                action.triggered.connect(lambda _checked=False, kind=kind: self.enter_page_edit(kind))
+                self.page_edit_actions[kind] = action
+        self.page_edit_toolbar = self.addToolBar("쪽 영역 편집")
+        self.page_edit_toolbar.setMovable(False)
+        self.page_edit_toolbar.setObjectName("PageEditToolbar")
+        self.page_edit_label = QLabel()
+        self.page_edit_toolbar.addWidget(self.page_edit_label)
+        self.page_edit_apply = self.page_edit_toolbar.addAction("적용")
+        self.page_edit_apply.setShortcut(QKeySequence("Ctrl+Return"))
+        self.page_edit_apply.triggered.connect(self.apply_page_edit)
+        self.page_edit_cancel = self.page_edit_toolbar.addAction("취소")
+        self.page_edit_cancel.setShortcut(QKeySequence("Escape"))
+        self.page_edit_cancel.triggered.connect(self.close_page_edit)
+        self.page_edit_toolbar.hide()
         self.document_status = QLabel()
         self.statusBar().addPermanentWidget(self.document_status)
         self.raster_status = QLabel()
@@ -384,6 +444,8 @@ class NativeWindow(QMainWindow):
             self.fail(f"GL renderer failed: {self.renderer_error}")
             return
         previous = self.canvas
+        if self.page_edit_mode:
+            self.page_edit_mode.panel.setParent(None)
         focused = previous.hasFocus()
         previous.dispose_gpu()
         self.gpu = None
@@ -396,6 +458,9 @@ class NativeWindow(QMainWindow):
         self.reset_tiles()
         self.rebuild_view()
         self.canvas.show()
+        if self.page_edit_mode:
+            self.page_edit_mode.panel.setParent(self.canvas)
+            self.position_page_edit()
         if focused:
             self.canvas.setFocus()
         self.fail(f"GL → CPU: {self.renderer_error}")
@@ -418,6 +483,14 @@ class NativeWindow(QMainWindow):
         self.document_status.setText(" · ".join(filter(None, (
             "수정됨" if dirty else "저장된 상태", "작업 중" if busy else None))))
         available = not self.closing and self.intent is None
+        editing_page = self.page_edit_mode is not None or self.page_edit_pending
+        for action in self.page_edit_actions.values():
+            action.setEnabled(available and not editing_page and not self.is_composing() and
+                              bool(self.view.get("visible")) and not self.loading_pages and
+                              self.page_geometry_key == self.geometry_key())
+        self.page_edit_apply.setEnabled(available and self.page_edit_mode is not None and not self.page_edit_pending)
+        self.page_edit_cancel.setEnabled(available and self.page_edit_mode is not None and not self.page_edit_pending)
+        available = available and not editing_page
         self.document_actions["new"].setEnabled(available and not self.saving)
         self.document_actions["open"].setEnabled(available and not self.saving)
         self.document_actions["recovery"].setEnabled(available and not self.saving)
@@ -429,10 +502,10 @@ class NativeWindow(QMainWindow):
         for name in ("copy", "cut", "paste", "selectAll"):
             self.document_actions[name].setEnabled(available and bool(self.info))
         for name in ("zoomIn", "zoomOut"):
-            self.document_actions[name].setEnabled(available and bool(self.pages))
+            self.document_actions[name].setEnabled(not self.closing and self.intent is None and bool(self.pages))
         # Standalone Save As permits later edits. A pending replacement/close
         # freezes new UI input while its FIFO barrier checks the accepted edits.
-        self.canvas.setEnabled(available and bool(self.info))
+        self.canvas.setEnabled(not self.closing and self.intent is None and bool(self.info))
 
     def enqueue(self, steps, done=None, refresh=False, page_load_token=None, failed=None, replacement=False,
                 save_control=False):
@@ -734,6 +807,8 @@ class NativeWindow(QMainWindow):
         QApplication.inputMethod().update(Qt.InputMethodQuery.ImCursorRectangle)
 
     def ensure_caret_visible(self):
+        if self.page_edit_mode is not None or self.page_edit_pending:
+            return
         if self.caret and self.pages and self.view and not self.loading_pages and self.drag_token is None:
             self.apply_view(action="ensureCaret", page=self.caret["page"], margin=12,
                             rect={"x": self.caret["x"], "y": self.caret["y"],
@@ -765,6 +840,7 @@ class NativeWindow(QMainWindow):
                 bar.setRange(0, int(self.view["scrollLimit"][axis] + 0.5))
                 bar.setValue(int(self.state["scroll"][axis]))
                 bar.blockSignals(False)
+            self.position_page_edit()
             self.canvas.update()
             QApplication.inputMethod().update(Qt.InputMethodQuery.ImCursorRectangle)
             self.semantic_binding.notify("geometry")
@@ -799,6 +875,196 @@ class NativeWindow(QMainWindow):
     def caret_rect(self):
         ready = self.caret and self.pages and self.view and not self.loading_pages
         return self.page_rect(self.caret["page"], self.caret) if ready else QRectF(0, 0, 1, 20)
+
+    def enter_page_edit(self, kind):
+        if kind not in self.page_edit_actions or not self.page_edit_actions[kind].isEnabled():
+            return
+        visible = self.view["visible"]
+        caret_page = self.caret["page"] if self.caret else None
+        mid_y = self.canvas.height() / 2
+        page = min(visible, key=lambda entry: (entry["page"] != caret_page,
+                   abs(entry["pageRect"]["y"] + entry["pageRect"]["height"] / 2 - mid_y)))["page"]
+        self.query_page_edit(kind, page)
+
+    def edit_page_at_point(self, point):
+        for entry in self.view.get("visible", []):
+            rect = entry["pageRect"]
+            if not QRectF(rect["x"], rect["y"], rect["width"], rect["height"]).contains(point):
+                continue
+            zoom = self.state["config"]["zoom"]
+            local = QPointF((point.x() - rect["x"]) / zoom, (point.y() - rect["y"]) / zoom)
+            kind = "header" if point.y() < rect["y"] + rect["height"] / 2 else "footer"
+            action = self.page_edit_actions.get(kind)
+            if action is not None and action.isEnabled():
+                self.query_page_edit(kind, entry["page"], local)
+                return True
+        return False
+
+    def query_page_edit(self, kind, page, point=None):
+        self.stop_drag()
+        target = self.target()
+        geometry = self.geometry_key()
+        self.page_edit_pending = True
+        self.update_document_ui()
+        key = "watermark" if kind == "watermark" else "headerFooter"
+        fields = {} if kind == "watermark" else {"isHeader": kind == "header"}
+
+        def ready(result):
+            self.page_edit_pending = False
+            if geometry != self.geometry_key():
+                self.fail("현재 쪽이 바뀌었습니다. 편집을 다시 시작해 주세요.")
+                self.update_document_ui()
+                return
+            data = result[key]
+            if point is not None:
+                bounds = data.get("bounds")
+                if not bounds or not QRectF(bounds["x"], bounds["y"], bounds["width"],
+                                              bounds["height"]).contains(point):
+                    self.update_document_ui()
+                    return
+            self.show_page_edit(kind, page, data)
+
+        if not self.enqueue([lambda _: {"op": key, "target": target, "page": page, **fields}],
+                            done=ready, failed=self.page_edit_failed):
+            self.page_edit_failed()
+
+    def show_page_edit(self, kind, page, definition):
+        panel = QFrame(self.canvas)
+        panel.setFrameShape(QFrame.Shape.StyledPanel)
+        panel.setBackgroundRole(QPalette.ColorRole.Window)
+        panel.setAutoFillBackground(True)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(3, 3, 3, 3)
+        label = self.page_edit_kinds[kind]
+        scope = f"{definition['section'] + 1}구역"
+        inputs = []
+        if kind == "watermark":
+            control = QLineEdit(definition["text"])
+            control.setPlaceholderText("비우면 워터마크 삭제")
+            control.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            control.setAccessibleName(label)
+            layout.addWidget(control)
+            inputs.append(control)
+        else:
+            scope += " · " + {1: "짝수 쪽", 2: "홀수 쪽"}.get(definition["applyTo"], "양쪽")
+            scroll = QScrollArea(panel)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            contents = QWidget()
+            paragraphs = QVBoxLayout(contents)
+            paragraphs.setContentsMargins(0, 0, 0, 0)
+            for index, paragraph in enumerate(definition["paragraphs"]):
+                control = QPlainTextEdit(paragraph["text"])
+                control.setReadOnly(not paragraph["editable"])
+                control.setAccessibleName(f"{label} {index + 1}문단")
+                control.setMinimumHeight(36)
+                paragraphs.addWidget(control)
+                inputs.append(control)
+            scroll.setWidget(contents)
+            layout.addWidget(scroll)
+        self.page_edit_mode = PageEditMode(kind, page, self.geometry_key(), definition, panel, inputs)
+        self.page_edit_label.setText(f"{label} 편집 · {scope}   ")
+        self.page_edit_toolbar.show()
+        self.position_page_edit()
+        next((control for control in inputs if not control.isReadOnly()), inputs[0]).setFocus()
+        self.canvas.update()
+        self.update_document_ui()
+
+    def position_page_edit(self):
+        mode = self.page_edit_mode
+        if mode is None:
+            return
+        if not any(item["page"] == mode.page for item in self.view.get("visible", [])):
+            mode.panel.hide()
+            return
+        bounds = mode.definition.get("bounds")
+        if bounds is None:
+            # Older workers expose header/footer text but not its page geometry.
+            page = self.pages[mode.page]
+            bounds = {"x": page["width"] * 0.1, "width": page["width"] * 0.8,
+                      "y": page["height"] * (0.95 if mode.kind == "footer" else 0.05),
+                      "height": 0}
+        area = self.page_rect(mode.page, bounds)
+        viewport = self.canvas.rect()
+        width = min(max(1, viewport.width()), max(140, round(area.width())))
+        height = min(max(1, viewport.height()),
+                     max(round(area.height()), min(224, 42 * len(mode.inputs) + 8)))
+        left = area.center().x() - width / 2
+        top = area.y()
+        if mode.kind == "footer":
+            top = area.bottom() - height
+        elif mode.kind == "watermark":
+            top = area.center().y() - height / 2
+        x = max(0, min(round(left), viewport.width() - width))
+        y = max(0, min(round(top), viewport.height() - height))
+        mode.panel.setGeometry(x, y, width, height)
+        mode.panel.show()
+        mode.panel.raise_()
+
+    def close_page_edit(self, _checked=False):
+        if self.page_edit_mode is None or self.page_edit_pending:
+            return
+        self.page_edit_mode.panel.hide()
+        self.page_edit_mode.panel.deleteLater()
+        self.page_edit_mode = None
+        self.page_edit_toolbar.hide()
+        self.canvas.setFocus()
+        self.canvas.update()
+        self.update_document_ui()
+
+    def page_edit_failed(self, _result=None):
+        self.page_edit_pending = False
+        if self.page_edit_mode:
+            self.page_edit_mode.panel.setEnabled(True)
+        self.update_document_ui()
+
+    def apply_page_edit(self, _checked=False):
+        mode = self.page_edit_mode
+        if mode is None or self.page_edit_pending:
+            return
+        if mode.geometry_key != self.geometry_key():
+            self.close_page_edit()
+            self.fail("문서가 바뀌었습니다. 현재 쪽에서 편집을 다시 시작해 주세요.")
+            return
+        focus = QApplication.focusWidget()
+        if focus is not None and mode.panel.isAncestorOf(focus):
+            QApplication.inputMethod().commit()
+        data = mode.definition
+        if mode.kind == "watermark":
+            value = mode.inputs[0].text()
+            change = value != data["text"]
+            command = {"command": "setWatermark", "section": data["section"], "text": value}
+        else:
+            edits = [{"paragraph": index, "text": control.toPlainText()}
+                     for index, (control, paragraph) in enumerate(zip(mode.inputs, data["paragraphs"]))
+                     if paragraph["editable"] and control.toPlainText() != paragraph["text"]]
+            change = bool(edits)
+            command = {"command": "setHeaderFooterText", "section": data["section"],
+                       "isHeader": mode.kind == "header", "applyTo": data["applyTo"], "paragraphs": edits}
+        if not change:
+            self.close_page_edit()
+            return
+        self.page_edit_pending = True
+        mode.panel.setEnabled(False)
+        self.update_document_ui()
+
+        def begin(_):
+            if mode.geometry_key != self.geometry_key():
+                raise RuntimeError("문서가 바뀌었습니다. 현재 쪽에서 편집을 다시 시작해 주세요.")
+            if self.info.get("selection"):
+                return None
+            start = data.get("startPosition")
+            if start is None:
+                raise RuntimeError("현재 쪽에서 편집을 시작할 본문 위치를 찾지 못했습니다.")
+            return {"op": "beginEdit", "selection": {"anchor": start, "focus": start}}
+
+        def done(_):
+            self.page_edit_pending = False
+            self.close_page_edit()
+
+        if not self.enqueue([begin, lambda _: {"op": "executeCommand", "command": command}],
+                            done, refresh=True, failed=self.page_edit_failed):
+            self.page_edit_failed()
 
     def current_tile_identity(self):
         return (self.document_generation, *self.geometry_key())
@@ -1121,6 +1387,8 @@ class NativeWindow(QMainWindow):
     def invoke_action(self, name):
         if self.closing or self.intent is not None:
             return False
+        if (self.page_edit_mode is not None or self.page_edit_pending) and name not in ("zoomIn", "zoomOut"):
+            return False
         if self.is_composing():
             if name == "undo":
                 self.cancel_composition(reset=True)
@@ -1152,6 +1420,9 @@ class NativeWindow(QMainWindow):
                 self.command("pasteText", text=mime.text())
 
     def key(self, event):
+        if self.page_edit_mode is not None or self.page_edit_pending:
+            event.accept()
+            return
         modifiers = event.modifiers()
         altgr = altgr_modifiers(modifiers)
         shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
@@ -1655,6 +1926,9 @@ class NativeWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
+        if self.page_edit_mode is not None or self.page_edit_pending:
+            self.statusBar().showMessage("쪽 영역 편집을 적용하거나 취소한 뒤 문서를 닫아 주세요.")
+            return
         if not self.closing:
             if not self.info and self.pending is None and not self.io_jobs:
                 self.shutdown_worker()

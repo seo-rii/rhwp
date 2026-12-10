@@ -106,7 +106,7 @@ public sealed partial class DocumentEditor
         args.Handled = true;
         // The new document selection is queued before the textbox loses focus.
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-        PageClick? click = BeginPageClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp);
+        PageClick? click = BeginPageClick(current, args.GetCurrentPoint(Root).Position, point.Timestamp, location);
         PageCanvas.CapturePointer(args.Pointer);
         dragPointer = args.Pointer.PointerId;
         StartPageDragScroll();
@@ -182,11 +182,7 @@ public sealed partial class DocumentEditor
     {
         args.Handled = SelectFromPageTap(args.PointerDeviceType, args.GetPosition(PageCanvas), args.GetPosition(Root));
         if (args.Handled && lastPageClick is { Previous: not null } click)
-        {
-            await pendingDirectEdits;
-            if (click.Equation is not null)
-                await ShowDoubleClickedObjectPropertiesAsync(click);
-        }
+            await ShowDoubleClickedObjectPropertiesAsync(click);
     }
 
     private bool SelectFromPageTap(PointerDeviceType device, Point canvasPoint, Point rootPoint)
@@ -200,7 +196,7 @@ public sealed partial class DocumentEditor
             return false;
         }
 
-        PageClick? click = RegisterPageClick(current, device, rootPoint, (ulong)Environment.TickCount64 * 1000);
+        PageClick? click = RegisterPageClick(current, device, rootPoint, (ulong)Environment.TickCount64 * 1000, location);
         _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
         QueuePointerSelection(current, location, extend: false, click: click, pickDrawingObject: true);
         return true;
@@ -208,6 +204,11 @@ public sealed partial class DocumentEditor
 
     private void OnPageEditKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (pageAreaEdit is not null)
+        {
+            HandlePageAreaEditKey(args);
+            return;
+        }
         if (HandlePageContextKey(args)) return;
         if (tablePress?.Moved is not null && args.Key == VirtualKey.Escape)
         {
@@ -538,7 +539,7 @@ public sealed partial class DocumentEditor
         left.InlineAffinity == right.InlineAffinity;
 
     private bool CanQueueDirectEdit => !closing && !picking && documentRequest is null &&
-        (!editorBusy || directQueueRunning);
+        pageAreaEdit is null && (!editorBusy || directQueueRunning);
 
     private Task EnqueueDirectEdit(Func<Task> action)
     {
@@ -1107,7 +1108,7 @@ public sealed partial class DocumentEditor
         if (selectionMarks.Parent is null)
             DirectEditOverlay.Children.Add(selectionMarks);
         selectionMarks.Children.Clear();
-        if (page is not PageInfo current || directGeometry is not { } geometry ||
+        if (pageAreaEdit is not null || page is not PageInfo current || directGeometry is not { } geometry ||
             geometry.Target != current.Target || geometry.FontGeneration != current.FontGeneration ||
             continuousPages is not { } layout)
         {

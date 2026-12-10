@@ -140,6 +140,8 @@ private func require(_ value: Bool, _ reason: String) throws {
     var located = NSRange()
     let rect = input.firstRect(forCharacterRange: NSRange(location: 3, length: 0), actualRange: &located)
     try require(rect.height > 0 && located.location == 3, "AppKit candidate screen coordinates")
+    guard let windowController = window.windowController else { throw AcceptanceFailure("AppKit document controller") }
+    try await exercisePageContent(in: view, controller: windowController, session: session)
     let destination = directory.appendingPathComponent("appkit-save.hwpx")
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
         document.save(to: destination, ofType: RhwpDocument.hwpxType, for: .saveAsOperation) { error in
@@ -150,6 +152,14 @@ private func require(_ value: Bool, _ reason: String) throws {
     let reopened = try controller.makeDocument(withContentsOf: destination, ofType: RhwpDocument.hwpxType) as? RhwpDocument
     try await reopened?.load()
     try require(reopened?.session?.ime?.text == "😀한", "NSDocument reopen")
+    if let reopenedSession = reopened?.session {
+        let header = try await reopenedSession.query("headerFooter", ["page": 0, "isHeader": true])
+        let footer = try await reopenedSession.query("headerFooter", ["page": 0, "isHeader": false])
+        let watermark = try await reopenedSession.query("watermark", ["page": 0])
+        try require(pageStoryText(header) == "머리말 😀", "AppKit header persisted")
+        try require(pageStoryText(footer) == "꼬리말", "NSDocument saves inline footer draft")
+        try require((watermark["watermark"] as? [String: Any])?["text"] as? String == "검토용", "AppKit watermark persisted")
+    }
     reopened?.close()
 
     let coordinatedRead = RhwpDocument()
@@ -161,6 +171,48 @@ private func require(_ value: Bool, _ reason: String) throws {
     }.value
     try await coordinatedRead.load()
     try require(coordinatedRead.session?.ime?.text == "😀한", "NSDocument background read handoff")
+}
+
+private func pageStoryText(_ reply: [String: Any]) -> String? {
+    let story = reply["headerFooter"] as? [String: Any]
+    let paragraphs = story?["paragraphs"] as? [[String: Any]]
+    return paragraphs?.first?["text"] as? String
+}
+
+@MainActor private func exercisePageContent(in canvas: NSView, controller: NSWindowController,
+                                           session: NativeDocumentSession) async throws {
+    func pageEditor() -> NSTextView? {
+        canvas.subviews.compactMap { ($0 as? NSScrollView)?.documentView as? NSTextView }.first
+    }
+    func waitFor(_ condition: () -> Bool, _ reason: String) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        throw AcceptanceFailure(reason)
+    }
+    func edit(_ action: String, text: String) async throws {
+        _ = controller.perform(NSSelectorFromString(action), with: nil)
+        try await waitFor({ pageEditor() != nil }, "inline AppKit page editor did not open")
+        guard let editor = pageEditor() else { throw AcceptanceFailure("AppKit inline text view") }
+        try require(controller.window?.attachedSheet == nil && controller.window?.firstResponder === editor,
+                    "AppKit page content edits inside the canvas")
+        editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+    }
+    func finish(_ action: String) async throws {
+        _ = controller.perform(NSSelectorFromString(action), with: nil)
+        try await waitFor({ pageEditor() == nil }, "inline AppKit page editor did not close")
+    }
+
+    try await edit("editPageHeader:", text: "머리말 😀")
+    try await finish("applyPageContent:")
+    try await edit("editPageWatermark:", text: "취소된 워터마크")
+    try await finish("cancelPageContent:")
+    let unchanged = try await session.query("watermark", ["page": 0])
+    try require((unchanged["watermark"] as? [String: Any])?["text"] as? String == "", "AppKit cancels the watermark draft")
+    try await edit("editPageWatermark:", text: "검토용")
+    try await finish("applyPageContent:")
+    try await edit("editPageFooter:", text: "꼬리말")
 }
 
 // The file coordinator can call this one nonisolated NSDocument method on a

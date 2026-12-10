@@ -27,8 +27,12 @@ class NativeWorker:
             raise RuntimeError("native worker is closed")
 
     @cached_property
+    def capabilities(self):
+        return self.host.call("capabilities")
+
+    @property
     def supports_page_dimensions(self):
-        return self.host.call("capabilities").get("workerPageDimensions", False)
+        return self.capabilities.get("workerPageDimensions", False)
 
     def submit(self, command):
         self._check_open()

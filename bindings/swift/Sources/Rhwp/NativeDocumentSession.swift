@@ -33,6 +33,10 @@ public struct NativeDocumentState {
         compositionID = (value["compositionId"] as? NSNumber)?.uint64Value
     }
     var target: [String: Any] { ["documentId": documentID, "revision": revision] }
+
+    func matchesPageContentContext(_ other: Self?) -> Bool {
+        documentID == other?.documentID && revision == other?.revision && fontGeneration == other?.fontGeneration
+    }
 }
 
 public struct NativeRasterFrame {
@@ -144,6 +148,8 @@ public final class NativeDocumentSession {
 
     private let owner: NativeWorkerOwner
     private let samplingBorder: Int
+    private let headerFooterEdit: Bool
+    private let watermarkEdit: Bool
     public let clipboardFragmentLimit: Int
     private var operationTail: Task<Void, Never>?
     private var closing = false
@@ -155,6 +161,8 @@ public final class NativeDocumentSession {
             throw RhwpNativeHostError.failed(code: "unsupported", message: "네이티브 Skia 문서 엔진이 필요합니다.")
         }
         samplingBorder = capabilities["workerTileSampling"] as? Bool == true ? 2 : 0
+        headerFooterEdit = capabilities["headerFooterEdit"] as? Bool == true
+        watermarkEdit = capabilities["watermarkEdit"] as? Bool == true
         clipboardFragmentLimit = capabilities["richClipboardFragments"] as? Bool == true
             ? min(16 * 1024 * 1024, capabilities["maxClipboardFragmentBytes"] as? Int ?? 0) : 0
         owner = NativeWorkerOwner()
@@ -256,6 +264,51 @@ public final class NativeDocumentSession {
         try await queued { [self] in try await send(op, arguments) }
     }
 
+    func supportsPageContent(_ kind: NativePageContentKind) -> Bool {
+        kind == .watermark ? watermarkEdit : headerFooterEdit
+    }
+
+    private func requirePageContentContext(_ expected: NativeDocumentState) throws -> NativeDocumentState {
+        guard let state, expected.matchesPageContentContext(state) else {
+            throw RhwpNativeHostError.failed(code: "staleTarget", message: "문서가 바뀌었습니다. 편집할 쪽을 다시 선택해 주세요.")
+        }
+        return state
+    }
+
+    func pageContent(_ kind: NativePageContentKind, page: Int, expected: NativeDocumentState) async throws -> NativePageContentEdit {
+        try await queued { [self] in
+            let state = try requirePageContentContext(expected)
+            guard state.compositionID == nil, supportsPageContent(kind), (0..<state.pageCount).contains(page) else {
+                throw RhwpNativeHostError.invalidResponse
+            }
+            let op = kind == .watermark ? "watermark" : "headerFooter"
+            var arguments: [String: Any] = ["page": page]
+            if kind != .watermark { arguments["isHeader"] = kind == .header }
+            let reply = try await send(op, arguments)
+            guard reply["kind"] as? String == op, let payload = reply[op] as? [String: Any] else {
+                throw RhwpNativeHostError.invalidResponse
+            }
+            return try NativePageContentEdit(kind: kind, page: page, state: state, payload: payload)
+        }
+    }
+
+    func applyPageContent(_ original: NativePageContentEdit, drafts: [Int: String]) async throws {
+        guard let command = try original.command(drafts: drafts) else { return }
+        try await queued { [self] in
+            let state = try requirePageContentContext(original.state)
+            guard state.compositionID == nil else {
+                throw RhwpNativeHostError.failed(code: "invalidState", message: "본문 입력을 마친 뒤 편집 모드를 다시 열어 주세요.")
+            }
+            if state.selection == nil {
+                guard let start = original.startPosition else {
+                    throw RhwpNativeHostError.failed(code: "invalidState", message: "현재 쪽에서 편집을 시작할 수 없습니다.")
+                }
+                try await adopt(send("beginEdit", ["selection": ["anchor": start, "focus": start]]))
+            }
+            try await adopt(send("executeCommand", ["command": command]))
+        }
+    }
+
     /// Bounded read-only geometry for Cocoa text-input callbacks with synchronous
     /// return values. An occupied owner returns immediately; the cached caret
     /// remains available during background layout.
@@ -322,8 +375,15 @@ public final class NativeDocumentSession {
 
     public func submitSelection(page: Int, x: Double, y: Double, extend: Bool,
                                 unit: String? = nil) -> Task<Void, Error> {
+        submitSelection(page: page, x: x, y: y, extend: extend, unit: unit, expected: nil)
+    }
+
+    func submitSelection(page: Int, x: Double, y: Double, extend: Bool, unit: String?,
+                         expected: NativeDocumentState?) -> Task<Void, Error> {
         enqueue { [self] in
+            if let expected { _ = try requirePageContentContext(expected) }
             try await finishCompositionNow()
+            if let expected { _ = try requirePageContentContext(expected) }
             let hit = try await send("hitTest", ["page": page, "x": x, "y": y])
             guard let position = (hit["hit"] as? [String: Any])?["position"] as? [String: Any] else {
                 throw RhwpNativeHostError.invalidResponse

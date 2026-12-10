@@ -300,6 +300,8 @@
                         <MenuFlyoutItem x:Name="FooterFieldMenuItem" Text="꼬리말에 삽입…" Click="OnHeaderFooterClicked"
                                         AutomationProperties.AutomationId="InsertFooterField" />
                     </MenuFlyoutSubItem>
+                    <MenuFlyoutItem x:Name="WatermarkEditMenuItem" Text="워터마크 편집…" Click="OnWatermarkEditClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditWatermark" />
                 </MenuBarItem>
                 <MenuBarItem x:Name="ViewMenu" Title="보기" AccessKey="V" AutomationProperties.AutomationId="ViewMenu">
                     <ToggleMenuFlyoutItem x:Name="ShowToolbarMenu" Text="도구 모음 표시" Click="OnToggleEditorToolbar"
@@ -641,6 +643,35 @@
                              TextCompositionEnded="OnDirectCompositionEnded"
                              AutomationProperties.Name="문서 직접 입력"
                              AutomationProperties.AutomationId="DirectEditorInput" />
+                    <Canvas x:Name="PageAreaEditOverlay" Visibility="Collapsed">
+                        <Canvas x:Name="PageAreaEditDim" IsHitTestVisible="False"
+                                AutomationProperties.AccessibilityView="Raw">
+                            <Canvas.Resources>
+                                <SolidColorBrush x:Key="PageAreaEditDimBrush" Color="Black" />
+                            </Canvas.Resources>
+                        </Canvas>
+                        <Border x:Name="PageAreaEditPanel" Padding="8" BorderThickness="1" CornerRadius="4"
+                                Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                                SizeChanged="OnPageAreaEditSizeChanged"
+                                AutomationProperties.AutomationId="PageAreaEditPanel">
+                            <StackPanel Spacing="6">
+                                <TextBlock x:Name="PageAreaEditTitle" TextWrapping="Wrap" />
+                                <ScrollViewer MaxHeight="150" HorizontalScrollMode="Disabled" HorizontalContentAlignment="Stretch"
+                                              VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="PageAreaEditFields" Spacing="6" />
+                                </ScrollViewer>
+                                <TextBlock x:Name="PageAreaEditHint" Visibility="Collapsed" TextWrapping="Wrap"
+                                           Text="워터마크는 한 줄, 최대 64자로 입력하세요." />
+                                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                                    <Button x:Name="PageAreaEditApply" Content="적용" Click="OnPageAreaEditApplyClicked"
+                                            AutomationProperties.AutomationId="ApplyPageAreaEdit" />
+                                    <Button x:Name="PageAreaEditCancel" Content="취소" Click="OnPageAreaEditCancelClicked"
+                                            AutomationProperties.AutomationId="CancelPageAreaEdit" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </Canvas>
                 </local:DocumentCanvas>
             </ScrollViewer>
 

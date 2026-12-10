@@ -6,6 +6,14 @@ import AppKit
     let canvas = RhwpDocumentCanvas()
     let scroll = NSScrollView()
     private let status = NSTextField(labelWithString: "문서를 여는 중…")
+    private let modeControls = NSStackView()
+    private lazy var modeApply = NSButton(title: "적용", target: self, action: #selector(applyPageContent(_:)))
+    private lazy var modeCancel = NSButton(title: "취소", target: self, action: #selector(cancelPageContent(_:)))
+    private(set) var pageContent: RhwpPageContentEditor?
+    private var pageContentRequest: Task<Void, Never>?
+    private var pageContentApply: Task<Void, Error>?
+    var isSelectingPageContent: Bool { pageContentRequest != nil || pageContent != nil }
+    var hasPageContentDraft: Bool { pageContent?.hasChanges == true }
     private var errorText: String?
     private static let fragmentType = NSPasteboard.PasteboardType("org.rhwp.clipboard.fragment.v1")
 
@@ -34,20 +42,31 @@ import AppKit
             name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         let root = NSView()
         window.contentView = root
-        root.addSubview(scroll); root.addSubview(status)
+        let footer = NSStackView(views: [status, modeControls])
+        footer.orientation = .horizontal
+        footer.alignment = .centerY
+        footer.spacing = 8
+        modeControls.orientation = .horizontal
+        modeControls.alignment = .centerY
+        modeControls.isHidden = true
+        modeApply.bezelStyle = .rounded
+        modeCancel.bezelStyle = .rounded
+        modeControls.addArrangedSubview(modeApply)
+        modeControls.addArrangedSubview(modeCancel)
+        root.addSubview(scroll); root.addSubview(footer)
         status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        status.translatesAutoresizingMaskIntoConstraints = false
+        footer.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: root.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -4),
-            status.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -12),
-            status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -4)
+            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -4),
+            footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -4)
         ])
         let toolbar = NSToolbar(identifier: "RHWP.DocumentToolbar")
         toolbar.displayMode = .iconOnly
@@ -63,6 +82,8 @@ import AppKit
 
     func invalidate() {
         NotificationCenter.default.removeObserver(self)
+        pageContentRequest?.cancel()
+        pageContentApply?.cancel()
         canvas.invalidate()
     }
 
@@ -86,10 +107,139 @@ import AppKit
 
     private func updateStatus() {
         if let errorText { status.stringValue = errorText; return }
+        if let mode = pageContent {
+            status.stringValue = "\(mode.original.kind.title) 편집 · \(mode.original.scope)"
+            return
+        }
         guard let count = file?.session?.state?.pageCount else { return }
         let y = canvas.visibleRect.midY
         let page = canvas.pageRects.firstIndex(where: { $0.maxY >= y }).map { $0 + 1 } ?? max(1, count)
         status.stringValue = "\(page) / \(count)쪽     \(Int((scroll.magnification * 100).rounded()))%"
+    }
+
+    @objc func editPageHeader(_ sender: Any?) { openPageContent(.header) }
+    @objc func editPageFooter(_ sender: Any?) { openPageContent(.footer) }
+    @objc func editPageWatermark(_ sender: Any?) { openPageContent(.watermark) }
+
+    private func openPageContent(_ kind: NativePageContentKind) {
+        guard let session = file?.session, session.supportsPageContent(kind), !isSelectingPageContent,
+              window?.attachedSheet == nil, !canvas.pageRects.isEmpty else { return }
+        if canvas.hasMarkedText() { canvas.unmarkText() }
+        pageContentRequest = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { pageContentRequest = nil }
+            do {
+                try await session.finishComposition()
+                guard !Task.isCancelled, let displayed = canvas.displayedState, !canvas.pageRects.isEmpty else { return }
+                let y = canvas.visibleRect.midY
+                let page = canvas.pageRects.firstIndex(where: { $0.maxY >= y }) ?? canvas.pageRects.count - 1
+                let content = try await session.pageContent(kind, page: page, expected: displayed)
+                if !Task.isCancelled { showPageContent(content) }
+            } catch { if !Task.isCancelled { report(error) } }
+        }
+    }
+
+    func editPageContentAtPoint(_ point: CGPoint, on page: Int) -> Bool {
+        guard let session = file?.session, session.supportsPageContent(.header), !isSelectingPageContent,
+              window?.attachedSheet == nil else { return false }
+        guard let displayed = canvas.displayedState else { return true }
+        if canvas.hasMarkedText() { canvas.unmarkText() }
+        pageContentRequest = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { pageContentRequest = nil }
+            for kind in [NativePageContentKind.header, .footer] {
+                guard !Task.isCancelled, displayed.matchesPageContentContext(session.state) else { return }
+                if let content = try? await session.pageContent(kind, page: page, expected: displayed),
+                   !Task.isCancelled, let bounds = content.bounds, !bounds.isEmpty, bounds.contains(point) {
+                    showPageContent(content)
+                    return
+                }
+            }
+            guard !Task.isCancelled, displayed.matchesPageContentContext(session.state) else { return }
+            canvas.observe(session.submitSelection(page: page, x: point.x, y: point.y, extend: false,
+                                                   unit: "word", expected: displayed))
+        }
+        return true
+    }
+
+    func cancelPageContentLookup() { pageContentRequest?.cancel() }
+
+    private func showPageContent(_ content: NativePageContentEdit) {
+        guard content.state.matchesPageContentContext(file?.session?.state),
+              content.state.matchesPageContentContext(canvas.displayedState),
+              canvas.pageRects.indices.contains(content.page) else { return }
+        let mode = RhwpPageContentEditor(content)
+        pageContent = mode
+        mode.onChange = { [weak self] in self?.pageContentChanged() }
+        mode.onCancel = { [weak self] in self?.cancelPageContent(nil) }
+        if mode.paragraphs.numberOfItems > 1 { modeControls.insertArrangedSubview(mode.paragraphs, at: 0) }
+        modeControls.isHidden = false
+        canvas.addSubview(mode)
+        canvas.positionPageContentEditor()
+        canvas.setAccessibilityElement(false)
+        window?.contentView?.layoutSubtreeIfNeeded()
+        canvas.scrollToVisible(mode.frame.insetBy(dx: -8, dy: -6))
+        canvas.needsDisplay = true
+        window?.makeFirstResponder(mode.text)
+        pageContentChanged()
+    }
+
+    private func pageContentChanged() {
+        file?.refreshEditedStatus()
+        errorText = nil
+        modeApply.isEnabled = hasPageContentDraft && pageContent?.isApplying == false
+        modeCancel.isEnabled = pageContent?.isApplying == false
+        updateStatus()
+    }
+
+    @objc private func applyPageContent(_ sender: Any?) {
+        Task { @MainActor in
+            do { try await commitPageContent() }
+            catch { report(error) }
+        }
+    }
+
+    @objc private func cancelPageContent(_ sender: Any?) {
+        guard let mode = pageContent, !mode.isApplying else { return }
+        dismissPageContent(mode)
+    }
+
+    func commitPageContent() async throws {
+        if let pageContentApply { return try await pageContentApply.value }
+        guard let mode = pageContent, let session = file?.session else { return }
+        mode.finishComposition()
+        let drafts = mode.currentDrafts
+        if !mode.hasChanges { dismissPageContent(mode); return }
+        mode.isApplying = true
+        pageContentChanged()
+        let work = Task { @MainActor in
+            defer { pageContentApply = nil }
+            do {
+                try await session.applyPageContent(mode.original, drafts: drafts)
+                dismissPageContent(mode)
+            } catch {
+                mode.isApplying = false
+                pageContentChanged()
+                throw error
+            }
+        }
+        pageContentApply = work
+        try await work.value
+    }
+
+    private func dismissPageContent(_ mode: RhwpPageContentEditor) {
+        guard pageContent === mode else { return }
+        pageContent = nil
+        if mode.paragraphs.superview === modeControls {
+            modeControls.removeArrangedSubview(mode.paragraphs)
+            mode.paragraphs.removeFromSuperview()
+        }
+        mode.removeFromSuperview()
+        modeControls.isHidden = true
+        canvas.setAccessibilityElement(true)
+        window?.makeFirstResponder(canvas)
+        canvas.needsDisplay = true
+        pageContentChanged()
     }
 
     private static let toolbarItems: [(String, String, String, Selector)] = [
@@ -120,18 +270,30 @@ import AppKit
     }
 
     @objc private func saveFromToolbar(_ sender: Any?) { file?.save(sender) }
-    @objc func undoEdit(_ sender: Any?) { perform("undo") }
-    @objc func redoEdit(_ sender: Any?) { perform("redo") }
-    @objc func selectAllText(_ sender: Any?) { perform("executeCommand", ["command": ["command": "selectAll"]]) }
+    @objc func undoEdit(_ sender: Any?) {
+        if let pageContent { pageContent.draftUndo.undo() } else { perform("undo") }
+    }
+    @objc func redoEdit(_ sender: Any?) {
+        if let pageContent { pageContent.draftUndo.redo() } else { perform("redo") }
+    }
+    @objc func selectAllText(_ sender: Any?) {
+        if let pageContent { pageContent.text.selectAll(sender) }
+        else { perform("executeCommand", ["command": ["command": "selectAll"]]) }
+    }
     @objc func boldEdit(_ sender: Any?) { toggle("bold") }
     @objc func italicEdit(_ sender: Any?) { toggle("italic") }
     @objc func underlineEdit(_ sender: Any?) { toggle("underline") }
     @objc func zoomIn(_ sender: Any?) { zoom(scroll.magnification * 1.2) }
     @objc func zoomOut(_ sender: Any?) { zoom(scroll.magnification / 1.2) }
     @objc func resetZoom(_ sender: Any?) { zoom(1) }
-    @objc func cutText(_ sender: Any?) { copy(cut: true) }
-    @objc func copyText(_ sender: Any?) { copy(cut: false) }
+    @objc func cutText(_ sender: Any?) {
+        if let pageContent { pageContent.text.cut(sender) } else { copy(cut: true) }
+    }
+    @objc func copyText(_ sender: Any?) {
+        if let pageContent { pageContent.text.copy(sender) } else { copy(cut: false) }
+    }
     @objc func pasteText(_ sender: Any?) {
+        if let pageContent { pageContent.text.pasteAsPlainText(sender); return }
         let pasteboard = NSPasteboard.general
         if let session = file?.session, session.clipboardFragmentLimit > 0, let data = pasteboard.data(forType: Self.fragmentType) {
             canvas.observe(session.submitPasteFragment(data), reveal: true)
@@ -156,13 +318,13 @@ import AppKit
     }
 
     private func perform(_ operation: String, _ arguments: [String: Any] = [:]) {
-        guard let session = file?.session else { return }
+        guard !isSelectingPageContent, let session = file?.session else { return }
         if canvas.hasMarkedText() { canvas.unmarkText() }
         canvas.observe(session.submitEdit(operation, arguments), reveal: true)
     }
 
     private func toggle(_ property: String) {
-        guard let session = file?.session else { return }
+        guard !isSelectingPageContent, let session = file?.session else { return }
         canvas.observe(session.submitToggle(property))
     }
 
@@ -172,13 +334,28 @@ import AppKit
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if let mode = pageContent {
+            switch item.action {
+            case #selector(undoEdit(_:)): return !mode.isApplying && mode.draftUndo.canUndo
+            case #selector(redoEdit(_:)): return !mode.isApplying && mode.draftUndo.canRedo
+            case #selector(copyText(_:)): return mode.text.selectedRange().length > 0
+            case #selector(cutText(_:)): return mode.text.isEditable && mode.text.selectedRange().length > 0
+            case #selector(pasteText(_:)): return mode.text.isEditable && NSPasteboard.general.string(forType: .string) != nil
+            case #selector(selectAllText(_:)): return !mode.text.string.isEmpty
+            default: break
+            }
+        }
         switch item.action {
+        case #selector(editPageHeader(_:)), #selector(editPageFooter(_:)):
+            return !isSelectingPageContent && file?.session?.supportsPageContent(.header) == true
+        case #selector(editPageWatermark(_:)):
+            return !isSelectingPageContent && file?.session?.supportsPageContent(.watermark) == true
         case #selector(undoEdit(_:)): return file?.session?.state?.canUndo == true
         case #selector(redoEdit(_:)): return file?.session?.state?.canRedo == true
         case #selector(copyText(_:)), #selector(cutText(_:)): return file?.session?.selectionRects.isEmpty == false
         case #selector(pasteText(_:)): return file?.session?.state?.selection != nil && NSPasteboard.general.availableType(from: [Self.fragmentType, .string, .html]) != nil
         case #selector(boldEdit(_:)), #selector(italicEdit(_:)), #selector(underlineEdit(_:)), #selector(selectAllText(_:)):
-            return file?.session?.state?.selection != nil
+            return !isSelectingPageContent && file?.session?.state?.selection != nil
         default: return true
         }
     }
