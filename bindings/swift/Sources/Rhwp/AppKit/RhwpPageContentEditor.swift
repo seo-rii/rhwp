@@ -38,7 +38,7 @@ import AppKit
             })
             paragraphs.setAccessibilityLabel("편집할 문단")
             paragraphs.target = self
-            paragraphs.action = #selector(selectParagraph(_:))
+            paragraphs.action = #selector(selectPageContentParagraph(_:))
         }
         selected = original.paragraphs.firstIndex(where: \.editable) ?? 0
         if paragraphs.numberOfItems > 0 { paragraphs.selectItem(at: selected) }
@@ -82,7 +82,7 @@ import AppKit
         return false
     }
 
-    @objc private func selectParagraph(_ sender: NSPopUpButton) {
+    @objc private func selectPageContentParagraph(_ sender: NSPopUpButton) {
         let index = sender.indexOfSelectedItem
         guard original.paragraphs.indices.contains(index), index != selected else { return }
         finishComposition()
