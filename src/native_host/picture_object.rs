@@ -320,7 +320,7 @@ pub struct NativePictureOriginal {
 
 pub(super) enum DrawingObjectHit {
     Equation(super::equation_object::NativeEquationObject),
-    Picture(NativePictureObject),
+    Picture(Box<NativePictureObject>),
     Shape(NativeDrawingObject),
 }
 
@@ -421,7 +421,7 @@ impl NativeDocumentSession {
                     }
                 }
                 picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
-                    .map(DrawingObjectHit::Picture)
+                    .map(|picture| DrawingObjectHit::Picture(Box::new(picture)))
             }))
         })?)
     }
