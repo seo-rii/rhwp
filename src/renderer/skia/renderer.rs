@@ -14,10 +14,10 @@ use crate::model::style::UnderlineType;
 use crate::model::ColorRef;
 use crate::paint::replay_order::layer_node_has_replay_plane;
 use crate::paint::{
-    paint_op_replay_plane_with_layer, text_visual_replay_role, validate_text_variant_scope,
-    CacheHint, GlyphRunOrientation, GlyphRunReplayEligibility, LayerGlyphRunPaint, LayerNode,
-    LayerNodeKind, LayerOutputOptions, PageLayerTree, PaintOp, PaintReplayPlane, ResourceArena,
-    TextDecorationKind, TextVariantKind, TextVariantQuality, TextVisualReplayRole,
+    paint_op_replay_plane_with_layer, text_visual_replay_role, CacheHint, GlyphRunOrientation,
+    GlyphRunReplayEligibility, LayerGlyphRunPaint, LayerNode, LayerNodeKind, LayerOutputOptions,
+    PageLayerTree, PaintOp, PaintReplayPlane, ResourceArena, TextDecorationKind, TextVariantKind,
+    TextVariantQuality, TextVisualReplayRole,
 };
 use crate::renderer::layer_renderer::{
     is_bounded_vertical_hwp5_replay_candidate, LayerRasterRenderer, LayerRenderDiagnostics,
@@ -33,8 +33,9 @@ use crate::renderer::{
 };
 
 use super::cache::{
-    debug_key, debug_size, inline_resource_estimate, BoundedCache, NativeSkiaCacheStats,
-    ReplayCacheContext, DEFAULT_CACHE_BYTES, DEFAULT_CACHE_ENTRIES,
+    debug_key, debug_size, inline_resource_estimate, BoundedCache, CheckedReplayPreparation,
+    NativeSkiaCacheStats, ReplayCacheContext, ReplayPreparation, DEFAULT_CACHE_BYTES,
+    DEFAULT_CACHE_ENTRIES,
 };
 use super::diagnostics::ReplayDiagnostics;
 use super::equation_conv::{render_equation, EquationFonts};
@@ -573,9 +574,9 @@ impl SkiaLayerRenderer {
         self
     }
 
-    /// Cull only proven simple-shape bounds outside a raster canvas clip.
-    /// Unknown text, SVG, image/effect bounds and strict vector replay remain
-    /// fully replayed. Disable for direct pixel/counter comparison.
+    /// Cull proven bounds outside a raster canvas clip. Screen fixed tiles
+    /// can also skip bounded bitmaps and any content under an empty clip.
+    /// Disable for direct pixel/counter comparison.
     pub fn with_viewport_culling(mut self, enabled: bool) -> Self {
         self.viewport_culling = enabled;
         self
@@ -716,6 +717,8 @@ impl SkiaLayerRenderer {
             character,
             &self.font_mgr,
             font_style_for_text(style),
+            &self.custom_typefaces,
+            &self.bundled_typefaces,
         );
         if let Some(std::borrow::Cow::Owned(candidate)) = selected.as_ref() {
             let family = candidate.typeface.family_name();
@@ -979,8 +982,13 @@ impl SkiaLayerRenderer {
                 canvas.scale((options.scale as f32, options.scale as f32));
             }
             let outer_setup_time = total_start.elapsed();
-            let replay =
-                self.render_page_to_canvas_with_options(canvas, tree, options.scale as f32, false)?;
+            let replay = self.render_page_to_canvas_with_options(
+                canvas,
+                tree,
+                options.scale as f32,
+                false,
+                None,
+            )?;
 
             let encode_start = Instant::now();
             let image = surface.image_snapshot();
@@ -1081,7 +1089,7 @@ impl SkiaLayerRenderer {
         tree: &PageLayerTree,
         fallback_raster_scale: f32,
     ) -> LayerRenderResult<()> {
-        self.render_page_to_canvas_with_options(canvas, tree, fallback_raster_scale, true)
+        self.render_page_to_canvas_with_options(canvas, tree, fallback_raster_scale, true, None)
             .map(|_| ())
     }
 
@@ -1091,8 +1099,9 @@ impl SkiaLayerRenderer {
         canvas: &Canvas,
         tree: &PageLayerTree,
         scale: f32,
+        preparation: Option<&OnceCell<CheckedReplayPreparation>>,
     ) -> LayerRenderResult<()> {
-        self.render_page_to_canvas_with_options(canvas, tree, scale, false)
+        self.render_page_to_canvas_with_options(canvas, tree, scale, false, preparation)
             .map(|_| ())
     }
 
@@ -1102,35 +1111,41 @@ impl SkiaLayerRenderer {
         tree: &PageLayerTree,
         fallback_raster_scale: f32,
         strict_resource_failures: bool,
+        preparation: Option<&OnceCell<CheckedReplayPreparation>>,
     ) -> LayerRenderResult<PageReplayOutput> {
         let setup_start = Instant::now();
-        validate_text_variant_scope(tree).map_err(|error| {
-            HwpError::RenderError(format!("invalid PageLayerTree text contract: {error}"))
-        })?;
         if !fallback_raster_scale.is_finite() || fallback_raster_scale <= 0.0 {
             return Err(HwpError::RenderError(format!(
                 "invalid Skia fallback raster scale: {fallback_raster_scale}"
             )));
         }
+        let viewport_culling = self.viewport_culling && !strict_resource_failures;
+        let screen_tile_culling = preparation.is_some()
+            && viewport_culling
+            && tree.profile == crate::paint::RenderProfile::Screen;
         let mut next_text_source_id = 0_u32;
         let diagnostics = RefCell::new(ReplayDiagnostics::new(tree));
         let target = canvas.into();
         let canvas = target.canvas;
         let cache_before = self.cache_stats();
         let image_before = self.image_cache.observations();
-        let culling = super::culling::CullingIndex::new(
-            &tree.root,
-            self.viewport_culling && !strict_resource_failures,
-        );
-        // Resource bytes are fingerprinted once per page, not once per group.
+        let local_preparation = OnceCell::new();
+        let preparation = preparation
+            .unwrap_or(&local_preparation)
+            .get_or_init(|| ReplayPreparation::new(tree, viewport_culling, screen_tile_culling))
+            .as_ref()
+            .map_err(|error| {
+                HwpError::RenderError(format!("invalid PageLayerTree text contract: {error}"))
+            })?;
         let mut cache_context = ReplayCacheContext::new(
             tree,
             fallback_raster_scale,
             strict_resource_failures,
             canvas.image_info().color_type() != skia_safe::ColorType::Unknown,
             &diagnostics,
-            &culling,
+            preparation,
         );
+        cache_context.screen_tile_culling = screen_tile_culling;
         let matrix = canvas.local_to_device_as_3x3();
         if tree.profile == crate::paint::RenderProfile::Print
             && cache_context.raster_target
@@ -1240,7 +1255,17 @@ impl SkiaLayerRenderer {
         strict_resource_failures: bool,
         cache_context: &ReplayCacheContext<'_>,
     ) -> LayerRenderResult<()> {
-        if cache_context.culling.is_outside(node, canvas) {
+        // Skia has already applied the active clips and device transform.
+        // Keep reusable picture recording and its diagnostics independent of
+        // this optimization on the actual tile surface.
+        let empty_tile_clip = cache_context.screen_tile_culling
+            && canvas.is_clip_empty()
+            && canvas.image_info().color_type() != skia_safe::ColorType::Unknown;
+        if empty_tile_clip
+            || cache_context
+                .culling
+                .is_outside(node, canvas, cache_context.screen_tile_culling)
+        {
             let mut diagnostics = cache_context.diagnostics.borrow_mut();
             diagnostics.output.layer_nodes_culled =
                 diagnostics.output.layer_nodes_culled.saturating_add(1);
@@ -1448,41 +1473,48 @@ impl SkiaLayerRenderer {
                     None
                 };
                 let child_context = cache_context.with_hint(*cache_hint);
-                let render_children = |target: &Canvas, next_id: &mut u32| {
-                    for child in children {
-                        self.render_node(
-                            target,
-                            child,
-                            output_options,
-                            profile,
-                            resources,
-                            replay_plane,
-                            active_layer,
-                            next_id,
-                            fallback_raster_scale,
-                            strict_resource_failures,
-                            &child_context,
-                        )?;
-                    }
-                    Ok::<(), HwpError>(())
-                };
-                let current_matrix = canvas.local_to_device_as_3x3();
-                let cache_key = (*cache_hint == CacheHint::StaticSubtree
+                let render_children =
+                    |target: &Canvas, next_id: &mut u32, context: &ReplayCacheContext<'_>| {
+                        for child in children {
+                            self.render_node(
+                                target,
+                                child,
+                                output_options,
+                                profile,
+                                resources,
+                                replay_plane,
+                                active_layer,
+                                next_id,
+                                fallback_raster_scale,
+                                strict_resource_failures,
+                                context,
+                            )?;
+                        }
+                        Ok::<(), HwpError>(())
+                    };
+                let cache_entry = (*cache_hint == CacheHint::StaticSubtree
                     && self.picture_cache.borrow().enabled())
                 .then_some(cache_context.seed)
                 .flatten()
                 .and_then(|seed| {
-                    debug_key(&(
-                        seed,
-                        node,
-                        replay_plane,
-                        active_layer,
-                        *next_text_source_id,
-                        current_matrix,
-                        child_context.policy,
-                    ))
+                    let current_matrix = canvas.local_to_device_as_3x3();
+                    cache_context
+                        .static_subtree_keys
+                        .key(
+                            node,
+                            &(
+                                seed,
+                                replay_plane,
+                                active_layer,
+                                *next_text_source_id,
+                                current_matrix,
+                                child_context.policy,
+                            ),
+                        )
+                        .map(|key| (key, current_matrix))
                 });
-                let cached = cache_key.and_then(|key| self.picture_cache.borrow_mut().get(key));
+                let cached =
+                    cache_entry.and_then(|(key, _)| self.picture_cache.borrow_mut().get(key));
                 if let Some(cached) = cached {
                     for report in cached.selection_updates {
                         cache_context
@@ -1504,12 +1536,17 @@ impl SkiaLayerRenderer {
                     *next_text_source_id = cached.next_text_source_id;
                     return Ok(());
                 }
-                let recording = cache_key.and_then(|key| {
+                let recording = cache_entry.and_then(|(key, current_matrix)| {
                     let inverse = current_matrix.invert()?;
                     let (bounds, _) = current_matrix.map_rect(cache_context.page_bounds);
-                    (bounds.is_finite() && !bounds.is_empty()).then_some((key, inverse, bounds))
+                    (bounds.is_finite() && !bounds.is_empty()).then_some((
+                        key,
+                        current_matrix,
+                        inverse,
+                        bounds,
+                    ))
                 });
-                if let Some((key, inverse_matrix, bounds)) = recording {
+                if let Some((key, current_matrix, inverse_matrix, bounds)) = recording {
                     let (update_start, rejection_start, dropped_start) = {
                         let diagnostics = cache_context.diagnostics.borrow();
                         (
@@ -1523,7 +1560,9 @@ impl SkiaLayerRenderer {
                     // Preserve device-scale-dependent SVG rasterization while
                     // recording; the inverse cancels this matrix at playback.
                     recording_canvas.concat(&current_matrix);
-                    render_children(recording_canvas, next_text_source_id)?;
+                    let mut recording_context = child_context;
+                    recording_context.screen_tile_culling = false;
+                    render_children(recording_canvas, next_text_source_id, &recording_context)?;
                     let picture = recorder.finish_recording_as_picture(None).ok_or_else(|| {
                         HwpError::RenderError("Skia static picture recording failed".into())
                     })?;
@@ -1555,7 +1594,7 @@ impl SkiaLayerRenderer {
                     if rejection_start == 0 || native_glyph_rejections_dropped == 0 {
                         let bytes = picture
                             .approximate_bytes_used()
-                            .saturating_add(cache_context.retained_resource_estimate)
+                            .saturating_add(cache_context.retained_resource_estimate(resources))
                             .saturating_add(inline_resource_estimate(node, fallback_raster_scale))
                             .saturating_add(debug_size(&selection_updates).unwrap_or(usize::MAX))
                             .saturating_add(
@@ -1575,7 +1614,7 @@ impl SkiaLayerRenderer {
                         );
                     }
                 } else {
-                    render_children(canvas, next_text_source_id)?;
+                    render_children(canvas, next_text_source_id, &child_context)?;
                 }
             }
             LayerNodeKind::ClipPath { paths, child } => {
@@ -1929,6 +1968,7 @@ impl SkiaLayerRenderer {
                                 },
                                 background.gradient.as_deref(),
                                 antialias,
+                                self.pdf_fonts.is_some(),
                             ) {
                                 canvas.draw_rect(rect, &paint);
                             }
@@ -2030,40 +2070,47 @@ impl SkiaLayerRenderer {
                                 .as_ref()
                                 .map(|(bbox, run)| (*bbox, run.as_ref()))
                                 .unwrap_or((*bbox, run.as_ref()));
-                            let mut projected = run.clone();
-                            projected.char_overlap = None;
-                            projected.style.tab_leaders.clear();
-                            projected.style.underline = UnderlineType::None;
-                            projected.style.strikethrough = false;
-                            projected.style.emphasis_dot = 0;
+                            let mut projected_style;
+                            let style = if run.style.tab_leaders.is_empty()
+                                && run.style.underline == UnderlineType::None
+                                && !run.style.strikethrough
+                                && run.style.emphasis_dot == 0
+                            {
+                                &run.style
+                            } else {
+                                projected_style = run.style.clone();
+                                if role != TextVisualReplayRole::TabLeader {
+                                    projected_style.tab_leaders.clear();
+                                }
+                                if role
+                                    != TextVisualReplayRole::Decoration(
+                                        TextDecorationKind::Underline,
+                                    )
+                                {
+                                    projected_style.underline = UnderlineType::None;
+                                }
+                                if role
+                                    != TextVisualReplayRole::Decoration(
+                                        TextDecorationKind::Strikethrough,
+                                    )
+                                {
+                                    projected_style.strikethrough = false;
+                                }
+                                if role
+                                    != TextVisualReplayRole::Decoration(
+                                        TextDecorationKind::EmphasisDot,
+                                    )
+                                {
+                                    projected_style.emphasis_dot = 0;
+                                }
+                                &projected_style
+                            };
                             let (suppress_glyphs, render_marks) = match role {
-                                TextVisualReplayRole::BaseText => (false, false),
-                                TextVisualReplayRole::CharOverlap => {
-                                    projected.char_overlap = run.char_overlap.clone();
-                                    (false, false)
-                                }
+                                TextVisualReplayRole::BaseText
+                                | TextVisualReplayRole::CharOverlap => (false, false),
                                 TextVisualReplayRole::ControlMark => (true, true),
-                                TextVisualReplayRole::TabLeader => {
-                                    projected
-                                        .style
-                                        .tab_leaders
-                                        .clone_from(&run.style.tab_leaders);
-                                    (true, false)
-                                }
-                                TextVisualReplayRole::Decoration(kind) => {
-                                    match kind {
-                                        TextDecorationKind::Underline => {
-                                            projected.style.underline = run.style.underline;
-                                        }
-                                        TextDecorationKind::Strikethrough => {
-                                            projected.style.strikethrough = run.style.strikethrough;
-                                        }
-                                        TextDecorationKind::EmphasisDot => {
-                                            projected.style.emphasis_dot = run.style.emphasis_dot;
-                                        }
-                                    }
-                                    (true, false)
-                                }
+                                TextVisualReplayRole::TabLeader
+                                | TextVisualReplayRole::Decoration(_) => (true, false),
                                 TextVisualReplayRole::SuppressedFallback
                                 | TextVisualReplayRole::Other => continue,
                             };
@@ -2075,22 +2122,26 @@ impl SkiaLayerRenderer {
                                 _ => 0,
                             };
                             let is_marker = !matches!(
-                                projected.field_marker,
+                                run.field_marker,
                                 crate::renderer::render_tree::FieldMarkerType::None
                             );
+                            let char_overlap = if role == TextVisualReplayRole::CharOverlap {
+                                run.char_overlap.as_ref()
+                            } else {
+                                None
+                            };
                             text_replay.draw_text(
-                                projected.metric_or_display_text(),
+                                run.metric_or_display_text(),
                                 bbox,
-                                &projected.style,
-                                projected.baseline,
-                                projected.rotation,
-                                projected.is_vertical,
-                                projected.char_overlap.as_ref(),
+                                style,
+                                run.baseline,
+                                run.rotation,
+                                run.is_vertical,
+                                char_overlap,
                                 is_marker,
-                                projected.is_para_end,
-                                projected.is_line_break_end,
-                                projected
-                                    .validated_layout_positions_for(projected.display_or_text()),
+                                run.is_para_end,
+                                run.is_line_break_end,
+                                run.validated_layout_positions_for(run.display_or_text()),
                                 decoration_trim,
                                 suppress_glyphs,
                                 render_marks,
@@ -2189,9 +2240,13 @@ impl SkiaLayerRenderer {
                                 bbox.width as f32,
                                 bbox.height as f32,
                             );
-                            if let Some(mut fill) =
-                                shape_fill(bbox, &rect.style, rect.gradient.as_deref(), antialias)
-                            {
+                            if let Some(mut fill) = shape_fill(
+                                bbox,
+                                &rect.style,
+                                rect.gradient.as_deref(),
+                                antialias,
+                                self.pdf_fonts.is_some(),
+                            ) {
                                 if let Some(fill_rect) = super::rectangle_fill::bounds(
                                     canvas,
                                     *bbox,
@@ -2268,6 +2323,7 @@ impl SkiaLayerRenderer {
                                 &ellipse.style,
                                 ellipse.gradient.as_deref(),
                                 antialias,
+                                self.pdf_fonts.is_some(),
                             ) {
                                 canvas.draw_oval(oval, &fill);
                             }
@@ -2284,11 +2340,13 @@ impl SkiaLayerRenderer {
                             }
                             let mut builder = PathBuilder::new();
                             let mut current = (0.0, 0.0);
+                            let mut subpath_start = current;
                             for command in &path.commands {
                                 match *command {
                                     PathCommand::MoveTo(x, y) => {
                                         builder.move_to((x as f32, y as f32));
                                         current = (x, y);
+                                        subpath_start = current;
                                     }
                                     PathCommand::LineTo(x, y) => {
                                         builder.line_to((x as f32, y as f32));
@@ -2323,19 +2381,26 @@ impl SkiaLayerRenderer {
                                                     (x2 as f32, y2 as f32),
                                                     (ex as f32, ey as f32),
                                                 );
-                                                current = (ex, ey);
+                                            } else if let PathCommand::LineTo(ex, ey) = segment {
+                                                builder.line_to((ex as f32, ey as f32));
                                             }
                                         }
+                                        current = (x, y);
                                     }
                                     PathCommand::ClosePath => {
                                         builder.close();
+                                        current = subpath_start;
                                     }
                                 }
                             }
                             let sk_path = builder.detach();
-                            if let Some(fill) =
-                                shape_fill(bbox, &path.style, path.gradient.as_deref(), antialias)
-                            {
+                            if let Some(fill) = shape_fill(
+                                bbox,
+                                &path.style,
+                                path.gradient.as_deref(),
+                                antialias,
+                                self.pdf_fonts.is_some(),
+                            ) {
                                 canvas.draw_path(&sk_path, &fill);
                             }
                             if let Some(stroke) = make_stroke_paint(&path.style) {
@@ -3811,6 +3876,8 @@ mod tests {
 
     #[test]
     fn custom_font_paths_select_style_within_the_first_family_owner() {
+        use skia_safe::ConditionallySend;
+
         const FAMILY: &str = "RHWP Supplied Style Contract";
         const REGULAR: &[u8] = include_bytes!(
             "../../../tests/fixtures/native_font_styles/RHWPSuppliedStyle-Regular.ttf"
@@ -3834,6 +3901,23 @@ mod tests {
         std::fs::write(regular_dir.join("regular.ttf"), REGULAR).unwrap();
         let renderer =
             SkiaLayerRenderer::new().with_font_paths(&[bold_dir.clone(), regular_dir.clone()]);
+        let regular = renderer
+            .font_mgr
+            .new_from_data(skia_safe::Data::new_copy(REGULAR), None)
+            .unwrap();
+        // Skia의 can_send는 이 face의 참조가 하나인지 확인한다. 첫 판정과
+        // 캐시 적중 모두 입력 글꼴에 대한 영구 참조를 추가하지 않아야 한다.
+        assert!(regular.can_send(), "독립 데이터로 연 face의 초기 소유권");
+        for _ in 0..2 {
+            let physical = super::super::synthetic_typeface::unemboldened_typeface(
+                &renderer.font_mgr,
+                &regular,
+            )
+            .unwrap();
+            assert_eq!(physical.unique_id(), regular.unique_id());
+            drop(physical);
+            assert!(regular.can_send(), "캐시가 원본 글꼴을 붙들고 있다");
+        }
         let declared_bold = renderer
             .font_mgr
             .new_from_data(skia_safe::Data::new_copy(BOLD), None)
@@ -4288,7 +4372,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_tab_leader_for_empty_text_run() {
+    fn renders_tab_leader_and_paragraph_mark_for_empty_text_run() {
         let run = TextRunNode {
             text: String::new(),
             style: TextStyle {
@@ -4318,6 +4402,40 @@ mod tests {
             layout_positions: None,
             display_text: None,
         };
+        let mut empty = run.clone();
+        empty.is_para_end = true;
+        empty.style.tab_leaders.clear();
+        // Isolate the thread-local system font caches as well as the platform manager.
+        std::thread::spawn(move || {
+            let mut renderer = SkiaLayerRenderer::new()
+                .try_with_font_data(&[include_bytes!(
+                    "../../../ttfs/opensource/RHWPPublicBatang-Regular.ttf"
+                )
+                .to_vec()])
+                .unwrap();
+            renderer.font_mgr = FontMgr::empty();
+            renderer.system_families = Default::default();
+            let bounds = BoundingBox::new(4.0, 4.0, 60.0, 28.0);
+            let render = |visible| {
+                let mut ops = vec![PaintOp::text_run(bounds, empty.clone())];
+                if visible {
+                    ops.push(PaintOp::text_control_mark(bounds, empty.clone()));
+                }
+                let tree = PageLayerTree::new(72.0, 36.0, LayerNode::leaf(bounds, None, ops))
+                    .with_output_options(LayerOutputOptions {
+                        show_paragraph_marks: visible,
+                        ..Default::default()
+                    });
+                let output = renderer
+                    .render_raster_with_options(&tree, RasterRenderOptions::default())
+                    .unwrap();
+                count_ink(&decode_rgba(&output.bytes))
+            };
+            assert_eq!(render(false), 0);
+            assert!(render(true) > 0, "빈 문단에서도 U+21B5를 그려야 한다");
+        })
+        .join()
+        .unwrap();
         let bounds = BoundingBox::new(4.0, 4.0, 80.0, 28.0);
         let tree = PageLayerTree::new(
             88.0,
@@ -4365,34 +4483,59 @@ mod tests {
             layout_positions: None,
             display_text: None,
         };
-        let bounds = BoundingBox::new(4.0, 4.0, 60.0, 28.0);
-        let tree = PageLayerTree::new(
-            72.0,
-            36.0,
-            LayerNode::leaf(
-                BoundingBox::new(0.0, 0.0, 72.0, 36.0),
-                None,
-                vec![
-                    PaintOp::text_run(bounds, run.clone()),
-                    PaintOp::text_control_mark(bounds, run),
-                ],
-            ),
-        )
-        .with_output_options(LayerOutputOptions {
-            show_control_codes: true,
-            ..Default::default()
-        });
-        let output = SkiaLayerRenderer::new()
+        let renderer = SkiaLayerRenderer::new()
             .try_with_font_data(&[include_bytes!(
                 "../../../ttfs/opensource/RHWPPublicBatang-Regular.ttf"
             )
             .to_vec()])
-            .expect("load licensed test font")
-            .render_raster_with_options(&tree, RasterRenderOptions::default())
-            .expect("render control marks");
-        let image = decode_rgba(&output.bytes);
+            .expect("load licensed test font");
+        let mark_pixels = |run: TextRunNode| {
+            let bounds = BoundingBox::new(4.0, 4.0, 60.0, 28.0);
+            let tree = PageLayerTree::new(
+                88.0,
+                36.0,
+                LayerNode::leaf(
+                    BoundingBox::new(0.0, 0.0, 88.0, 36.0),
+                    None,
+                    vec![
+                        PaintOp::text_run(bounds, run.clone()),
+                        PaintOp::text_control_mark(bounds, run),
+                    ],
+                ),
+            )
+            .with_output_options(LayerOutputOptions {
+                show_control_codes: true,
+                ..Default::default()
+            });
+            let output = renderer
+                .render_raster_with_options(&tree, RasterRenderOptions::default())
+                .expect("render control marks");
+            decode_rgba(&output.bytes)
+                .enumerate_pixels()
+                .filter(|(_, _, p)| p[3] > 0 && p[2] > p[0])
+                .map(|(x, y, p)| (x, y, p.0))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
 
-        assert!(count_ink(&image) > 0);
+        let paragraph = mark_pixels(run.clone());
+        let inline_only = mark_pixels(TextRunNode {
+            is_para_end: false,
+            ..run.clone()
+        });
+        let line_end = TextRunNode {
+            is_para_end: false,
+            is_line_break_end: true,
+            ..run
+        };
+        let combined = mark_pixels(line_end.clone());
+        let end_only = mark_pixels(TextRunNode {
+            text: "A".into(),
+            ..line_end
+        });
+        assert!(!inline_only.is_empty() && !end_only.is_empty());
+        assert!(inline_only.is_subset(&paragraph));
+        assert!(inline_only.is_disjoint(&end_only));
+        assert_eq!(combined, inline_only.union(&end_only).copied().collect());
     }
 
     #[test]
