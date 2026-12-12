@@ -155,6 +155,7 @@ public sealed partial class PropertyWindow : Window
 
     private void OnDockClicked(object sender, RoutedEventArgs args)
     {
+        if (Fields.Content is ScrollViewer scroll) scroll.Content = null;
         Fields.Content = null;
         dock?.Invoke();
         Dismiss();

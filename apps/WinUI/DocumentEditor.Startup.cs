@@ -33,7 +33,7 @@ public sealed partial class DocumentEditor
     private async Task CreateNewDocumentAsync(bool discardChanges)
     {
         bool opened = await ChangeDocumentAsync(
-            async token => await worker.NewAsync(token, discardChanges),
+            async (token, _) => await worker.NewAsync(token, discardChanges),
             UntitledDocumentName,
             resetZoom: true,
             onCommitted: async result =>

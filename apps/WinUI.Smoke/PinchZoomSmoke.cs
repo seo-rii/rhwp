@@ -20,6 +20,10 @@ internal static class PinchZoomSmoke
         Check(pinch.ObserveScale(1) && pinch.Settle(1) && pinch.Scale == 1,
             "a subsequent gesture can return exactly to the canvas scale");
 
+        ResponsivePaintSmoke.CheckPixelWindows();
+        ContinuousPageLayoutSmoke.Run();
+        ViewportTilePlanSmoke.Run();
+
         var at = new ViewportOffset(110, 240);
         Check(at.Reveal(125, 300, 20, 320, 200) == at, "a visible caret never moves the viewport");
         Check(at.Reveal(430, 429, 20, 320, 200) == new ViewportOffset(128, 273),
@@ -34,6 +38,12 @@ internal static class PinchZoomSmoke
         Check(at == at.Reveal(900, 900, 40, 0, 0), "an unmeasured viewport does not move");
         Check(at.Clamp(80, 160) == new ViewportOffset(80, 160), "the last partial page clamps both axes");
         Check(at.IsNear(new(110.2, 239.7)) && !at.IsNear(new(111, 240)), "fractional settle tolerance");
+
+        // Every editor applies Default before it can load any saved preferences.
+        var defaultActions = EditorPreferences.Default.QuickActions;
+        Check(defaultActions is { Length: > 0 } && defaultActions.SequenceEqual(EditorPreferences.DefaultQuickActions) &&
+            JsonSerializer.Deserialize<EditorPreferences>("{}")!.QuickActions.SequenceEqual(defaultActions),
+            "the first editor and legacy settings both have the initial quick toolbar commands");
 
         Check(EditorPreferences.Default.SmoothKeyboardNavigation &&
             JsonSerializer.Deserialize<EditorPreferences>("{}")!.SmoothKeyboardNavigation,

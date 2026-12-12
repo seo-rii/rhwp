@@ -70,6 +70,15 @@ internal sealed partial class NativeWorkerDispatcher
         CancellationToken cancellation) => Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected,
             new { command = "setPageSetup", section, settings }, token)), cancellation);
 
+    internal Task<EditResult> SetDocumentPageLayoutAsync(DocumentTarget expected, object change,
+        CancellationToken cancellation) => Dispatch(token =>
+    {
+        using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+        if (!HasCapability(report.RootElement, "documentPageLayout"))
+            throw new InvalidOperationException("현재 문서 엔진은 전체 구역의 쪽 설정을 지원하지 않습니다.");
+        return AdoptEditOutcome(expected, SubmitEditCommand(expected, new { command = "setDocumentPageLayout", change }, token));
+    }, cancellation);
+
     public Task<EditResult> InsertLayoutBreakAsync(DocumentTarget expected, bool column, CancellationToken cancellation) =>
         ApplyFormattingCommand(expected, new { command = "insertLayoutBreak", column }, cancellation);
 

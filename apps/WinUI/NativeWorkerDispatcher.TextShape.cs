@@ -5,9 +5,9 @@ namespace Rhwp.WinUI;
 internal sealed partial class NativeWorkerDispatcher
 {
     public Task<(JsonObject Values, bool Editable)> ReadTextShapeAsync(DocumentTarget target,
-        TextSelection selection, bool cellBlock, CancellationToken cancellation) => Dispatch(token =>
+        TextSelection selection, bool cellBlock, CancellationToken cancellation, uint[]? cells = null) => Dispatch(token =>
     {
-        var reply = Submit(EnsureWorker(), new { op = "textShape", target, selection, cellBlock }, token);
+        var reply = Submit(EnsureWorker(), WithCellIndices(new { op = "textShape", target, selection, cellBlock }, cells), token);
         if (reply.GetProperty("kind").GetString() != "textShape" ||
             Read<DocumentTarget>(reply.GetProperty("target")) != target ||
             JsonNode.Parse(reply.GetProperty("values").GetRawText()) is not JsonObject values ||
@@ -17,8 +17,8 @@ internal sealed partial class NativeWorkerDispatcher
     }, cancellation);
 
     public Task<EditResult> FormatTextShapeAsync(DocumentTarget target, TextSelection selection, bool cellBlock,
-        bool paragraph, JsonObject patch, CancellationToken cancellation) =>
-        ApplyFormattingCommand(target, new { command = "formatTextShape", selection, cellBlock,
-            paragraph = paragraph ? patch : new JsonObject(), character = paragraph ? new JsonObject() : patch },
+        bool paragraph, JsonObject patch, CancellationToken cancellation, uint[]? cells = null) =>
+        ApplyFormattingCommand(target, WithCellIndices(new { command = "formatTextShape", selection, cellBlock,
+            paragraph = paragraph ? patch : new JsonObject(), character = paragraph ? new JsonObject() : patch }, cells),
             cancellation);
 }

@@ -1,0 +1,21 @@
+# RHWP macOS 문서 편집기
+
+HWP와 HWPX를 열고 저장하는 AppKit 앱입니다. 빈 문서와 열린 파일에는 각자의 문서 창과 실행 취소 기록이 있습니다. 창은 macOS 표준 탭으로 합칠 수 있습니다. 본문과 표 셀에서 한글을 입력하고, 드래그 또는 Shift와 방향키로 선택합니다. 두 번 클릭하면 단어, 세 번 클릭하면 문장을 선택합니다. 표 안에서는 Tab과 Shift+Tab으로 셀을 이동합니다.
+
+⌘N으로 새 문서를 만들고, ⌘O로 파일을 엽니다. ⌘S로 저장하고 ⇧⌘S로 다른 이름이나 형식을 선택합니다. ⌘Z와 ⇧⌘Z로 편집을 취소하거나 다시 실행합니다. 굵게·기울임·밑줄은 서식 메뉴에서 고릅니다. 편집 영역을 스크롤하면 다음 쪽이 이어지며 트랙패드 핀치나 보기 메뉴로 배율을 조절합니다.
+
+앱은 Swift 바인딩의 `NativeDocumentSession`으로 Rust 문서 워커에 접근합니다. 화면에 필요한 쪽과 주변 영역을 Native Skia가 그립니다. 클립보드에는 선택한 내용과 참조 리소스를 포함하는 HWPX 문서 조각을 기록합니다. 문서 창이나 별도로 실행된 RHWP 사이에서는 이 조각으로 붙여넣고, 다른 앱에는 HTML과 일반 텍스트를 제공합니다.
+
+## 빌드와 확인
+
+macOS 12 이상, Swift 5.9 이상에서 저장소의 Native Skia 라이브러리와 같은 아키텍처로 빌드합니다.
+
+```sh
+cargo build --locked --release -p rhwp-native-ffi --features native-skia
+mkdir -p output
+apps/AppKit/build-app.sh target/release/librhwp_native_ffi.dylib output/RHWP.app
+output/RHWP.app/Contents/MacOS/RhwpAppKit --acceptance samples/issue5599_oracle/3191107_leave_request_form.hwpx
+open output/RHWP.app
+```
+
+macOS 네이티브 호스트 패키지의 `RHWP-macOS.zip`에 라이브러리와 앱 아이콘이 들어 있는 개발용 .app이 포함됩니다. 번들은 ad-hoc 서명을 사용합니다. 패키지 생성 시 빈 문서 편집, 한국어 조합, 중첩 표 셀 편집, HWP/HWPX 재열기, Skia 렌더링, AppKit 입력 콜백과 NSDocument 저장을 실행합니다. 실제 macOS 한국어 입력기의 후보창 배치와 Retina 화면의 스크롤은 앱에서도 확인할 수 있습니다.

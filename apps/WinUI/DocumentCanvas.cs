@@ -1,3 +1,4 @@
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Windows.Foundation;
@@ -6,7 +7,30 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentCanvas : Canvas
 {
+    private readonly Dictionary<InputSystemCursorShape, InputSystemCursor> pageCursors = new();
+    private InputSystemCursorShape? currentCursor;
+    private InputCursor? normalPageCursor;
+
+    internal static InputSystemCursorShape TableCursorShape(string axis) => axis == "column"
+        ? InputSystemCursorShape.SizeWestEast : InputSystemCursorShape.SizeNorthSouth;
+
+    internal void SetPageCursor(InputSystemCursorShape? shape)
+    {
+        if (shape == currentCursor) return;
+        normalPageCursor ??= ProtectedCursor ?? InputSystemCursor.Create(InputSystemCursorShape.Arrow);
+        if (shape is { } system)
+        {
+            if (!pageCursors.TryGetValue(system, out var cursor))
+                pageCursors[system] = cursor = InputSystemCursor.Create(system);
+            ProtectedCursor = cursor;
+        }
+        else ProtectedCursor = normalPageCursor;
+        currentCursor = shape;
+    }
+
     internal DocumentAutomationSnapshot? AutomationDocument { get; private set; }
+    internal bool AutomationActive { get; private set; }
+    internal event Action? AutomationStarted;
     private ScrollViewer? automationViewport;
     private double zoom = 1;
     private double pageLeft;
@@ -55,7 +79,15 @@ public sealed partial class DocumentCanvas : Canvas
         }
     }
 
-    protected override AutomationPeer OnCreateAutomationPeer() => new DocumentCanvasAutomationPeer(this);
+    protected override AutomationPeer OnCreateAutomationPeer()
+    {
+        if (!AutomationActive)
+        {
+            AutomationActive = true;
+            DispatcherQueue.TryEnqueue(() => AutomationStarted?.Invoke());
+        }
+        return new DocumentCanvasAutomationPeer(this);
+    }
 }
 
 internal sealed class DocumentCanvasAutomationPeer : FrameworkElementAutomationPeer

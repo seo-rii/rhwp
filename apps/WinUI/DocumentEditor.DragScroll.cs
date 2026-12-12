@@ -35,6 +35,7 @@ public sealed partial class DocumentEditor
 
     private void CancelPageDrag()
     {
+        ClearTablePress();
         StopPageDragScroll();
         if (dragPointer is null)
             return;

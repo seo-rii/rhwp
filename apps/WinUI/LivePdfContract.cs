@@ -3,7 +3,27 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record LivePdfLimits(int MaxOutputBytes, int? MaxDocumentOutputBytes);
+internal sealed record LivePdfLimits(int MaxOutputBytes, int? MaxDocumentOutputBytes, bool DocumentProgress = false);
+
+internal sealed class PdfPageProgress(uint expectedPages, Action<uint, uint> report)
+{
+    private uint? lastReported;
+
+    public void Read(JsonElement envelope, ulong requestId)
+    {
+        if (!envelope.TryGetProperty("progress", out var progress) || progress.ValueKind != JsonValueKind.Object ||
+            !progress.TryGetProperty("requestId", out var id) || id.ValueKind != JsonValueKind.Number ||
+            !id.TryGetUInt64(out ulong actualId) || actualId != requestId ||
+            !progress.TryGetProperty("totalPages", out var total) || total.ValueKind != JsonValueKind.Number ||
+            !total.TryGetUInt32(out uint pages) || pages != expectedPages ||
+            !progress.TryGetProperty("completedPages", out var completed) || completed.ValueKind != JsonValueKind.Number ||
+            !completed.TryGetUInt32(out uint done) || done > pages || lastReported is uint last && done <= last)
+            return;
+
+        lastReported = done;
+        report(done, pages);
+    }
+}
 
 internal static class LivePdfContract
 {
@@ -30,7 +50,9 @@ internal static class LivePdfContract
             documentBytes = Math.Min(maxDocumentBytes, MaxUiDocumentOutputBytes);
         }
 
-        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes);
+        bool progress = documentBytes.HasValue && capabilities.TryGetProperty("documentPdfProgress", out var value)
+            && value.ValueKind == JsonValueKind.True;
+        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes, progress);
     }
 
     public static int ValidateReceipt(JsonElement receipt, PageInfo expected, uint firstPage, uint pageCount,

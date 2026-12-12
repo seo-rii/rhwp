@@ -12,11 +12,12 @@ public sealed partial class DocumentEditor
 
     private async Task StopLocalAgentAsync()
     {
+        ClearChatPreview();
         selectionAgentRequest?.Cancel();
         chatRequest?.Cancel();
         try
         {
-            await Task.WhenAll(selectionAgentRun ?? Task.CompletedTask, chatAgentRun ?? Task.CompletedTask);
+            await Task.WhenAll(selectionAgentRun ?? Task.CompletedTask, chatAgentRun ?? Task.CompletedTask, agentComparisonCleanup);
         }
         catch (OperationCanceledException)
         {
@@ -32,7 +33,7 @@ public sealed partial class DocumentEditor
 
     private void RefreshLocalAgentActions(bool available)
     {
-        LocalAgentChatMenuItem.IsEnabled = available || LocalAgentChatPane.Visibility == Visibility.Visible;
+        LocalAgentChatMenuItem.IsEnabled = available || activeSidePanel == EditorSidePanel.Chat;
         RefreshLocalAgentChat();
         bool canSend = available && directEditing && dragPointer is null && editorInfo?.Selection is { } selection &&
             !SamePosition(selection.Anchor, selection.Focus);
@@ -63,8 +64,8 @@ public sealed partial class DocumentEditor
         RefreshButtons();
         try
         {
-            ClipboardSelection captured = await worker.CopySelectionAsync(selected.Target, CancellationToken.None);
-            if (string.IsNullOrEmpty(captured.PlainText) || captured.PlainText.Length > LocalAgentCli.MaxSelectionLength)
+            string captured = await worker.ReadAgentSelectionTextAsync(selected.Target, selected.Range, CancellationToken.None);
+            if (string.IsNullOrEmpty(captured) || captured.Length > LocalAgentCli.MaxSelectionLength)
             {
                 StatusText.Text = "선택한 텍스트를 보낼 수 없습니다. 더 짧은 텍스트를 선택하세요.";
                 return;
@@ -84,7 +85,7 @@ public sealed partial class DocumentEditor
                 Text = $"보내기를 선택하면 아래 텍스트와 요청이 설치된 CLI를 통해 {name} 서비스로 전송됩니다.",
                 TextWrapping = TextWrapping.Wrap,
             });
-            content.Children.Add(LocalAgentTextBox("선택한 텍스트", captured.PlainText, "LocalAgentSelection", 112));
+            content.Children.Add(LocalAgentTextBox("선택한 텍스트", captured, "LocalAgentSelection", 112));
             content.Children.Add(instruction);
             content.Children.Add(rewrite);
             var prompt = new ContentDialog
@@ -99,7 +100,7 @@ public sealed partial class DocumentEditor
                 !selected.Matches(editorInfo))
                 return;
 
-            replacement = await ShowLocalAgentResultAsync(provider, selected, captured.PlainText, instruction.Text.Trim(),
+            replacement = await ShowLocalAgentResultAsync(provider, selected, captured, instruction.Text.Trim(),
                 rewrite.IsChecked == true);
         }
         catch (Exception error)

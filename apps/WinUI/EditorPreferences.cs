@@ -36,10 +36,23 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
     public const int MinIdleDelaySeconds = 5;
     public const int MaxIdleDelaySeconds = 600;
 
+    public ObjectPropertiesPresentation ObjectProperties { get; init; } = ObjectPropertiesPresentation.Side;
+    public const double DefaultSidePanelWidth = 392;
+    public const double MinSidePanelWidth = 280;
+    public const double MaxSidePanelWidth = 752;
+    public double SidePanelWidth { get; init; } = DefaultSidePanelWidth;
+    public static readonly string[] DefaultQuickActions =
+        ["NewButton", "OpenButton", "SaveButton", "UndoButton", "RedoButton", "QuickCut", "QuickCopy", "QuickPaste", "FindToolbarButton"];
     public static readonly EditorPreferences Default = new(EditorTheme.System, LocalAgentProvider.Codex);
 
-    public ObjectPropertiesPresentation ObjectProperties { get; init; } = ObjectPropertiesPresentation.Side;
+    public LocalAgentModelOptions CodexModel { get; init; } = new();
+    public LocalAgentModelOptions ClaudeModel { get; init; } = new();
+
+    public bool ToolbarCollapsed { get; init; }
+    public string[] QuickActions { get; init; } = DefaultQuickActions;
     public bool OpenDocumentsInTabs { get; init; } = true;
+    public bool RestoreWorkspaceOnStartup { get; init; } = true;
+    public Dictionary<string, string> ShortcutOverrides { get; init; } = new(StringComparer.Ordinal);
     public DocumentTabPlacement TabPlacement { get; init; } = DocumentTabPlacement.BesideMenu;
     public bool ShowRecentFonts { get; init; } = true;
     public int RecentFontCount { get; init; } = 3;
@@ -69,9 +82,13 @@ internal sealed record EditorPreferences(EditorTheme Theme, LocalAgentProvider D
                 StringComparer.OrdinalIgnoreCase);
             return saved with
             {
+                ShortcutOverrides = EditorShortcutRegistry.Normalize(saved.ShortcutOverrides),
                 Theme = Enum.IsDefined(saved.Theme) ? saved.Theme : Default.Theme,
                 DefaultAgent = Enum.IsDefined(saved.DefaultAgent) ? saved.DefaultAgent : Default.DefaultAgent,
                 ObjectProperties = Enum.IsDefined(saved.ObjectProperties) ? saved.ObjectProperties : Default.ObjectProperties,
+                SidePanelWidth = double.IsFinite(saved.SidePanelWidth)
+                    ? Math.Clamp(saved.SidePanelWidth, MinSidePanelWidth, MaxSidePanelWidth) : DefaultSidePanelWidth,
+                QuickActions = (saved.QuickActions ?? DefaultQuickActions).Distinct(StringComparer.Ordinal).ToArray(),
                 TabPlacement = Enum.IsDefined(saved.TabPlacement) ? saved.TabPlacement : Default.TabPlacement,
                 RecentFontCount = Math.Clamp(saved.RecentFontCount, 1, MaxRecentFonts),
                 RecentFonts = (saved.RecentFonts ?? []).Where(name => !string.IsNullOrWhiteSpace(name))

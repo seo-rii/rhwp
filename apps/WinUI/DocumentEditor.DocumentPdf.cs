@@ -9,7 +9,7 @@ public sealed partial class DocumentEditor
         bool canPreview = available && page is { PageCount: > 0 } && pdfLimits is not null;
         ExportPdfButton.Label = pdfCancellation is not null && !exportingDocumentPdf
             ? "PDF 작업 취소" : "현재 쪽 PDF 미리보기";
-        ExportDocumentPdfMenuItem.Text = exportingDocumentPdf ? "PDF 작업 취소" : "문서 전체 PDF…";
+        ExportDocumentPdfMenuItem.Text = exportingDocumentPdf ? "PDF 작업 취소" : "PDF…";
         ExportPdfButton.IsEnabled = pdfCancellation is { } preview
             ? !exportingDocumentPdf && !preview.IsCancellationRequested
             : canPreview;
@@ -39,32 +39,28 @@ public sealed partial class DocumentEditor
             await Task.Yield();
             token.ThrowIfCancellationRequested();
             string suggestedName = Path.GetFileNameWithoutExtension(fileName) ?? UntitledDocumentName;
-            string? destination = await PickExportPathAsync(suggestedName, "PDF 문서", ".pdf");
+            ExportDestination? destination = await PickExportPathAsync(suggestedName, "PDF 문서", ".pdf", token);
+            token.ThrowIfCancellationRequested();
             if (destination is null)
             {
                 StatusText.Text = "PDF 저장을 취소했습니다.";
                 return;
             }
 
-            StatusText.Text = "전체 문서 PDF를 만드는 중…";
-            byte[] pdf = await worker.ExportDocumentPdfAsync(current, maxOutputBytes, token);
+            using var progress = BeginStatusProgress("PDF로 내보내는 중");
+            byte[] pdf = await worker.ExportDocumentPdfAsync(current, maxOutputBytes, token, progress.ReportPages);
             token.ThrowIfCancellationRequested();
             if (page is not { } active || active.Target != current.Target ||
                 active.FontGeneration != current.FontGeneration || active.PageCount != current.PageCount)
                 throw new InvalidOperationException("PDF로 저장할 문서가 바뀌었습니다.");
 
-            StatusText.Text = "PDF 저장 중…";
-            DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination, pdf,
-                expectedDestination: null, cancellationToken: token);
-            StatusText.Text = "PDF를 저장했습니다. " + Path.GetFileName(saved.Path);
+            progress.SetStage("PDF 저장");
+            DocumentFileReceipt? saved = await PublishExportAsync(destination, pdf, token);
+            StatusText.Text = saved is null ? "PDF 저장을 취소했습니다." : "PDF를 저장했습니다. " + Path.GetFileName(saved.Path);
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         {
             StatusText.Text = "PDF 작업을 취소했습니다.";
-        }
-        catch (DocumentFileConflictException)
-        {
-            StatusText.Text = "선택한 경로에 파일이 있습니다. 새 이름으로 저장하세요.";
         }
         catch (Exception error)
         {

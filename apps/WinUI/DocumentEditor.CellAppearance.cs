@@ -9,7 +9,8 @@ public sealed partial class DocumentEditor
 
     private CellFormatTarget? CurrentCellFormatTarget =>
         cellAppearanceAvailable && selectedTableCells is { } block && IsCurrentTablePage(block.Sheet)
-            ? new(new(block.Selection.Anchor, block.Selection.Focus), block.Phase == CellSelectionPhase.WholeTable) : null;
+            ? new(new(block.Selection.Anchor, block.Selection.Focus), block.Phase == CellSelectionPhase.WholeTable,
+                ExplicitCells(block)) : null;
 
     private async Task ShowCellAppearanceAsync(string section, bool wholeTable = false)
     {
@@ -17,30 +18,23 @@ public sealed partial class DocumentEditor
         if (!cellAppearanceAvailable || !DocumentActionsAvailable || !TryGetTableToolbarContext(out var context))
             return;
         bool Current() => TryGetTableToolbarContext(out var current) && context.Matches(current);
-        var cells = new CellFormatTarget(context.Selection, wholeTable || context.All || context.Object is not null);
+        var cells = new CellFormatTarget(context.Selection, wholeTable || context.All || context.Object is not null,
+            wholeTable ? null : ExplicitCells(context.Block));
         try
         {
             var appearance = await worker.ReadCellAppearanceAsync(context.Page.Target, cells, CancellationToken.None);
             if (!Current())
                 return;
-            CellAppearanceForm? form = null;
-            ObjectPropertiesForm Build()
+            var form = new CellAppearanceForm(appearance, section);
+            string title = (cells.All ? "표 전체" : "셀") + (section == "borders" ? " 테두리" : section == "fill" ? " 배경" : " 속성");
+            await ShowLiveObjectPropertiesAsync(title, form.Fields, 590,
+                appearance.Editable, Current, async () =>
             {
-                form = new(appearance, section);
-                return new(form.Fields, appearance.Editable ? form.TryApply : null);
-            }
-            if (!await ShowObjectPropertiesAsync(cells.All ? "표 전체 셀 서식" : "셀 서식", Build, 590, Current) ||
-                form is null || form.Changes.Count == 0 || !DocumentActionsAvailable || !Current())
-                return;
-            await EnqueueDirectEdit(async () =>
-            {
-                if (!Current() || page is not { } current)
-                    return;
-                await EnsureCellFormattingEditorAsync(current, cells);
-                var edit = await worker.SetCellAppearanceAsync(current.Target, cells, form.BorderScope,
-                    form.Changes, CancellationToken.None);
-                if (edit.Outcome.DocumentChanged)
+                while (form.Take(out var change) && Current() && page is { } current)
                 {
+                    await EnsureCellFormattingEditorAsync(current, cells);
+                    var edit = await worker.SetCellAppearanceAsync(current.Target, cells, change.Scope, change.Patch, CancellationToken.None);
+                    if (!edit.Outcome.DocumentChanged) continue;
                     await RefreshEditedPageAsync(current, edit);
                     if (context.Block is { } block)
                         await RestoreFormattedCellBlockAsync(block, edit.Target);
@@ -50,9 +44,15 @@ public sealed partial class DocumentEditor
                         var table = await worker.GetTableObjectAsync(sheet, selected.Context.Position, CancellationToken.None);
                         await SelectTableObjectAsync(new(sheet, selected.Context.Position, table));
                     }
+                    if (!TryGetTableToolbarContext(out var updated) || updated.Page.Target != edit.Target ||
+                        !SamePosition(updated.Selection.Anchor, cells.Selection.Anchor) ||
+                        !SamePosition(updated.Selection.Focus, cells.Selection.Focus)) return;
+                    context = updated;
+                    if (change.Patch.Keys.Any(k => k.StartsWith("border", StringComparison.Ordinal)))
+                        form.RefreshBorders((await worker.ReadCellAppearanceAsync(edit.Target, cells, CancellationToken.None)).Values);
+                    RefreshFormattingActions();
                 }
-                RefreshFormattingActions();
-            });
+            }, form.Bind);
         }
         catch (Exception error)
         {
@@ -76,7 +76,7 @@ public sealed partial class DocumentEditor
             return;
         var sheet = live with { Page = Math.Min(block.Sheet.Page, live.PageCount - 1) };
         var cells = await worker.SelectTableCellsAsync(sheet, CancellationToken.None, anchor: block.Selection.Anchor,
-            focus: block.Selection.Focus, all: block.Phase == CellSelectionPhase.WholeTable);
+            focus: block.Selection.Focus, all: block.Phase == CellSelectionPhase.WholeTable, cells: ExplicitCells(block));
         if (cells is not null)
             SetTableCellBlock(sheet, cells, block.Phase);
     }

@@ -23,13 +23,13 @@ public sealed partial class MainWindow : Window
     private readonly TabView tabs = new()
     {
         CanReorderTabs = true,
-        Height = 44,
         TabWidthMode = TabViewWidthMode.SizeToContent,
     };
     private readonly bool extendsTitleBar;
     private readonly bool hasBackdrop;
     private readonly bool createdForTabTearOut;
     private bool showingTearOutStrip;
+    private bool reservedWindowCloaked;
     private TabViewItem? activeTab;
     private DocumentEditor? ActiveEditor => activeTab?.Tag as DocumentEditor;
     private bool windowActive;
@@ -44,6 +44,13 @@ public sealed partial class MainWindow : Window
     {
         this.app = app;
         createdForTabTearOut = tearOut;
+        if (tearOut)
+        {
+            // WinUI can request and briefly show this HWND even for a plain tab click.
+            // Keep its native move-size identity while it has no document to display.
+            AppWindow.IsShownInSwitchers = false;
+            reservedWindowCloaked = NativeTabDrop.TrySetCloak(TabWindowHandle, true);
+        }
         showingTearOutStrip = tearOut;
         Title = "RHWP";
         extendsTitleBar = AppWindowTitleBar.IsCustomizationSupported();
@@ -57,7 +64,7 @@ public sealed partial class MainWindow : Window
         if (extendsTitleBar)
         {
             ExtendsContentIntoTitleBar = true;
-            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
             AppWindow.Changed += OnAppWindowChanged;
             header.ActualThemeChanged += OnHeaderThemeChanged;
             RefreshCaptionTheme();
@@ -98,6 +105,7 @@ public sealed partial class MainWindow : Window
             },
         };
         root.Children.Add(CreateHeader());
+        editorHost.Style = (Style)Application.Current.Resources["EditorHostSurface"];
         Grid.SetRow(editorHost, 1);
         root.Children.Add(editorHost);
         return root;

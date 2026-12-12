@@ -11,39 +11,41 @@ namespace Rhwp.WinUI;
 internal sealed class EditorLaunchRouter : IDisposable
 {
     private const string InstanceKey = "rhwp.winui.editor.v1";
+    private static readonly TimeSpan OwnerTimeout = TimeSpan.FromSeconds(6);
     private readonly CancellationTokenSource lifetime = new();
     private readonly AppInstance instance;
-    private readonly Func<string?, Semaphore, bool> receive;
+    private readonly Func<EditorLaunchRequest, CancellationToken, Task<bool>> receive;
 
-    private EditorLaunchRouter(AppInstance instance, Func<string?, Semaphore, bool> receive)
+    private EditorLaunchRouter(AppInstance instance, Func<EditorLaunchRequest, CancellationToken, Task<bool>> receive)
     {
         this.instance = instance;
         this.receive = receive;
         _ = ListenAsync();
     }
 
-    internal static async Task<EditorLaunchRouter?> StartAsync(string? path, Func<string?, Semaphore, bool> receive)
+    internal static async Task<(EditorLaunchRouter? Router, bool Redirected)> StartAsync(string? path,
+        Func<EditorLaunchRequest, CancellationToken, Task<bool>> receive)
     {
         var instance = AppInstance.FindOrRegisterForKey(InstanceKey);
         if (instance.IsCurrent)
-            return new EditorLaunchRouter(instance, receive);
+            return (new EditorLaunchRouter(instance, receive), false);
         var request = new EditorLaunchRequest(Guid.NewGuid(), path);
         using var permit = new Semaphore(1, 1, request.PermitName);
         int attempts = 0;
         for (;;)
         {
+            bool claimedLocally = false;
             try
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                using var timeout = new CancellationTokenSource(OwnerTimeout);
                 using var client = new NamedPipeClientStream(".", PipeName(instance.ProcessId),
                     PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
                 _ = AllowSetForegroundWindow(instance.ProcessId);
                 await request.WriteAsync(client, timeout.Token).ConfigureAwait(false);
-                byte[] acknowledgement = new byte[1];
-                await client.ReadExactlyAsync(acknowledgement, timeout.Token).ConfigureAwait(false);
-                if (acknowledgement[0] != 1) throw new IOException("문서 창 요청을 전달하지 못했습니다.");
-                return null;
+                if (await EditorLaunchRequest.AcceptedByOwnerAsync(client, permit, OwnerTimeout, timeout.Token).ConfigureAwait(false))
+                    return (null, true);
+                claimedLocally = true;
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or UnauthorizedAccessException)
             {
@@ -51,21 +53,23 @@ internal sealed class EditorLaunchRouter : IDisposable
                 // successor if the old endpoint disappeared; a live unresponsive owner
                 // should leave the file available in a separate local window.
                 Debug.WriteLine(ex);
-                var next = AppInstance.FindOrRegisterForKey(InstanceKey);
-                if (next.IsCurrent)
-                {
-                    // An old owner may still have this request queued as it unregisters.
-                    if (!EditorLaunchRequest.Claim(permit)) return null;
-                    return new EditorLaunchRouter(next, receive);
-                }
-                if (next.ProcessId != instance.ProcessId) attempts = 0;
-                else if (++attempts >= 2)
-                {
-                    if (!EditorLaunchRequest.Claim(permit)) return null;
-                    throw;
-                }
-                instance = next;
             }
+            AppInstance next;
+            try { next = AppInstance.FindOrRegisterForKey(InstanceKey); }
+            catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine(ex);
+                return (null, !claimedLocally && !EditorLaunchRequest.Claim(permit));
+            }
+            if (next.ProcessId != instance.ProcessId) attempts = 0;
+            else attempts++;
+            if (next.IsCurrent || claimedLocally || attempts >= 2)
+            {
+                if (!claimedLocally && !EditorLaunchRequest.Claim(permit))
+                    return (null, true);
+                return (next.IsCurrent ? new EditorLaunchRouter(next, receive) : null, false);
+            }
+            instance = next;
         }
     }
 
@@ -88,13 +92,7 @@ internal sealed class EditorLaunchRouter : IDisposable
                 using var incoming = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 incoming.CancelAfter(TimeSpan.FromSeconds(5));
                 var request = await EditorLaunchRequest.ReadAsync(pipe, incoming.Token).ConfigureAwait(false);
-                // The queued UI callback holds the kernel object after the sender exits.
-                Semaphore permit = Semaphore.OpenExisting(request.PermitName);
-                bool enqueued = false;
-                try { enqueued = receive(request.Document, permit); }
-                finally { if (!enqueued) permit.Dispose(); }
-                byte acknowledged = enqueued ? (byte)1 : (byte)0;
-                await pipe.WriteAsync(new byte[] { acknowledged }, incoming.Token).ConfigureAwait(false);
+                await EditorLaunchRequest.WriteAcknowledgementAsync(pipe, receive(request, incoming.Token), incoming.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or

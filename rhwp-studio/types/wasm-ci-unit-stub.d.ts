@@ -36,6 +36,7 @@ declare module '@wasm/rhwp.js' {
     createTable(section_idx: number, para_idx: number, char_offset: number, row_count: number, col_count: number): string;
     deleteParagraph(section_idx: number, para_idx: number): string;
     deleteTableColumn(section_idx: number, parent_para_idx: number, control_idx: number, col_idx: number): string;
+    editTableGridByPath(section_idx: number, parent_para_idx: number, path_json: string, edit_json: string): string;
     deleteTableRow(section_idx: number, parent_para_idx: number, control_idx: number, row_idx: number): string;
     deleteText(section_idx: number, para_idx: number, char_offset: number, count: number): string;
     deleteTextInCell(section_idx: number, parent_para_idx: number, control_idx: number, cell_idx: number, cell_para_idx: number, char_offset: number, count: number): string;

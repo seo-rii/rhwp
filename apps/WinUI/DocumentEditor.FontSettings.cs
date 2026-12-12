@@ -6,7 +6,7 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
-    private static StackPanel CreateFontSetSettings(List<EditorFontSet> customSets)
+    private static StackPanel CreateFontSetSettings(List<EditorFontSet> customSets, Action changed)
     {
         var list = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(list, "대표 글꼴 목록");
@@ -48,6 +48,7 @@ public sealed partial class DocumentEditor
             if (await ShowFontSetEditorAsync(add.XamlRoot, customSets, index: -1) is { } set)
             {
                 customSets.Add(set);
+                changed();
                 RefreshList(builtInCount + customSets.Count - 1);
             }
         };
@@ -57,6 +58,7 @@ public sealed partial class DocumentEditor
             if (index >= 0 && await ShowFontSetEditorAsync(edit.XamlRoot, customSets, index) is { } set)
             {
                 customSets[index] = set;
+                changed();
                 RefreshList(builtInCount + index);
             }
         };
@@ -66,6 +68,7 @@ public sealed partial class DocumentEditor
             if (index >= 0)
             {
                 customSets.RemoveAt(index);
+                changed();
                 RefreshList(Math.Min(builtInCount + index, builtInCount + customSets.Count - 1));
             }
         };

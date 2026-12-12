@@ -48,9 +48,10 @@ public sealed partial class DocumentEditor
         AutomationProperties.SetAutomationId(entries, "HistoryEntries");
         Add(entries, 1);
         var compare = MakeButton("현재 문서와 비교", "HistoryCompare");
+        var restore = MakeButton("새 탭에서 복원", "HistoryRestore");
         var delete = MakeButton("선택 삭제", "HistoryDelete");
         var clear = MakeButton("전체 비우기…", "HistoryClear");
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { compare, delete, clear } };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { compare, restore, delete, clear } };
         Add(actions, 2);
         Add(new TextBlock { Text = "변경 내용", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold }, 3);
         var changes = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemTemplate = textItem };
@@ -84,7 +85,7 @@ public sealed partial class DocumentEditor
             if (busy || token.IsCancellationRequested) return;
             busy = true;
             entries.IsEnabled = save.IsEnabled = name.IsEnabled = changes.IsEnabled = false;
-            compare.IsEnabled = delete.IsEnabled = clear.IsEnabled = false;
+            compare.IsEnabled = restore.IsEnabled = delete.IsEnabled = clear.IsEnabled = false;
             try { await action(); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception error) { status.Text = error.Message; }
@@ -93,6 +94,7 @@ public sealed partial class DocumentEditor
                 busy = false;
                 entries.IsEnabled = save.IsEnabled = name.IsEnabled = changes.IsEnabled = true;
                 compare.IsEnabled = delete.IsEnabled = SelectedEntry() is not null;
+                restore.IsEnabled = SelectedEntry()?.CanRestore == true;
                 clear.IsEnabled = canClear;
             }
         }
@@ -168,17 +170,32 @@ public sealed partial class DocumentEditor
         entries.SelectionChanged += (_, _) =>
         {
             compare.IsEnabled = delete.IsEnabled = SelectedEntry() is not null;
+            restore.IsEnabled = SelectedEntry()?.CanRestore == true;
             ResetDifferences();
         };
-        compare.IsEnabled = delete.IsEnabled = false;
+        compare.IsEnabled = restore.IsEnabled = delete.IsEnabled = false;
         save.Click += async (_, _) => await RunAsync(async () =>
         {
             status.Text = "현재 버전을 기록하는 중…";
             var snapshot = await CaptureAsync();
             string label = name.Text, source = fileName ?? UntitledDocumentName;
-            var entry = await Task.Run(() => store.SaveAsync(label, source, snapshot.Rows, token), token);
+            DocumentSnapshot document = await worker.CaptureSnapshotAsync(snapshot.Target, token);
+            if (page?.Target != snapshot.Target)
+                throw new InvalidOperationException("문서가 바뀌었습니다. 현재 버전을 다시 기록하세요.");
+            var entry = await Task.Run(() => store.SaveAsync(label, source, snapshot.Rows, token, document), token);
             name.Text = "";
             await RefreshAsync(entry.Id);
+        });
+        restore.Click += async (_, _) => await RunAsync(async () =>
+        {
+            if (SelectedEntry() is not { CanRestore: true } selected) return;
+            status.Text = "기록한 문서를 새 탭에서 여는 중…";
+            DocumentSnapshot document = await Task.Run(() => store.LoadSnapshotAsync(selected.Id, token), token);
+            string title = Path.GetFileNameWithoutExtension(selected.Source) + " (" + selected.Label + ")" +
+                (document.Format == DocumentFormat.Hwp ? ".hwp" : ".hwpx");
+            if (!await window.OpenSnapshotInNewTabAsync(document, title))
+                throw new InvalidOperationException("이력 사본을 새 탭에서 열 수 없습니다.");
+            lifetime.Cancel();
         });
         compare.Click += async (_, _) => await RunAsync(async () =>
         {

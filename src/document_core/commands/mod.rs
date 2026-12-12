@@ -44,6 +44,8 @@ pub mod page_extract;
 mod table_formula;
 // 구역 나누기·합치기 — 한/글 [쪽-구역 나누기]와 구역 경계 지우기.
 mod section_ops;
+#[cfg(feature = "wasm-api")]
+mod studio_table_grid;
 mod table_ops;
 mod text_editing;
 // [#5769] Stage 4 — 구역 raw 저널. SectionRawCapture 타입이 DocumentCore 필드로

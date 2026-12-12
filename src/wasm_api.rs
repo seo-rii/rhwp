@@ -2827,6 +2827,35 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 전체 셀 경로가 지정하는 표에서 하나의 격자 편집을 실행한다.
+    /// 범위 끝은 포함하며 오류가 발생하면 같은 명령의 모든 변경을 되돌린다.
+    #[wasm_bindgen(js_name = editTableGridByPath)]
+    pub fn edit_table_grid_by_path(
+        &mut self,
+        section_idx: f64,
+        parent_para_idx: f64,
+        path_json: &str,
+        edit_json: &str,
+    ) -> Result<String, JsValue> {
+        // JS numbers converted directly by WebAssembly to u32 wrap modulo 2^32.
+        let index = |v: f64| -> Result<u32, HwpError> {
+            if v.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&v) {
+                Ok(v as u32)
+            } else {
+                Err(HwpError::RenderError(
+                    "구역 또는 본문 문단 인덱스가 올바르지 않습니다".into(),
+                ))
+            }
+        };
+        self.edit_studio_table_grid(
+            index(section_idx)?,
+            index(parent_para_idx)?,
+            path_json,
+            edit_json,
+        )
+        .map_err(Into::into)
+    }
+
     /// 표에 행을 삽입한다.
     ///
     /// 반환값: JSON `{"ok":true,"rowCount":<N>,"colCount":<M>}`

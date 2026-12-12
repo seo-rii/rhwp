@@ -56,11 +56,99 @@ internal static class EditorSmoke
             RecoveredDocument restored = await worker.OpenRecoveryAsync(saved.Bytes, token);
             Assert(restored.Info.IsDirty && !await worker.IsBlankNewDocumentAsync(restored.Page.Target, token),
                 "an empty recovery is still an unsaved document");
+            await worker.BeginEditAsync(restored.Page.Target, new(origin, origin), token);
+            EditResult recoveryEdit = await worker.ReplaceAsync(restored.Page.Target, "복구", token);
+            EditResult recoveryUndo = await worker.UndoAsync(recoveryEdit.Target, token);
+            Assert((await worker.GetDocumentInfoAsync(recoveryUndo.Target, token)).IsDirty,
+                "undo to a recovered snapshot still requires a save");
+            foreach (DocumentFormat format in Enum.GetValues<DocumentFormat>())
+                await CheckSavedUndoAsync(format, token);
             Console.WriteLine("Blank tab: undo/redo, partial undo, failed open, save, open and recovery passed.");
         }
         finally
         {
             File.Delete(file);
+            await worker.CloseAsync();
+        }
+    }
+
+    private static async Task CheckSavedUndoAsync(DocumentFormat format, CancellationToken token)
+    {
+        var worker = new NativeWorkerDispatcher();
+        string path = Path.Combine(Path.GetTempPath(), $"rhwp-savepoint-{Guid.NewGuid():N}.{format.ToString().ToLowerInvariant()}");
+        var start = new TextPosition(0, 0, 0, []);
+        var middle = start with { ScalarOffset = 1 };
+        try
+        {
+            PageInfo page = await worker.NewAsync(token);
+            await worker.BeginEditAsync(page.Target, new(start, start), token);
+            EditResult first = await worker.ReplaceAsync(page.Target, "기존 문서", token);
+            PreparedDocumentSave file = await worker.PrepareSaveAsync(first.Target, format, token);
+            await File.WriteAllBytesAsync(path, file.Bytes, token);
+            await worker.AcknowledgeSaveAsync(file);
+            await worker.CloseDocumentAsync(token);
+
+            page = await worker.OpenAsync(path, token);
+            await worker.BeginEditAsync(page.Target, new(middle, middle), token);
+            EditResult added = await worker.ReplaceAsync(page.Target, "추가", token);
+            EditResult original = await worker.UndoAsync(added.Target, token);
+            var originalInfo = await worker.GetDocumentInfoAsync(original.Target, token);
+            Assert(!originalInfo.IsDirty && originalInfo.CanRedo &&
+                (await worker.ReadImeEditContextAsync(original.Target, token)).Context.Text == "기존 문서",
+                $"{format}: undo inside reopened text returns to the saved content");
+            await worker.CloseDocumentAsync(token);
+
+            page = await worker.OpenAsync(path, token);
+            await worker.BeginEditAsync(page.Target, new(middle, middle), token);
+            added = await worker.ReplaceAsync(page.Target, "가", token);
+            file = await worker.PrepareSaveAsync(added.Target, format, token);
+            EditResult later = await worker.ReplaceAsync(added.Target, "나", token);
+            await File.WriteAllBytesAsync(path, file.Bytes, token);
+            Assert((await worker.AcknowledgeSaveAsync(file)).Dirty, "newer edits survive delayed acknowledgement");
+            EditResult saved = await worker.UndoAsync(later.Target, token);
+            Assert(!(await worker.GetDocumentInfoAsync(saved.Target, token)).IsDirty, "undo returns to the published savepoint");
+            var preedit = await worker.BeginCompositionAsync(saved.Target, token);
+            ulong composition = preedit.Outcome.CompositionId!.Value;
+            preedit = await worker.UpdateCompositionAsync(preedit.Target, composition, "ㅎ", token);
+            Assert(!(await worker.GetDocumentInfoAsync(preedit.Target, token)).IsDirty, "IME preview preserves the savepoint");
+            var cancelled = await worker.CancelCompositionAsync(preedit.Target, composition, token);
+            Assert(!(await worker.GetDocumentInfoAsync(cancelled.Target, token)).IsDirty, "IME cancellation preserves the savepoint");
+            var beforeSave = await worker.UndoAsync(cancelled.Target, token);
+            Assert((await worker.GetDocumentInfoAsync(beforeSave.Target, token)).IsDirty, "undo before the savepoint is dirty");
+            var backToSave = await worker.RedoAsync(beforeSave.Target, token);
+            Assert(!(await worker.GetDocumentInfoAsync(backToSave.Target, token)).IsDirty, "redo to the savepoint is clean");
+            var afterSave = await worker.RedoAsync(backToSave.Target, token);
+            Assert((await worker.GetDocumentInfoAsync(afterSave.Target, token)).IsDirty, "redo past the savepoint is dirty");
+            file = await worker.PrepareSaveAsync(afterSave.Target, format, token);
+            saved = await worker.UndoAsync(afterSave.Target, token);
+            beforeSave = await worker.UndoAsync(saved.Target, token);
+            var branch = await worker.ReplaceAsync(beforeSave.Target, "다", token);
+            Assert((await worker.GetDocumentInfoAsync(branch.Target, token)).IsDirty, "sibling of a saved edit is dirty");
+            branch = await worker.ReplaceAsync(branch.Target, "라", token);
+            await File.WriteAllBytesAsync(path, file.Bytes, token);
+            Assert((await worker.AcknowledgeSaveAsync(file)).Dirty, "publishing an abandoned branch keeps its sibling dirty");
+
+            page = await worker.NewAsync(token, discardChanges: true);
+            await worker.BeginEditAsync(page.Target, new(start, start), token);
+            first = await worker.ReplaceAsync(page.Target, "입력", token);
+            file = await worker.PrepareSaveAsync(first.Target, format, token);
+            Assert(!await worker.IsBlankNewDocumentAsync(first.Target, token), "a pending save still contains text");
+            await File.WriteAllBytesAsync(path, file.Bytes, token);
+            Assert(!(await worker.AcknowledgeSaveAsync(file)).Dirty, "checking a blank tab preserves the pending save");
+
+            page = await worker.NewAsync(token);
+            await worker.BeginEditAsync(page.Target, new(start, start), token);
+            first = await worker.ReplaceAsync(page.Target, "입력", token);
+            await worker.SetSelectionAsync(first.Target, new(start, start with { ScalarOffset = 2 }), token);
+            var erased = await worker.ReplaceAsync(first.Target, "", token);
+            Assert(await worker.IsBlankNewDocumentAsync(erased.Target, token) &&
+                !(await worker.GetDocumentInfoAsync(erased.Target, token)).IsDirty,
+                "removing all typed text leaves an unchanged untitled document disposable");
+            await worker.CloseDocumentAsync(token);
+        }
+        finally
+        {
+            File.Delete(path);
             await worker.CloseAsync();
         }
     }

@@ -19,9 +19,12 @@ import {
   type TableInsertRowColumnMode,
 } from '@/ui/table-row-column-dialog';
 import { t } from '../../i18n/index.ts';
+import { isSameNestedTablePath } from '@/engine/table-bbox-cache';
 import { clampedCellAfterDelete } from '@/engine/table-cell-clamp';
 import type { WasmBridge } from '@/core/wasm-bridge';
-import type { CellPathEntry, DocumentPosition } from '@/core/types';
+import type { CellInfo, CellPathEntry, DocumentPosition, TableGridEdit } from '@/core/types';
+import type { CellBlockSelectionState } from '@/engine/cursor';
+
 const inTable = (ctx: EditorContext) => ctx.inTable;
 const inTableOrCellSelection = (ctx: EditorContext) => ctx.inTable || ctx.inCellSelectionMode;
 const hasMultiCellSelection = (ctx: EditorContext) => ctx.hasMultiCellSelection;
@@ -33,8 +36,9 @@ type CellRange = { startRow: number; startCol: number; endRow: number; endCol: n
 type TableDimensions = { rowCount: number; colCount: number; cellCount: number };
 type TableCellCommandContext = {
   ih: NonNullable<ReturnType<CommandServices['getInputHandler']>>;
-  pos: ReturnType<NonNullable<ReturnType<CommandServices['getInputHandler']>>['getCursorPosition']>;
-  cellInfo: ReturnType<CommandServices['wasm']['getCellInfo']>;
+  pos: DocumentPosition;
+  cellInfo: CellInfo;
+  block: CellBlockSelectionState | null;
 };
 
 function safeTableOp(fn: () => void, label: string): void {
@@ -214,13 +218,65 @@ function currentTableCellContext(services: CommandServices): TableCellCommandCon
   if (!ih) return null;
   const pos = ih.getCursorPosition();
   if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return null;
-  const cellInfo = services.wasm.getCellInfo(
-    pos.sectionIndex,
-    pos.parentParaIndex,
-    pos.controlIndex,
-    pos.cellIndex,
-  );
-  return { ih, pos, cellInfo };
+  if (pos.isTextBox) return null;
+  const block = ih.captureCellBlockSelection();
+  const path = pos.cellPath;
+  if ((path?.length ?? 0) > 1 || (block?.cellPath?.length ?? 0) > 1) {
+    if (!path || path.length < 2) return null;
+    if (block && (block.reason === 'protected' || block.excluded.length > 0 ||
+        block.sec !== pos.sectionIndex || block.ppi !== pos.parentParaIndex ||
+        !isSameNestedTablePath(block.cellPath, path))) return null;
+    const cellInfo = services.wasm.getCellInfoByPath(pos.sectionIndex, pos.parentParaIndex, JSON.stringify(path));
+    return { ih, pos, cellInfo, block };
+  }
+  const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
+  return { ih, pos, cellInfo, block };
+}
+
+/** 중첩 표 커서의 평면 필드는 바깥 셀을, cellPath의 마지막 마디는 편집할 셀을 가리킨다. */
+function editNestedTableGrid(ctx: TableCellCommandContext, edit: TableGridEdit, operationType: string): void {
+  const { ih, pos, cellInfo, block } = ctx;
+  const path = pos.cellPath!;
+  let applied = false;
+  safeTableOp(() => ih.executeOperation({
+    kind: 'snapshot', operationType,
+    selectionBefore: block ? { mode: 'cellBlock', state: block } : null,
+    operation(wasm) {
+      const result = wasm.editTableGridByPath(pos.sectionIndex, pos.parentParaIndex!, path, edit);
+      if (!result.ok) throw new Error('표를 편집할 수 없습니다');
+      const preserveText = edit.kind === 'insertRow' || edit.kind === 'insertColumn' ||
+        ((edit.kind === 'merge' || edit.kind === 'split') && cellInfo.row === edit.startRow && cellInfo.col === edit.startCol);
+      const leaf = path[path.length - 1];
+      const cellPath = [...path.slice(0, -1), {
+        ...leaf, cellIndex: result.focusCellIndex, cellParaIndex: preserveText ? leaf.cellParaIndex : 0,
+      }];
+      const next = {
+        ...pos,
+        cellPath,
+        controlIndex: path[0].controlIndex,
+        cellIndex: path[0].cellIndex,
+        cellParaIndex: path[0].cellParaIndex,
+        paragraphIndex: preserveText ? leaf.cellParaIndex : 0,
+        charOffset: preserveText ? pos.charOffset : 0,
+        cursorRect: undefined,
+      };
+      applied = true;
+      return next;
+    },
+  }), '표 편집');
+  if (applied && block) ih.exitCellSelectionMode();
+}
+
+function gridDialogTarget(services: CommandServices, ih: TableCellCommandContext['ih']): () => boolean {
+  const generation = services.wasm.documentGeneration;
+  const address = (pos: DocumentPosition) => JSON.stringify([
+    pos.sectionIndex, pos.parentParaIndex,
+    pos.cellPath?.length ? pos.cellPath.map(step => [step.controlIndex, step.cellIndex, step.cellParaIndex])
+      : [[pos.controlIndex, pos.cellIndex, pos.cellParaIndex]],
+  ]);
+  const opened = address(ih.getCursorPosition());
+  return () => generation === services.wasm.documentGeneration && ih === services.getInputHandler() &&
+    opened === address(ih.getCursorPosition());
 }
 
 function restoreEditorFocus(ih: TableCellCommandContext['ih']): void {
@@ -236,6 +292,16 @@ function applyTableInsertRowColumn(
   const ctx = currentTableCellContext(services);
   if (!ctx) return;
   const { ih, pos, cellInfo } = ctx;
+  if ((pos.cellPath?.length ?? 0) > 1) {
+    const row = mode === 'row-above' || mode === 'row-below';
+    const after = mode === 'row-below' || mode === 'col-right';
+    const index = row ? cellInfo.row : cellInfo.col;
+    const span = row ? cellInfo.rowSpan : cellInfo.colSpan;
+    editNestedTableGrid(ctx, {
+      kind: row ? 'insertRow' : 'insertColumn', index: after ? index + span - 1 : index, after, count,
+    }, row ? 'insertTableRow' : 'insertTableColumn');
+    return;
+  }
   safeTableOp(() => ih.executeOperation({
     kind: 'snapshot',
     operationType: mode.startsWith('row') ? 'insertTableRow' : 'insertTableColumn',
@@ -259,7 +325,6 @@ function applyTableInsertRowColumn(
       return pos;
     },
   }), '줄/칸 추가');
-  restoreEditorFocus(ih);
 }
 
 
@@ -270,6 +335,13 @@ function applyTableDeleteRowColumn(
   const ctx = currentTableCellContext(services);
   if (!ctx) return;
   const { ih, pos, cellInfo } = ctx;
+  if ((pos.cellPath?.length ?? 0) > 1) {
+    editNestedTableGrid(ctx, {
+      kind: mode === 'row' ? 'deleteRow' : 'deleteColumn',
+      index: mode === 'row' ? cellInfo.row : cellInfo.col, count: 1,
+    }, mode === 'row' ? 'deleteTableRow' : 'deleteTableColumn');
+    return;
+  }
   safeTableOp(() => ih.executeOperation({
     kind: 'snapshot',
     operationType: mode === 'row' ? 'deleteTableRow' : 'deleteTableColumn',
@@ -291,7 +363,6 @@ function applyTableDeleteRowColumn(
       return { ...pos, charOffset: 0, ...corrected };
     },
   }), '줄/칸 지우기');
-  restoreEditorFocus(ih);
 }
 
 /**
@@ -462,8 +533,11 @@ export const tableCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      const hasTarget = gridDialogTarget(services, ih);
       const dialog = new TableInsertRowColumnDialog();
-      dialog.onApply = ({ mode, count }) => applyTableInsertRowColumn(services, mode, count);
+      dialog.onApply = ({ mode, count }) => {
+        if (hasTarget()) applyTableInsertRowColumn(services, mode, count);
+      };
       dialog.afterClose = () => restoreEditorFocus(ih);
       dialog.show();
     },
@@ -477,8 +551,11 @@ export const tableCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      const hasTarget = gridDialogTarget(services, ih);
       const dialog = new TableDeleteRowColumnDialog();
-      dialog.onApply = ({ mode }) => applyTableDeleteRowColumn(services, mode);
+      dialog.onApply = ({ mode }) => {
+        if (hasTarget()) applyTableDeleteRowColumn(services, mode);
+      };
       dialog.afterClose = () => restoreEditorFocus(ih);
       dialog.show();
     },
@@ -487,121 +564,37 @@ export const tableCommands: CommandDef[] = [
     id: 'table:insert-row-above',
     label: t('command.table.insertRowAbove.registryLabel'),
     canExecute: inTable,
-    execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
-      safeTableOp(() => ih.executeOperation({
-        kind: 'snapshot',
-        operationType: 'insertTableRow',
-        operation: (wasm) => {
-          wasm.insertTableRow(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.row, false);
-          return pos;
-        },
-      }), '줄 추가');
-    },
+    execute(services) { applyTableInsertRowColumn(services, 'row-above', 1); },
   },
   {
     id: 'table:insert-row-below',
     label: t('command.table.insertRowBelow.registryLabel'),
     canExecute: inTable,
-    execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
-      safeTableOp(() => ih.executeOperation({
-        kind: 'snapshot',
-        operationType: 'insertTableRow',
-        operation: (wasm) => {
-          wasm.insertTableRow(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.row, true);
-          return pos;
-        },
-      }), '줄 추가');
-    },
+    execute(services) { applyTableInsertRowColumn(services, 'row-below', 1); },
   },
   {
     id: 'table:insert-col-left',
     label: t('command.table.insertColLeft.registryLabel'),
     canExecute: inTable,
-    execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
-      safeTableOp(() => ih.executeOperation({
-        kind: 'snapshot',
-        operationType: 'insertTableColumn',
-        operation: (wasm) => {
-          wasm.insertTableColumn(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.col, false);
-          return pos;
-        },
-      }), '칸 추가');
-    },
+    execute(services) { applyTableInsertRowColumn(services, 'col-left', 1); },
   },
   {
     id: 'table:insert-col-right',
     label: t('command.table.insertColRight.registryLabel'),
     canExecute: inTable,
-    execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
-      safeTableOp(() => ih.executeOperation({
-        kind: 'snapshot',
-        operationType: 'insertTableColumn',
-        operation: (wasm) => {
-          wasm.insertTableColumn(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.col, true);
-          return pos;
-        },
-      }), '칸 추가');
-    },
+    execute(services) { applyTableInsertRowColumn(services, 'col-right', 1); },
   },
   {
     id: 'table:delete-row',
     label: t('command.table.deleteRow.registryLabel'),
     canExecute: inTable,
-    execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
-      safeTableOp(() => ih.executeOperation({
-        kind: 'snapshot',
-        operationType: 'deleteTableRow',
-        operation: (wasm) => {
-          wasm.deleteTableRow(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.row);
-          return pos;
-        },
-      }), '줄 지우기');
-    },
+    execute(services) { applyTableDeleteRowColumn(services, 'row'); },
   },
   {
     id: 'table:delete-col',
     label: t('command.table.deleteCol.registryLabel'),
     canExecute: inTable,
-    execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
-      safeTableOp(() => ih.executeOperation({
-        kind: 'snapshot',
-        operationType: 'deleteTableColumn',
-        operation: (wasm) => {
-          wasm.deleteTableColumn(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.col);
-          return pos;
-        },
-      }), '칸 지우기');
-    },
+    execute(services) { applyTableDeleteRowColumn(services, 'col'); },
   },
   {
     id: 'table:cell-split',
@@ -610,10 +603,10 @@ export const tableCommands: CommandDef[] = [
     shortcutLabel: 'S',
     canExecute: inTable,
     execute(services) {
-      const ih = services.getInputHandler();
-      if (!ih) return;
-      const pos = ih.getCursorPosition();
-      if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return;
+      const ctx = currentTableCellContext(services);
+      if (!ctx) return;
+      const { ih, pos, cellInfo } = ctx;
+      const hasTarget = gridDialogTarget(services, ih);
 
       // F5 셀 선택 모드: 범위 선택 여부 확인
       const range = ih.getSelectedCellRange?.();
@@ -621,13 +614,20 @@ export const tableCommands: CommandDef[] = [
       const isMultiCell = range && tableCtx &&
         (range.startRow !== range.endRow || range.startCol !== range.endCol);
 
-      const cellInfo = services.wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, pos.cellIndex);
       const isMerged = !isMultiCell && (cellInfo.rowSpan > 1 || cellInfo.colSpan > 1);
 
       const dialog = new CellSplitDialog(isMerged);
       dialog.onApply = (nRows, mCols, equalHeight, mergeFirst) => {
         const ih2 = services.getInputHandler();
-        if (!ih2) return;
+        if (!ih2 || !hasTarget()) return;
+        if ((pos.cellPath?.length ?? 0) > 1) {
+          const target = isMultiCell ? range : {
+            startRow: cellInfo.row, startCol: cellInfo.col, endRow: cellInfo.row, endCol: cellInfo.col,
+          };
+          editNestedTableGrid(ctx, { kind: 'split', ...target, rows: nRows, columns: mCols, equalRowHeight: equalHeight, mergeFirst }, 'splitTableCell');
+          restoreEditorFocus(ih);
+          return;
+        }
         safeTableOp(() => ih2.executeOperation({
           kind: 'snapshot',
           operationType: 'splitTableCell',
@@ -667,6 +667,11 @@ export const tableCommands: CommandDef[] = [
       const tableCtx = ih.getCellTableContext();
       if (!range || !tableCtx) return;
       if (range.startRow === range.endRow && range.startCol === range.endCol) return;
+      if ((tableCtx.cellPath?.length ?? 0) > 1 || (ih.getCursorPosition().cellPath?.length ?? 0) > 1) {
+        const ctx = currentTableCellContext(services);
+        if (ctx?.block) editNestedTableGrid(ctx, { kind: 'merge', ...range }, 'mergeTableCells');
+        return;
+      }
       safeTableOp(() => ih.executeOperation({
         kind: 'snapshot',
         operationType: 'mergeTableCells',

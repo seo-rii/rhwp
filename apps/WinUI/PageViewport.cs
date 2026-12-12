@@ -9,9 +9,30 @@ internal sealed record PageInfo(DocumentTarget Target, ulong FontGeneration, uin
 }
 internal sealed record RenderRegion(double X, double Y, double Width, double Height);
 
+internal readonly record struct RasterWindow(double Left, double Top, double Right, double Bottom)
+{
+    // Skia renders the enclosing integer pixel window. Give the JSON boundary
+    // room for a last-bit decimal conversion at fractional zoom or display DPI.
+    internal RenderRegion ToNativeRegion(double scale) =>
+        new((Left + 0.25) / scale, (Top + 0.25) / scale,
+            (Right - Left - 0.5) / scale, (Bottom - Top - 0.5) / scale);
+}
+
 internal sealed record PageViewport(RenderRegion Region, double Scale, double DeviceScale)
 {
     internal const int MaxRasterDimension = 2048;
+    // Keep the visible tile's logical area independent of the sampling pixels.
+    // Neighboring opaque images overlap so XAML can filter fractional edges
+    // without exposing the paper behind two separately composited quads.
+    internal RasterWindow? TilePixels { get; init; }
+    internal RasterWindow? TileContentPixels { get; init; }
+    internal RasterWindow UnpaddedPixels => TileContentPixels ?? Pixels;
+
+    internal RasterWindow Pixels => TilePixels ?? new(
+        Math.Floor(Region.X * Scale), Math.Floor(Region.Y * Scale),
+        Math.Ceiling((Region.X + Region.Width) * Scale),
+        Math.Ceiling((Region.Y + Region.Height) * Scale));
+
 
     public static PageViewport? Visible(PageInfo page, double offsetX, double offsetY,
         double viewportWidth, double viewportHeight, double zoom, double deviceScale)
@@ -44,6 +65,15 @@ internal readonly record struct PageTile(int Column, int Row)
 {
     // Match the Native tiled renderer's physical pixel grid across viewport movement.
     internal const int Size = 512;
+    internal const int SamplingBorder = 2;
+
+    internal static PageTile AtCaret(PageCaret caret, double scale, double pageWidth, double pageHeight)
+    {
+        // At the outer edge the caret still belongs to the last partial paper tile.
+        double x = Math.Clamp(caret.X * scale, 0, Math.Max(0, Math.Ceiling(pageWidth * scale) - 1));
+        double y = Math.Clamp((caret.Y + caret.Height / 2) * scale, 0, Math.Max(0, Math.Ceiling(pageHeight * scale) - 1));
+        return new((int)(x / Size), (int)(y / Size));
+    }
 
     internal static double RasterScale(double viewportWidth, double viewportHeight, double zoom, double deviceScale) =>
         Math.Min(deviceScale, (PageViewport.MaxRasterDimension - 2) / Math.Max(viewportWidth, viewportHeight)) * zoom;
@@ -65,7 +95,19 @@ internal readonly record struct PageTile(int Column, int Row)
         double y = Row * (double)Size / scale;
         double right = Math.Min(pageWidth, (Column + 1.0) * Size / scale);
         double bottom = Math.Min(pageHeight, (Row + 1.0) * Size / scale);
-        return new PageViewport(new RenderRegion(x, y, right - x, bottom - y), scale, scale / zoom);
+        var pixels = new RasterWindow(
+            Math.Max(0, Column * (double)Size - SamplingBorder),
+            Math.Max(0, Row * (double)Size - SamplingBorder),
+            Math.Min(Math.Ceiling(pageWidth * scale), (Column + 1.0) * Size + SamplingBorder),
+            Math.Min(Math.Ceiling(pageHeight * scale), (Row + 1.0) * Size + SamplingBorder));
+        var content = new RasterWindow(Column * (double)Size, Row * (double)Size,
+            Math.Min(Math.Ceiling(pageWidth * scale), (Column + 1.0) * Size),
+            Math.Min(Math.Ceiling(pageHeight * scale), (Row + 1.0) * Size));
+        return new PageViewport(new RenderRegion(x, y, right - x, bottom - y), scale, scale / zoom)
+        {
+            TilePixels = pixels,
+            TileContentPixels = content,
+        };
     }
 
     internal static bool Overlaps(RenderRegion left, RenderRegion right) =>

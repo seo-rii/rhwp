@@ -63,11 +63,13 @@ public sealed partial class DocumentEditor
             if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
                 throw new InvalidOperationException("인쇄할 문서가 바뀌었습니다.");
 
+            operation.Token.ThrowIfCancellationRequested();
+            var ranges = preview.Ranges;
             string title = fileName ?? "RHWP";
             printCancellation = operation;
-            StatusText.Text = "인쇄 중…";
+            using var progress = BeginStatusProgress("프린터로 보내는 중");
             RefreshButtons();
-            await Task.Run(() => job.Print(worker, current, preview.Ranges, title, operation.Token));
+            await Task.Run(() => job.Print(worker, current, ranges, title, operation.Token, progress.ReportPages));
             StatusText.Text = "인쇄 작업을 프린터로 보냈습니다.";
         }
         catch (OperationCanceledException)

@@ -8,7 +8,9 @@ public sealed partial class DocumentEditor
 {
     private bool characterMetricsAvailable;
 
-    private async void OnCharacterMetricsClicked(object sender, RoutedEventArgs args)
+    private async void OnCharacterMetricsClicked(object sender, RoutedEventArgs args) => await ShowCharacterMetricsAsync();
+
+    private async Task ShowCharacterMetricsAsync()
     {
         if (textShapeAvailable)
         {
@@ -21,110 +23,82 @@ public sealed partial class DocumentEditor
             return;
 
         var context = new FormattingContext(requested.Target, requested.FontGeneration, selection, selectedTableCells);
-        CharacterMetricChanges[]? changes;
-        editorBusy = true;
-        RefreshButtons();
         try
         {
-            NativeSelectionFormatting? value = await worker.GetSelectionFormattingAsync(context.Target,
-                context.FontGeneration, context.Selection, CancellationToken.None, CurrentCellFormatTarget);
-            if (value?.Metrics is not { Length: 7 } metrics)
-                throw new InvalidDataException("Native 글자 모양을 읽을 수 없습니다.");
-            changes = await ShowCharacterMetricsAsync(metrics);
-        }
-        catch (Exception error)
-        {
-            StatusText.Text = "글자 모양을 열 수 없습니다. " + error.Message;
-            return;
-        }
-        finally
-        {
-            editorBusy = false;
-            RefreshButtons();
-        }
-
-        if (changes is { } values)
-            await QueueFormattingAsync(false, (document, _, cells) =>
-                worker.SetCharacterMetricsAsync(document.Target, values, CancellationToken.None, cells), context);
-        RestorePageEditFocus();
-    }
-
-    private async Task<CharacterMetricChanges[]?> ShowCharacterMetricsAsync(NativeCharacterMetricsValue[] metrics)
-    {
-        var language = new ComboBox { Header = "적용 언어", HorizontalAlignment = HorizontalAlignment.Stretch,
-            Items = { "대표", "한글", "영문", "한자", "일어", "외국어", "기호", "사용자" },
-            SelectedIndex = (SelectedFontLanguage ?? -1) + 1 };
-        AutomationProperties.SetAutomationId(language, "CharacterMetricsLanguage");
-        var ratio = MetricBox("장평(%)", "CharacterWidthRatio", 50, 200);
-        var spacing = MetricBox("자간(%)", "CharacterSpacing", -50, 50);
-        var relativeSize = MetricBox("상대 크기(%)", "CharacterRelativeSize", 10, 250);
-        var offset = MetricBox("글자 위치(%)", "CharacterVerticalOffset", -100, 100);
-        NumberBox[] boxes = [ratio, spacing, relativeSize, offset];
-        double[] displayed = new double[boxes.Length];
-        var changes = Enumerable.Repeat(new CharacterMetricChanges(), 7).ToArray();
-        int active = language.SelectedIndex;
-
-        void ReadDraft()
-        {
-            int? Changed(int index)
+            var token = CancellationToken.None;
+            var formatting = await worker.GetSelectionFormattingAsync(context.Target, context.FontGeneration,
+                context.Selection, token, CurrentCellFormatTarget);
+            if (formatting?.Metrics is not { Length: 7 } metrics) return;
+            var language = new ComboBox { Header = "언어", HorizontalAlignment = HorizontalAlignment.Stretch,
+                Items = { "대표", "한글", "영문", "한자", "일어", "외국어", "기호", "사용자" },
+                SelectedIndex = (SelectedFontLanguage ?? -1) + 1 };
+            AutomationProperties.SetAutomationId(language, "CharacterMetricsLanguage");
+            NumberBox[] boxes = [MetricBox("장평 (%)", "CharacterWidthRatio", 50, 200),
+                MetricBox("자간 (%)", "CharacterSpacing", -50, 50), MetricBox("상대 크기 (%)", "CharacterRelativeSize", 10, 250),
+                MetricBox("글자 위치 (%)", "CharacterVerticalOffset", -100, 100)];
+            var panel = new StackPanel { Spacing = 8, Children = { language } };
+            foreach (var box in boxes) panel.Children.Add(box);
+            var values = metrics.Select(metric => new[] { metric.Ratio, metric.Spacing, metric.RelativeSize, metric.Offset }
+                .Select(v => v.Kind == "uniform" ? (double)v.Value : double.NaN).ToArray()).ToArray();
+            var edits = new Queue<CharacterMetricChanges[]>();
+            bool painting = false;
+            LivePropertyInputs? inputs = null;
+            void Display()
             {
-                NumberBox box = boxes[index];
-                double value = box.Value;
-                return double.IsFinite(value) && value >= box.Minimum && value <= box.Maximum &&
-                    value == Math.Truncate(value) && !value.Equals(displayed[index]) ? (int)value : null;
+                painting = true;
+                int slot = language.SelectedIndex - 1;
+                for (int i = 0; i < boxes.Length; i++)
+                    boxes[i].Value = slot >= 0 ? values[slot][i] : values.All(v => v[i].Equals(values[0][i])) ? values[0][i] : double.NaN;
+                painting = false;
             }
-            var draft = new CharacterMetricChanges(Changed(0), Changed(1), Changed(2), Changed(3));
-            for (int slot = 0; slot < changes.Length; slot++)
+            language.SelectionChanged += (_, _) => Display();
+            Display();
+            for (int i = 0; i < boxes.Length; i++)
             {
-                if (active != 0 && active != slot + 1)
-                    continue;
-                CharacterMetricChanges previous = changes[slot];
-                changes[slot] = new CharacterMetricChanges(draft.Ratio ?? previous.Ratio,
-                    draft.Spacing ?? previous.Spacing, draft.RelativeSize ?? previous.RelativeSize,
-                    draft.Offset ?? previous.Offset);
+                int field = i;
+                boxes[i].ValueChanged += (box, _) =>
+                {
+                    double value = box.Value;
+                    if (painting || !double.IsFinite(value) || value != Math.Truncate(value)) return;
+                    var change = new CharacterMetricChanges();
+                    int chosen = (int)value;
+                    change = field switch { 0 => change with { Ratio = chosen }, 1 => change with { Spacing = chosen },
+                        2 => change with { RelativeSize = chosen }, _ => change with { Offset = chosen } };
+                    var slots = Enumerable.Repeat(new CharacterMetricChanges(), 7).ToArray();
+                    for (int slot = 0; slot < 7; slot++)
+                    {
+                        if (language.SelectedIndex != 0 && language.SelectedIndex != slot + 1 || values[slot][field] == chosen) continue;
+                        slots[slot] = change;
+                        values[slot][field] = chosen;
+                    }
+                    if (slots.Any(entry => entry == change)) { edits.Enqueue(slots); inputs?.Changed(); }
+                };
             }
-        }
-
-        void DisplayDraft()
-        {
-            double Value(Func<NativeCharacterMetricsValue, NativeFormattingValue<int>> read,
-                Func<CharacterMetricChanges, int?> pending)
+            bool Current() => TryGetFormattingSelection(false, out var active, out var range) && context.Matches(active, range, selectedTableCells);
+            await ShowLiveObjectPropertiesAsync("언어별 장평·자간", panel, 490, true, Current, async () =>
             {
-                double ReadSlot(int slot) => pending(changes[slot]) is int value ? value :
-                    read(metrics[slot]) is { Kind: "uniform", Value: int uniform } ? uniform : double.NaN;
-                if (active > 0)
-                    return ReadSlot(active - 1);
-                double first = ReadSlot(0);
-                return Enumerable.Range(1, 6).All(slot => first.Equals(ReadSlot(slot))) ? first : double.NaN;
-            }
-            displayed[0] = Value(metric => metric.Ratio, pending => pending.Ratio);
-            displayed[1] = Value(metric => metric.Spacing, pending => pending.Spacing);
-            displayed[2] = Value(metric => metric.RelativeSize, pending => pending.RelativeSize);
-            displayed[3] = Value(metric => metric.Offset, pending => pending.Offset);
-            for (int i = 0; i < boxes.Length; ++i)
-                boxes[i].Value = displayed[i];
+                while (edits.TryDequeue(out var patch) && Current() && page is { } current)
+                {
+                    var block = selectedTableCells;
+                    var cells = CurrentCellFormatTarget;
+                    if (cells is not null) await EnsureCellFormattingEditorAsync(current, cells);
+                    var edit = await worker.SetCharacterMetricsAsync(current.Target, patch, token, cells);
+                    formattingRead?.Cancel();
+                    lastFormattingContext = null;
+                    if (edit.Outcome.DocumentChanged)
+                    {
+                        await RefreshEditedPageAsync(current, edit);
+                        if (block is not null) await RestoreFormattedCellBlockAsync(block, edit.Target);
+                        else await UpdateDirectGeometryAsync(followCaret: false, focus: false);
+                    }
+                    if (TryGetFormattingSelection(false, out var fresh, out var range) && fresh.Target == edit.Target &&
+                        SamePosition(range.Anchor, context.Selection.Anchor) && SamePosition(range.Focus, context.Selection.Focus))
+                        context = new(fresh.Target, fresh.FontGeneration, range, selectedTableCells);
+                    RefreshFormattingActions();
+                }
+            }, observer => inputs = observer, window: true);
         }
-
-        language.SelectionChanged += (_, _) =>
-        {
-            ReadDraft();
-            active = language.SelectedIndex;
-            DisplayDraft();
-        };
-        DisplayDraft();
-        var form = new StackPanel { Spacing = 8, Children = { language, ratio, spacing, relativeSize, offset } };
-        var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = "언어별 장평·자간", RequestedTheme = Root.ActualTheme,
-            Content = form,
-            PrimaryButtonText = "적용", CloseButtonText = "취소", DefaultButton = ContentDialogButton.Primary };
-        dialog.PrimaryButtonClick += (_, args) =>
-        {
-            if (boxes.Any(box => double.IsFinite(box.Value) && box.Value != Math.Truncate(box.Value)))
-                args.Cancel = true;
-            else
-                ReadDraft();
-        };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary &&
-            changes.Any(change => change != new CharacterMetricChanges()) ? changes : null;
+        catch (Exception error) { if (!closing) StatusText.Text = "글자 모양을 열 수 없습니다. " + error.Message; }
     }
 
     private static NumberBox MetricBox(string label, string id, int minimum, int maximum)
