@@ -16137,6 +16137,11 @@ impl LayoutEngine {
             return std::sync::Arc::clone(cached);
         }
         let issue2424_started = issue2424_profile_enabled().then(std::time::Instant::now);
+        // Cursor probes can run outside the section's tab scope. Do not
+        // extend the lifetime of units measured under a different tab key.
+        if self.section_tab_key.get() != styles.section_tab_key() {
+            self.cell_context_changed.set(true);
+        }
         let units = std::sync::Arc::new(self.cell_units_uncached(cell, table, styles));
         if std::env::var_os("RHWP_DIAG_CELL_UNITS").is_some() {
             for (i, unit) in units.iter().enumerate() {
