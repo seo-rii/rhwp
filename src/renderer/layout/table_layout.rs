@@ -17224,6 +17224,11 @@ impl LayoutEngine {
         table: &crate::model::table::Table,
         styles: &ResolvedStyleSet,
     ) -> Vec<CellUnit> {
+        // Cursor probes can run outside the section's tab scope. Do not
+        // extend the lifetime of units measured under a different tab key.
+        if self.section_tab_key.get() != styles.section_tab_key() {
+            self.cell_context_changed.set(true);
+        }
         crate::diagnostics::perf_counters::record_cell_unit_paragraphs(cell.paragraphs.len());
         if let Some(flow) = self.stored_single_column_cell_flow(&cell.paragraphs) {
             return flow

@@ -268,7 +268,10 @@ impl NativeDocumentSession {
         self.revision == revision && self.font_generation == font_generation
     }
 
+    /// Relieve memory pressure without changing the document, its revision
+    /// or frame validity. Live snapshots keep their own references.
     pub fn clear_caches(&self) {
+        self.core.clear_render_caches();
         #[cfg(feature = "native-skia")]
         self.region_cache.borrow_mut().invalidate();
         #[cfg(feature = "native-skia")]
@@ -293,22 +296,25 @@ impl NativeDocumentSession {
         &mut self,
         affected_page: Option<u32>,
     ) -> Result<u64, NativeHostError> {
-        let previous_revision = self.revision;
-        self.revision = previous_revision
+        self.revision = self
+            .revision
             .checked_add(1)
             .ok_or_else(|| NativeHostError::LimitExceeded("document revision exhausted".into()))?;
-        if let Some(page) = affected_page {
-            #[cfg(feature = "native-skia")]
-            self.region_cache.borrow_mut().advance_past_page_edit(
-                previous_revision,
-                self.revision,
-                page,
-            );
-            #[cfg(not(feature = "native-skia"))]
-            let _ = page;
-        } else {
-            self.clear_caches();
+        #[cfg(feature = "native-skia")]
+        {
+            // Page generations cover both local edits and broader layout changes.
+            // Frame publication still checks the document revision.
+            self.region_cache
+                .get_mut()
+                .discard_changed_pages(&self.core);
+            if affected_page.is_none() {
+                if let Some(renderer) = self.renderer.get() {
+                    renderer.clear_caches();
+                }
+            }
         }
+        #[cfg(not(feature = "native-skia"))]
+        let _ = affected_page;
         Ok(self.revision)
     }
 

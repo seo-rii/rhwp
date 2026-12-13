@@ -28,6 +28,14 @@ pub use pdf_import_session::PdfImportSession;
 pub mod builders;
 mod canvas_metric_requests;
 mod canvas_metrics;
+mod page_cache;
+use page_cache::{OutputCache, PageCache};
+
+// 문서별 보유 입력 상한. 레이어 트리에는 Native 스냅샷 한 건까지 담을 수 있다.
+const PAGE_TREE_BUDGET: usize = 64 << 20;
+const LAYER_JSON_BUDGET: usize = 64 << 20;
+const LAYER_TREE_BUDGET: usize = crate::paint::input_cost::MAX_SNAPSHOT_PAYLOAD_BYTES;
+
 mod native_pua_fonts;
 pub use native_pua_fonts::NativePuaFontRequest;
 mod font_environment;
@@ -247,6 +255,35 @@ enum PrintSolidFillPrefix {
     FirstFillOn(u32),
 }
 
+/// 마지막 전체 무효화 이후 내용이 달라질 수 있는 쪽만 별도로 기록한다.
+/// 캐시에서 트리가 축출돼도 이전 쪽의 래스터가 유효할 수 있어 슬롯과 수명을 분리한다.
+#[derive(Default)]
+struct PageGenerations {
+    sequence: u64,
+    baseline: u64,
+    changed: HashMap<u32, u64>,
+}
+
+impl PageGenerations {
+    fn advance(&mut self) -> u64 {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .expect("page generation exhausted");
+        self.sequence
+    }
+
+    fn invalidate_all(&mut self) {
+        self.baseline = self.advance();
+        self.changed.clear();
+    }
+
+    fn invalidate_page(&mut self, page: u32) {
+        let generation = self.advance();
+        self.changed.insert(page, generation);
+    }
+}
+
 /// HWP 문서 핵심 도메인 모델
 ///
 /// 문서 데이터, 레이아웃 상태, 설정, 캐시를 포함한다.
@@ -335,8 +372,9 @@ pub struct DocumentCore {
     pub(crate) deferred_pagination_descriptor: Option<DeferredPaginationDescriptor>,
     /// [#2424] 공개 pagination과 분리된 shadow continuation job.
     pub(crate) pending_pagination_job: Option<PendingPaginationJob>,
+    page_generations: RefCell<PageGenerations>,
     /// 페이지별 렌더 트리 캐시 (지연 구축, 부분 무효화)
-    pub(crate) page_tree_cache: RefCell<Vec<Option<Arc<PageRenderTree>>>>,
+    pub(crate) page_tree_cache: RefCell<PageCache<Arc<PageRenderTree>>>,
     /// 화면에 조판부호나 그림 자리표시자가 있을 때만 편집 표시 없는 마지막 한 쪽을 보존한다.
     print_page_tree_cache: RefCell<Option<(u32, Arc<PageRenderTree>)>>,
     /// [#6452] 구역 첫 페이지에 임시 투영한 머리말/꼬리말 편집 tree의 단일-entry 캐시.
@@ -349,7 +387,7 @@ pub struct DocumentCore {
     /// [Task #2222] 페이지 레이어 트리 JSON 캐시 — (출력옵션 지문, 직렬화 결과).
     /// 이미지 base64 인라인으로 페이지당 1MB 급이라 재직렬화(실측 15ms/회)가
     /// 렌더 자체와 맞먹는다. 편집 무효화는 page_tree_cache 와 동일 지점에서.
-    pub(crate) layer_tree_json_cache: RefCell<Vec<Vec<(u16, String)>>>,
+    pub(crate) layer_tree_json_cache: RefCell<OutputCache<String>>,
     pub(crate) embedded_font_cache: queries::rendering::EmbeddedFontCache,
     /// 문서의 살아 있는 쪽들이 비트맵 글리프 자원을 재사용한다.
     pub(crate) image_resource_pool: crate::paint::resources::ImageResourcePool,
@@ -357,7 +395,7 @@ pub struct DocumentCore {
     /// page render tree와 같은 세대에서 무효화하며, 페이지당 최근 변형 4개로 제한한다.
     /// Native의 공유 조회는 node·text·image payload를 깊게 복제하지 않는다.
     /// 기존 소유값 조회는 호출자가 독립적으로 수정할 수 있는 clone을 반환한다.
-    pub(crate) page_layer_tree_cache: RefCell<Vec<Vec<(u16, Arc<PageLayerTree>)>>>,
+    pub(crate) page_layer_tree_cache: RefCell<OutputCache<Arc<PageLayerTree>>>,
     /// 페이지 시작 전까지 인쇄된 투명 PNG의 순번. 의미 트리와 함께 무효화한다.
     pub(crate) print_alpha_prefix: RefCell<Vec<u8>>,
     /// 인쇄 순서에서 처음 칠하는 쪽, 또는 아직 채우기가 없다고 확인한 쪽 범위.
@@ -484,6 +522,18 @@ impl DocumentCore {
             .map(|pr| pr.pages.len() as u32)
             .sum::<u32>()
             .max(1)
+    }
+
+    /// 같은 코어의 화면 쪽을 다시 그려야 하는지 판정하는 세대다.
+    /// 쪽 이동 등 영향 범위가 불확실하면 모든 쪽이 전진한다. 조회는 쪽을 만들지
+    /// 않으며 유효한 쪽 번호, 문서 세션과 글꼴 세대는 호출자가 별도로 확인한다.
+    pub fn page_generation(&self, page: u32) -> u64 {
+        let generations = self.page_generations.borrow();
+        generations
+            .changed
+            .get(&page)
+            .copied()
+            .unwrap_or(generations.baseline)
     }
 
     /// 문서 정보를 JSON 문자열로 반환한다.
@@ -732,11 +782,12 @@ impl DocumentCore {
             deferred_pagination_descriptor: None,
             pending_pagination_job: None,
             viewport_layout: None,
-            page_tree_cache: RefCell::new(Vec::new()),
+            page_generations: Default::default(),
+            page_tree_cache: RefCell::new(PageCache::new(PAGE_TREE_BUDGET)),
             print_page_tree_cache: RefCell::new(None),
             header_footer_preview_tree_cache: RefCell::new(None),
-            layer_tree_json_cache: RefCell::new(Vec::new()),
-            page_layer_tree_cache: RefCell::new(Vec::new()),
+            layer_tree_json_cache: RefCell::new(PageCache::new(LAYER_JSON_BUDGET)),
+            page_layer_tree_cache: RefCell::new(PageCache::new(LAYER_TREE_BUDGET)),
             embedded_font_cache: Default::default(),
             image_resource_pool: Default::default(),
             print_alpha_prefix: RefCell::new(Vec::new()),
