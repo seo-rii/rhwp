@@ -543,9 +543,11 @@ impl Viewer {
             .accept_label("저장")
             .cancel_label("취소")
             .build();
+        // An imported PDF or a recovered copy of one is saved as a new HWPX.
         let suffix = source
             .extension()
             .and_then(|ext| ext.to_str())
+            .filter(|ext| ext.eq_ignore_ascii_case("hwp") || ext.eq_ignore_ascii_case("hwpx"))
             .unwrap_or("hwpx");
         let stem = source
             .file_stem()
@@ -761,8 +763,12 @@ impl Viewer {
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
             let marker = if state.editor.dirty { " *" } else { "" };
+            let mode = state
+                .pdf
+                .map(|layout| format!(" [{}]", layout.label()))
+                .unwrap_or_default();
             self.window
-                .set_title(Some(&format!("{name}{marker} — RHWP")));
+                .set_title(Some(&format!("{name}{mode}{marker} — RHWP")));
         } else {
             self.window.set_title(Some("RHWP"));
         }

@@ -24,6 +24,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.Picture.cs" Link="NativeWorkerDispatcher.Picture.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableObject.cs" Link="NativeWorkerDispatcher.TableObject.cs" />
     <Compile Include="../WinUI/LivePdfContract.cs" Link="LivePdfContract.cs" />
+    <Compile Include="../WinUI/PdfOpenContract.cs" Link="PdfOpenContract.cs" />
     <Compile Include="../WinUI/DocumentFileStore.cs" Link="DocumentFileStore.cs" />
     <Compile Include="../WinUI/DocumentRecoveryStore.cs" Link="DocumentRecoveryStore.cs" />
     <Compile Include="../WinUI/DocumentAutomationSnapshot.cs" Link="DocumentAutomationSnapshot.cs" />

@@ -62,6 +62,9 @@
                     <MenuFlyoutItem Text="열기" Icon="OpenFile" Click="OnOpenClicked"
                                     IsEnabled="{x:Bind OpenButton.IsEnabled, Mode=OneWay}"
                                     KeyboardAcceleratorTextOverride="Ctrl+O" />
+                    <MenuFlyoutItem Text="PDF 편집용으로 열기…" Icon="Edit" Click="OnOpenPdfEditableClicked"
+                                    IsEnabled="{x:Bind OpenPdfEditableButton.IsEnabled, Mode=OneWay}"
+                                    AutomationProperties.AutomationId="OpenPdfEditableMenu" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="저장" Icon="Save" Click="OnSaveClicked"
                                     IsEnabled="{x:Bind SaveButton.IsEnabled, Mode=OneWay}"
@@ -72,6 +75,9 @@
                     <MenuFlyoutItem Text="{x:Bind ExportPdfButton.Label, Mode=OneWay}" Icon="View"
                                     IsEnabled="{x:Bind ExportPdfButton.IsEnabled, Mode=OneWay}"
                                     Click="OnExportPdfClicked" />
+                    <MenuFlyoutItem Text="문서 전체 PDF…" Icon="Document" Click="OnExportDocumentPdfClicked"
+                                    IsEnabled="{x:Bind ExportDocumentPdfButton.IsEnabled, Mode=OneWay}"
+                                    AutomationProperties.AutomationId="ExportDocumentPdfMenu" />
                     <MenuFlyoutItem x:Name="PrintMenuItem" Text="인쇄…" Icon="Print" IsEnabled="False"
                                     Click="OnPrintClicked" KeyboardAcceleratorTextOverride="Ctrl+P"
                                     AutomationProperties.AutomationId="PrintDocumentMenu" />
@@ -356,8 +362,14 @@
                             <KeyboardAccelerator Key="S" Modifiers="Control,Shift" />
                         </AppBarButton.KeyboardAccelerators>
                     </AppBarButton>
+                    <AppBarButton x:Name="OpenPdfEditableButton" Label="PDF 편집용으로 열기…" Icon="Edit"
+                                  Click="OnOpenPdfEditableClicked" IsEnabled="False"
+                                  AutomationProperties.AutomationId="OpenPdfEditable" />
                     <AppBarButton x:Name="ExportPdfButton" Label="현재 쪽 PDF 미리보기" Icon="View"
                                   Click="OnExportPdfClicked" IsEnabled="False" />
+                    <AppBarButton x:Name="ExportDocumentPdfButton" Label="문서 전체 PDF…" Icon="Document"
+                                  Click="OnExportDocumentPdfClicked" IsEnabled="False"
+                                  AutomationProperties.AutomationId="ExportDocumentPdf" />
                     <AppBarSeparator />
                     <AppBarButton x:Name="CloseButton" Label="문서 닫기" Icon="Cancel"
                                   Click="OnCloseClicked" IsEnabled="False" />

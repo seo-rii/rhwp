@@ -129,6 +129,82 @@ public sealed partial class MainWindow
         }
     }
 
+    private async void OnExportDocumentPdfClicked(object sender, RoutedEventArgs args)
+    {
+        await SettleDirectInputAsync();
+        if (pdfCancellation is not null || !DocumentActionsAvailable || page is not PageInfo current ||
+            pdfLimits is not LivePdfLimits limits)
+            return;
+        if (current.PageCount > limits.MaxPages)
+        {
+            StatusText.Text = PdfOpenContract.PageLimitMessage(current.PageCount, limits.MaxPages);
+            return;
+        }
+
+        using var operation = new CancellationTokenSource();
+        pdfCancellation = operation;
+        editorBusy = true;
+        RefreshButtons();
+        try
+        {
+            CancellationToken token = operation.Token;
+            // The output is always a new file. A PDF that was opened keeps its bytes and its name.
+            var picker = new FileSavePicker(AppWindow.Id)
+            {
+                SuggestedFileName = Path.GetFileNameWithoutExtension(fileName) + (IsPdfSource ? " 수정본" : ""),
+                DefaultFileExtension = ".pdf",
+                ShowOverwritePrompt = false,
+            };
+            picker.FileTypeChoices.Add("PDF 문서", new List<string> { ".pdf" });
+            var destination = await picker.PickSaveFileAsync();
+            if (destination is null)
+            {
+                StatusText.Text = "PDF 저장을 취소했습니다.";
+                return;
+            }
+
+            token.ThrowIfCancellationRequested();
+            if (!string.Equals(Path.GetExtension(destination.Path), ".pdf", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("파일 이름에 .pdf 확장자를 지정하세요.");
+            if (File.Exists(destination.Path))
+                throw new DocumentFileConflictException(destination.Path);
+
+            // Read the page after the picker closes so the export names the
+            // revision on screen, unsaved edits included.
+            if (page is not PageInfo latest || latest.Target.DocumentId != current.Target.DocumentId)
+                throw new InvalidOperationException("저장할 문서가 바뀌었습니다.");
+            StatusText.Text = "문서 전체 PDF를 만드는 중…";
+            byte[] pdf = await worker.ExportDocumentPdfAsync(latest, limits.MaxOutputBytes, token);
+            token.ThrowIfCancellationRequested();
+            StatusText.Text = "PDF 저장 중…";
+            DocumentFileReceipt saved = await DocumentFileStore.PublishAsync(destination.Path, pdf,
+                expectedDestination: null, cancellationToken: token);
+            StatusText.Text = $"문서 전체({latest.PageCount}쪽)를 PDF로 저장했습니다. " + Path.GetFileName(saved.Path);
+        }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested)
+        {
+            StatusText.Text = "PDF 작업을 취소했습니다.";
+        }
+        catch (DocumentFileConflictException)
+        {
+            StatusText.Text = "선택한 경로에 파일이 있습니다. 새 이름으로 저장하세요.";
+        }
+        catch (LivePdfLimitException error)
+        {
+            StatusText.Text = error.Message;
+        }
+        catch (Exception error)
+        {
+            StatusText.Text = "PDF 작업을 완료할 수 없습니다. " + error.Message;
+        }
+        finally
+        {
+            pdfCancellation = null;
+            editorBusy = false;
+            RefreshButtons();
+        }
+    }
+
     private static async Task<ImageSource> RenderPdfPreviewAsync(IBuffer bytes, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

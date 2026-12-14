@@ -180,6 +180,7 @@ impl Worker {
             })
             .filter(|name: &String| !name.is_empty())
             .or_else(|| previous.map(|file| file.name.clone()))
+            .or_else(|| self.import_name.clone())
             .unwrap_or_else(|| "제목 없는 문서".into());
         let (format, bytes) =
             if let Some(bytes) = self.recovery_bytes(&info, RecoveryFormat::Hwpx, stop)? {
@@ -324,6 +325,7 @@ impl Worker {
         );
         self.active = Some(info.document);
         self.source = None;
+        self.import_name = None;
         self.preferred_x = None;
         self.editor_receipt(0, false, stop)
     }

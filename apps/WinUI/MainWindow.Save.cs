@@ -16,7 +16,32 @@ public sealed partial class MainWindow
         saveLocation = activePage is not null && location is not null
             ? (activePage.Target.DocumentId, location)
             : null;
+        pdfSource = null;
     }
+
+    // An opened PDF is only read. It stays the document's source until the
+    // first save chooses a new HWPX or HWP path.
+    private (ulong DocumentId, PdfOpenLayout? Layout)? pdfSource;
+
+    private bool IsPdfSource => pdfSource is { } source && SaveTarget?.DocumentId == source.DocumentId;
+    private PdfOpenLayout? PdfSource => IsPdfSource ? pdfSource!.Value.Layout : null;
+
+    private void AdoptPdfSource(PageInfo? activePage, OpenedDocument? opened)
+    {
+        pdfSource = activePage is not null && opened is not null &&
+            (opened.PdfLayout is not null || IsPdfPath(opened.Location))
+            ? (activePage.Target.DocumentId, opened.PdfLayout)
+            : null;
+    }
+
+    // A library without the layout option still opens a PDF by detection. Its
+    // location has no save format, so the extension is the remaining sign.
+    private static bool IsPdfPath(DocumentFileLocation location) => location.Format is null &&
+        string.Equals(Path.GetExtension(location.Path), ".pdf", StringComparison.OrdinalIgnoreCase);
+
+    private string? PdfOpenStatus() => !IsPdfSource ? null : PdfSource == PdfOpenLayout.Editable
+        ? "PDF를 편집용으로 열었습니다. 원본은 바뀌지 않습니다. HWPX로 저장하거나 새 PDF로 내보내세요."
+        : "PDF를 원래 쪽 배치로 열었습니다. 본문을 고치려면 파일 메뉴의 ‘PDF 편집용으로 열기…’를 선택하세요.";
 
     private async void OnSaveClicked(object sender, RoutedEventArgs args) => await SaveDocumentAsync(saveAs: false);
     private async void OnSaveCopyClicked(object sender, RoutedEventArgs args) => await SaveDocumentAsync(saveAs: true);
@@ -60,6 +85,7 @@ public sealed partial class MainWindow
             // Both the file and the native save checkpoint have committed.
             // A later recovery-cleanup error must not change the saved state.
             saveLocation = (target.DocumentId, new DocumentFileLocation(saved.File.Path, saved.File.Fingerprint, format));
+            pdfSource = null;
             fileName = Path.GetFileName(saved.File.Path);
             if (editorInfo is { } previous && previous.DocumentId == target.DocumentId)
             {
@@ -115,9 +141,10 @@ public sealed partial class MainWindow
     {
         var picker = new FileSavePicker(AppWindow.Id)
         {
+            // The HWPX made from a PDF is a new document beside it, not a copy of an HWP file.
             SuggestedFileName = fileName is null || (saveLocation is null && fileName == UntitledDocumentName)
                 ? UntitledDocumentName
-                : Path.GetFileNameWithoutExtension(fileName) + " - 사본",
+                : Path.GetFileNameWithoutExtension(fileName) + (IsPdfSource ? "" : " - 사본"),
             DefaultFileExtension = currentFormat == DocumentFormat.Hwp ? ".hwp" : ".hwpx",
             ShowOverwritePrompt = false,
         };

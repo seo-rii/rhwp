@@ -331,9 +331,10 @@ impl Worker {
             let max_pages = caps["maxLivePdfPages"]
                 .as_u64()
                 .context("PDF 쪽수 한도를 읽을 수 없습니다.")?;
+            // Never write a partial document: stop before rendering anything.
             ensure!(
                 page_count > 0 && u64::from(page_count) <= max_pages,
-                "PDF는 한 번에 최대 {max_pages}쪽까지 내보낼 수 있습니다."
+                "PDF는 한 번에 최대 {max_pages}쪽까지 내보낼 수 있습니다. {page_count}쪽 문서는 저장하지 않았습니다."
             );
             let max_bytes = pdf_byte_limit(&caps["maxLivePdfBytes"], MAX_PDF_BYTES)?;
             (

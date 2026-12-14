@@ -278,7 +278,7 @@ public sealed partial class MainWindow
                 CompleteFirstPaint(current.Target.DocumentId);
                 PrepareDirectEditLine();
                 if (pdfCancellation is null && StatusText.Text == RenderingStatus)
-                    StatusText.Text = documentError ?? string.Empty;
+                    StatusText.Text = documentError ?? PdfOpenStatus() ?? string.Empty;
             }
         }
         catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
