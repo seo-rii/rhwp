@@ -393,6 +393,13 @@ impl Viewer {
                 index,
                 text,
             });
+        } else if cache.result.matches.is_empty() {
+            self.show_status("바꿀 내용을 찾지 못했습니다.");
+        } else {
+            // Positioned PDF text, object captions and protected cells are found but not edited.
+            self.show_status(
+                "찾은 내용이 편집할 수 없는 영역에 있어 바꿀 수 없습니다. PDF는 ‘PDF 편집용으로 열기…’에서 본문으로 인식된 문단만 고칠 수 있습니다.",
+            );
         }
     }
 
@@ -449,7 +456,16 @@ impl Viewer {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("문서");
-        chooser.set_current_name(&format!("{stem}.pdf"));
+        // The export is always a new file; an imported PDF keeps its own name.
+        let imported = self.state.borrow().pdf.is_some();
+        chooser.set_current_name(&if imported {
+            format!("{stem} 수정본.pdf")
+        } else {
+            format!("{stem}.pdf")
+        });
+        if let Some(parent) = source.parent().filter(|path| !path.as_os_str().is_empty()) {
+            let _ = chooser.set_current_folder(Some(&gio::File::for_path(parent)));
+        }
         let weak = Rc::downgrade(self);
         chooser.connect_response(move |dialog, response| {
             let Some(viewer) = weak.upgrade() else { return };
@@ -527,7 +543,15 @@ impl Viewer {
                     message.push_str(&format!(" · 읽기 전용 {read_only}개"));
                 }
                 if result.omitted_content {
-                    message.push_str(" · 검색에서 생략된 내용 있음");
+                    // A PDF opened with its page layout keeps the body in
+                    // positioned text boxes, which the search does not reach.
+                    let fidelity =
+                        self.state.borrow().pdf == Some(crate::native::PdfLayout::Fidelity);
+                    message.push_str(if fidelity {
+                        " · 원래 배치로 연 PDF의 본문은 ‘PDF 편집용으로 열기…’에서 찾을 수 있음"
+                    } else {
+                        " · 검색에서 생략된 내용 있음"
+                    });
                 }
                 self.find_panel.count.set_text(&message);
                 self.find_panel

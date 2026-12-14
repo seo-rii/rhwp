@@ -59,7 +59,8 @@ impl RecentDocuments {
 impl Viewer {
     pub(super) fn remember_current_document(&self) {
         let state = self.state.borrow();
-        if !state.needs_save_as
+        // An imported PDF is reopened from its own path until it is saved elsewhere.
+        if (!state.needs_save_as || state.pdf.is_some())
             && self.recent_enabled()
             && let Some(path) = &state.source
             && let Err(error) = self.recent.update(&gio::File::for_path(path), true)
@@ -102,7 +103,7 @@ impl Viewer {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(viewer) = weak.upgrade() {
-                    viewer.file_action(Work::Open(path.clone()));
+                    viewer.file_action(Work::Open(path.clone(), false));
                 }
             });
             self.home_recent.append(&button);
@@ -159,7 +160,7 @@ impl Viewer {
             match action {
                 gtk::ResponseType::Accept => {
                     if let Some(path) = file.path() {
-                        ui.file_action(Work::Open(path));
+                        ui.file_action(Work::Open(path, false));
                     }
                 }
                 gtk::ResponseType::Reject => match ui.recent.update(file, false) {

@@ -37,6 +37,12 @@ pub struct SourceFile {
     stamp: FileStamp,
 }
 
+/// A PDF is recognized by its signature. The file name is not evidence: a PDF
+/// renamed to `.hwp` must not become the target of a plain save.
+pub fn is_pdf(data: &[u8]) -> bool {
+    data.starts_with(b"%PDF-")
+}
+
 fn read_file(path: &Path) -> Result<(Vec<u8>, FileStamp)> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -175,6 +181,30 @@ mod tests {
         SourceFile::publish(None, &copy, b"edited")?;
         assert!(SourceFile::publish(None, &copy, b"other").is_err());
         assert_eq!(fs::read(&copy)?, b"edited");
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_is_known_by_signature_and_its_bytes_survive_every_save_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let original = b"%PDF-1.7\nsource bytes\n%%EOF\n";
+        // The extension lies; only the signature decides.
+        let renamed = dir.path().join("report.hwp");
+        fs::write(&renamed, original)?;
+        let (data, source) = SourceFile::open(&renamed)?;
+        assert!(is_pdf(&data));
+        assert!(!is_pdf(b"\xd0\xcf\x11\xe0") && !is_pdf(b"PK\x03\x04") && !is_pdf(b""));
+        // An imported PDF has no save source, so its own path is an existing
+        // file that a new save never replaces.
+        assert!(SourceFile::publish(None, &source.path, b"hwp bytes").is_err());
+        assert_eq!(fs::read(&renamed)?, original);
+        let exported = dir.path().join("report.pdf");
+        fs::write(&exported, original)?;
+        assert!(SourceFile::publish(None, &exported, b"new pdf").is_err());
+        assert_eq!(fs::read(&exported)?, original);
+        let saved = SourceFile::publish(None, &dir.path().join("report.hwpx"), b"hwpx bytes")?;
+        assert_eq!(fs::read(&saved.path)?, b"hwpx bytes");
+        assert_eq!(fs::read(&renamed)?, original);
         Ok(())
     }
 }

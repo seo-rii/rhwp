@@ -19,7 +19,7 @@ use canvas::PageCanvas;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use native::{
-    Edit, EditReceipt, EditorView, Frame, ObjectCapabilities, Page, RecoveryFile, Worker,
+    Edit, EditReceipt, EditorView, Frame, ObjectCapabilities, Page, PdfLayout, RecoveryFile, Worker,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -38,7 +38,8 @@ const DEFAULT_ZOOM: usize = 3;
 
 #[derive(Clone)]
 enum Work {
-    Open(PathBuf),
+    /// The flag asks for a PDF's body as editable paragraphs.
+    Open(PathBuf, bool),
     New,
     OpenRecovery(RecoveryFile),
     CaptureRecovery {
@@ -68,6 +69,7 @@ enum Work {
 
 enum Reply {
     Page(Page),
+    Opened(native::Opened),
     Frame(Frame),
     Scene(native::graphics::Scene),
     GraphicsFailed(String),
@@ -145,12 +147,13 @@ fn execute(
             *candidate = Some(opened);
             Ok(Reply::Page(page))
         }
-        Work::Open(path) => {
+        Work::Open(path, pdf_editable) => {
             drop(candidate.take());
+            // A failed open drops the candidate; the current document stays open.
             let mut opened = worker.sibling()?;
-            let page = opened.open(&path, stop)?;
+            let document = opened.open_file(&path, pdf_editable, stop)?;
             *candidate = Some(opened);
-            Ok(Reply::Page(page))
+            Ok(Reply::Opened(document))
         }
         Work::OpenRecovery(file) => {
             drop(candidate.take());
@@ -212,6 +215,8 @@ struct State {
     needs_typing_band: bool,
     zoom: usize,
     source: Option<PathBuf>,
+    /// Set while the document is an unsaved PDF import; `source` is that PDF.
+    pdf: Option<PdfLayout>,
     editor: EditorView,
     cell_preview: Option<(Page, native::Overlay)>,
     edits: VecDeque<(u32, Edit)>,
@@ -236,6 +241,7 @@ impl Default for State {
             needs_typing_band: false,
             zoom: DEFAULT_ZOOM,
             source: None,
+            pdf: None,
             editor: EditorView::default(),
             cell_preview: None,
             edits: VecDeque::new(),
@@ -261,7 +267,7 @@ impl State {
             || matches!(
                 self.pending,
                 Some(
-                    Work::Open(_)
+                    Work::Open(..)
                         | Work::New
                         | Work::OpenRecovery(_)
                         | Work::Close
@@ -350,13 +356,14 @@ impl Viewer {
         window.set_titlebar(Some(&bar));
         let open = gtk::Button::builder()
             .label("열기…")
-            .tooltip_text("한글 파일 열기 (Ctrl+O)")
+            .tooltip_text("문서 열기 (Ctrl+O)")
             .action_name("win.open")
             .build();
         bar.pack_start(&open);
         let menu = gio::Menu::new();
         menu.append(Some("새 문서"), Some("win.new"));
         menu.append(Some("열기…"), Some("win.open"));
+        menu.append(Some("PDF 편집용으로 열기…"), Some("win.open-pdf-editable"));
         menu.append(Some("최근 문서…"), Some("win.recent-documents"));
         menu.append(Some("문서 닫기"), Some("win.close-document"));
         menu.append(Some("종료"), Some("win.quit"));
@@ -412,7 +419,9 @@ impl Viewer {
         let logo = gtk::Image::from_icon_name(APP_ID);
         logo.set_pixel_size(64);
         empty.append(&logo);
-        empty.append(&gtk::Label::new(Some("HWP 또는 HWPX 파일을 열어 주세요.")));
+        empty.append(&gtk::Label::new(Some(
+            "HWP, HWPX 또는 PDF 파일을 열어 주세요.",
+        )));
         empty.append(
             &gtk::Button::builder()
                 .label("문서 열기…")
@@ -537,7 +546,8 @@ impl Viewer {
                 ],
             );
         });
-        viewer.action(app, "open", &["<Primary>o"], Self::choose_file);
+        viewer.action(app, "open", &["<Primary>o"], |ui| ui.choose_file(false));
+        viewer.action(app, "open-pdf-editable", &[], |ui| ui.choose_file(true));
         viewer.action(app, "recent-documents", &[], Self::choose_recent);
         viewer.action(app, "new", &["<Primary>n"], |ui| ui.file_action(Work::New));
         viewer.action(app, "close-document", &["<Primary>w"], |ui| {
@@ -622,13 +632,18 @@ impl Viewer {
         app.set_accels_for_action(&format!("win.{name}"), keys);
     }
 
-    fn choose_file(self: &Rc<Self>) {
+    /// `pdf_editable` chooses a PDF whose body is imported as editable paragraphs.
+    fn choose_file(self: &Rc<Self>, pdf_editable: bool) {
         if let Some(chooser) = self.chooser.borrow().as_ref() {
             chooser.show();
             return;
         }
         let chooser = gtk::FileChooserNative::builder()
-            .title("한글 파일 열기")
+            .title(if pdf_editable {
+                "PDF 편집용으로 열기"
+            } else {
+                "문서 열기"
+            })
             .transient_for(&self.window)
             .modal(true)
             .action(gtk::FileChooserAction::Open)
@@ -636,8 +651,14 @@ impl Viewer {
             .cancel_label("취소")
             .build();
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("한글 문서 (HWP, HWPX)"));
-        for pattern in ["*.hwp", "*.hwpx", "*.HWP", "*.HWPX"] {
+        let patterns: &[&str] = if pdf_editable {
+            filter.set_name(Some("PDF 문서"));
+            &["*.pdf", "*.PDF"]
+        } else {
+            filter.set_name(Some("문서 (HWP, HWPX, PDF)"));
+            &["*.hwp", "*.hwpx", "*.pdf", "*.HWP", "*.HWPX", "*.PDF"]
+        };
+        for pattern in patterns {
             filter.add_pattern(pattern);
         }
         chooser.add_filter(&filter);
@@ -647,7 +668,7 @@ impl Viewer {
             viewer.chooser.take();
             if response == gtk::ResponseType::Accept {
                 if let Some(path) = dialog.file().and_then(|file| file.path()) {
-                    viewer.file_action(Work::Open(path));
+                    viewer.file_action(Work::Open(path, pdf_editable));
                 } else {
                     viewer.show_status("로컬 문서 경로를 확인할 수 없습니다.");
                 }
@@ -672,7 +693,7 @@ impl Viewer {
     fn begin_file_action(self: &Rc<Self>, work: Work) {
         self.show_status(match work {
             Work::New => "새 문서를 만드는 중…",
-            Work::Open(_) | Work::OpenRecovery(_) => "문서를 여는 중…",
+            Work::Open(..) | Work::OpenRecovery(_) => "문서를 여는 중…",
             Work::Save { .. } => "문서를 저장하는 중…",
             _ => "",
         });
@@ -1056,7 +1077,7 @@ impl Viewer {
         if self.state.borrow().file_action.is_some()
             && matches!(
                 work,
-                Work::Open(_)
+                Work::Open(..)
                     | Work::OpenRecovery(_)
                     | Work::New
                     | Work::Page(_)
@@ -1070,12 +1091,25 @@ impl Viewer {
         match work {
             Work::New => match reply {
                 Ok(Reply::Page(page)) => {
-                    self.adopt_opened_page(page, PathBuf::from("새 문서.hwpx"), true)
+                    self.adopt_opened_page(page, PathBuf::from("새 문서.hwpx"), true, None)
                 }
                 result => self.show_status(&failure("새 문서를 만들 수 없습니다.", result)),
             },
-            Work::Open(path) => match reply {
-                Ok(Reply::Page(page)) => self.adopt_opened_page(page, path, false),
+            Work::Open(path, _) => match reply {
+                Ok(Reply::Opened(opened)) => {
+                    // The PDF is only read: its first save chooses a new HWPX or HWP path.
+                    self.adopt_opened_page(opened.page, path, opened.pdf.is_some(), opened.pdf);
+                    self.show_status(match opened.pdf {
+                        Some(PdfLayout::Fidelity) => {
+                            "PDF를 원래 쪽 배치로 열었습니다. 본문을 고치려면 파일 메뉴의 ‘PDF 편집용으로 열기…’를 선택하세요."
+                        }
+                        Some(PdfLayout::Editable) => {
+                            "PDF를 편집용으로 열었습니다. 원본은 바뀌지 않습니다. HWPX로 저장하거나 새 PDF로 내보내세요."
+                        }
+                        None => "",
+                    });
+                }
+                // The earlier document, if any, is still open and unchanged.
                 result => self.show_status(&failure("문서를 열 수 없습니다.", result)),
             },
             Work::OpenRecovery(file) => match reply {
@@ -1086,6 +1120,7 @@ impl Viewer {
                     state.keep_opened = true;
                     state.zoom = self.preferences.get().zoom();
                     state.source = Some(PathBuf::from(file.display_name()));
+                    state.pdf = None;
                     state.needs_save_as = true;
                     state.recovery_file = Some(file);
                     state.recovery_page = Some(receipt.page);
@@ -1122,6 +1157,7 @@ impl Viewer {
                     state.requested_page = 0;
                     state.zoom = self.preferences.get().zoom();
                     state.source = None;
+                    state.pdf = None;
                     state.needs_save_as = false;
                     state.editor = EditorView::default();
                     drop(state);
@@ -1214,6 +1250,7 @@ impl Viewer {
                     if saved && let Some(path) = path {
                         let mut state = self.state.borrow_mut();
                         state.source = Some(path);
+                        state.pdf = None;
                         state.needs_save_as = false;
                     }
                     self.apply_edit_receipt(receipt);
@@ -1308,7 +1345,13 @@ impl Viewer {
         self.gpu_failed.set(true);
     }
 
-    fn adopt_opened_page(&self, page: Page, path: PathBuf, needs_save_as: bool) {
+    fn adopt_opened_page(
+        &self,
+        page: Page,
+        path: PathBuf,
+        needs_save_as: bool,
+        pdf: Option<PdfLayout>,
+    ) {
         self.clear_recovery();
         self.canvas.clear();
         let mut state = self.state.borrow_mut();
@@ -1317,6 +1360,7 @@ impl Viewer {
         state.keep_opened = true;
         state.zoom = self.preferences.get().zoom();
         state.source = Some(path);
+        state.pdf = pdf;
         state.needs_save_as = needs_save_as;
         state.editor = EditorView::default();
         drop(state);
@@ -1397,7 +1441,7 @@ fn main() -> glib::ExitCode {
         viewer.startup_recovery_checked.set(true);
         viewer.window.present();
         if let Some(path) = files.first().and_then(|file| file.path()) {
-            viewer.file_action(Work::Open(path));
+            viewer.file_action(Work::Open(path, false));
         } else {
             viewer.show_status("로컬 문서 경로를 확인할 수 없습니다.");
         }
