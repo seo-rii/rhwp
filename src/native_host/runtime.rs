@@ -50,7 +50,8 @@ use super::table_cell_selection::{
 use super::table_object::NativeTableObject;
 use super::NativePageSize;
 use super::{
-    NativeDocumentSession, NativeFrame, NativeHostError, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS,
+    NativeDocumentSession, NativeFrame, NativeHostError, NativePdfImportLayout, MAX_DOCUMENT_BYTES,
+    MAX_FRAME_PIXELS,
 };
 use crate::document_core::native_interaction::{
     NativeCaretRect, NativeHitTest, NativeSelectionRect, NativeTextPosition, NativeTextSelection,
@@ -160,6 +161,8 @@ pub enum NativeRuntimeCommand {
         replace: Option<NativeRuntimeTarget>,
         bytes: Vec<u8>,
         password: Option<Vec<u8>>,
+        /// Requires PDF bytes. None keeps the format auto-detection.
+        pdf_layout: Option<NativePdfImportLayout>,
     },
     OpenRecovery {
         replace: Option<NativeRuntimeTarget>,
