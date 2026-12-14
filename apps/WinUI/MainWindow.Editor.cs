@@ -116,6 +116,7 @@ public sealed partial class MainWindow
 
     private void UpdateTitle()
     {
-        Title = fileName is null ? "RHWP" : fileName + (editorInfo?.IsDirty == true ? " * — RHWP" : " — RHWP");
+        string mode = PdfSource is PdfOpenLayout layout ? $" [{PdfOpenContract.Label(layout)}]" : "";
+        Title = fileName is null ? "RHWP" : fileName + mode + (editorInfo?.IsDirty == true ? " * — RHWP" : " — RHWP");
     }
 }

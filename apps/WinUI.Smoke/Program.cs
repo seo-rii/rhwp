@@ -25,6 +25,12 @@ if (args is ["--pdf-contract-only"])
     return;
 }
 
+if (args is ["--pdf-open", var pdfDocument, var hwpxDocument])
+{
+    await PdfOpenSmoke.RunAsync(pdfDocument, hwpxDocument);
+    return;
+}
+
 if (args is ["--table-object-contract-only"])
 {
     await TableObjectSmoke.RunAsync();

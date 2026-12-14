@@ -43,8 +43,8 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation);
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
-        bool discardChanges = false) =>
-        Dispatch(token => OpenFile(path, discardChanges, token), cancellation);
+        bool discardChanges = false, bool pdfEditable = false) =>
+        Dispatch(token => OpenFile(path, discardChanges, token, pdfEditable), cancellation);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
@@ -155,18 +155,43 @@ internal sealed partial class NativeWorkerDispatcher
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 
-    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation)
+    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation,
+        bool pdfEditable = false)
     {
         CheckDirty(discardChanges);
         ulong handle = EnsureWorker();
         string fullPath = Path.GetFullPath(path);
         byte[] contents = ReadFile(fullPath);
         DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
+        bool pdf = PdfOpenContract.IsPdf(contents);
+        if (pdfEditable && !pdf)
+            throw new InvalidOperationException(PdfOpenContract.NotPdfMessage);
+
+        PdfOpenLayout? layout = null;
+        if (pdf)
+        {
+            using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+            layout = PdfOpenContract.Select(report.RootElement, pdfEditable);
+        }
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
-        using var submitted = Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
+        // Native replaces the current document only after the import succeeds,
+        // so a rejected PDF leaves the open document and its target in place.
+        using var submitted = layout is PdfOpenLayout chosen
+            ? Send(new
+            {
+                op = "workerOpen", worker = handle, replace = target, pdfLayout = PdfOpenContract.WireName(chosen),
+            }, contents)
+            : Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
         JsonElement opened = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
-        return new OpenedDocument(InitialPage(handle, GetCompleted(opened), cancellation), location);
+        try
+        {
+            return new OpenedDocument(InitialPage(handle, GetCompleted(opened), cancellation), location, layout);
+        }
+        catch (NativeRequestException error) when (pdf)
+        {
+            throw new InvalidOperationException(PdfOpenContract.Explain(error.Message), error);
+        }
     }
 
     private PageInfo InitialPage(ulong handle, JsonElement reply, CancellationToken cancellation)

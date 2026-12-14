@@ -1,6 +1,6 @@
 # RHWP WinUI 3 편집기
 
-Windows x64에서 **파일 열기** 또는 Ctrl+O로 HWP/HWPX 파일을 선택합니다. 첫 쪽부터 이전·다음
+Windows x64에서 **파일 열기** 또는 Ctrl+O로 HWP/HWPX/PDF 파일을 선택합니다. 첫 쪽부터 이전·다음
 쪽 버튼으로 이동하고 50%에서 400%까지 확대하거나 축소할 수 있습니다. 창보다 큰 쪽은
 스크롤해서 봅니다. **문서 닫기**는 앱을 종료하지 않고 현재 문서를 닫습니다.
 [WinUI 3 로드맵](https://github.com/edwardkim/rhwp/issues/8701)
@@ -115,6 +115,29 @@ WinUI의 기본 접근성 기능을 사용합니다. 각 쪽은 본문·표 텍�
 첫 저장에서 새 경로를 선택합니다. 정상 저장이나 편집 폐기를 확인하면 해당 복구 사본을 정리합니다.
 입력기에서 조합을 확정하면 그 변경을 복구 사본에 기록할 수 있습니다.
 
+## PDF 열기와 편집
+
+Ctrl+O, 파일을 창에 놓기, 명령줄·파일 활성화에서 PDF도 HWP·HWPX처럼 엽니다. 내용의 `%PDF-`
+서명으로 PDF를 판별하고 `workerOpen`에 `pdfLayout: "fidelity"`를 보내 원래 쪽 배치로 엽니다.
+`pdfImportLayouts`를 제공하지 않는 Native 라이브러리에서는 옵션 없이 형식 자동 판별로 엽니다.
+
+**파일 → PDF 편집용으로 열기…**는 `pdfLayout: "editable"`을 보내 인식한 본문을 문단으로
+가져옵니다. 문서 위 입력, 찾기·바꾸기, 실행 취소·다시 실행을 그대로 사용합니다. 창 제목에
+**PDF 원래 배치** 또는 **PDF 편집용**이 표시됩니다. 글꼴·줄바꿈·쪽 경계는 원본과 달라질 수
+있고, 본문으로 인식되지 않은 글자와 보호된 영역은 찾기 결과에 읽기 전용으로 표시되어
+**바꾸기**가 꺼집니다. 스캔한 쪽은 이미지로 남습니다. 원본 PDF 객체의 직접 수정,
+전자서명·암호의 승계, OCR은 지원하지 않습니다. 지원하지 않는 PDF는 이유를 알리고 열려 있던
+문서를 유지합니다.
+
+연 PDF는 읽기만 합니다. PDF에는 저장 형식이 없으므로 첫 Ctrl+S는 새 HWPX·HWP 경로를 묻고,
+확장자만 `.hwp`·`.hwpx`로 바꾼 PDF도 같은 방식으로 보호합니다. 이미 있는 경로에는 저장하지
+않습니다.
+
+**파일 → 문서 전체 PDF…**는 저장하지 않은 편집을 포함한 현재 revision 전체를 새 PDF 파일로
+만듭니다. 미저장 표시와 실행 취소 기록은 그대로이고, 기존 파일은 덮어쓰지 않습니다. Native
+한도(`maxLivePdfPages` 32쪽, `maxLivePdfBytes` 32 MiB)를 넘으면 일부만 저장하지 않고 한도를
+알린 뒤 중단합니다.
+
 ## 현재 쪽 PDF 미리보기와 저장
 
 PDF 출력을 지원하는 Native 라이브러리에서는 **현재 쪽 PDF 미리보기**로 미저장 편집을
@@ -145,6 +168,14 @@ PDF 기능을 제공하지 않는 라이브러리의 capability 및 검증기만
 
 ```sh
 LD_LIBRARY_PATH=/path/to/library-dir dotnet run --project apps/WinUI.Smoke -- --pdf-contract-only
+```
+
+PDF 열기 방식, 거절된 열기 뒤의 문서 유지, 교정·실행 취소·다시 실행, 새 HWPX와 새 PDF 저장,
+연 PDF 바이트의 보존은 여러 쪽 PDF와 HWPX 경로로 검사합니다.
+
+```sh
+LD_LIBRARY_PATH=/path/to/skia-library-dir dotnet run --project apps/WinUI.Smoke -- \
+  --pdf-open pdf/hwp_table_test-hwp-2020.pdf samples/issue5599_oracle/3191107_leave_request_form.hwpx
 ```
 
 `livePdfExport`를 제공하는 같은 리비전의 Native Skia 라이브러리를 사용한다면 두 문서 경로

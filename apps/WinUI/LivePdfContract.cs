@@ -3,7 +3,10 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record LivePdfLimits(int MaxOutputBytes);
+internal sealed record LivePdfLimits(int MaxOutputBytes, int MaxPages = 1);
+
+// Raised before any file is written, so the caller can state the limit as the outcome.
+internal sealed class LivePdfLimitException(string message, Exception? inner = null) : IOException(message, inner);
 
 internal static class LivePdfContract
 {
@@ -19,10 +22,14 @@ internal static class LivePdfContract
             bytes.ValueKind != JsonValueKind.Number || !bytes.TryGetInt32(out int maxBytes) || maxBytes < 1)
             return null;
 
-        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes));
+        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), maxPages);
     }
 
-    public static int ValidateReceipt(JsonElement receipt, PageInfo expected, int maxOutputBytes)
+    public static int ValidateReceipt(JsonElement receipt, PageInfo expected, int maxOutputBytes) =>
+        ValidateReceipt(receipt, expected, maxOutputBytes, expected.Page, 1);
+
+    public static int ValidateReceipt(JsonElement receipt, PageInfo expected, int maxOutputBytes,
+        uint firstPage, uint pageCount)
     {
         JsonElement target = receipt.GetProperty("target");
         int length = receipt.GetProperty("byteLength").GetInt32();
@@ -30,8 +37,8 @@ internal static class LivePdfContract
             target.GetProperty("documentId").GetUInt64() != expected.Target.DocumentId ||
             target.GetProperty("revision").GetUInt64() != expected.Target.Revision ||
             receipt.GetProperty("fontGeneration").GetUInt64() != expected.FontGeneration ||
-            receipt.GetProperty("firstPage").GetUInt32() != expected.Page ||
-            receipt.GetProperty("pageCount").GetUInt32() != 1 ||
+            receipt.GetProperty("firstPage").GetUInt32() != firstPage ||
+            receipt.GetProperty("pageCount").GetUInt32() != pageCount ||
             length <= 0 || length > maxOutputBytes)
         {
             throw new InvalidDataException("PDF 응답이 요청한 문서 버전, 쪽 또는 크기와 일치하지 않습니다.");

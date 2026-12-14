@@ -27,7 +27,8 @@ internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint
     }
 }
 
-internal sealed record OpenedDocument(PageInfo Page, DocumentFileLocation Location);
+// PdfLayout is null for HWP·HWPX, and for a PDF opened by a library that only detects the format.
+internal sealed record OpenedDocument(PageInfo Page, DocumentFileLocation Location, PdfOpenLayout? PdfLayout = null);
 internal sealed record SaveLoss(string Code, string Subject, string Path, string Reason, uint? ResourceId);
 internal sealed record SaveLossReport(uint SchemaVersion, string OutputFormat, int Count, SaveLoss[] Losses);
 internal sealed record PreparedDocumentSave(DocumentTarget Target, ulong Token, byte[] Bytes, SaveLossReport Report);
