@@ -224,7 +224,7 @@ public sealed partial class DocumentEditor
         try
         {
             // Keep metadata lookups off the critical path for consecutive edits in the same cell.
-            await Task.Delay(FormattingReadDelay, request.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(120), request.Token);
             var cells = await worker.SelectTableCellsAsync(context.Page, request.Token, anchor: context.Selection.Focus);
             if (!request.IsCancellationRequested && ReferenceEquals(tableToolbarContext, context))
             {
