@@ -34,12 +34,14 @@ internal sealed partial class NativeWorkerDispatcher
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closing;
     private volatile bool expandViewportCache;
+    private int clearRequested;
     private bool tileSamplingAvailable;
 
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
     private DocumentTarget? target;
     private bool workerWaitAvailable;
+    private bool workerClearCachesAvailable;
     private ulong? expandedCacheDocument;
     private bool rasterCacheLimitUnavailable;
     internal bool EditorViewMarksAvailable { get; private set; }
@@ -81,12 +83,21 @@ internal sealed partial class NativeWorkerDispatcher
             return;
 
         expandViewportCache = expanded;
-        if (expanded)
-            return;
+        if (!expanded) WakeForTrim();
+    }
 
+    internal void TrimForMemoryPressure()
+    {
+        if (closing) return;
+        expandViewportCache = false;
+        if (Interlocked.Exchange(ref clearRequested, 1) == 0) WakeForTrim();
+    }
+
+    private void WakeForTrim()
+    {
         lock (gate)
         {
-            // Wake an idle dispatcher so a hidden tab returns the extra memory.
+            // Wake an idle dispatcher without adding work ahead of a queued edit.
             // A full queue already guarantees a trim check after the next job.
             if (!closing && requests.Count == 0)
                 requests.TryAdd(TrimViewportCache);
@@ -205,16 +216,26 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void TrimViewportCache()
     {
-        if (closing || expandViewportCache || worker is not ulong handle ||
-            target is not { } current || expandedCacheDocument != current.DocumentId)
+        bool clear = Interlocked.Exchange(ref clearRequested, 0) != 0;
+        if (closing || worker is not ulong handle || target is not { } current)
             return;
 
         try
         {
-            SetViewportCacheLimit(handle, current, DefaultViewportCacheBytes, CancellationToken.None);
+            if (!expandViewportCache && expandedCacheDocument == current.DocumentId)
+                SetViewportCacheLimit(handle, current, DefaultViewportCacheBytes, CancellationToken.None);
+            if (clear && workerClearCachesAvailable)
+                Submit(handle, new { op = "clearCaches", target = current }, CancellationToken.None);
         }
         catch (OperationCanceledException) when (closing)
         {
+        }
+        catch (NativeRequestException error)
+        {
+            // This is an advisory cache request. A stale revision or a rejected
+            // command must not stop the document owner or discard queued edits.
+            if (error.Code is "unsupported" or "invalidArgument")
+                workerClearCachesAvailable = false;
         }
     }
 
@@ -250,6 +271,7 @@ internal sealed partial class NativeWorkerDispatcher
 
         using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
+        workerClearCachesAvailable = HasCapability(capabilities, "workerClearCaches");
         tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
         EditorViewMarksAvailable = HasCapability(capabilities, "editorViewMarks");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");

@@ -120,6 +120,12 @@ public sealed partial class MainWindow : Window
     private void OnShellFileDrop(IReadOnlyList<string> paths, Point? clientPoint) =>
         ActiveEditor?.OnShellFileDrop(paths, clientPoint);
 
+    internal void ApplyMemoryPressure(bool constrained)
+    {
+        foreach (TabViewItem tab in tabs.TabItems)
+            ((DocumentEditor)tab.Tag).ApplyMemoryPressure(constrained);
+    }
+
     internal void ApplyPreferences(EditorPreferences preferences)
     {
         tabs.IsAddTabButtonVisible = preferences.OpenDocumentsInTabs;

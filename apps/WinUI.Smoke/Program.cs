@@ -115,6 +115,12 @@ if (args is ["--workspace-contract-only"])
     return;
 }
 
+if (args is ["--memory-pressure-contract-only"])
+{
+    await MemoryPressureSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--startup-capability-contract-only"])
 {
     await StartupCapabilitySmoke.RunAsync();
@@ -228,6 +234,7 @@ PinchZoomSmoke.Run();
 PresentationMetricsSmoke.Run();
 DrawingInteractionSmoke.Run();
 await StatusNavigationSmoke.RunAsync();
+await MemoryPressureSmoke.RunAsync();
 await StartupCapabilitySmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();

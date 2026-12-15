@@ -308,6 +308,7 @@ public sealed partial class MainWindow
     {
         var editor = (DocumentEditor)tab.Tag;
         editor.AttachToWindow(this);
+        editor.ApplyMemoryPressure(app.MemoryConstrained);
         changingSelection = true;
         try
         {
