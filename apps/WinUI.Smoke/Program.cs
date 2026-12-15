@@ -73,6 +73,12 @@ if (Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_FIXTURE_APP") is { Length
     return;
 }
 
+if (args is ["--print-pixels-contract-only"])
+{
+    NativeWorkerDispatcher.CheckPrintPixels();
+    return;
+}
+
 if (args is ["--document-backup-contract-only"])
 {
     await DocumentBackupSmoke.RunAsync();
@@ -217,6 +223,7 @@ await EditorLaunchSmoke.RunAsync();
 if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
+NativeWorkerDispatcher.CheckPrintPixels();
 PinchZoomSmoke.Run();
 PresentationMetricsSmoke.Run();
 DrawingInteractionSmoke.Run();

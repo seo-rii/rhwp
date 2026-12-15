@@ -26,6 +26,8 @@ internal sealed partial class NativeWorkerDispatcher
     private static readonly JsonSerializerOptions WireJson = new(JsonSerializerDefaults.Web);
     private static readonly Vector128<byte> BgraShuffle = Vector128.Create(
         (byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    private static readonly Vector128<byte> AlphaShuffle = Vector128.Create(
+        (byte)3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
 
     private readonly BlockingCollection<Action> requests = new(boundedCapacity: 4);
     private readonly object gate = new();
@@ -70,8 +72,8 @@ internal sealed partial class NativeWorkerDispatcher
             page, info.PageCount, token), cancellation);
 
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation,
-        byte[]? viewportScratch = null) =>
-        Dispatch(token => Render(EnsureWorker(), info, viewport, token, viewportScratch), cancellation);
+        byte[]? viewportScratch = null, bool whitePaper = false) =>
+        Dispatch(token => Render(EnsureWorker(), info, viewport, token, viewportScratch, whitePaper), cancellation);
 
     internal void SetViewportCacheExpanded(bool expanded)
     {
@@ -352,7 +354,7 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation,
-        byte[]? viewportScratch = null)
+        byte[]? viewportScratch = null, bool whitePaper = false)
     {
         if (expandViewportCache && viewport.TilePixels is not null && target == info.Target &&
             expandedCacheDocument != info.Target.DocumentId)
@@ -399,7 +401,8 @@ internal sealed partial class NativeWorkerDispatcher
 
             byte[] bytes = CopyExactBuffer(buffer, length, viewportScratch);
             return new PageFrame(pixelWidth, pixelHeight, originX, originY, viewport.DeviceScale,
-                ToBgra(bytes, pixelWidth, pixelHeight, stride));
+                whitePaper ? ToPrintBgra(bytes, pixelWidth, pixelHeight, stride)
+                           : ToBgra(bytes, pixelWidth, pixelHeight, stride));
         }
         finally
         {
@@ -454,6 +457,39 @@ internal sealed partial class NativeWorkerDispatcher
         for (; offset < pixelBytes; offset += 4)
             (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
+        return bgra;
+    }
+
+    // BI_RGB ignores alpha. For premultiplied RGBA, adding 255 - A to each
+    // shuffled channel also makes A opaque. Read and write each pixel once.
+    private static byte[] ToPrintBgra(byte[] rgba, int width, int height, int stride)
+    {
+        int rowBytes = width * 4;
+        byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
+        for (int row = 0; row < height; row++)
+        {
+            ReadOnlySpan<byte> source = rgba.AsSpan(row * stride, rowBytes);
+            Span<byte> output = bgra.AsSpan(row * rowBytes, rowBytes);
+            int offset = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                for (; offset <= rowBytes - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+                {
+                    var pixels = MemoryMarshal.Read<Vector128<byte>>(source[offset..]);
+                    var paper = Vector128.Shuffle(pixels, BgraShuffle) + ~Vector128.Shuffle(pixels, AlphaShuffle);
+                    MemoryMarshal.Write(output[offset..], in paper);
+                }
+            }
+            for (; offset < rowBytes; offset += 4)
+            {
+                int white = 255 - source[offset + 3];
+                byte red = source[offset]; // Packed rows are converted in place.
+                output[offset] = (byte)(source[offset + 2] + white);
+                output[offset + 1] = (byte)(source[offset + 1] + white);
+                output[offset + 2] = (byte)(red + white);
+                output[offset + 3] = 255;
+            }
+        }
         return bgra;
     }
 
