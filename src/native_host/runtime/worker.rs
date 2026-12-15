@@ -151,14 +151,23 @@ fn execute(
             replace,
             bytes,
             password,
+            pdf_layout,
         } => {
             replacement(owner, replace)?;
-            let Some(session) = NativeDocumentSession::open_bytes_while(
-                &bytes,
-                password.as_deref(),
-                &keep_opening,
-            )?
-            else {
+            let opened = match pdf_layout {
+                Some(layout) if keep_opening() => Some(NativeDocumentSession::open_pdf_bytes(
+                    &bytes,
+                    password.as_deref(),
+                    layout,
+                )?),
+                Some(_) => None,
+                None => NativeDocumentSession::open_bytes_while(
+                    &bytes,
+                    password.as_deref(),
+                    &keep_opening,
+                )?,
+            };
+            let Some(session) = opened else {
                 return Ok(O::Cancelled);
             };
             Ok(publish_open(owner, id, session, phase))
@@ -1450,6 +1459,7 @@ mod tests {
                         replace,
                         bytes,
                         password: None,
+                        pdf_layout: None,
                     }
                 };
                 let id = runtime.try_submit(command).unwrap();
