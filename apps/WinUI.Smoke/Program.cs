@@ -127,6 +127,18 @@ if (args is ["--memory-pressure-contract-only"])
     return;
 }
 
+if (args is ["--d3d-tile-contract-only"])
+{
+    await D3dTileSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--selection-formatting-contract-only"])
+{
+    SelectionFormattingScheduleSmoke.Run();
+    return;
+}
+
 if (args is ["--startup-capability-contract-only"])
 {
     await StartupCapabilitySmoke.RunAsync();
@@ -236,6 +248,7 @@ if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
 NativeWorkerDispatcher.CheckPrintPixels();
+SelectionFormattingScheduleSmoke.Run();
 PinchZoomSmoke.Run();
 PresentationMetricsSmoke.Run();
 DrawingInteractionSmoke.Run();

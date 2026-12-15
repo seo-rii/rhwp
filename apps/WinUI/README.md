@@ -45,12 +45,43 @@ dotnet build apps/WinUI/Rhwp.WinUI.csproj -c Release -p:Platform=x64 "-p:RhwpNat
 
 앱 창은 파일 선택과 프레임 표시를 맡습니다. 기존 C# 바인딩으로 worker를 만들고 요청, 폴링,
 버퍼 복사·해제를 전용 C# 스레드에서 수행합니다. Rust worker가 문서를 열고 Skia CPU 타일을
-그립니다. 표시 영역만 요청하며 확대 배율과 창의 배율을 적용한 한 프레임은 최대 2048×2048
-픽셀입니다. 이를 초과하면 해당 프레임의 래스터 배율을 낮춥니다. 디스패처는 문서
+그립니다. 화면에서는 512×512 타일에 최대 2픽셀씩 경계를 덧붙입니다.
+가로로 넓거나 세로로 긴 화면에서는 한 쪽의 가시 영역을 최대 25타일에 맞춰
+배율을 조정합니다. 스크롤을 멈추면 가시 타일을 먼저 채우고 최대 8개를
+추가 요청합니다. 단일 프레임의 상한은 2048×2048입니다. 디스패처는 문서
 ID·revision·글꼴 세대와 픽셀 원점을 확인한 후 RGBA를 BGRA premultiplied 비트맵으로 전달합니다.
 파일 교체·쪽 이동·확대·스크롤 중 새 요청이 생기면 이전 요청의 결과를 적용하지 않습니다.
 창을 닫을 때는 native worker 종료를 확인하고 handle을 해제합니다.
 [WinUI 비트맵 형식](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/imaging)
+
+### 선택 사항 · Windows D3D12 타일 시험
+
+기본 빌드는 CPU 타일을 표시합니다. D3D12 시험은 위의 변수와 x64 개발 환경을
+사용해 별도 폴더에서 실행하세요. DLL 기능, 앱 빌드 옵션, 실행 환경 변수
+세 가지가 모두 필요합니다.
+
+```powershell
+cargo build --locked --release -p rhwp-native-ffi --features native-skia-d3d --target x86_64-pc-windows-msvc
+$gpuOut = Join-Path $PWD "apps\WinUI\bin\rhwp-d3d-test"
+dotnet build apps/WinUI/Rhwp.WinUI.csproj -c Release -p:Platform=x64 -p:RhwpD3dTiles=true "-p:RhwpNativeDll=$dll" -o $gpuOut
+$env:RHWP_WINUI_D3D_TILES = '1'
+try { & (Join-Path $gpuOut "Rhwp.WinUI.exe") } finally { Remove-Item Env:RHWP_WINUI_D3D_TILES }
+```
+
+치수를 확인한 가시 타일에 한해 D3D12가 공유 텍스처에 그립니다. 생산자 완료를
+확인하고 GPU에서 합성용 스왑 체인으로 한 번 복사한 뒤 완료 신호를 기다립니다.
+UI 스레드는 문서, 글꼴, 화면과 장치 세대를 다시 확인한 뒤
+[SwapChainPanel에 연결](https://learn.microsoft.com/en-us/windows/win32/api/windows.ui.xaml.media.dxinterop/nf-windows-ui-xaml-media-dxinterop-iswapchainpanelnative-setswapchain)합니다.
+여러 창과 탭에서 대기·표시·확대 중인 패널을 합해 최대 4개, 생산자는 최대 2개입니다.
+이전 배율의 화면은 현재 배율의 가시 타일이 모두 준비되면 제거합니다.
+
+쪽 치수를 처음 확인할 때와 화면 밖 미리 읽기, 슬롯 부족, 래스터 배율 16 초과,
+메모리 부족, 비활성 창에서는 CPU를 사용합니다. 장치가 응답하지 않거나 표시가
+실패하면 해당 편집기에서 CPU로 돌아갑니다. 창을 닫거나 탭을 바꿀 때, 문서를
+편집할 때, 확대 중에 모니터를 바꿀 때 빈 타일이나 이전 내용이 남지 않는지
+실기기에서 확인하세요. 물리 GPU 성능과 한국어 입력 지연은 미측정입니다.
+
+### 문서 열기와 편집
 
 앱 창에 HWP/HWPX 파일을 놓거나 실행 파일에 경로를 인수로 넘겨도 같은 열기 경로를 사용합니다.
 파일 연결을 이미 설정한 Windows에서는 전달받은 파일 활성화도 처리합니다.

@@ -666,6 +666,10 @@ public sealed partial class DocumentEditor : UserControl
             pdfCancellation?.Cancel();
             markupExport?.Operation.Cancel();
             renderRequest?.Cancel();
+#if RHWP_D3D_TILES
+            StopTileProducer(repaint: false);
+            agentCleanup = Task.WhenAll(agentCleanup, tileShutdown, activePagePaint);
+#endif
             automationRequest?.Cancel();
             renderTimer.Stop();
 
