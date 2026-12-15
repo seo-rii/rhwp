@@ -50,6 +50,7 @@ public sealed partial class DocumentEditor
         editorWindowActive = active;
         if (!active)
         {
+            ResetPresentationMetrics();
             viewportPixelScratch = null;
             worker.SetViewportCacheExpanded(false);
         }
@@ -541,12 +542,12 @@ public sealed partial class DocumentEditor
     private bool CanQueueDirectEdit => !closing && !picking && documentRequest is null &&
         pageAreaEdit is null && (!editorBusy || directQueueRunning);
 
-    private Task EnqueueDirectEdit(Func<Task> action)
+    private Task EnqueueDirectEdit(Func<Task> action, ImePhase? phase = null)
     {
         if (!CanQueueDirectEdit)
             return Task.CompletedTask;
 
-        directActions.Enqueue(action);
+        directActions.Enqueue(presentationMetrics is { } metrics ? TrackDirectEdit(metrics, action, phase) : action);
         if (!directQueueRunning)
         {
             directQueueRunning = true;
@@ -610,6 +611,7 @@ public sealed partial class DocumentEditor
                         bool changed = pendingEditPaint is not null;
                         await PaintDirectInputAsync();
                         await UpdateDirectGeometryAsync(followCaret: pendingCaretViewport == viewportCaretVersion);
+                        ConfirmCaretTile();
                         if (changed && directGeometry is { Caret: { } caret } geometry)
                         {
                             // Wrapping and paragraph joins can move the caret onto another tile.
@@ -652,6 +654,8 @@ public sealed partial class DocumentEditor
         }
         finally
         {
+            // Later viewport repaints do not belong to this direct edit.
+            presentationMetrics?.CancelInput();
             directQueueRunning = false;
             editorBusy = false;
             if (!closing)
@@ -663,7 +667,7 @@ public sealed partial class DocumentEditor
         }
     }
 
-    private Task EnqueueTextInput(Func<Task> action)
+    private Task EnqueueTextInput(Func<Task> action, ImePhase? phase = null)
     {
         if (!directQueueRunning)
         {
@@ -674,7 +678,7 @@ public sealed partial class DocumentEditor
                 automationDocument = null;
             }
         }
-        return EnqueueDirectEdit(action);
+        return EnqueueDirectEdit(action, phase);
     }
 
     private void OnDirectTextChanging(TextBox sender, TextBoxTextChangingEventArgs args)
@@ -764,6 +768,7 @@ public sealed partial class DocumentEditor
             return;
 
         CancelKeyboardNavigation();
+        presentationMetrics?.CancelInput();
         compositionInputPrefix = capturedInputText;
         compositionCaretViewport = CaptureCaretViewport();
         platformComposing = true;
@@ -793,7 +798,8 @@ public sealed partial class DocumentEditor
 
         string text = current[compositionInputPrefix.Length..];
         ulong? caretViewport = compositionCaretViewport;
-        EnqueueTextInput(() => SetNativePreviewAsync(text, caretViewport, liveVersion: version));
+        EnqueueTextInput(() => SetNativePreviewAsync(text, caretViewport, liveVersion: version),
+            text.Length == 0 ? null : ImePhase.Preedit);
     }
 
     private void OnDirectCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
@@ -810,7 +816,8 @@ public sealed partial class DocumentEditor
         platformComposing = false;
         previewVersion++;
         capturedInputText = current;
-        EnqueueTextInput(() => FinishNativePreviewAsync(change, caretViewport));
+        EnqueueTextInput(() => FinishNativePreviewAsync(change, caretViewport),
+            change.InsertedSuffix.Length == 0 ? null : ImePhase.Commit);
         finished?.TrySetResult();
     }
 
@@ -1170,6 +1177,7 @@ public sealed partial class DocumentEditor
 
     private void DismissDirectEditor(bool preservePointer = false)
     {
+        presentationMetrics?.CancelInput();
         shapeTextOwner = null;
         directEditing = false;
         directCaretUpdatesPending = 0;

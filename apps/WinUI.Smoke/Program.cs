@@ -175,6 +175,12 @@ if (args is ["--pinch-zoom-contract-only"])
     return;
 }
 
+if (args is ["--presentation-metrics-contract-only"])
+{
+    PresentationMetricsSmoke.Run();
+    return;
+}
+
 if (args is ["--local-agent-contract-only"])
 {
     await LocalAgentSmoke.RunAsync();
@@ -212,6 +218,7 @@ if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
 PinchZoomSmoke.Run();
+PresentationMetricsSmoke.Run();
 DrawingInteractionSmoke.Run();
 await StatusNavigationSmoke.RunAsync();
 await StartupCapabilitySmoke.RunAsync();

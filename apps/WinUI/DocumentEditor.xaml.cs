@@ -510,6 +510,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private void OnUnloaded(object sender, RoutedEventArgs args)
     {
+        ResetPresentationMetrics();
         if (observedXamlRoot is { } root)
             root.Changed -= OnXamlRootChanged;
         observedXamlRoot = null;
@@ -645,6 +646,7 @@ public sealed partial class DocumentEditor : UserControl
         ForgetDownloadedUpdate();
         await PersistAgentConversationAsync();
         closing = true;
+        ResetPresentationMetrics();
         FinishOpeningProgress();
         currentWork?.Dispose();
         try
