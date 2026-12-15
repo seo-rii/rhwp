@@ -108,7 +108,7 @@ try {
   <Resources><Resource Language="ko-KR" /><Resource Language="en-US" /></Resources>
   <Applications><Application Id="App" Executable="Rhwp.WinUI.exe" EntryPoint="Windows.FullTrustApplication">
     <uap:VisualElements DisplayName="RHWP" Description="HWP · HWPX 문서 편집기" BackgroundColor="transparent" Square150x150Logo="Assets\Logo150.png" Square44x44Logo="Assets\Logo44.png" />
-    <Extensions><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="rhwp.document"><uap:DisplayName>한글 문서</uap:DisplayName><uap:SupportedFileTypes><uap:FileType>.hwp</uap:FileType><uap:FileType>.hwpx</uap:FileType></uap:SupportedFileTypes></uap:FileTypeAssociation></uap:Extension></Extensions>
+    <Extensions><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="rhwp.document"><uap:DisplayName>한글 문서</uap:DisplayName><uap:SupportedFileTypes><uap:FileType>.hwp</uap:FileType><uap:FileType>.hwpx</uap:FileType><uap:FileType>.pdf</uap:FileType></uap:SupportedFileTypes></uap:FileTypeAssociation></uap:Extension></Extensions>
   </Application></Applications>
   <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>
 </Package>

@@ -37,6 +37,14 @@ if (args is ["--explorer-preview-registration-contract-only"])
     return;
 }
 
+if (args is ["--pdf-open", ..])
+{
+    if (args.Length != 3)
+        throw new ArgumentException("Pass --pdf-open followed by the table PDF and an HWPX path.");
+    await PdfOpenSmoke.RunAsync(args[1], args[2]);
+    return;
+}
+
 if (args is ["--status-progress-contract-only"])
 {
     StatusProgressSmoke.Run();

@@ -62,8 +62,8 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation, cancelAfterSuccess: false);
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
-        bool discardChanges = false, DocumentWorkProgress? progress = null) =>
-        Dispatch(token => OpenFile(path, discardChanges, token, progress), cancellation, cancelAfterSuccess: false);
+        bool discardChanges = false, DocumentWorkProgress? progress = null, bool pdfEditable = false) =>
+        Dispatch(token => OpenFile(path, discardChanges, token, progress, pdfEditable), cancellation, cancelAfterSuccess: false);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
@@ -258,7 +258,8 @@ internal sealed partial class NativeWorkerDispatcher
         return created.RootElement.GetProperty("worker").GetUInt64();
     }
 
-    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation, DocumentWorkProgress? progress = null)
+    private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation,
+        DocumentWorkProgress? progress = null, bool pdfEditable = false)
     {
         CheckDirty(discardChanges);
         string fullPath = Path.GetFullPath(path);
@@ -269,14 +270,35 @@ internal sealed partial class NativeWorkerDispatcher
         ulong handle = EnsureWorker();
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
-        using var submitted = Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
+        bool pdf = PdfOpenContract.IsPdf(contents);
+        if (pdfEditable && !pdf)
+            throw new InvalidOperationException(PdfOpenContract.NotPdfMessage);
+
+        PdfOpenLayout? layout = null;
+        if (pdf)
+        {
+            using var report = ReadSuccess(RhwpNative.SessionCapabilities());
+            layout = PdfOpenContract.Select(report.RootElement, pdfEditable);
+        }
+        using var submitted = layout is PdfOpenLayout chosen
+            ? Send(new { op = "workerOpen", worker = handle, replace = target,
+                pdfLayout = PdfOpenContract.WireName(chosen) }, contents)
+            : Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
         // The accepted worker request already owns its input. Checksum the same
         // file snapshot for conflict detection while Native opens the document.
         DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
         JsonElement opened = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
         // A successful native open has already replaced the document. Its first page
         // must be read and returned even when cancellation arrived after publication.
-        return new OpenedDocument(InitialPage(handle, GetCompleted(opened), CancellationToken.None), location);
+        try
+        {
+            return new OpenedDocument(InitialPage(handle, GetCompleted(opened), CancellationToken.None),
+                layout is null ? location : location with { PdfLayout = layout });
+        }
+        catch (NativeRequestException error) when (pdf)
+        {
+            throw new InvalidOperationException(PdfOpenContract.Explain(error.Message), error);
+        }
     }
 
     private PageInfo InitialPage(ulong handle, JsonElement reply, CancellationToken cancellation)

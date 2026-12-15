@@ -135,6 +135,10 @@ public sealed partial class DocumentEditor
         DocumentFileFingerprint? version = await DocumentFileStore.ReadFingerprintAsync(path, token);
         if (version is not null)
         {
+            // A PDF import is read-only. Require a fresh file even if an alias
+            // or a concurrent writer made a previously unused path exist.
+            if (PdfSource is not null)
+                throw new IOException("원본 PDF를 보호하려면 새 파일 이름을 지정하세요.");
             var dialog = new ContentDialog
             {
                 XamlRoot = Root.XamlRoot,

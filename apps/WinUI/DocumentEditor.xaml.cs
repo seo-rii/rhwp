@@ -12,7 +12,7 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor : UserControl
 {
-    private const string IdleStatus = "HWP 또는 HWPX 파일을 여세요.";
+    private const string IdleStatus = "HWP, HWPX 또는 PDF 파일을 여세요.";
     private const string RenderingStatus = "쪽 표시 중…";
     private const double MinZoom = 0.5;
     private const double MaxZoom = 4;
@@ -85,7 +85,9 @@ public sealed partial class DocumentEditor : UserControl
 
     internal MainWindow? WindowOwner => owner;
     internal bool HasDocument => fileName is not null || HasPendingWorkspace;
+    private PdfOpenLayout? PdfSource => saveLocation?.Location.PdfLayout;
     internal string DocumentTitle => (fileName ?? pendingWorkspaceTab?.Title ?? UntitledDocumentName) +
+        (PdfSource is { } layout ? $" [{PdfOpenContract.Label(layout)}]" : "") +
         (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
     internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
         documentRequest is null && pageAreaEdit is null && (!editorBusy || directQueueRunning);
@@ -150,7 +152,11 @@ public sealed partial class DocumentEditor : UserControl
             StatusText.Text = error;
     }
 
-    private async void OnOpenClicked(object sender, RoutedEventArgs args)
+    private async void OnOpenClicked(object sender, RoutedEventArgs args) => await PickAndOpenAsync(false);
+
+    private async void OnOpenPdfEditableClicked(object sender, RoutedEventArgs args) => await PickAndOpenAsync(true);
+
+    private async Task PickAndOpenAsync(bool pdfEditable)
     {
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable)
@@ -161,7 +167,13 @@ public sealed partial class DocumentEditor : UserControl
         string? path = null;
         try
         {
-            var picker = new FileOpenPicker(AppWindow.Id) { FileTypeFilter = { ".hwp", ".hwpx" } };
+            var picker = new FileOpenPicker(AppWindow.Id);
+            if (!pdfEditable)
+            {
+                picker.FileTypeFilter.Add(".hwp");
+                picker.FileTypeFilter.Add(".hwpx");
+            }
+            picker.FileTypeFilter.Add(".pdf");
             path = (await picker.PickSingleFileAsync())?.Path;
         }
         catch (Exception error)
@@ -177,10 +189,10 @@ public sealed partial class DocumentEditor : UserControl
         }
 
         if (path is not null && !closing)
-            await OwnerWindow.OpenDocumentAsync(path);
+            await OwnerWindow.OpenDocumentAsync(path, pdfEditable);
     }
 
-    internal async Task OpenFileInEditorAsync(string path)
+    internal async Task OpenFileInEditorAsync(string path, bool pdfEditable = false)
     {
         if (!DocumentActionsAvailable)
             return;
@@ -192,7 +204,8 @@ public sealed partial class DocumentEditor : UserControl
         OpenedDocument? opened = null;
         bool committed = await ChangeDocumentAsync(async (token, progress) =>
         {
-            opened = await worker.OpenWithLocationAsync(path, token, discardChanges: decision == UnsavedDecision.Discard, progress: progress);
+            opened = await worker.OpenWithLocationAsync(path, token,
+                discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable);
             return opened.Page;
         }, Path.GetFileName(path), resetZoom: true, async result =>
         {
@@ -262,7 +275,7 @@ public sealed partial class DocumentEditor : UserControl
             return new FileDropAction(picture, sheet, location);
 
         StatusText.Text = picture is not null ? "문서의 입력 위치에 그림을 놓으세요." : pictureEnabled
-            ? "HWP, HWPX, PNG 또는 JPEG 파일을 놓으세요." : "HWP 또는 HWPX 파일을 놓으세요.";
+            ? "HWP, HWPX, PDF, PNG 또는 JPEG 파일을 놓으세요." : "HWP, HWPX 또는 PDF 파일을 놓으세요.";
         return null;
     }
 

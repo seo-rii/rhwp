@@ -288,7 +288,8 @@ public sealed partial class DocumentEditor
             .ThenBy(rectangle => rectangle.Bounds.Y).ThenBy(rectangle => rectangle.Bounds.X).FirstOrDefault();
         SearchStatus.Text = $"{searchIndex + 1} / {results.Matches.Length}"
             + (first is null ? " · 이 항목의 화면 위치를 확인할 수 없습니다." : $" · {first.Page + 1}쪽")
-            + (match.Editable ? "" : " · 읽기 전용")
+            + (match.Editable ? "" : PdfSource is null ? " · 읽기 전용"
+                : " · 읽기 전용 영역입니다. 본문으로 인식되지 않은 PDF 글자와 보호된 영역은 바꿀 수 없습니다.")
             + SearchLimitMessage(results);
         if (first is null)
             return;
@@ -303,9 +304,11 @@ public sealed partial class DocumentEditor
         QueueRender();
     }
 
-    private static string SearchLimitMessage(DocumentSearchResult results) =>
+    private string SearchLimitMessage(DocumentSearchResult results) =>
         (results.Truncated ? " · 검색 범위 또는 결과 한도에 도달했습니다." : "")
-        + (results.OmittedContent ? " · 검색할 수 없는 문서 내용이 있습니다." : "");
+        + (!results.OmittedContent ? "" : PdfSource == PdfOpenLayout.Fidelity
+            ? " · 원래 배치에서 찾을 수 없는 본문은 ‘PDF 편집용으로 열기…’를 사용해 보세요."
+            : " · 검색할 수 없는 문서 내용이 있습니다.");
 
     private void InvalidateSearchResults()
     {

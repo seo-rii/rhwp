@@ -122,7 +122,7 @@ public sealed partial class DocumentEditor
             }
             else if (tab.Location is { } file)
             {
-                await OpenFileInEditorAsync(file.Path);
+                await OpenFileInEditorAsync(file.Path, pdfEditable: file.PdfLayout == PdfOpenLayout.Editable);
                 opened = page is not null;
             }
             else
