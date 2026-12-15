@@ -43,6 +43,9 @@ public sealed partial class DocumentEditor
         if (!constrained) return;
 
         viewportPixelScratch = null;
+#if RHWP_D3D_TILES
+        StopTileProducer(repaint: true);
+#endif
         worker.TrimForMemoryPressure();
     }
 
@@ -67,6 +70,9 @@ public sealed partial class DocumentEditor
         ClearPictureObjectSelection();
         ClearShapeObjectSelection();
         ClearTableCellBlock();
+#if RHWP_D3D_TILES
+        StopTileProducer(repaint: false);
+#endif
         pageSurfaces.Clear();
         PageLayers.Children.Clear();
         PageCanvas.Width = 0;
@@ -407,13 +413,14 @@ public sealed partial class DocumentEditor
 
             // renderRequest serializes viewport paints through the bitmap upload.
             // The scratch array never leaves this paint, including stale results.
-            byte[]? scratch = editorWindowActive && !memoryConstrained ? (viewportPixelScratch ??= new byte[PageTile.MaxPixelBytes]) : null;
+            byte[]? GetScratch() => editorWindowActive && !memoryConstrained ? (viewportPixelScratch ??= new byte[PageTile.MaxPixelBytes]) : null;
             PageInfo? measured = layout.Measured(current, placement.Index);
             PageFrame? frame;
+            bool published = false;
             if (measured is null)
             {
                 (measured, frame) = await worker.MeasureAndRenderTileAsync(current, placement, viewport,
-                    request.Token, scratch);
+                    request.Token, GetScratch());
                 if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request))
                     return;
 
@@ -427,7 +434,23 @@ public sealed partial class DocumentEditor
             }
             else
             {
-                frame = await worker.RenderAsync(measured, viewport, request.Token, scratch);
+#if RHWP_D3D_TILES
+                if (visible)
+                {
+                    published = await TryPaintD3dTileAsync(measured, viewport, deviceScale, request.Token,
+                        () => version == viewVersion && OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request)
+                            && scale == CurrentTileScale(layout, deviceScale) && TileIntersectsViewport(missing, 0),
+                        panel =>
+                        {
+                            var surface = GetPageSurface(placement);
+                            surface.Arrange(placement, zoom);
+                            surface.CommitPanel(measured, tile, viewport, panel);
+                        });
+                    if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request) ||
+                        suspendedView is not null) return;
+                }
+#endif
+                frame = published ? null : await worker.RenderAsync(measured, viewport, request.Token, GetScratch());
             }
 
             if (!OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request) ||
@@ -437,7 +460,7 @@ public sealed partial class DocumentEditor
 
             PageSurface painted = GetPageSurface(placement);
             painted.Arrange(placement, zoom);
-            painted.Commit(measured, tile, viewport, renderZoom, frame);
+            if (!published) painted.Commit(measured, tile, viewport, renderZoom, frame!);
             if (inputToken != 0)
                 ObserveTile(inputToken, measured, missing);
             if (version == viewVersion)
@@ -510,6 +533,9 @@ public sealed partial class DocumentEditor
                     continue;
             }
 
+#if RHWP_D3D_TILES
+            surface.ClearPanels();
+#endif
             PageLayers.Children.Remove(surface.Layer);
             pageSurfaces.Remove(index);
         }
@@ -606,7 +632,7 @@ public sealed partial class DocumentEditor
 
     private sealed class PageSurface(Canvas layer)
     {
-        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale)
+        private sealed record Raster(FrameworkElement Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale)
         {
             internal bool Matches(PageInfo page, double scale) => Target == page.Target &&
                 FontGeneration == page.FontGeneration && Scale == scale;
@@ -622,6 +648,43 @@ public sealed partial class DocumentEditor
         public bool Covers(PageInfo page, PageTile tile, double scale) => rasters.TryGetValue(tile, out Raster? raster) &&
             raster.Matches(page, scale);
 
+        private void Remove(Raster raster)
+        {
+#if RHWP_D3D_TILES
+            if (raster.Image is SwapChainPanel panel) DetachPanel(panel);
+#endif
+            Layer.Children.Remove(raster.Image);
+        }
+
+#if RHWP_D3D_TILES
+        public void ClearPanels()
+        {
+            foreach (var (tile, raster) in rasters)
+            {
+                if (raster.Image is not SwapChainPanel) continue;
+                Remove(raster);
+                rasters.Remove(tile);
+            }
+            for (int index = fallback.Count - 1; index >= 0; index--)
+            {
+                if (fallback[index].Image is not SwapChainPanel) continue;
+                Remove(fallback[index]);
+                fallback.RemoveAt(index);
+            }
+        }
+
+        public void CommitPanel(PageInfo page, PageTile tile, PageViewport viewport, SwapChainPanel panel)
+        {
+            var p = viewport.Pixels;
+            double scale = viewport.Scale;
+            var bounds = new RenderRegion(p.Left / scale, p.Top / scale, (p.Right - p.Left) / scale,
+                (p.Bottom - p.Top) / scale);
+            var raster = new Raster(panel, bounds, page.Target, page.FontGeneration, scale);
+            rasters.TryGetValue(tile, out var previous);
+            Replace(tile, previous, raster);
+        }
+#endif
+
         public int Retain(HashSet<PageTile>? keep, PageInfo page, double scale, RenderRegion? nearby, int nearbyLimit)
         {
             int retained = 0;
@@ -636,7 +699,7 @@ public sealed partial class DocumentEditor
                     retained++;
                     continue;
                 }
-                Layer.Children.Remove(raster.Image);
+                Remove(raster);
                 rasters.Remove(tile);
             }
             return retained;
@@ -658,7 +721,7 @@ public sealed partial class DocumentEditor
                     kept++;
                     continue;
                 }
-                Layer.Children.Remove(raster.Image);
+                Remove(raster);
                 fallback.RemoveAt(index);
             }
             return kept;
@@ -667,14 +730,14 @@ public sealed partial class DocumentEditor
         public void ClearFallback()
         {
             foreach (Raster raster in fallback)
-                Layer.Children.Remove(raster.Image);
+                Remove(raster);
             fallback.Clear();
         }
 
         public void Commit(PageInfo page, PageTile tile, PageViewport viewport, double zoom, PageFrame frame)
         {
-            bool cached = rasters.TryGetValue(tile, out Raster? previous);
-            Image image = previous?.Image ?? new Image { Stretch = Stretch.Fill, UseLayoutRounding = false };
+            rasters.TryGetValue(tile, out Raster? previous);
+            Image image = previous?.Image as Image ?? new Image { Stretch = Stretch.Fill, UseLayoutRounding = false };
             var bitmap = image.Source as WriteableBitmap;
             if (bitmap is null || bitmap.PixelWidth != frame.PixelWidth || bitmap.PixelHeight != frame.PixelHeight)
                 bitmap = new WriteableBitmap(frame.PixelWidth, frame.PixelHeight);
@@ -687,11 +750,20 @@ public sealed partial class DocumentEditor
             double scale = frame.DeviceScale * zoom;
             var raster = new Raster(image, new RenderRegion(frame.OriginX / scale, frame.OriginY / scale,
                 frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale);
-            rasters[tile] = raster;
-            if (previous?.Bounds != raster.Bounds)
+            Replace(tile, previous, raster);
+        }
+
+        private void Replace(PageTile tile, Raster? previous, Raster raster)
+        {
+            bool changed = previous?.Image != raster.Image;
+            if (changed || previous?.Bounds != raster.Bounds)
                 ArrangeRaster(raster, arrangement.Zoom);
-            if (!cached)
-                Layer.Children.Add(image);
+            if (changed)
+            {
+                Layer.Children.Add(raster.Image);
+                if (previous is not null) Remove(previous);
+            }
+            rasters[tile] = raster;
         }
 
         public void Arrange(PagePlacement placement, double zoom)

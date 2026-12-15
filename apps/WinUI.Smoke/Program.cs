@@ -127,6 +127,12 @@ if (args is ["--memory-pressure-contract-only"])
     return;
 }
 
+if (args is ["--d3d-tile-contract-only"])
+{
+    await D3dTileSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--selection-formatting-contract-only"])
 {
     SelectionFormattingScheduleSmoke.Run();
