@@ -340,7 +340,7 @@ public sealed partial class DocumentEditor
             return;
 
         double scale = CurrentTileScale(layout, Root.XamlRoot?.RasterizationScale ?? 1);
-        if (PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport ||
+        if (scale <= 0 || PinchOwnsViewport ||
             GetPageRegion(placement, 0) is not { } visible)
             return;
         PageTile tile = PageTile.AtCaret(edit.Caret, scale, placement.Width, placement.Height);
@@ -369,6 +369,7 @@ public sealed partial class DocumentEditor
         double renderZoom = ViewZoom;
         double deviceScale = Root.XamlRoot?.RasterizationScale ?? 1;
         double scale = CurrentTileScale(layout, deviceScale);
+        if (scale <= 0) return;
         using var request = new CancellationTokenSource();
         renderRequest = request;
         bool more = false;

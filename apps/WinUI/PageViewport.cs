@@ -81,8 +81,29 @@ internal readonly record struct PageTile(int Column, int Row)
         return new((int)(x / Size), (int)(y / Size));
     }
 
-    internal static double RasterScale(double viewportWidth, double viewportHeight, double zoom, double deviceScale) =>
-        Math.Min(deviceScale, (PageViewport.MaxRasterDimension - 2) / Math.Max(viewportWidth, viewportHeight)) * zoom;
+    internal static double RasterScale(double viewportWidth, double viewportHeight, double zoom, double deviceScale)
+    {
+        if (!double.IsFinite(viewportWidth) || !double.IsFinite(viewportHeight) ||
+            !double.IsFinite(zoom) || !double.IsFinite(deviceScale) ||
+            viewportWidth <= 0 || viewportHeight <= 0 || zoom <= 0 || deviceScale <= 0)
+            return 0;
+
+        // A 2046-square viewport intersects at most 5 x 5 tiles on one sheet.
+        // Reserve one partial tile per axis for arbitrary scroll offsets. At the
+        // same cost a long viewport fits 5 x 3, 7 x 2 or 11 x 1 whole tiles.
+        const int whole = PageViewport.MaxRasterDimension / Size;
+        const int budget = (whole + 1) * (whole + 1);
+        double longer = Math.Max(viewportWidth, viewportHeight);
+        double shorter = Math.Min(viewportWidth, viewportHeight);
+        double fit = 0;
+        for (int rows = whole; rows > 0; rows--)
+        {
+            int columns = budget / (rows + 1) - 1;
+            fit = Math.Max(fit, Math.Min((columns * Size - 2) / longer, (rows * Size - 2) / shorter));
+        }
+        // Match the native session's upper limit even for extreme DPI values.
+        return Math.Min(64, Math.Min(deviceScale, fit) * zoom);
+    }
 
     internal static IEnumerable<PageTile> Intersecting(RenderRegion region, double scale)
     {

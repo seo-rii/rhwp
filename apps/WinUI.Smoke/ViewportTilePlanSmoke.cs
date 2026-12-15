@@ -4,6 +4,7 @@ internal static class ViewportTilePlanSmoke
 {
     internal static void Run()
     {
+        CheckLargeViewport();
         var layout = new ContinuousPageLayout();
         var document = new PageInfo(new DocumentTarget(7, 12), 3, 0, 140, 794, 1123);
         const double zoom = 0.25;
@@ -12,6 +13,8 @@ internal static class ViewportTilePlanSmoke
         layout.UpdateDocument(document, width / zoom);
         var view = new ViewportTilePlan.View(layout.PlacementVersion, document.Target,
             document.FontGeneration, new ViewportOffset(0, 0), width, height, zoom, 1.5 * zoom, 1, Moving: true);
+        Check(PageTile.RasterScale(width, height, zoom, 1.5) == view.Scale,
+            "a multi-page view keeps the requested device scale when it already fits");
         var caret = new PageCaret(7, 160, 120, 12, null, false);
         var plan = new ViewportTilePlan(layout, view, priorityPage: 0, caret);
         var rendered = new HashSet<(uint Page, PageTile Tile)>();
@@ -58,6 +61,71 @@ internal static class ViewportTilePlanSmoke
         double inset = layout.HorizontalInset(zoom, width);
         Check(first!.Placement.ClipToViewport(new ViewportOffset(0, 2000), width, height, zoom, inset,
             ViewportTilePlan.PrefetchMargin(height)) is null, "a large scroll jump leaves the original tile outside overscan");
+    }
+
+    private static void CheckLargeViewport()
+    {
+        foreach (double invalid in new[] { 0.0, -1.0, double.NaN, double.PositiveInfinity })
+            Check(PageTile.RasterScale(invalid, 900, 1, 1) == 0 && PageTile.RasterScale(1600, invalid, 1, 1) == 0 &&
+                PageTile.RasterScale(1600, 900, invalid, 1) == 0 && PageTile.RasterScale(1600, 900, 1, invalid) == 0,
+                "invalid dimensions, zoom and DPI cannot schedule a tile");
+        Check(PageTile.RasterScale(1, 1, 4, double.MaxValue) == 64,
+            "a tiny viewport cannot exceed the native session scale limit");
+
+        const double zoom = 1.25;
+        var sheet = new PageInfo(new DocumentTarget(9, 4), 2, 0, 1, 50000, 50000);
+        foreach (var (width, height, dpi) in new[] {
+            (1703.0, 945.0, 1.5), (945.0, 1703.0, 1.5), (3440.0, 960.0, 1.0),
+            (3840.0, 2160.0, 1.0), (3500.0, 3500.0, 1.5), (32000.0, 250.0, 1.25) })
+        {
+            double scale = PageTile.RasterScale(width, height, zoom, dpi);
+            double legacy = Math.Min(dpi, 2046 / Math.Max(width, height)) * zoom;
+            var layout = new ContinuousPageLayout();
+            layout.UpdateDocument(sheet, width / zoom);
+            var view = new ViewportTilePlan.View(layout.PlacementVersion, sheet.Target, sheet.FontGeneration,
+                new ViewportOffset(511.75 * zoom / scale, 511.75 * zoom / scale), width, height,
+                zoom, scale, 1, Moving: true);
+            var moving = new ViewportTilePlan(layout, view, null, null);
+            var settled = new ViewportTilePlan(layout, view with { Moving = false }, null, null);
+            var items = moving.ByPage[0].ToArray();
+            long bytes = 0;
+            foreach (var tile in items)
+            {
+                RasterWindow pixels = tile.Viewport.Pixels;
+                double w = pixels.Right - pixels.Left, h = pixels.Bottom - pixels.Top;
+                Check(tile.Visible && w is > 0 and <= 516 && h is > 0 and <= 516,
+                    "moving plans only request visible tiles with their sampling borders");
+                bytes += (long)(w * h) * 4;
+            }
+            Console.WriteLine($"Viewport {width}x{height} at {dpi}x, raster scale {scale:R}, tiles {items.Length}, bytes {bytes}");
+            Check(scale >= legacy && scale <= dpi * zoom, "a wide tile plan preserves the old minimum without oversampling");
+            if (width == 1703 || height == 1703 || width == 3440)
+                Check(scale == dpi * zoom, "a rectangular viewport within budget should preserve display DPI");
+            Check(items.Length is > 0 and <= 25 && bytes <= 25L * PageTile.MaxPixelBytes,
+                "subpixel scroll within a sheet preserves the original 5 by 5 tile budget");
+            Check(width * height * Math.Pow(scale / zoom, 2) <= 2046.0 * 2046 + 0.001,
+                "the unrounded display area stays within the old pixel budget");
+            Check(settled.VisibleTileCount == items.Length && settled.ByPage[0].Count() <= items.Length + 8 &&
+                settled.ByPage[0].Take(items.Length).All(item => item.Visible),
+                "coming to rest keeps the same display tiles and bounds prefetch");
+            var single = PageViewport.Visible(sheet, 42.25, 118.125, width, height, zoom, dpi)!.Pixels;
+            Check(single.Right - single.Left <= 2048 && single.Bottom - single.Top <= 2048,
+                "the independent single-frame limit remains in force");
+        }
+
+        var rows = new ContinuousPageLayout();
+        rows.UpdateDocument(sheet with { Width = 603, Height = 395, PageCount = 20 }, 1703 / zoom);
+        var pages = new ViewportTilePlan.View(rows.PlacementVersion, sheet.Target, sheet.FontGeneration,
+            new ViewportOffset(0, 126.25), 1703, 945, zoom, PageTile.RasterScale(1703, 945, zoom, 1.5), 1, Moving: true);
+        var multi = new ViewportTilePlan(rows, pages, null, null);
+        var visible = multi.ByPage.SelectMany(group => group).ToArray();
+        double covered = visible.Sum(tile =>
+        {
+            var pixels = tile.Viewport.Pixels;
+            return (pixels.Right - pixels.Left) * (pixels.Bottom - pixels.Top);
+        });
+        Check(multi.ByPage.Count >= 4 && visible.All(tile => tile.Visible) && covered <= 25L * PageTile.MaxPixelBytes / 4,
+            "a high-DPI viewport crossing paper rows stays within the same raster budget");
     }
 
     private static void Check(bool condition, string message)
