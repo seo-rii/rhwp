@@ -12,6 +12,8 @@ namespace Rhwp.WinUI;
 public partial class App : Application
 {
     private readonly List<MainWindow> windows = [];
+    private PhysicalMemoryWatch? memoryWatch;
+    internal bool MemoryConstrained { get; private set; }
     private readonly SemaphoreSlim preferencesWrite = new(1);
     private MainWindow? moveSource;
     private sealed record TornOutTab(MainWindow Preview, TabViewItem Item);
@@ -153,6 +155,7 @@ public partial class App : Application
             exiting = true;
         }
         launchRouter?.Dispose();
+        memoryWatch?.Dispose();
         workspaceTimer?.Stop();
         workspaceStore?.Dispose();
         // WinUI may reserve a hidden tear-out window without moving an editor into it.
@@ -165,6 +168,16 @@ public partial class App : Application
 
     internal MainWindow CreateWindow(bool tearOut = false)
     {
+        if (memoryWatch is null)
+        {
+            var ui = DispatcherQueue.GetForCurrentThread();
+            memoryWatch = PhysicalMemoryWatch.TryCreate(action => ui.TryEnqueue(() => action()), constrained =>
+            {
+                MemoryConstrained = constrained;
+                foreach (var current in windows)
+                    current.ApplyMemoryPressure(constrained);
+            });
+        }
         var window = new MainWindow(this, tearOut);
         windows.Add(window);
         window.Activated += (_, args) =>

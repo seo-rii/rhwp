@@ -29,11 +29,22 @@ public sealed partial class DocumentEditor
     private ViewportTilePlan? tilePlan;
     private TileWork? paintingTile;
     private byte[]? viewportPixelScratch;
+    private bool memoryConstrained;
     private bool renderPosted;
     private bool viewportMoving;
     private double? tileScale;
     private double scrollTop;
     private int scrollDirection;
+
+    internal void ApplyMemoryPressure(bool constrained)
+    {
+        if (closing || memoryConstrained == constrained) return;
+        memoryConstrained = constrained;
+        if (!constrained) return;
+
+        viewportPixelScratch = null;
+        worker.TrimForMemoryPressure();
+    }
 
     private void ResetContinuousPages()
     {
@@ -390,12 +401,12 @@ public sealed partial class DocumentEditor
             // A viewport with several tiles needs room for neighboring views as well.
             // Keep the larger budget until this tab loses activation, as resizing
             // the Native cache also invalidates all of its current entries.
-            if (editorWindowActive && plan.VisibleTileCount >= LargeViewportTileCount)
+            if (editorWindowActive && !memoryConstrained && plan.VisibleTileCount >= LargeViewportTileCount)
                 worker.SetViewportCacheExpanded(true);
 
             // renderRequest serializes viewport paints through the bitmap upload.
             // The scratch array never leaves this paint, including stale results.
-            byte[]? scratch = editorWindowActive ? (viewportPixelScratch ??= new byte[PageTile.MaxPixelBytes]) : null;
+            byte[]? scratch = editorWindowActive && !memoryConstrained ? (viewportPixelScratch ??= new byte[PageTile.MaxPixelBytes]) : null;
             PageInfo? measured = layout.Measured(current, placement.Index);
             PageFrame? frame;
             if (measured is null)

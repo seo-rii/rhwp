@@ -34,14 +34,15 @@ public sealed partial class DocumentEditor
     }
 
     private async Task<bool> SaveDocumentAsync(bool saveAs, DocumentFormat? explicitFormat = null,
-        ulong? autoSaveDocument = null)
+        ulong? autoSaveDocument = null, Func<PreparedDocumentSave>? takeSnapshot = null)
     {
         if (autoSaveDocument is null)
         {
+            if (backgroundAutoSave is { } saving) await saving.Task;
             await SettleDirectInputAsync();
             if (!DocumentActionsAvailable) return false;
         }
-        else if (!directQueueRunning || closing || confirmingClose || picking || documentRequest is not null ||
+        else if (!directQueueRunning || closing || PauseOriginalAutoSave || picking || documentRequest is not null ||
                  HasActiveComposition || dragPointer is not null || PinchOwnsViewport)
             return false;
         if (SaveTarget is not DocumentTarget target) return false;
@@ -70,7 +71,9 @@ public sealed partial class DocumentEditor
 
             using var progress = BeginStatusProgress(autoSaveDocument.HasValue ? "자동 저장 중…" : "문서 저장 중…");
             StatusText.Text = "저장 중…";
-            PreparedDocumentSave prepared = await worker.PrepareSaveAsync(target, format, CancellationToken.None);
+            PreparedDocumentSave prepared = takeSnapshot is null
+                ? await worker.PrepareSaveAsync(target, format, CancellationToken.None)
+                : takeSnapshot();
             PublishedDocumentCopy? saved = await DocumentSaveCopy.PublishAsync(worker, prepared,
                 path, replaceOriginal ? _ => Task.FromResult(false) : ApproveSaveLossAsync,
                 CancellationToken.None, replaceOriginal ? current!.Fingerprint : null,
@@ -88,7 +91,8 @@ public sealed partial class DocumentEditor
             // A later recovery-cleanup error must not change the saved state.
             saveLocation = (target.DocumentId, new DocumentFileLocation(saved.File.Path, saved.File.Fingerprint, format));
             fileName = Path.GetFileName(saved.File.Path);
-            if (editorInfo is { } previous && previous.DocumentId == target.DocumentId)
+            if (editorInfo is { } previous && previous.DocumentId == target.DocumentId &&
+                previous.Revision <= saved.Status.Revision)
             {
                 editorInfo = previous with { Revision = saved.Status.Revision, IsDirty = saved.Status.Dirty };
             }
@@ -99,7 +103,7 @@ public sealed partial class DocumentEditor
                 : (autoSaveDocument.HasValue ? "자동 저장했습니다. " : "저장했습니다. ") + fileName;
             if (!replaceOriginal)
                 await RecordRecentDocumentAsync(saved.File.Path);
-            if (!saved.Status.Dirty)
+            if (!saved.Status.Dirty && editorInfo?.Revision == saved.Status.Revision)
             {
                 try
                 {
@@ -227,6 +231,7 @@ public sealed partial class DocumentEditor
 
     private async Task<UnsavedDecision> ResolveUnsavedChangesAsync(bool closingWindow = false)
     {
+        if (backgroundAutoSave is { } saving) await saving.Task;
         await SettleDirectInputAsync();
         if (!DocumentActionsAvailable)
             return UnsavedDecision.Cancel;

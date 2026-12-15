@@ -73,6 +73,12 @@ if (Environment.GetEnvironmentVariable("RHWP_GUI_AGENT_FIXTURE_APP") is { Length
     return;
 }
 
+if (args is ["--print-pixels-contract-only"])
+{
+    NativeWorkerDispatcher.CheckPrintPixels();
+    return;
+}
+
 if (args is ["--document-backup-contract-only"])
 {
     await DocumentBackupSmoke.RunAsync();
@@ -82,6 +88,12 @@ if (args is ["--document-backup-contract-only"])
 if (args is ["--status-navigation-contract-only"])
 {
     await StatusNavigationSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--background-save-contract-only"])
+{
+    await BackgroundSaveSmoke.RunAsync();
     return;
 }
 
@@ -106,6 +118,12 @@ if (args is ["--shortcut-settings-contract-only"])
 if (args is ["--workspace-contract-only"])
 {
     await WorkspaceSmoke.RunAsync();
+    return;
+}
+
+if (args is ["--memory-pressure-contract-only"])
+{
+    await MemoryPressureSmoke.RunAsync();
     return;
 }
 
@@ -217,10 +235,12 @@ await EditorLaunchSmoke.RunAsync();
 if (args.Length != 2 && !testLivePdf)
     throw new ArgumentException("Pass a multipage HWP and a second HWPX path, optionally followed by --live-pdf.");
 
+NativeWorkerDispatcher.CheckPrintPixels();
 PinchZoomSmoke.Run();
 PresentationMetricsSmoke.Run();
 DrawingInteractionSmoke.Run();
 await StatusNavigationSmoke.RunAsync();
+await MemoryPressureSmoke.RunAsync();
 await StartupCapabilitySmoke.RunAsync();
 
 var dispatcher = new NativeWorkerDispatcher();
