@@ -59,9 +59,11 @@ import AppKit
         let file = menu("파일")
         file.addItem(withTitle: "새 문서", action: #selector(NSDocumentController.newDocument(_:)), keyEquivalent: "n").target = documents
         file.addItem(withTitle: "열기…", action: #selector(NSDocumentController.openDocument(_:)), keyEquivalent: "o").target = documents
+        file.addItem(withTitle: "PDF 편집용으로 열기…", action: #selector(RhwpDocumentController.openEditablePDF(_:)), keyEquivalent: "").target = documents
         file.addItem(.separator())
         file.addItem(withTitle: "저장", action: #selector(NSDocument.save(_:)), keyEquivalent: "s")
         file.addItem(withTitle: "다른 이름으로 저장…", action: #selector(NSDocument.saveAs(_:)), keyEquivalent: "S")
+        file.addItem(withTitle: "문서 전체 PDF…", action: #selector(RhwpDocument.exportPDFCopy(_:)), keyEquivalent: "")
         file.addItem(withTitle: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = menu("편집")
         typealias Editor = RhwpDocumentWindowController
