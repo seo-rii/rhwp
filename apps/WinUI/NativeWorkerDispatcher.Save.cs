@@ -47,6 +47,7 @@ internal sealed partial class NativeWorkerDispatcher
     private long historyPosition;
     private long? savedPosition = 0;
     private long? preparedPosition;
+    private bool unsettledSave;
     private (ulong DocumentId, byte[]? Bytes)? newDocumentBaseline;
     private bool IsDirty => historyPosition != savedPosition && (newDocumentBaseline is null || historyPosition != 0);
 
@@ -55,6 +56,7 @@ internal sealed partial class NativeWorkerDispatcher
         historyPosition = 0;
         savedPosition = initiallyDirty ? null : 0;
         preparedPosition = null;
+        unsettledSave = false;
         newDocumentBaseline = null;
     }
 
@@ -114,18 +116,27 @@ internal sealed partial class NativeWorkerDispatcher
     public Task<DocumentSaveStatus> CancelSaveAsync(PreparedDocumentSave prepared) =>
         CompleteSaveAsync(prepared, "cancelSave");
 
+    private static string SaveFormatName(DocumentFormat format) => format switch
+    {
+        DocumentFormat.Hwp => "hwp",
+        DocumentFormat.Hwpx => "hwpx",
+        _ => throw new ArgumentOutOfRangeException(nameof(format)),
+    };
+
+    private void CheckSaveSlot()
+    {
+        if (pendingSave is not null || (BackgroundSaveAvailable && unsettledSave))
+            throw new InvalidOperationException("이전 저장 요청을 완료해야 합니다.");
+    }
+
     private PreparedDocumentSave PrepareSave(DocumentTarget expected, DocumentFormat format,
         CancellationToken cancellation)
     {
         CheckClosing();
         cancellation.ThrowIfCancellationRequested();
         ulong handle = EnsureWorker();
-        string formatName = format switch
-        {
-            DocumentFormat.Hwp => "hwp",
-            DocumentFormat.Hwpx => "hwpx",
-            _ => throw new ArgumentOutOfRangeException(nameof(format)),
-        };
+        CheckSaveSlot();
+        string formatName = SaveFormatName(format);
         using var submitted = Send(new
         {
             op = "workerSubmit",
@@ -133,6 +144,14 @@ internal sealed partial class NativeWorkerDispatcher
             command = new { op = "prepareSave", target = expected, format = formatName },
         });
         JsonElement result = Poll(handle, submitted.RootElement.GetProperty("requestId").GetUInt64(), cancellation);
+        var prepared = ReadPreparedSave(handle, expected, formatName, result, MaxDocumentBytes, cancellation);
+        preparedPosition = historyPosition;
+        return prepared;
+    }
+
+    private PreparedDocumentSave ReadPreparedSave(ulong handle, DocumentTarget expected, string formatName,
+        JsonElement result, int maxBytes, CancellationToken cancellation)
+    {
         if (result.TryGetProperty("saveCleanup", out JsonElement cleanup))
         {
             RequireSuccess(cleanup);
@@ -140,38 +159,43 @@ internal sealed partial class NativeWorkerDispatcher
         }
         GetCompleted(result);
 
-        ulong buffer = result.GetProperty("buffer").GetUInt64();
-        ulong token = result.GetProperty("token").GetUInt64();
+        ulong? token = null;
         try
         {
             try
             {
+                token = result.GetProperty("token").GetUInt64();
+                ulong buffer = result.GetProperty("buffer").GetUInt64();
+                CheckClosing();
                 cancellation.ThrowIfCancellationRequested();
                 int length = result.GetProperty("byteLength").GetInt32();
-                if (result.GetProperty("documentId").GetUInt64() != expected.DocumentId ||
+                if (result.GetProperty("kind").GetString() != "preparedSave" ||
+                    result.GetProperty("documentId").GetUInt64() != expected.DocumentId ||
                     result.GetProperty("revision").GetUInt64() != expected.Revision ||
-                    length <= 0 || length > MaxDocumentBytes)
+                    length <= 0 || length > maxBytes)
                     throw new InvalidDataException("저장할 문서의 버전 또는 바이트 수가 올바르지 않습니다.");
 
                 SaveLossReport report = Read<SaveLossReport>(result.GetProperty("report"));
-                if (report.SchemaVersion != 1 || report.OutputFormat != formatName || report.Count != report.Losses.Length)
+                if (report.SchemaVersion != 1 || report.OutputFormat != formatName ||
+                    report.Losses is null || report.Count != report.Losses.Length)
                     throw new InvalidDataException("저장 중 손실 보고를 읽을 수 없습니다.");
 
                 byte[] bytes = CopyExactBuffer(buffer, length);
                 cancellation.ThrowIfCancellationRequested();
-                preparedPosition = historyPosition;
-                return new PreparedDocumentSave(expected, token, bytes, report);
+                unsettledSave = true;
+                return new PreparedDocumentSave(expected, token.Value, bytes, report);
             }
             finally
             {
-                ReleaseBuffer(buffer);
+                if (result.TryGetProperty("buffer", out var owned))
+                    ReleaseBuffer(owned.GetUInt64());
             }
         }
-        catch (Exception error)
+        catch (Exception error) when (token.HasValue)
         {
             try
             {
-                CompleteSave(handle, "cancelSave", expected.DocumentId, token);
+                CompleteSave(handle, "cancelSave", expected.DocumentId, token.Value);
             }
             catch (Exception cleanupError)
             {
@@ -184,7 +208,7 @@ internal sealed partial class NativeWorkerDispatcher
 
     private Task<DocumentSaveStatus> CompleteSaveAsync(PreparedDocumentSave prepared, string command) =>
         Dispatch(_ => CompleteSave(EnsureWorker(), command, prepared.Target.DocumentId, prepared.Token),
-            CancellationToken.None);
+            CancellationToken.None, settleSave: true);
 
     private DocumentSaveStatus CompleteSave(ulong handle, string command, ulong documentId, ulong token)
     {
@@ -201,6 +225,7 @@ internal sealed partial class NativeWorkerDispatcher
         }
 
         preparedPosition = null;
+        unsettledSave = false;
         return status with { Dirty = IsDirty };
     }
 }

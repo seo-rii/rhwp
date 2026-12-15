@@ -91,6 +91,12 @@ if (args is ["--status-navigation-contract-only"])
     return;
 }
 
+if (args is ["--background-save-contract-only"])
+{
+    await BackgroundSaveSmoke.RunAsync();
+    return;
+}
+
 if (args is ["--document-recovery-contract-only"])
 {
     await RecoverySmoke.RunAsync();

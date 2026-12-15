@@ -36,7 +36,8 @@ public sealed partial class DocumentEditor : UserControl
     private bool capabilitiesStarted;
     private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
-    private bool DocumentActionsAvailable => !closing && !editorBusy && !directQueueRunning && !picking &&
+    private bool DocumentActionsAvailable => backgroundAutoSave is null &&
+        !closing && !editorBusy && !directQueueRunning && !picking &&
         documentRequest is null && !HasActiveComposition && pageAreaEdit is null;
 
     public DocumentEditor()
@@ -94,7 +95,11 @@ public sealed partial class DocumentEditor : UserControl
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
         dragPointer is null && !PinchOwnsViewport;
 
-    internal Task SettleForTabSwitchAsync() => SettleDirectInputAsync();
+    internal async Task SettleForTabSwitchAsync()
+    {
+        if (backgroundAutoSave is { } saving) await saving.Task;
+        await SettleDirectInputAsync();
+    }
 
     internal FrameworkElement GetTitleBarContent(bool hasBackdrop)
     {
@@ -644,8 +649,9 @@ public sealed partial class DocumentEditor : UserControl
     {
         updateRequest?.Cancel();
         ForgetDownloadedUpdate();
-        await PersistAgentConversationAsync();
         closing = true;
+        if (backgroundAutoSave is { } saving) await saving.Task;
+        await PersistAgentConversationAsync();
         ResetPresentationMetrics();
         FinishOpeningProgress();
         currentWork?.Dispose();

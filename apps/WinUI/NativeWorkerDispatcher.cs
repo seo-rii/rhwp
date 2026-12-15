@@ -29,7 +29,9 @@ internal sealed partial class NativeWorkerDispatcher
     private static readonly Vector128<byte> AlphaShuffle = Vector128.Create(
         (byte)3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
 
-    private readonly BlockingCollection<Action> requests = new(boundedCapacity: 4);
+    // Reserve one FIFO position for settling a prepared token, even under input load.
+    private const int RequestCapacity = 4;
+    private readonly BlockingCollection<Action> requests = new(boundedCapacity: RequestCapacity + 1);
     private readonly object gate = new();
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closing;
@@ -137,7 +139,7 @@ internal sealed partial class NativeWorkerDispatcher
         }, cancellation);
 
     private Task<T> Dispatch<T>(Func<CancellationToken, T> operation, CancellationToken cancellation,
-        bool cancelAfterSuccess = true)
+        bool cancelAfterSuccess = true, bool settleSave = false)
     {
         lock (gate)
         {
@@ -145,7 +147,7 @@ internal sealed partial class NativeWorkerDispatcher
                 throw new InvalidOperationException("The native dispatcher is closing.");
 
             var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!requests.TryAdd(() =>
+            if ((!settleSave && requests.Count >= RequestCapacity) || !requests.TryAdd(() =>
             {
                 try
                 {
@@ -192,14 +194,15 @@ internal sealed partial class NativeWorkerDispatcher
     {
         try
         {
-            foreach (Action request in requests.GetConsumingEnumerable())
+            try
             {
-                request();
-                TrimViewportCache();
+                RunRequests();
             }
-
-            if (worker is ulong handle)
-                CloseWorker(handle);
+            finally
+            {
+                try { AbandonPendingSave(); }
+                finally { if (worker is ulong handle) CloseWorker(handle); }
+            }
             stopped.SetResult();
         }
         catch (Exception error)
@@ -209,6 +212,32 @@ internal sealed partial class NativeWorkerDispatcher
         finally
         {
             requests.Dispose();
+        }
+    }
+
+    private void RunRequests()
+    {
+        int pendingWait = 0;
+        while (!requests.IsCompleted)
+        {
+            // A foreground poll may have unwound after receiving the save.
+            // Its buffer is already ours. Never wait for that request ID twice.
+            if (!closing && pendingSave is { Reply: not null } buffered)
+                WaitForSave(buffered);
+
+            if (requests.TryTake(out Action? request, pendingSave is null ? Timeout.Infinite : pendingWait))
+            {
+                request();
+                TrimViewportCache();
+                pendingWait = 0;
+            }
+            else if (!closing && pendingSave is { } save)
+            {
+                WaitForSave(save);
+                // Without workerWait, poll once immediately and then wait on
+                // the input queue. Otherwise the native wait is already bounded.
+                pendingWait = workerWaitAvailable ? 0 : PollIntervalMs;
+            }
         }
     }
 
@@ -269,7 +298,9 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("Windows x64 native-skia DLL이 필요합니다.");
         }
 
-        using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
+        bool backgroundSave = HasCapability(capabilities, "workerBackgroundSave");
+        using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = backgroundSave ? 2 : 1 } });
+        BackgroundSaveAvailable = backgroundSave;
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
         workerClearCachesAvailable = HasCapability(capabilities, "workerClearCaches");
         tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
@@ -336,6 +367,8 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckDirty(bool discardChanges)
     {
+        if (pendingSave is not null)
+            throw new InvalidOperationException("저장할 문서를 준비하고 있습니다.");
         if (IsDirty && !discardChanges)
             throw new InvalidOperationException("문서를 닫기 전에 변경 사항을 저장할지 확인해야 합니다.");
     }
@@ -572,13 +605,21 @@ internal sealed partial class NativeWorkerDispatcher
                 continue;
             }
 
-            if (completion.GetProperty("requestId").GetUInt64() != requestId)
+            ulong id = completion.GetProperty("requestId").GetUInt64();
+            if (id != requestId)
             {
-                if (completion.TryGetProperty("buffer", out JsonElement buffer))
-                    ReleaseBuffer(buffer.GetUInt64());
-                throw new InvalidDataException("Unexpected native worker request ID.");
+                if (pendingSave is { Reply: null } pending && pending.RequestId == id)
+                {
+                    // Validation may submit cancelSave or await a native saveCleanup.
+                    // Drain the foreground request first to avoid consuming its reply there.
+                    pending.Reply = completion.Clone();
+                    continue;
+                }
+                RejectUnknownReply(completion);
             }
 
+            if (pendingSave is { Reply: not null } save)
+                WaitForSave(save);
             return completion.Clone();
         }
     }

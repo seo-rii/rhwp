@@ -38,6 +38,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.TextShape.cs" Link="NativeWorkerDispatcher.TextShape.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.PageSetup.cs" Link="NativeWorkerDispatcher.PageSetup.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Search.cs" Link="NativeWorkerDispatcher.Search.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.BackgroundSave.cs" Link="NativeWorkerDispatcher.BackgroundSave.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Save.cs" Link="NativeWorkerDispatcher.Save.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Recovery.cs" Link="NativeWorkerDispatcher.Recovery.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.DocumentSnapshot.cs" Link="NativeWorkerDispatcher.DocumentSnapshot.cs" />

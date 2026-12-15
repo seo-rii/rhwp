@@ -36,6 +36,7 @@ public sealed partial class MainWindow : Window
     private bool changingSelection;
     private bool managingDocuments;
     private bool closingWindow;
+    internal bool IsClosingWindow => closingWindow;
     private bool windowClosed;
 
     internal bool IsEmptyTearOutWindow => createdForTabTearOut && tabs.TabItems.Count == 0;
