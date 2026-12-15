@@ -74,6 +74,7 @@
     <Compile Include="../WinUI/TextShapePatch.cs" Link="TextShapePatch.cs" />
     <Compile Include="../WinUI/StatusNavigation.cs" Link="StatusNavigation.cs" />
     <Compile Include="../WinUI/PinchZoomState.cs" Link="PinchZoomState.cs" />
+    <Compile Include="../WinUI/PresentationMetrics.cs" Link="PresentationMetrics.cs" />
     <Compile Include="../../bindings/csharp/RhwpNative.cs" Link="RhwpNative.cs" />
   </ItemGroup>
 </Project>
