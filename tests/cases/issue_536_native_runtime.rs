@@ -112,6 +112,7 @@ fn runtime_input_contract_is_strict_and_debug_redacts_owned_payloads() {
         replace: None,
         bytes: b"private-document".to_vec(),
         password: Some(b"private-password".to_vec()),
+        pdf_layout: None,
     };
     assert!(!format!("{command:?}").contains("private"));
 }
@@ -175,6 +176,7 @@ fn completion_credit_and_input_byte_capacity_reject_without_losing_input() {
             replace: None,
             bytes,
             password: None,
+            pdf_layout: None,
         })
         .unwrap_err();
     assert_eq!(rejected.error, NativeRuntimeError::ByteCapacity);
@@ -193,6 +195,7 @@ fn failed_open_and_failed_begin_edit_preserve_the_previous_owner() {
             replace: Some(original.target()),
             bytes: b"not-a-document".to_vec(),
             password: None,
+            pdf_layout: None,
         })
         .unwrap();
     assert!(next(&mut runtime).result.is_err());
@@ -577,6 +580,7 @@ fn worker_page_dimensions_preserve_mixed_section_geometry() {
             replace: None,
             bytes: std::fs::read(path).unwrap(),
             password: None,
+            pdf_layout: None,
         },
     ));
     let target = opened.target();

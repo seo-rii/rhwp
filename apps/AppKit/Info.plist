@@ -52,6 +52,18 @@
             <key>LSItemContentTypes</key>
             <array><string>org.rhwp.hwpx</string></array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>PDF 문서</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>NSDocumentClass</key>
+            <string>RhwpDocument</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>com.adobe.pdf</string></array>
+        </dict>
     </array>
     <key>UTExportedTypeDeclarations</key>
     <array><dict>

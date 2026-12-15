@@ -10,6 +10,18 @@ public struct NativeTextPosition {
     }
 }
 
+public enum NativePDFLayout: String {
+    case fidelity, editable
+
+    static func detect(_ bytes: Data?, requested: Self?) throws -> Self? {
+        if bytes?.starts(with: "%PDF-".utf8) == true { return requested ?? .fidelity }
+        guard requested == nil else {
+            throw RhwpNativeHostError.failed(code: "invalidArgument", message: "PDF 파일을 선택해 주세요.")
+        }
+        return nil
+    }
+}
+
 public struct NativeDocumentState {
     public let documentID: UInt64
     public let revision: UInt64
@@ -148,6 +160,8 @@ public final class NativeDocumentSession {
 
     private let owner: NativeWorkerOwner
     private let samplingBorder: Int
+    private let pdfLayouts: [String]
+    private let pdfOutputLimit: Int
     private let headerFooterEdit: Bool
     private let watermarkEdit: Bool
     public let clipboardFragmentLimit: Int
@@ -161,6 +175,9 @@ public final class NativeDocumentSession {
             throw RhwpNativeHostError.failed(code: "unsupported", message: "네이티브 Skia 문서 엔진이 필요합니다.")
         }
         samplingBorder = capabilities["workerTileSampling"] as? Bool == true ? 2 : 0
+        pdfLayouts = capabilities["pdfImportLayouts"] as? [String] ?? []
+        pdfOutputLimit = capabilities["documentPdfExport"] as? Bool == true
+            ? min(128 * 1024 * 1024, capabilities["maxDocumentPdfBytes"] as? Int ?? 0) : 0
         headerFooterEdit = capabilities["headerFooterEdit"] as? Bool == true
         watermarkEdit = capabilities["watermarkEdit"] as? Bool == true
         clipboardFragmentLimit = capabilities["richClipboardFragments"] as? Bool == true
@@ -204,16 +221,30 @@ public final class NativeDocumentSession {
         return try await submit(arguments.merging(["op": op, "target": target]) { _, supplied in supplied })
     }
 
-    public func open(_ bytes: Data? = nil) async throws {
+    public func open(_ bytes: Data? = nil, pdfLayout: NativePDFLayout? = nil) async throws {
         try await queued { [self] in
             let reply: [String: Any]
+            let layout = try NativePDFLayout.detect(bytes, requested: pdfLayout)
             if let bytes {
-                reply = try await owner.request(["op": "workerOpen", "replace": NSNull()], data: bytes)
+                var request: [String: Any] = ["op": "workerOpen", "replace": NSNull()]
+                if let layout {
+                    guard pdfLayouts.contains(layout.rawValue) else {
+                        throw RhwpNativeHostError.failed(code: "unsupported", message: "이 문서 엔진은 선택한 PDF 열기 방식을 지원하지 않습니다.")
+                    }
+                    request["pdfLayout"] = layout.rawValue
+                }
+                reply = try await owner.request(request, data: bytes)
             } else { reply = try await submit(["op": "new", "replace": NSNull()]) }
             guard let info = reply["info"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
             state = try NativeDocumentState(info)
             isUntitled = bytes == nil
             isPristineBlank = bytes == nil
+            // A fixed-layout PDF may have no editable first position. Keep the
+            // viewer until the user clicks text, when submitSelection begins editing.
+            if layout == .fidelity {
+                try await refresh()
+                return
+            }
             let snapshot = try await send("accessibility", ["request": ["maxNodes": 1]])
             if let nodes = (snapshot["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]],
                let start = nodes.compactMap({ $0["start"] as? [String: Any] }).first {
@@ -461,6 +492,32 @@ public final class NativeDocumentSession {
         return NativeRasterFrame(pixels: pixels, width: width, height: height, stride: stride,
             originX: frame["originX"] as? Int ?? Int((x * scale).rounded(.down)),
             originY: frame["originY"] as? Int ?? Int((y * scale).rounded(.down)), scale: scale, revision: before.revision)
+    }
+
+    /// Export the current revision without acknowledging a native document save.
+    public func exportDocumentPDF() async throws -> Data {
+        try await queued { [self] in
+            try await finishCompositionNow()
+            guard pdfOutputLimit > 0 else {
+                throw RhwpNativeHostError.failed(code: "unsupported", message: "이 문서 엔진은 문서 전체 PDF 출력을 지원하지 않습니다.")
+            }
+            guard let state, state.pageCount > 0 else { throw RhwpNativeHostError.invalidResponse }
+            let result = try await send("exportDocumentPdf", [
+                "fontGeneration": state.fontGeneration, "maxOutputBytes": pdfOutputLimit,
+            ])
+            guard result["kind"] as? String == "exportedPdf",
+                  let target = result["target"] as? [String: Any],
+                  try nativeNumber(target, "documentId") == state.documentID,
+                  try nativeNumber(target, "revision") == state.revision,
+                  try nativeNumber(result, "fontGeneration") == state.fontGeneration,
+                  try nativeInt(result, "firstPage") == 0,
+                  try nativeInt(result, "pageCount") == state.pageCount,
+                  let data = result["data"] as? Data, data.count <= pdfOutputLimit,
+                  try nativeInt(result, "byteLength") == data.count,
+                  data.starts(with: "%PDF-".utf8), data.suffix(32).range(of: Data("%%EOF".utf8)) != nil
+            else { throw RhwpNativeHostError.invalidResponse }
+            return data
+        }
     }
 
     public func save(format: String, confirmLoss: @escaping (Int) async -> Bool = { _ in false },

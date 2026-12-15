@@ -119,6 +119,7 @@ try {
     }
     foreach ($spec in @(
         @{name='status-progress';args=@('--status-progress-contract-only')},
+        @{name='pdf-open';args=@('--pdf-open',(Join-Path $repo 'pdf/hwp_table_test-hwp-2020.pdf'),$form)},
         @{name='editor-and-pdf';args=@((Join-Path $repo 'samples/hwp-multi-001.hwp'),$form,'--live-pdf')},
         @{name='live-property';args=@('--live-property-contract-only')},
         @{name='explorer-preview-registration';args=@('--explorer-preview-registration-contract-only')},

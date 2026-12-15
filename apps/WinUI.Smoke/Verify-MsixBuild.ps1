@@ -73,7 +73,7 @@ try {
         if (!$identity -or $identity.GetAttribute('Name') -cne 'Rhwp.WinUI' -or $identity.GetAttribute('Publisher') -cne $metadata.publisher -or
             $identity.GetAttribute('Version') -cne $metadata.version -or $identity.GetAttribute('ProcessorArchitecture') -cne 'x64') { throw 'Package identity mismatch.' }
         $types=@($manifest.SelectNodes('//*[local-name()="FileType"]') | ForEach-Object { $_.InnerText })
-        if ($types -cnotcontains '.hwp' -or $types -cnotcontains '.hwpx') { throw 'RHWP file associations are missing.' }
+        if ($types -cnotcontains '.hwp' -or $types -cnotcontains '.hwpx' -or $types -cnotcontains '.pdf') { throw 'RHWP file associations are missing.' }
     }
     finally { $archive.Dispose() }
     $refused=$false

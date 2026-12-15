@@ -39,6 +39,8 @@ public sealed partial class DocumentEditor
             await Task.Yield();
             token.ThrowIfCancellationRequested();
             string suggestedName = Path.GetFileNameWithoutExtension(fileName) ?? UntitledDocumentName;
+            if (PdfSource is not null)
+                suggestedName += " 수정본";
             ExportDestination? destination = await PickExportPathAsync(suggestedName, "PDF 문서", ".pdf", token);
             token.ThrowIfCancellationRequested();
             if (destination is null)

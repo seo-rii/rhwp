@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace Rhwp.WinUI;
 
 internal enum DocumentFormat { Hwp, Hwpx }
-internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint Fingerprint, DocumentFormat? Format)
+internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint Fingerprint, DocumentFormat? Format,
+    PdfOpenLayout? PdfLayout = null)
 {
     private static ReadOnlySpan<byte> HwpContainerMagic => [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
@@ -23,11 +24,15 @@ internal sealed record DocumentFileLocation(string Path, DocumentFileFingerprint
             DocumentFormat.Hwpx when contents.StartsWith("PK\x03\x04"u8) => DocumentFormat.Hwpx,
             _ => null,
         };
-        return new DocumentFileLocation(path, DocumentFileFingerprint.FromBytes(contents), format);
+        return new DocumentFileLocation(path, DocumentFileFingerprint.FromBytes(contents), format,
+            PdfOpenContract.IsPdf(contents) ? PdfOpenLayout.Fidelity : null);
     }
 }
 
-internal sealed record OpenedDocument(PageInfo Page, DocumentFileLocation Location);
+internal sealed record OpenedDocument(PageInfo Page, DocumentFileLocation Location)
+{
+    internal PdfOpenLayout? PdfLayout => Location.PdfLayout;
+}
 internal sealed record SaveLoss(string Code, string Subject, string Path, string Reason, uint? ResourceId);
 internal sealed record SaveLossReport(uint SchemaVersion, string OutputFormat, int Count, SaveLoss[] Losses);
 internal sealed record PreparedDocumentSave(DocumentTarget Target, ulong Token, byte[] Bytes, SaveLossReport Report);

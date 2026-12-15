@@ -14,10 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = ROOT / "workbench-tools/product-sources.json"
 PROFILE = {"lto": "thin", "codegen-units": 16}
 INPUTS = (
-    "apps/AppKit", "apps/WinUI", "apps/WinUI.Smoke", "bindings/Native", "bindings/csharp",
+    "apps/AppKit", "apps/Gtk", "apps/Shared", "apps/WinUI", "apps/WinUI.Smoke", "bindings/Native", "bindings/csharp",
     "bindings/swift", "build.rs", "crates", "data", "src", "template", "ttfs", "vendor",
     "Cargo.lock", "assets/logo", "rhwp-desk/icons", "LICENSE", "THIRD_PARTY.md",
     "THIRD_PARTY_LICENSES.md", "licenses", "samples", "tests/fixtures",
+    "pdf/hwp_table_test-hwp-2020.pdf",
 )
 
 

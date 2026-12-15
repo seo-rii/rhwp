@@ -95,15 +95,59 @@ private func require(_ value: Bool, _ reason: String) throws {
     } catch {
         try? await form.close(); try? await blank.close(); throw error
     }
+    let pdf = directory.appendingPathComponent("source.pdf")
+    try await exercisePDFImport(pdf)
     #if canImport(AppKit)
-    try await exerciseAppKitWindow(directory)
+    try await exerciseAppKitWindow(directory, pdf: pdf)
     #endif
 }
 
+@MainActor private func exercisePDFImport(_ url: URL) async throws {
+    let source = try NativeDocumentSession()
+    let editable = try NativeDocumentSession()
+    do {
+        try await source.open()
+        try await source.text("RHWP PDF preview")
+        let data = try await source.exportDocumentPDF()
+        try require(source.isDirty, "PDF export preserves pending edits")
+        try data.write(to: url, options: .withoutOverwriting)
+        try await editable.open(data, pdfLayout: .editable)
+        try require(editable.state?.pageCount == 1, "editable PDF import")
+        try await editable.close()
+        try await source.close()
+    } catch {
+        try? await editable.close()
+        try? await source.close()
+        throw error
+    }
+}
+
 #if canImport(AppKit)
-@MainActor private func exerciseAppKitWindow(_ directory: URL) async throws {
+@MainActor private func exerciseAppKitWindow(_ directory: URL, pdf: URL) async throws {
     _ = NSApplication.shared
     let controller = RhwpDocumentController()
+    let original = try Data(contentsOf: pdf)
+    let type = try controller.typeForContents(of: pdf)
+    guard type == RhwpDocument.pdfType,
+          let imported = try controller.makeDocument(withContentsOf: pdf, ofType: type) as? RhwpDocument else {
+        throw AcceptanceFailure("AppKit PDF document type")
+    }
+    defer { imported.close() }
+    try await imported.load()
+    guard imported.fileURL == nil, imported.fileType == RhwpDocument.hwpxType,
+          let reader = imported.session, reader.state?.pageCount == 1 else {
+        throw AcceptanceFailure("AppKit PDF must be detached before saving")
+    }
+    let rejected: Bool = await withCheckedContinuation { continuation in
+        imported.save(to: pdf, ofType: RhwpDocument.hwpxType, for: .saveAsOperation) {
+            continuation.resume(returning: $0 != nil)
+        }
+    }
+    try require(rejected, "AppKit must reject saving over the source PDF")
+    let copy = try await reader.exportDocumentPDF()
+    try copy.write(to: directory.appendingPathComponent("copy.pdf"), options: .withoutOverwriting)
+    try require(try Data(contentsOf: pdf) == original, "AppKit PDF export preserves its source")
+
     let closedBeforeLoad = RhwpDocument()
     controller.addDocument(closedBeforeLoad)
     closedBeforeLoad.makeWindowControllers()

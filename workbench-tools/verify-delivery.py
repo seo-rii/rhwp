@@ -11,7 +11,7 @@ import zipfile
 
 
 WINDOWS_CHECKS = frozenset("""
-    toolchain inputs publish smoke-build standalone-runtime status-progress editor-and-pdf
+    toolchain inputs publish smoke-build standalone-runtime status-progress editor-and-pdf pdf-open
     live-property explorer-preview-registration typing-paint local-agent local-agent-page
     local-agent-objects local-agent-formatting local-agent-tables local-agent-pictures pinch-zoom
     gui-live-properties gui-agent-chat gui-workspace-color gui-workspace-toolbar
@@ -95,7 +95,7 @@ def windows(root, revision, pins):
     package = listed_file(client, f"msix/{name}")
     package_digest = checksum(package)
     require(msix["status"] == "passed" and msix["unsignedRejected"] is True and
-            {".hwp", ".hwpx"} <= set(msix["fileTypes"]) and msix["nativeSha256"].lower() == files[dll] and
+            {".hwp", ".hwpx", ".pdf"} <= set(msix["fileTypes"]) and msix["nativeSha256"].lower() == files[dll] and
             msix["packageSha256"].lower() == metadata["sha256"].lower() == package_digest and
             msix["packageBytes"] == package.stat().st_size and
             (package.parent / (name + ".sha256")).read_text(encoding="utf-8-sig").split() ==
@@ -119,6 +119,8 @@ def macos(root, revision, pins):
         info = plistlib.loads(archive.read(base + "Info.plist"))
         require(info["CFBundleIdentifier"] == "kr.rhwp.appkit" and info["CFBundleExecutable"] == "RhwpAppKit",
                 "unexpected AppKit application identity")
+        require(any("com.adobe.pdf" in entry.get("LSItemContentTypes", [])
+                    for entry in info["CFBundleDocumentTypes"]), "AppKit PDF association is missing")
         executable = archive.getinfo(base + "MacOS/RhwpAppKit")
         require(executable.file_size > 0 and (executable.external_attr >> 16) & 0o111,
                 "AppKit executable is missing or cannot be started after extraction")
@@ -132,14 +134,19 @@ def main():
     parser.add_argument("--revision", required=True, help="full qualification build SHA")
     parser.add_argument("--pins", required=True, type=Path, help="product-sources.json from the qualification commit")
     parser.add_argument("--windows", type=Path, help="downloaded Windows artifact directory")
+    parser.add_argument("--linux", type=Path, help="downloaded Linux artifact directory")
     parser.add_argument("--macos", type=Path, help="downloaded macOS artifact directory")
     args = parser.parse_args()
-    if not (args.windows or args.macos) or not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+    if not (args.windows or args.linux or args.macos) or not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         parser.error("provide a full qualification SHA and at least one downloaded platform directory")
     pins = read_json(args.pins)
     result = {"build": args.revision, "core": pins["core"], "app": pins["app"]}
     if args.windows:
         result["windows"] = windows(args.windows.resolve(), args.revision, pins)
+    if args.linux:
+        library = "librhwp_native_ffi.so"
+        files = check_host(args.linux.resolve(), args.revision, pins, "Linux", "x86_64", library)
+        result["linux"] = {"sha256": files[f"lib/{library}"]}
     if args.macos:
         result["macos"] = macos(args.macos.resolve(), args.revision, pins)
     print(json.dumps(result, ensure_ascii=False, indent=2))

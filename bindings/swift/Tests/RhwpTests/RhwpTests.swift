@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(AppKit)
+import AppKit
+#endif
 @testable import Rhwp
 
 final class RhwpTests: XCTestCase {
@@ -42,6 +45,77 @@ final class RhwpTests: XCTestCase {
             XCTAssertFalse(original.matchesPageContentContext(try NativeDocumentState(value)))
         }
     }
+
+    func testPDFSignatureChoosesImportMode() throws {
+        let pdf = Data("%PDF-1.7".utf8)
+        XCTAssertEqual(try NativePDFLayout.detect(pdf, requested: nil), .fidelity)
+        XCTAssertEqual(try NativePDFLayout.detect(pdf, requested: .editable), .editable)
+        XCTAssertNil(try NativePDFLayout.detect(Data("PK".utf8), requested: nil))
+        XCTAssertThrowsError(try NativePDFLayout.detect(Data("PK".utf8), requested: .editable))
+    }
+
+    @MainActor func testPDFImportEditAndExportCopy() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["documentPdfExport"] as? Bool == true, "Requires native-skia")
+        let pdf = try Data(contentsOf: repoRoot().appendingPathComponent("pdf/hwp_table_test-hwp-2020.pdf"))
+        let original = try NativeDocumentSession()
+        let editable = try NativeDocumentSession()
+        let copy = try NativeDocumentSession()
+        do {
+            try await original.open(pdf)
+            XCTAssertEqual(original.state?.pageCount, 3)
+            try await editable.open(pdf, pdfLayout: .editable)
+            let result = try await editable.query("accessibility", ["request": ["maxNodes": 128]])
+            let nodes = try XCTUnwrap((result["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]])
+            let cell = try XCTUnwrap(nodes.first { ($0["text"] as? String)?.contains("편집") == true })
+            let start = try XCTUnwrap(cell["start"] as? [String: Any])
+            try await editable.edit("setSelection", ["selection": ["anchor": start, "focus": start]])
+            try await editable.text("AppKitPDF")
+            let revision = editable.state?.revision
+            let exported = try await editable.exportDocumentPDF()
+            XCTAssertEqual(editable.state?.revision, revision)
+            XCTAssertTrue(editable.isDirty)
+            XCTAssertEqual(editable.state?.canUndo, true)
+            try await copy.open(exported, pdfLayout: .editable)
+            XCTAssertEqual(copy.state?.pageCount, 3)
+            let reopened = try await copy.query("accessibility", ["request": ["maxNodes": 128]])
+            let text = try XCTUnwrap((reopened["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]])
+            XCTAssertTrue(text.contains { ($0["text"] as? String)?.contains("AppKitPDF") == true })
+            try await original.close()
+            try await editable.close()
+            try await copy.close()
+        } catch {
+            try? await original.close()
+            try? await editable.close()
+            try? await copy.close()
+            throw error
+        }
+    }
+
+    #if canImport(AppKit)
+    @MainActor func testPDFDisguisedAsHWPXIsNeverASaveTarget() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["documentPdfExport"] as? Bool == true, "Requires native-skia")
+        let pdf = try Data(contentsOf: repoRoot().appendingPathComponent("pdf/hwp_table_test-hwp-2020.pdf"))
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).hwpx")
+        try pdf.write(to: source, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let document = RhwpDocument()
+        defer { document.close() }
+        document.fileURL = source
+        document.fileType = RhwpDocument.hwpxType
+        try document.read(from: pdf, ofType: RhwpDocument.hwpxType)
+        try await document.load()
+        XCTAssertNil(document.fileURL)
+        let error: Error? = await withCheckedContinuation { continuation in
+            document.save(to: source, ofType: RhwpDocument.hwpxType, for: .saveAsOperation) {
+                continuation.resume(returning: $0)
+            }
+        }
+        XCTAssertNotNil(error)
+        XCTAssertEqual(try Data(contentsOf: source), pdf)
+    }
+    #endif
 
     func testReadTextCallsNativeLibraryWithoutExportingTxt() throws {
         let inputFile = repoRoot().appendingPathComponent("samples/KTX.hwp")

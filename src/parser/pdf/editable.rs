@@ -836,6 +836,16 @@ pub(super) fn reflow(
                 .map(|(f, _)| f.top)
                 .reduce(f32::min)
         }))?;
+        if page_tops.is_empty() {
+            // Every recognized frame was a running header/footer or lay outside
+            // the column boxes (short text repeated on each page, table-only
+            // pages). No body flow remains: keep the positioned pages.
+            for page in &run {
+                let section = allocation.clone_section(&old[page.section - base])?;
+                allocation.push(&mut doc.sections, section)?;
+            }
+            continue;
+        }
         let body_top = median(page_tops)?;
         for (page, owners) in run.iter().zip(placed.iter_mut()) {
             for (frame, owner) in page.frames.iter().zip(owners.iter_mut()) {
