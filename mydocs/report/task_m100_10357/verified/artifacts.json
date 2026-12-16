@@ -1,0 +1,14 @@
+{
+  "source_sha": "70448b3204df4a81154a4148799c620500008672",
+  "source_dirty": false,
+  "profile": "release",
+  "cargo_lock_sha256": "a6e9fe25a7f40d1ed0d406584758266a931013e19a448b9a26c67d54c8bec36e",
+  "success": true,
+  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+  "wasm_pack": "wasm-pack 0.14.0",
+  "sha256": {
+    "rhwp": "6dd7a106c2e9f63caa37540d608c6e98305dceb6d811d60adfbbc9018c6c98f5",
+    "pkg/rhwp_bg.wasm": "38d91e1754c1959570b0809e32ead9e681f13e1f178f5a795fed03b34226068b",
+    "pkg/rhwp.js": "5f2a7903c43a3ceff7687387b41759ca30af1ffc49e1137fc6773a243eb19ad9"
+  }
+}
