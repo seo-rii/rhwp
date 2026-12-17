@@ -511,7 +511,6 @@ enum HostRequest {
         worker: u64,
         progress_request_id: Option<NativeRequestId>,
         wait_ms: Option<u64>,
-        progress_request_id: Option<NativeRequestId>,
     },
     WorkerCancel {
         worker: u64,

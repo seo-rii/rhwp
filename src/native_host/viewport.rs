@@ -26,8 +26,7 @@ impl NativeDocumentSession {
                 if cancelled() {
                     return Ok(None);
                 }
-                let session = Self::open_bytes(bytes, password)?;
-                return Ok((!cancelled()).then_some(session));
+                return Self::open_bytes_while(bytes, password, &|| !cancelled());
             }
             Err(error) => return Err(error.into()),
         };
