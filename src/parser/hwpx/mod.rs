@@ -21,7 +21,9 @@ pub mod utils;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::bin_data::{BinData, BinDataContent, BinDataType, MAX_BIN_DATA_BYTES};
+use crate::model::bin_data::{
+    BinData, BinDataContent, BinDataReadCache, BinDataType, MAX_BIN_DATA_BYTES,
+};
 use crate::model::document::{Document, FileHeader, HwpVersion, Section};
 
 fn is_internal_bin_data_href(href: &str) -> bool {
@@ -73,6 +75,7 @@ fn normalize_ole_bytes(mut data: Vec<u8>) -> Vec<u8> {
 /// 이미지는 deflate 압축 상태이므로, 원본 컨테이너만 들고 있다가 실제로
 /// 렌더·직렬화되는 항목만 그때 푼다.
 struct HwpxBinResolver {
+    cache: Option<BinDataReadCache>,
     reader: std::sync::Mutex<reader::HwpxReader>,
     /// 선두 size prefix 정규화가 필요한 내부 OLE 엔트리 경로
     ole_hrefs: HashSet<String>,
@@ -83,6 +86,27 @@ impl std::fmt::Debug for HwpxBinResolver {
         f.debug_struct("HwpxBinResolver")
             .field("ole_hrefs", &self.ole_hrefs.len())
             .finish()
+    }
+}
+
+impl HwpxBinResolver {
+    fn read_limited(&self, key: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let decoded = self
+            .reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_file_bytes_limited(key, max_bytes);
+        match decoded {
+            Ok(data) => Some(if self.ole_hrefs.contains(key) {
+                normalize_ole_bytes(data)
+            } else {
+                data
+            }),
+            Err(error) => {
+                eprintln!("경고: BinData '{}' bounded 로드 실패: {}", key, error);
+                None
+            }
+        }
     }
 }
 
@@ -112,21 +136,23 @@ impl crate::model::bin_data::BinDataResolver for HwpxBinResolver {
         }
     }
 
+    fn allows_document_cache(&self) -> bool {
+        self.cache.is_some()
+    }
+
     fn resolve_limited(&self, key: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        let mut reader = match self.reader.lock() {
-            Ok(reader) => reader,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match reader.read_file_bytes_limited(key, max_bytes) {
-            Ok(data) => Some(if self.ole_hrefs.contains(key) {
-                normalize_ole_bytes(data)
-            } else {
-                data
-            }),
-            Err(error) => {
-                eprintln!("경고: BinData '{}' bounded 로드 실패: {}", key, error);
-                None
-            }
+        let read = || self.read_limited(key, max_bytes);
+        match &self.cache {
+            Some(cache) => cache.load_limited(key, max_bytes, read),
+            None => read(),
+        }
+    }
+
+    fn resolve_limited_shared(&self, key: &str, max_bytes: usize) -> Option<std::sync::Arc<[u8]>> {
+        let read = || self.read_limited(key, max_bytes);
+        match &self.cache {
+            Some(cache) => cache.load_limited_shared(key, max_bytes, read),
+            None => read().map(Into::into),
         }
     }
 
@@ -179,6 +205,10 @@ pub enum HwpxError {
     /// [Issue #1946] 비밀번호 암호화 HWPX(ODF encryption-data, AES-256-CBC).
     /// 비밀번호 없이 열었으므로 암호문을 UTF-8 로 오독하지 않고 명확히 분류한다.
     Encrypted(String),
+    /// [Issue #8561] 배포용 HWPX(`content.hpf` 루트 `hpf:distribution="1"` + ODF encryption-data).
+    /// 한컴은 사용자 입력 없이 여는 키를 쓰지만 그 유도 규칙의 공개 사양이 없어 지원하지 않는다.
+    /// 비밀번호 문서(`Encrypted`)와 구분해 사용자가 존재하지 않는 비밀번호를 찾지 않게 한다.
+    DistributionProtected(String),
     /// ODF 암호화 방식이 현재 지원 계약과 다르거나 manifest가 손상됐다.
     UnsupportedEncryption(String),
     /// 비밀번호 불일치 또는 암호문/압축 payload 손상.
@@ -192,7 +222,10 @@ pub enum HwpxError {
 impl HwpxError {
     /// 암호화 문서 여부 — 배치 게이트의 ENCRYPTED_SKIP 분류에 사용.
     pub fn is_encrypted(&self) -> bool {
-        matches!(self, HwpxError::Encrypted(_))
+        matches!(
+            self,
+            HwpxError::Encrypted(_) | HwpxError::DistributionProtected(_)
+        )
     }
 }
 
@@ -205,6 +238,7 @@ impl std::fmt::Display for HwpxError {
             HwpxError::MissingFile(e) => write!(f, "필수 파일 누락: {}", e),
             HwpxError::ConversionError(e) => write!(f, "변환 오류: {}", e),
             HwpxError::Encrypted(e) => write!(f, "암호화된 문서: {}", e),
+            HwpxError::DistributionProtected(e) => write!(f, "배포용 HWPX: {}", e),
             HwpxError::UnsupportedEncryption(e) => {
                 write!(f, "지원하지 않는 HWPX 암호화 방식: {}", e)
             }
@@ -254,6 +288,62 @@ fn detect_odf_encryption(manifest_bytes: &[u8]) -> Option<String> {
         "ODF encryption-data 감지 ({}{}) — 비밀번호 보호 문서",
         algo, kdf
     ))
+}
+
+/// [Issue #8561] `Contents/content.hpf` 루트 요소가 배포용 표식(`distribution="1"`)을 갖는가.
+/// 접두어(`hpf:`)는 문서마다 다를 수 있어 지역 이름으로 본다. content.hpf 는 배포용
+/// 문서에서도 평문이다(manifest 의 encryption-data 엔트리 목록에 없다).
+fn content_hpf_declares_distribution(content_hpf: &[u8]) -> bool {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(content_hpf);
+    let root = loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) => break tag,
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    };
+    root.local_name().as_ref() == "package"
+        && root.attributes().flatten().any(|attribute| {
+            attribute.key.local_name().as_ref() == "distribution"
+                && attribute
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .is_ok_and(|value| value == "1")
+        })
+}
+
+/// [Issue #8561] ODF 암호 패키지가 배포용이면 그 사실을 설명하는 오류를 돌려준다.
+fn distribution_protection(reader: &mut reader::HwpxReader) -> Option<HwpxError> {
+    let content_hpf = reader
+        .read_xml_bytes_limited("Contents/content.hpf", reader::MAX_XML_SIZE)
+        .ok()?;
+    content_hpf_declares_distribution(&content_hpf).then(|| {
+        HwpxError::DistributionProtected(
+            concat!(
+                "content.hpf 루트 hpf:distribution=\"1\" + ODF encryption-data — ",
+                "배포용 문서의 복호화 키 규칙은 공개 사양이 없어 지원하지 않습니다"
+            )
+            .to_string(),
+        )
+    })
+}
+
+/// 비밀번호 경로도 복호화를 시도하기 전에 배포용 패키지를 구분한다. 배포용 문서에는
+/// 사용자 비밀번호가 없으므로 어떤 입력도 「비밀번호 불일치」가 아니다.
+fn reject_distribution_package(data: &[u8]) -> Result<(), HwpxError> {
+    let mut reader = reader::HwpxReader::open_with_reservation(data, None)?;
+    let encrypted = reader
+        .read_xml_bytes_limited("META-INF/manifest.xml", reader::MAX_XML_SIZE)
+        .ok()
+        .is_some_and(|manifest| detect_odf_encryption(&manifest).is_some());
+    match encrypted
+        .then(|| distribution_protection(&mut reader))
+        .flatten()
+    {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 impl From<zip::result::ZipError> for HwpxError {
@@ -524,6 +614,9 @@ fn parse_hwpx_package_while(
     match reader.read_xml_bytes_limited("META-INF/manifest.xml", reader::MAX_XML_SIZE) {
         Ok(manifest) => {
             if let Some(detail) = detect_odf_encryption(&manifest) {
+                if let Some(error) = distribution_protection(&mut reader) {
+                    return Err(error);
+                }
                 return Err(HwpxError::Encrypted(detail));
             }
         }
@@ -895,6 +988,8 @@ fn parse_hwpx_package_while(
         .collect();
     let bin_resolver: std::sync::Arc<dyn crate::model::bin_data::BinDataResolver> =
         std::sync::Arc::new(HwpxBinResolver {
+            // PDF 변환 중 예약된 읽기는 매번 취소 여부와 할당 예산을 확인한다.
+            cache: reservation.is_none().then(BinDataReadCache::default),
             reader: std::sync::Mutex::new(reader::HwpxReader::open_with_reservation(
                 data,
                 reservation.clone(),
@@ -904,13 +999,14 @@ fn parse_hwpx_package_while(
 
     let mut bin_data_content = Vec::new();
     for (i, item) in package_info.bin_data_items.iter().enumerate() {
-        // [Task #873] isEmbeded="0" (외부 file 참조) 는 ZIP 영역 영역 부재. skip.
-        // populate_link_image_paths + populate_external_images_from_dir 가 후처리.
+        // 외부 그림은 ZIP에 바이트가 없어도 manifest 순번을 사용한다.
+        // 빈 슬롯을 남겨 뒤쪽의 내장 그림이 원래 순번을 유지하도록 한다.
         //
         // Issue #1283: 일부 HWPX는 ZIP 내부 OLE(`BinData/*.ole`)에도 isEmbeded="0"을
         // 기록한다. 이 경우는 외부 링크가 아니므로 로드해야 기존 OLE `/Contents`
         // 차트 렌더러가 동작한다.
         if !item.is_embedded && !is_internal_ole_package_item(item) {
+            bin_data_content.push(crate::model::bin_data::link_slot());
             continue;
         }
         bin_data_content.push(BinDataContent {
@@ -925,20 +1021,19 @@ fn parse_hwpx_package_while(
 
     // 5-1. Chart/*.xml (OOXML 차트) 로딩 — bin_data_id = 60000+N, extension="ooxml_chart"
     // section 파서에서 <hp:chart chartIDRef="Chart/chartN.xml">를 만나면 동일 ID의 OleShape 생성
+    // [#9884] 지운 차트를 뺀 저장본은 번호에 빈 자리가 있다(예: chart2~4 만). 빈 번호에서
+    // 멈추면 뒤 차트를 모두 잃으므로 건너뛴다.
     for n in 1..=64u16 {
         if !keep_opening() {
             return Ok(None);
         }
         let path = format!("Chart/chart{}.xml", n);
-        match reader.read_file_bytes(&path) {
-            Ok(data) => {
-                bin_data_content.push(BinDataContent {
-                    id: 60000 + n,
-                    data: data.into(),
-                    extension: "ooxml_chart".to_string(),
-                });
-            }
-            Err(_) => break,
+        if let Ok(data) = reader.read_file_bytes(&path) {
+            bin_data_content.push(BinDataContent {
+                id: 60000 + n,
+                data: data.into(),
+                extension: "ooxml_chart".to_string(),
+            });
         }
     }
 
@@ -997,6 +1092,7 @@ fn parse_hwpx_package_while(
             hwpx_lineage: false,
             hft_ascii_halfwidth_witnessed: false,
             stored_rows_before_hancom_2020: false,
+            hancom_save_major: None,
         },
     };
     // HWP3-origin 마커가 있으면 계보를 복원한다 — 직파싱 HWP3 와 같은
@@ -1079,15 +1175,29 @@ pub(super) fn parse_hwpx_for_open_while(
         return Ok(None);
     }
     let decrypted = match password {
-        Some(password) => crypto::decrypt_hwpx_package(data, password)?,
+        Some(password) => {
+            reject_distribution_package(data)?;
+            crypto::decrypt_hwpx_package(data, password)?
+        }
         None => None,
     };
-    parse_hwpx_package_while(
+    let Some(mut document) = parse_hwpx_package_while(
         decrypted.as_deref().unwrap_or(data),
         None,
         recover_legacy_alpha,
         keep_opening,
-    )
+    )?
+    else {
+        return Ok(None);
+    };
+    // 암호를 풀어 연 패키지는 원본이 암호 문서다. HWP5 의 FileHeader 암호 플래그와 같은 뜻으로
+    // `header.encrypted` 를 세운다(문서 정보·info·explain·explore 가 읽는다). 저장은 이 값으로
+    // 암호를 걸지 않는다 — HWP 저장은 비밀번호를 받을 때만 걸고 그 밖에는 플래그를 지우며,
+    // HWPX 저장은 이 값을 읽지 않는다.
+    if decrypted.is_some() {
+        document.header.encrypted = true;
+    }
+    Ok(Some(document))
 }
 
 fn resolve_embedded_font_references(

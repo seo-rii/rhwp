@@ -67,9 +67,7 @@ pub(super) fn typeface_from_data(
     bytes: &[u8],
     face_index: u32,
 ) -> Option<Typeface> {
-    open_font_data(font_mgr, Data::new_copy(bytes), face_index, |standalone| {
-        Data::new_with_owner(standalone.into_boxed_slice())
-    })
+    typeface_from_snapshot(font_mgr, &copy_font_source(bytes), face_index)
 }
 
 fn open_font_data(

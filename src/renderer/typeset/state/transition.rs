@@ -20,6 +20,7 @@ impl TypesetState {
                 pages: Vec::new(),
                 current_items: Vec::new(),
                 saved_empty_run: None,
+                empty_prefix_consumed_reset: false,
                 paragraph_fragment_content_bottoms: Default::default(),
                 current_height: 0.0,
                 current_start_height: 0.0,
@@ -53,6 +54,7 @@ impl TypesetState {
                 deferred_hwpx_note_body: false,
                 current_bottom_fixed_exclusion: 0.0,
                 bottom_fixed_consumed_flow: 0.0,
+                current_bottom_fixed_band_bottom: 0.0,
                 page_has_page_abs_top_table: false,
                 defer_host_line_item_para: None,
                 is_first_footnote_on_page: true,
@@ -99,6 +101,7 @@ impl TypesetState {
                 prefilled_paras: std::collections::HashSet::new(),
                 prefilled_line_prefixes: std::collections::HashMap::new(),
                 pre_emitted_host_paras: std::collections::HashSet::new(),
+                pre_emitted_host_tails: std::collections::HashMap::new(),
                 restart_block_table_para: None,
                 pre_emitted_host_heights: std::collections::HashMap::new(),
                 pre_emitted_host_content_heights: std::collections::HashMap::new(),
@@ -114,7 +117,7 @@ impl TypesetState {
                 hidden_empty_paras: std::collections::HashSet::new(),
                 page_tail_spilled_floats: std::collections::HashSet::new(),
                 endnotes: Vec::new(),
-                endnote_paragraphs: Vec::new(),
+                endnote_paragraphs: Default::default(),
                 reissued_endnote_rows: std::collections::HashMap::new(),
                 endnote_para_sources: Vec::new(),
                 endnote_para_base: None,
@@ -132,6 +135,7 @@ impl TypesetState {
                 wrap_around_derived_band: false,
                 behind_float_table_para: None,
                 next_para_first_stored_vpos: None,
+                prev_para_stored_end_vpos: None,
                 stored_ladder_keeps_empty_line: false,
                 next_para_lane_probe: None,
                 next_para_is_empty_float_table_anchor: false,
@@ -190,6 +194,7 @@ impl TypesetState {
         self.data.vpos_page_base = None;
         self.data.vpos_lazy_base = None;
         self.data.vpos_stored_column_origin = None;
+        self.data.empty_prefix_consumed_reset = false;
         self.data.vpos_page_base_stored = false;
         self.data.vpos_ladder_dirty = false;
         self.data.vpos_compacted_stored_delta = 0.0;
@@ -232,11 +237,21 @@ impl TypesetState {
             .iter()
             .find(|line| !crate::renderer::typeset::is_synthetic_line_seg(line));
         if let (true, Some(seg)) = (stored_layout, stored_line) {
-            let stored_y = crate::renderer::hwpunit_to_px(
-                seg.vertical_pos
-                    .saturating_sub(self.data.vpos_page_base.unwrap_or(0)),
-                dpi,
-            );
+            // 저장 원점(`vpos_page_base`)은 단의 흐름 기준점(`vpos_col_anchor`)에 놓인다. 쪽
+            // 첫머리를 앞 쪽에서 이월한 개체가 차지하면 그 기준점은 0 이 아니다(2006 동해명칭
+            // 보고서 22쪽: 이월 그림 793.2px 아래 첫 문단 vpos 59491 이 원점, 다음 그림의 기준
+            // 문단 pi=266 vpos 64491 은 66.7px 이 아니라 859.9px).
+            let column_anchor = if self.data.vpos_page_base.is_some() {
+                self.data.vpos_col_anchor
+            } else {
+                0.0
+            };
+            let stored_y = column_anchor
+                + crate::renderer::hwpunit_to_px(
+                    seg.vertical_pos
+                        .saturating_sub(self.data.vpos_page_base.unwrap_or(0)),
+                    dpi,
+                );
             return (stored_y.is_finite() && stored_y >= 0.0).then(|| flow_y.min(stored_y));
         }
         if stored_line.is_some() {
@@ -296,6 +311,16 @@ impl TypesetState {
             );
         }
         available
+    }
+
+    /// 본문 영역 위끝(용지 기준 px).
+    pub(in crate::renderer::typeset) fn body_top(&self) -> f64 {
+        self.data.layout.body_area.y
+    }
+
+    /// 용지 높이(px).
+    pub(in crate::renderer::typeset) fn page_height(&self) -> f64 {
+        self.data.layout.page_height
     }
 
     /// 기본 가용 높이 (각주/존 미차감)
@@ -422,6 +447,7 @@ impl TypesetState {
             paragraph_y: column.y + paragraph_top.unwrap_or(0.0),
             alignment: style.map_or(crate::model::style::Alignment::Left, |s| s.alignment),
             dpi: self.data.layout.dpi,
+            page_number: 0,
         };
         let exclusion = match &para.controls[control_index] {
             Control::Picture(picture) => {
@@ -566,6 +592,7 @@ impl TypesetState {
             paragraph_y: column.y,
             alignment: crate::model::style::Alignment::Left,
             dpi: self.data.layout.dpi,
+            page_number: 0,
         };
         let Some((top, bottom)) = frame.page_anchored_topbottom_band(control) else {
             return;
@@ -604,6 +631,7 @@ impl TypesetState {
             paragraph_y: column.y,
             alignment: crate::model::style::Alignment::Left,
             dpi: self.data.layout.dpi,
+            page_number: 0,
         };
         let (top, bottom) = frame.page_anchored_topbottom_table_band(table)?;
         Some((top - column.y, bottom - column.y))
@@ -650,6 +678,7 @@ impl TypesetState {
             paragraph_y: column.y,
             alignment: crate::model::style::Alignment::Left,
             dpi: self.data.layout.dpi,
+            page_number: 0,
         };
         let current_height = self.data.current_height;
         // 떠나는 쪽 말미에 남긴 개체(#7696 spill)는 이 쪽에 밴드가 없다.
@@ -668,6 +697,110 @@ impl TypesetState {
                 .page_anchored_bands
                 .push(crate::renderer::typeset::VisibleFloatExclusion {
                     para_index,
+                    top,
+                    bottom,
+                });
+        }
+    }
+
+    /// [#8481] 쪽 첫 문단의 저장 줄이 **같은 저장 쪽의 뒤 문단**이 품은 쪽·종이 기준 자리차지
+    /// 개체의 밴드 아래끝에서 시작하면, 그 밴드를 쪽 머리 문단의 시작 판정에 먼저 싣는다.
+    ///
+    /// 쪽·종이 기준 개체의 상자는 host 문단의 흐름 위치와 무관하게 그 쪽의 절대 위치에 놓인다.
+    /// 한/글은 host 가 쪽 중간에 있어도 쪽 머리의 밴드에서 앞 문단을 밴드 아래로 보낸다.
+    /// 저장 사다리: 1490000-201900079 9쪽 「그림 목차」(pi=127) 제목 상자 — 종이 오프셋 7654 +
+    /// 높이 4801 + 바깥 아래 2835 − 본문 위 11625 = 3665, 쪽 첫 문단(pi=111) 첫 줄 vpos 3668.
+    ///
+    /// 뒤 문단이 이 쪽에 놓인다는 근거는 저장 줄뿐이므로, 저장 쪽 안에서(첫 줄 vpos 가
+    /// 되감기지 않는 동안) 찾은 밴드가 단 위끝을 덮고 아래끝이 쪽 첫 저장 줄과 1px 안에서
+    /// 같을 때만 싣는다. 저장 줄이 없거나 맞지 않는 입력은 종전처럼 host 방출 뒤에만 민다.
+    pub(in crate::renderer::typeset) fn register_stored_later_host_page_anchored_bands(
+        &mut self,
+        para_index: usize,
+        paragraphs: &[Paragraph],
+    ) {
+        if !self.data.current_items.is_empty()
+            || self.data.current_height > 0.5
+            || !(self.data.profile.hwp5_stored_pagination_layout()
+                || self.data.profile.hwpx_stored_layout())
+        {
+            return;
+        }
+        let Some(first_vpos) = paragraphs
+            .get(para_index)
+            .and_then(|para| para.line_segs.first())
+            .map(|seg| seg.vertical_pos)
+            .filter(|vpos| *vpos > 0)
+        else {
+            return;
+        };
+        let dpi = self.data.layout.dpi;
+        let first_y = crate::renderer::hwpunit_to_px(first_vpos, dpi);
+        let column = self.inline_flow_column();
+        let paper = crate::renderer::page_layout::LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: self.data.layout.page_width,
+            height: self.data.layout.page_height,
+        };
+        let frame = crate::renderer::float_placement::ObjectPlacementFrame {
+            container: &column,
+            column: &column,
+            body: &self.data.layout.body_area,
+            paper: &paper,
+            paragraph_y: column.y,
+            alignment: crate::model::style::Alignment::Left,
+            dpi,
+            page_number: 0,
+        };
+        let mut found = Vec::new();
+        let mut prev_vpos = paragraphs[para_index]
+            .line_segs
+            .iter()
+            .map(|seg| seg.vertical_pos)
+            .max()
+            .unwrap_or(first_vpos);
+        if paragraphs[para_index]
+            .line_segs
+            .windows(2)
+            .any(|pair| pair[1].vertical_pos <= pair[0].vertical_pos)
+        {
+            return;
+        }
+        for (host_index, host) in paragraphs.iter().enumerate().skip(para_index + 1) {
+            let Some(host_first) = host.line_segs.first().map(|seg| seg.vertical_pos) else {
+                break;
+            };
+            // 첫 줄이 되감기면 다음 저장 쪽이다.
+            if host_first <= prev_vpos {
+                break;
+            }
+            for control in &host.controls {
+                let Some((top, bottom)) = frame.page_anchored_topbottom_band(control) else {
+                    continue;
+                };
+                let (top, bottom) = (top - column.y, bottom - column.y);
+                if top <= 0.5 && (bottom - first_y).abs() <= 1.0 {
+                    found.push((host_index, top, bottom));
+                }
+            }
+            if host
+                .line_segs
+                .windows(2)
+                .any(|pair| pair[1].vertical_pos <= pair[0].vertical_pos)
+            {
+                break;
+            }
+            prev_vpos = host
+                .line_segs
+                .last()
+                .map_or(host_first, |seg| seg.vertical_pos);
+        }
+        for (host_index, top, bottom) in found {
+            self.data
+                .page_anchored_bands
+                .push(crate::renderer::typeset::VisibleFloatExclusion {
+                    para_index: host_index,
                     top,
                     bottom,
                 });
@@ -743,6 +876,7 @@ impl TypesetState {
             paragraph_y: column.y,
             alignment: crate::model::style::Alignment::Left,
             dpi: self.data.layout.dpi,
+            page_number: 0,
         };
         frame.page_anchored_square_table_exclusion(table)
     }
@@ -1016,6 +1150,7 @@ impl TypesetState {
                     paragraph_y: column.y,
                     alignment: crate::model::style::Alignment::Left,
                     dpi,
+                    page_number: 0,
                 };
                 let first_line = para
                     .line_segs
@@ -1068,14 +1203,18 @@ impl TypesetState {
             {
                 continue;
             }
+            // [#10447] 첫 줄에 앵커돼 그 첫 줄을 자기 아래로 민 개체도 같다. 첫 줄 vpos 가
+            // `문단 원점 + 개체 상자` 인 사다리에서 띠는 리셋된 첫 줄 위, 새 쪽에 있다
+            // (2006 동해명칭 보고서 문단 561·722, 한/글 2020 Print 는 그림을 다음 쪽 맨 위에 그린다).
+            if crate::renderer::layout::control_line_seg_index(para, ctrl_idx) == Some(0)
+                && crate::renderer::layout::stored_own_band_first_line_origin_hu(para).is_some()
+            {
+                continue;
+            }
             // [#9396] 마지막 줄 앵커 개체가 다음 문단을 밀어낸 띠는 새 쪽의 저장 사다리
             // 안에 있다. 한/글은 개체를 host 의 줄과 함께 새 쪽에 그린다.
             if crate::renderer::layout::stored_band_after_last_anchor_line_offset_hu(
-                para,
-                next,
-                common,
-                i64::from(common.margin.top) + i64::from(common.margin.bottom),
-                ctrl_idx,
+                para, next, common, dpi, ctrl_idx,
             )
             .is_some()
             {
@@ -1378,6 +1517,7 @@ impl TypesetState {
         self.data.deferred_hwpx_note_body = false;
         self.data.current_bottom_fixed_exclusion = 0.0;
         self.data.bottom_fixed_consumed_flow = 0.0;
+        self.data.current_bottom_fixed_band_bottom = 0.0;
         self.data.page_has_page_abs_top_table = false;
         self.data.is_first_footnote_on_page = true;
         self.data.current_page_has_footnote_separator = false;

@@ -18,9 +18,22 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::control::Control;
-use crate::model::document::Document;
+use crate::model::document::{
+    Document, HWP3_ORIGIN_HWPX_MARKER_PATH, HWP5_ORIGIN_HWPX_MARKER_PATH,
+};
 use crate::serializer::content_loss::{ContentLossReport, SerializedFormat};
 use crate::serializer::SerializeError;
+
+pub(super) fn is_native_hwpx_source(doc: &Document) -> bool {
+    doc.provenance.format == crate::model::provenance::SourceFormat::Hwpx
+        && !has_rhwp_origin_marker(doc)
+}
+
+fn has_rhwp_origin_marker(doc: &Document) -> bool {
+    [HWP5_ORIGIN_HWPX_MARKER_PATH, HWP3_ORIGIN_HWPX_MARKER_PATH]
+        .iter()
+        .any(|path| doc.hwpx_aux_entry(path).is_some())
+}
 
 /// 양방향 ID 풀 — 등록된 ID와 참조된 ID를 추적한다.
 #[derive(Debug, Default)]
@@ -139,8 +152,10 @@ pub struct SerializeContext {
     /// 오히려 축이 더 어긋나 여전히 멈춘다(실측). `render_control_slot_tracked` 가
     /// "아무것도 방출하지 않은 슬롯" 으로 세어 `#5943` 의 축 보정이 그대로 걸리도록,
     /// 접을 때는 **XML 을 한 글자도 내지 않는다**.
+    /// `None`은 원본 HWPX의 비표시 위치 슬롯을 모두 보존하는 문단이다.
     /// `render_runs`의 호출 스코프에서만 사용하며, 중첩 문단 종료 시 부모 상태를 복원한다.
-    pub(crate) para_page_num_pos_emitted: bool,
+    pub(crate) para_page_num_pos_emitted: Option<bool>,
+    pub(super) native_hwpx_source: bool,
     /// 문서 전역 문단 ID 카운터 — `<hp:p id="...">` 에 발급한다.
     para_id_counter: u32,
     /// HWP3 전용 Hyperlink control을 HWPX `fieldBegin`으로 승격할 때 쓰는 ID.
@@ -204,7 +219,8 @@ impl Default for SerializeContext {
             bin_data_map: HashMap::new(),
             bin_seq_to_storage: HashMap::new(),
             chart_entries: Vec::new(),
-            para_page_num_pos_emitted: false,
+            para_page_num_pos_emitted: Some(false),
+            native_hwpx_source: false,
             para_id_counter: 0,
             generated_hyperlink_id: u32::MAX,
             sub_list_depth: 0,
@@ -263,16 +279,9 @@ impl SerializeContext {
         // [#7526] rhwp 원본 마커를 싣는 산출물은 rhwp 축 계약을 따른다. 그 파일에서 읽은
         // 문단은 이미 그 축이고(`hwpx_axis_shift` 0 아님), 편집으로 다시 조판한 문단만
         // HWP5 축이라 문단마다 가른다(`render_paragraph_parts`).
-        let rhwp_origin_marker = [
-            crate::model::document::HWP5_ORIGIN_HWPX_MARKER_PATH,
-            crate::model::document::HWP3_ORIGIN_HWPX_MARKER_PATH,
-        ]
-        .iter()
-        .any(|path| doc.hwpx_aux_entry(path).is_some());
-        ctx.line_segs_on_hwpx_axis = (doc.provenance.format
-            == crate::model::provenance::SourceFormat::Hwpx
-            || doc.provenance.hwpx_lineage)
-            && !rhwp_origin_marker;
+        ctx.native_hwpx_source = is_native_hwpx_source(doc);
+        ctx.line_segs_on_hwpx_axis =
+            ctx.native_hwpx_source || (doc.provenance.hwpx_lineage && !has_rhwp_origin_marker(doc));
 
         // CharShape, ParaShape, BorderFill, TabDef, Numbering, Style, Font
         // 목록은 배열 인덱스가 곧 HWPX `id` 속성이 된다.
@@ -337,10 +346,9 @@ impl SerializeContext {
         // 순번(i+1) 명명은 링크 항목으로 id 에 구멍이 있는 문서(#1891 73504)에서
         // 이름과 id 가 어긋나 재파스 그림 참조가 엉킨다.
         for (index, bd) in doc.bin_data_content.iter().enumerate() {
-            // HWP5 연결 레코드 자리 항목은 BinData 가 아니다 — 아래 bin_data_list 루프가
+            // 연결 레코드 자리 항목은 BinData 가 아니다 — 아래 bin_data_list 루프가
             // 외부 참조로 처리한다.
-            if crate::model::bin_data::is_hwp5_link_slot(bd, doc.doc_info.bin_data_list.get(index))
-            {
+            if crate::model::bin_data::is_link_slot(bd, doc.doc_info.bin_data_list.get(index)) {
                 continue;
             }
             // [#3546] OOXML 차트 파트(HWPX 파서가 60000+N 으로 주입)는 BinData 가
@@ -492,6 +500,31 @@ impl SerializeContext {
                 .reserve_map(&mut ctx.bin_seq_to_storage, 1)
                 .map_err(context_error)?;
             ctx.bin_seq_to_storage.insert(seq, link_id);
+        }
+
+        // [#9896] 편집으로 넣은 그림의 `bin_data_id` 는 `bin_data_content` 위치다
+        // (`register_embedded_bin_data`). HWPX 파서는 차트 파트(60000+N)를 목록 끝에
+        // `bin_data_list` 항목 없이 붙이므로, 첫 차트 파트부터는 위치와 위 순번 축이
+        // 어긋난다. 그 구간은 렌더러(`content_index`)처럼 그 위치 칸의 storage id 로 잇는다.
+        // 차트 파트 앞은 두 축이 같아 그대로 둔다.
+        let first_chart = doc
+            .bin_data_content
+            .iter()
+            .position(|bd| bd.extension == "ooxml_chart" && bd.id > 60000);
+        if let Some(first_chart) = first_chart {
+            for (i, bd) in doc.bin_data_content.iter().enumerate().skip(first_chart) {
+                let Ok(seq) = u16::try_from(i + 1) else {
+                    break;
+                };
+                if !ctx.bin_data_map.contains_key(&bd.id) {
+                    continue;
+                }
+                let additional = usize::from(!ctx.bin_seq_to_storage.contains_key(&seq));
+                storage
+                    .reserve_map(&mut ctx.bin_seq_to_storage, additional)
+                    .map_err(context_error)?;
+                ctx.bin_seq_to_storage.insert(seq, bd.id);
+            }
         }
 
         ctx.check_storage()?;
@@ -807,6 +840,11 @@ fn register_border_fills_in_control(
         // 독립 그림 컨트롤(글상자/묶음 밖) — 자체 `caption` 을 갖는다(`src/model/image.rs`).
         Control::Picture(pic) => {
             if let Some(caption) = &pic.caption {
+                register_border_fills_in_paragraphs(ctx, &caption.paragraphs, depth + 1)?;
+            }
+        }
+        Control::Equation(eq) => {
+            if let Some(caption) = &eq.caption {
                 register_border_fills_in_paragraphs(ctx, &caption.paragraphs, depth + 1)?;
             }
         }

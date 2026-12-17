@@ -9,12 +9,17 @@ mod metafile_fonts;
 mod nested_row_page_starts;
 mod reflowed_table_frames;
 mod section_activation;
+mod stale_table_heights;
 mod word_compatibility_cache;
 
+use crate::diagnostics::open_timings::NativeOpenTimings;
 use crate::document_core::validation::{
     CellPath, ValidationReport, ValidationWarning, WarningKind,
 };
-use crate::document_core::{DocumentCore, PrintSolidFillPrefix, DEFAULT_FALLBACK_FONT};
+use crate::document_core::{
+    DocumentCore, PageCache, PrintSolidFillPrefix, DEFAULT_FALLBACK_FONT, LAYER_JSON_BUDGET,
+    LAYER_TREE_BUDGET, PAGE_TREE_BUDGET,
+};
 use crate::error::HwpError;
 use crate::model::control::Control;
 use crate::model::document::Document;
@@ -29,6 +34,7 @@ use crate::renderer::page_layout::PageLayoutInfo;
 use crate::renderer::style_resolver::{resolve_styles_for_document, ResolvedStyleSet};
 use crate::renderer::{px_to_hwpunit, DEFAULT_DPI};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -69,6 +75,12 @@ pub struct HwpExportSnapshot {
 impl HwpExportSnapshot {
     pub fn document(&self) -> &Document {
         &self.document
+    }
+
+    /// Native saves may stamp the current caret on this disposable projection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_document(self) -> Document {
+        self.document
     }
 
     fn serialize_with<T>(
@@ -196,7 +208,12 @@ impl DocumentCore {
     /// 성공 뒤 기존 조회 API로 완성된 문서를 사용한다. 인증·파싱에 실패하면 현재
     /// 문서와 편집 상태를 그대로 유지한다. 성공하면 새 문서의 초기 상태로 교체한다.
     pub fn load_bytes(&mut self, data: &[u8], password: Option<&[u8]>) -> Result<(), HwpError> {
-        let replacement = Self::from_bytes_inner(data, password)?;
+        let mut replacement = Self::from_bytes_inner(data, password)?;
+        replacement.last_canvas_metric_ticket = self.last_canvas_metric_ticket;
+        // 같은 코어에 문서를 다시 열어도 이전 문서의 래스터 키를 재사용하지 않는다.
+        let generations = replacement.page_generations.get_mut();
+        generations.sequence = self.page_generations.get_mut().sequence;
+        generations.invalidate_all();
         *self = replacement;
         Ok(())
     }
@@ -262,7 +279,10 @@ impl DocumentCore {
                 Ok(None)
             };
         }
-        let parsed = crate::parser::parse_document_for_core_while(data, password, keep_opening);
+        let parsed = NativeOpenTimings::measure(
+            |t| &mut t.parse,
+            || crate::parser::parse_document_for_core_while(data, password, keep_opening),
+        );
         if !keep_opening() {
             return Ok(None);
         }
@@ -272,9 +292,48 @@ impl DocumentCore {
         Self::from_parsed_document_with_storage_while(
             parsed,
             source_format,
+            false,
             &crate::storage::Unbounded,
             keep_opening,
         )
+    }
+
+    /// Open an editable HWP/HWPX without eagerly composing and paginating every
+    /// section. The full parsed document remains the owner of all source data.
+    pub fn from_bytes_for_viewport(
+        data: &[u8],
+        password: Option<&[u8]>,
+    ) -> Result<DocumentCore, HwpError> {
+        use crate::parser::{FileFormat, ParseError};
+        const STANDARD: &str = "VIEWPORT_STANDARD_EDITOR_REQUIRED: ";
+        let format = crate::parser::detect_format(data);
+        if !matches!(
+            format,
+            FileFormat::Hwp | FileFormat::Hwpx | FileFormat::Hwp3
+        ) {
+            return Err(HwpError::InvalidFile(format!("{STANDARD}format")));
+        }
+        let parsed = NativeOpenTimings::measure(
+            |t| &mut t.parse,
+            || crate::parser::parse_document_for_core(data, password, false),
+        )
+        .map_err(|error| match error {
+            ParseError::EncryptedDocument | ParseError::CryptoError(_) => {
+                HwpError::InvalidFile(format!("{STANDARD}password"))
+            }
+            ParseError::UnsupportedFormat {
+                code: crate::parser::HWPX_DISTRIBUTION_CODE,
+                ..
+            } => HwpError::InvalidFile(format!("{STANDARD}distribution")),
+            other => HwpError::InvalidFile(other.to_string()),
+        })?;
+        if parsed.document.header.distribution {
+            return Err(HwpError::InvalidFile(format!("{STANDARD}distribution")));
+        }
+        if parsed.document.header.encrypted {
+            return Err(HwpError::InvalidFile(format!("{STANDARD}password")));
+        }
+        Self::initialize_parsed_document(parsed, format, true, &crate::storage::Unbounded)
     }
 
     fn from_parsed_document(
@@ -298,19 +357,32 @@ impl DocumentCore {
     where
         S::Error: std::fmt::Display,
     {
-        let keep_opening = || true;
-        let core = Self::from_parsed_document_with_storage_while(
+        Self::initialize_parsed_document(parsed, source_format, false, storage)
+    }
+
+    fn initialize_parsed_document<S: crate::storage::Storage>(
+        parsed: crate::parser::ParsedDocument,
+        source_format: crate::parser::FileFormat,
+        viewport: bool,
+        storage: &S,
+    ) -> Result<DocumentCore, HwpError>
+    where
+        S::Error: std::fmt::Display,
+    {
+        Ok(Self::from_parsed_document_with_storage_while(
             parsed,
             source_format,
+            viewport,
             storage,
-            &keep_opening,
-        )?;
-        Ok(core.expect("open is never cancelled"))
+            &|| true,
+        )?
+        .expect("open is never cancelled"))
     }
 
     fn from_parsed_document_with_storage_while<S: crate::storage::Storage>(
         parsed: crate::parser::ParsedDocument,
         source_format: crate::parser::FileFormat,
+        viewport: bool,
         storage: &S,
         keep_opening: &dyn Fn() -> bool,
     ) -> Result<Option<DocumentCore>, HwpError>
@@ -327,6 +399,7 @@ impl DocumentCore {
         // [#4813] 손상 입력 DoS 방어 — 파싱 직후, compose/pagination/layout 이 저장
         // line_seg 를 소비하기 전에 물리적으로 불가능한 과다 line_seg 배열을 제거한다.
         Self::drop_corrupt_oversized_linesegs(&mut document);
+        crate::renderer::equation::document_alignment::prepare(&mut document);
 
         // 저장 줄을 재조판하기 전에 물리 셀 프레임을 공통 모델에 복구한다.
         // 이미 닫힌 표와 입증되지 않은 후보는 원본 폭을 유지한다.
@@ -369,17 +442,26 @@ impl DocumentCore {
             }
             _ => None,
         };
-        document.provenance.stored_rows_before_hancom_2020 = last_saved
-            .and_then(|saved| saved.version.split('.').next()?.parse::<u32>().ok())
+        document.provenance.hancom_save_major =
+            last_saved.and_then(|saved| saved.version.split('.').next()?.parse().ok());
+        document.provenance.stored_rows_before_hancom_2020 = document
+            .provenance
+            .hancom_save_major
             .is_some_and(|major| (1..11).contains(&major));
 
         // [Task #1001] HWP3 변환본의 ParaShape 단위 1/2 추가 보정
         let activated_sections =
             section_activation::activate_page_geometry(&mut document, source_format);
-        let mut styles = crate::renderer::style_resolver::try_resolve_styles_for_document(
-            &document,
-            DEFAULT_DPI,
-            storage,
+        let mut styles = NativeOpenTimings::measure(
+            |t| &mut t.styles,
+            || {
+                crate::renderer::style_resolver::try_resolve_styles_for_document(
+                    &document,
+                    DEFAULT_DPI,
+                    None,
+                    storage,
+                )
+            },
         )
         .map_err(storage_error)?;
         // [#7051] 계보 신호가 없는 저장본은 저장 줄 사다리로 HFT ASCII 반각 조판을 판정한다.
@@ -478,6 +560,7 @@ impl DocumentCore {
             );
         }
         Self::clear_missing_lineseg_placeholders(&mut document);
+        tac_cache_repair::repair_legacy_cell_shape_ladders(&mut document, &styles, DEFAULT_DPI)?;
         if !document.layout_profile().hwp3_native_layout() {
             Self::project_unstored_float_bands(&mut document, &styles, DEFAULT_DPI);
         }
@@ -508,6 +591,7 @@ impl DocumentCore {
             reflow_cache: Vec::new(),
             styles,
             canvas_metrics: None,
+            last_canvas_metric_ticket: 0,
             legacy_font_outlines: Default::default(),
             metafile_fonts: Default::default(),
             font_environment: None,
@@ -522,6 +606,7 @@ impl DocumentCore {
             layout_engine: LayoutEngine::new(DEFAULT_DPI),
             clipboard: None,
             table_transpose_clipboard: None,
+            aside_table_transpose_clipboard: None,
             paste_cascade_count: 0,
             show_paragraph_marks: false,
             annotate_metric_font: false,
@@ -546,14 +631,19 @@ impl DocumentCore {
             deferred_pagination_revision: 0,
             deferred_pagination_descriptor: None,
             pending_pagination_job: None,
-            page_tree_cache: RefCell::new(Vec::new()),
+            viewport_layout: None,
+            page_generations: Default::default(),
+            page_tree_cache: RefCell::new(PageCache::new(PAGE_TREE_BUDGET)),
+            print_page_tree_cache: RefCell::new(None),
             header_footer_preview_tree_cache: RefCell::new(None),
-            layer_tree_json_cache: RefCell::new(Vec::new()),
-            page_layer_tree_cache: RefCell::new(Vec::new()),
+            layer_tree_json_cache: RefCell::new(PageCache::new(LAYER_JSON_BUDGET)),
+            page_layer_tree_cache: RefCell::new(PageCache::new(LAYER_TREE_BUDGET)),
+            embedded_font_cache: Default::default(),
+            image_resource_pool: Default::default(),
             print_alpha_prefix: RefCell::new(Vec::new()),
             print_solid_fill_prefix: Cell::new(PrintSolidFillPrefix::NoFillBefore(0)),
             bin_data_epoch: 0,
-            loaded_unreferenced_bin_data: std::collections::BTreeSet::new(),
+            loaded_unreferenced_bin_data: Default::default(),
             batch_mode: false,
             pending_cell_format_vpos: false,
             event_log: Vec::new(),
@@ -583,19 +673,29 @@ impl DocumentCore {
             return Ok(None);
         }
         tac_cache_repair::repair(&mut doc.document, &doc.styles, DEFAULT_DPI);
+        doc.refresh_stale_table_heights();
         doc.rebuild_embedded_exact_font_sources();
         doc.repair_reparsed_split_cell_cache();
-        if !doc
-            .try_recompose_all_with_horizontal_shaping(storage, keep_opening)
+        if viewport {
+            doc.viewport_layout = Some(crate::document_core::ViewportLayout::default());
+            doc.composed.resize_with(sec_count, Vec::new);
+        } else {
+            if !NativeOpenTimings::measure(
+                |t| &mut t.recompose,
+                || doc.try_recompose_all_with_horizontal_shaping(storage, keep_opening),
+            )
             .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF composition: {error}")))?
-        {
-            return Ok(None);
-        }
-        if !doc
-            .paginate_with_storage(storage, keep_opening)
+            {
+                return Ok(None);
+            }
+            if !NativeOpenTimings::measure(
+                |t| &mut t.pagination,
+                || doc.paginate_with_storage(storage, keep_opening),
+            )
             .map_err(|error| HwpError::InvalidFile(format!("PDF 오류: PDF pagination: {error}")))?
-        {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
         }
 
         // [#4488/#4495] 로드 픽스업(손상 lineseg 제거·빈 문단 reflow·안내문 제거)과
@@ -927,12 +1027,38 @@ impl DocumentCore {
 
             // 원고지 구역: 저장 줄이 없어 새로 짠 글 문단은 칸 수로 다시 나눈다.
             let cell_grid = section.section_def.cell_grid();
-            let mut body_line_seg_changed = false;
+            let mut changed_body_lines = vec![false; section.paragraphs.len()];
             // [Issue #1920] vpos 재계산(아래) 시 저장 vpos 의 새 쪽 시작 신호를 보존하기
             // 위해, 이번 패스에서 LINE_SEG 가 합성(reflow)된 문단 — 저장 vpos 신뢰 불가 —
             // 을 기록한다.
             let mut reflowed_paras: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
+            let section_has_beside_text_object =
+                Self::section_has_beside_text_object(&section.paragraphs);
+            // 문단마다 적용되는 단 정의가 한 단일 때만 그 본문 폭을 문단 상자의 기준으로 쓴다.
+            // 여러 단이면 문단이 놓일 단(과 그 폭)은 쪽 나눔 뒤에야 정해진다.
+            let single_column_widths: Vec<Option<f64>> = {
+                let mut column_def = crate::model::page::ColumnDef::default();
+                section
+                    .paragraphs
+                    .iter()
+                    .map(|para| {
+                        for control in &para.controls {
+                            if let Control::ColumnDef(definition) = control {
+                                column_def = definition.clone();
+                            }
+                        }
+                        (column_def.column_count <= 1).then(|| {
+                            let layout = PageLayoutInfo::from_page_def(page_def, &column_def, dpi);
+                            layout
+                                .column_areas
+                                .first()
+                                .map(|area| area.width)
+                                .unwrap_or(layout.body_area.width)
+                        })
+                    })
+                    .collect()
+            };
             for (pi, para) in section.paragraphs.iter_mut().enumerate() {
                 if retain_declared_equation_frames {
                     super::source_line_ladder::retain_declared_equation_frames(para);
@@ -957,26 +1083,96 @@ impl DocumentCore {
                         para,
                         &source_doc_info.para_shapes,
                     );
-                if unlined_grid_paragraph
+                // An HWP5 export omits temporary lines but writes a distinct
+                // placeholder for paragraphs that actually had no lines.
+                // Rebuild omitted body rows for paper-anchored wrap shapes so
+                // pagination can place them at the text anchor's page.
+                let unlined_paper_shape_host = profile.hwp5_origin_hwpx()
+                    && !profile.hwp3_layout()
+                    && para.line_segs.is_empty()
+                    && !para.text.trim().is_empty()
+                    && para
+                        .controls
+                        .iter()
+                        .any(|control| matches!(control, Control::Shape(_)))
+                    && para.controls.iter().all(|control| match control {
+                        Control::Shape(shape) => {
+                            crate::renderer::composer::control_is_square_float_object(control)
+                                && shape.common().vert_rel_to
+                                    == crate::model::shape::VertRelTo::Paper
+                                && crate::renderer::composer::shape_caption_for_layout(shape)
+                                    .is_none()
+                        }
+                        Control::SectionDef(_) | Control::ColumnDef(_) => true,
+                        _ => false,
+                    });
+                let current_single_column =
+                    single_column_widths[pi].is_some_and(|width| (width - col_width).abs() < 0.5);
+                let stored_for_other_width = !section_has_beside_text_object
+                        && !profile.session_edited()
+                        // 다시 나누는 상자(`col_width`)가 이 문단의 실제 한 단 폭일 때만 판정한다.
+                        && current_single_column
+                        && Self::stored_lines_use_other_body_width(
+                            para,
+                            styles.para_styles.get(para.para_shape_id as usize),
+                            col_width,
+                            dpi,
+                        )
+                        && {
+                            // 다른 본문 폭에서 짠 저장 줄을 현재 상자로 다시 나눠 본다. 나눔이 같으면
+                            // 저장 줄(세로 치수·쪽 경계 포함)이 현재 배치에도 그대로 유효하다.
+                            let mut trial = para.clone();
+                            trial.replace_line_segs(Vec::new());
+                            let paragraph_box = ParagraphBox::body_for_style(
+                                col_width,
+                                styles.para_styles.get(para.para_shape_id as usize),
+                                dpi,
+                            );
+                            if section_sized {
+                                reflow_line_segs_in_stored_section(
+                                    &mut trial,
+                                    paragraph_box,
+                                    styles,
+                                    dpi,
+                                );
+                            } else {
+                                reflow_line_segs(&mut trial, paragraph_box, styles, dpi);
+                            }
+                            trial.line_segs.len() != para.line_segs.len()
+                                || trial.line_segs.iter().zip(&para.line_segs).any(
+                                    |(rebuilt, stored)| rebuilt.text_start != stored.text_start,
+                                )
+                        };
+                let para_style = styles.para_styles.get(para.para_shape_id as usize);
+                let paragraph_box = ParagraphBox::body_for_style(col_width, para_style, dpi);
+                if source_table_frames
+                    && current_single_column
+                    && !stored_for_other_width
+                    && cell_grid.is_none()
+                    && crate::renderer::composer::reflow_overfull_terminal_inline_shape(
+                        para,
+                        &paragraph_box,
+                        styles,
+                        dpi,
+                    )
+                {
+                    changed_body_lines[pi] = true;
+                    reflowed_paras.insert(pi);
+                } else if unlined_grid_paragraph
+                    || unlined_paper_shape_host
+                    || stored_for_other_width
                     || Self::needs_line_seg_reflow_in_scope(para, include_empty, section_sized)
                 {
-                    let para_style = styles.para_styles.get(para.para_shape_id as usize);
+                    if stored_for_other_width {
+                        // 줄 나눔·쪽 경계가 모두 옛 폭의 것이므로 저장 줄을 버린다.
+                        para.replace_line_segs(Vec::new());
+                    }
                     // 본문: 열 상자를 그대로 넘긴다 — 렌더가 깎는 상자와 같아야 한다.
                     // 개체 여백은 공통으로 계상하고, 저장 구역의 간격 호환은 전용 진입점에 둔다.
                     if section_sized {
-                        reflow_line_segs_in_stored_section(
-                            para,
-                            ParagraphBox::body_for_style(col_width, para_style, dpi),
-                            styles,
-                            dpi,
-                        );
+                        reflow_line_segs_in_stored_section(para, paragraph_box, styles, dpi);
                     } else {
-                        reflow_line_segs(
-                            para,
-                            ParagraphBox::body_for_style(col_width, para_style, dpi),
-                            styles,
-                            dpi,
-                        );
+                        reflow_line_segs(para, paragraph_box, styles, dpi);
                     }
                     if let (Some(grid), Some(style)) = (cell_grid, para_style) {
                         if crate::renderer::cell_grid::paragraph_takes_grid(
@@ -996,7 +1192,7 @@ impl DocumentCore {
                             );
                         }
                     }
-                    body_line_seg_changed = true;
+                    changed_body_lines[pi] = true;
                     reflowed_paras.insert(pi);
                 }
 
@@ -1048,7 +1244,7 @@ impl DocumentCore {
                                     && seg.line_height < max_tac_h
                                 {
                                     seg.line_height = max_tac_h;
-                                    body_line_seg_changed = true;
+                                    changed_body_lines[pi] = true;
                                 }
                             }
                         }
@@ -1100,10 +1296,12 @@ impl DocumentCore {
                                 // 컨트롤(중첩 표 등) 호스트 문단은 typeset 표 줄
                                 // 계산이 담당한다 — 합성 시 중첩 표 높이와 이중
                                 // 계상(80168 pi=1243 행6 264→467px, 158 회귀).
+                                // 단 정의처럼 크기 없는 컨트롤만 든 빈 문단은 순수 빈
+                                // 문단과 같이 합성한다. 줄 없이 두면 칸 높이 계산이 그
+                                // 문단을 400HU 로 세어 행이 줄 하나만큼 짧아진다.
                                 let inc = include_empty
                                     || (include_cell_empty
-                                        && cell_para.text.is_empty()
-                                        && cell_para.controls.is_empty()
+                                        && Self::cell_paragraph_is_sizeless_empty(cell_para)
                                         && !cell_diagonal);
                                 // [#4898] 본문과 셀은 같은 구역의 저장 lineseg
                                 // 좌표계를 공유한다. 셀만 구역 권위를 무시하면 한컴이
@@ -1164,6 +1362,7 @@ impl DocumentCore {
                 }
             }
 
+            let body_line_seg_changed = changed_body_lines.contains(&true);
             if let (Some(grid), true) = (cell_grid, body_line_seg_changed) {
                 crate::renderer::cell_grid::fit_section_spacing(
                     &mut section.paragraphs,
@@ -1178,6 +1377,16 @@ impl DocumentCore {
             // 비-TAC TopAndBottom 표/그림이 있다는 이유만으로 section vpos를 다시 계산하면, 한컴이
             // 저장한 HWPX의 vertpos까지 덮어써 page sequence가 어긋난다 (#949 Stage 32).
             if body_line_seg_changed {
+                if profile.hwpx_stored_layout() && !profile.session_edited() && cell_grid.is_none()
+                {
+                    stored_body_frames::include_dependent_page_frames(
+                        &section.paragraphs,
+                        body_height_hu,
+                        &mut changed_body_lines,
+                    );
+                } else {
+                    changed_body_lines.fill(true);
+                }
                 let mut running_vpos: i32 = 0;
                 // [Issue #1920] 직전까지 본 "원본(비합성) lineseg 보유 문단"의 마지막 저장
                 // vpos. 결재문서류 생성기는 새 쪽 시작 문단(발신명의 틀 host)에 vpos=0 을
@@ -1306,9 +1515,34 @@ impl DocumentCore {
                             .unwrap_or(0)
                     })
                     .collect();
-                let body_height_hu = (layout.body_area.height * 7200.0 / dpi).round() as i32;
+                let mut skipped_frame = false;
                 for (pi, para) in section.paragraphs.iter_mut().enumerate() {
                     let was_reflowed = reflowed_paras.contains(&pi);
+                    // [#5847] 구역에 원본 쪽 좌표와 합성 줄이 섞이면 저장기는 원본
+                    // 좌표의 출처를 확인한다. 이번에 재계산하지 않는 독립 쪽에도
+                    // 출처를 기록해 유효한 캐시가 저장에서 빠지지 않도록 한다.
+                    if !was_reflowed
+                        && para.source_line_seg_vertical_pos.is_none()
+                        && !para.line_segs.is_empty()
+                        && para.line_segs.iter().all(|s| {
+                            s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+                                == 0
+                        })
+                    {
+                        para.source_line_seg_vertical_pos =
+                            Some(para.line_segs.iter().map(|s| s.vertical_pos).collect());
+                    }
+                    if !changed_body_lines[pi] {
+                        skipped_frame = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut skipped_frame) {
+                        running_vpos = 0;
+                        prev_stored_last_vpos = 0;
+                        source_anchor_end = None;
+                        previous_spacing_after_hu = None;
+                        pending_float_band = None;
+                    }
                     let text_only_controls = has_only_text_controls(para)
                         || stored_body_frames::inline_graphics_fit_saved_text_line(
                             para,
@@ -1560,22 +1794,6 @@ impl DocumentCore {
                     } else {
                         para.line_segs.last().map(|s| s.vertical_pos)
                     };
-                    // [#5847] 원본 캐시 보유 문단의 저장 vertpos 를 덮어쓰기 전에
-                    // 스냅샷한다 — 아래 재계산 좌표(쪽 리셋 없는 구역 누적)는 렌더
-                    // 전용이고, HWPX 직렬화기는 이 스냅샷으로 원본 좌표를 낸다.
-                    // 한 번만 캡처(재-reflow 는 이미 덮어쓴 값이라 신뢰 불가),
-                    // 합성 lineseg 가 섞인 문단은 제외.
-                    if !was_reflowed
-                        && para.source_line_seg_vertical_pos.is_none()
-                        && !para.line_segs.is_empty()
-                        && para.line_segs.iter().all(|s| {
-                            s.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
-                                == 0
-                        })
-                    {
-                        para.source_line_seg_vertical_pos =
-                            Some(para.line_segs.iter().map(|s| s.vertical_pos).collect());
-                    }
                     let source_positions: Vec<_> = para
                         .line_segs
                         .iter()
@@ -1620,12 +1838,10 @@ impl DocumentCore {
                             inner_vpos = running_vpos
                                 .saturating_add(source_vpos.saturating_sub(source_positions[0]));
                         }
-                        let advance = if seg.line_height > seg.text_height && seg.text_height > 0 {
-                            // lh가 th보다 큼 = TAC 컨트롤 높이 포함 → th 기준 누적
-                            seg.text_height + seg.line_spacing
-                        } else {
-                            seg.line_height + seg.line_spacing
-                        };
+                        let advance = crate::renderer::composer::line_flow_advance_hu(
+                            seg,
+                            para.controls.is_empty(),
+                        );
                         if let Some((row_source, row_top, row_advance)) = row {
                             if !seg.is_first_segment() && source_vpos == row_source {
                                 let row_advance = row_advance.max(advance);
@@ -1840,6 +2056,76 @@ impl DocumentCore {
     /// HWPX 파서는 linesegarray 부재 문단을 빈 채 보존하므로(#1380) 로드 시 합성이
     /// 필요하다. HWP5/HWP3 는 빈 line_segs 를 reflow 하지 않던 종전 동작을 유지한다
     /// (확장 시 sample16-hwp5 페이지 수 64→over-split 회귀 확인).
+    /// 저장 줄 없는 칸 문단 가운데 글자 크기로 줄을 합성할 빈 문단인가.
+    ///
+    /// 글자가 없고 컨트롤이 없거나, 단 정의처럼 크기 없는 컨트롤만 든 문단이다. 한/글은 단 정의만
+    /// 든 빈 칸 문단도 빈 문단과 같은 줄 하나로 센다. 표·그림·도형 같은 크기 있는 컨트롤을 든
+    /// 문단은 그 개체의 높이 회계가 따로 있으므로 여기서 줄을 합성하지 않는다.
+    fn cell_paragraph_is_sizeless_empty(para: &Paragraph) -> bool {
+        use crate::model::control::Control;
+
+        para.text.is_empty()
+            && para
+                .controls
+                .iter()
+                .all(|control| matches!(control, Control::ColumnDef(_)))
+    }
+
+    /// 글 옆에 배치되는(어울림·자리 차지 없이 글을 깎는) 개체가 구역 본문에 있는가.
+    /// 그런 개체가 없으면 본문 줄의 저장 폭은 문단 상자 폭 하나뿐이다.
+    fn section_has_beside_text_object(paragraphs: &[Paragraph]) -> bool {
+        use crate::model::shape::TextWrap;
+        paragraphs.iter().any(|para| {
+            para.controls.iter().any(|control| {
+                let common = match control {
+                    Control::Picture(picture) => &picture.common,
+                    Control::Shape(shape) => shape.common(),
+                    Control::Table(table) => &table.common,
+                    Control::Equation(equation) => &equation.common,
+                    _ => return false,
+                };
+                !common.treat_as_char
+                    && matches!(
+                        common.text_wrap,
+                        TextWrap::Square | TextWrap::Tight | TextWrap::Through
+                    )
+            })
+        })
+    }
+
+    /// 개체 없는 본문 문단의 모든 저장 줄이 현재 문단 상자와 다른 한 폭으로 짜였는가.
+    ///
+    /// 한컴은 쪽 여백을 바꾼 뒤 화면에 나오지 않은 문단의 줄 캐시를 옛 폭 그대로 저장한다.
+    /// 글 옆 개체가 없는 구역에서 줄 폭을 바꾸는 것은 문단 상자뿐이므로, 모든 줄이 같은
+    /// 다른 폭이면 그 줄 나눔과 쪽 경계는 현재 배치의 것이 아니다.
+    fn stored_lines_use_other_body_width(
+        para: &Paragraph,
+        para_style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
+        col_width: f64,
+        dpi: f64,
+    ) -> bool {
+        const BOX_TOLERANCE_HU: u32 = 200;
+        let Some(style) = para_style else {
+            return false;
+        };
+        let Some(first) = para.line_segs.first() else {
+            return false;
+        };
+        if !para.controls.is_empty() || first.segment_width <= 0 {
+            return false;
+        }
+        if para
+            .line_segs
+            .iter()
+            .any(|line| line.column_start != 0 || line.segment_width != first.segment_width)
+        {
+            return false;
+        }
+        let box_width =
+            crate::renderer::px_to_hwpunit(col_width - style.margin_left - style.margin_right, dpi);
+        first.segment_width.abs_diff(box_width) > BOX_TOLERANCE_HU
+    }
+
     fn needs_line_seg_reflow(
         para: &crate::model::paragraph::Paragraph,
         include_empty: bool,
@@ -1877,7 +2163,7 @@ impl DocumentCore {
         };
         let relative = shape.relative_sizes[0];
         if paragraph_shape.attr1 & (1 << 22) != 0
-            || shape.base_size <= 0
+            || shape.layout_base_size() <= 0
             || relative == 0
             || shape.relative_sizes.iter().any(|size| *size != relative)
             || shape.char_offsets.iter().any(|offset| *offset != 0)
@@ -1886,7 +2172,7 @@ impl DocumentCore {
         {
             return false;
         }
-        let height = i64::from(shape.base_size) * i64::from(relative) / 100;
+        let height = i64::from(shape.layout_base_size()) * i64::from(relative) / 100;
         // 정수 HWPUNIT 변환의 반올림 한 단위만 허용한다.
         line.text_height == line.line_height && i64::from(line.line_height) > height + 1
     }
@@ -2324,6 +2610,11 @@ impl DocumentCore {
                     Self::clear_missing_lineseg_placeholders_in_caption(caption);
                 }
             }
+            Control::Equation(eq) => {
+                if let Some(caption) = &mut eq.caption {
+                    Self::clear_missing_lineseg_placeholders_in_caption(caption);
+                }
+            }
             Control::Header(header) => {
                 for para in &mut header.paragraphs {
                     Self::clear_missing_lineseg_placeholder_in_paragraph(para);
@@ -2464,8 +2755,7 @@ impl DocumentCore {
                     });
                 for child_para in &mut cell.paragraphs {
                     if !diagonal
-                        && child_para.text.is_empty()
-                        && child_para.controls.is_empty()
+                        && Self::cell_paragraph_is_sizeless_empty(child_para)
                         && Self::needs_line_seg_reflow_in_scope(child_para, true, section_sized)
                     {
                         reflow_line_segs(
@@ -2893,6 +3183,7 @@ impl DocumentCore {
         self.composed = composed;
         self.clipboard = None;
         self.table_transpose_clipboard = None;
+        self.aside_table_transpose_clipboard = None;
         self.dirty_sections = vec![true; sec_count];
         self.measured_tables = Vec::new();
         self.measured_sections = Vec::new();
@@ -2903,6 +3194,7 @@ impl DocumentCore {
         self.snapshot_store.clear();
         self.next_snapshot_id = 0;
         self.source_format = crate::parser::FileFormat::Hwp;
+        self.hml_metadata = None;
         #[cfg(feature = "pdf-import")]
         {
             self.pdf_metadata = None;
@@ -3026,21 +3318,39 @@ impl DocumentCore {
         let page_starts = self.shifted_page_starts();
         let nested_starts = self.nested_row_page_starts();
         let cache_updates = self.managed_line_cache_updates();
+        let has_hf_field_markers =
+            super::header_footer_ops::has_header_footer_field_markers(&self.document);
         if !grows_tables
             && page_starts.is_empty()
             && nested_starts.is_empty()
             && self.render_normalization.text_reflowed_tables.is_empty()
             && cache_updates.is_empty()
+            && !has_hf_field_markers
         {
-            return crate::serializer::serialize_document(&self.document)
+            return self
+                .with_edit_orphaned_bin_data_pruned(
+                    &self.document,
+                    true,
+                    crate::serializer::serialize_document,
+                )
                 .map_err(|e| HwpError::RenderError(e.to_string()));
         }
         let mut snapshot = self.document.clone();
         Self::apply_managed_line_cache_updates(&mut snapshot, cache_updates);
+        // [#9878] 줄 캐시 갱신은 문단을 live IR 사본으로 바꾸므로 그 뒤에 정리해야 옮긴
+        // 그림 참조 번호가 남는다. 뒤의 단계는 줄·높이만 고친다.
+        self.prune_edit_orphaned_bin_data(&mut snapshot, true);
         grown_table_heights::apply_grown_table_heights(&mut snapshot, &grown_tables);
         self.write_page_starts(&mut snapshot, &page_starts);
         Self::write_nested_row_page_starts(&mut snapshot, &nested_starts);
         self.writeback_reflowed_table_frames(&mut snapshot);
+        // [#9871] 머리말/꼬리말 필드 마커도 adapter 저장(`try_prepare_hwp_export_snapshot`)과
+        // 같은 컨트롤로 바꾼다. 마커를 그대로 쓰면 HWP 문단이 깨진다(#7528).
+        super::header_footer_ops::lower_header_footer_field_markers(
+            &mut snapshot,
+            &self.file_name,
+            false,
+        );
         crate::serializer::serialize_document(&snapshot)
             .map_err(|e| HwpError::RenderError(e.to_string()))
     }
@@ -3388,7 +3698,17 @@ impl DocumentCore {
                 continue;
             };
             write_reflowed_nested_source_frames(cell, &nested_frames);
-            if !write_parent_frames || resets.is_empty() {
+            let body_shift = self.document.sections[section_idx].paragraphs[para_idx]
+                .controls
+                .get(control_idx)
+                .is_some_and(|control| match control {
+                    Control::Table(table) => self
+                        .render_normalization
+                        .text_reflowed_tables
+                        .owns_body_shift(&super::super::TableTextReflowKey::from_table(table)),
+                    _ => false,
+                });
+            if (!write_parent_frames && !body_shift) || resets.is_empty() {
                 continue;
             }
             let resets: BTreeSet<(usize, usize)> = storage.set_from(resets)?;
@@ -3440,6 +3760,15 @@ impl DocumentCore {
                         }
                     };
                     seg.vertical_pos = next;
+                    if body_shift {
+                        if let Some(origin) = cell_para
+                            .source_line_seg_vertical_pos
+                            .as_mut()
+                            .and_then(|origins| origins.get_mut(line_idx))
+                        {
+                            *origin = next;
+                        }
+                    }
                     previous = Some((stored, next, occupied));
                 }
             }
@@ -3489,6 +3818,8 @@ impl DocumentCore {
             &self.file_name,
             false,
         );
+        // [#9878] 정리로 바뀐 BIN_DATA 목록은 아래 DocInfo 재구성에 실린다.
+        self.prune_edit_orphaned_bin_data(&mut snapshot, true);
         Self::refresh_doc_info_raw_cache(&mut snapshot, storage)?;
         Ok(HwpExportSnapshot { document: snapshot })
     }
@@ -3645,33 +3976,48 @@ impl DocumentCore {
         &self,
         serialize: impl FnOnce(&Document) -> Result<T, crate::serializer::SerializeError>,
     ) -> Result<T, HwpError> {
-        self.with_hwpx_export_document(serialize)
-            .map_err(|e| HwpError::RenderError(e.to_string()))
+        serialize(&self.hwpx_export_document()).map_err(|e| HwpError::RenderError(e.to_string()))
     }
 
     /// 저장 검증은 live IR이 아니라 실제 저장기가 소비한 같은 투영을 비교한다.
     /// 캐시 차이를 일괄 무시하지 않으며 내용·속성·줄의 나머지 엄격 비교는 유지한다.
     pub fn hwpx_export_expected_document(&self) -> Document {
-        self.with_hwpx_export_document(Clone::clone)
+        self.hwpx_export_document().into_owned()
     }
 
-    fn with_hwpx_export_document<T>(&self, consume: impl FnOnce(&Document) -> T) -> T {
-        // [#8941] 실제 저장과 검증 기대값이 같은 사본에서 삭제된 그림만 제거한다.
-        // live IR과 불러올 때부터 참조가 없던 자원은 원래 계약대로 보존한다.
-        let keep = &self.loaded_unreferenced_bin_data;
-        let consume = |document: &Document| {
-            if document
-                .bin_data_content
-                .iter()
-                .all(|c| keep.contains(&c.id))
-            {
-                return consume(document);
-            }
-            let mut pruned = document.clone();
-            super::bin_data_prune::prune_unreferenced_bin_data_except(&mut pruned, keep);
-            consume(&pruned)
-        };
+    /// [#8941][#9878] 편집으로 참조가 끊긴 `BinData` 를 저장 사본에서 뺀다.
+    /// live IR과 불러올 때부터 참조가 없던 자원은 원래 계약대로 보존한다.
+    fn prune_edit_orphaned_bin_data(&self, document: &mut Document, preserve_hwp_raw: bool) {
+        super::bin_data_prune::prune_unreferenced_bin_data_except(
+            document,
+            &self.loaded_unreferenced_bin_data,
+            preserve_hwp_raw,
+        );
+    }
 
+    fn needs_bin_data_pruning(&self, document: &Document) -> bool {
+        let keep = &self.loaded_unreferenced_bin_data;
+        (0..document.bin_data_content.len())
+            .any(|index| !keep.contains(&super::bin_data_prune::retention_key(document, index)))
+    }
+
+    /// 처음부터 보존하기로 한 자원만 있으면 복제 없이 문서를 그대로 넘긴다.
+    fn with_edit_orphaned_bin_data_pruned<T>(
+        &self,
+        document: &Document,
+        preserve_hwp_raw: bool,
+        consume: impl FnOnce(&Document) -> T,
+    ) -> T {
+        if !self.needs_bin_data_pruning(document) {
+            return consume(document);
+        }
+        let mut pruned = document.clone();
+        self.prune_edit_orphaned_bin_data(&mut pruned, preserve_hwp_raw);
+        consume(&pruned)
+    }
+
+    /// 동기 저장은 원본을 빌릴 수 있고, 별도 스레드의 저장은 투영 사본을 그대로 옮긴다.
+    pub(crate) fn hwpx_export_document(&self) -> Cow<'_, Document> {
         let hwp3_origin = matches!(self.source_format, crate::parser::FileFormat::Hwp3)
             || self.document.provenance.hwp3_lineage;
         let lower_markers = |doc: &mut Document| {
@@ -3686,7 +4032,7 @@ impl DocumentCore {
         // 아니다. 그 IR 은 HWPX 저장 계약(줄 축·저장 줄 유무)을 그대로 지니므로 HWP5-origin
         // 마커를 붙이지 않고 HWPX 출처와 같은 경로로 내보낸다. 마커를 붙이면 다시 연 HWPX 가
         // HWP5-origin 호환 계약으로 조판돼 원본 HWPX 와 쪽수가 갈린다(36376848: 1쪽 → 2쪽).
-        if matches!(self.source_format, crate::parser::FileFormat::Hwp)
+        let mut projected = if matches!(self.source_format, crate::parser::FileFormat::Hwp)
             && !self.document.provenance.hwpx_lineage
         {
             let mut doc = self.document.clone();
@@ -3718,7 +4064,7 @@ impl DocumentCore {
             self.write_word_compatibility_rows(&mut doc);
             Self::materialize_hwp5_missing_linesegs_for_hwpx_export(&mut doc);
             lower_markers(&mut doc);
-            consume(&doc)
+            Cow::Owned(doc)
         } else if hwp3_origin
             || self
                 .document
@@ -3747,7 +4093,7 @@ impl DocumentCore {
                 Self::push_hwp3_origin_marker(&mut doc);
             }
             lower_markers(&mut doc);
-            consume(&doc)
+            Cow::Owned(doc)
         } else if grows_tables
             || !page_starts.is_empty()
             || !nested_starts.is_empty()
@@ -3764,10 +4110,15 @@ impl DocumentCore {
                 false,
                 &crate::storage::Unbounded,
             );
-            consume(&doc)
+            Cow::Owned(doc)
         } else {
-            consume(&self.document)
+            Cow::Borrowed(&self.document)
+        };
+        // [#8941] 실제 저장과 검증 기대값이 같은 사본에서 삭제된 그림만 제거한다.
+        if self.needs_bin_data_pruning(&projected) {
+            self.prune_edit_orphaned_bin_data(projected.to_mut(), false);
         }
+        projected
     }
 
     /// HWP3 계보 마커를 export 사본에 심는다(중복 방지).
@@ -3918,6 +4269,11 @@ impl DocumentCore {
                     Self::materialize_missing_lineseg_paragraphs_in_caption(caption);
                 }
             }
+            Control::Equation(eq) => {
+                if let Some(caption) = &mut eq.caption {
+                    Self::materialize_missing_lineseg_paragraphs_in_caption(caption);
+                }
+            }
             Control::Header(header) => {
                 for para in &mut header.paragraphs {
                     Self::materialize_missing_lineseg_paragraph(para);
@@ -4032,6 +4388,7 @@ impl DocumentCore {
     /// WASM 영역 영역 외부 image inject 영역 의 영역 영역 영역.
     pub fn document_mut(&mut self) -> &mut Document {
         self.flush_cell_format_vpos();
+        self.embedded_font_cache = Default::default();
         &mut self.document
     }
 
@@ -4313,11 +4670,13 @@ impl DocumentCore {
         self.flush_cell_format_vpos();
         let id = self.next_snapshot_id;
         self.next_snapshot_id += 1;
-        self.snapshot_store.push((
+        self.snapshot_store.push(super::super::DocumentSnapshot {
             id,
-            self.document.clone(),
-            self.text_reflowed_table_paths_for_snapshot(),
-        ));
+            document: self.document.clone(),
+            text_reflowed_tables: self.text_reflowed_table_paths_for_snapshot(),
+            loaded_unreferenced_bin_data: self.loaded_unreferenced_bin_data.clone(),
+        });
+        crate::diagnostics::perf_counters::record_document_snapshot();
         // 초과 시 가장 오래된 스냅샷 제거. 상한은 `Self::MAX_SNAPSHOTS` 하나뿐이고
         // studio 는 `snapshotCapacity()` 로 그 값을 받아 예산을 계산한다(#7002 후속).
         while self.snapshot_store.len() > Self::MAX_SNAPSHOTS {
@@ -4342,6 +4701,7 @@ impl DocumentCore {
     /// RawSvg 로 렌더되는 차트의 재렌더 최신화는 이것으로 해결되지 않는다 — 그쪽은
     /// `apply_chart_edits`(object_ops/chart.rs)가 `invalidate_page_tree_cache` 로 닫는다.
     pub(crate) fn bump_bin_data_epoch(&mut self) {
+        self.embedded_font_cache = Default::default();
         self.bin_data_epoch = self.bin_data_epoch.wrapping_add(1);
     }
 
@@ -4351,20 +4711,101 @@ impl DocumentCore {
         let idx = self
             .snapshot_store
             .iter()
-            .position(|(sid, _, _)| *sid == id)
+            .position(|snapshot| snapshot.id == id)
             .ok_or_else(|| HwpError::RenderError(format!("스냅샷 {} 없음", id)))?;
-        let (_, doc, text_reflowed_table_paths) = self.snapshot_store[idx].clone();
-        self.document = doc;
-        self.restore_text_reflowed_tables_from_snapshot(&text_reflowed_table_paths);
+        let snapshot = self.snapshot_store[idx].clone();
+        self.document = snapshot.document;
+        self.loaded_unreferenced_bin_data = snapshot.loaded_unreferenced_bin_data;
+        self.restore_text_reflowed_tables_from_snapshot(&snapshot.text_reflowed_tables);
         self.bump_bin_data_epoch();
         // 문서를 통째로 갈아끼웠으므로 파생 상태는 전부 새 원본에서 다시 만든다.
         self.rebuild_derived_state();
         Ok(super::super::helpers::json_ok())
     }
 
+    /// 스냅샷을 복원하되 `sections` 밖의 파생 상태(조판·측정)는 재사용한다.
+    ///
+    /// 호출자는 스냅샷과 현재 문서가 `sections` 본문에서만 다르고 DocInfo·그림 데이터·
+    /// 구역 구성은 같음을 보장해야 한다(본문 텍스트 입력의 되돌리기). 그 밖의 경우에는
+    /// [`Self::restore_snapshot_native`]가 모든 파생 상태를 다시 만든다.
+    pub(crate) fn restore_snapshot_sections_native(
+        &mut self,
+        id: u32,
+        sections: &[usize],
+    ) -> Result<(), HwpError> {
+        let idx = self
+            .snapshot_store
+            .iter()
+            .position(|snapshot| snapshot.id == id)
+            .ok_or_else(|| HwpError::RenderError(format!("스냅샷 {} 없음", id)))?;
+        let snapshot = &self.snapshot_store[idx];
+        if snapshot.document.sections.len() != self.document.sections.len()
+            || !self.can_restore_text_sections(sections)
+        {
+            self.restore_snapshot_native(id)?;
+            return Ok(());
+        }
+        let snapshot = snapshot.clone();
+        self.document = snapshot.document;
+        self.loaded_unreferenced_bin_data = snapshot.loaded_unreferenced_bin_data;
+        self.restore_text_reflowed_tables_from_snapshot(&snapshot.text_reflowed_tables);
+        self.rebuild_restored_text_sections(sections);
+        Ok(())
+    }
+
+    /// Both whole-document and range history must refresh embedded font slots
+    /// when their text changes. Callers also verify the section structure.
+    pub(crate) fn can_restore_text_sections(&self, sections: &[usize]) -> bool {
+        let section_count = self.document.sections.len();
+        let embedded_fonts = self
+            .document
+            .doc_info
+            .font_faces
+            .iter()
+            .flatten()
+            .any(|font| {
+                font.is_embedded
+                    || font
+                        .subst_font
+                        .as_ref()
+                        .is_some_and(|font| font.is_embedded)
+            });
+        !self.batch_mode
+            && !embedded_fonts
+            && sections.iter().all(|&section| section < section_count)
+            && self.composed.len() == section_count
+            && self.dirty_sections.len() == section_count
+    }
+
+    pub(crate) fn rebuild_restored_text_sections(&mut self, sections: &[usize]) {
+        self.pending_cell_format_vpos = false;
+        crate::renderer::equation::document_alignment::prepare(&mut self.document);
+        for &section in sections {
+            self.recompose_section(section);
+            if let Some(tables) = self.measured_tables.get_mut(section) {
+                tables.clear();
+            }
+            if let Some(columns) = self.para_column_map.get_mut(section) {
+                columns.clear();
+            }
+        }
+        // Page numbers and inherited headers/footers carry into later sections.
+        if let Some(&first) = sections.iter().min() {
+            self.dirty_sections[first..].fill(true);
+        }
+        self.invalidate_page_tree_cache();
+        self.overflow_links_cache.borrow_mut().clear();
+        self.paginate();
+        self.sync_loaded_frame_text_balance();
+    }
+
+    pub(crate) fn snapshot_count(&self) -> usize {
+        self.snapshot_store.len()
+    }
+
     /// 지정 ID의 스냅샷을 저장소에서 제거하여 메모리를 해제한다.
     pub fn discard_snapshot_native(&mut self, id: u32) {
-        self.snapshot_store.retain(|(sid, _, _)| *sid != id);
+        self.snapshot_store.retain(|snapshot| snapshot.id != id);
     }
 
     pub fn measure_width_diagnostic_native(
@@ -4858,7 +5299,7 @@ mod validate_linesegs_tests {
     fn eager_reflow_uses_table_frame_owner_width_and_padding() {
         let mut document = short_table_frame_document();
         let owner_width = short_table_frame_target_width(&document);
-        let styles = resolve_styles_for_document(&document, DEFAULT_DPI);
+        let styles = resolve_styles_for_document(&document, DEFAULT_DPI, None);
 
         DocumentCore::reflow_zero_height_paragraphs(
             &mut document,

@@ -426,8 +426,6 @@ pub(super) fn table_deletion_target(
     core: &DocumentCore,
     mut position: NativeTextPosition,
 ) -> Result<(NativeTextPosition, usize), NativeHostError> {
-    use crate::model::identity::walk::{walk_ref, RefNode};
-
     core.validate_native_text_position(&position)?;
     let cell = position
         .cell_path
@@ -436,21 +434,10 @@ pub(super) fn table_deletion_target(
     let control = cell.control as usize;
     position.scalar_offset = 0;
     let owner = core.native_editable_text_paragraph(&position)?;
-    let Some(object @ Control::Table(_)) = owner.controls.get(control) else {
+    let Some(Control::Table(table)) = owner.controls.get(control) else {
         return Err(invalid("table address is outside the document"));
     };
-    let mut editable = true;
-    let Ok(()) = walk_ref(
-        RefNode::Control(object),
-        &crate::storage::Unbounded,
-        |node| {
-            if let RefNode::Control(Control::Table(table)) = node {
-                editable &= can_edit_table(table);
-            }
-            Ok(())
-        },
-    );
-    if !editable {
+    if !super::object_deletion::can_delete_table(table) {
         return Err(unsupported(
             "locked tables and tables containing protected cells cannot be deleted",
         ));

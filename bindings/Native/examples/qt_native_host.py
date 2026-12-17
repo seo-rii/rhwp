@@ -644,9 +644,7 @@ class NativeWindow(QMainWindow):
             self.fail(result.get("error", result.get("reason", "native request failed")))
             if (self.loading_pages and self.page_load_token is not None
                     and self.job.page_load_token is self.page_load_token):
-                self.loading_pages = False
-                self.page_load_token = None
-                self.pages.clear()
+                self.discard_page_load()
             failed = self.job.failed
             self.job = None
             if failed:
@@ -730,6 +728,11 @@ class NativeWindow(QMainWindow):
                 done(reply)
         return self.enqueue([query], received)
 
+    def discard_page_load(self):
+        self.loading_pages = False
+        self.page_load_token = None
+        self.pages.clear()
+
     def load_page_size(self, page, count, load=None):
         if load is None:
             load = (object(), self.geometry_key(), [])
@@ -738,9 +741,7 @@ class NativeWindow(QMainWindow):
         if token is not self.page_load_token:
             return
         if target != self.geometry_key():
-            self.loading_pages = False
-            self.page_load_token = None
-            self.pages.clear()
+            self.discard_page_load()
             self.refresh()
             return
         if page >= count:
@@ -750,7 +751,8 @@ class NativeWindow(QMainWindow):
             self.page_load_token = None
             self.rebuild_view()
             return
-        batch = getattr(self.worker, "supports_page_dimensions", False)
+        batch = min(count - page, getattr(self.worker, "max_page_sizes", 0))
+        use_dimensions = not batch and getattr(self.worker, "supports_page_dimensions", False)
         def loaded(result):
             if token is not self.page_load_token:
                 return
@@ -758,11 +760,16 @@ class NativeWindow(QMainWindow):
                 self.load_page_size(page, count, load)
                 return
             if batch:
+                dimensions = result.get("sizes")
+                if (result.get("target") != self.target() or result.get("firstPage") != page
+                        or not isinstance(dimensions, list) or len(dimensions) != batch):
+                    self.discard_page_load()
+                    self.fail("incomplete page geometry response")
+                    return
+            elif use_dimensions:
                 dimensions = result["pages"]
                 if len(dimensions) != count:
-                    self.loading_pages = False
-                    self.page_load_token = None
-                    self.pages.clear()
+                    self.discard_page_load()
                     self.fail("받은 쪽 크기의 개수가 문서의 쪽 수와 다릅니다.")
                     return
             else:
@@ -772,12 +779,12 @@ class NativeWindow(QMainWindow):
         def request(_):
             if token is self.page_load_token and target == self.geometry_key():
                 if batch:
+                    return {"op": "pageSizes", "firstPage": page, "pageCount": batch}
+                if use_dimensions:
                     return {"op": "pageDimensions", "pageCount": count}
                 return {"op": "pageSize", "page": page}
         if not self.enqueue([request], loaded, page_load_token=token):
-            self.loading_pages = False
-            self.page_load_token = None
-            self.pages.clear()
+            self.discard_page_load()
 
     def got_context(self, result):
         self.context = dict(result["context"])

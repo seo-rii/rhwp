@@ -144,6 +144,7 @@ fn try_synthesize_marker_paragraph<S: crate::storage::Storage>(
     )?;
 
     let mut literal_figure_spaces = Vec::new();
+    let mut unpaired_surrogates = Vec::new();
 
     // 첫 visible char 전 leading gap (좁힘 가드에서 계산한 n_leading 재사용)
     for i in 0..n_leading {
@@ -156,6 +157,13 @@ fn try_synthesize_marker_paragraph<S: crate::storage::Storage>(
         let ch = chars.get(i).copied().unwrap_or(' ');
         if para.literal_figure_spaces.binary_search(&i).is_ok() {
             storage.push(&mut literal_figure_spaces, new_offsets.len())?;
+        }
+        if let Ok(found) = para
+            .unpaired_surrogates
+            .binary_search_by_key(&i, |&(position, _)| position)
+        {
+            let (_, unit) = para.unpaired_surrogates[found];
+            storage.push(&mut unpaired_surrogates, (new_offsets.len(), unit))?;
         }
         storage.push(&mut new_offsets, off)?;
         storage.push_char(&mut new_text, ch)?;
@@ -202,6 +210,7 @@ fn try_synthesize_marker_paragraph<S: crate::storage::Storage>(
     synth.text = new_text;
     synth.char_offsets = new_offsets;
     synth.literal_figure_spaces = literal_figure_spaces;
+    synth.unpaired_surrogates = unpaired_surrogates;
     Ok(Some(synth))
 }
 
@@ -480,9 +489,9 @@ fn try_compose_paragraph_with_owners<S: crate::storage::Storage>(
         )?;
     }
 
-    supplemental_clusters::preserve_literal_spaces_with_storage(
+    supplemental_clusters::preserve_source_scalars_with_storage(
         &mut composed,
-        &para.literal_figure_spaces,
+        supplemental_clusters::SourceScalars::of(para),
         storage,
     )?;
 
@@ -685,13 +694,56 @@ fn stored_successor_restarts_owned_tac_frame(
     next.line_segs.first().is_some_and(|first| {
         first.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
             && first.line_height > 0
-            // 원점에서 시작하는 새 저장 축만 이 경계의 독립 근거다.
-            // 양수 vpos의 단순 되감김은 앞 줄 간격의 소유를 증명하지 않는다.
-            && first.vertical_pos == 0
+            && (first.vertical_pos == 0
+                || stored_split_float_before_tac_reset(next)
+                || stored_successor_tac_line_follows_split_float(next, seg, first))
     }) && para.controls.iter().enumerate().any(|(index, _)| {
         stored_owned_tac_line(para, index)
             .is_some_and(|(_, owner)| std::ptr::eq(owner, seg))
     })
+}
+
+/// 행 나눔 표의 앵커 뒤에서 글줄에 속한 표가 새 쪽의 저장 축을 연다.
+pub(crate) fn stored_split_float_before_tac_reset(para: &Paragraph) -> bool {
+    let [Control::Table(float), Control::Table(_)] = para.controls.as_slice() else {
+        return false;
+    };
+    let [anchor, opening] = para.line_segs.as_slice() else {
+        return false;
+    };
+    para.text.is_empty()
+        && !para.stored_text_partition_is_dirty()
+        && !para.cell_format_vpos_dirty
+        && anchor.vertical_pos > 0
+        && opening.vertical_pos == 0
+        && control_slot_line_index(para, 0) == Some(0)
+        && stored_owned_tac_line(para, 1).is_some_and(|(owner, _)| owner == 1)
+        && crate::renderer::float_placement::is_para_topbottom_float(&float.common)
+        && float.common.flow_with_text
+        && crate::renderer::float_placement::signed_hwpunit(float.common.vertical_offset) < 0
+        && float.caption.is_none()
+        && float.layout_page_break() == crate::model::table::TablePageBreak::RowBreak
+        && float.row_count > 1
+}
+
+/// 다음 문단의 첫 저장 줄은 앞 부동 표의 여러 조각을 지난 뒤의 인라인 표가 소유할 수 있다.
+fn stored_successor_tac_line_follows_split_float(
+    next: &Paragraph,
+    previous: &LineSeg,
+    line: &LineSeg,
+) -> bool {
+    let [Control::Table(float), Control::Table(_)] = next.controls.as_slice() else {
+        return false;
+    };
+    line.vertical_pos > 0
+        && line.vertical_pos < previous.vertical_pos
+        && crate::renderer::float_placement::is_para_topbottom_float(&float.common)
+        && float.common.flow_with_text
+        && float.caption.is_none()
+        && float.layout_page_break() == crate::model::table::TablePageBreak::RowBreak
+        && crate::renderer::typeset::rowbreak_table_has_internal_saved_vpos_reset(float)
+        && stored_owned_tac_line(next, 1)
+            .is_some_and(|(_, owner)| std::ptr::eq(owner, line))
 }
 
 #[allow(clippy::too_many_arguments)]

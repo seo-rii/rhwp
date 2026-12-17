@@ -114,6 +114,9 @@ impl TypesetEngine {
                 &measured_tables,
                 styles,
                 paint_composed.get(para_index),
+                para_index
+                    .checked_sub(1)
+                    .and_then(|i| paint_paragraphs.get(i)),
                 paint_paragraphs.get(para_index + 1),
                 st.current_items.is_empty(),
             );
@@ -176,6 +179,7 @@ impl TypesetEngine {
                 control_index + 1 == paragraph.controls.len(),
                 &paint_paragraphs,
                 &paint_composed,
+                false,
             );
             // 분할·이월은 기존 표 경로가 소유한다. 현재 단에 통째 방출된 표만
             // 같은 본체·바깥 여백·후속 줄 프레임을 실제 paint에도 전달한다.

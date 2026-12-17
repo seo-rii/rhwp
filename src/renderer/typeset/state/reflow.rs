@@ -20,6 +20,10 @@ impl TypesetState {
             return Ok(());
         };
         let StateView {
+            empty_prefix_consumed_reset,
+            current_bottom_fixed_band_bottom,
+            pre_emitted_host_tails,
+            prev_para_stored_end_vpos,
             deferred_table_successor_start,
             page_band_host_line,
             pending_table_terminal_gap,
@@ -203,6 +207,7 @@ impl TypesetState {
             }
         )* }; }
         empty!(
+            pre_emitted_host_tails,
             behind_pending_absorbs,
             cascaded_pile_pictures,
             computed_paragraphs,
@@ -253,6 +258,9 @@ impl TypesetState {
         // section, even after their table/float has finished. Compare their exact
         // addresses and accepted geometry; emptiness would disable every later
         // page of an ordinary document whose cover contains a table.
+        empty_prefix_consumed_reset.append(&mut key, storage)?;
+        current_bottom_fixed_band_bottom.append(&mut key, storage)?;
+        prev_para_stored_end_vpos.append(&mut key, storage)?;
         paragraph_fragment_content_bottoms.append(&mut key, storage)?;
         deferred_source_frame_body_pages.append(&mut key, storage)?;
         unstored_square_boxes.append(&mut key, storage)?;

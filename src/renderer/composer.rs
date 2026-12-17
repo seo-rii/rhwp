@@ -40,6 +40,7 @@ pub(crate) use nested_table_frames::{
 };
 pub(crate) use vertical_cell_lines::compose_vertical_cell_lines;
 mod inline_frame_admission;
+pub(crate) use inline_frame_admission::reflow_overfull_terminal_inline_shape;
 mod inline_picture_metrics;
 mod resolved_fields;
 pub(crate) mod stored_margin_context;
@@ -50,7 +51,7 @@ pub(crate) use inline_picture_metrics::{
     inline_picture_ascent_ratio, inline_picture_occupied_size_hu, inline_picture_size_hu,
 };
 pub(crate) use stored_tac_host_frame::stored_tac_host_frame;
-pub(crate) use stored_word_tail::hidden_field_guide_fits_one_row;
+pub(crate) use stored_word_tail::{has_scoped_natural_runs, hidden_field_guide_fits_one_row};
 pub(crate) use stored_word_tail::{
     project_current_body_box_rows, project_current_body_box_rows_with_storage,
     project_current_marker_geometry_rows, project_current_marker_geometry_rows_with_storage,
@@ -85,6 +86,8 @@ pub struct ComposedTextRun {
     pub literal_soft_hyphen: bool,
     /// 원문 U+2007 리터럴의 숫자 폭 공백 계약이다.
     pub literal_figure_space: bool,
+    /// 혼자 남은 하위 서로게이트에서 온 `□` 이다. 그리되 전진하지 않는다.
+    pub unpaired_low_surrogate: bool,
     /// 텍스트 조각
     pub text: String,
     /// 글자 스타일 ID (ResolvedStyleSet.char_styles 인덱스)
@@ -110,7 +113,7 @@ pub struct ComposedTextRun {
     /// 새 줄 구성의 글자 메트릭 출처. 저장 줄의 원래 전진과 구분한다.
     pub regenerated_font_metrics: bool,
 }
-crate::storage::clone_fields!(ComposedTextRun, {literal_soft_hyphen, literal_figure_space, text, char_style_id, lang_index, neutral_space_origin, char_overlap, footnote_marker, display_text, supplemental_metrics_blocked, inserted_control_text, space_metric, regenerated_font_metrics});
+crate::storage::clone_fields!(ComposedTextRun, {literal_soft_hyphen, literal_figure_space, unpaired_low_surrogate, text, char_style_id, lang_index, neutral_space_origin, char_overlap, footnote_marker, display_text, supplemental_metrics_blocked, inserted_control_text, space_metric, regenerated_font_metrics});
 
 impl ComposedTextRun {
     /// Copy owned text through the caller's storage policy; metadata is scalar.
@@ -160,6 +163,7 @@ impl ComposedTextRun {
         self.space_metric.apply_to_style(&mut style);
         style.regenerated_font_metrics = self.regenerated_font_metrics;
         style.literal_figure_space = self.literal_figure_space;
+        style.unpaired_low_surrogate = self.unpaired_low_surrogate;
         style.literal_soft_hyphen = self.literal_soft_hyphen;
         if self.footnote_marker.is_some() {
             style.script_metrics = super::script_metrics::ScriptMetricsContract::NoteReference;
@@ -198,6 +202,7 @@ pub(crate) use conjoining_jamo::{
     project_stored_rows_with_selected_program_with_storage,
 };
 mod equation_line_metrics;
+pub(crate) use equation_line_metrics::saved_single_equation_owns_line;
 mod mapped_symbol_fonts;
 mod stored_row_fragments;
 mod text_metric_origin;
@@ -361,10 +366,11 @@ pub(crate) use line_breaking::{
 
 mod picture_anchor_projection;
 pub(crate) use line_breaking::{
-    can_break_after_text_token, control_is_square_float_object, control_is_width_neutral_marker,
-    frame_metrics_for_line, is_footnote_text_host, paragraph_end_font_size_px, text_word_ranges,
-    text_word_ranges_with_storage, word_compat_empty_paragraph_font_size,
-    word_compat_line_font_size,
+    can_break_after_text_token, control_is_line_content_marker, control_is_square_float_object,
+    control_is_width_neutral_marker, frame_metrics_for_line, is_footnote_text_host,
+    line_flow_advance_hu, paragraph_end_font_size_px, text_word_ranges,
+    text_word_ranges_with_storage, unstored_bordered_empty_row,
+    word_compat_empty_paragraph_font_size, word_compat_line_font_size,
 };
 pub mod lineseg_compare;
 
@@ -372,11 +378,11 @@ pub(crate) use line_breaking::{
     control_owns_body_band, is_line_end_forbidden, is_line_start_forbidden,
     layout_container_picture_band, layout_paragraph_in_frame,
     layout_paragraph_in_frame_with_storage, layout_picture_anchor_in_frame, layout_picture_band,
-    paragraph_flow_end, recalculate_section_vpos, reflow_line_segs,
-    reflow_line_segs_after_cell_split, reflow_line_segs_after_cell_text_edit,
+    paragraph_flow_end, recalculate_section_vpos, recalculate_section_vpos_with_start,
+    reflow_line_segs, reflow_line_segs_after_cell_split, reflow_line_segs_after_cell_text_edit,
     reflow_line_segs_from, reflow_line_segs_in_stored_section, restamp_indentation,
     row_is_carved_from_box, supports_picture_band_frame_controls, tokenize_paragraph, BreakToken,
-    StoredRowMissPolicy,
+    SectionReflowStart, StoredRowMissPolicy,
 };
 
 #[cfg(test)]

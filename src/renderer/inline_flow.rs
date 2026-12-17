@@ -503,6 +503,10 @@ pub(crate) fn plan_with_storage<S: crate::storage::Storage>(
     let mut word_metrics = std::collections::BTreeMap::new();
     let mut attached_word_metrics = std::collections::BTreeMap::new();
     let spaces = separator_spaces::classify_with_storage(&atoms, &chars, storage)?;
+    // 문단 끝 공백 걸기는 줄 머리 글자처럼 취급 표 하나와 공백뿐인 문단에만 쓴다.
+    // 표 앞 공백·가시 글자·다른 글자처럼 취급 개체(두 번째 표 등)가 있으면 넘친
+    // 끝 공백은 다음 줄로 넘어가 그 줄 높이를 정한다(한/글 2020 Print 실측).
+    let hang_paragraph_tail = crate::renderer::tac_table_host_text_is_line_tail(para);
     let mut index = 0;
     while index < atoms.len() {
         let Atom::Box(first) = &atoms[index] else {
@@ -589,7 +593,8 @@ pub(crate) fn plan_with_storage<S: crate::storage::Storage>(
     let mut float_tail_hang: Option<usize> = None;
     // 이 줄에서 건 꼬리 공백이 시작하는 줄 안 위치.
     let mut float_tail_hung_from: Option<usize> = None;
-    for atom in atoms {
+    let atom_count = atoms.len();
+    for (index, atom) in atoms.into_iter().enumerate() {
         match atom {
             Atom::Float(exclusion) => {
                 // 후행 anchor가 선행 텍스트/표를 소급 이동시키지 않는다.
@@ -651,11 +656,12 @@ pub(crate) fn plan_with_storage<S: crate::storage::Storage>(
                     float_tail_hang = None;
                     float_tail_hung_from = None;
                 }
-                // 부동 앵커만 뒤에 남은 꼬리 공백은 일반 글줄의 공백 걸기를 따른다(#7168·#8639).
+                // 부동 앵커 또는 줄 머리의 표 뒤 꼬리 공백은 일반 글줄의 공백 걸기를 따른다.
                 // 넘친 첫 공백을 줄 끝에 걸고, 바로 앞이 글자나 글자처럼 개체면 하나 더 건다.
                 // 나머지는 다음 줄로 넘긴다. 한/글은 이 공백 글자 크기로 다음 줄 높이를 정한다.
                 if let InlineFlowContent::Text { range, .. } = &item.content {
-                    if spaces.float_tail.contains(&range.start)
+                    if (spaces.float_tail.contains(&range.start)
+                        || (hang_paragraph_tail && spaces.trailing.contains(&range.start)))
                         && row_metrics.width + item.width > row_width + 0.01
                         && separator_spaces::has_flow_content(&row, &chars)
                     {
@@ -683,7 +689,9 @@ pub(crate) fn plan_with_storage<S: crate::storage::Storage>(
                             row_metrics = row_metrics.with(&item);
                             storage.push(&mut row, item)?;
                             float_tail_hang = Some(left - 1);
-                            if left == 1 {
+                            // 마지막 공백까지 이 줄이 소유하면 문단 끝 정렬을 적용한다.
+                            // 그래야 줄 안에 들어간 밑줄 공백이 정렬 폭에 남는다(#497).
+                            if left == 1 && index + 1 < atom_count {
                                 let Some(()) = finish_row_with_storage(
                                     &mut result,
                                     &mut row,
@@ -749,11 +757,10 @@ pub(crate) fn plan_with_storage<S: crate::storage::Storage>(
                         InlineFlowContent::Text { range, .. } if cut == range.end));
                 // A separator consumed by a soft wrap remains in the source
                 // row. It must not create a whitespace-only row before the
-                // next word/table, nor after the last flow content of the
-                // paragraph (Hancom hangs trailing whitespace). Space-only
-                // paragraphs and authored breaks retain their real line boxes.
+                // next word/table. Space-only paragraphs and authored breaks
+                // retain their real line boxes.
                 if matches!(&item.content, InlineFlowContent::Text { range, .. }
-                    if spaces.wrap.contains(&range.start) || spaces.trailing.contains(&range.start))
+                    if spaces.wrap.contains(&range.start))
                     && row_metrics.width + item.width > row_width + 0.01
                     && !first_overhang_space
                     && !keep_oversized_space
@@ -787,7 +794,9 @@ pub(crate) fn plan_with_storage<S: crate::storage::Storage>(
                     InlineFlowContent::Text { range, .. } => attached_word_metrics
                         .get(&range.start)
                         .filter(|(metrics, can_break)| {
-                            !can_break || metrics.width <= row_width + 0.01
+                            // 글자 뒤에서 줄을 나눌 수 있으면 남은 폭에 표까지
+                            // 들어갈 때만 합쳐 본다. 표가 넘쳐도 끝 글자는 앞 줄을 소유한다.
+                            !can_break || row_metrics.width + metrics.width <= row_width + 0.01
                         })
                         .map(|(metrics, _)| *metrics)
                         .or_else(|| {
@@ -1187,6 +1196,10 @@ pub(crate) fn supports_square_float_host(para: &Paragraph) -> bool {
                 super::composer::control_is_square_float_object(control)
                     && super::composer::shape_caption_for_layout(shape).is_none()
             }
+            Control::Equation(equation) => {
+                !equation.common.treat_as_char
+                    && equation.common.text_wrap == crate::model::shape::TextWrap::Square
+            }
             Control::SectionDef(_)
             | Control::ColumnDef(_)
             | Control::PageNumberPos(_)
@@ -1302,6 +1315,7 @@ pub(crate) fn plan_square_table_host(
     tables: &[MeasuredTable],
     column_width: f64,
     dpi: f64,
+    allow_opening_stored_rows: bool,
 ) -> Option<InlineFlowPlan> {
     use super::float_placement::{signed_hwpunit, ParagraphFloatFlow, ParagraphFloatPlacement};
     use super::layout_frame::FrameExclusionPolicy;
@@ -1435,7 +1449,15 @@ pub(crate) fn plan_square_table_host(
         }
     }
     let box_ = super::composer::ParagraphBox::body_for_style(column_width, Some(style), dpi);
-    let stored_rows = stored_square_rows::source(para, control, table, measured, &box_, dpi);
+    let stored_rows = stored_square_rows::source(
+        para,
+        control,
+        table,
+        measured,
+        &box_,
+        dpi,
+        allow_opening_stored_rows && style.head_type == crate::model::style::HeadType::None,
+    );
     let spacing_before =
         if para.line_segs.is_empty() && std::env::var("RHWP_EXP_BODY_FRESH").is_err() {
             0.0
@@ -1484,7 +1506,7 @@ pub(crate) fn plan_square_table_host(
     let (mut placement, mut exclusion, mut frame) = geometry(
         stored_rows
             .as_ref()
-            .map_or(0, |source| source.anchor_offset_hwp),
+            .map_or(0, stored_square_rows::StoredSquareRows::anchor_offset_hwp),
     );
     let projected = stored_rows
         .as_ref()

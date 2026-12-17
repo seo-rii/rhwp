@@ -237,6 +237,7 @@ impl TypesetEngine {
                     paragraph_y: body.y,
                     alignment: crate::model::style::Alignment::Left,
                     dpi: self.dpi,
+                    page_number: 0,
                 };
                 frame.stored_topbottom_host_line_origin(para)
             })
@@ -483,6 +484,9 @@ impl TypesetEngine {
                 composed,
                 storage,
             )?;
+            if self.table_call_suspended() {
+                return Ok(None);
+            }
             // 그 쪽 제목 표 host 의 저장 줄(제목 표 앵커만 든 줄 포함)도 흐름을 차지한다. 그리는
             // 쪽은 이 줄을 그린 뒤 다음 문단을 잇는다.
             if title_page

@@ -1026,17 +1026,10 @@ fn write_serialize_para_shape<W: std::io::Write>(
     // 7 이상일 때 8→0, 9→1 로 엉뚱한 수준을 박는다.
     attr1 &= !(0x07 << 25);
     attr1 |= (ps.para_level.min(6) as u32) << 25;
-    // [#5327] bits 5-6: breakLatinWord(라틴 줄나눔 단위). HWPX 파서는 이 값을 lexical
-    // 필드 break_latin_word 로만 읽고 attr1 에는 싣지 않으므로(짝 breakNonLatinWord bit7 은
-    // attr1 에 인코딩하는 것과 비대칭), 여기서 lexical 값을 attr1 bits5-6 으로 재인코딩하지
-    // 않으면 HWPX→HWP5 저장에서 라틴 줄나눔 설정이 통째로 사라진다. #5298(HWP5→HWPX)의
-    // latin_break_from_attr1 역함수. None(HWP5 원본)이면 원본 attr1 비트를 보존한다.
+    // [#5327] HWPX 원문 값이 있으면 HWP5 bits 5-6에 라틴 줄나눔 단위를 쓴다.
+    // 원문 필드가 없는 HWP5 문단 모양은 attr1의 비트를 보존한다.
     if let Some(blw) = ps.break_latin_word.as_deref() {
-        let code = match blw {
-            "HYPHENATION" => 1u32,
-            "BREAK_WORD" => 2,
-            _ => 0, // KEEP_WORD
-        };
+        let code = crate::model::style::latin_break_unit_from_hwpx(blw);
         attr1 = (attr1 & !(0x03 << 5)) | (code << 5);
     }
     w.write_u32(attr1)?;
@@ -1393,21 +1386,9 @@ pub fn surgical_update_section_count(
     Ok(())
 }
 
-/// DocInfo raw_stream 내 DOCUMENT_PROPERTIES 레코드의 캐럿 위치만 갱신한다.
-///
-/// raw_stream 전체를 재직렬화하지 않고, 캐럿 위치 3필드(12바이트)만 in-place 수정.
-/// DocProperties 레코드 구조:
-///   offset 0-1:  section_count (u16)
-///   offset 2-13: page/footnote/endnote/picture/table/equation_start_num (u16 × 6)
-///   offset 14-17: caret_list_id (u32)
-///   offset 18-21: caret_para_id (u32)
-///   offset 22-25: caret_char_pos (u32)
-pub fn surgical_update_caret(
-    raw_stream: &mut Vec<u8>,
-    caret_list_id: u32,
-    caret_para_id: u32,
-    caret_char_pos: u32,
-) -> Result<(), String> {
+/// Return precisely the bytes overwritten by a caret stamp, even when the
+/// on-disk record uses an extended header or follows another record.
+pub(crate) fn raw_caret_range(raw_stream: &[u8]) -> Result<std::ops::Range<usize>, String> {
     let positions = scan_records(raw_stream);
 
     let doc_props_pos = positions
@@ -1423,11 +1404,29 @@ pub fn surgical_update_caret(
         ));
     }
 
-    // 캐럿 위치 필드 업데이트 (offset 14-25)
-    raw_stream[data_off + 14..data_off + 18].copy_from_slice(&caret_list_id.to_le_bytes());
-    raw_stream[data_off + 18..data_off + 22].copy_from_slice(&caret_para_id.to_le_bytes());
-    raw_stream[data_off + 22..data_off + 26].copy_from_slice(&caret_char_pos.to_le_bytes());
+    Ok(data_off + 14..data_off + 26)
+}
 
+/// DocInfo raw_stream 내 DOCUMENT_PROPERTIES 레코드의 캐럿 위치만 갱신한다.
+///
+/// raw_stream 전체를 재직렬화하지 않고, 캐럿 위치 3필드(12바이트)만 in-place 수정.
+/// DocProperties 레코드 구조:
+///   offset 0-1:  section_count (u16)
+///   offset 2-13: page/footnote/endnote/picture/table/equation_start_num (u16 × 6)
+///   offset 14-17: caret_list_id (u32)
+///   offset 18-21: caret_para_id (u32)
+///   offset 22-25: caret_char_pos (u32)
+pub fn surgical_update_caret(
+    raw_stream: &mut Vec<u8>,
+    caret_list_id: u32,
+    caret_para_id: u32,
+    caret_char_pos: u32,
+) -> Result<(), String> {
+    let range = raw_caret_range(raw_stream)?;
+    let caret = &mut raw_stream[range];
+    caret[0..4].copy_from_slice(&caret_list_id.to_le_bytes());
+    caret[4..8].copy_from_slice(&caret_para_id.to_le_bytes());
+    caret[8..12].copy_from_slice(&caret_char_pos.to_le_bytes());
     Ok(())
 }
 

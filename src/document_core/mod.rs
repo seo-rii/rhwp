@@ -3,6 +3,9 @@
 //! HWP 문서의 도메인 상태와 로직을 캡슐화한다.
 //! WASM/PyO3/MCP 등 어떤 어댑터에서도 독립적으로 사용할 수 있다.
 
+mod viewport_layout;
+pub(crate) use viewport_layout::ViewportLayout;
+pub use viewport_layout::ViewportLayoutProgress;
 pub(crate) mod helpers;
 pub(crate) use helpers::*;
 
@@ -25,6 +28,16 @@ pub use pdf_import_session::PdfImportSession;
 pub mod builders;
 mod canvas_metric_requests;
 mod canvas_metrics;
+mod page_cache;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod range_history;
+use page_cache::{OutputCache, PageCache};
+
+// 문서별 보유 입력 상한. 레이어 트리에는 Native 스냅샷 한 건까지 담을 수 있다.
+const PAGE_TREE_BUDGET: usize = 64 << 20;
+const LAYER_JSON_BUDGET: usize = 64 << 20;
+const LAYER_TREE_BUDGET: usize = crate::paint::input_cost::MAX_SNAPSHOT_PAYLOAD_BYTES;
+
 mod native_pua_fonts;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod native_snapshot;
@@ -195,10 +208,18 @@ pub struct DeferredPaginationStepResult {
     pub page_count: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum NormalizedComposition {
+    Source,
+    Recompose,
+    FloatingStack,
+}
+
 pub(crate) struct RenderNormalizedSection {
     pub(crate) source_revision: u64,
     pub(crate) paragraphs: Arc<Vec<Paragraph>>,
     pub(crate) composed: Arc<Vec<ComposedParagraph>>,
+    viewport_composition: Vec<NormalizedComposition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -224,10 +245,60 @@ pub(crate) struct RenderNormalizationState {
     pub(crate) overlay: Arc<RenderNormalizationOverlay>,
 }
 
+type BinDataRetention =
+    Arc<std::collections::BTreeSet<commands::bin_data_prune::BinDataRetentionKey>>;
+
+#[derive(Clone)]
+struct DocumentSnapshot {
+    id: u32,
+    document: Document,
+    text_reflowed_tables: table_reflow_owners::TableReflowSnapshot,
+    loaded_unreferenced_bin_data: BinDataRetention,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrintSolidFillPrefix {
     NoFillBefore(u32),
     FirstFillOn(u32),
+}
+
+/// 마지막 전체 무효화 이후 내용이 달라질 수 있는 쪽만 별도로 기록한다.
+/// 캐시에서 트리가 축출돼도 이전 쪽의 래스터가 유효할 수 있어 슬롯과 수명을 분리한다.
+#[derive(Default)]
+struct PageGenerations {
+    sequence: u64,
+    baseline: u64,
+    changed: HashMap<u32, u64>,
+}
+
+#[cfg(feature = "wasm-api")]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScreenPageChanges {
+    revision: String,
+    page_count: u32,
+    full: bool,
+    pages: Vec<u32>,
+}
+
+impl PageGenerations {
+    fn advance(&mut self) -> u64 {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .expect("page generation exhausted");
+        self.sequence
+    }
+
+    fn invalidate_all(&mut self) {
+        self.baseline = self.advance();
+        self.changed.clear();
+    }
+
+    fn invalidate_page(&mut self, page: u32) {
+        let generation = self.advance();
+        self.changed.insert(page, generation);
+    }
 }
 
 /// HWP 문서 핵심 도메인 모델
@@ -241,10 +312,13 @@ pub struct DocumentCore {
     pub(crate) pagination: Vec<PaginationResult>,
     /// Whole-paragraph/page fit checkpoints; invalidated with derived layout.
     pub(crate) reflow_cache: Vec<crate::renderer::typeset::reflow::Cache>,
+    pub(crate) viewport_layout: Option<ViewportLayout>,
     /// 해소된 스타일 세트
     pub(crate) styles: ResolvedStyleSet,
     native_pua_fonts: std::sync::Arc<crate::renderer::native_pua_fonts::NativePuaFonts>,
     pub(crate) canvas_metrics: Option<canvas_metrics::CanvasMetricSession>,
+    // Preserve request identity across document and font-session replacement.
+    last_canvas_metric_ticket: u64,
     pub(crate) legacy_font_outlines: crate::renderer::legacy_font_outline::HftOutlineFonts,
     pub(crate) metafile_fonts: crate::paint::metafile_fonts::MetafileFonts,
     pub(crate) font_environment: Option<crate::renderer::font_environment::FontEnvironment>,
@@ -267,6 +341,9 @@ pub struct DocumentCore {
     pub(crate) clipboard: Option<ClipboardData>,
     /// 표 셀 행/열 바꿈 복사 버퍼
     pub(crate) table_transpose_clipboard: Option<TableTransposeClipboard>,
+    /// 행/열 바꿈 복사 버퍼의 둘째 자리. `swap_table_transpose_clipboard_native`로 맞바꿔
+    /// 자동화처럼 다른 주체가 사용자의 버퍼를 덮지 않고 자기 복사를 따로 둔다.
+    pub(crate) aside_table_transpose_clipboard: Option<TableTransposeClipboard>,
     /// [Task #1161] 떠 있는 개체(treat_as_char=false) 반복 붙여넣기 cascade 카운터.
     /// 새 컨트롤 복사 시 0 으로 리셋, 붙여넣기마다 +1 하여 위치 오프셋 누적(한컴 정합).
     pub(crate) paste_cascade_count: u32,
@@ -314,24 +391,30 @@ pub struct DocumentCore {
     pub(crate) deferred_pagination_descriptor: Option<DeferredPaginationDescriptor>,
     /// [#2424] 공개 pagination과 분리된 shadow continuation job.
     pub(crate) pending_pagination_job: Option<PendingPaginationJob>,
+    page_generations: RefCell<PageGenerations>,
     /// 페이지별 렌더 트리 캐시 (지연 구축, 부분 무효화)
-    pub(crate) page_tree_cache: RefCell<Vec<Option<PageRenderTree>>>,
+    pub(crate) page_tree_cache: RefCell<PageCache<Arc<PageRenderTree>>>,
+    /// 화면에 조판부호나 그림 자리표시자가 있을 때만 편집 표시 없는 마지막 한 쪽을 보존한다.
+    print_page_tree_cache: RefCell<Option<(u32, Arc<PageRenderTree>)>>,
     /// [#6452] 구역 첫 페이지에 임시 투영한 머리말/꼬리말 편집 tree의 단일-entry 캐시.
     ///
     /// Studio는 한 번에 한 HF 정의만 편집하므로 마지막 `(page, section, header,
     /// apply_to)`만 보존한다. 일반 page cache와 분리해 pagination의 실제 active
     /// header/footer tree를 오염시키지 않는다.
     pub(crate) header_footer_preview_tree_cache:
-        RefCell<Option<((u32, usize, bool, u8), PageRenderTree)>>,
+        RefCell<Option<((u32, usize, bool, u8), Arc<PageRenderTree>)>>,
     /// [Task #2222] 페이지 레이어 트리 JSON 캐시 — (출력옵션 지문, 직렬화 결과).
     /// 이미지 base64 인라인으로 페이지당 1MB 급이라 재직렬화(실측 15ms/회)가
     /// 렌더 자체와 맞먹는다. 편집 무효화는 page_tree_cache 와 동일 지점에서.
-    pub(crate) layer_tree_json_cache: RefCell<Vec<Vec<(u16, String)>>>,
+    pub(crate) layer_tree_json_cache: RefCell<OutputCache<String>>,
+    pub(crate) embedded_font_cache: queries::rendering::EmbeddedFontCache,
+    /// 문서의 살아 있는 쪽들이 비트맵 글리프 자원을 재사용한다.
+    pub(crate) image_resource_pool: crate::paint::resources::ImageResourcePool,
     /// [#4969 Q3-E5] 페이지 레이어 트리 캐시 — (출력옵션 지문, immutable tree).
     /// page render tree와 같은 세대에서 무효화하며, 페이지당 최근 변형 4개로 제한한다.
     /// Native의 공유 조회는 node·text·image payload를 깊게 복제하지 않는다.
     /// 기존 소유값 조회는 호출자가 독립적으로 수정할 수 있는 clone을 반환한다.
-    pub(crate) page_layer_tree_cache: RefCell<Vec<Vec<(u16, Arc<PageLayerTree>)>>>,
+    pub(crate) page_layer_tree_cache: RefCell<OutputCache<Arc<PageLayerTree>>>,
     /// 페이지 시작 전까지 인쇄된 투명 PNG의 순번. 의미 트리와 함께 무효화한다.
     pub(crate) print_alpha_prefix: RefCell<Vec<u8>>,
     /// 인쇄 순서에서 처음 칠하는 쪽, 또는 아직 채우기가 없다고 확인한 쪽 범위.
@@ -342,10 +425,10 @@ pub struct DocumentCore {
     /// 복원은 문서를 통째로 갈아끼워 같은 id 가 다른 바이트를 가리키게 만들 수 있다.
     /// 그래서 그림을 새로 등록할 때와 스냅샷을 되돌릴 때 세대를 올린다.
     pub(crate) bin_data_epoch: u32,
-    /// [#8941] 불러온 원본이 처음부터 참조 없이 지니고 있던 `BinData` 의 storage id.
+    /// [#8941] 불러온 원본이 처음부터 참조 없이 지니고 있던 `BinData` 의 보존 키.
     ///
     /// HWPX 저장은 편집으로 참조가 끊긴 그림만 버리고, 이 항목들은 원본 그대로 옮긴다.
-    pub(crate) loaded_unreferenced_bin_data: std::collections::BTreeSet<u16>,
+    pub(crate) loaded_unreferenced_bin_data: BinDataRetention,
     /// Batch 모드 플래그 — true이면 paginate() 스킵
     pub(crate) batch_mode: bool,
     /// 셀 문단 서식으로 무효화된 vpos. RowBreak 조각별 첫 변경부터 한 번만 갱신한다.
@@ -356,7 +439,7 @@ pub struct DocumentCore {
     pub(crate) overflow_links_cache:
         RefCell<HashMap<usize, Vec<queries::doc_tree_nav::OverflowLink>>>,
     /// Undo/Redo용 Document 스냅샷 저장소 (ID → Document 클론)
-    pub(crate) snapshot_store: Vec<(u32, Document, std::collections::HashSet<RenderPath>)>,
+    snapshot_store: Vec<DocumentSnapshot>,
     /// 다음 스냅샷 ID
     pub(crate) next_snapshot_id: u32,
     /// [#5769] Undo/Redo용 삭제 조각 저장소 (ID → DeleteFragment).
@@ -458,6 +541,42 @@ impl DocumentCore {
             .map(|pr| pr.pages.len() as u32)
             .sum::<u32>()
             .max(1)
+    }
+
+    /// 같은 코어의 화면 쪽을 다시 그려야 하는지 판정하는 세대다.
+    /// 쪽 이동 등 영향 범위가 불확실하면 모든 쪽이 전진한다. 조회는 쪽을 만들지
+    /// 않으며 유효한 쪽 번호, 문서 세션과 글꼴 세대는 호출자가 별도로 확인한다.
+    pub fn page_generation(&self, page: u32) -> u64 {
+        let generations = self.page_generations.borrow();
+        generations
+            .changed
+            .get(&page)
+            .copied()
+            .unwrap_or(generations.baseline)
+    }
+
+    /// 같은 문서의 화면 쪽 무효화를 조회한다. 쪽마다 마지막 세대만 필요하므로
+    /// 조회해도 다른 소비자나 이전 토큰의 변경 내역은 소모되지 않는다.
+    #[cfg(feature = "wasm-api")]
+    pub(crate) fn screen_page_changes(&self, since: Option<u64>) -> ScreenPageChanges {
+        let page_count = self.page_count();
+        let generations = self.page_generations.borrow();
+        let since = since.filter(|rev| (generations.baseline..=generations.sequence).contains(rev));
+        let mut pages = Vec::new();
+        if let Some(rev) = since.filter(|&rev| rev < generations.sequence) {
+            for (&page, &generation) in &generations.changed {
+                if generation > rev && page < page_count {
+                    pages.push(page);
+                }
+            }
+            pages.sort_unstable();
+        }
+        ScreenPageChanges {
+            revision: generations.sequence.to_string(),
+            page_count,
+            full: since.is_none(),
+            pages,
+        }
     }
 
     /// 문서 정보를 JSON 문자열로 반환한다.
@@ -603,18 +722,50 @@ impl DocumentCore {
         equation_frames_changed
     }
 
+    /// 호환 전환 양방향 모두 2024 쪽의 글꼴 선택으로 저장 줄 변경 대상을 찾는다.
+    /// 다른 구역의 저장 문단 위치와 편집용 정규화 이력은 보존한다.
+    fn invalidate_inline_table_advances(&mut self) {
+        if !self.styles.stored_rows_before_hancom_2024 {
+            return;
+        }
+        for index in 0..self.document.sections.len() {
+            let affected = self.document.sections[index]
+                .paragraphs
+                .iter()
+                .flat_map(|para| &para.controls)
+                .any(|control| {
+                    matches!(control, Control::Table(table) if
+                        crate::renderer::composer::inline_table_advances_changed(
+                            table, &self.styles, &crate::storage::Unbounded,
+                        ).unwrap())
+                });
+            if affected {
+                self.invalidate_render_normalization_section(index);
+                if let Some(bits) = self.dirty_paragraphs.get_mut(index) {
+                    *bits = None;
+                }
+            }
+        }
+    }
+
     /// 한글 2024 계열 조판 에뮬레이션을 켜거나 끈다.
     /// 변경 시 페이지네이션 결과가 달라지므로 모든 섹션을 재페이지네이션한다.
     pub fn set_hangul2024_compat(&mut self, enabled: bool) {
         if self.hangul2024_compat != enabled {
             let previous_script_metrics = self.styles.script_metrics;
+            if !enabled {
+                self.invalidate_inline_table_advances();
+            }
             self.hangul2024_compat = enabled;
             let equation_frames_changed = self.rebuild_resolved_styles();
             if equation_frames_changed || previous_script_metrics != self.styles.script_metrics {
                 self.recompose_all_with_horizontal_shaping();
             }
-            for d in self.dirty_sections.iter_mut() {
-                *d = true;
+            // 조판 세대가 바뀌면 저장 줄의 재사용 여부도 달라진다. 구역만
+            // 갱신하면 선택 측정이 이전 세대의 문단과 표 높이를 다시 쓴다.
+            self.dirty_sections.fill(true);
+            if enabled {
+                self.invalidate_inline_table_advances();
             }
             self.invalidate_page_tree_cache();
             self.paginate();
@@ -671,6 +822,7 @@ impl DocumentCore {
             styles: ResolvedStyleSet::default(),
             native_pua_fonts: Default::default(),
             canvas_metrics: None,
+            last_canvas_metric_ticket: 0,
             legacy_font_outlines: Default::default(),
             metafile_fonts: Default::default(),
             font_environment: None,
@@ -683,6 +835,7 @@ impl DocumentCore {
             layout_engine: LayoutEngine::new(DEFAULT_DPI),
             clipboard: None,
             table_transpose_clipboard: None,
+            aside_table_transpose_clipboard: None,
             paste_cascade_count: 0,
             show_paragraph_marks: false,
             annotate_metric_font: false,
@@ -705,14 +858,19 @@ impl DocumentCore {
             deferred_pagination_revision: 0,
             deferred_pagination_descriptor: None,
             pending_pagination_job: None,
-            page_tree_cache: RefCell::new(Vec::new()),
+            viewport_layout: None,
+            page_generations: Default::default(),
+            page_tree_cache: RefCell::new(PageCache::new(PAGE_TREE_BUDGET)),
+            print_page_tree_cache: RefCell::new(None),
             header_footer_preview_tree_cache: RefCell::new(None),
-            layer_tree_json_cache: RefCell::new(Vec::new()),
-            page_layer_tree_cache: RefCell::new(Vec::new()),
+            layer_tree_json_cache: RefCell::new(PageCache::new(LAYER_JSON_BUDGET)),
+            page_layer_tree_cache: RefCell::new(PageCache::new(LAYER_TREE_BUDGET)),
+            embedded_font_cache: Default::default(),
+            image_resource_pool: Default::default(),
             print_alpha_prefix: RefCell::new(Vec::new()),
             print_solid_fill_prefix: Cell::new(PrintSolidFillPrefix::NoFillBefore(0)),
             bin_data_epoch: 0,
-            loaded_unreferenced_bin_data: std::collections::BTreeSet::new(),
+            loaded_unreferenced_bin_data: Default::default(),
             batch_mode: false,
             pending_cell_format_vpos: false,
             event_log: Vec::new(),

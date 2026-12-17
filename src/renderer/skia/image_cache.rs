@@ -1,7 +1,7 @@
 //! Binary-effect observations are distinct from ordinary image/SVG/filter cache hits.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use skia_safe::{ColorFilter, Data, Image};
 
@@ -15,7 +15,13 @@ pub(super) enum CachedImageResource {
         binary_requested: bool,
         binary_preprocessed: bool,
     },
+    Prepared {
+        image: Image,
+        source: Weak<Vec<u8>>,
+    },
     SvgPng(Arc<Vec<u8>>),
+    // None records a full raster fallback, never a partial drawing.
+    VectorSvg(Option<(skia_safe::Picture, f32, f32)>),
     Effect(Option<ColorFilter>),
 }
 
@@ -38,6 +44,8 @@ pub(super) struct ImageReplayCounters {
     pub fallback_to_filter: usize,
     pub preprocessed_bytes: usize,
     pub tile_cap_hits: usize,
+    pub svg_vector_replays: usize,
+    pub svg_raster_fallbacks: usize,
 }
 
 pub(super) struct ImageResourceCache {
@@ -46,6 +54,7 @@ pub(super) struct ImageResourceCache {
     // even with a one-entry resource budget. Compare the entire content digest.
     svg_kinds: [Cell<Option<(CacheKey, bool)>>; 16],
     observations: Cell<ImageReplayCounters>,
+    binary_usage_dirty: Cell<bool>,
 }
 
 impl ImageResourceCache {
@@ -54,14 +63,16 @@ impl ImageResourceCache {
             cache: RefCell::new(BoundedCache::new(max_entries, max_bytes)),
             svg_kinds: Default::default(),
             observations: Cell::new(ImageReplayCounters::default()),
+            binary_usage_dirty: Cell::new(false),
         }
     }
 
     pub fn clear(&self) {
+        self.cache.borrow_mut().clear();
         for slot in &self.svg_kinds {
             slot.set(None);
         }
-        self.cache.borrow_mut().clear();
+        self.binary_usage_dirty.set(false);
         self.observations.set(ImageReplayCounters::default());
     }
 
@@ -70,7 +81,17 @@ impl ImageResourceCache {
     }
 
     pub fn observations(&self) -> ImageReplayCounters {
-        self.observations.get()
+        let mut counters = self.observations.get();
+        if self.binary_usage_dirty.replace(false) {
+            let (entries, bytes) = self
+                .cache
+                .borrow()
+                .matching_usage(CachedImageResource::is_binary_effect);
+            counters.binary_cache.entries = entries;
+            counters.binary_cache.approximate_bytes = bytes;
+            self.observations.set(counters);
+        }
+        counters
     }
 
     pub fn get(&self, key: Option<CacheKey>, binary: bool) -> Option<CachedImageResource> {
@@ -104,31 +125,9 @@ impl ImageResourceCache {
             counters.binary_cache.skipped_oversized =
                 counters.binary_cache.skipped_oversized.saturating_add(1);
         }
-        let (entries, bytes) = cache.matching_usage(CachedImageResource::is_binary_effect);
-        counters.binary_cache.entries = entries;
-        counters.binary_cache.approximate_bytes = bytes;
-        self.observations.set(counters);
-    }
-
-    pub fn record_preprocessing(&self, bytes: Option<usize>) {
-        let mut counters = self.observations.get();
-        if let Some(bytes) = bytes {
-            counters.preprocessed_bytes = counters.preprocessed_bytes.saturating_add(bytes);
-        } else {
-            counters.preprocessing_failures = counters.preprocessing_failures.saturating_add(1);
+        if inserted {
+            self.binary_usage_dirty.set(true);
         }
-        self.observations.set(counters);
-    }
-
-    pub fn record_filter_fallback(&self) {
-        let mut counters = self.observations.get();
-        counters.fallback_to_filter = counters.fallback_to_filter.saturating_add(1);
-        self.observations.set(counters);
-    }
-
-    pub fn record_tile_cap(&self) {
-        let mut counters = self.observations.get();
-        counters.tile_cap_hits = counters.tile_cap_hits.saturating_add(1);
         self.observations.set(counters);
     }
 
@@ -147,5 +146,67 @@ impl ImageResourceCache {
         let value = classify();
         slot.set(Some((key, value)));
         value
+    }
+
+    pub fn prepared_image(&self, png: &Arc<Vec<u8>>) -> Option<Image> {
+        // The bitmap raster cache shares each immutable PNG allocation across draws.
+        // Keeping a Weak in the native entry prevents address reuse after that cache evicts it.
+        let identity = Arc::as_ptr(png);
+        let key = *blake3::Hasher::new()
+            .update(b"prepared-png")
+            .update(&identity.addr().to_ne_bytes())
+            .finalize()
+            .as_bytes();
+        if let Some(CachedImageResource::Prepared { image, source }) = self.get(Some(key), false) {
+            if source.as_ptr() == identity {
+                return Some(image);
+            }
+        }
+        let image = Image::from_encoded(Data::new_copy(png.as_slice()))?;
+        let bytes = (image.width() as usize)
+            .saturating_mul(image.height() as usize)
+            .saturating_mul(4)
+            .saturating_add(png.len());
+        self.insert(
+            key,
+            CachedImageResource::Prepared {
+                image: image.clone(),
+                source: Arc::downgrade(png),
+            },
+            bytes,
+        );
+        Some(image)
+    }
+
+    pub fn record_preprocessing(&self, bytes: Option<usize>) {
+        let mut counters = self.observations.get();
+        if let Some(bytes) = bytes {
+            counters.preprocessed_bytes = counters.preprocessed_bytes.saturating_add(bytes);
+        } else {
+            counters.preprocessing_failures = counters.preprocessing_failures.saturating_add(1);
+        }
+        self.observations.set(counters);
+    }
+
+    pub fn record_filter_fallback(&self) {
+        let mut counters = self.observations.get();
+        counters.fallback_to_filter = counters.fallback_to_filter.saturating_add(1);
+        self.observations.set(counters);
+    }
+
+    pub fn record_vector_svg(&self, replayed: bool) {
+        let mut counters = self.observations.get();
+        if replayed {
+            counters.svg_vector_replays = counters.svg_vector_replays.saturating_add(1);
+        } else {
+            counters.svg_raster_fallbacks = counters.svg_raster_fallbacks.saturating_add(1);
+        }
+        self.observations.set(counters);
+    }
+
+    pub fn record_tile_cap(&self) {
+        let mut counters = self.observations.get();
+        counters.tile_cap_hits = counters.tile_cap_hits.saturating_add(1);
+        self.observations.set(counters);
     }
 }

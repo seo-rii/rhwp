@@ -1,15 +1,17 @@
 //! Portable owned inputs for a native document fork. No layout/renderer owner crosses threads.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{DocumentCore, PrintJobContext};
+use super::{
+    table_reflow_owners::TableReflowSnapshot, BinDataRetention, DocumentCore, PrintJobContext,
+};
 use crate::model::document::Document;
 use crate::renderer::render_normalization::RenderPath;
 
 pub(crate) struct NativeCoreSnapshot {
     document: Document,
-    reflowed: HashSet<RenderPath>,
+    reflowed: TableReflowSnapshot,
     source_format: crate::parser::FileFormat,
     font_environment: Option<crate::renderer::font_environment::FontEnvironment>,
     host_font_environment: Option<super::host_font_environment::HostFontEnvironment>,
@@ -19,7 +21,7 @@ pub(crate) struct NativeCoreSnapshot {
     exact_fonts: crate::renderer::kerning::ExactFontSourceRegistry,
     shaping: crate::renderer::shaping_context::HorizontalShapingInstanceRequestRegistry,
     loaded_frames: Option<super::loaded_frame_restore::LoadedFrames>,
-    loaded_unreferenced_bin_data: BTreeSet<u16>,
+    loaded_unreferenced_bin_data: BinDataRetention,
     dpi: f64,
     layout_dpi: f64,
     fallback_font: String,
@@ -98,7 +100,10 @@ impl DocumentCore {
         &self,
         limit: usize,
     ) -> Result<NativeCoreSnapshot, crate::HwpError> {
-        if self.batch_mode || self.canvas_metrics.is_some() || self.pending_pagination_job.is_some()
+        if self.batch_mode
+            || self.canvas_metrics.is_some()
+            || self.pending_pagination_job.is_some()
+            || self.viewport_layout.is_some()
         {
             return Err(crate::HwpError::RenderError(
                 "finish document layout/metric batch before taking a native snapshot".into(),
@@ -113,17 +118,12 @@ impl DocumentCore {
         let reflowed = self.text_reflowed_table_paths_for_snapshot();
         let path_bytes = reflowed
             .capacity()
-            .saturating_mul(std::mem::size_of::<RenderPath>())
-            .saturating_add(
-                reflowed
-                    .iter()
-                    .map(|path| {
-                        path.entries.capacity().saturating_mul(std::mem::size_of::<
-                            crate::renderer::render_normalization::RenderPathEntry,
-                        >())
-                    })
-                    .sum::<usize>(),
-            );
+            .saturating_mul(std::mem::size_of::<(RenderPath, bool)>())
+            .saturating_add(reflowed.keys().fold(0usize, |bytes, path| {
+                bytes.saturating_add(path.entries.capacity().saturating_mul(std::mem::size_of::<
+                    crate::renderer::render_normalization::RenderPathEntry,
+                >()))
+            }));
         let font_bytes = self.layout_engine.exact_font_source_registry_counts().2;
         let frame_bytes = self
             .render_normalization
