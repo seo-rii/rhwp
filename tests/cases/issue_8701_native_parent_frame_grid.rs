@@ -22,7 +22,7 @@ const SOURCE: &[u8] =
     include_bytes!("../../bindings/Native/tests/fixtures/nested-cell-retained-rule.hwpx");
 const FRAME_ID: u32 = 888_000;
 
-fn fixture(x: u32) -> (NativeEditor, NativeTextSelection) {
+fn fixture(x: u32, short_prefix: bool) -> (NativeEditor, NativeTextSelection) {
     let mut core = DocumentCore::from_bytes(SOURCE).unwrap();
     let mut model = core.document().clone();
     let (pi, ti) = model.sections[0]
@@ -51,6 +51,13 @@ fn fixture(x: u32) -> (NativeEditor, NativeTextSelection) {
         })
         .unwrap();
     let host = &mut outer.cells[0].paragraphs[cp];
+    if short_prefix {
+        // "before" 6자와 문단 여백이 4,000 HU를 차지하면 36,000 HU짜리
+        // 인라인 표가 칸의 오른쪽 끝까지 닿는다. 분리 사례만 앞 글자를
+        // 하나 남겨 표와 x=39,000의 그림 사이에 빈 공간을 확보한다.
+        assert_eq!(host.text, "before");
+        assert_eq!(host.delete_text_at(1, 5), 5);
+    }
     let Control::Table(inner) = &host.controls[child_slot] else {
         unreachable!()
     };
@@ -138,7 +145,7 @@ fn state(core: &DocumentCore, pos: &NativeTextPosition) -> (u16, u16, u32, u32, 
 
 #[test]
 fn grid_edits_preserve_disjoint_parent_frame_with_undo_and_both_file_formats() {
-    let (mut editor, selection) = fixture(39_000);
+    let (mut editor, selection) = fixture(39_000, true);
     let original = state(editor.session().document(), &selection.focus);
     assert_eq!(original, (2, 2, 39_000, 200, true, "sibling".into()));
     let edit = NativeEditCommand::EditTableGrid {
@@ -173,7 +180,13 @@ fn grid_edits_preserve_disjoint_parent_frame_with_undo_and_both_file_formats() {
 
 #[test]
 fn unassigned_paint_overlapping_the_child_keeps_the_document_and_undo_stack_intact() {
-    let (mut editor, selection) = fixture(18_000);
+    assert_overlap_rejected(18_000);
+    // 앞 글자가 여섯 자인 원래 셀에서는 오른쪽 끝의 그림도 표와 겹친다.
+    assert_overlap_rejected(39_000);
+}
+
+fn assert_overlap_rejected(x: u32) {
+    let (mut editor, selection) = fixture(x, false);
     let before = state(editor.session().document(), &selection.focus);
     assert!(before.4);
     assert!(editor
