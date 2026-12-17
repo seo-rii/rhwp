@@ -1812,8 +1812,13 @@ impl NativeRuntime {
             }),
         });
         let worker_shared = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name("rhwp-native-runtime".into())
+        let builder = thread::Builder::new().name("rhwp-native-runtime".into());
+        // In unoptimized builds the command dispatcher and HWP open retain
+        // several by-value session and core temporaries on the same stack.
+        // Their combined frames exceed the default 2 MiB on Linux x86-64.
+        #[cfg(debug_assertions)]
+        let builder = builder.stack_size(8 * 1024 * 1024);
+        let worker = builder
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     thread::scope(|scope| worker_loop(requests, results, &worker_shared, scope))
