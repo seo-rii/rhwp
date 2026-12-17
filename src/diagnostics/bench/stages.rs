@@ -194,7 +194,12 @@ fn first_body_caret(
     core: &DocumentCore,
 ) -> BenchResult<Option<(NativeTextPosition, NativeCaretRect)>> {
     for (section, body) in core.document().sections.iter().enumerate() {
-        for paragraph in 0..body.paragraphs.len() {
+        for (paragraph, para) in body.paragraphs.iter().enumerate() {
+            // An object boundary is a legal desktop caret, but does not
+            // exercise the text-only body path measured by this benchmark.
+            if para.text.is_empty() && para.controls.iter().any(|c| c.is_logical_inline()) {
+                continue;
+            }
             let position = NativeTextPosition {
                 section: section as u32,
                 paragraph: paragraph as u32,

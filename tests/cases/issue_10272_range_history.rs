@@ -333,64 +333,131 @@ fn atomic_commit_and_next_preview_keep_separate_undo_and_cancel_origins() {
 }
 
 #[test]
-fn committing_a_paragraph_break_during_preedit_can_restore_the_original_shape() {
+fn ime_commit_and_explicit_paragraph_split_restore_each_history_boundary() {
+    use rhwp::native_host::commands::NativeEditCommand;
     use rhwp::native_host::editor::ime_edit::{
         NativeImeEdit, NativeImeReplacement, NativeImeUtf16Range,
     };
+    use rhwp::native_host::NativeHostError;
+
     let mut live = body_editor(false);
     let mut full = body_editor(true);
+    let commit = |text: &str| NativeImeEdit::Commit {
+        replacement: NativeImeReplacement {
+            range: NativeImeUtf16Range { start: 0, end: 1 },
+            text: text.into(),
+        },
+        selection: None,
+        preedit: None,
+    };
     for ed in [&mut live, &mut full] {
         let id = ed.begin_composition(0).unwrap().composition_id.unwrap();
         let preview = ed.update_composition(0, id, "ㅎ").unwrap();
         let ctx = ed.ime_edit_context(preview.revision).unwrap();
-        let outcome = ed
-            .apply_ime_edit(
-                preview.revision,
-                &ctx,
-                NativeImeEdit::Commit {
-                    replacement: NativeImeReplacement {
-                        range: NativeImeUtf16Range { start: 0, end: 1 },
-                        text: "한\n".into(),
-                    },
-                    selection: None,
-                    preedit: None,
-                },
-            )
+        // 데스크톱은 조합 확정과 문단 나누기를 별도 명령으로 보낸다.
+        assert!(matches!(
+            ed.apply_ime_edit(preview.revision, &ctx, commit("한\n")),
+            Err(NativeHostError::Unsupported(_))
+        ));
+        assert_eq!(ed.ime_edit_context(preview.revision).unwrap(), ctx);
+        assert_eq!(ed.composition_id(), Some(id));
+        let committed = ed
+            .apply_ime_edit(preview.revision, &ctx, commit("한"))
             .unwrap();
-        assert!(
-            ed.session().document().document().sections[0]
-                .paragraphs
-                .len()
-                > 1
+        let split = ed
+            .execute_command(committed.revision, NativeEditCommand::SplitParagraph {})
+            .unwrap();
+        let paragraphs = &ed.session().document().document().sections[0].paragraphs;
+        assert_eq!(paragraphs.len(), 2);
+        assert_eq!(paragraphs[0].text, "한");
+        assert_eq!(paragraphs[1].text, "ABC");
+        let merged = ed.undo(split.outcome.revision).unwrap();
+        assert_eq!(merged.selection, committed.selection);
+        assert_eq!(
+            ed.ime_edit_context(merged.revision).unwrap().context.text,
+            "한ABC"
         );
-        let undone = ed.undo(outcome.revision).unwrap();
+        let undone = ed.undo(merged.revision).unwrap();
         assert_eq!(
             ed.ime_edit_context(undone.revision).unwrap().context.text,
             "ABC"
         );
+        assert!(!ed.can_undo());
     }
     check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
     for ed in [&mut live, &mut full] {
-        ed.redo(ed.session().revision()).unwrap();
+        let committed = ed.redo(ed.session().revision()).unwrap();
+        let split = ed.redo(committed.revision).unwrap();
+        assert_eq!(split.selection.focus.paragraph, 1);
+        assert!(!ed.can_redo());
     }
     check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
 }
 
 #[test]
-fn rejected_body_preview_preserves_revision_and_cancel_token() {
+fn replacing_a_paragraph_boundary_with_preedit_is_one_undo_action() {
+    let mut range = selection(0, &[]);
+    range.anchor.scalar_offset = 1;
+    range.focus.paragraph = 1;
+    let open = |reserved| {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.insert_text_native(0, 0, 0, "ABC").unwrap();
+        core.split_paragraph_native(0, 0, 1, None).unwrap();
+        editor(core, &range, reserved)
+    };
+    let mut live = open(false);
+    let mut full = open(true);
+    for ed in [&mut live, &mut full] {
+        let id = ed.begin_composition(0).unwrap().composition_id.unwrap();
+        let preview = ed.update_composition(0, id, "ㅎ").unwrap();
+        let final_text = ed.update_composition(preview.revision, id, "한").unwrap();
+        let committed = ed.commit_composition(final_text.revision, id).unwrap();
+        assert_eq!(
+            ed.ime_edit_context(committed.revision)
+                .unwrap()
+                .context
+                .text,
+            "A한BC"
+        );
+        let undone = ed.undo(committed.revision).unwrap();
+        assert_eq!(undone.selection, range);
+        let paragraphs = &ed.session().document().document().sections[0].paragraphs;
+        assert_eq!(paragraphs.len(), 2);
+        assert_eq!(paragraphs[0].text, "A");
+        assert_eq!(paragraphs[1].text, "BC");
+        assert!(!ed.can_undo());
+    }
+    check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
+    for ed in [&mut live, &mut full] {
+        let redone = ed.redo(ed.session().revision()).unwrap();
+        assert_eq!(
+            ed.ime_edit_context(redone.revision).unwrap().context.text,
+            "A한BC"
+        );
+        assert!(!ed.can_redo());
+    }
+    check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
+}
+
+#[test]
+fn rejected_bookmark_paragraph_join_preserves_revision_and_cancel_token() {
     use rhwp::model::control::Control;
     use rhwp::native_host::NativeHostError;
 
     let mut core = DocumentCore::new_empty();
     core.create_blank_document_native().unwrap();
     core.insert_text_native(0, 0, 0, "A").unwrap();
+    core.split_paragraph_native(0, 0, 1, None).unwrap();
     let mut doc = core.document().clone();
     doc.sections[0].paragraphs[0]
         .controls
         .push(Control::Bookmark(Default::default()));
     core.set_document(doc);
-    let caret = selection(0, &[]);
-    let mut live = editor(core, &caret, false);
+    // 책갈피 옆의 입력은 허용하지만 책갈피를 포함한 문단 병합은 거절한다.
+    let mut range = selection(0, &[]);
+    range.focus.paragraph = 1;
+    let mut live = editor(core, &range, false);
     let prepared = live.prepare_save(NativeSaveFormat::Hwp).unwrap();
     assert!(!live.acknowledge_save(prepared.token()).unwrap().dirty);
     let id = live.begin_composition(0).unwrap().composition_id.unwrap();
@@ -400,11 +467,14 @@ fn rejected_body_preview_preserves_revision_and_cancel_token() {
     ));
     assert_eq!(live.session().revision(), 0);
     live.cancel_composition(0, id).unwrap();
-    assert_eq!(live.selection(), &caret);
-    assert_eq!(
-        live.session().document().document().sections[0].paragraphs[0].text,
-        "A"
-    );
+    assert_eq!(live.selection(), &range);
+    let paragraphs = &live.session().document().document().sections[0].paragraphs;
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[0].text, "A");
+    assert!(paragraphs[0]
+        .controls
+        .iter()
+        .any(|control| matches!(control, Control::Bookmark(_))));
     assert!(!live.session().is_dirty());
     assert!(!live.can_undo());
 }
