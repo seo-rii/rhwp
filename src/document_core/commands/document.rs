@@ -304,6 +304,17 @@ impl DocumentCore {
         data: &[u8],
         password: Option<&[u8]>,
     ) -> Result<DocumentCore, HwpError> {
+        Ok(
+            Self::from_bytes_for_viewport_while(data, password, &|| true)?
+                .expect("open is never cancelled"),
+        )
+    }
+
+    pub(crate) fn from_bytes_for_viewport_while(
+        data: &[u8],
+        password: Option<&[u8]>,
+        keep_opening: &dyn Fn() -> bool,
+    ) -> Result<Option<DocumentCore>, HwpError> {
         use crate::parser::{FileFormat, ParseError};
         const STANDARD: &str = "VIEWPORT_STANDARD_EDITOR_REQUIRED: ";
         let format = crate::parser::detect_format(data);
@@ -315,7 +326,7 @@ impl DocumentCore {
         }
         let parsed = NativeOpenTimings::measure(
             |t| &mut t.parse,
-            || crate::parser::parse_document_for_core(data, password, false),
+            || crate::parser::parse_document_for_core_while(data, password, keep_opening),
         )
         .map_err(|error| match error {
             ParseError::EncryptedDocument | ParseError::CryptoError(_) => {
@@ -327,13 +338,22 @@ impl DocumentCore {
             } => HwpError::InvalidFile(format!("{STANDARD}distribution")),
             other => HwpError::InvalidFile(other.to_string()),
         })?;
+        let Some(parsed) = parsed else {
+            return Ok(None);
+        };
         if parsed.document.header.distribution {
             return Err(HwpError::InvalidFile(format!("{STANDARD}distribution")));
         }
         if parsed.document.header.encrypted {
             return Err(HwpError::InvalidFile(format!("{STANDARD}password")));
         }
-        Self::initialize_parsed_document(parsed, format, true, &crate::storage::Unbounded)
+        Self::from_parsed_document_with_storage_while(
+            parsed,
+            format,
+            true,
+            &crate::storage::Unbounded,
+            keep_opening,
+        )
     }
 
     fn from_parsed_document(
@@ -357,22 +377,10 @@ impl DocumentCore {
     where
         S::Error: std::fmt::Display,
     {
-        Self::initialize_parsed_document(parsed, source_format, false, storage)
-    }
-
-    fn initialize_parsed_document<S: crate::storage::Storage>(
-        parsed: crate::parser::ParsedDocument,
-        source_format: crate::parser::FileFormat,
-        viewport: bool,
-        storage: &S,
-    ) -> Result<DocumentCore, HwpError>
-    where
-        S::Error: std::fmt::Display,
-    {
         Ok(Self::from_parsed_document_with_storage_while(
             parsed,
             source_format,
-            viewport,
+            false,
             storage,
             &|| true,
         )?

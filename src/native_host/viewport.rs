@@ -6,7 +6,7 @@ const PARAGRAPHS_PER_STEP: u32 = 16;
 
 impl NativeDocumentSession {
     /// No session escapes to the worker until the first closed page is available.
-    /// A synchronous parser or font-provider call can only be cancelled on return.
+    /// The parser and layout poll at safe boundaries. A font provider can only stop on return.
     pub(super) fn open_viewport_bytes(
         bytes: &[u8],
         password: Option<&[u8]>,
@@ -18,18 +18,20 @@ impl NativeDocumentSession {
         }
         // Protected files require the standard editor. Let the standard parser
         // handle the credentials once, including its usual error reporting.
-        let mut core = match DocumentCore::from_bytes_for_viewport(bytes, None) {
-            Ok(core) => core,
-            Err(HwpError::InvalidFile(reason))
-                if reason.starts_with("VIEWPORT_STANDARD_EDITOR_REQUIRED: ") =>
-            {
-                if cancelled() {
-                    return Ok(None);
+        let mut core =
+            match DocumentCore::from_bytes_for_viewport_while(bytes, None, &|| !cancelled()) {
+                Ok(Some(core)) => core,
+                Ok(None) => return Ok(None),
+                Err(HwpError::InvalidFile(reason))
+                    if reason.starts_with("VIEWPORT_STANDARD_EDITOR_REQUIRED: ") =>
+                {
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    return Self::open_bytes_while(bytes, password, &|| !cancelled());
                 }
-                return Self::open_bytes_while(bytes, password, &|| !cancelled());
-            }
-            Err(error) => return Err(error.into()),
-        };
+                Err(error) => return Err(error.into()),
+            };
         if cancelled() {
             return Ok(None);
         }
