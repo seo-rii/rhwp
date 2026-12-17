@@ -2127,7 +2127,7 @@ impl DocumentCore {
         let slots = value
             .controls
             .iter()
-            .zip(value.control_text_positions())
+            .zip(value.control_scalar_positions())
             .filter(|(control, at)| control.is_logical_inline() && *at == scalar)
             .count();
         if scalar > length || affinity as usize > slots {
