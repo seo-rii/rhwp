@@ -1917,7 +1917,7 @@ impl NativeRuntime {
         let Some(sender) = &self.sender else {
             return Err(reject(NativeRuntimeError::Closed, request.command));
         };
-        match sender.try_send(WorkerEvent::Command(request)) {
+        match sender.try_send(WorkerEvent::Command(Box::new(request))) {
             Ok(()) => {
                 self.in_flight.insert(
                     id,

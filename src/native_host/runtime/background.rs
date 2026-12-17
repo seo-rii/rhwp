@@ -6,7 +6,7 @@ use NativeRuntimeCommand as C;
 use NativeRuntimeOutput as O;
 
 pub(in crate::native_host::runtime) enum WorkerEvent {
-    Command(Request),
+    Command(Box<Request>),
     Finished(Result<Product, NativeHostError>),
 }
 

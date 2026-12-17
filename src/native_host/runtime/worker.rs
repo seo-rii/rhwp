@@ -1407,7 +1407,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
             break;
         }
         let (request, finished) = match event {
-            WorkerEvent::Command(request) => (request, None),
+            WorkerEvent::Command(request) => (*request, None),
             WorkerEvent::Finished(output) => {
                 let Some(request) = pending.take() else {
                     return false;
