@@ -62,12 +62,10 @@ fn standalone_collection_face(bytes: &[u8], face_index: u32) -> Option<Vec<u8>> 
     Some(output)
 }
 
-pub(super) fn typeface_from_data(
-    font_mgr: &FontMgr,
-    bytes: &[u8],
-    face_index: u32,
-) -> Option<Typeface> {
-    typeface_from_snapshot(font_mgr, &copy_font_source(bytes), face_index)
+fn typeface_from_snapshot(font_mgr: &FontMgr, source: &Data, face_index: u32) -> Option<Typeface> {
+    open_font_data(font_mgr, source.clone(), face_index, |standalone| {
+        Data::new_with_owner(standalone.into_boxed_slice())
+    })
 }
 
 fn open_font_data(
