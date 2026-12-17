@@ -2057,8 +2057,7 @@ impl DocumentCore {
         }
     }
 
-    /// [#4180] 문서 캐럿 메타데이터 스탬핑의 유일한 쓰기 지점 — doc_properties
-    /// (재직렬화 경로)와 raw_stream(passthrough 경로) 양쪽에 반영한다.
+    /// [#4180] 문서 캐럿 메타데이터를 모델과 레코드·스트림 원본에 함께 반영한다.
     pub(crate) fn stamp_caret(&mut self, sec: u32, para: u32, caret_utf16: u32) {
         Self::stamp_document_caret(&mut self.document, sec, para, caret_utf16);
     }
@@ -2072,6 +2071,16 @@ impl DocumentCore {
         document.doc_properties.caret_list_id = sec;
         document.doc_properties.caret_para_id = para;
         document.doc_properties.caret_char_pos = caret_utf16;
+        // A table edit can discard the DocInfo stream while leaving the
+        // DOCUMENT_PROPERTIES record available for independent raw reuse.
+        if let Some(raw) = &mut document.doc_properties.raw_data {
+            if let Some(caret) = raw.get_mut(14..26) {
+                crate::serializer::doc_info::write_caret_bytes(caret, sec, para, caret_utf16);
+            } else {
+                // A short record cannot represent the new focus. Rebuild it from the model.
+                document.doc_properties.raw_data = None;
+            }
+        }
         // DocInfo raw_stream 내 캐럿 위치만 surgical update (전체 재직렬화 방지)
         if let Some(ref mut raw) = document.doc_info.raw_stream {
             let _ = crate::serializer::doc_info::surgical_update_caret(raw, sec, para, caret_utf16);

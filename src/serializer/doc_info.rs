@@ -1423,11 +1423,24 @@ pub fn surgical_update_caret(
     caret_char_pos: u32,
 ) -> Result<(), String> {
     let range = raw_caret_range(raw_stream)?;
-    let caret = &mut raw_stream[range];
+    write_caret_bytes(
+        &mut raw_stream[range],
+        caret_list_id,
+        caret_para_id,
+        caret_char_pos,
+    );
+    Ok(())
+}
+
+pub(crate) fn write_caret_bytes(
+    caret: &mut [u8],
+    caret_list_id: u32,
+    caret_para_id: u32,
+    caret_char_pos: u32,
+) {
     caret[0..4].copy_from_slice(&caret_list_id.to_le_bytes());
     caret[4..8].copy_from_slice(&caret_para_id.to_le_bytes());
     caret[8..12].copy_from_slice(&caret_char_pos.to_le_bytes());
-    Ok(())
 }
 
 #[cfg(test)]

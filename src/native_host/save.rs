@@ -235,8 +235,8 @@ impl NativeDocumentSession {
 
     /// Stamp a validated body focus only in the final export snapshot. The live
     /// core, its stored caret, revision, history and pending checkpoint are not
-    /// modified if validation or serialization fails. Inline affinity/cells are
-    /// intentionally outside this initial saved-caret contract. HWPX does not
+    /// modified if validation or serialization fails. Body positions include
+    /// inline affinity. Cell positions are unsupported. HWPX does not
     /// consume the core caret: use prepare_save(Hwpx) to preserve its existing
     /// source-settings policy without claiming the current focus was saved.
     pub fn prepare_save_with_caret(
