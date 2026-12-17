@@ -566,7 +566,7 @@ impl TypesetEngine {
             if let Some((run, matched)) = reflow.as_mut() {
                 if let Some(point) = st.matching_reflow_boundary(run, &mut checked_reflow) {
                     **matched = Some(point);
-                    return Ok(true);
+                    break;
                 }
             }
             if st.pages.len() > wanted_closed_pages
