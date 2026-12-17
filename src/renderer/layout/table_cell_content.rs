@@ -1238,24 +1238,6 @@ impl LayoutEngine {
                 }
                 _ => total_content_height,
             };
-            // 빈 앵커의 도형만 담은 칸은 저장 글줄과 그 도형을 함께 정렬한다.
-            // 텍스트가 있는 칸의 글 앞 개체는 기존처럼 텍스트 높이에 포함하지 않는다.
-            let total_content_height = match cell.paragraphs.as_slice() {
-                [para]
-                    if !matches!(cell.vertical_align, VerticalAlign::Top)
-                        && para.text.trim().is_empty()
-                        && matches!(para.controls.as_slice(), [Control::Shape(shape)]
-                            if shape.common().text_wrap == crate::model::shape::TextWrap::InFrontOfText
-                                && shape.common().flow_with_text
-                                && shape.common().vert_rel_to == crate::model::shape::VertRelTo::Para
-                                && matches!(shape.common().vert_align,
-                                    crate::model::shape::VertAlign::Top | crate::model::shape::VertAlign::Inside)) =>
-                {
-                    total_content_height
-                        .max(self.calc_cell_wrap_objects_bottom_height(&cell.paragraphs, styles))
-                }
-                _ => total_content_height,
-            };
             // [#6630] 세로 가운데/아래 셀: 첫 문단의 위 여백(저장 vpos 상한)을 정렬 계산에 넣는다.
             // 중첩 표가 있으면 저장 줄 끝(last_seg_end)이 그 값을 이미 품는다.
             let first_para_lead = if has_nested || matches!(cell.vertical_align, VerticalAlign::Top)

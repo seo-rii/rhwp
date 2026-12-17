@@ -130,11 +130,6 @@ fn shape_window(
     if !observe_font_selections && !clusters.iter().any(|(_, text)| shaping_profile(text).0) {
         return Vec::new();
     }
-    // Nominal Hangul syllables and Latin clusters cannot start a shaped span.
-    // Keep probing every cluster when the caller requests font diagnostics.
-    if !observe_font_selections && !clusters.iter().any(|(_, text)| shaping_profile(text).0) {
-        return Vec::new();
-    }
     // Spaces retain layout advances, and current special symbol/PUA/halfwidth
     // replay remains authoritative. Only neighboring complex spans are joined.
     let eligible = |text: &str| {
