@@ -6634,7 +6634,7 @@ impl LayoutEngine {
             }
         }
 
-        let initial_span_rows = row_heights.clone();
+        let mut initial_span_rows = row_heights.clone();
         let mut span_content_requirements = Vec::new();
         // 2단계: 병합 셀에서 미지 행 높이를 반복적으로 해결
         {
@@ -6787,6 +6787,7 @@ impl LayoutEngine {
         crate::renderer::height_measurer::keep_size_protected_declared_rows(
             table,
             &mut row_heights,
+            &mut initial_span_rows,
             self.dpi,
         );
         // [#6442] 쓰이지 않는 안 여백 필드(`apply_inner_margin=false`)의 쓰레기값이
