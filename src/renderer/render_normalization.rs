@@ -803,6 +803,18 @@ impl RenderNormalizationOverlay {
 
     /// 물리 행을 덮는 셀만 그 행의 저장 프레임을 무효화할 수 있다.
     pub(crate) fn row_frame_reflowed(&self, table: &Table, row: usize) -> bool {
+        // No cell can invalidate this row until either the whole table or a
+        // specific cell acquired a changed frame. A flow-only change can have
+        // a cell witness even when the table has no text reflow.
+        let key = table as *const Table as usize;
+        if !self.table_frame_reflowed_without_cell_scope(table)
+            && self
+                .rendered_cell_frame_changes
+                .get(&key)
+                .is_none_or(HashSet::is_empty)
+        {
+            return false;
+        }
         table.cells.iter().any(|cell| {
             usize::from(cell.row) <= row
                 && row < usize::from(cell.row) + usize::from(cell.row_span)
@@ -909,6 +921,52 @@ mod tests {
     use crate::model::paragraph::Paragraph;
     use crate::model::shape::{TextWrap, VertRelTo};
     use crate::model::table::TablePageBreak;
+
+    #[test]
+    fn row_frame_checks_flow_only_cells_and_exact_row_coverage() {
+        let table = Table {
+            row_count: 4,
+            cells: vec![
+                Cell {
+                    row: 1,
+                    col: 0,
+                    row_span: 2,
+                    ..Default::default()
+                },
+                Cell {
+                    row: 0,
+                    col: 1,
+                    row_span: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut overlay = RenderNormalizationOverlay::default();
+        let key = &table as *const Table as usize;
+        let check = |overlay: &RenderNormalizationOverlay| {
+            (0..4)
+                .map(|r| overlay.row_frame_reflowed(&table, r))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(check(&overlay), [false; 4]);
+        overlay
+            .rendered_cell_frame_changes
+            .insert(key, HashSet::new());
+        assert_eq!(check(&overlay), [false; 4]);
+        overlay
+            .rendered_cell_frame_changes
+            .get_mut(&key)
+            .unwrap()
+            .insert((1, 0));
+        assert!(!overlay.table_text_reflowed(&table));
+        assert_eq!(check(&overlay), [false, true, true, false]);
+        overlay.rebased_table_frames_by_pointer.insert(key);
+        assert_eq!(check(&overlay), [true, true, true, false]);
+        overlay.rebased_table_frames_by_pointer.clear();
+        overlay.register_text_reflowed_table(&table);
+        assert_eq!(check(&overlay), [true, true, true, false]);
+    }
 
     /// 비-TAC nested table은 근소 미달도 포함해 선언 폭을 유지한다.
     #[test]
