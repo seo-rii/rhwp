@@ -1439,7 +1439,8 @@ impl DocumentCore {
         }
         // [#9895] 붙여넣은 HWP5 차트는 원본과 BinData 칸을 같이 쓴다. 그 칸을 제자리에서
         // 바꾸면 두 차트가 함께 바뀌므로, 이 차트만 새 칸으로 옮긴다.
-        if self.hwp5_chart_shares_slot(chart, nested_idx) {
+        let split_slot = self.hwp5_chart_shares_slot(chart, nested_idx);
+        if split_slot {
             self.move_hwp5_chart_to_own_slot(chart, nested_idx, nested_new);
         } else {
             self.document.bin_data_content[nested_idx].data = nested_new.into();
@@ -1450,6 +1451,13 @@ impl DocumentCore {
         // 전제를 지키는 키다. 이 편집이 **기존 id 의 바이트를 제자리에서 바꾸는 첫
         // 연산**이라 그 전제를 깬다 — 올려서 소비자가 그림 바이트를 다시 받게 한다.
         self.bump_bin_data_epoch();
+        if split_slot {
+            // A detached chart now has a different object ID. A copied
+            // endnote paragraph can still point at the shared slot even
+            // after every page tree has been discarded.
+            self.mark_section_dirty(chart.section);
+            self.paginate_if_needed();
+        }
         // [#4603 리뷰] 차트는 ImageNode 가 아니라 RawSvg 노드라 epoch 키와 무관하다 —
         // 렌더된 SVG 조각이 page_tree_cache / layer_tree_json_cache 에 소유값으로 남아,
         // 캐시가 살아 있는 한 재렌더가 옛 차트를 돌려준다. 기하 불변 편집의 관용구대로
