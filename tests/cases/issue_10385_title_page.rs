@@ -1,5 +1,5 @@
-//! 관계형. 앞에 빈 쪽이 붙은 구역에서 본문 편집 후 전체 조판과 재사용 경로를 대조한다.
-//! 주석을 2026-12-20T04:50:29+09:00에 갱신했다.
+//! 관계형. 표지 앞의 빈 쪽에 영향을 주는 편집 후 전체 조판과 재사용 경로를 대조한다.
+//! 주석을 2026-12-20T05:09:22+09:00에 갱신했다.
 //! 합성 IR에서 두 경로의 쪽수와 SVG 일치만 검사한다. 실제 한컴 문서의 절대 좌표를
 //! 단언하지 않아 Native·WASM 인쇄 일치율은 해당하지 않는다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -54,25 +54,39 @@ fn document_with_title(full_page_figure: bool) -> DocumentCore {
     core
 }
 
+fn check_full_layout(edited: &DocumentCore) {
+    let mut full = DocumentCore::new_empty();
+    full.set_document(edited.document().clone());
+    assert_eq!(edited.page_count(), full.page_count());
+    for i in 0..full.page_count() {
+        assert!(
+            edited.render_page_svg_native(i).unwrap() == full.render_page_svg_native(i).unwrap(),
+            "page {i}"
+        );
+    }
+}
+
 #[test]
 fn title_filler_does_not_shift_reused_body_pages() {
-    let mut fast = document_with_title(true);
-    let mut full = document_with_title(true);
+    let mut edited = document_with_title(true);
     assert_eq!(
-        fast.page_count(),
+        edited.page_count(),
         document_with_title(false).page_count() + 1
     );
     for offset in 0..2 {
-        // Mutable IR access drops the previous revision's layout checkpoints.
-        let _ = full.document_mut();
-        full.insert_text_native(1, 2, offset, "가").unwrap();
-        fast.insert_text_native(1, 2, offset, "가").unwrap();
-        assert_eq!(fast.page_count(), full.page_count());
-        for i in 0..full.page_count() {
-            assert!(
-                fast.render_page_svg_native(i).unwrap() == full.render_page_svg_native(i).unwrap(),
-                "edit {offset}, page {i}"
-            );
-        }
+        edited.insert_text_native(1, 2, offset, "가").unwrap();
+        check_full_layout(&edited);
     }
+}
+
+#[test]
+fn title_filler_tracks_the_preceding_sections_last_page() {
+    let mut edited = document_with_title(true);
+    // The new body page replaces the filler. Removing the break restores it.
+    edited.insert_page_break_native(0, 0, 1).unwrap();
+    check_full_layout(&edited);
+    assert!(edited
+        .clear_page_break_at_paragraph_start_native(0, 1)
+        .unwrap());
+    check_full_layout(&edited);
 }

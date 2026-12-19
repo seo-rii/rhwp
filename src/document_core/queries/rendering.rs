@@ -7080,6 +7080,20 @@ impl DocumentCore {
             if viewport.is_some() {
                 self.invalidate_page_tree_cache();
             }
+            // A clean successor still depends on the carried number for title
+            // fillers, facing pages and inherited numbering. Stop propagating
+            // as soon as the outgoing number is unchanged (e.g. a restart).
+            if section_done
+                && idx + 1 < sec_count
+                && result.pages.last().map(|page| page.page_number)
+                    != self.pagination[idx]
+                        .pages
+                        .last()
+                        .map(|page| page.page_number)
+            {
+                self.dirty_sections[idx + 1] = true;
+                self.reflow_cache[idx + 1] = Default::default();
+            }
             // Publish the checkpoint trace together with the pages it indexes.
             // A failed or cancelled postprocess must leave the old pair intact.
             self.pagination[idx] = result;
