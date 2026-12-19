@@ -46,6 +46,18 @@ final class NativeWorkerOwner: @unchecked Sendable {
         try await schedule { [self] in try performRequest(fields, data: data) }
     }
 
+    // workerCancel must run on this handle's owner thread. Keep polling after
+    // cancellation: if publication already won, the new target must be adopted.
+    func open(_ fields: [String: Any], data: Data) async throws -> [String: Any] {
+        let signal = Progress.discreteProgress(totalUnitCount: 1)
+        return try await withTaskCancellationHandler {
+            try await schedule { [self] in
+                guard !signal.isCancelled else { throw CancellationError() }
+                return try performRequest(fields, data: data, cancellation: signal)
+            }
+        } onCancel: { signal.cancel() }
+    }
+
     // Never wait behind a parser, render or edit on the AppKit event thread.
     // Geometry queries are read-only, so a timed-out reply can be discarded.
     func geometry(_ command: [String: Any]) -> [String: Any]? {
@@ -66,19 +78,25 @@ final class NativeWorkerOwner: @unchecked Sendable {
         return finished ? result : nil
     }
 
-    private func performRequest(_ fields: [String: Any], data: Data) throws -> [String: Any] {
+    private func performRequest(_ fields: [String: Any], data: Data, cancellation: Progress? = nil) throws -> [String: Any] {
         if worker == nil {
             worker = try nativeNumber(Rhwp.hostRequest(request: ["op": "workerCreate"]), "worker")
         }
         guard let worker else { throw RhwpNativeHostError.invalidResponse }
         let request = try Rhwp.hostRequest(request: fields.merging(["worker": worker]) { _, supplied in supplied }, data: data)
         let id = try nativeNumber(request, "requestId")
+        var cancelSent = false
         while true {
+            if !cancelSent && cancellation?.isCancelled == true {
+                cancelSent = true
+                _ = try? Rhwp.hostRequest(request: ["op": "workerCancel", "worker": worker, "requestId": id])
+            }
             let reply = try Rhwp.hostRequest(request: ["op": "workerPoll", "worker": worker, "waitMs": 50])
             guard var result = reply["completion"] as? [String: Any] else { continue }
             let buffer = result.removeValue(forKey: "buffer") as? NSNumber
             defer { if let buffer { try? Rhwp.sessionBufferRelease(buffer: buffer.uint64Value) } }
             guard try nativeNumber(result, "requestId") == id else { throw RhwpNativeHostError.invalidResponse }
+            if result["kind"] as? String == "cancelled" { throw CancellationError() }
             guard result["ok"] as? Bool == true else {
                 throw RhwpNativeHostError.failed(code: result["code"] as? String ?? "nativeError",
                     message: result["error"] as? String ?? "문서 작업을 완료하지 못했습니다.")

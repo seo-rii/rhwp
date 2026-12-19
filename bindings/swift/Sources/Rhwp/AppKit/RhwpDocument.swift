@@ -75,7 +75,7 @@ public final class RhwpDocument: NSDocument {
                     controller.window?.subtitle = "\(pdfSource?.lastPathComponent ?? "PDF") [\(mode)]"
                 }
             }
-            try await session.open(data, pdfLayout: layout)
+            try await session.openForDisplay(data, pdfLayout: layout)
             if !closed { documentChanged() }
         }
         loading = task
@@ -108,6 +108,9 @@ public final class RhwpDocument: NSDocument {
                               completionHandler: @escaping (Error?) -> Void) {
         Task { @MainActor [self] in
             do {
+                guard session?.state?.pageCountComplete != false else {
+                    throw RhwpNativeHostError.failed(code: "layoutPending", message: "문서의 쪽 구성을 완료한 뒤 저장해 주세요.")
+                }
                 try await load()
                 guard let session else { throw RhwpNativeHostError.invalidResponse }
                 guard Self.writableTypes.contains(typeName) else {
@@ -148,7 +151,7 @@ public final class RhwpDocument: NSDocument {
     }
 
     @objc func exportPDFCopy(_ sender: Any?) {
-        guard let window = windowForSheet, let session, session.state != nil else { return }
+        guard let window = windowForSheet, let session, session.state?.pageCountComplete == true else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         let name = (fileURL ?? pdfSource)?.deletingPathExtension().lastPathComponent ?? "문서"

@@ -1,0 +1,120 @@
+import XCTest
+@testable import Rhwp
+
+final class ViewportTests: XCTestCase {
+    private func fixture() throws -> Data {
+        let root = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        return try Data(contentsOf: root.appendingPathComponent("samples/hwp3-sample14-hwp5.hwpx"))
+    }
+
+    func testLayoutStampsAndLegacyState() throws {
+        var info: [String: Any] = ["documentId": 1, "revision": 0, "fontGeneration": 0, "pageCount": 1]
+        let legacy = try NativeDocumentState(info)
+        XCTAssertTrue(legacy.pageCountComplete)
+        XCTAssertEqual(legacy.layoutGeneration, 0)
+        info["pageCountComplete"] = false
+        XCTAssertThrowsError(try NativeDocumentState(info))
+        info["layoutGeneration"] = 0
+        let first = try NativeDocumentState(info)
+        XCTAssertFalse(first.matchesPageContentContext(first))
+        info["pageCount"] = 4
+        XCTAssertTrue(first.matchesLayout(try NativeDocumentState(info)))
+        info["layoutGeneration"] = 1
+        info["pageCount"] = 2
+        XCTAssertFalse(first.matchesLayout(try NativeDocumentState(info)))
+        info["pageCountComplete"] = true
+        XCTAssertFalse(legacy.matchesPageContentContext(try NativeDocumentState(info)))
+    }
+
+    @MainActor func testProgressiveOpenThenEditAndReplace() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&
+                          capabilities["renderTiledRegion"] as? Bool == true, "Requires viewport and native-skia")
+        let session = try NativeDocumentSession()
+        do {
+            var first: NativeDocumentState?
+            var blocked: Task<Void, Error>?
+            var save: Task<Void, Error>?
+            var preview: Task<[CGSize], Error>?
+            session.didChange = {
+                guard first == nil, let state = session.state, !state.pageCountComplete else { return }
+                first = state
+                blocked = session.submitEdit("beginEdit")
+                save = Task {
+                    try await session.save(format: "hwpx") { _ in XCTFail("A partial document was saved") }
+                }
+                preview = Task { try await session.pageSizes(from: 0, count: 1, expected: state) }
+            }
+            try await session.openForDisplay(fixture())
+            let partial = try XCTUnwrap(first)
+            let complete = try XCTUnwrap(session.state)
+            XCTAssertGreaterThan(partial.pageCount, 0)
+            XCTAssertLessThan(partial.pageCount, complete.pageCount)
+            XCTAssertNil(partial.selection)
+            XCTAssertEqual(partial.documentID, complete.documentID)
+            XCTAssertEqual(partial.revision, complete.revision)
+            XCTAssertTrue(complete.pageCountComplete)
+            XCTAssertGreaterThan(complete.layoutGeneration, partial.layoutGeneration)
+            XCTAssertNotNil(complete.selection)
+            for action in [blocked, save] {
+                do {
+                    try await XCTUnwrap(action).value
+                    XCTFail("Editing or saving was accepted before layout completed")
+                } catch RhwpNativeHostError.failed(code: "layoutPending", message: _) {}
+            }
+            let initial = try await XCTUnwrap(preview).value
+            let sizes = try await session.pageSizes(from: 0, count: 3, expected: complete)
+            XCTAssertEqual(sizes.count, 3)
+            XCTAssertEqual(initial.first, sizes.first)
+            let frame = try await session.raster(page: 0, x: 0, y: 0, width: 8, height: 8, scale: 1, displayTile: true)
+            XCTAssertEqual(frame.layoutGeneration, complete.layoutGeneration)
+            do {
+                _ = try await session.pageSizes(from: 0, count: 1, expected: partial)
+                XCTFail("Adopted a size from an earlier layout generation")
+            } catch is CancellationError {}
+            try await session.open()
+            XCTAssertNotEqual(session.state?.documentID, complete.documentID)
+            do {
+                _ = try await session.pageSizes(from: 0, count: 1, expected: complete)
+                XCTFail("Old page sizes adopted for the new document")
+            } catch is CancellationError {}
+            try await session.close()
+        } catch {
+            try? await session.close()
+            throw error
+        }
+    }
+
+    @MainActor func testCancelPreviewAndFallbackToLegacyOpen() async throws {
+        var capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&
+                          capabilities["renderTiledRegion"] as? Bool == true, "Requires viewport and native-skia")
+        let data = try fixture()
+        let session = try NativeDocumentSession()
+        var opening: Task<Void, Error>?
+        session.didChange = { if session.state?.pageCountComplete == false { opening?.cancel() } }
+        opening = Task { try await session.openForDisplay(data) }
+        do {
+            try await opening?.value
+            XCTFail("Cancelled preview entered the editor")
+        } catch is CancellationError {}
+        XCTAssertNil(session.state?.selection)
+        try await session.close()
+
+        capabilities.removeValue(forKey: "workerOpenViewport")
+        capabilities.removeValue(forKey: "pageSizes")
+        let legacy = try NativeDocumentSession(capabilities: capabilities)
+        do {
+            legacy.didChange = { XCTAssertEqual(legacy.state?.pageCountComplete, true) }
+            try await legacy.openForDisplay(data)
+            let state = try XCTUnwrap(legacy.state)
+            let sizes = try await legacy.pageSizes(from: 0, count: 3, expected: state)
+            XCTAssertEqual(sizes.count, 1)
+            XCTAssertGreaterThan(sizes[0].width, 0)
+            try await legacy.close()
+        } catch {
+            try? await legacy.close()
+            throw error
+        }
+    }
+}
