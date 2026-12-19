@@ -399,6 +399,32 @@ impl SkiaTextReplay<'_> {
                     (fs as f32, r as f32)
                 };
                 let pdf_bullet_font = std::cell::OnceCell::new();
+                let pdf_dot_font = std::cell::OnceCell::new();
+                let draw_pdf_symbol = |slot: &std::cell::OnceCell<Option<Font>>,
+                                       symbol: char,
+                                       origin: (f32, f32),
+                                       advance: f32| {
+                    let Some(font) = slot.get_or_init(|| {
+                        super::pdf_fonts::semantic_symbol_font(
+                            self.font_mgr,
+                            self.bundled_typefaces,
+                            font_size,
+                            symbol,
+                        )
+                    }) else {
+                        return;
+                    };
+                    let mut paint = Paint::default();
+                    paint.set_alpha(0);
+                    let mut font = font.clone();
+                    let mut bytes = [0u8; 4];
+                    let text: &str = symbol.encode_utf8(&mut bytes);
+                    let width = font.measure_str(text, None).0;
+                    if width > 0.0 && advance > 0.0 {
+                        font.set_scale_x(advance / width);
+                    }
+                    canvas.draw_str(text, origin, &font, &paint);
+                };
                 let has_ratio = style.has_horizontal_ratio();
                 let shaped_spans = if suppress_glyphs {
                     Vec::new()
@@ -632,28 +658,12 @@ impl SkiaTextReplay<'_> {
                                     .and_then(|source| source.get(*char_idx))
                                     == Some(&'\u{f09f}')
                             {
-                                if let Some(font) = pdf_bullet_font.get_or_init(|| {
-                                    super::pdf_fonts::semantic_bullet_font(
-                                        self.font_mgr,
-                                        self.bundled_typefaces,
-                                        font_size,
-                                    )
-                                }) {
-                                    let mut semantic_paint = Paint::default();
-                                    semantic_paint.set_alpha(0);
-                                    let mut font = font.clone();
-                                    let width = font.measure_str("•", None).0;
-                                    let advance = cluster_advance(*char_idx, cluster);
-                                    if width > 0.0 && advance > 0.0 {
-                                        font.set_scale_x(advance / width);
-                                    }
-                                    canvas.draw_str(
-                                        "•",
-                                        (char_x, y as f32 + dy),
-                                        &font,
-                                        &semantic_paint,
-                                    );
-                                }
+                                draw_pdf_symbol(
+                                    &pdf_bullet_font,
+                                    '•',
+                                    (char_x, y as f32 + dy),
+                                    cluster_advance(*char_idx, cluster),
+                                );
                             }
                             continue;
                         }
@@ -712,6 +722,11 @@ impl SkiaTextReplay<'_> {
                                     * crate::renderer::render_tree::MIDDLE_DOT_RADIUS_EM as f32,
                                 &dot_paint,
                             );
+                            // #8480: keep the circle as the only visible ink. Publish the
+                            // source dot once, excluding shadows and relief passes.
+                            if pdf_source == Some("·") && stroke_width.is_none() {
+                                draw_pdf_symbol(&pdf_dot_font, '·', (char_x, y as f32), advance);
+                            }
                             continue;
                         }
                         // [#6127] 한컴 합성 PUA 기호(사각 안 숫자 등) 평문 폴백 —
