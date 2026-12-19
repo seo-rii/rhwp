@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 . $Helpers
 . (Join-Path $PSScriptRoot 'PhysicalProbeForeground.ps1')
 . (Join-Path $PSScriptRoot 'ChromeMotionProbe.ps1')
+. (Join-Path $PSScriptRoot 'PropertyWindowProbe.ps1')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $exe = (Resolve-Path -LiteralPath $AppPath).Path
 $copy = Join-Path ([IO.Path]::GetTempPath()) ('rhwp-live-props-' + [Guid]::NewGuid().ToString('N') + '.hwpx')
@@ -93,18 +94,10 @@ function Invoke-Property($window, [string] $id) {
     if (!$el) { throw "The native control $id is unavailable." }
     $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
-function Find-TablePropertyWindow([IntPtr] $owner) {
-    $handle = [RhwpAcceptanceInput]::GetForegroundWindow()
-    if ($handle -eq [IntPtr]::Zero -or [RhwpPhysicalProbeWindow]::OwnerWindow($handle) -ne $owner) { return }
-    $candidate = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
-    if ($candidate.Current.ProcessId -eq $app.Id -and (Visible $candidate 'ObjectPropertiesDock') -and
-        (Visible $candidate 'TableObjectRepeatHeader')) {
-        return $candidate
-    }
-}
-function Test-PropertyWindowRoundTrip($window) {
+function Test-PropertyWindowRoundTrip($window, [string] $savedRepeat) {
     $owner = [IntPtr]$window.Current.NativeWindowHandle
-    $toggle = [System.Windows.Automation.TogglePattern]::Pattern
+    $invoke = [System.Windows.Automation.InvokePattern]::Pattern
+    $expected = if ($savedRepeat -in '1','true') { 'On' } elseif ($savedRepeat -in '0','false') { 'Off' }
     $initialAnimations = [RhwpChromePixels]::AnimationsEnabled()
     $hosted = $env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:RUNNER_OS -ceq 'Windows'
     $enableAnimations = $hosted -and !$initialAnimations
@@ -116,33 +109,25 @@ function Test-PropertyWindowRoundTrip($window) {
         if ($hosted -and !$proof.animationsEnabled) { throw 'The hosted desktop did not enable client-area animations.' }
 
         foreach ($round in 1..2) {
-            $panel = Visible $window 'ObjectPropertiesPane'
-            $state = (Visible $panel 'TableObjectRepeatHeader').GetCurrentPattern($toggle).Current.ToggleState
-            Invoke-Property $panel 'ObjectPropertiesPopOut'
-            $null = Wait-RhwpState $app "pop-out $round opens the owned table property window" {
-                param($w) (Find-TablePropertyWindow $owner) -and !(Visible $w 'ObjectPropertiesPopOut')
-            } 12
-            $dialog = Find-TablePropertyWindow $owner
-            $handle = [IntPtr]$dialog.Current.NativeWindowHandle
-            if ((Visible $dialog 'TableObjectRepeatHeader').GetCurrentPattern($toggle).Current.ToggleState -ne $state) {
-                throw 'Opening the property window changed the table header setting.'
+            $entry = [ordered]@{
+                ownerHwnd = $owner.ToInt64(); expectedHeader = $expected
+                before = [ordered]@{}; floating = [ordered]@{}; docked = [ordered]@{}
             }
+            $proof.currentRound = $entry
+            $panel = Wait-TablePropertyFrame $owner "before pop-out $round" $expected $entry.before
+            if (!$expected) { $expected = $panel.state }
+            $panel.button.GetCurrentPattern($invoke).Invoke()
 
-            Invoke-Property $dialog 'ObjectPropertiesDock'
-            $window = Wait-RhwpState $app "dock $round returns table fields to the editor and closes the owned window" {
-                param($w)
-                $panel = Visible $w 'ObjectPropertiesPane'
-                (Visible $panel 'ObjectPropertiesPopOut') -and (Visible $panel 'TableObjectRepeatHeader') -and
-                    [RhwpPhysicalProbeWindow]::Owner($handle) -ne $app.Id
-            } 12
-            $panel = Visible $window 'ObjectPropertiesPane'
-            if ((Visible $panel 'TableObjectRepeatHeader').GetCurrentPattern($toggle).Current.ToggleState -ne $state -or
-                $app.MainWindowTitle.Contains(' * ')) {
-                throw 'Moving the property form changed the table header setting or dirtied the document.'
-            }
-            $proof.rounds += [ordered]@{ ownerHwnd = $owner.ToInt64(); propertyHwnd = $handle.ToInt64(); headerState = $state.ToString() }
+            $dialog = Wait-TablePropertyFrame $owner "pop-out $round" $expected $entry.floating -Floating
+            $entry.propertyHwnd = $dialog.handle.ToInt64()
+            $dialog.button.GetCurrentPattern($invoke).Invoke()
+
+            $panel = Wait-TablePropertyFrame $owner "dock $round" $expected $entry.docked -Released $dialog.handle
+            $entry.headerState = $panel.state
+            $proof.rounds += $entry
+            $proof.Remove('currentRound')
         }
-        return $window
+        return $panel.toggle
     } finally {
         if ($enableAnimations) {
             [RhwpChromePixels]::SetSessionAnimations($initialAnimations)
@@ -394,9 +379,8 @@ try {
     Invoke-Property $w 'CloseLocalAgentChat'
     $w = Wait-RhwpState $app 'closing chat returns to the live table form' {param($w) Visible $w 'TableObjectRepeatHeader'} 12
     $result.sidePanelTabs = 'properties-chat-properties-chat-close'
-    $w = Test-PropertyWindowRoundTrip $w
-    $repeat = Find-RhwpId $w 'TableObjectRepeatHeader'
-    $repeat.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    $repeat = Test-PropertyWindowRoundTrip $w $before.repeat
+    $repeat.Toggle()
     $first = Save-Live 'first header toggle'
     if ($first.repeat -eq $before.repeat) { throw 'The toggle was not saved directly.' }
     $w = Wait-RhwpState $app 'table panel remains open for the second edit' { param($w) Find-RhwpId $w 'TableObjectRepeatHeader' } 12
