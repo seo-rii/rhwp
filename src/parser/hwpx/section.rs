@@ -60,7 +60,15 @@ pub(super) fn parse_hwpx_section_while(
     if !keep_opening() {
         return Ok(None);
     }
-    let mut section = Section::default();
+    // A section fragment without secPr opens at Hancom's default A4 page
+    // geometry. Explicit section attributes continue to replace the fallback.
+    let mut section = Section {
+        section_def: SectionDef {
+            page_def: PageDef::a4_default(),
+            ..SectionDef::default()
+        },
+        ..Section::default()
+    };
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
 

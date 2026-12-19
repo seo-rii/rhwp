@@ -1165,7 +1165,7 @@ impl DocumentCore {
     /// 호출자가 글꼴 ID 를 미리 알 수 없는 경우(CLI·에이전트)를 위한 축이다. 이름이 문서에 없으면
     /// HTML 붙여넣기와 같은 `find_or_register_font_ids` 로 슬롯마다 등록하고, 등록이 일어나면
     /// DocInfo 패스스루(`raw_stream`)를 무효화해 저장본에 새 글꼴이 실리게 한다.
-    /// `fontId`·`fontIds` 와 함께 주면 어느 쪽이 이길지 모호하므로 오류로 돌린다.
+    /// 글꼴 이름과 `fontId`·`fontIds`·`fontSlotIds`가 함께 오면 적용 순서가 모호해 거절한다.
     pub(crate) fn resolve_font_name_mods(
         &mut self,
         mods: &mut crate::model::style::CharShapeMods,
@@ -1175,9 +1175,9 @@ impl DocumentCore {
         if name.is_none() && slots.is_none() {
             return Ok(());
         }
-        if mods.font_id.is_some() || mods.font_ids.is_some() {
+        if mods.font_id.is_some() || mods.font_ids.is_some() || mods.font_slot_ids.is_some() {
             return Err(HwpError::RenderError(
-                "fontName 은 fontId·fontIds 와 함께 쓸 수 없음".to_string(),
+                "fontName·fontSlotNames는 fontId·fontIds·fontSlotIds와 함께 쓸 수 없음".to_string(),
             ));
         }
         let before: Vec<usize> = self
