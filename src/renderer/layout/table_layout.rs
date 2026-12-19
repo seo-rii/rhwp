@@ -3126,9 +3126,8 @@ impl LayoutEngine {
             .render_normalization
             .borrow()
             .row_frame_reflowed(table, row)
-            && table.cells.iter().any(|cell| {
-                usize::from(cell.row) == row
-                    && self.original_stored_text_frame_cell(cell, table, styles)
+            && self.cells_starting_on_row(table, row).any(|cell| {
+                self.original_stored_text_frame_cell(cell, table, styles)
                     && stored_plain_text_cell_has_frame_reset(cell, styles, self.dpi)
             })
     }
@@ -6122,10 +6121,8 @@ impl LayoutEngine {
         table: &crate::model::table::Table,
         row: usize,
     ) -> bool {
-        table
-            .cells
-            .iter()
-            .filter(|cell| cell.row as usize == row && cell.row_span == 1)
+        self.cells_starting_on_row(table, row)
+            .filter(|cell| cell.row_span == 1)
             .any(|cell| {
                 cell.paragraphs.iter().any(|para| {
                     para.line_segs.windows(2).any(|pair| {
@@ -24972,12 +24969,7 @@ content_cell_y + pad_top + match cell.vertical_align {
         start_cut: &[usize],
         styles: &ResolvedStyleSet,
     ) -> Option<RowCutResult> {
-        let mut row_cells: Vec<&crate::model::table::Cell> = table
-            .cells
-            .iter()
-            .filter(|cell| cell.row as usize == row && cell.row_span == 1)
-            .collect();
-        row_cells.sort_by_key(|cell| cell.col);
+        let row_cells = self.indexed_row_cut_cell_order(table, row);
         if row_cells.is_empty() {
             return None;
         }
@@ -24989,7 +24981,8 @@ content_cell_y + pad_top + match cell.vertical_align {
         let frame_height = row_cells
             .iter()
             .enumerate()
-            .filter_map(|(cell_idx, cell)| {
+            .filter_map(|(cell_idx, &index)| {
+                let cell = &table.cells[index];
                 let units = self.cell_units(cell, table, styles);
                 let start = start_cut
                     .get(cell_idx)
@@ -25014,7 +25007,8 @@ content_cell_y + pad_top + match cell.vertical_align {
         let mut end_cut = Vec::with_capacity(row_cells.len());
         let mut consumed_height = 0.0f64;
         let mut fully_consumed = true;
-        for (cell_idx, cell) in row_cells.iter().enumerate() {
+        for (cell_idx, &index) in row_cells.iter().enumerate() {
+            let cell = &table.cells[index];
             let units = self.cell_units(cell, table, styles);
             let start = start_cut
                 .get(cell_idx)
@@ -25059,12 +25053,7 @@ content_cell_y + pad_top + match cell.vertical_align {
         base_end_cut: &[usize],
         styles: &ResolvedStyleSet,
     ) -> Option<RowCutResult> {
-        let mut row_cells: Vec<&crate::model::table::Cell> = table
-            .cells
-            .iter()
-            .filter(|cell| cell.row as usize == row && cell.row_span == 1)
-            .collect();
-        row_cells.sort_by_key(|cell| cell.col);
+        let row_cells = self.indexed_row_cut_cell_order(table, row);
         if row_cells.is_empty() {
             return None;
         }
@@ -25073,7 +25062,8 @@ content_cell_y + pad_top + match cell.vertical_align {
         let mut consumed_height = 0.0f64;
         let mut fully_consumed = true;
         let mut extended = false;
-        for (cell_idx, cell) in row_cells.iter().enumerate() {
+        for (cell_idx, &index) in row_cells.iter().enumerate() {
+            let cell = &table.cells[index];
             let units = self.cell_units(cell, table, styles);
             let start = start_cut
                 .get(cell_idx)
@@ -26767,32 +26757,26 @@ content_cell_y + pad_top + match cell.vertical_align {
         // already recorded by HWPX cell measurement, including equal origins.
         let use_measured_page_reset =
             mode == StoredPlainRestartCut::PageCapacity && self.profile.get().hwpx_stored_layout();
-        let mut cells: Vec<_> = table
-            .cells
-            .iter()
-            // RowCut indices enumerate ordinary cells. Spanning owners have
-            // their own continuation cuts and cannot invalidate this stream.
-            .filter(|cell| cell.row as usize == row && cell.row_span == 1)
-            .collect();
-        cells.sort_by_key(|cell| cell.col);
+        // Spanning owners use separate cuts. Ordinary owners must keep
+        // their stable column order even when source cells are unsorted.
+        let cells = self.indexed_row_cut_cell_order(table, row);
         let mut cut = Vec::new();
         let mut resumed = false;
         let mut confirmed_source_boundary = !source_owned;
-        for cell in cells {
-            if cell.row_span != 1
-                || cell.paragraphs.iter().any(|para| {
-                    !crate::renderer::cell_paragraph_has_only_text_metadata(para)
-                        || para.stored_text_partition_is_dirty()
-                        || para.cell_format_vpos_dirty
-                        || para.line_segs.is_empty()
-                        || para.line_segs.iter().any(|seg| {
-                            seg.line_height <= 0
-                                || seg.tag
-                                    & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
-                                    != 0
-                        })
-                })
-            {
+        for index in cells {
+            let cell = &table.cells[index];
+            if cell.paragraphs.iter().any(|para| {
+                !crate::renderer::cell_paragraph_has_only_text_metadata(para)
+                    || para.stored_text_partition_is_dirty()
+                    || para.cell_format_vpos_dirty
+                    || para.line_segs.is_empty()
+                    || para.line_segs.iter().any(|seg| {
+                        seg.line_height <= 0
+                            || seg.tag
+                                & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+                                != 0
+                    })
+            }) {
                 return None;
             }
             let units = self.cell_units(cell, table, styles);
@@ -32575,10 +32559,8 @@ content_cell_y + pad_top + match cell.vertical_align {
             if r >= row_count {
                 continue;
             }
-            let rowspan_touched = table.cells.iter().any(|cell| {
-                cell.row_span > 1
-                    && usize::from(cell.row) <= r
-                    && r < usize::from(cell.row) + usize::from(cell.row_span)
+            let rowspan_touched = self.spanning_cells(table).any(|cell| {
+                usize::from(cell.row) <= r && r < usize::from(cell.row) + usize::from(cell.row_span)
             });
             let su: &[usize] = if r == start_row { start_cut } else { &[] };
             let eu: &[usize] = if r == split_last_row { end_cut } else { &[] };
@@ -32586,11 +32568,13 @@ content_cell_y + pad_top + match cell.vertical_align {
             // (resolve_row_heights) 유지. 단 RowBreak 의 큰 rowspan 블록 내부
             // 행을 typeset 이 per-row cut 으로 분할한 split boundary 에서는
             // 렌더러도 같은 cut 높이를 적용해야 한다.
-            let has_single_row_cells = table
-                .cells
-                .iter()
-                .any(|c| c.row as usize == r && c.row_span == 1);
-            if rowspan_touched && su.is_empty() && eu.is_empty() && !has_single_row_cells {
+            if rowspan_touched
+                && su.is_empty()
+                && eu.is_empty()
+                && !self
+                    .cells_starting_on_row(table, r)
+                    .any(|c| c.row_span == 1)
+            {
                 continue;
             }
             // [#2287 후속/1.hwpx p14] 컷 없는(whole-row) **순수 텍스트**
@@ -35153,6 +35137,54 @@ mod row_cut_tests {
             paragraphs,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn indexed_frame_queries_preserve_cut_order_and_fragment_heights() {
+        let t = table(vec![
+            rscell(1, 2, 1, vec![text_para(1, 0)]),
+            rscell(0, 0, 2, vec![text_para(1, 0)]),
+            rscell(1, 1, 1, vec![text_para(2, 0)]),
+            rscell(0, 1, 1, vec![text_para(1, 0)]),
+            // Equal column numbers retain their order even on a malformed row.
+            rscell(1, 2, 1, vec![text_para(3, 0)]),
+        ]);
+        let styles = ResolvedStyleSet::default();
+        let engine = LayoutEngine::new(96.0);
+        let heights = [48.0, 64.0];
+        let frame = || {
+            (
+                engine.indexed_row_cut_cell_order(&t, 1),
+                engine.native_stored_row_has_text_frame_boundary(&t, 1, &styles),
+                engine.row_has_declared_stored_frame(&t, 1),
+                engine.row_stored_zero_origin_cut(&t, 1, &styles),
+                engine.stored_span_fragment_minimum(&t, 0, 1, &heights, 72.0, None, 1.0),
+                engine.ordinary_rowbreak_fragment_heights(
+                    &t,
+                    &heights,
+                    0,
+                    2,
+                    &[],
+                    &[1, 1, 2],
+                    false,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    true,
+                    &styles,
+                ),
+            )
+        };
+        let unindexed = frame();
+        assert_eq!(unindexed.0, [2, 0, 4]);
+        assert_eq!(unindexed.5.len(), 2);
+        {
+            let _rows = engine.table_rows_scope(&t);
+            assert_eq!(frame(), unindexed);
+            assert!(engine.indexed_row_cut_cell_order(&t, 2).is_empty());
+        }
+        assert_eq!(frame(), unindexed);
     }
 
     #[test]
