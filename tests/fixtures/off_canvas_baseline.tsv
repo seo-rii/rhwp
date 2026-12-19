@@ -46,6 +46,7 @@ issue6764/1613000-202200037-air-traffic-controller-cbta.hwp	0
 issue6778/156757920-animal-welfare-husbandry-guidelines.hwp	2
 issue6787/16774617-electronic-ballot-form.hwp	2
 issue6795/1341000-201100013-cyber-university-application.hwp	1
+issue6805/repro_floating_pic.hwpx	1
 issue6896/156564340-ip-dispute-mediation.hwpx	1
 issue7062/tac_object_host_line_height.hwp	1
 issue7235/156086935_none_image_fill.hwp	2
@@ -98,3 +99,6 @@ semanticist21-20261123/merged-grid-column.hwpx	1
 # #9384 용지 끝 사진 대조. 한컴 2020 인쇄에서 같은 위치에서 잘리는 의도적 입력이다.
 pr9349-cell-floats/photo-a5-height.hwp	1
 pr9349-cell-floats/photo-short-page.hwp	1
+# #9817 신규 공개 샘플(운문산 5장 원본, 한컴 2020 Print 21쪽): 12쪽 글줄 2개의 줄 상자 너비가 용지 오른쪽을 4.5px 넘는다. 보이는 글자의
+# 오른쪽 끝은 한컴·Native 모두 779px(용지 816px)이고 raw 99.92% 다. 수정 전(devel 24b460ac68)과 같은 2건.
+issue9817/unmunsan_ch5.hwp	2

@@ -159,7 +159,7 @@ fn empty_paragraph_fallback_line_metrics(
             para.char_count,
         );
     }
-    if !para.text.trim().is_empty()
+    if !crate::renderer::is_single_blank_line_text(&para.text)
         || !(para.controls.is_empty() || controls_flow_neutral)
         || !para.line_segs.is_empty()
         || (para.char_count == 0 && para.controls.is_empty())
@@ -1019,7 +1019,14 @@ fn para_has_treat_as_char_picture_or_shape(para: &Paragraph) -> bool {
     })
 }
 
-/// 저장 HWP5 표 앞줄이 빈 앵커가 아니라 TAC 그림·도형이 소유한 줄인지 확인한다.
+/// 표 앞에 실제로 배치할 저장 줄은 쪽 나눔에서도 높이를 소비한다.
+/// 공백이나 필드 표식만 있는 줄도 포함하되 합성 앵커는 제외한다.
+fn has_owned_tac_prefix(para: &Paragraph, ctrl_idx: usize, line: usize) -> bool {
+    para.char_offsets.len() == para.text.chars().count()
+        && crate::renderer::composer::owned_tac_prefix_rows(para, line)
+        && crate::renderer::layout::control_line_seg_index(para, ctrl_idx) == Some(line)
+}
+
 /// 표 줄 앞 저장 줄들의 문자 범위에 보이는 글자가 있는가. 문자 위치를 줄 시작과
 /// 대조할 수 없으면 판단하지 않는다(false).
 fn stored_prefix_lines_have_visible_text(para: &Paragraph, table_line: usize) -> bool {
@@ -1036,6 +1043,7 @@ fn stored_prefix_lines_have_visible_text(para: &Paragraph, table_line: usize) ->
             })
 }
 
+/// 저장 HWP5 표 앞줄이 빈 앵커가 아니라 TAC 그림·도형이 소유한 줄인지 확인한다.
 fn hwp5_tac_prefix_has_owned_object_line(para: &Paragraph, table_line: usize) -> bool {
     para.controls.iter().enumerate().any(|(index, control)| {
         let is_tac_object = match control {
@@ -4834,6 +4842,22 @@ impl TypesetEngine {
                         == i64::from(after.vertical_pos)
             });
         // 다중 TAC 표: LINE_SEG 기반 개별 높이 계산
+        // 새 쪽으로 넘어가거나 2024 호환에서 앞 앵커 줄을 회수해도 마지막 표 줄의
+        // 간격은 place_table_with_text가 복원한다. 음수 간격도 한 번만 소비한다.
+        let session_edited = st.profile.session_edited();
+        let remaining_table_height = |split_float_reset: bool| {
+            let rows = tac_seg_idx..fmt.line_count();
+            let owns_last_stored_line = !session_edited
+                && fmt.line_heights.len() == para.line_segs.len()
+                && crate::renderer::composer::stored_owned_tac_line(para, ctrl_idx).is_some_and(
+                    |(owner, _)| owner == tac_seg_idx && owner + 1 == para.line_segs.len(),
+                );
+            if split_float_reset || owns_last_stored_line {
+                fmt.line_content_height(rows, 0.0)
+            } else {
+                fmt.line_advances_sum(rows)
+            }
+        };
         let table_height = if tac_count > 1 {
             // [#2322] 마지막 TAC 판정은 개수 기반(prior_tac) — tac_seg_idx 는
             // 선행 텍스트 줄 오프셋을 포함하므로 count 비교에 쓰지 않는다.
@@ -4917,23 +4941,12 @@ impl TypesetEngine {
             // 줄(매핑 lineseg)부터만 계상한다. 문단 전체 height_for_fit 을
             // 쓰면 이전 쪽에 남은 선행 줄(전면 tac 그림 등)의 높이가 새 쪽에
             // 유령 계상되어 후속 문단을 한 쪽 더 밀어낸다 (156744475 4쪽→3쪽).
-            let rows = tac_seg_idx..fmt.line_count();
             // 표가 마지막 저장 줄을 혼자 소유하면 뒤 본문 줄이 없으므로 그 줄의 끝 간격은
             // 아래 TAC 끝 간격 복원이 한 번 더한다. 여기서도 세면 뒤 문단이 줄간격 하나만큼
             // 내려간다(07066 49쪽 위 캡션 표: 표 줄 lh 21834 + ls 1100, 다음 문단 22934).
-            let owns_last_stored_line = !st.profile.session_edited()
-                && fmt.line_heights.len() == para.line_segs.len()
-                && crate::renderer::composer::stored_owned_tac_line(para, ctrl_idx).is_some_and(
-                    |(owner, _)| owner == tac_seg_idx && owner + 1 == para.line_segs.len(),
-                );
-            if crate::renderer::composer::stored_split_float_before_tac_reset(para)
-                || owns_last_stored_line
-            {
-                // 이 저장 줄의 끝 간격은 표 배치가 후행 간격으로 한 번 소비한다.
-                fmt.line_content_height(rows, 0.0)
-            } else {
-                fmt.line_advances_sum(rows)
-            }
+            remaining_table_height(
+                crate::renderer::composer::stored_split_float_before_tac_reset(para),
+            )
         } else if st.profile.hangul2024_layout()
             && tac_seg_idx > 0
             && tac_seg_idx < fmt.line_heights.len()
@@ -4942,6 +4955,8 @@ impl TypesetEngine {
             // 개체 줄은 저장 재저장본의 앞 앵커 줄 회수 대상이 아니다.
             && !crate::renderer::para_has_composed_object_rows(para)
             && !preserves_stored_prefix
+            // 표 배치가 소비하는 앞줄을 회수하면 다음 쪽 첫 문단까지 끌어온다.
+            && !has_owned_tac_prefix(para, ctrl_idx, tac_seg_idx)
             // [#8543] 앞 저장 줄이 TAC 도형·그림의 실제 줄이면 빈 앵커로 회수할 수 없다.
             // 한컴 2024 Print도 이 줄을 남긴다. #5524의 빈 앵커 회수는 유지한다.
             && !(st.profile.hwp5_stored_pagination_layout()
@@ -4965,9 +4980,7 @@ impl TypesetEngine {
                     st.hangul2024_reclaimed
                 );
             }
-            (tac_seg_idx..fmt.line_heights.len())
-                .map(|li| fmt.line_advance(li))
-                .sum::<f64>()
+            remaining_table_height(false)
         } else if fmt.total_height > 0.0 {
             // 단일 TAC: 호스트 문단의 height_for_fit 사용
             fmt.height_for_fit
@@ -5673,11 +5686,8 @@ impl TypesetEngine {
         // PUA carriers retain their specialized filler placement owner.
         let tac_table_line_idx = self.tac_table_line_index(para, table, fmt);
         // [#8782] 글자 없는 host 의 저장 필드 시작 줄도 표 앞 줄이다.
-        let has_owned_tac_prefix = para.char_offsets.len() == para.text.chars().count()
-            && tac_table_line_idx.is_some_and(|line| {
-                crate::renderer::composer::owned_tac_prefix_rows(para, line)
-                    && crate::renderer::layout::control_line_seg_index(para, ctrl_idx) == Some(line)
-            });
+        let has_owned_tac_prefix =
+            tac_table_line_idx.is_some_and(|line| has_owned_tac_prefix(para, ctrl_idx, line));
         let split_host_prefix = st
             .paragraph_float_placements
             .get(&(para_idx, ctrl_idx))
@@ -5686,6 +5696,11 @@ impl TypesetEngine {
             prefix
         } else if !is_visible_para_float
             && signed_vertical_offset > 0
+            // [#10465] 저장 줄이 있는 문단의 글자처럼 취급 표는 세로 오프셋으로 자리를
+            // 옮기지 않는다(한/글은 오프셋 0 과 같은 자리). 아래 TAC 갈래가 표 줄 앞의
+            // 글만 내보낸다. 이 갈래를 타면 표 줄까지 표 앞 글로 내보내 표가 한 줄 아래로 간다.
+            && !(table.common.treat_as_char
+                && !crate::renderer::para_has_no_stored_line_segs(para))
             && !para.text.is_empty()
             && !whitespace_host_line_covers_table
             // 앞·뒤 저장 줄로 확정한 표 뒤 호스트는 pre-text가 아니다.
@@ -5709,11 +5724,11 @@ impl TypesetEngine {
             && !no_lineseg_host_flows_below
             && fmt.square_host_plan.is_none()
         {
-            // 오프셋이 있는 표 앞의 글줄만 방출한다. 재조판한 인라인 표는
-            // 소유 줄에서 시작한다. 글자 없는 개체 문단의 앞줄은 개체 배치가 소비한다.
-            tac_table_line_idx
-                .filter(|_| crate::renderer::para_has_no_stored_line_segs(para))
-                .unwrap_or(total_lines)
+            // 오프셋이 있는 표 앞의 글줄만 방출한다. 글자처럼 취급한 표의 오프셋은 배치에
+            // 쓰이지 않으므로 저장 줄이든 재조판 줄이든 표는 소유 줄에서 시작한다(04347
+            // 신청서 문단 3: 오프셋 16051, 첫 줄이 표이고 글줄 셋이 그 아래).
+            // 글자 없는 개체 문단의 앞줄은 개체 배치가 소비한다.
+            tac_table_line_idx.unwrap_or(total_lines)
         } else if table.common.treat_as_char
             && total_lines > 1
             && (has_owned_tac_prefix
@@ -7699,16 +7714,16 @@ impl TypesetEngine {
     // ========================================================
 
     /// 문단에 블록 표 컨트롤이 있는지 감지
-    fn paragraph_has_table(&self, para: &Paragraph) -> bool {
-        use crate::renderer::height_measurer::is_tac_table_inline_in_para;
+    fn paragraph_has_table(&self, para: &Paragraph, styles: &ResolvedStyleSet) -> bool {
+        use crate::renderer::height_measurer::is_tac_table_inline_in_styled_para;
         let seg_width = para.line_segs.first().map(|s| s.segment_width).unwrap_or(0);
         // 인라인 TAC 표 줄 옆의 글 앞·뒤 장식 표는 블록 표 문단의 근거가 아니다.
         para.controls.iter().any(|c| {
             matches!(c, Control::Table(t) if (t.attr & 0x01 == 0
                     && !crate::renderer::height_measurer::decoration_table_beside_inline_row(
-                        t, seg_width, para,
+                        t, seg_width, para, styles,
                     ))
-                || (t.attr & 0x01 != 0 && !is_tac_table_inline_in_para(t, seg_width, para)))
+                || (t.attr & 0x01 != 0 && !is_tac_table_inline_in_styled_para(t, seg_width, para, Some(styles))))
         })
     }
 

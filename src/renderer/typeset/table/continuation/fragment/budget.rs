@@ -165,6 +165,25 @@ impl TypesetEngine {
                         + f64::from(table.outer_margin_left);
                     (left * self.dpi / 7200.0, hwpunit_to_px(top, self.dpi))
                 });
+        // 공백 host 의 줄이 마지막 조각 뒤로 되감겨 저장됐으면 앞 간격은 그 줄의 몫이고, 첫
+        // 조각은 문단 윗변 + 바깥 위 여백에서 시작한다. 그리기와 같은 원점으로 예산을 잰다
+        // (03791 1쪽 pi=12: 흐름 731.05 + 7.55 + 첫 조각 상자 158.08 + 7.55 ≤ 본문 905.6).
+        let host_spacing_before = if !is_continuation
+            && prepared.host_placement.is_none()
+            && super::emit::stored_blank_host_successor_origin(
+                input.source.paragraphs_all,
+                para_idx,
+                table,
+                (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+                    && !st.profile.session_edited(),
+                self.dpi,
+            )
+            .is_some()
+        {
+            host_spacing_before.min(hwpunit_to_px(i32::from(table.outer_margin_top), self.dpi))
+        } else {
+            host_spacing_before
+        };
         let (host_before_overhead, fragment_outer_bottom_overhead) =
             partial_rowbreak_fragment_spacing_px(
                 table,
@@ -573,10 +592,13 @@ impl TypesetEngine {
             && !table.common.treat_as_char
             && vert_offset_overhead > 0.0
             && !para_has_non_whitespace_text(para);
+        let is_stored_coanchored_square = !is_continuation
+            && crate::renderer::float_placement::stored_coanchored_square_suffix(para, table);
+        let uses_para_anchor = is_empty_host_column_float || is_stored_coanchored_square;
         // A preceding inline control advances flow but does not change the
         // paragraph-relative float anchor. Both capacity boundaries below must
         // consume this same origin, as partial paint's paragraph anchor does.
-        let fragment_flow_origin = if is_empty_host_column_float {
+        let fragment_flow_origin = if uses_para_anchor {
             super::super::super::first_fragment_flow_origin(
                 para,
                 table,
@@ -609,13 +631,18 @@ impl TypesetEngine {
             // 40px를 남긴다. 사전에 확인한 저장 표의 전체 수용 또는 빈 첫 물리
             // 조각만 기존 각주 직전까지의 실제 경계를 사용한다. 뒤 조각의
             // 그림·캡션과 각주 유닛은 이 예산에서 미리 소비하지 않는다.
+            let origin = if is_stored_coanchored_square {
+                fragment_flow_origin
+            } else {
+                st.current_height
+            };
             footnote_boundary
-                - st.current_height
+                - origin
                 - caption_extra
                 - host_before_overhead
                 - vert_offset_overhead
                 - fragment_outer_bottom_overhead
-        } else if is_empty_host_column_float {
+        } else if uses_para_anchor {
             // out-of-flow float 은 para_start + v_off 에 배치된다(#986/#1088/#157).
             // 같은 문단의 선행 in-flow inline(예: tac 캡션 표)이 current_height 를
             // para_start 위로 밀어도, float 은 para_start+v_off 부터 시작해 그 아래를
@@ -1401,7 +1428,10 @@ impl TypesetEngine {
                             para, next, table,
                         )
                     }))
-            && table_footnotes.is_empty()
+            // 칸 안 각주는 이 저장 첫 조각 상자를 무효로 만들지 않는다. 한/글은 각주 영역을
+            // 예약한 본문에서 표를 나눈 뒤 그 조각 높이를 저장하므로, 각주가 있어도 저장 상자가
+            // 첫 조각의 물리 경계다(한/글 2020 Print 1312000-201400067 119쪽: 저장 13066HU 상자가
+            // 7행 병합 칸의 7줄까지 담고, 각주 169번은 같은 쪽 각주 영역에 놓인다).
             && table.common.height > 0
             && table.common.height <= i32::MAX as u32
             && std::ptr::eq(row_geometry_table, table)

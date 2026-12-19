@@ -943,6 +943,7 @@ impl LayoutEngine {
         // 글상자 내부 표: 셀 너비 합이 컨테이너 폭을 초과하면 비례 축소
         let col_sum: f64 = col_widths.iter().sum();
         let _rows = self.table_rows_scope(table);
+        let _row_heights = self.table_row_heights_scope(table, styles);
         let max_w = {
             let common_w = hwpunit_to_px(table.common.width as i32, self.dpi);
             if common_w > 0.0 && common_w < container.width {
@@ -1275,6 +1276,8 @@ impl LayoutEngine {
                 width: inner_width,
                 height: inner_height,
             };
+            // [#10460] 이 칸 안 개체의 상대 크기는 칸을 종이로, 칸 안쪽을 쪽으로 잰다.
+            let _cell_object_size_frame = self.enter_cell_object_size_frame(cell, table);
 
             let mut para_y = text_y_start;
             let para_count = composed_paras.len();

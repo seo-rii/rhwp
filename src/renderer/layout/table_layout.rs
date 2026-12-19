@@ -4279,6 +4279,7 @@ impl LayoutEngine {
         host_char_border_fill_id: TableCharBorder,
     ) -> f64 {
         let _rows = self.table_rows_scope(table);
+        let _row_heights = self.table_row_heights_scope(table, styles);
         let _host = self.reflow_block_host_scope(
             depth == 0 && enclosing_cell_ctx.is_none(),
             col_area.x + host_margin_left,
@@ -5745,7 +5746,26 @@ impl LayoutEngine {
         styles: &ResolvedStyleSet,
         relaxed_pad: bool,
     ) -> Vec<f64> {
-        self.resolve_row_heights_trusting_declared(
+        // 측정 원장이 없는 질의는 표·스타일과 조판 문맥으로 정해진다. 분할 스캔과 조각
+        // 배치는 컷 후보마다 같은 중첩 표를 다시 묻으므로, 표를 빌린 범위 안에서는
+        // 한 번 푼 행 높이를 돌려준다.
+        let context = (measured_table.is_none()
+            && col_count == usize::from(table.col_count)
+            && row_count == usize::from(table.row_count))
+        .then(|| super::table_row_heights::RowHeightContext {
+            relaxed_pad,
+            profile: self.profile.get(),
+            body_height: self.current_body_area.get().3.to_bits(),
+            object_frame: self.cell_object_size_frame.get(),
+        });
+        let solved = context.and_then(|context| self.table_row_heights.get(table, styles, context));
+        if let Some(rows) = solved {
+            // 직접 계산과 같은 순서로 선언 신뢰와 저장 행 원점을 남긴다.
+            self.declared_trust_allowed.set(true);
+            self.seed_stored_frame_rows(table, &rows);
+            return rows.to_vec();
+        }
+        let rows = self.resolve_row_heights_trusting_declared(
             table,
             col_count,
             row_count,
@@ -5753,7 +5773,12 @@ impl LayoutEngine {
             styles,
             relaxed_pad,
             true,
-        )
+        );
+        if let Some(context) = context {
+            crate::diagnostics::perf_counters::record_table_row_height_solve();
+            self.table_row_heights.put(table, styles, context, &rows);
+        }
+        rows
     }
 
     /// [#3386] `allow_declared_trust=false` 면 선언 높이 신뢰(합 가드 완화)를 끈다.
@@ -7950,7 +7975,11 @@ impl LayoutEngine {
                     && para_anchor_is_column_top
                     && flow_advanced_past_column_top
                 {
+                    // 저장 첫 줄은 문단 윗변에 앞 간격을 더한 값이다. 앞 간격만 가진 단 첫 문단은
+                    // 윗변이 단 상단 그대로다(보도자료 `issue10239` 4쪽: 줄 200 = 앞 간격 200,
+                    // 한/글 2024 Print 위 괘선 96px = 본문 94.5 + 141HU).
                     stored_anchor_vpos_hu
+                        .map(|hu| hu - self.para_float_host_spacing_before_hu.get())
                         .filter(|hu| *hu > 0)
                         .map(|hu| col_area.y + hwpunit_to_px(hu, self.dpi))
                         .filter(|y| *y > para_anchor_y + 0.5)
@@ -8304,6 +8333,8 @@ impl LayoutEngine {
     ) {
         // 문단 테두리는 현재 셀 안에서만 연결한다. 중첩 셀도 별도 큐를 사용해
         // 부모 셀/본문 문단의 외곽선 병합에 섞이지 않는다.
+        // [#10460] 이 칸 안 개체의 상대 크기는 칸을 종이로, 칸 안쪽을 쪽으로 잰다.
+        let _cell_object_size_frame = self.enter_cell_object_size_frame(cell, table);
         let paragraph_background_index = cell_node.children.len();
         let parent_border_ranges = std::mem::take(&mut *self.para_border_ranges.borrow_mut());
         let parent_border_scope = self.collect_cell_para_borders.replace(true);
@@ -9999,6 +10030,26 @@ content_cell_y + pad_top + match cell.vertical_align {
                                 // 이전 쪽의 음수 offset은 공통 판정이 제거하지만 원본의
                                 // 양수 offset까지 없애면 그림이 자기 앞 글줄을 덮는다.
                                 picture_anchor_y + hwpunit_to_px(flow_offset, self.dpi)
+                            } else if top_and_bottom_para
+                                && para.text.trim().is_empty()
+                                && para.line_segs.len() == 1
+                                && pic.common.vert_align == crate::model::shape::VertAlign::Top
+                                && source_controls.iter().any(|control| {
+                                    matches!(control, Control::Shape(shape)
+                                        if !shape.common().treat_as_char
+                                            && shape.common().vert_rel_to == VertRelTo::Para
+                                            && matches!(shape.common().text_wrap,
+                                                TextWrap::InFrontOfText | TextWrap::BehindText))
+                                })
+                            {
+                                // A mixed diagram shares its paragraph origin with
+                                // the overlay shapes. Centering the picture alone
+                                // separates it from those siblings.
+                                para_y_before_compose
+                                    + hwpunit_to_px(
+                                        crate::renderer::float_placement::topbottom_flow_vertical_offset_hu(&pic.common),
+                                        self.dpi,
+                                    )
                             } else if paragraph_owned_picture {
                                 // 현재 문단의 물리 원점을 셀 상단으로 다시 바꾸지 않는다.
                                 para_y_before_compose
@@ -13347,9 +13398,11 @@ content_cell_y + pad_top + match cell.vertical_align {
             return height;
         }
         let height = self.nested_table_body_height_uncached(table, styles);
-        self.nested_table_body_height_cache
-            .borrow_mut()
-            .insert(key, height);
+        if self.render_normalization.borrow().owns_source(table) {
+            self.nested_table_body_height_cache
+                .borrow_mut()
+                .insert(key, height);
+        }
         height
     }
 
@@ -16135,9 +16188,11 @@ content_cell_y + pad_top + match cell.vertical_align {
             return cached;
         }
         let flag = self.compute_table_nested_text_flag(table);
-        self.table_nested_text_flag_cache
-            .borrow_mut()
-            .insert(key, flag);
+        if self.render_normalization.borrow().owns_source(table) {
+            self.table_nested_text_flag_cache
+                .borrow_mut()
+                .insert(key, flag);
+        }
         flag
     }
 
@@ -16389,9 +16444,12 @@ content_cell_y + pad_top + match cell.vertical_align {
             ISSUE2424_CELL_UNITS_MISSES.fetch_add(1, Relaxed);
             ISSUE2424_CELL_UNITS_MISS_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         }
-        self.cell_units_cache
-            .borrow_mut()
-            .insert(key, std::sync::Arc::clone(&units));
+        // 문단 범위를 자르거나 줄 좌표를 투영한 복제 칸은 쓰고 나면 해제된다.
+        if self.render_normalization.borrow().owns_source(cell) {
+            self.cell_units_cache
+                .borrow_mut()
+                .insert(key, std::sync::Arc::clone(&units));
+        }
         units
     }
 
@@ -16660,10 +16718,24 @@ content_cell_y + pad_top + match cell.vertical_align {
                 && self.row_cut_content_height(table, 0, &[], &[end], styles) <= opening_height
                 && self.row_cut_content_height(table, 0, &[end], &[], styles) <= closing_height
         })?;
+        // 저장 줄은 문단 윗변에서 앞 간격만큼 아래다. 자리차지 표는 문단 윗변에서 재므로
+        // `native_text_frame_first_fragment_saved_top` 과 같은 원점을 쓴다(06713 67쪽 문단 692:
+        // 줄 42837 − 앞 간격 300 + 위 여백 283, 한/글 2020 Print 위 괘선 703px).
+        let spacing_before_hu = styles
+            .para_styles
+            .get(host.para_shape_id as usize)
+            .map_or(0, |style| {
+                crate::renderer::px_to_hwpunit(style.spacing_before.max(0.0), self.dpi)
+            });
+        let paragraph_top_hu = anchor
+            .vertical_pos
+            .checked_sub(spacing_before_hu)
+            .filter(|top| *top >= 0)
+            .unwrap_or(anchor.vertical_pos);
         Some(crate::renderer::float_placement::StoredRowFrames {
-            opening_anchor_hu: anchor.vertical_pos,
+            opening_anchor_hu: paragraph_top_hu,
             opening_table_top_hu: i32::try_from(
-                i64::from(anchor.vertical_pos)
+                i64::from(paragraph_top_hu)
                     + i64::from(table.common.vertical_offset as i32)
                     + i64::from(table.outer_margin_top),
             )
@@ -17514,11 +17586,17 @@ content_cell_y + pad_top + match cell.vertical_align {
                 .collect();
         }
         {
+            let source = self.render_normalization.borrow();
             let mut nested = self.nested_table_ptrs.borrow_mut();
             for paragraph in &cell.paragraphs {
                 for control in &paragraph.controls {
                     if let Control::Table(inner) = control {
-                        nested.insert(inner.as_ref() as *const crate::model::table::Table as usize);
+                        // 복제한 칸 안의 표는 칸과 함께 해제되므로 표시를 남기지 않는다.
+                        if source.owns_source(inner.as_ref()) {
+                            nested.insert(
+                                inner.as_ref() as *const crate::model::table::Table as usize
+                            );
+                        }
                     }
                 }
             }
@@ -27707,7 +27785,8 @@ content_cell_y + pad_top + match cell.vertical_align {
                     // `native_multirow_saved_reset_trailing_trim` 과 같은 부기.
                     let nested_atom_tail = self.nested_atom_invisible_tail(cell, u, styles);
                     if nested_atom_tail > 0.0 && h + u.height - nested_atom_tail <= avail_height {
-                        h += (u.height - nested_atom_tail).max(0.0);
+                        applied_trailing_trim = nested_atom_tail.min(u.height);
+                        h += u.height - applied_trailing_trim;
                         j += 1;
                         break;
                     }
@@ -27827,6 +27906,10 @@ content_cell_y + pad_top + match cell.vertical_align {
             // The capacity branch has already removed the selected tail.
             // Restore that amount before applying the final cut's shared trim:
             // a later orphan rewind may have changed its closing unit.
+            // The nested atom's invisible tail and the saved reset can both
+            // describe the same closing advance. Exclude it only once.
+            let trailing_trim = trailing_trim
+                .max(self.continued_cut_nested_atom_tail(cell, &units, start, j, styles));
             h = (h + applied_trailing_trim - trailing_trim).max(0.0);
             if j > start {
                 h += nested_header;
@@ -32690,8 +32773,7 @@ content_cell_y + pad_top + match cell.vertical_align {
                 self.continued_cut_nested_atom_tail(cell, &units, su, eu, styles);
             let carried_lead = Self::carried_float_lead_at(&units, flow_range.start);
             let content: f64 = (units[flow_range].iter().map(|u| u.height).sum::<f64>()
-                - trailing_trim
-                - nested_atom_tail
+                - trailing_trim.max(nested_atom_tail)
                 - carried_lead)
                 .max(0.0)
                 + mixed_nested_extra
@@ -33268,6 +33350,47 @@ mod row_cut_tests {
             cells,
             ..Default::default()
         }
+    }
+
+    /// 표를 문단 하나씩에 담은 한 구역짜리 문서. 조판 엔진은 원본이 소유한 표와 칸의 주소만 메모 키로 받는다.
+    fn document_owning(tables: Vec<Table>) -> crate::model::document::Document {
+        let paragraphs = tables
+            .into_iter()
+            .map(|table| Paragraph {
+                controls: vec![Control::Table(Box::new(table))],
+                ..Default::default()
+            })
+            .collect();
+        crate::model::document::Document {
+            sections: vec![crate::model::document::Section {
+                paragraphs,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// `document` 를 엔진의 원본으로 삼고 `document_owning` 에 넣은 순서대로 표를 돌려준다.
+    fn tables_of_source<'a, const N: usize>(
+        eng: &LayoutEngine,
+        document: &'a mut crate::model::document::Document,
+    ) -> [&'a mut Table; N] {
+        eng.set_render_normalization_overlay(std::sync::Arc::new(
+            crate::renderer::render_normalization::RenderNormalizationOverlay::from_document(
+                document,
+            ),
+        ));
+        let tables: Vec<&mut Table> = document.sections[0]
+            .paragraphs
+            .iter_mut()
+            .map(|paragraph| match &mut paragraph.controls[0] {
+                Control::Table(table) => table.as_mut(),
+                _ => unreachable!("document_owning 은 표만 담는다"),
+            })
+            .collect();
+        tables
+            .try_into()
+            .unwrap_or_else(|_| panic!("문서에 넣은 표의 수와 받는 수가 다르다"))
     }
 
     fn rowbreak_table(cells: Vec<Cell>) -> Table {
@@ -35124,6 +35247,8 @@ mod row_cut_tests {
             cell(0, 1, vec![text_para(4, 0)]),
         ]);
         let unrelated_table = table(vec![cell(0, 0, vec![text_para(3, 0)])]);
+        let mut document = document_owning(vec![edited_table, unrelated_table]);
+        let [edited_table, unrelated_table] = tables_of_source(&eng, &mut document);
 
         let edited_before = eng.cell_units(&edited_table.cells[0], &edited_table, &styles);
         let sibling_before = eng.cell_units(&edited_table.cells[1], &edited_table, &styles);
@@ -35146,8 +35271,8 @@ mod row_cut_tests {
         let sibling_cell_key = &edited_table.cells[1] as *const crate::model::table::Cell as usize;
         let unrelated_cell_key =
             &unrelated_table.cells[0] as *const crate::model::table::Cell as usize;
-        let owner_table_key = &edited_table as *const crate::model::table::Table as usize;
-        let unrelated_table_key = &unrelated_table as *const crate::model::table::Table as usize;
+        let owner_table_key = &*edited_table as *const crate::model::table::Table as usize;
+        let unrelated_table_key = &*unrelated_table as *const crate::model::table::Table as usize;
         eng.invalidate_cell_units_after_text_edit(
             &edited_table.cells[0],
             &edited_table,
@@ -35266,6 +35391,8 @@ mod row_cut_tests {
             cell(1, 1, vec![visible_text_para(2, 0)]),
         ]);
         let unrelated_table = table(vec![cell(0, 0, vec![text_para(3, 0)])]);
+        let mut document = document_owning(vec![edited_table, unrelated_table]);
+        let [edited_table, unrelated_table] = tables_of_source(&eng, &mut document);
 
         let owner_before = edited_table
             .cells
@@ -35285,8 +35412,8 @@ mod row_cut_tests {
             .collect::<Vec<_>>();
         let unrelated_cell_key =
             &unrelated_table.cells[0] as *const crate::model::table::Cell as usize;
-        let owner_table_key = &edited_table as *const crate::model::table::Table as usize;
-        let unrelated_table_key = &unrelated_table as *const crate::model::table::Table as usize;
+        let owner_table_key = &*edited_table as *const crate::model::table::Table as usize;
+        let unrelated_table_key = &*unrelated_table as *const crate::model::table::Table as usize;
         eng.table_nested_text_flag_scan_count.set(0);
 
         edited_table.cells[1].paragraphs[0].insert_text_at(0, "x");
@@ -35359,6 +35486,8 @@ mod row_cut_tests {
             cell(1, 1, vec![visible_text_para(2, 0)]),
         ]);
         let unrelated_table = table(vec![cell(0, 0, vec![text_para(3, 0)])]);
+        let mut document = document_owning(vec![edited_table, unrelated_table]);
+        let [edited_table, unrelated_table] = tables_of_source(&eng, &mut document);
 
         let owner_before = edited_table
             .cells
@@ -35394,8 +35523,8 @@ mod row_cut_tests {
             .collect::<Vec<_>>();
         let unrelated_cell_key =
             &unrelated_table.cells[0] as *const crate::model::table::Cell as usize;
-        let owner_table_key = &edited_table as *const crate::model::table::Table as usize;
-        let unrelated_table_key = &unrelated_table as *const crate::model::table::Table as usize;
+        let owner_table_key = &*edited_table as *const crate::model::table::Table as usize;
+        let unrelated_table_key = &*unrelated_table as *const crate::model::table::Table as usize;
         eng.invalidate_cell_units_after_text_edit(
             &edited_table.cells[0],
             &edited_table,
@@ -35466,6 +35595,8 @@ mod row_cut_tests {
             cell(0, 1, vec![visible_text_para(2, 0)]),
         ]);
         let unrelated_table = table(vec![cell(0, 0, vec![visible_text_para(3, 0)])]);
+        let mut document = document_owning(vec![owner_table, unrelated_table]);
+        let [owner_table, unrelated_table] = tables_of_source(&eng, &mut document);
 
         let owner_before = owner_table
             .cells
@@ -35474,8 +35605,8 @@ mod row_cut_tests {
             .collect::<Vec<_>>();
         let unrelated_before = eng.cell_units(&unrelated_table.cells[0], &unrelated_table, &styles);
         assert!(eng.table_has_visible_text_with_nested_table(&owner_table));
-        let owner_table_key = &owner_table as *const Table as usize;
-        let unrelated_table_key = &unrelated_table as *const Table as usize;
+        let owner_table_key = &*owner_table as *const Table as usize;
+        let unrelated_table_key = &*unrelated_table as *const Table as usize;
         eng.table_nested_text_flag_scan_count.set(0);
 
         owner_table.cells[0].paragraphs[0].text.clear();
@@ -35533,6 +35664,8 @@ mod row_cut_tests {
         let eng = LayoutEngine::new(96.0);
         let styles = ResolvedStyleSet::default();
         let owner_table = table(vec![cell(0, 0, vec![text_para(3, 0)])]);
+        let mut document = document_owning(vec![owner_table]);
+        let [owner_table] = tables_of_source(&eng, &mut document);
         let _ = eng.cell_units(&owner_table.cells[0], &owner_table, &styles);
         let key = &owner_table.cells[0] as *const crate::model::table::Cell as usize;
         assert!(eng.cell_units_cache.borrow().contains_key(&key), "warmed");

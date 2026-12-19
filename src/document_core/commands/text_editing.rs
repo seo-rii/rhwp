@@ -280,6 +280,119 @@ fn delete_cell_range(
     Ok(true)
 }
 
+/// 논리 캐럿 범위에는 실제로 선택된 인라인 개체만 포함한다.
+/// 글자 축 API와 달리 개체 직전·직후가 서로 다른 경계다.
+fn logical_cell_boundary(
+    paragraph: &Paragraph,
+    from: usize,
+    to: usize,
+) -> Result<(usize, usize, Vec<usize>), HwpError> {
+    let logical_length = logical_paragraph_length(paragraph);
+    if from > to || to > logical_length {
+        return Err(HwpError::RenderError("셀 캐럿 범위 초과".into()));
+    }
+    let (start, after_start) = logical_to_text_offset(paragraph, from);
+    let (end, after_end) = logical_to_text_offset(paragraph, to);
+    let positions = paragraph.logical_control_positions();
+    let text_positions = paragraph.control_text_positions();
+    let controls: Vec<_> = paragraph
+        .controls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, control)| {
+            if control.is_logical_inline() {
+                return (from..to).contains(&positions[index]).then_some(index);
+            }
+            // 떠 있는 표·그림은 캐럿 칸 없이 글자 위치에 연결된다.
+            // 글자 구간을 선택할 때 기존 셀 범위 소속을 보존한다.
+            let at = text_positions[index];
+            (start < end
+                && matches!(control, Control::Table(_) | Control::Picture(_))
+                && (at > start || (at == start && !after_start))
+                && (at < end || (at == end && (after_end || to == logical_length))))
+                .then_some(index)
+        })
+        .collect();
+    // 개체를 포함하는 필드·범위 표지는 기존 셀 삭제 계약처럼 변경 전에 거절한다.
+    if !controls.is_empty()
+        && (!paragraph.range_tags.is_empty()
+            || !paragraph.markpen_marks.is_empty()
+            || !paragraph.field_ranges.is_empty()
+            || !paragraph.orphan_field_ends.is_empty()
+            || paragraph
+                .controls
+                .iter()
+                .any(|control| matches!(control, Control::Field(_))))
+    {
+        return Err(HwpError::RenderError(
+            "필드 또는 범위 표지가 있는 셀의 개체 경계 삭제는 아직 지원하지 않습니다".into(),
+        ));
+    }
+    Ok((start, end, controls))
+}
+
+fn delete_logical_cell_boundary(
+    paragraph: &mut Paragraph,
+    (start, end, controls): (usize, usize, Vec<usize>),
+) {
+    for index in controls.into_iter().rev() {
+        paragraph.remove_control(index);
+    }
+    crate::document_core::queries::memo_query::delete_text_at_keeping_memos(
+        paragraph,
+        start,
+        end - start,
+    );
+}
+
+fn delete_cell_range_logical(
+    paragraphs: &mut Vec<Paragraph>,
+    start_para: usize,
+    start_offset: usize,
+    end_para: usize,
+    end_offset: usize,
+) -> Result<bool, HwpError> {
+    if start_para > end_para || (start_para == end_para && start_offset > end_offset) {
+        return Err(HwpError::RenderError(
+            "시작 위치가 끝 위치보다 뒤에 있습니다".into(),
+        ));
+    }
+    let first = paragraphs
+        .get(start_para)
+        .ok_or_else(|| HwpError::RenderError("시작 셀 문단 범위 초과".into()))?;
+    let last = paragraphs
+        .get(end_para)
+        .ok_or_else(|| HwpError::RenderError("끝 셀 문단 범위 초과".into()))?;
+    if [first, last].iter().all(|p| {
+        p.controls
+            .iter()
+            .all(|control| !control.is_logical_inline())
+    }) {
+        return delete_cell_range(paragraphs, start_para, start_offset, end_para, end_offset);
+    }
+    let first_end = if start_para == end_para {
+        end_offset
+    } else {
+        logical_paragraph_length(first)
+    };
+    let first_boundary = logical_cell_boundary(first, start_offset, first_end)?;
+    if start_para == end_para {
+        if start_offset == end_offset {
+            return Ok(false);
+        }
+        delete_logical_cell_boundary(&mut paragraphs[start_para], first_boundary);
+    } else {
+        // 양쪽 경계가 유효한지 모두 확인한 뒤 변경한다.
+        let last_boundary = logical_cell_boundary(last, 0, end_offset)?;
+        delete_logical_cell_boundary(&mut paragraphs[end_para], last_boundary);
+        paragraphs.drain(start_para + 1..end_para);
+        delete_logical_cell_boundary(&mut paragraphs[start_para], first_boundary);
+        let next = paragraphs.remove(start_para + 1);
+        paragraphs[start_para].merge_from(&next);
+    }
+    Ok(true)
+}
+
 pub(super) fn cell_vpos_resets(previous: &Paragraph, current: &Paragraph) -> bool {
     if let Some(reset) = current.cell_vpos_reset {
         return reset;
@@ -932,6 +1045,21 @@ impl DocumentCore {
     where
         F: FnOnce(&mut Paragraph),
     {
+        self.try_apply_body_edit_through_picture_band(section_idx, para_idx, |paragraph| {
+            edit(paragraph);
+            Ok(())
+        })
+    }
+
+    fn try_apply_body_edit_through_picture_band<F>(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        edit: F,
+    ) -> Result<bool, HwpError>
+    where
+        F: FnOnce(&mut Paragraph) -> Result<(), HwpError>,
+    {
         // Keep the ordinary scalar path cheap: only build the full staging
         // core after the live state proves this paragraph belongs to a
         // supported Picture band.
@@ -968,7 +1096,7 @@ impl DocumentCore {
             };
 
             staged
-                .stage_body_edit_through_picture_band(section_idx, host_index, |_| {})?
+                .stage_body_edit_through_picture_band(section_idx, host_index, |_| Ok(()))?
                 .ok_or_else(|| {
                     HwpError::RenderError(format!(
                         "그림 배치 영역({}..)을 새 단 너비로 다시 배치할 수 없습니다",
@@ -1063,7 +1191,7 @@ impl DocumentCore {
         edit: F,
     ) -> Result<Option<(usize, u16)>, HwpError>
     where
-        F: FnOnce(&mut Paragraph),
+        F: FnOnce(&mut Paragraph) -> Result<(), HwpError>,
     {
         let Some((host_index, old_range, column_width_px, paper_origin_px)) =
             self.picture_band_owning_body_paragraph(section_idx, para_idx)
@@ -1081,7 +1209,7 @@ impl DocumentCore {
         let stored_host_end =
             crate::renderer::composer::paragraph_flow_end(&section.paragraphs[host_index]);
         let mut staged_paragraphs = section.paragraphs.clone();
-        edit(&mut staged_paragraphs[para_idx]);
+        edit(&mut staged_paragraphs[para_idx])?;
 
         let Some(new_band) = layout_picture_band(
             &staged_paragraphs,
@@ -1803,85 +1931,111 @@ impl DocumentCore {
         let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
             &self.document.sections[section_idx].paragraphs[para_idx],
         );
-        self.document.sections[section_idx].raw_stream = None;
-
         let active = active_field_control(self.active_field.as_ref(), section_idx, para_idx, None);
-        let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
-        let deleted_count = if let Some((from, to)) = logical_boundary {
-            replace_paragraph_at_logical_boundary(paragraph, from, to, text, active)?
-        } else if let Some(bytes) = preedit_bytes {
-            paragraph.text.replace_range(bytes, text);
-            paragraph.invalidate_layout_inputs();
-            delete_count
-        } else {
-            replace_paragraph_text(paragraph, char_offset, delete_count, text, active, false)
+        // Both paths must edit on the same logical control boundary. In a picture
+        // band the edit is fallible and must succeed before the shadow is committed.
+        let replace = |paragraph: &mut Paragraph| -> Result<usize, HwpError> {
+            if let Some((from, to)) = logical_boundary {
+                replace_paragraph_at_logical_boundary(paragraph, from, to, text, active)
+            } else if let Some(bytes) = &preedit_bytes {
+                paragraph.text.replace_range(bytes.clone(), text);
+                paragraph.invalidate_layout_inputs();
+                Ok(delete_count)
+            } else {
+                Ok(replace_paragraph_text(
+                    paragraph,
+                    char_offset,
+                    delete_count,
+                    text,
+                    active,
+                    false,
+                ))
+            }
         };
-
-        self.reflow_paragraph(section_idx, para_idx);
-        let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
-        crate::renderer::composer::recalculate_section_vpos(
-            &mut self.document.sections[section_idx].paragraphs,
-            para_idx,
-            None,
-            stored_end_for_reset,
-            &self.styles,
-            self.dpi,
-            doc_hwp3_layout,
-        );
-
-        let flow_after = body_paragraph_flow_signature(
-            &self.document.sections[section_idx].paragraphs[para_idx],
-        );
-        // 원고지 구역의 칸 배치는 렌더 정규화본에만 있어, 쪽 나눔을 미루면 칸 없이 그린다.
-        // 원고지 문서는 작아 입력마다 다시 나눈다.
-        let cell_grid_section = self.document.sections[section_idx]
-            .section_def
-            .cell_grid()
-            .is_some();
-        let flow_changed = flow_before != flow_after || cell_grid_section;
-        let affected_page_index = local_page
-            .filter(|_| !flow_changed)
-            .and_then(|before| before.unchanged_page(self, section_idx, para_idx));
-        if let Some(page) = affected_page_index {
-            self.recompose_body_paragraph_on_page(section_idx, para_idx, page);
+        let mut deleted_count = 0;
+        let band_changed = local_page.is_none()
+            && self.try_apply_body_edit_through_picture_band(section_idx, para_idx, |para| {
+                deleted_count = replace(para)?;
+                Ok(())
+            })?;
+        let (flow_changed, affected_page_index) = if band_changed {
+            (true, None)
         } else {
-            self.recompose_paragraph(section_idx, para_idx);
-            if !self.batch_mode {
-                if flow_changed {
-                    self.paginate();
-                    for _ in 0..2 {
-                        let new_col = self
-                            .para_column_map
-                            .get(section_idx)
-                            .and_then(|map| map.get(para_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        if new_col == old_col {
-                            break;
-                        }
-                        let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
-                            &self.document.sections[section_idx].paragraphs[para_idx],
-                        );
-                        self.reflow_paragraph(section_idx, para_idx);
-                        crate::renderer::composer::recalculate_section_vpos(
-                            &mut self.document.sections[section_idx].paragraphs,
-                            para_idx,
-                            None,
-                            stored_end_for_reset,
-                            &self.styles,
-                            self.dpi,
-                            doc_hwp3_layout,
-                        );
-                        self.recompose_paragraph(section_idx, para_idx);
+            deleted_count = replace(&mut self.document.sections[section_idx].paragraphs[para_idx])?;
+            self.document.sections[section_idx].raw_stream = None;
+
+            self.reflow_paragraph(section_idx, para_idx);
+            let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
+            crate::renderer::composer::recalculate_section_vpos(
+                &mut self.document.sections[section_idx].paragraphs,
+                para_idx,
+                None,
+                stored_end_for_reset,
+                &self.styles,
+                self.dpi,
+                doc_hwp3_layout,
+            );
+
+            let flow_after = body_paragraph_flow_signature(
+                &self.document.sections[section_idx].paragraphs[para_idx],
+            );
+            // 원고지 구역의 칸 배치는 렌더 정규화본에만 있어, 쪽 나눔을 미루면 칸 없이 그린다.
+            // 원고지 문서는 작아 입력마다 다시 나눈다.
+            let cell_grid_section = self.document.sections[section_idx]
+                .section_def
+                .cell_grid()
+                .is_some();
+            let flow_changed = flow_before != flow_after || cell_grid_section;
+            let affected_page_index = local_page
+                .filter(|_| !flow_changed)
+                .and_then(|before| before.unchanged_page(self, section_idx, para_idx));
+            if let Some(page) = affected_page_index {
+                self.recompose_body_paragraph_on_page(section_idx, para_idx, page);
+            } else {
+                self.recompose_paragraph(section_idx, para_idx);
+                if !self.batch_mode {
+                    if flow_changed {
                         self.paginate();
+                        for _ in 0..2 {
+                            let new_col = self
+                                .para_column_map
+                                .get(section_idx)
+                                .and_then(|map| map.get(para_idx))
+                                .copied()
+                                .unwrap_or(0);
+                            if new_col == old_col {
+                                break;
+                            }
+                            let stored_end_for_reset =
+                                crate::renderer::composer::paragraph_flow_end(
+                                    &self.document.sections[section_idx].paragraphs[para_idx],
+                                );
+                            self.reflow_paragraph(section_idx, para_idx);
+                            crate::renderer::composer::recalculate_section_vpos(
+                                &mut self.document.sections[section_idx].paragraphs,
+                                para_idx,
+                                None,
+                                stored_end_for_reset,
+                                &self.styles,
+                                self.dpi,
+                                doc_hwp3_layout,
+                            );
+                            self.recompose_paragraph(section_idx, para_idx);
+                            self.paginate();
+                        }
+                    } else if pagination == BodyEditPagination::Immediate {
+                        self.paginate();
+                    } else {
+                        self.refresh_render_normalized_body_paragraph_after_edit(
+                            section_idx,
+                            para_idx,
+                        );
                     }
-                } else if pagination == BodyEditPagination::Immediate {
-                    self.paginate();
-                } else {
-                    self.refresh_render_normalized_body_paragraph_after_edit(section_idx, para_idx);
                 }
             }
-        }
+
+            (flow_changed, affected_page_index)
+        };
 
         let new_offset = inserted_at + new_chars_count;
         let para = &self.document.sections[section_idx].paragraphs[para_idx];
@@ -5341,6 +5495,44 @@ impl DocumentCore {
         para.raw_break_type |= 0x04;
         para.page_break_synthesized = false;
 
+        self.reflow_after_paragraph_break_change(section_idx, para_idx);
+        Ok(true)
+    }
+
+    /// 문단 머리의 명시적 쪽 나눔 속성만 해제한다.
+    /// 다른 break 비트와 자연 쪽 경계에서 승격된 소유권은 보존한다.
+    pub fn clear_page_break_at_paragraph_start_native(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+    ) -> Result<bool, HwpError> {
+        use crate::model::paragraph::ColumnBreakType;
+
+        let section = self.document.sections.get(section_idx).ok_or_else(|| {
+            HwpError::RenderError(format!("구역 인덱스 {} 범위 초과", section_idx))
+        })?;
+        let para = section
+            .paragraphs
+            .get(para_idx)
+            .ok_or_else(|| HwpError::RenderError(format!("문단 인덱스 {} 범위 초과", para_idx)))?;
+        let has_explicit_page = para.raw_break_type & 0x04 != 0
+            || (para.column_type == ColumnBreakType::Page && !para.page_break_synthesized);
+        if !has_explicit_page {
+            return Ok(false);
+        }
+
+        self.document.sections[section_idx].raw_stream = None;
+        let para = &mut self.document.sections[section_idx].paragraphs[para_idx];
+        para.raw_break_type &= !0x04;
+        if !para.page_break_synthesized {
+            para.column_type = ColumnBreakType::from_raw_break_type(para.raw_break_type);
+        }
+
+        self.reflow_after_paragraph_break_change(section_idx, para_idx);
+        Ok(true)
+    }
+
+    fn reflow_after_paragraph_break_change(&mut self, section_idx: usize, para_idx: usize) {
         // [Task #2299] 리셋 판별용 — reflow 이전 저장 흐름 end 캡처.
         let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
             &self.document.sections[section_idx].paragraphs[para_idx],
@@ -5362,12 +5554,10 @@ impl DocumentCore {
         self.paginate_if_needed();
         self.invalidate_page_tree_cache();
 
-        // 구조 분할이 아니라 문단 자신의 속성 변경이다.
         self.event_log.push(DocumentEvent::ParaFormatChanged {
             section: section_idx,
             para: para_idx,
         });
-        Ok(true)
     }
 
     /// CLI/MCP의 문단 앞 단 나눔 속성 설정. 사용자 분할 명령과 구분한다.
@@ -5402,25 +5592,7 @@ impl DocumentCore {
             } else {
                 ColumnBreakType::Column
             };
-        let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(para);
-        self.reflow_paragraph(section_idx, para_idx);
-        let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
-        crate::renderer::composer::recalculate_section_vpos(
-            &mut self.document.sections[section_idx].paragraphs,
-            para_idx,
-            Some(para_idx..para_idx + 1),
-            stored_end_for_reset,
-            &self.styles,
-            self.dpi,
-            doc_hwp3_layout,
-        );
-        self.recompose_section(section_idx);
-        self.paginate_if_needed();
-        self.invalidate_page_tree_cache();
-        self.event_log.push(DocumentEvent::ParaFormatChanged {
-            section: section_idx,
-            para: para_idx,
-        });
+        self.reflow_after_paragraph_break_change(section_idx, para_idx);
         Ok(true)
     }
 
@@ -7736,9 +7908,62 @@ impl DocumentCore {
         end_para: usize,
         end_offset: usize,
     ) -> Result<String, HwpError> {
+        self.delete_cell_range_by_path(
+            section_idx,
+            parent_para_idx,
+            path,
+            start_para,
+            start_offset,
+            end_para,
+            end_offset,
+            false,
+        )
+    }
+
+    /// 셀 선택의 논리 캐럿 범위를 지운다. 기존 글자 축 API와 함께 유지한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_range_in_cell_by_path_logical_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        start_para: usize,
+        start_offset: usize,
+        end_para: usize,
+        end_offset: usize,
+    ) -> Result<String, HwpError> {
+        self.delete_cell_range_by_path(
+            section_idx,
+            parent_para_idx,
+            path,
+            start_para,
+            start_offset,
+            end_para,
+            end_offset,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delete_cell_range_by_path(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        start_para: usize,
+        start_offset: usize,
+        end_para: usize,
+        end_offset: usize,
+        logical: bool,
+    ) -> Result<String, HwpError> {
         let paragraphs =
             self.get_cell_paragraphs_mut_by_path(section_idx, parent_para_idx, path)?;
-        if !delete_cell_range(paragraphs, start_para, start_offset, end_para, end_offset)? {
+        let changed = if logical {
+            delete_cell_range_logical(paragraphs, start_para, start_offset, end_para, end_offset)?
+        } else {
+            delete_cell_range(paragraphs, start_para, start_offset, end_para, end_offset)?
+        };
+        if !changed {
             return Ok(super::super::helpers::json_ok_with(&format!(
                 "\"paraIdx\":{},\"charOffset\":{}",
                 start_para, start_offset

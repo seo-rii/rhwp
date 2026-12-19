@@ -71,7 +71,7 @@ pub(crate) mod legacy_ascii_evidence;
 pub(crate) mod legacy_font_advances;
 pub(crate) mod legacy_font_outline;
 pub(crate) mod line_style;
-mod measured_glyph_supplier;
+pub(crate) mod measured_glyph_supplier;
 pub(crate) mod metafile_geometry;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_webfonts;
@@ -112,6 +112,7 @@ pub mod sixel;
 pub(crate) mod stored_frame_boundary;
 pub(crate) mod stored_picture_metrics;
 mod stroke_pattern;
+pub(crate) mod symbol_slot_supply;
 pub(crate) use stroke_pattern::char_outline_stroke;
 pub(crate) mod table_row_frame;
 pub(crate) mod text_font_coverage;
@@ -423,6 +424,9 @@ pub struct TextStyle {
     /// 표시용 대체 face와 구분한 원본 언어 슬롯의 HFT 선언이다.
     #[serde(skip_serializing)]
     pub source_font_is_hft: bool,
+    /// 원본 언어 슬롯에 선언한 HFT 프로그램의 기호 글리프 묶음(#8315).
+    #[serde(skip)]
+    pub hft_symbol_program: symbol_slot_supply::HftSymbolProgram,
     /// 유형 미상과 구별한 원본 언어 슬롯의 명시적 TTF 선언이다.
     #[serde(skip_serializing)]
     pub source_font_is_ttf: bool,
@@ -668,7 +672,7 @@ pub struct TextStyle {
     #[serde(skip_serializing)]
     pub ascii_punct_latin: Option<Box<LatinSlotMetrics>>,
 }
-crate::storage::clone_fields!(TextStyle, {literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
+crate::storage::clone_fields!(TextStyle, {hft_symbol_program, literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
 
 /// [#7418] 영문 슬롯의 기본 메트릭 — [`TextStyle::ascii_punct_latin`] 참조.
 #[derive(Debug, Clone, PartialEq)]
@@ -885,6 +889,7 @@ impl Default for TextStyle {
             font_family: String::new(),
             font_size: 0.0,
             fixed_glyph_advances: false,
+            hft_symbol_program: Default::default(),
             source_font_is_hft: false,
             source_font_is_ttf: false,
             selected_primary_font_program: None,
@@ -2015,9 +2020,14 @@ pub(crate) use stored_line_ladder::stored_line_ladder_is_uniform_filler;
 /// 다시 뽑는다. 그러나 한/글이 저장한 줄이고 다음 줄이 정확히 `vpos + lh + ls` 에
 /// 놓였다면 그 줄 상자는 한/글 자신의 배치 기록이다(issue-docs #243 pi=250: 첫 줄
 /// lh 780·ls 548, 다음 줄 vpos 차 1328 — 한컴 2024 Print 의 줄 간격도 같다).
+///
+/// `composed_line_height` 는 지금 재는 조합 줄의 높이(HU)다. 저장 줄이 입증하는 것은 그 줄 상자뿐이므로
+/// 조합이 높이를 바꾼 줄에는 쓰지 않는다. 전폭 표가 혼자 차지한 줄에서 내려온 글줄은 높이를 다시 뽑으라는
+/// 자리표시(400HU)를 갖는데, 이것을 입증된 줄로 읽으면 다음 줄이 글자 높이보다 좁게 붙는다.
 pub(crate) fn stored_line_advance_attested(
     para: &crate::model::paragraph::Paragraph,
     line_idx: usize,
+    composed_line_height: i32,
 ) -> bool {
     use crate::model::paragraph::LineSeg;
     if para.stored_text_partition_is_dirty() || para.cell_format_vpos_dirty {
@@ -2032,6 +2042,7 @@ pub(crate) fn stored_line_advance_attested(
     let stored = |seg: &LineSeg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0;
     stored(line)
         && stored(next)
+        && line.line_height == composed_line_height
         && line.line_height > 0
         && line.line_spacing >= 0
         && next.text_start > line.text_start
@@ -2249,6 +2260,12 @@ pub(crate) fn cell_paragraph_spacing_before(
 #[inline]
 pub(crate) fn para_has_no_stored_line_segs(p: &crate::model::paragraph::Paragraph) -> bool {
     p.line_segs.is_empty() || p.line_segs.iter().all(|s| s.tag & 0x8000_0000 != 0)
+}
+
+/// 공백뿐이어도 강제 줄바꿈은 앞뒤 줄 상자를 만든다. 이때는 빈 문단의
+/// 한 줄 대체 메트릭으로 덮어쓰지 않고 재조판한 줄별 메트릭을 유지한다.
+pub(crate) fn is_single_blank_line_text(text: &str) -> bool {
+    text.trim().is_empty() && !text.contains('\n')
 }
 
 /// [#8810] 저장 줄 없는 **글** 문단 — 저장 뒤 글을 고치고 줄 정보를 지운 문단이다.

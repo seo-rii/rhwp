@@ -1084,9 +1084,11 @@ impl LayoutEngine {
             .cells
             .iter()
             .any(|c| paras_block(&c.paragraphs, styles));
-        self.cursor_probe_block_cache
-            .borrow_mut()
-            .insert(key, blocked);
+        if self.render_normalization.borrow().owns_source(table) {
+            self.cursor_probe_block_cache
+                .borrow_mut()
+                .insert(key, blocked);
+        }
         blocked
     }
 
@@ -2951,6 +2953,8 @@ impl LayoutEngine {
                 width: inner_width,
                 height: inner_height,
             };
+            // [#10460] 이 칸 안 개체의 상대 크기는 칸을 종이로, 칸 안쪽을 쪽으로 잰다.
+            let _cell_object_size_frame = self.enter_cell_object_size_frame(cell, table);
 
             // 셀 내 문단 + 컨트롤 통합 레이아웃
             // 분할 셀에서 실제 렌더링되는 마지막 문단 인덱스 계산
@@ -7245,6 +7249,7 @@ cell_y + pad_top + match cell.vertical_align {
             outer_table
         };
         let _rows = self.table_rows_scope(table);
+        let _row_heights = self.table_row_heights_scope(outer_table, styles);
 
         let external_frame = (!row_cursor_is_nested && !is_block_split && !start_cut_is_block)
             .then(|| self.reflow_unrestricted_fragment_frame(table, start_cut, end_cut, styles))

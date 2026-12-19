@@ -1736,7 +1736,11 @@ pub(crate) fn stored_own_band_first_line_origin_hu(para: &Paragraph) -> Option<i
         {
             continue;
         }
-        let v_off = i64::from(signed_hwpunit(common.vertical_offset));
+        // 쪽 영역 안으로 제한한 개체는 저장 오프셋이 음수여도 실제 원점보다
+        // 위로 그리지 않는다. paint와 동일한 유효 오프셋으로 자체 띠를 복원한다.
+        let v_off = i64::from(
+            crate::renderer::float_placement::body_para_topbottom_vertical_offset_hu(common),
+        );
         if v_off < 0 {
             return None;
         }
@@ -2322,6 +2326,7 @@ fn native_empty_single_topbottom_table_saved_top(
     next_para: Option<&Paragraph>,
     table: &crate::model::table::Table,
     effective_height: Option<f64>,
+    spacing_before: f64,
     col_area: &LayoutRect,
     dpi: f64,
 ) -> Option<f64> {
@@ -2346,8 +2351,15 @@ fn native_empty_single_topbottom_table_saved_top(
     // [#7203] 원점·수용 조건은 `stored_float_anchor` 한 곳이 정한다. 종전에는 여기와
     // typeset 이 각자 판정해, 같은 표를 두고 렌더는 저장 앵커를 쓰고 조판은 안 쓰는
     // 구간이 생겼다.
-    stored_single_topbottom_top_px(para, next_para, table, col_area.height, dpi, false)
-        .map(|top| col_area.y + top)
+    stored_single_topbottom_top_px(
+        para,
+        next_para,
+        table,
+        col_area.height,
+        dpi,
+        i64::from(crate::renderer::px_to_hwpunit(spacing_before, dpi)),
+    )
+    .map(|top| col_area.y + top)
 }
 
 #[derive(Clone, Copy)]
@@ -4115,6 +4127,32 @@ pub(crate) struct ParagraphVerticalSpacing {
 
 pub(crate) use column_resume::{ColumnRestore, ColumnResume, ColumnResumePoint};
 
+/// [#10460] 표 칸 안 개체의 상대 크기 기준(px).
+///
+/// 한/글은 표 칸 안 개체의 `종이` 기준을 칸의 선언 크기로, `쪽` 기준을 칸 안 여백을 뺀 크기로
+/// 잰다. 한컴 2020 Print 에서 칸(44501×60832 HU, 안 여백 510·510·141·141) 안 글자처럼 취급
+/// 그림의 크기를 바꿔 확인했다: 종이 76.85% → 34199 HU, 종이 50% → 296.5px, 종이 높이 20% →
+/// 162.1px, 쪽 50% → 289.8px. 저장된 현재 크기(curSz)를 다르게 적어도 같은 크기로 그린다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CellObjectSizeFrame {
+    pub paper_width: f64,
+    pub paper_height: f64,
+    pub page_width: f64,
+    pub page_height: f64,
+}
+
+/// [#10460] 칸 하나를 배치하는 동안만 `cell_object_size_frame` 을 세우고 끝나면 바깥 값을 되돌린다.
+pub(crate) struct CellObjectSizeFrameGuard<'a> {
+    slot: &'a std::cell::Cell<Option<CellObjectSizeFrame>>,
+    previous: Option<CellObjectSizeFrame>,
+}
+
+impl Drop for CellObjectSizeFrameGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.set(self.previous);
+    }
+}
+
 pub struct LayoutEngine {
     section_column_spacing_hu: std::cell::Cell<Option<i32>>,
     /// DPI
@@ -4185,6 +4223,8 @@ pub struct LayoutEngine {
         std::cell::RefCell<std::collections::HashMap<(usize, usize), (bool, bool, bool)>>,
     /// 셀 문단 큐가 본문/부모 셀과 분리된 범위 안인지 여부.
     collect_cell_para_borders: std::cell::Cell<bool>,
+    /// [#10460] 지금 배치하는 표 칸의 상대 크기 기준. 칸 밖(본문·글상자)에서는 `None`.
+    cell_object_size_frame: std::cell::Cell<Option<CellObjectSizeFrame>>,
     /// 문단 외곽선 box geometry override (Task #463): wrap=Square 호스트 문단의
     /// 텍스트는 좁은 wrap_area 에서 layout 되지만, 외곽선은 원래 col_area 의
     /// 전체 너비로 그려야 PDF 와 일치한다 (인라인 floating 표를 박스가 둘러쌈).
@@ -4323,6 +4363,9 @@ pub struct LayoutEngine {
     /// [#8735] 지금 배치하는 문단 기준 자리차지 표의 host 가 공백 글자만 가진 문단이다.
     /// 이 표의 바깥 상자 원점은 문단 상단이고, 보이는 표 위끝은 그 아래 바깥 위 여백이다.
     para_float_host_is_whitespace: std::cell::Cell<bool>,
+    /// 지금 배치하는 표의 host 문단 앞 간격(HWPUNIT). 저장 첫 줄은 문단 윗변에서 이만큼 아래라,
+    /// 저장 줄로 문단 윗변을 다시 잡을 때 뺀다.
+    para_float_host_spacing_before_hu: std::cell::Cell<i32>,
     /// [#8735] 공백 host 표 뒤에 이어지는 그 host 의 밀린 줄. 저장 사다리는 이 줄을
     /// 「표 아래끝 + 바깥 아래 여백」에 두므로 문단 앞 간격을 다시 더하지 않는다.
     whitespace_float_host_line_owner: std::cell::Cell<Option<usize>>,
@@ -4367,6 +4410,9 @@ pub struct LayoutEngine {
     /// 비우고, 셀 편집 무효화 때는 통째로 비운다.
     nested_table_body_height_cache:
         std::cell::RefCell<std::collections::HashMap<(usize, usize), f64>>,
+    /// 표를 빌린 범위에서 측정 원장 없이 푼 행 높이. 분할 컷 후보마다 같은 중첩
+    /// 표를 다시 풀지 않는다. `cell_units_cache` 와 같은 경계에서 범위를 잊는다.
+    table_row_heights: table_row_heights::TableRowHeightScopes,
     table_row_index_cache: table_rows::TableRowIndexCache,
     /// 셀 안에 든 표(중첩 표)의 포인터. 저장 쪽 되감김 줄간격 트림은 쪽 프레임을 소유하는
     /// 바깥 표에만 쓴다. `cell_units_cache` 와 동일 조판 경계에서 clear 한다.
@@ -4423,6 +4469,7 @@ mod paragraph_frame_widths;
 mod square_host_flow;
 mod table_break_border;
 mod table_partial;
+mod table_row_heights;
 mod table_rows;
 mod terminal_tracking;
 mod text_measurement;
@@ -4489,6 +4536,27 @@ include!("layout/shape_item.inc.rs");
 include!("layout/tac_picture_item.inc.rs");
 
 impl LayoutEngine {
+    /// [#10460] 표 칸의 선언 크기와 실제 안 여백으로 칸 안 개체의 상대 크기 기준을 세운다.
+    pub(crate) fn enter_cell_object_size_frame(
+        &self,
+        cell: &crate::model::table::Cell,
+        table: &crate::model::table::Table,
+    ) -> CellObjectSizeFrameGuard<'_> {
+        let (pad_left, pad_right, pad_top, pad_bottom) = self.resolve_cell_padding(cell, table);
+        let paper_width = hwpunit_to_px(cell.width as i32, self.dpi);
+        let paper_height = hwpunit_to_px(cell.height as i32, self.dpi);
+        let frame = CellObjectSizeFrame {
+            paper_width,
+            paper_height,
+            page_width: (paper_width - pad_left - pad_right).max(0.0),
+            page_height: (paper_height - pad_top - pad_bottom).max(0.0),
+        };
+        CellObjectSizeFrameGuard {
+            slot: &self.cell_object_size_frame,
+            previous: self.cell_object_size_frame.replace(Some(frame)),
+        }
+    }
+
     pub fn new(dpi: f64) -> Self {
         Self {
             dpi,
@@ -4513,6 +4581,7 @@ impl LayoutEngine {
             para_border_ranges: std::cell::RefCell::new(Vec::new()),
             paragraph_spacing_consumed: std::cell::RefCell::new(std::collections::HashMap::new()),
             collect_cell_para_borders: std::cell::Cell::new(false),
+            cell_object_size_frame: std::cell::Cell::new(None),
             border_box_override: std::cell::Cell::new(None),
             layout_overflows: std::cell::RefCell::new(Vec::new()),
             layout_table_overlaps: std::cell::RefCell::new(Vec::new()),
@@ -4559,6 +4628,7 @@ impl LayoutEngine {
             confirmed_paragraph_spacing: std::cell::Cell::new(None),
             para_float_host_has_text: std::cell::Cell::new(false),
             para_float_host_is_whitespace: std::cell::Cell::new(false),
+            para_float_host_spacing_before_hu: std::cell::Cell::new(0),
             whitespace_float_host_line_owner: std::cell::Cell::new(None),
             whitespace_host_frames: std::cell::RefCell::new(Vec::new()),
             whitespace_host_pending_frame: std::cell::Cell::new(None),
@@ -4573,6 +4643,7 @@ impl LayoutEngine {
             nested_table_body_height_cache: std::cell::RefCell::new(
                 std::collections::HashMap::new(),
             ),
+            table_row_heights: Default::default(),
             table_row_index_cache: Default::default(),
             cursor_probe_block_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             single_line_overflow_cache: Default::default(),
@@ -4591,9 +4662,55 @@ impl LayoutEngine {
         self.stored_frame_row_plans.borrow_mut().clear();
         self.table_nested_text_flag_cache.borrow_mut().clear();
         self.nested_table_body_height_cache.borrow_mut().clear();
+        self.table_row_heights.clear();
         self.table_row_index_cache.clear();
         self.cursor_probe_block_cache.borrow_mut().clear();
         self.single_line_overflow_cache.clear();
+    }
+
+    /// 주소 키 메모와 상태가 쥔 키 가운데 현재 출처가 소유하지 않은 주소의 수.
+    ///
+    /// 복제한 칸·문단·표는 쓰고 나면 해제되어 같은 주소를 다른 복제본이 받는다.
+    /// 그런 주소가 키로 남으면 다른 개체의 값이 읽히므로 이 수는 늘 0이어야 한다.
+    pub fn memo_keys_outside_source(&self) -> usize {
+        let source = self.render_normalization.borrow();
+        let outside = |address: &usize| !source.owns_source_address(*address);
+        self.cell_units_cache
+            .borrow()
+            .keys()
+            .filter(|key| outside(key))
+            .count()
+            + self
+                .table_nested_text_flag_cache
+                .borrow()
+                .keys()
+                .filter(|key| outside(key))
+                .count()
+            + self
+                .nested_table_body_height_cache
+                .borrow()
+                .keys()
+                .filter(|key| outside(&key.0))
+                .count()
+            + self
+                .cursor_probe_block_cache
+                .borrow()
+                .keys()
+                .filter(|key| outside(key))
+                .count()
+            + self
+                .nested_table_ptrs
+                .borrow()
+                .iter()
+                .filter(|key| outside(key))
+                .count()
+            + self
+                .stored_frame_row_plans
+                .borrow()
+                .keys()
+                .filter(|key| outside(key))
+                .count()
+            + self.single_line_overflow_cache.keys_outside_source()
     }
 
     pub(crate) fn can_retain_cell_units(
@@ -4650,6 +4767,16 @@ impl LayoutEngine {
                 }
             }
         }
+    }
+
+    /// 반환한 guard가 표·스타일 borrow와 행 높이 원장을 함께 소유한다. 이 표와 그 셀
+    /// 안의 표에 대한 측정 원장 없는 행 높이 질의는 guard가 사는 동안 한 번만 푼다.
+    pub(crate) fn table_row_heights_scope<'a>(
+        &self,
+        table: &'a crate::model::table::Table,
+        styles: &'a ResolvedStyleSet,
+    ) -> table_row_heights::TableRowHeights<'a> {
+        self.table_row_heights.scope(table, styles)
     }
 
     /// 반환한 guard가 표 borrow와 행 색인을 함께 소유한다.
@@ -4929,7 +5056,30 @@ impl LayoutEngine {
         &self,
         overlay: std::sync::Arc<crate::renderer::render_normalization::RenderNormalizationOverlay>,
     ) {
+        self.single_line_overflow_cache.use_source(&overlay);
+        if !std::sync::Arc::ptr_eq(&self.render_normalization.borrow(), &overlay) {
+            // 앞선 출처의 정규화 사본은 해제될 수 있다. 새 출처가 소유한 주소만 남긴다.
+            let owned = |address: &usize| overlay.owns_source_address(*address);
+            self.cell_units_cache
+                .borrow_mut()
+                .retain(|key, _| owned(key));
+            self.table_nested_text_flag_cache
+                .borrow_mut()
+                .retain(|key, _| owned(key));
+            self.nested_table_body_height_cache
+                .borrow_mut()
+                .retain(|key, _| owned(&key.0));
+            self.cursor_probe_block_cache
+                .borrow_mut()
+                .retain(|key, _| owned(key));
+            self.nested_table_ptrs.borrow_mut().retain(owned);
+            self.stored_frame_row_plans
+                .borrow_mut()
+                .retain(|key, _| owned(key));
+        }
         *self.render_normalization.borrow_mut() = overlay;
+        // 재조판 표의 출처가 바뀌면 열려 있던 범위의 행 높이도 다시 푼다.
+        self.table_row_heights.clear();
     }
 
     pub(crate) fn set_section_tab_key(&self, key: u64) {
@@ -5160,6 +5310,132 @@ impl LayoutEngine {
         let keys =
             crate::renderer::paint_order::sibling_keys(paper_images, Self::paper_node_sort_key);
         paper_images.sort_by_key(|node| keys[&node.id].clone());
+    }
+
+    /// Body- and paper-anchored objects on the same overlay plane share the
+    /// source z-order (#7625). Preserve each object's document address, paint
+    /// parts and original body clip when moving it into the page ordering.
+    fn lift_body_layered_objects(
+        body: &mut RenderNode,
+        paper_images: &mut Vec<RenderNode>,
+        paragraphs: &[Paragraph],
+        section_index: usize,
+    ) {
+        let paper_planes: Vec<_> = paper_images
+            .iter()
+            .filter_map(|node| node.layer)
+            .filter(|layer| !layer.master_page)
+            .filter_map(|layer| layer.text_wrap)
+            .filter(|wrap| matches!(wrap, TextWrap::BehindText | TextWrap::InFrontOfText))
+            .collect();
+        if paper_planes.is_empty() {
+            return;
+        }
+        let body_clip = match &body.node_type {
+            RenderNodeType::Body { clip_rect } => *clip_rect,
+            _ => None,
+        };
+        for column in &mut body.children {
+            if !matches!(column.node_type, RenderNodeType::Column(_)) {
+                continue;
+            }
+            let mut owners = std::collections::HashMap::new();
+            let mut caption_owners = std::collections::HashMap::new();
+            for child in &column.children {
+                let Some((address, layer)) =
+                    Self::body_object_layer(child, paragraphs, section_index)
+                else {
+                    continue;
+                };
+                if layer
+                    .text_wrap
+                    .is_some_and(|wrap| paper_planes.contains(&wrap))
+                {
+                    owners.insert(child.id, layer);
+                    caption_owners.insert(address, layer);
+                }
+            }
+            if owners.is_empty() {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(column.children.len());
+            for mut child in column.children.drain(..) {
+                let layer = owners
+                    .get(&child.id)
+                    .copied()
+                    .or_else(|| match &child.node_type {
+                        RenderNodeType::Rectangle(rect) if rect.picture_border => rect
+                            .image_frame_owner
+                            .and_then(|owner| owners.get(&owner).copied()),
+                        RenderNodeType::TextLine(line) => line.caption_owner.and_then(|owner| {
+                            caption_owners
+                                .get(&(owner.sec_idx, owner.para_idx, owner.control_idx))
+                                .copied()
+                        }),
+                        _ => None,
+                    });
+                if let Some(layer) = layer {
+                    child.set_layer(layer);
+                    if let Some(clip) = body_clip {
+                        use crate::model::text_clip::{ClipCommand, TextClipPath};
+                        let right = clip.x + clip.width;
+                        let bottom = clip.y + clip.height;
+                        child
+                            .paint_clip
+                            .get_or_insert_with(Vec::new)
+                            .push(TextClipPath {
+                                commands: vec![
+                                    ClipCommand::Move(clip.x, clip.y),
+                                    ClipCommand::Line(right, clip.y),
+                                    ClipCommand::Line(right, bottom),
+                                    ClipCommand::Line(clip.x, bottom),
+                                    ClipCommand::Close,
+                                ],
+                                even_odd: false,
+                            });
+                    }
+                    paper_images.push(child);
+                } else {
+                    kept.push(child);
+                }
+            }
+            column.children = kept;
+        }
+    }
+
+    fn body_object_layer(
+        node: &RenderNode,
+        paragraphs: &[Paragraph],
+        section_index: usize,
+    ) -> Option<((usize, usize, usize), RenderLayerInfo)> {
+        let (node_section, para_index, control_index) = match &node.node_type {
+            RenderNodeType::Image(image)
+                if image.cell_context.is_none() && image.header_footer_ref.is_none() =>
+            {
+                (image.section_index, image.para_index?, image.control_index?)
+            }
+            RenderNodeType::Table(table) if table.cell_context.is_none() => {
+                (table.section_index, table.para_index?, table.control_index?)
+            }
+            _ => return None,
+        };
+        if node_section.is_some_and(|section| section != section_index) {
+            return None;
+        }
+        let control = paragraphs.get(para_index)?.controls.get(control_index)?;
+        let common = Self::control_common_attr(control)?;
+        if common.treat_as_char
+            || !matches!(
+                common.text_wrap,
+                TextWrap::BehindText | TextWrap::InFrontOfText
+            )
+        {
+            return None;
+        }
+        Some((
+            (section_index, para_index, control_index),
+            Self::render_layer_from_common(common, para_index, control_index),
+        ))
     }
 
     /// 빈 줄 감추기 문단 집합 설정
@@ -5757,6 +6033,12 @@ impl LayoutEngine {
             };
         }
 
+        Self::lift_body_layered_objects(
+            &mut body_node,
+            &mut paper_images,
+            paragraphs,
+            page_content.section_index,
+        );
         tree.root.children.push(body_node);
 
         Self::sort_paper_render_nodes(&mut paper_images);
@@ -13174,9 +13456,9 @@ impl LayoutEngine {
                     );
                     let has_block_table = para.controls.iter()
                         .any(|c| matches!(c, Control::Table(t) if (!t.common.treat_as_char
-                                && !crate::renderer::height_measurer::decoration_table_beside_inline_row(t, seg_width, para))
+                                && !crate::renderer::height_measurer::decoration_table_beside_inline_row(t, seg_width, para, styles))
                             || (t.common.treat_as_char
-                                && !crate::renderer::height_measurer::is_tac_table_inline_in_para(t, seg_width, para))));
+                                && !crate::renderer::height_measurer::is_tac_table_inline_in_styled_para(t, seg_width, para, Some(styles)))));
                     let has_block_table = has_block_table
                         && !square_band_host_text_in_paragraph_items(
                             paragraphs,
@@ -13271,7 +13553,7 @@ impl LayoutEngine {
 
                     let has_inline_tables = para.controls.iter()
                         .any(|c| matches!(c, Control::Table(t) if t.common.treat_as_char
-                            && crate::renderer::height_measurer::is_tac_table_inline_in_para(t, seg_width, para)));
+                            && crate::renderer::height_measurer::is_tac_table_inline_in_styled_para(t, seg_width, para, Some(styles))));
 
                     // [Task #565] 인라인 표 + 다른 인라인 컨트롤(수식/treat_as_char Picture/Shape)
                     // 이 같이 있는 문단은 layout_inline_table_paragraph 가 인라인 수식 등을
@@ -13640,9 +13922,13 @@ impl LayoutEngine {
                             para,
                             px_to_hwpunit(col_area.width, self.dpi),
                         );
+                    let host_text_follows_coanchored_square = para.controls.last().is_some_and(|control| {
+                        matches!(control, Control::Table(table) if crate::renderer::float_placement::stored_coanchored_square_suffix(para, table))
+                    });
                     if is_wrap_host
                         && !explicit_stored_fragment
                         && !host_text_follows_table
+                        && !host_text_follows_coanchored_square
                         && !square_band_host_text_in_paragraph_items(
                             paragraphs,
                             *para_index,
@@ -13666,8 +13952,8 @@ impl LayoutEngine {
                         );
                         let is_tac_block = |c: &Control| {
                             matches!(c, Control::Table(t) if t.common.treat_as_char
-                                && !crate::renderer::height_measurer::is_tac_table_inline_in_para(
-                                    t, seg_width, para))
+                                && !crate::renderer::height_measurer::is_tac_table_inline_in_styled_para(
+                                    t, seg_width, para, Some(styles)))
                         };
                         let has_tac_block = para.controls.iter().any(is_tac_block);
                         // [#9517] 이 조각의 줄이 모두 이 문단의 첫 블록 표 줄보다 앞이면 표 앞
@@ -13965,6 +14251,7 @@ impl LayoutEngine {
                 );
                 self.table_push_floor.set(None);
                 self.para_float_host_is_whitespace.set(false);
+                self.para_float_host_spacing_before_hu.set(0);
                 // 뒤 저장 줄의 그림·도형은 자기 줄만 전진한다. 표 줄에서 뺀 문단 뒤
                 // 간격은 문단의 마지막 항목 뒤에 한 번 더한다.
                 if let Some(spacing) =
@@ -14849,6 +15136,10 @@ impl LayoutEngine {
                                     paragraphs.get(para_index + 1),
                                     t,
                                     mt.map(|measured| measured.total_height),
+                                    styles
+                                        .para_styles
+                                        .get(para.para_shape_id as usize)
+                                        .map_or(0.0, |style| style.spacing_before),
                                     col_area,
                                     self.dpi,
                                 )
@@ -14871,7 +15162,9 @@ impl LayoutEngine {
                             .map_or(0.0, |style| style.spacing_before);
                         crate::renderer::float_placement::ParagraphFloatPlacement::from_empty_stored_ladder_host(
                             para, paragraphs.get(para_index + 1)?, t,
-                            para_y_for_table - col_area.y - spacing_before,
+                            // 단 맨 위 문단의 y 는 앞 간격을 더하기 전 문단 윗변이다. 간격을
+                            // 빼면 원점이 단 밖으로 나간다.
+                            (para_y_for_table - col_area.y - spacing_before).max(0.0),
                             spacing_before,
                             mt.map_or(declared_height, |measured| measured.total_height),
                             // 조판이 정한 배치가 없을 때의 출력 폴백이다. 앞 간격 흡수 판정(#8149)은
@@ -16793,6 +17086,14 @@ impl LayoutEngine {
                 .unwrap_or(false);
             self.para_float_host_has_text
                 .set(is_current_visible_para_float);
+            self.para_float_host_spacing_before_hu.set(
+                styles
+                    .para_styles
+                    .get(para.para_shape_id as usize)
+                    .map_or(0, |style| {
+                        super::px_to_hwpunit(style.spacing_before.max(0.0), self.dpi)
+                    }),
+            );
             // [#8735] 공백만 있는 host 의 문단 기준 자리차지 표. 빈 host(글자 없음)도 글 host
             // (공백 아닌 글자)도 아니어서 아래 「표 위 간격」의 마지막 갈래가 문단 앞 간격을
             // 흐름에 더했고, 그 흐름이 표의 push-down 바닥(`y_start`)이 되어 표가 앞 간격만큼
@@ -17150,7 +17451,30 @@ impl LayoutEngine {
                         // 3.8px 위로 앉아 직전 표 괘선과 4.2px 겹친다 (156505870
                         // 연달은 자리차지 표 4개 중 2~4번째, 한글 이중 괘선 간격
                         // 0.4px vs rhwp 4.3px).
+                        // 글줄이 뒤따르는 여러 줄 문단은 표 컨트롤이 속한 첫 저장 줄로 같은
+                        // 밴드를 확인한다(04347 신청서 문단 3: 6439 = 283 + 5873 + 283).
+                        let owns_first_line_band = control_line_seg_index(para, control_index)
+                            == Some(0)
+                            && self
+                                .inline_table_stored_owned_top(
+                                    para,
+                                    t,
+                                    control_index,
+                                    measured_tables
+                                        .iter()
+                                        .find(|m| {
+                                            m.para_index == para_index
+                                                && m.control_index == control_index
+                                        })
+                                        .map_or_else(
+                                            || hwpunit_to_px(t.common.height as i32, self.dpi),
+                                            |m| m.total_height,
+                                        ),
+                                    (y_offset, y_offset),
+                                )
+                                .is_some();
                         if Self::tac_stored_band_is_captioned_outer_box(para, t)
+                            || owns_first_line_band
                             || crate::renderer::para_has_no_stored_line_segs(para)
                         {
                             y_offset += hwpunit_to_px(t.outer_margin_top as i32, self.dpi);
@@ -17234,7 +17558,14 @@ impl LayoutEngine {
             // 재배정되면 이 쪽 items 에는 없다 — 저장-형상용 fallback 이 그걸 "미배치"로
             // 오인해 이 쪽에 한 번 더 그리면 문구·로고가 두 쪽에 중복된다(셀 끝
             // Enter 재현). 편집 세션은 PP 아이템 배정이 진실이므로 끈다.
-            if !is_tac && !host_text_has_own_item && !self.profile.get().session_edited() {
+            let host_text_follows_coanchored_square = para.controls.last().is_some_and(|control| {
+                matches!(control, Control::Table(table) if crate::renderer::float_placement::stored_coanchored_square_suffix(para, table))
+            });
+            if !is_tac
+                && !host_text_has_own_item
+                && !host_text_follows_coanchored_square
+                && !self.profile.get().session_edited()
+            {
                 let host_is_not_square =
                     if let Some(Control::Table(ht)) = para.controls.get(control_index) {
                         !matches!(ht.common.text_wrap, crate::model::shape::TextWrap::Square)
@@ -18381,8 +18712,11 @@ impl LayoutEngine {
                     }
                     if let Control::Table(inline_t) = ctrl {
                         if inline_t.common.treat_as_char
-                            && crate::renderer::height_measurer::is_tac_table_inline_in_para(
-                                inline_t, seg_width, para,
+                            && crate::renderer::height_measurer::is_tac_table_inline_in_styled_para(
+                                inline_t,
+                                seg_width,
+                                para,
+                                Some(styles),
                             )
                         {
                             let mt = measured_tables
@@ -18470,7 +18804,25 @@ impl LayoutEngine {
             .and_then(|placement| placement.stored_successor_line_origin)
             .filter(|_| !host_text_drawn_after)
         {
-            y_offset = col_area.y + origin;
+            // 뒤 문단이 문단 기준 표의 host 이면 흐름은 그 줄이 아니라 문단 윗변을 가리킨다
+            // (조판 `prepare_block_table_entry` 와 같은 값).
+            let successor_lift = (!self.profile.get().session_edited())
+                .then(|| {
+                    let host = paragraphs.get(para_index)?;
+                    let Control::Table(table) = host.controls.get(control_index)? else {
+                        return None;
+                    };
+                    crate::renderer::stored_float_anchor::closed_stack_successor_lift_px(
+                        host,
+                        paragraphs.get(para_index + 1)?,
+                        table,
+                        styles,
+                        self.dpi,
+                    )
+                })
+                .flatten()
+                .unwrap_or(0.0);
+            y_offset = col_area.y + origin - successor_lift;
         }
         (y_offset, false)
     }
@@ -18751,13 +19103,15 @@ impl LayoutEngine {
                         )
                     }) {
                         stored_top
-                    } else if !t.common.treat_as_char
+                    } else if crate::renderer::float_placement::stored_coanchored_square_suffix(
+                        para, t,
+                    ) || (!t.common.treat_as_char
                         && matches!(
                             t.common.text_wrap,
                             crate::model::shape::TextWrap::TopAndBottom
                         )
                         && matches!(t.common.vert_rel_to, crate::model::shape::VertRelTo::Para)
-                        && (t.common.vertical_offset as i32) > 0
+                        && (t.common.vertical_offset as i32) > 0)
                     {
                         para_start_y.get(&para_index).copied().unwrap_or(y_offset)
                     } else {

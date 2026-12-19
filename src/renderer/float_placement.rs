@@ -18,6 +18,7 @@ mod stored_nested_host;
 mod stored_opening_row_frame;
 mod stored_row_grid;
 mod stored_rowspan_frame;
+pub(crate) use stored_rowspan_frame::mark_stored_row_owners;
 mod stored_table_source;
 pub(crate) use column_ole::column_ole_placement;
 pub(crate) use stored_float_rows::{owns_embedded_float_bands, stored_float_row_span_hu};
@@ -1818,7 +1819,9 @@ pub(crate) fn text_host_topbottom_picture_overlap_px(para: &Paragraph, dpi: f64)
 
 /// An empty reflowed anchor keeps the complete block's physical advance even
 /// though its text line is short. Parallel pictures share a band, not a sum.
-/// Absolute/upward anchors and visible host text retain their separate paths.
+/// An upward offset of a picture kept inside the page area (`flowWithText`)
+/// counts as zero, like a body paragraph's band (#8852, #10466). Absolute
+/// anchors and visible host text retain their separate paths.
 pub(crate) fn reflow_picture_host_advance(para: &Paragraph, dpi: f64) -> Option<f64> {
     if !para.text.trim().is_empty() || para.line_segs.len() != 1 || para.controls.is_empty() {
         return None;
@@ -1828,10 +1831,9 @@ pub(crate) fn reflow_picture_host_advance(para: &Paragraph, dpi: f64) -> Option<
         let Control::Picture(picture) = control else {
             return None;
         };
-        let offset = signed_hwpunit(picture.common.vertical_offset);
-        if offset < 0 {
-            return None;
-        }
+        // `topbottom_picture_band_height` below admits only paragraph-relative,
+        // top-aligned `flowWithText` pictures, whose upward offset is clamped.
+        let offset = topbottom_flow_vertical_offset_hu(&picture.common);
         advance =
             advance.max(hwpunit_to_px(offset, dpi) + topbottom_picture_band_height(picture, dpi)?);
     }
@@ -2775,6 +2777,57 @@ pub(crate) fn unrestricted_cell_float(common: &CommonObjAttr) -> bool {
         && common.vert_rel_to == VertRelTo::Para
 }
 
+/// 앞 자리차지 표와 같은 문단 원점에 놓인 전폭 어울림 표의 뒤 글줄.
+/// 제어 두 개가 가시 본문보다 먼저 저장되고 첫 표의 외곽을 지난 오프셋에서
+/// 뒤 표가 시작한다. 원본 한컴 인쇄에서는 두 표를 먼저 배치한 뒤 마지막
+/// 조각 아래에 호스트 글줄을 한 번 내보낸다.
+pub(crate) fn stored_coanchored_square_suffix(para: &Paragraph, table: &Table) -> bool {
+    let [Control::Table(first), Control::Table(last)] = para.controls.as_slice() else {
+        return false;
+    };
+    if !std::ptr::eq(last.as_ref(), table)
+        || !is_para_topbottom_float(&first.common)
+        || !first.common.flow_with_text
+        || first.common.vert_rel_to != VertRelTo::Para
+        || signed_hwpunit(first.common.vertical_offset) != 0
+        || table.common.treat_as_char
+        || table.common.text_wrap != TextWrap::Square
+        || !table.common.flow_with_text
+        || !table.common.allow_overlap
+        || table.common.vert_rel_to != VertRelTo::Para
+        || table.common.vert_align != VertAlign::Top
+        || table.common.horz_rel_to != HorzRelTo::Page
+        || table.common.horz_align != HorzAlign::Left
+        || table.layout_page_break() != TablePageBreak::RowBreak
+        || table.caption.is_some()
+        || para.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || !para_has_non_whitespace_text(para)
+        || para.line_segs.is_empty()
+        || para.line_segs.iter().any(|line| {
+            line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                || line.segment_width <= 0
+        })
+    {
+        return false;
+    }
+    let Some(&first_text) = para.char_offsets.first() else {
+        return false;
+    };
+    let positions = para.control_utf16_positions();
+    let width = i64::from(para.line_segs[0].segment_width);
+    let first_outer_height = i64::from(first.common.height)
+        + i64::from(first.outer_margin_top)
+        + i64::from(first.outer_margin_bottom);
+    // 확장 제어 둘은 모두 첫 가시 문자보다 앞선 원본 UTF-16 슬롯을 소유한다.
+    matches!(positions.as_slice(), [a, b] if a < b && b.checked_add(8).is_some_and(|end| end <= first_text))
+        && i64::from(first.common.width) >= width
+        && i64::from(table.common.width)
+            + i64::from(signed_hwpunit(table.common.horizontal_offset).max(0))
+            >= width
+        && i64::from(signed_hwpunit(table.common.vertical_offset)) >= first_outer_height
+}
+
 /// The renderer defers visible TopAndBottom host text unless the saved lines
 /// independently place that text above the object. A Square host remains an
 /// opening text fragment. Reuse this ownership when converting a line origin
@@ -2784,11 +2837,12 @@ pub(crate) fn partial_table_defers_visible_host(
     table: &Table,
     control_index: usize,
 ) -> bool {
-    !table.common.treat_as_char
-        && is_para_topbottom_float(&table.common)
-        && table.layout_page_break() == TablePageBreak::RowBreak
-        && para_has_non_whitespace_text(para)
-        && !super::layout::stored_host_lines_precede_float(para, table, control_index)
+    stored_coanchored_square_suffix(para, table)
+        || (!table.common.treat_as_char
+            && is_para_topbottom_float(&table.common)
+            && table.layout_page_break() == TablePageBreak::RowBreak
+            && para_has_non_whitespace_text(para)
+            && !super::layout::stored_host_lines_precede_float(para, table, control_index))
 }
 
 pub(crate) fn partial_table_opening_host_owns_lead(
@@ -4606,7 +4660,6 @@ pub(crate) fn stored_empty_control_table_frame(
     host_spacing_before: f64,
     frame_vpos: i32,
     dpi: f64,
-    hwpx_object_frame: bool,
 ) -> Option<ParagraphFloatPlacement> {
     use crate::model::paragraph::{ColumnBreakType, LineSeg};
     let [anchor] = host.line_segs.as_slice() else {
@@ -4726,6 +4779,7 @@ pub(crate) fn stored_empty_control_table_frame(
                 table,
                 anchor_vpos,
                 next_vpos,
+                0,
             )
         {
             return None;
@@ -4774,7 +4828,7 @@ pub(crate) fn stored_empty_control_table_frame(
             host,
             Some(successor),
             table,
-            hwpx_object_frame,
+            leading_band,
         )
         .0
     } else {
@@ -10994,6 +11048,26 @@ pub(crate) fn resolve_picture_exclusion(
     paragraph_top: i32,
     paper: PaperOrigin,
 ) -> Option<FrameExclusion> {
+    // A paragraph-relative, top-aligned block picture reserves the whole
+    // column. Its outer margins belong to the reserved height, not to text.
+    let common = &picture.common;
+    if is_para_topbottom_float(common)
+        && common.flow_with_text
+        && common.vert_align == VertAlign::Top
+        && picture.caption.is_none()
+    {
+        let (_, height) = picture_flow_frame_size_hu(picture);
+        let top = paragraph_top.saturating_add(topbottom_flow_vertical_offset_hu(common));
+        let bottom = top
+            .saturating_add(height)
+            .saturating_add(i32::from(common.margin.top))
+            .saturating_add(i32::from(common.margin.bottom));
+        return (top < bottom && !column_horizontal.is_empty()).then_some(FrameExclusion {
+            horizontal: column_horizontal,
+            vertical: top..bottom,
+            policy: FrameExclusionPolicy::BothSides,
+        });
+    }
     resolve_float_exclusion(
         &picture.common,
         picture_flow_frame_size_hu(picture),
@@ -11072,11 +11146,7 @@ fn resolve_float_exclusion(
     {
         return None;
     }
-    let policy = match common.text_flow {
-        TextFlow::BothSides => FrameExclusionPolicy::BothSides,
-        TextFlow::LargestOnly => FrameExclusionPolicy::LargestSide,
-        TextFlow::LeftOnly | TextFlow::RightOnly => return None,
-    };
+    let policy = frame_exclusion_policy(common.text_flow);
 
     if column_horizontal.is_empty() || paragraph_horizontal.is_empty() || width <= 0 || height <= 0
     {
@@ -13636,7 +13706,7 @@ mod tests {
     }
 
     #[test]
-    fn picture_exclusion_maps_only_recovered_side_wrap_flows() {
+    fn picture_exclusion_maps_all_four_side_wrap_flows() {
         let both_sides = resolve_picture_exclusion(
             &supported_picture(TextFlow::BothSides),
             0..1_000,
@@ -13657,22 +13727,26 @@ mod tests {
         .expect("LargestOnly has a recovered frame policy");
         assert_eq!(largest_only.policy, FrameExclusionPolicy::LargestSide);
 
-        assert!(resolve_picture_exclusion(
+        // #7484 independently printed LeftOnly/RightOnly picture rows.
+        // Preserve their physical lane ownership after ordinary and local edits.
+        let left_only = resolve_picture_exclusion(
             &supported_picture(TextFlow::LeftOnly),
             0..1_000,
             0..1_000,
             50,
             PaperOrigin::default(),
         )
-        .is_none());
-        assert!(resolve_picture_exclusion(
+        .expect("LeftOnly has a physical left-side lane");
+        assert_eq!(left_only.policy, FrameExclusionPolicy::LeftSide);
+        let right_only = resolve_picture_exclusion(
             &supported_picture(TextFlow::RightOnly),
             0..1_000,
             0..1_000,
             50,
             PaperOrigin::default(),
         )
-        .is_none());
+        .expect("RightOnly has a physical right-side lane");
+        assert_eq!(right_only.policy, FrameExclusionPolicy::RightSide);
     }
 
     #[test]

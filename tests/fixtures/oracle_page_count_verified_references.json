@@ -22,6 +22,15 @@
       }
     },
     {
+      "sample": "samples/docs1169/spectrum.hwp",
+      "source_sha256": "30274d35d8ab0c2008f4da0d2801a6ee9c2599c107bc63e99b9a6609892348b0",
+      "pdf": "pdf/docs1169/spectrum-2024.pdf",
+      "pdf_sha256": "f16e3873dfc805c7c51426218863e57cd8b9af936e77d521690b8ce758bdc429",
+      "pages": 5,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/spectrum/native/silhouette.tsv"
+    },
+    {
       "sample": "samples/hwpspec.hwp",
       "source_sha256": "64df877f3c4accda0111ecf39d837da889741bb821b220cf61b6c126dc88364d",
       "pdf": "pdf/issue7772/hwpspec-hancom-one-up-2024.pdf",
@@ -37,6 +46,62 @@
         "wasm": {
           "tsv": "mydocs/pr/assets/issue7772/hwpspec-wasm.tsv",
           "sha256": "0b1c1cb3fe554efa3d7b4e2023458095ffac078c9539cf043c9f6397312798d9"
+        }
+      }
+    },
+    {
+      "sample": "samples/issue10486/cheongju-taxi-p29-30.hwp",
+      "source_sha256": "befcafdd76f3fd3760718ad7e9083821cdd4bc21befd8c1578f40ad07a332d8d",
+      "pdf": "pdf/issue10486/cheongju-taxi-p29-30-hancom2020.pdf",
+      "pdf_sha256": "3e275a2ed137ba05f10f232e1157afeaaea5b8f9f2663249a91c4d653d360971",
+      "pages": 3,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/taxi/native/silhouette.tsv"
+    },
+    {
+      "sample": "samples/issue10486/cheongju-taxi-report-173p.hwp",
+      "source_sha256": "6d049fbb7e55f418174dbbea28097c801048b66882f5bd4479acb033297e2f2c",
+      "pdf": "pdf/issue10486/cheongju-taxi-report-173p-2020.pdf",
+      "pdf_sha256": "ba8b22876eebc11b3f0c1b6462de007f64f5efb94c6096931546b8a54224dc87",
+      "pages": 173,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/taxi-full/native/silhouette.tsv"
+    },
+    {
+      "sample": "samples/issue10506/teacher-eval-survey-p12-13.hwp",
+      "source_sha256": "383ffefd9e3dcead24f16225552852af06e5ce81b37201f01e6b63d353d16d91",
+      "pdf": "pdf/issue10506/teacher-eval-survey-p12-13-hancom2020.pdf",
+      "pdf_sha256": "9a2b58f7c78ecda309e80605b99c81051d32315686f3571830f890fdbe2f17f3",
+      "pages": 4,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/teacher-eval-survey-p12-13/native/silhouette.tsv",
+      "logical_page_comparison": {
+        "native": {
+          "tsv": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/teacher-eval-survey-p12-13/native/silhouette.tsv",
+          "sha256": "7f348f48ab87bd4961f97d5a29e161ef29bff4defc1cc9d6d01de81084900179"
+        },
+        "wasm": {
+          "tsv": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/teacher-eval-survey-p12-13/wasm/silhouette.tsv",
+          "sha256": "7c16c4400c40860dc2562a8a25bd79877cf65174f8601bdc9ca7376061768d6c"
+        }
+      }
+    },
+    {
+      "sample": "samples/issue10506/teacher-eval-survey-table-p19.hwp",
+      "source_sha256": "da89968c87e0841e14fa87f23e2691d0da53384244f3e35f1d1fd065dffb150d",
+      "pdf": "pdf/issue10506/teacher-eval-survey-table-p19-hancom2020.pdf",
+      "pdf_sha256": "b1c99f300bc4ba1e5776d655e2bbb0b224a03dba1a1d480f1310ce4c4d3bb1e1",
+      "pages": 3,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/teacher-eval-survey-table-p19/native/silhouette.tsv",
+      "logical_page_comparison": {
+        "native": {
+          "tsv": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/teacher-eval-survey-table-p19/native/silhouette.tsv",
+          "sha256": "b43797af30aff43dd5d42de51f6cab7f713c0b8c8222353b5a356ceff14ec84d"
+        },
+        "wasm": {
+          "tsv": "mydocs/pr/assets/integration-20261218-10501-10510-10512/claims/teacher-eval-survey-table-p19/wasm/silhouette.tsv",
+          "sha256": "6b6c986c99f0b5163e21cf4988202ce1e72bdbf999a3478abe4867b54486aa92"
         }
       }
     },
@@ -1022,6 +1087,51 @@
       "pages": 1,
       "provenance": "desktop_hancom_print",
       "evidence": "mydocs/pr/assets/hyunmyungjanelee-20261125/maintainer/inputs.tsv"
+    },
+    {
+      "sample": "samples/issue6805/repro_floating_pic.hwpx",
+      "source_sha256": "1bcddc21514a1236d5f64994549d278cafd97d21954485a415e2c12b9d638d6a",
+      "pdf": "pdf/issue6805/repro_floating_pic-2020.pdf",
+      "pdf_sha256": "3d32b6b55ee7ca348989e6d4e3a818e3690bfa8bd8afe04e435fddee4c603a9f",
+      "pages": 6,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/issue6805/README.md"
+    },
+    {
+      "sample": "samples/issue6565/four-inline-tables.hwpx",
+      "source_sha256": "863c81c21ffb322ed7bb2ee02785c23fea5c5b8d08d08046d1c463d3d767421e",
+      "pdf": "pdf/issue6565/four-inline-tables-2020.pdf",
+      "pdf_sha256": "995d706376b036bf852c25ea90747e91616080b704ad56ba1f1446eddf7a3d98",
+      "pages": 1,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/issue6565/native/silhouette.tsv"
+    },
+    {
+      "sample": "samples/issue6870/repro_floating_table.hwpx",
+      "source_sha256": "c0e3e00fc0cb820784ad1daa3a77b1926c5f68e09f16bef5996097af87259241",
+      "pdf": "pdf/issue6870/repro_floating_table-2020.pdf",
+      "pdf_sha256": "2a7797e7ed0f2ecce88193bee7f99540d3356690595fb9cf965f73b52481c2f8",
+      "pages": 3,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/issue6870/native/silhouette.tsv"
+    },
+    {
+      "sample": "samples/issue6907/grouped-later-master.hwpx",
+      "source_sha256": "7ea4cfe209b152bd054936ee581d6916fc78ad14d92eac10693a01c7b2a484a1",
+      "pdf": "pdf/issue6907/grouped-later-master-2024.pdf",
+      "pdf_sha256": "87bf27f5e4b00cf9d8b4e6fbfb0ce9c9b84637d1a3fe452f79b15f9540fdf2c1",
+      "pages": 2,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/issue6907/candidate/native/grouped-later-master/silhouette.tsv"
+    },
+    {
+      "sample": "samples/issue6907/grouped-without-refs.hwpx",
+      "source_sha256": "d118faa9a1512e268d5346f7ba77e0712031e92146493bea426294ab3ed010d2",
+      "pdf": "pdf/issue6907/grouped-without-refs-2024.pdf",
+      "pdf_sha256": "d30e9b81852bca58fdbadc7c153dccbd19bc03525b1b119b4e9834535d56b32a",
+      "pages": 2,
+      "provenance": "desktop_hancom_print",
+      "evidence": "mydocs/pr/assets/issue6907/candidate/native/grouped-without-refs/silhouette.tsv"
     }
   ]
 }
