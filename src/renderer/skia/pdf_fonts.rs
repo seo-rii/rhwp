@@ -45,16 +45,27 @@ pub(super) fn for_output(
 
 /// An embeddable face for searchable text under a separately drawn vector symbol.
 pub(super) fn semantic_symbol_font(
+    cache: &PdfFontCache,
     font_mgr: &FontMgr,
     bundled: &super::font_catalog::TypefaceCatalog,
+    supplied: &super::font_catalog::TypefaceCatalog,
+    run_faces: &[super::font_lookup::TypefaceCandidate],
     size: f32,
     symbol: char,
 ) -> Option<Font> {
     let style = FontStyle::normal();
     let character = symbol as i32;
-    let mut candidates = ["Noto Sans KR", "Noto Sans Symbols 2"]
+    // Some supplied families have coverage in only one weight. An installed
+    // host may have user fonts but no bundled directory or system fallback.
+    let mut candidates = [bundled, supplied]
         .into_iter()
-        .filter_map(|family| super::font_lookup::match_supplied_family(bundled, family, style));
+        .flat_map(|catalog| {
+            catalog.candidates(
+                "Noto Sans KR,Noto Sans Symbols 2,Noto Sans KR ExtraLight",
+                style,
+            )
+        })
+        .chain(run_faces.iter().map(|candidate| candidate.typeface.clone()));
     let suitable = |face: &Typeface| {
         let mut os2 = [0u8; 10];
         face.unichar_to_glyph(character) != 0
@@ -66,7 +77,7 @@ pub(super) fn semantic_symbol_font(
             .match_family_style_character("sans-serif", style, &[], character)
             .filter(suitable)
     })?;
-    Some(Font::new(face, size))
+    Some(Font::new(for_output(Some(cache), font_mgr, face), size))
 }
 
 fn prepare(font_mgr: &FontMgr, original: &Typeface) -> Option<(Typeface, usize)> {
