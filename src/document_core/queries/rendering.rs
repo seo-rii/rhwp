@@ -6785,6 +6785,9 @@ impl DocumentCore {
                 carry_last_page_number,
             ) {
                 insert_hwp3_title_filler_page(&mut result, idx);
+                // Boundaries refer to the original page array. A prepended
+                // blank shifts every suffix by one, including on HWP5 inputs.
+                next_reflow_cache = Default::default();
             }
 
             self.measured_tables[idx] = crate::storage::try_clone(&measured.tables, storage)?;
