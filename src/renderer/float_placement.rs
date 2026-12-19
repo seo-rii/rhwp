@@ -1920,21 +1920,6 @@ pub(crate) fn deferred_picture_band_height(para: &Paragraph, dpi: f64) -> Option
     Some(band)
 }
 
-/// The saved object line and the successor independently close an inline
-/// table's complete flow slot, including trailing line and paragraph spacing.
-/// The returned advance starts at the line origin (after paragraph-before).
-pub(crate) fn stored_inline_table_successor_advance(
-    host: &Paragraph,
-    next: &Paragraph,
-    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
-    dpi: f64,
-) -> Option<f64> {
-    if !matches!(host.controls.as_slice(), [Control::Table(_)]) {
-        return None;
-    }
-    stored_tac_line_successor_advance(host, 0, next, styles, dpi)
-}
-
 /// A sole inline table may share its source slot with metadata and wrapping
 /// floats. Those floats reserve their clearance separately; another inline or
 /// paragraph TopAndBottom object has an independent flow owner and is excluded.
@@ -1944,6 +1929,19 @@ pub(crate) fn stored_tac_line_successor_advance(
     next: &Paragraph,
     styles: &crate::renderer::style_resolver::ResolvedStyleSet,
     dpi: f64,
+) -> Option<f64> {
+    tac_line_successor_advance(host, control_index, next, styles, dpi, false)
+}
+
+/// The advance starts at the line origin, after paragraph-before. A rebuilt
+/// cell opener needs a separate proof of that origin from the saved successor.
+pub(crate) fn tac_line_successor_advance(
+    host: &Paragraph,
+    control_index: usize,
+    next: &Paragraph,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    dpi: f64,
+    allow_rebuilt_cell_opener: bool,
 ) -> Option<f64> {
     use crate::model::paragraph::LineSeg;
     let Control::Table(table) = host.controls.get(control_index)? else {
@@ -1981,7 +1979,6 @@ pub(crate) fn stored_tac_line_successor_advance(
         || next.stored_text_partition_is_dirty()
         || host.cell_format_vpos_dirty
         || next.cell_format_vpos_dirty
-        || line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
         || successor.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
         || line.line_height <= 0
     {
@@ -1998,23 +1995,33 @@ pub(crate) fn stored_tac_line_successor_advance(
     {
         return None;
     }
-    let after = styles
-        .para_styles
-        .get(host.para_shape_id as usize)?
-        .spacing_after;
+    let host_style = styles.para_styles.get(host.para_shape_id as usize)?;
+    let after = host_style.spacing_after;
     let before = styles
         .para_styles
         .get(next.para_shape_id as usize)?
         .spacing_before;
     let advance = line.line_height.checked_add(line.line_spacing)?;
-    let delta = crate::renderer::composer::stored_tac_successor_delta_hu(
-        host,
-        line,
-        successor,
-        super::px_to_hwpunit(after + before, dpi),
-    )?;
-    (delta == advance.checked_add(super::px_to_hwpunit(after + before, dpi))?)
-        .then(|| hwpunit_to_px(advance, dpi) + after)
+    let gap = super::px_to_hwpunit(after + before, dpi);
+    let delta = if line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0 {
+        // 첫 합성 줄은 셀의 0에서 시작한다. 뒤 저장 줄이 앞 간격, 개체 상자,
+        // 음수 줄간격과 문단 간격의 합에 정확히 닿을 때만 겹침을 인정한다.
+        if !allow_rebuilt_cell_opener
+            || line.vertical_pos != 0
+            || line.line_spacing >= 0
+            || advance <= 0
+            || successor.vertical_pos <= 0
+            || successor.line_height <= 0
+        {
+            return None;
+        }
+        successor
+            .vertical_pos
+            .checked_sub(super::px_to_hwpunit(host_style.spacing_before, dpi))?
+    } else {
+        crate::renderer::composer::stored_tac_successor_delta_hu(host, line, successor, gap)?
+    };
+    (delta == advance.checked_add(gap)?).then(|| hwpunit_to_px(advance, dpi) + after)
 }
 
 /// 칸 문단의 '겹침 허용 안 함' 어울림 그림을 쌓은 결과.
