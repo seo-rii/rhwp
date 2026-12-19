@@ -283,6 +283,14 @@ fn zero_width(metric: &FontMetric, ch: char) -> Option<u16> {
     s.zero_widths.binary_search(&(ch as u32)).ok().map(|_| 0)
 }
 pub(super) fn entry(metric: &FontMetric, ch: char) -> Option<(bool, u16)> {
+    // 지역교육 안내 자료 9쪽과 별도 인쇄한 거점학교 표의 SegoeUIEmoji
+    // 서브셋은 U+26BD를 CID 9로 공급하며 hmtx가 2812/2048em이다.
+    // 기본 평면의 이 글자만 확인했다. 보충 평면 표의 색인을 확장하지 않는다.
+    if (ch, metric.name, metric.em_size, metric.bold, metric.italic)
+        == ('⚽', "Segoe UI Emoji", 2048, false, false)
+    {
+        return Some((true, 2812));
+    }
     if let Some(zero) = zero_width(metric, ch) {
         return Some((true, zero));
     }

@@ -2140,6 +2140,53 @@ pub(crate) fn char_width_decision<'a>(
     )
 }
 
+/// 한컴 2020 Print가 Segoe UI Emoji로 대체한 일반 TTF의 단일 그림문자.
+/// 원 프로그램 결측을 전체 보충 평면으로 일반화하지 않는다. 실제 공급이
+/// 있거나 결합열이면 소유자를 유지하고, 폭은 기존 대체 체인의 검증된 표로 잰다.
+pub(crate) fn printed_pictograph_fallback(style: &TextStyle, chars: &[char], i: usize) -> bool {
+    let ch = chars[i];
+    if (ch < '\u{1f000}' && ch != '⚽')
+        || !style.source_font_is_ttf
+        || style.source_font_is_hft
+        || style.bold
+        || style.italic
+        || style.natural_program_metrics
+    {
+        return false;
+    }
+    let source = css_primary_face(
+        style
+            .metric_font_family
+            .as_deref()
+            .unwrap_or(&style.font_family),
+    );
+    let observed = match source {
+        "+mn-ea" | "NotoSansKR-Regular" => {
+            // 테마의 한컴바탕 선언은 Noto Sans KR 표시 치환 후에도 남아 있다.
+            matches!(
+                ch,
+                '⚽' | '🏠' | '🌍' | '📋' | '💙' | '📚' | '👩' | '🌆' | '🌱' | '💻'
+            ) && style
+                .font_family
+                .split(',')
+                .skip(1)
+                .any(|name| css_primary_face(name) == "한컴바탕")
+        }
+        "맑은 고딕" | "Malgun Gothic" => matches!(ch, '🏫' | '🧑' | '🚌'),
+        _ => false,
+    };
+    observed
+        && (i == 0 || chars[i - 1] != '\u{200d}')
+        && !matches!(
+            chars.get(i + 1).copied(),
+            Some('\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
+        )
+        && !style
+            .native_otf_metrics
+            .as_ref()
+            .is_some_and(|font| font.has_glyph(ch))
+}
+
 /// Resolve a missing Common Indic Number Form after all ordinary and prepared
 /// advances. A supplied real glyph wins even in a font whose original type
 /// was unspecified. The Hancom fallback applies only to a verified HCR miss.
@@ -2996,7 +3043,8 @@ fn measure_scalar_advance<'a>(
         // 해소한 경우만 그 cmap을 소비하며, 다른 weight/style 프로그램의 부재는 추정하지 않는다.
         // 합성 좁은 기호 overlay의 폭 hit는 실제 glyph 공급의 증거가 아니다.
         // cmap 결측이 확인되면 paint와 같은 선언 공급자의 자연 전진을 우선한다.
-        let verified_fallback_can_advance = verified_primary_missing
+        let verified_fallback_can_advance = (verified_primary_missing
+            || (embedded.width_px.is_none() && c == chars[i] && printed_pictograph_fallback(style, chars, i)))
             && !c.is_whitespace()
             && !style.hft_hangul_face
             && !style.hft_fullwidth_dot

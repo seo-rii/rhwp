@@ -578,7 +578,25 @@ impl SkiaTextReplay<'_> {
                                 // 공백·원문 전진은 유지하고 blob은 방향 구간의 실제 표시 원점에 그린다.
                                 let (end_start, end_text) = &clusters[span.end - 1];
                                 let end = end_start + end_text.chars().count();
-                                let char_x = bbox.x as f32 + span_x(*char_idx, end) as f32 + dx;
+                                // 보충 평면 그림문자는 한 글자여도 Shaper를 거친다.
+                                // 결합과 기준선은 그대로 두고 일반 낱글자와 같은 중심만 쓴다.
+                                let fit_dx = span
+                                    .single_glyph_advance
+                                    .and_then(|width| {
+                                        let advance = fit_positions.get(end)?
+                                            - fit_positions.get(*char_idx)?;
+                                        crate::renderer::glyph_fit::printed_pictograph_offset(
+                                            style,
+                                            cluster,
+                                            advance,
+                                            f64::from(width * ratio),
+                                        )
+                                    })
+                                    .unwrap_or(0.0);
+                                let char_x = bbox.x as f32
+                                    + span_x(*char_idx, end) as f32
+                                    + dx
+                                    + fit_dx as f32;
                                 canvas.save();
                                 canvas.translate((char_x, y as f32 + dy + span.baseline_offset));
                                 if has_ratio {

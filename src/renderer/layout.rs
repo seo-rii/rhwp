@@ -4615,10 +4615,10 @@ pub(crate) use text_measurement::{
     is_hancom2024_hcr_supplied_glyph, is_ideographic_variation_pair,
     is_ideographic_variation_selector, is_orphan_ideographic_variation_selector,
     kopub_declared_space_em, kopub_space_advance_em, line_break_text_width,
-    resolved_letter_spacing, resolved_to_text_style, split_into_clusters,
-    trace_char_width_decisions, try_resolved_to_text_style, verified_source_projection_face,
-    verified_source_projection_text, verified_source_projection_text_with_fallback,
-    CharWidthDecision,
+    printed_pictograph_fallback, resolved_letter_spacing, resolved_to_text_style,
+    split_into_clusters, trace_char_width_decisions, try_resolved_to_text_style,
+    verified_source_projection_face, verified_source_projection_text,
+    verified_source_projection_text_with_fallback, CharWidthDecision,
 };
 // [#6060] forces_halfwidth_cjk_quote 는 통합 테스트
 // (tests/cases/issue_6060_cjk_quote_paint_measure_parity.rs) 에서 측정-페인트 정합을
