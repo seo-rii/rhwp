@@ -49,8 +49,9 @@ fn saved_cell_floor(table: &Table, cell: &Cell) -> Option<i32> {
 /// 저장 줄 끝과 여백이 선언보다 큰 행 높이를 결정하고 표 전체 높이까지
 /// 일치할 때만 그 줄 구성을 렌더 사본에 표시한다. 독립 행의 재조판은 유지한다.
 pub(crate) fn mark_stored_row_owners<S: crate::storage::Storage>(
-    table: &mut Table,
+    table: &Table,
     storage: &S,
+    mut mark: impl FnMut(usize, usize) -> Result<(), S::Error>,
 ) -> Result<bool, S::Error> {
     if !table.common.treat_as_char
         || !table.cells.iter().any(|cell| cell.row_span > 1)
@@ -75,9 +76,9 @@ pub(crate) fn mark_stored_row_owners<S: crate::storage::Storage>(
         {
             continue;
         }
-        for paragraph in &mut table.cells[index].paragraphs {
+        for (pi, paragraph) in cell.paragraphs.iter().enumerate() {
             if paragraph.line_segs.len() > 1 {
-                paragraph.layout_owns_row_height = true;
+                mark(index, pi)?;
                 changed = true;
             }
         }
