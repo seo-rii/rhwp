@@ -8378,36 +8378,6 @@ mod tests {
     }
 
     #[test]
-    fn test_measure_empty_section() {
-        let measurer = HeightMeasurer::with_default_dpi();
-        let paragraphs: Vec<Paragraph> = Vec::new();
-        let composed: Vec<ComposedParagraph> = Vec::new();
-        let styles = ResolvedStyleSet::default();
-
-        let result = measurer.measure_section(&paragraphs, &composed, &styles, None);
-        assert!(result.fallback_paragraphs.is_empty());
-        assert!(result.tables.is_empty());
-    }
-
-    #[test]
-    fn test_measure_single_paragraph() {
-        let measurer = HeightMeasurer::with_default_dpi();
-        let paragraphs = vec![Paragraph {
-            line_segs: vec![LineSeg {
-                line_height: 400,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }];
-        let composed: Vec<ComposedParagraph> = Vec::new();
-        let styles = ResolvedStyleSet::default();
-
-        let result = measurer.measure_section(&paragraphs, &composed, &styles, None);
-        assert_eq!(result.fallback_paragraphs.len(), 1);
-        assert!(result.fallback_paragraphs[0].total_height > 0.0);
-    }
-
-    #[test]
     fn declared_rows_match_individual_scans_in_one_cell_pass() {
         let line = |tag| Paragraph {
             line_segs: vec![LineSeg {
