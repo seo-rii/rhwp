@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod search;
+
 const MAX_SEARCH_QUERY_BYTES: usize = 256;
 const MAX_SEARCH_MATCHES: usize = 128;
 const MAX_CELL_PATH_DEPTH: usize = 32;
@@ -15,14 +17,16 @@ const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOCUMENT_PDF_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Deserialize)]
-pub struct SearchMatch {
+struct SearchMatch {
     selection: Selection,
-    pub editable: bool,
+    editable: bool,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchMatches {
+struct SearchPage {
+    #[serde(skip)]
+    offset: usize,
     matches: Vec<SearchMatch>,
     truncated: bool,
     omitted_content: bool,
@@ -33,8 +37,12 @@ pub struct SearchResult {
     target: Target,
     request: Value,
     cancelled: Arc<AtomicBool>,
-    pub matches: Vec<SearchMatch>,
-    pub truncated: bool,
+    // Keep at most three windows of ranges, even when stepping through a large document.
+    first: Arc<SearchPage>,
+    page: Arc<SearchPage>,
+    last: Option<Arc<SearchPage>>,
+    found: usize,
+    pub current: Option<usize>,
     pub omitted_content: bool,
 }
 
@@ -60,6 +68,7 @@ impl SearchResult {
 
     fn editable_match(&self, index: usize) -> Result<&Selection> {
         let matched = self
+            .page
             .matches
             .get(index)
             .context("검색 결과를 선택해 주세요.")?;
@@ -141,45 +150,6 @@ impl Worker {
         Ok(info)
     }
 
-    pub fn search(
-        &mut self,
-        page: Page,
-        query: &str,
-        case_sensitive: bool,
-        cancelled: Arc<AtomicBool>,
-        stop: &AtomicBool,
-    ) -> Result<SearchResult> {
-        ensure!(
-            (1..=MAX_SEARCH_QUERY_BYTES).contains(&query.len()),
-            "검색어는 UTF-8 기준 1~256바이트여야 합니다."
-        );
-        let target = self.feature_document(page, stop)?.document.target;
-        let request = json!({"query": query, "caseSensitive": case_sensitive, "maxMatches": MAX_SEARCH_MATCHES});
-        let mut response = self.current(json!({"op": "searchText", "request": request}), stop)?;
-        check_target(&response, "searchText", target)?;
-        let result: SearchMatches = serde_json::from_value(response["result"].take())?;
-        ensure!(
-            result.matches.len() <= MAX_SEARCH_MATCHES
-                && result.matches.iter().all(|matched| {
-                    let Selection { anchor, focus } = &matched.selection;
-                    anchor.section == focus.section
-                        && anchor.paragraph == focus.paragraph
-                        && anchor.cell_path.len() <= MAX_CELL_PATH_DEPTH
-                        && anchor.cell_path == focus.cell_path
-                        && anchor.scalar_offset < focus.scalar_offset
-                }),
-            "Native 검색 결과의 범위가 올바르지 않습니다."
-        );
-        Ok(SearchResult {
-            target,
-            request,
-            cancelled,
-            matches: result.matches,
-            truncated: result.truncated,
-            omitted_content: result.omitted_content,
-        })
-    }
-
     pub fn select_match(
         &mut self,
         page: Page,
@@ -226,15 +196,15 @@ impl Worker {
     ) -> Result<ReplaceAllReceipt> {
         let info = self.feature_search_result(page, result, stop)?;
         ensure!(
-            !result.truncated,
-            "모든 검색 결과를 확인할 수 없어 바꿀 수 없습니다."
+            !result.first.truncated,
+            "검색 결과가 128개를 넘거나 검색 범위가 제한되어 모두 바꿀 수 없습니다."
         );
         if info.selection.is_none() {
-            let Some(first) = result.matches.iter().find(|matched| matched.editable) else {
+            let Some(first) = result.first.matches.iter().find(|matched| matched.editable) else {
                 return Ok(ReplaceAllReceipt {
                     edit: self.editor_receipt(page.index, false, stop)?,
                     replaced_count: 0,
-                    skipped_read_only: result.matches.len(),
+                    skipped_read_only: result.first.matches.len(),
                     omitted_content: result.omitted_content,
                 });
             };
@@ -455,14 +425,18 @@ mod tests {
             }
         }))
         .unwrap();
-        SearchResult {
-            target: page.document.target,
-            request: json!({"query":"Aa","caseSensitive":true}),
-            cancelled: Arc::default(),
-            matches: vec![hit],
-            truncated: false,
-            omitted_content: false,
-        }
+        SearchResult::new(
+            page.document.target,
+            json!({"query":"Aa","caseSensitive":true}),
+            Arc::default(),
+            SearchPage {
+                offset: 0,
+                matches: vec![hit],
+                truncated: false,
+                omitted_content: false,
+            },
+            true,
+        )
     }
 
     #[test]
@@ -485,7 +459,7 @@ mod tests {
     #[test]
     fn replacement_requires_the_highlighted_range_even_without_a_revision_change() {
         let result = result_for(Page::fixture(7, 2, 1, true));
-        let mut selection = result.matches[0].selection.clone();
+        let mut selection = result.first.matches[0].selection.clone();
         assert!(result.selected_match(0, Some(&selection)).is_ok());
         selection.anchor = selection.focus.clone();
         assert!(result.selected_match(0, Some(&selection)).is_err());

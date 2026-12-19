@@ -17,10 +17,8 @@ pub enum Feature {
         query: String,
         case_sensitive: bool,
         cancelled: Arc<AtomicBool>,
-    },
-    Select {
-        result: SearchResult,
-        index: usize,
+        previous: Option<SearchResult>,
+        backwards: bool,
     },
     Replace {
         result: SearchResult,
@@ -57,9 +55,9 @@ pub enum FeatureReply {
     OriginalPicture(crate::native::OriginalPicture),
     Find {
         result: SearchResult,
-        current: Option<usize>,
         edit: Option<EditReceipt>,
     },
+    SearchCancelled,
     Replaced {
         edit: EditReceipt,
         message: String,
@@ -86,29 +84,32 @@ pub fn execute(
             query,
             case_sensitive,
             cancelled,
+            previous,
+            backwards,
         } => {
-            let result = worker.search(page, &query, case_sensitive, cancelled, stop)?;
-            let current = result
-                .matches
-                .iter()
-                .position(|hit| hit.editable)
-                .filter(|_| result.matches_query(page, &query, case_sensitive));
-            let edit = current
+            let result = if let Some(mut previous) = previous {
+                worker
+                    .advance_search(page, &mut previous, backwards, stop)
+                    .map(|()| previous)
+            } else {
+                worker.search(
+                    page,
+                    &query,
+                    case_sensitive,
+                    cancelled.clone(),
+                    backwards,
+                    stop,
+                )
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(FeatureReply::SearchCancelled);
+            }
+            let result = result?;
+            let edit = result
+                .current
                 .map(|index| worker.select_match(page, &result, index, stop))
                 .transpose()?;
-            Ok(FeatureReply::Find {
-                result,
-                current,
-                edit,
-            })
-        }
-        Feature::Select { result, index } => {
-            let edit = worker.select_match(page, &result, index, stop)?;
-            Ok(FeatureReply::Find {
-                result,
-                current: Some(index),
-                edit: Some(edit),
-            })
+            Ok(FeatureReply::Find { result, edit })
         }
         Feature::Replace {
             result,
@@ -189,18 +190,13 @@ pub fn execute(
     }
 }
 
-struct FindCache {
-    result: SearchResult,
-    current: Option<usize>,
-}
-
 pub struct FindPanel {
     panel: gtk::Revealer,
     query: gtk::Entry,
     replacement: gtk::Entry,
     case_sensitive: gtk::CheckButton,
     count: gtk::Label,
-    cache: RefCell<Option<FindCache>>,
+    cache: RefCell<Option<SearchResult>>,
     cancelled: RefCell<Arc<AtomicBool>>,
 }
 
@@ -281,7 +277,7 @@ impl Viewer {
         let weak = Rc::downgrade(self);
         pane.query.connect_activate(move |_| {
             if let Some(viewer) = weak.upgrade() {
-                viewer.start_search();
+                viewer.step_search(0);
             }
         });
         let weak = Rc::downgrade(self);
@@ -299,10 +295,11 @@ impl Viewer {
 
         self.action(app, "find", &["<Primary>f"], |ui| ui.show_find(false));
         self.action(app, "replace", &["<Primary>h"], |ui| ui.show_find(true));
-        self.action(app, "find-start", &[], Self::start_search);
+        self.action(app, "find-start", &[], |ui| ui.step_search(0));
         self.action(app, "find-previous", &[], |ui| ui.step_search(-1));
         self.action(app, "find-next", &[], |ui| ui.step_search(1));
         self.action(app, "find-close", &[], |ui| {
+            ui.find_panel.clear();
             ui.find_panel.panel.set_reveal_child(false);
             ui.canvas.grab_focus();
         });
@@ -365,43 +362,30 @@ impl Viewer {
         }
     }
 
-    fn start_search(self: &Rc<Self>) {
-        let query = self.find_panel.query.text().to_string();
-        if !query.is_empty() {
-            self.queue_feature(Feature::Find {
-                query,
-                case_sensitive: self.find_panel.case_sensitive.is_active(),
-                cancelled: self.find_panel.cancelled.borrow().clone(),
-            });
-        }
-    }
-
     fn step_search(self: &Rc<Self>, direction: i32) {
-        let cache = self.find_panel.cache.borrow();
-        let Some(cache) = cache.as_ref() else {
-            self.start_search();
+        let query = self.find_panel.query.text().to_string();
+        if query.is_empty() {
             return;
+        }
+        let previous = if direction == 0 {
+            None
+        } else {
+            self.find_panel.cache.borrow().clone()
         };
-        if !self
-            .find_panel
-            .accepts(self.state.borrow().page, &cache.result)
+        if previous
+            .as_ref()
+            .is_some_and(|result| !self.find_panel.accepts(self.state.borrow().page, result))
         {
             self.show_status("문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요.");
             return;
         }
-        let count = cache.result.matches.len();
-        let Some(current) = cache.current else { return };
-        let index = (1..=count)
-            .map(|step| {
-                (current as i32 + direction * step as i32).rem_euclid(count as i32) as usize
-            })
-            .find(|&index| cache.result.matches[index].editable);
-        if let Some(index) = index {
-            self.queue_feature(Feature::Select {
-                result: cache.result.clone(),
-                index,
-            });
-        }
+        self.queue_feature(Feature::Find {
+            query,
+            case_sensitive: self.find_panel.case_sensitive.is_active(),
+            cancelled: self.find_panel.cancelled.borrow().clone(),
+            previous,
+            backwards: direction < 0,
+        });
     }
 
     fn replace_search(self: &Rc<Self>, all: bool) {
@@ -410,26 +394,23 @@ impl Viewer {
             self.show_status("바꿀 내용을 먼저 찾아 주세요.");
             return;
         };
-        if !self
-            .find_panel
-            .accepts(self.state.borrow().page, &cache.result)
-        {
+        if !self.find_panel.accepts(self.state.borrow().page, cache) {
             self.show_status("문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요.");
             return;
         }
         let text = self.find_panel.replacement.text().to_string();
         if all {
             self.queue_feature(Feature::ReplaceAll {
-                result: cache.result.clone(),
+                result: cache.clone(),
                 text,
             });
         } else if let Some(index) = cache.current {
             self.queue_feature(Feature::Replace {
-                result: cache.result.clone(),
+                result: cache.clone(),
                 index,
                 text,
             });
-        } else if cache.result.matches.is_empty() {
+        } else if cache.is_empty() {
             self.show_status("바꿀 내용을 찾지 못했습니다.");
         } else {
             // Positioned PDF text, object captions and protected cells are found but not edited.
@@ -560,11 +541,8 @@ impl Viewer {
                 self.find_panel.clear();
                 self.apply_edit_receipt(edit);
             }
-            FeatureReply::Find {
-                result,
-                current,
-                edit,
-            } => {
+            FeatureReply::SearchCancelled => {}
+            FeatureReply::Find { result, edit } => {
                 if !self.find_panel.accepts(self.state.borrow().page, &result) {
                     // Selection may have committed before the query changed.
                     // Keep editor state in sync without scrolling or enabling replacement.
@@ -576,17 +554,7 @@ impl Viewer {
                 if let Some(edit) = edit {
                     self.apply_edit_receipt(edit);
                 }
-                let mut message = format!("{}개 찾음", result.matches.len());
-                if let Some(index) = current {
-                    message.push_str(&format!(" · 현재 {}", index + 1));
-                }
-                if result.truncated {
-                    message.push_str(" · 결과 일부");
-                }
-                let read_only = result.matches.iter().filter(|hit| !hit.editable).count();
-                if read_only != 0 {
-                    message.push_str(&format!(" · 읽기 전용 {read_only}개"));
-                }
+                let mut message = result.summary();
                 if result.omitted_content {
                     // A PDF opened with its page layout keeps the body in
                     // positioned text boxes, which the search does not reach.
@@ -599,9 +567,7 @@ impl Viewer {
                     });
                 }
                 self.find_panel.count.set_text(&message);
-                self.find_panel
-                    .cache
-                    .replace(Some(FindCache { result, current }));
+                self.find_panel.cache.replace(Some(result));
             }
             FeatureReply::Replaced { edit, message } => {
                 self.find_panel.clear();
