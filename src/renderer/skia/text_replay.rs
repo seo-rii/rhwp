@@ -25,6 +25,33 @@ mod marks;
 mod monochrome;
 mod overlap;
 
+// A header/footer field can split a run and project the adjacent tone
+// marks before replay. Only trust the source indices if its full expansion
+// matches what is painted. A field's generated value is not its source.
+fn pdf_tone_marks(source: &str, display: &str, style: &TextStyle) -> Vec<usize> {
+    let mut indices = Vec::new();
+    if !source.contains('\u{302e}') {
+        return indices;
+    }
+    let mut remaining = display;
+    let mut offset = 0;
+    for part in source.split_inclusive('\u{302e}') {
+        let expanded = expand_pua_render_text_in_style(part, style);
+        let Some(rest) = remaining.strip_prefix(expanded.as_str()) else {
+            return Vec::new();
+        };
+        remaining = rest;
+        offset += expanded.chars().count();
+        if part.ends_with('\u{302e}') && expanded.ends_with('·') {
+            indices.push(offset - 1);
+        }
+    }
+    if !remaining.is_empty() {
+        indices.clear();
+    }
+    indices
+}
+
 pub(super) struct PdfWordCapture {
     page: Vec<String>,
     remaining_bytes: usize,
@@ -83,6 +110,7 @@ impl SkiaTextReplay<'_> {
     pub(super) fn draw_text(
         &self,
         text: &str,
+        source_text: Option<&str>,
         bbox: BoundingBox,
         style: &TextStyle,
         baseline: f64,
@@ -390,26 +418,13 @@ impl SkiaTextReplay<'_> {
                 }
 
                 let metric_source = text;
-                // A spacing dot can be a projection of a Hangul tone mark.
-                // Record its display index after expansion, since one source
-                // scalar (e.g. an old Hangul PUA) can occupy several positions.
-                let mut tone_marks = Vec::new();
-                let text = if self.pdf_fonts.is_some() && text.contains('\u{302e}') {
-                    let mut display = String::with_capacity(text.len());
-                    let mut offset = 0;
-                    for part in text.split_inclusive('\u{302e}') {
-                        let expanded = expand_pua_render_text_in_style(part, style);
-                        offset += expanded.chars().count();
-                        if part.ends_with('\u{302e}') && expanded.ends_with('·') {
-                            tone_marks.push(offset - 1);
-                        }
-                        display.push_str(&expanded);
-                    }
-                    display
-                } else {
-                    expand_pua_render_text_in_style(text, style)
-                };
+                let text = expand_pua_render_text_in_style(text, style);
                 let text = text.as_str();
+                let tone_marks = if self.pdf_fonts.is_some() {
+                    pdf_tone_marks(source_text.unwrap_or(metric_source), text, style)
+                } else {
+                    Vec::new()
+                };
                 let symbol_sources =
                     crate::renderer::implicit_symbol::sources(metric_source, text, style);
                 let metric_text = crate::renderer::composer::display_projection_metric_text(

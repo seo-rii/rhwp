@@ -1,6 +1,6 @@
 //! 관계형. #8480 가운뎃점을 포함한 원문과 Direct PDF에서 추출한 문자열·문자 수를 대조한다.
-//! 주석을 2026-12-20T05:14:31+09:00에 갱신했다.
-//! saved/blank2010.hwp에 본문을 삽입하는 합성 입력으로 PDF에서 검색·복사한 문자와 순서를 검사한다.
+//! 주석을 2026-12-20T05:49:37+09:00에 갱신했다.
+//! saved/blank2010.hwp에 본문 또는 머리말·꼬리말을 삽입하는 합성 입력으로 PDF에서 검색·복사한 문자와 순서를 검사한다.
 //! 실제 문서의 시각 출력과 좌표를 단언하지 않아 Native·WASM raw는 해당하지 않는다.
 //! 별도 대조 문서는 samples/issue8480/prism-1351000-202000035.hwp와
 //! pdf/issue8480/prism-1351000-202000035-2024.pdf 17쪽이다.
@@ -21,6 +21,10 @@ fn extracted_text(source: &str, configure: impl Fn(&mut CharShape)) -> String {
     core.set_document(doc);
     core.set_hangul2024_compat(true);
     core.insert_text_native(0, 0, 0, source).unwrap();
+    pdf_text(&core, source)
+}
+
+fn pdf_text(core: &DocumentCore, source: &str) -> String {
     let bytes = if source.contains('\u{302e}') {
         // Supply a licensed face with U+302E even on a minimal Linux host.
         let mut options = rhwp::renderer::pdf::DirectPdfExportOptions::default();
@@ -104,4 +108,23 @@ fn direct_pdf_does_not_turn_a_hangul_tone_mark_into_a_searchable_middle_dot() {
         "{actual}"
     );
     assert!(actual.contains("가·나"), "{actual}");
+}
+
+#[test]
+fn direct_pdf_retains_tone_marks_next_to_header_and_footer_fields() {
+    for header in [false, true] {
+        let source = "\u{302e}·";
+        let mut core =
+            DocumentCore::from_bytes(include_bytes!("../../saved/blank2010.hwp")).unwrap();
+        core.set_hangul2024_compat(true);
+        core.create_header_footer_native(0, header, 0).unwrap();
+        core.insert_text_in_header_footer_native(0, header, 0, 0, 0, source)
+            .unwrap();
+        core.insert_field_in_hf_native(0, header, 0, 0, 1, 1)
+            .unwrap();
+        let actual = pdf_text(&core, source);
+        assert_eq!(actual.matches('\u{302e}').count(), 1, "{actual}");
+        assert_eq!(actual.matches('·').count(), 1, "{actual}");
+        assert!(actual.contains('1'), "{actual}");
+    }
 }
