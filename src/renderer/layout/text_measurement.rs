@@ -1191,11 +1191,11 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             hft_hangul_face: styles.hft_ascii_halfwidth && cs.hft_hangul_face_for_lang(lang_index),
             hft_font_face: cs.hft_hangul_face_for_lang(lang_index),
             hft_fullwidth_dot: cs.hft_fullwidth_dot_for_lang(lang_index),
-            declared_batang_leader: cs
-                .batang_leader_slots
+            batang_substitute: cs
+                .batang_substitutes
                 .get(lang_index)
                 .copied()
-                .unwrap_or(false),
+                .unwrap_or_default(),
             font_size: cs.font_size_for_lang(lang_index),
             resolved_font_size: true,
             font_position: (cs.font_position_for_lang(lang_index) != 0)
@@ -2921,7 +2921,7 @@ fn measure_scalar_advance<'a>(
         let yoon_leader = c == '․'
             // HWP5 clears the general TTF flag. This pair has independent
             // print evidence, and never promotes the primary to a TTF.
-            && style.declared_batang_leader
+            && style.batang_substitute == symbol_slot_supply::BatangSubstituteSource::YoonMyeongjo320
             && embedded.width_px.is_none()
             && !supplied_primary_hit
             && latin.is_none()
