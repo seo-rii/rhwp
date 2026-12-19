@@ -117,6 +117,38 @@ final class ViewportTests: XCTestCase {
         try await editable.close()
     }
 
+    @MainActor func testFailedReplacementResumesVisiblePreview() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&
+                          capabilities["renderTiledRegion"] as? Bool == true, "Requires viewport and native-skia")
+        let session = try NativeDocumentSession()
+        var replacement: Task<Void, Error>?
+        var first: NativeDocumentState?
+        session.didChange = {
+            guard first == nil, let preview = session.state, !preview.pageCountComplete else { return }
+            first = preview
+            replacement = Task { try await session.openForDisplay(Data("invalid".utf8)) }
+        }
+        do {
+            do { try await session.openForDisplay(fixture()) } catch is CancellationError {}
+            let attempt = try XCTUnwrap(replacement)
+            do {
+                try await attempt.value
+                XCTFail("Invalid replacement was accepted")
+            } catch is RhwpNativeHostError {}
+            let visible = try XCTUnwrap(session.state)
+            XCTAssertEqual(visible.documentID, first?.documentID)
+            XCTAssertTrue(visible.pageCountComplete)
+            XCTAssertNotNil(visible.selection)
+            try await session.text("한")
+            XCTAssertTrue(session.isDirty)
+            try await session.close()
+        } catch {
+            try? await session.close()
+            throw error
+        }
+    }
+
     @MainActor func testCancelPreviewAndFallbackToLegacyOpen() async throws {
         var capabilities = try Rhwp.sessionCapabilities()
         try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&

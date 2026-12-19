@@ -187,6 +187,7 @@ public final class NativeDocumentSession {
     private var operationTail: Task<Void, Never>?
     private var inputTail: Task<Void, Never>?
     private var opening: Task<Void, Error>?
+    private var previewNeedsActivation = false
     private var closing = false
     private var closeTask: Task<Void, Error>?
 
@@ -273,19 +274,30 @@ public final class NativeDocumentSession {
                 throw RhwpNativeHostError.failed(code: "invalidState", message: "변경한 문서를 저장한 뒤 열어 주세요.")
             }
             let reply: [String: Any]
-            let layout = try NativePDFLayout.detect(bytes, requested: pdfLayout)
-            let replace: Any = state.map { $0.target as Any } ?? NSNull()
-            if let bytes {
-                let op = preview && layout == nil ? "workerOpenViewport" : "workerOpen"
-                var request: [String: Any] = ["op": op, "replace": replace]
-                if let layout {
-                    guard pdfLayouts.contains(layout.rawValue) else {
-                        throw RhwpNativeHostError.failed(code: "unsupported", message: "이 문서 엔진은 선택한 PDF 열기 방식을 지원하지 않습니다.")
+            let layout: NativePDFLayout?
+            do {
+                layout = try NativePDFLayout.detect(bytes, requested: pdfLayout)
+                let replace: Any = state.map { $0.target as Any } ?? NSNull()
+                if let bytes {
+                    let op = preview && layout == nil ? "workerOpenViewport" : "workerOpen"
+                    var request: [String: Any] = ["op": op, "replace": replace]
+                    if let layout {
+                        guard pdfLayouts.contains(layout.rawValue) else {
+                            throw RhwpNativeHostError.failed(code: "unsupported", message: "이 문서 엔진은 선택한 PDF 열기 방식을 지원하지 않습니다.")
+                        }
+                        request["pdfLayout"] = layout.rawValue
                     }
-                    request["pdfLayout"] = layout.rawValue
+                    reply = try await owner.open(request, data: bytes)
+                } else { reply = try await submit(["op": "new", "replace": replace]) }
+            } catch {
+                // A rejected replacement leaves the old worker document intact.
+                // If its open was interrupted, finish the visible HWP preview
+                // before returning the replacement error to the caller.
+                if previewNeedsActivation, let visible = state, !closing, !Task.isCancelled {
+                    try await activate(visible, layout: nil)
                 }
-                reply = try await owner.open(request, data: bytes)
-            } else { reply = try await submit(["op": "new", "replace": replace]) }
+                throw error
+            }
             guard !closing else { throw CancellationError() }
             guard reply["kind"] as? String == "info", let info = reply["info"] as? [String: Any] else {
                 throw RhwpNativeHostError.invalidResponse
@@ -295,29 +307,35 @@ public final class NativeDocumentSession {
             caret = nil; ime = nil; selectionRects = []; markedRects = []
             isUntitled = bytes == nil
             isPristineBlank = bytes == nil
-            try Task.checkCancellation()
-            if !opened.pageCountComplete { try await followLayout(opened) }
-            // A fixed-layout PDF may have no editable first position. Keep the
-            // viewer until the user clicks text, when submitSelection begins editing.
-            if layout == .fidelity {
-                try await refresh()
-                return
-            }
-            let snapshot = try await send("accessibility", ["request": ["maxNodes": 1]])
-            try Task.checkCancellation()
-            if let nodes = (snapshot["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]],
-               let start = nodes.compactMap({ $0["start"] as? [String: Any] }).first {
-                _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
-            } else if bytes == nil {
-                let start = NativeTextPosition().json
-                _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
-            }
-            try await refresh()
-            try Task.checkCancellation()
+            previewNeedsActivation = !opened.pageCountComplete
+            try await activate(opened, layout: layout)
         }
         opening = task
         defer { if opening == task { opening = nil } }
         try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func activate(_ opened: NativeDocumentState, layout: NativePDFLayout?) async throws {
+        try Task.checkCancellation()
+        if !opened.pageCountComplete { try await followLayout(opened) }
+        // A fixed-layout PDF may have no editable first position. Keep the
+        // viewer until the user clicks text, when submitSelection begins editing.
+        if layout == .fidelity {
+            try await refresh()
+            return
+        }
+        let snapshot = try await send("accessibility", ["request": ["maxNodes": 1]])
+        try Task.checkCancellation()
+        if let nodes = (snapshot["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]],
+           let start = nodes.compactMap({ $0["start"] as? [String: Any] }).first {
+            _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
+        } else if isUntitled {
+            let start = NativeTextPosition().json
+            _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
+        }
+        try await refresh()
+        previewNeedsActivation = false
+        try Task.checkCancellation()
     }
 
     private func followLayout(_ initial: NativeDocumentState) async throws {
