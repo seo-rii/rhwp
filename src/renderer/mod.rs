@@ -666,7 +666,7 @@ pub struct TextStyle {
     /// 원본 한글 HFT 기호 슬롯의 전각 폭 보존 여부. ASCII 반각 판정과 별개다.
     #[serde(skip_serializing)]
     pub hft_fullwidth_dot: bool,
-    /// 한점 리더의 대체 TrueType 공급을 원본 글꼴 레코드에서 확인했다.
+    /// 원본 글꼴 레코드가 인쇄로 확인한 한점 리더의 공급 조합과 일치한다.
     #[serde(skip_serializing)]
     pub declared_batang_leader: bool,
     /// [#7418] 이 run 이 한글 슬롯이고 글자 모양이 `ascii_punct_latin_slot` 이면, ASCII
