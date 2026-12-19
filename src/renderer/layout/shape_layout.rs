@@ -4,6 +4,7 @@ mod affine_line;
 mod compound_rectangle;
 mod connector_style;
 mod curve_geometry;
+mod group_crop;
 mod line_direction;
 mod overlay_textbox;
 mod path_stroke_arrows;
@@ -2940,6 +2941,9 @@ impl LayoutEngine {
                         }
                     }
                     textbox_offset += child.textbox_shape_count();
+                }
+                if inherited_group_origin.is_none() && self.profile.get().hwp5_container() {
+                    group_crop::resolve(&mut group_node.children);
                 }
                 parent.children.push(group_node);
             }
