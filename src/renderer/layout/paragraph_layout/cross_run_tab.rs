@@ -18,6 +18,7 @@ pub(crate) enum PendingTab {
     Center {
         position: f64,
         fill_type: u8,
+        leading_width: f64,
     },
 }
 
@@ -27,7 +28,11 @@ impl PendingTab {
         match self {
             Self::StoredStart { position, .. } => position,
             Self::Right { position, .. } => position - block_width,
-            Self::Center { position, .. } => position - block_width / 2.0,
+            Self::Center {
+                position,
+                leading_width,
+                ..
+            } => position + (leading_width - block_width) / 2.0,
         }
     }
 
@@ -43,7 +48,7 @@ impl PendingTab {
         }
     }
 
-    /// 저장 전진은 공백 앞까지다. 아직 정렬할 정지와 달리 후속 공백을 소비한다.
+    /// 저장 전진은 공백 앞까지다. 가운데 정렬 블록에도 가시 내용 앞 공백이 포함된다.
     pub(crate) fn carry_over_blank(self, text: &str, style: &TextStyle) -> Self {
         match self {
             Self::StoredStart {
@@ -52,6 +57,15 @@ impl PendingTab {
             } => Self::StoredStart {
                 position: position + estimate_text_width_exact(text, style),
                 fill_type,
+            },
+            Self::Center {
+                position,
+                fill_type,
+                leading_width,
+            } => Self::Center {
+                position,
+                fill_type,
+                leading_width: leading_width + estimate_text_width_exact(text, style),
             },
             _ => self,
         }
@@ -114,7 +128,42 @@ pub(crate) fn resolve_last_tab_pending(
         2 => Some(PendingTab::Center {
             position,
             fill_type,
+            leading_width: estimate_text_width_exact(&run_text[last_tab + 1..], style),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centered_tab_keeps_leading_space_across_runs() {
+        let style = TextStyle {
+            font_size: 17.0,
+            line_x_offset: 20.0,
+            ..Default::default()
+        };
+        let extensions = [[4200, 0, 0x0303, 0, 0, 0, 9]];
+        let stop = TabStop {
+            position: 300.0,
+            tab_type: 2,
+            fill_type: 3,
+        };
+        let stops = std::slice::from_ref(&stop);
+        let pending = |text| {
+            resolve_last_tab_pending(text, 0, &extensions, &style, stops, 48.0, true, 420.0)
+                .expect("stored center tab resolves to the center stop")
+        };
+        let combined = pending("목차\t ");
+        let split = pending("목차\t").carry_over_blank(" ", &style);
+        let space = estimate_text_width_exact(" ", &style);
+        for number in ["1", "16"] {
+            let digits = estimate_text_width_exact(number, &style);
+            let expected = stop.position + (space - digits) / 2.0;
+            assert!((combined.block_start(digits) - expected).abs() < 0.001);
+            assert!((split.block_start(digits) - expected).abs() < 0.001);
+        }
     }
 }
