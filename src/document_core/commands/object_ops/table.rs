@@ -679,8 +679,11 @@ impl DocumentCore {
         //                 + instance_id(4) = 36바이트 (+ 여유 2바이트 = 38)
         // vert=Para(2), horz=Para(3), wrap=TopAndBottom(1)
         // width_criterion=Absolute(4), height_criterion=Absolute(2)
+        // 새 블록 표의 본문 영역 제한(table.attr bit 13)을 HWP5 FLAGS와
+        // HWPX flowWithText에도 반영한다. 같은 값을 다시 지정하면 편집이 생략된다.
         // 새 표의 기본 번호 종류는 TABLE이다. 캡션의 존재가 번호 범주를 정하지 않는다.
-        let flags: u32 = (2 << 3) | (3 << 8) | (4 << 15) | (2 << 18) | (1 << 21) | (2 << 26);
+        let flags: u32 =
+            (2 << 3) | (3 << 8) | (1 << 13) | (4 << 15) | (2 << 18) | (1 << 21) | (2 << 26);
         let outer_margin: i16 = 283; // ~1mm
         let mut raw_ctrl_data = vec![0u8; 38];
         raw_ctrl_data[common_obj_offsets::FLAGS].copy_from_slice(&flags.to_le_bytes());
@@ -730,6 +733,7 @@ impl DocumentCore {
                 },
                 instance_id,
                 treat_as_char: false,
+                flow_with_text: true,
                 text_wrap: crate::model::shape::TextWrap::TopAndBottom,
                 vert_rel_to: crate::model::shape::VertRelTo::Para,
                 horz_rel_to: crate::model::shape::HorzRelTo::Para,
