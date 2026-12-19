@@ -4416,6 +4416,8 @@ impl DocumentCore {
     /// [Task #741 후속] 문서의 IR mutable 참조를 반환한다.
     /// WASM 영역 영역 외부 image inject 영역 의 영역 영역 영역.
     pub fn document_mut(&mut self) -> &mut Document {
+        // Mutating the IR directly can bypass all paragraph dirty bits.
+        self.reflow_cache.clear();
         self.flush_cell_format_vpos();
         self.embedded_font_cache = Default::default();
         &mut self.document

@@ -5194,6 +5194,15 @@ impl DocumentCore {
     /// 렌더 정규화의 section revision은 구조/기하 변경을 뜻하므로 여기서는 유지한다.
     /// 해당 path revision은 mutation 진입점에서 별도로 증가시킨다.
     pub(crate) fn mark_section_pagination_dirty(&mut self, section_idx: usize) {
+        // Section-only changes (notably note bodies) need not set any paragraph
+        // bit. An earlier body insertion in the same batch must not conceal them.
+        if let Some(cache) = self.reflow_cache.get_mut(section_idx) {
+            *cache = Default::default();
+        }
+        self.request_section_pagination(section_idx);
+    }
+
+    fn request_section_pagination(&mut self, section_idx: usize) {
         if section_idx < self.dirty_sections.len() {
             self.dirty_sections[section_idx] = true;
         }
@@ -5236,7 +5245,9 @@ impl DocumentCore {
     pub(crate) fn recompose_paragraph(&mut self, section_idx: usize, para_idx: usize) {
         self.invalidate_page_tree_cache();
         self.compose_edited_paragraph(section_idx, para_idx);
-        self.mark_section_dirty(section_idx);
+        // Only this route records the changed paragraph alongside the request.
+        self.request_section_pagination(section_idx);
+        self.invalidate_render_normalization_section(section_idx);
         self.mark_paragraph_dirty(section_idx, para_idx);
     }
 
@@ -6258,7 +6269,8 @@ impl DocumentCore {
                             .any(|src| src.section_index == idx))
             });
             if renders_notes_of_dirty_section {
-                self.dirty_sections[last] = true;
+                // Also covers the transition from deferred notes to no notes.
+                self.mark_section_pagination_dirty(last);
             }
         }
         while self.measured_sections.len() < sec_count {
@@ -6752,25 +6764,6 @@ impl DocumentCore {
             if !keep_opening() {
                 return Ok(false);
             }
-            self.reflow_cache[idx] = next_reflow_cache;
-            // The per-section fit trace is bounded; also cap the document-wide
-            // derived cache when a document contains many short sections.
-            let mut reflow_bytes: usize = self
-                .reflow_cache
-                .iter()
-                .map(|cache| cache.retained_bytes())
-                .sum();
-            if reflow_bytes > 4 * 1024 * 1024 {
-                for (section, cache) in self.reflow_cache.iter_mut().enumerate() {
-                    if section != idx && reflow_bytes > 4 * 1024 * 1024 {
-                        reflow_bytes = reflow_bytes.saturating_sub(cache.retained_bytes());
-                        *cache = Default::default();
-                    }
-                }
-                if reflow_bytes > 4 * 1024 * 1024 {
-                    self.reflow_cache[idx] = Default::default();
-                }
-            }
             if let Some(started) = issue2424_typeset_started {
                 issue2424_typeset_elapsed += started.elapsed();
             }
@@ -7080,7 +7073,28 @@ impl DocumentCore {
             if viewport.is_some() {
                 self.invalidate_page_tree_cache();
             }
+            // Publish the checkpoint trace together with the pages it indexes.
+            // A failed or cancelled postprocess must leave the old pair intact.
             self.pagination[idx] = result;
+            self.reflow_cache[idx] = next_reflow_cache;
+            // The per-section fit trace is bounded; also cap the document-wide
+            // derived cache when a document contains many short sections.
+            let mut reflow_bytes: usize = self
+                .reflow_cache
+                .iter()
+                .map(|cache| cache.retained_bytes())
+                .sum();
+            if reflow_bytes > 4 * 1024 * 1024 {
+                for (section, cache) in self.reflow_cache.iter_mut().enumerate() {
+                    if section != idx && reflow_bytes > 4 * 1024 * 1024 {
+                        reflow_bytes = reflow_bytes.saturating_sub(cache.retained_bytes());
+                        *cache = Default::default();
+                    }
+                }
+                if reflow_bytes > 4 * 1024 * 1024 {
+                    self.reflow_cache[idx] = Default::default();
+                }
+            }
             self.dirty_sections[idx] = !section_done;
             // 문단 dirty 비트맵 초기화 (모든 문단 clean)
             let para_count = section.paragraphs.len();
