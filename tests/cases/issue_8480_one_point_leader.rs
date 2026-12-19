@@ -1,5 +1,5 @@
 //! 관계형. 윤명조320의 일반체 한점 리더만 선언된 한컴바탕의 전진과 대조한다.
-//! 주석을 2026-12-20T06:03:11+09:00에 갱신했다.
+//! 주석을 2026-12-20T06:20:37+09:00에 갱신했다. 최초 추가는 552aef1ff2e (2026-12-20T06:04:04+09:00)이다.
 //! saved/blank2010.hwp에서 글꼴과 본문을 합성해 공급자·전진 관계만 검사한다.
 //! 실제 문서의 절대 위치나 실루엣을 단언하지 않아 Native·WASM raw는 해당하지 않는다.
 //! 독립 대조 근거는 samples/issue8480/prism-1351000-202000035.hwp와
@@ -13,7 +13,14 @@ use rhwp::{
 };
 use serde_json::Value;
 
-fn metric(primary: &str, fallback: Option<&str>, bold: bool, italic: bool, kind: u8) -> Value {
+fn metric(
+    primary: &str,
+    fallback: Option<&str>,
+    bold: bool,
+    italic: bool,
+    kind: u8,
+    sub_kind: u8,
+) -> Value {
     let mut core = DocumentCore::from_bytes(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/saved/blank2010.hwp"
@@ -27,7 +34,7 @@ fn metric(primary: &str, fallback: Option<&str>, bold: bool, italic: bool, kind:
             alt_name: fallback.map(str::to_owned),
             subst_font: fallback.map(|face| SubstFont {
                 face: face.into(),
-                font_type: 1,
+                font_type: sub_kind,
                 ..Default::default()
             }),
             ..Default::default()
@@ -55,19 +62,23 @@ fn metric(primary: &str, fallback: Option<&str>, bold: bool, italic: bool, kind:
 fn declared_hancom_batang_owns_only_the_verified_regular_leader() {
     let verified = Some("한컴바탕");
     let original = "-윤명조320";
-    let dot = metric(original, verified, false, false, 1);
+    let dot = metric(original, verified, false, false, 1, 1);
     for negative in [
-        metric(original, None, false, false, 1),
-        metric(original, Some("Arial"), false, false, 1),
-        metric("Any Unknown", verified, false, false, 1),
-        metric(original, verified, true, false, 1),
-        metric(original, verified, false, true, 1),
-        metric(original, verified, false, false, 2),
+        metric(original, None, false, false, 1, 1),
+        metric(original, Some("Arial"), false, false, 1, 1),
+        metric("Any Unknown", verified, false, false, 1, 1),
+        metric(original, verified, true, false, 1, 1),
+        metric(original, verified, false, true, 1, 1),
+        metric(original, verified, false, false, 2, 1),
+        metric(original, verified, false, false, 0, 1),
+        metric(original, verified, false, false, 1, 2),
+        metric(original, verified, false, false, 1, 0),
+        metric("-윤명조320,한컴바탕", None, false, false, 1, 1),
     ] {
         assert_ne!(negative["widthSource"], "metricGlyphFallback", "{negative}");
     }
     assert_eq!(dot["widthSource"], "metricGlyphFallback");
     assert_eq!(dot["aliasResolvedFace"], "Haansoft Batang");
-    let reference = metric("Haansoft Batang", None, false, false, 1);
+    let reference = metric("Haansoft Batang", None, false, false, 1, 1);
     assert_eq!(dot["baseAdvanceHwpunit"], reference["baseAdvanceHwpunit"]);
 }

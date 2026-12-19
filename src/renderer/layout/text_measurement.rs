@@ -1191,6 +1191,11 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             hft_hangul_face: styles.hft_ascii_halfwidth && cs.hft_hangul_face_for_lang(lang_index),
             hft_font_face: cs.hft_hangul_face_for_lang(lang_index),
             hft_fullwidth_dot: cs.hft_fullwidth_dot_for_lang(lang_index),
+            declared_batang_leader: cs
+                .batang_leader_slots
+                .get(lang_index)
+                .copied()
+                .unwrap_or(false),
             font_size: cs.font_size_for_lang(lang_index),
             resolved_font_size: true,
             font_position: (cs.font_position_for_lang(lang_index) != 0)
@@ -2914,6 +2919,8 @@ fn measure_scalar_advance<'a>(
         // 10pt, 자간 -3%의 인쇄 전진은 1.68pt다. 실제 원본의 폭이나
         // 사용자가 선택한 공급자, HFT 및 다른 스타일의 전진은 보존한다.
         let yoon_leader = c == '․'
+            && style.declared_batang_leader
+            && source_ttf
             && embedded.width_px.is_none()
             && !supplied_primary_hit
             && latin.is_none()
