@@ -74,6 +74,7 @@ impl TypesetState {
             current_zone_layout,
             on_first_multicolumn_page,
             pending_body_wide_top_reserve,
+            stored_square_section_flow,
             visible_float_exclusions,
             page_anchored_bands,
             page_band_flow_starts,
@@ -303,6 +304,7 @@ impl TypesetState {
         current_zone_y_offset.append(&mut key, storage)?;
         on_first_multicolumn_page.append(&mut key, storage)?;
         pending_body_wide_top_reserve.append(&mut key, storage)?;
+        stored_square_section_flow.append(&mut key, storage)?;
         inline_box_flow_bottom.append(&mut key, storage)?;
         stored_reset_note_fragments.append(&mut key, storage)?;
         fragment_queued_table_footnotes.append(&mut key, storage)?;
