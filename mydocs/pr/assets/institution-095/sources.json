@@ -1,0 +1,23 @@
+[
+  {
+    "id": "regional-school-symbol",
+    "title": "지역의 미래를 위한 교육혁신, 지역 내 양질의 교육생태계 조성 추진",
+    "publisher": "교육부",
+    "published": "2026-06-10",
+    "publication_url": "https://www.moe.go.kr/boardCnts/viewRenew.do?boardID=294&boardSeq=106407&lev=0&m=020402&s=moe",
+    "download_url": "https://www.moe.go.kr/boardCnts/fileDown.do?m=020402&s=moe&fileSeq=5316089caf9340f6fa7422f5bb225ab0",
+    "license": "KOGL Type 1",
+    "license_url": "https://www.kogl.or.kr/info/licenseType1.do",
+    "excerpt": {
+      "source": "moe-regional-education-brief-2026",
+      "excerpt": "regional-school-symbol",
+      "start": 80,
+      "end": 82,
+      "page": 9,
+      "sha256": "7bb569e68836271988b65982e1a36ed30f8898cead77a41f8c18bd04de82a3f9",
+      "keep_section_host_style": true,
+      "transform": "원래 학교 기호와 학교명, 인원 수를 담은 세 셀만 남겼습니다. 그에 맞게 행과 열 주소, 표 크기를 다시 계산하고 원래의 7행을 담던 문단의 저장 줄을 제거했습니다."
+    },
+    "original_sha256": "b0d5e6038940c6a2ba86f9c9ddccab7f43506b43bbb903e69864ab0dce944582"
+  }
+]
