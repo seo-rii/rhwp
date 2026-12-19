@@ -10,13 +10,103 @@ internal sealed record DocumentSearchResult(DocumentTarget Target, SearchMatch[]
 internal sealed record ReplaceAllResult(EditResult Edit, int ReplacedCount, int SkippedReadOnly, bool OmittedContent);
 internal sealed record SearchRectangle([property: JsonRequired] uint Page, CaretBounds Bounds);
 
+// Keep the first, current and known last pages. Native offsets include read-only
+// matches, while highlights and replaceRange use a page-local index.
+internal sealed class SearchNavigation(DocumentTarget target, string query, bool caseSensitive, bool paging)
+{
+    private const int Size = NativeWorkerDispatcher.MaxSearchMatches;
+    private sealed record Page(int Offset, DocumentSearchResult Result)
+    {
+        public int End => Offset + Result.Matches.Length;
+        public bool IsLast => !Result.Truncated || Result.Matches.Length < Size;
+    }
+
+    private Page? first, current, last;
+    public DocumentSearchResult? Results => current?.Result;
+    public int Index { get; private set; }
+    public int Number => (current?.Offset ?? 0) + Index + 1;
+    public int? Count => last?.End;
+    public int Found { get; private set; }
+    public bool Limited => last?.Result.Truncated == true;
+
+    public bool Matches(DocumentTarget document, string text, bool sensitive) =>
+        target == document && query == text && caseSensitive == sensitive;
+
+    public async Task MoveAsync(int step, Func<int, Task<DocumentSearchResult>> load, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        async Task<Page> Read(int offset)
+        {
+            if (first?.Offset == offset) return first;
+            if (current?.Offset == offset) return current;
+            if (last?.Offset == offset) return last;
+            DocumentSearchResult result = await load(offset);
+            token.ThrowIfCancellationRequested();
+            if (result.Target != target)
+                throw new InvalidDataException("검색 결과의 문서가 변경되었습니다.");
+            return new Page(offset, result);
+        }
+
+        first ??= await Read(0);
+        if (!paging || first.IsLast)
+            last = first;
+        int next = current is null ? (step < 0 ? -1 : 0) : Number - 1 + step;
+        if (next < 0 && last is null)
+            last = await FindLastAsync(first, Read);
+        if (last is not null)
+            next = next < 0 ? Math.Max(0, last.End - 1) : next >= last.End ? 0 : next;
+
+        Page page = await Read(next / Size * Size);
+        if (page.Offset > 0 && page.Result.Matches.Length == 0)
+        {
+            // Truncated also describes a traversal limit. An empty continuation
+            // ends the search even if it still reports truncated.
+            last = current;
+            page = first;
+            next = 0;
+        }
+        else if (page.IsLast)
+            last = page;
+        current = page;
+        Index = next - page.Offset;
+        Found = Math.Max(Found, page.End);
+    }
+
+    private static async Task<Page> FindLastAsync(Page first, Func<int, Task<Page>> read)
+    {
+        // Previous from the first hit requires an unknown tail. Probe powers of
+        // two, then bisect the remaining gap, bounded by Native's 256 KiB index.
+        const int maxPages = 256 * 1024 / Size;
+        Page lower = first;
+        int upper = 1;
+        while (upper < maxPages)
+        {
+            Page probe = await read(upper * Size);
+            if (probe.Result.Matches.Length == 0) break;
+            if (probe.IsLast) return probe;
+            lower = probe;
+            upper *= 2;
+        }
+        while (upper - lower.Offset / Size > 1)
+        {
+            int middle = (upper + lower.Offset / Size) / 2;
+            Page probe = await read(middle * Size);
+            if (probe.Result.Matches.Length == 0) upper = middle;
+            else if (probe.IsLast) return probe;
+            else lower = probe;
+        }
+        return lower;
+    }
+}
+
 internal sealed partial class NativeWorkerDispatcher
 {
     internal const int MaxSearchQueryBytes = 256;
-    private const int MaxSearchMatches = 128;
+    internal const int MaxSearchMatches = 128;
     private const int MaxNativeCellDepth = 32;
     private bool? workerTextSearch;
     private bool? workerReplaceAll;
+    internal bool CanPageSearch { get; private set; }
 
     public Task<bool> CanSearchAsync(CancellationToken cancellation) => Dispatch(token =>
     {
@@ -25,18 +115,24 @@ internal sealed partial class NativeWorkerDispatcher
 
         using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
         workerTextSearch = HasCapability(capabilities.RootElement, "workerTextSearch");
+        CanPageSearch = HasCapability(capabilities.RootElement, "workerSearchTextPage");
         return workerTextSearch.Value;
     }, cancellation);
 
     public Task<DocumentSearchResult> SearchAsync(DocumentTarget expected, string query, bool caseSensitive,
-        CancellationToken cancellation, int maxMatches = MaxSearchMatches) => Dispatch(token =>
+        CancellationToken cancellation, int maxMatches = MaxSearchMatches, int offset = 0) => Dispatch(token =>
     {
         ValidateSearchQuery(query);
         if (maxMatches is < 1 or > MaxSearchMatches)
             throw new ArgumentOutOfRangeException(nameof(maxMatches));
 
-        JsonElement reply = Submit(EnsureWorker(),
-            new { op = "searchText", target = expected, request = new { query, caseSensitive, maxMatches } }, token);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        var request = new { query, caseSensitive, maxMatches };
+        object command = offset == 0
+            ? new { op = "searchText", target = expected, request }
+            : new { op = "searchTextPage", target = expected, request, offset };
+        JsonElement reply = Submit(EnsureWorker(), command, token);
+        // Both commands return the Native SearchText output variant.
         RequireSearchTarget(reply, "searchText", expected);
         SearchData result = Read<SearchData>(reply.GetProperty("result"));
         if (result.Matches is null || result.Matches.Length > maxMatches ||
