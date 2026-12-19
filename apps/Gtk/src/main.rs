@@ -1138,14 +1138,7 @@ impl Viewer {
                 });
             if let Some(work) = action {
                 work
-            } else if page.complete()
-                && !state.editor.composing
-                && page.index == active
-                && state
-                    .accessibility_page
-                    .is_none_or(|loaded| !loaded.same_content(page))
-            {
-                state.accessibility_page = Some(page);
+            } else if state.needs_accessibility(page) {
                 Work::Accessibility(page)
             } else {
                 return;
@@ -1263,16 +1256,12 @@ impl Viewer {
             Work::PageSizes(source, index, _) => self.apply_sizes(source, index, reply),
             Work::LayoutProgress(source) => self.apply_progress(source, reply),
             Work::Accessibility(page) => {
-                let state = self.state.borrow();
-                if state.page.is_some_and(|visible| visible.same_content(page))
-                    && state.requested_page == page.index
-                    && !state.editor.composing
-                {
+                if self.state.borrow_mut().accept_accessibility(page) {
                     if let Ok(Reply::Accessibility(text)) = reply {
                         self.canvas
                             .set_accessible_page(Some(page), &text.description());
                         self.reader
-                            .load(page, text, state.editor.selection.as_ref());
+                            .load(page, text, self.state.borrow().editor.selection.as_ref());
                     } else {
                         self.reader.unavailable(page);
                     }

@@ -40,6 +40,27 @@ impl State {
         self.page.is_some_and(|page| !page.complete())
     }
 
+    pub(super) fn needs_accessibility(&self, page: Page) -> bool {
+        page.complete()
+            && !self.file_busy()
+            && !self.editor.composing
+            && self.requested_page == page.index
+            && self.page.is_some_and(|current| current.same_content(page))
+            && self
+                .accessibility_page
+                .is_none_or(|loaded| !loaded.same_content(page))
+    }
+
+    pub(super) fn accept_accessibility(&mut self, page: Page) -> bool {
+        if !self.needs_accessibility(page) {
+            return false;
+        }
+        // Both text and a displayed "unavailable" result settle this request.
+        // A superseded reply must leave the previous document eligible for a retry.
+        self.accessibility_page = Some(page);
+        true
+    }
+
     pub(super) fn can_show_preview(&self, page: Page) -> bool {
         page.complete()
             && self.requested_page == page.index
@@ -176,6 +197,27 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_read_does_not_suppress_the_next_request_for_the_same_page() {
+        let page = Page::fixture(4, 2, 1, true);
+        let mut state = State {
+            page: Some(page),
+            ..State::default()
+        };
+        assert!(state.needs_accessibility(page));
+        state.file_action = Some(Work::Open("broken.hwp".into(), false));
+        assert!(state.superseded(&Work::Accessibility(page)));
+        assert!(!state.accept_accessibility(page));
+        state.file_action = None;
+        assert!(state.needs_accessibility(page));
+        state.requested_page = 1;
+        assert!(!state.accept_accessibility(page));
+        state.requested_page = 0;
+        assert!(!state.accept_accessibility(Page::fixture(5, 2, 1, true)));
+        assert!(state.accept_accessibility(page));
+        assert!(!state.needs_accessibility(page));
+    }
 
     #[test]
     fn zoom_preview_is_spent_once_and_late_replies_yield_to_navigation_and_edits() {
