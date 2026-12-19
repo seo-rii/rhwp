@@ -977,7 +977,7 @@ impl NativeEditor {
         let paragraph = caret.paragraph as usize;
         let offset = caret.scalar_offset as usize;
         let created = if caret.cell_path.is_empty() {
-            core.create_table_native(section, paragraph, offset, rows, columns)?
+            core.create_editor_block_table(section, paragraph, offset, rows, columns)?
         } else {
             core.create_table_in_cell_by_path_native(
                 section,

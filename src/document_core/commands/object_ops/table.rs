@@ -477,6 +477,30 @@ impl DocumentCore {
             col_count,
             options,
             None,
+            false,
+        )
+    }
+
+    /// 데스크톱 편집기는 새 본문 표의 쪽 영역 제한을 처음부터 켠다.
+    /// 일반 createTable은 기존 문서 자동화·Studio의 제한 없는 표를 유지한다.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_editor_block_table(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        row_count: u16,
+        col_count: u16,
+    ) -> Result<String, HwpError> {
+        self.create_block_table(
+            section_idx,
+            para_idx,
+            char_offset,
+            row_count,
+            col_count,
+            &super::TableCreationOptions::default(),
+            None,
+            true,
         )
     }
 
@@ -492,6 +516,7 @@ impl DocumentCore {
         col_count: u16,
         options: &super::TableCreationOptions,
         row_heights_hu: Option<&[u32]>,
+        restrict_in_page: bool,
     ) -> Result<String, HwpError> {
         use crate::model::paragraph::{CharShapeRef, LineSeg};
         use crate::model::style::{
@@ -682,8 +707,13 @@ impl DocumentCore {
         // 새 블록 표의 본문 영역 제한(table.attr bit 13)을 HWP5 FLAGS와
         // HWPX flowWithText에도 반영한다. 같은 값을 다시 지정하면 편집이 생략된다.
         // 새 표의 기본 번호 종류는 TABLE이다. 캡션의 존재가 번호 범주를 정하지 않는다.
-        let flags: u32 =
-            (2 << 3) | (3 << 8) | (1 << 13) | (4 << 15) | (2 << 18) | (1 << 21) | (2 << 26);
+        let flags: u32 = (2 << 3)
+            | (3 << 8)
+            | (u32::from(restrict_in_page) << 13)
+            | (4 << 15)
+            | (2 << 18)
+            | (1 << 21)
+            | (2 << 26);
         let outer_margin: i16 = 283; // ~1mm
         let mut raw_ctrl_data = vec![0u8; 38];
         raw_ctrl_data[common_obj_offsets::FLAGS].copy_from_slice(&flags.to_le_bytes());
@@ -699,7 +729,7 @@ impl DocumentCore {
         raw_ctrl_data[common_obj_offsets::INSTANCE_ID].copy_from_slice(&instance_id.to_le_bytes());
 
         let mut table = Table {
-            attr: 0x082A2210, // 한컴 기본값 (blank_h_saved.hwp)
+            attr: flags,
             row_count,
             col_count,
             cell_spacing: 0,
@@ -733,7 +763,7 @@ impl DocumentCore {
                 },
                 instance_id,
                 treat_as_char: false,
-                flow_with_text: true,
+                flow_with_text: restrict_in_page,
                 text_wrap: crate::model::shape::TextWrap::TopAndBottom,
                 vert_rel_to: crate::model::shape::VertRelTo::Para,
                 horz_rel_to: crate::model::shape::HorzRelTo::Para,
@@ -1201,6 +1231,7 @@ impl DocumentCore {
                     ..Default::default()
                 },
                 row_heights_hu.filter(|heights| heights.len() == usize::from(row_count)),
+                false,
             );
         }
 

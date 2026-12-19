@@ -1,5 +1,7 @@
 //! 관계형·고정형: table_insert_body_flow의 공개 입력·편집·저장 계약.
-//! 주석 갱신: 2026-11-04T00:23:31+09:00; 직전 파일 변경 커밋: 2026-11-03T21:45:03+09:00 39b4f81f6aab4cc08c6145ed6911db2a8fe5125e.
+//! 주석 갱신 2026-12-20T08:13:23+09:00. 직전 파일 변경 2026-11-19T03:00:33+09:00 (dc5f347ae87f5156247ea14d40ab2b61209b6fc8).
+//! 공개 53회 편집의 저장본 notice-edited.hwpx에서 요약표는 flowWithText=0, pageBreak=NONE이다.
+//! 이 속성은 아래 양식의 기존 측정과 별도로 모델·저장본에서 직접 대조한다.
 //! 측정: 2026-11-03, 96 DPI·색상 경계 보정 전 2px raw 실루엣. notice 편집 상태 전 24쪽 Native 최저 97.74%, fresh WASM 97.46%; 실제 53회 호출의 live 24쪽 97.71%/97.46%, 실제 저장본 교차 재열기 각 24쪽 97.74%/97.46%. 쪽수와 내용 대응·순서·누락·소유·배치 관계를 함께 검사한다.
 //! 정식 증거: mydocs/pr/assets/semanticist21-20261103/validation.md 및 전쪽 TSV·확대 PNG.
 //! 실제 요약표 삽입 요청 뒤에도 기존 본문의 소유·내용·정렬을 유지한다.
@@ -106,12 +108,16 @@ fn relations(core: &DocumentCore, expected: &str) -> Value {
                 .unwrap()
         })
         .collect();
+    let mut summary_pages = Vec::new();
     let mut tail = Vec::new();
     let mut penalty = Vec::new();
     for (page, tree) in pages.iter().enumerate() {
         let mut tables = Vec::new();
         find(tree, "Table", &mut tables);
         for table in tables {
+            if table["pi"] == 1 && table["ci"] == 0 && table["rows"] == 6 && table["cols"] == 3 {
+                summary_pages.push(page + 1);
+            }
             if words(&text(table)).starts_with("감점사항") {
                 penalty.push((page, table));
             }
@@ -140,6 +146,7 @@ fn relations(core: &DocumentCore, expected: &str) -> Value {
         .fold(f64::NEG_INFINITY, f64::max);
     let top_gap = top - box_value(cell, "y");
     let bottom_gap = box_value(cell, "y") + box_value(cell, "h") - bottom;
+    assert_eq!(summary_pages, [1], "독립 Print의 첫 쪽 요약표");
     let checks = json!({
         "independentPageCount": count == 24,
         "tailOwnedByIndependentPage": page == 20,
@@ -151,6 +158,22 @@ fn relations(core: &DocumentCore, expected: &str) -> Value {
     });
     json!({"pageCount":count,"tailPage":page + 1,"cell":cell["bbox"],"lineCount":lines.len(),"topGap":top_gap,"bottomGap":bottom_gap,"centerDifference":(top_gap-bottom_gap).abs(),"actualTailText":text(cell),"expectedTailText":expected,"pass":checks.as_object().unwrap().values().all(|v| v.as_bool() == Some(true)),"checks":checks})
 }
+fn check_summary_properties(core: &DocumentCore) {
+    let summary = core.document().sections[0].paragraphs[1]
+        .controls
+        .iter()
+        .find_map(|control| match control {
+            Control::Table(table) => Some(table),
+            _ => None,
+        })
+        .expect("삽입한 요약표");
+    assert_eq!((summary.row_count, summary.col_count), (6, 3));
+    assert_eq!(summary.page_break, rhwp::model::table::TablePageBreak::None);
+    assert!(!summary.common.flow_with_text);
+    assert_eq!(summary.attr & (1 << 13), 0);
+    assert_eq!(summary.common.attr & (1 << 13), 0);
+}
+
 #[test]
 fn inserted_summary_keeps_existing_body_flow_live_and_after_reopen() {
     let input = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/pic-in-table-01.hwp"))
@@ -190,11 +213,13 @@ fn inserted_summary_keeps_existing_body_flow_live_and_after_reopen() {
     let _ = core.page_count();
     replay(&mut core, &trace);
     // 저장으로 live 측정 캐시를 교체하기 전에 실제 편집 결과부터 검사한다.
+    check_summary_properties(&core);
     let live = relations(&core, &expected[0]);
     let saved = core.export_hwpx_native().unwrap();
     let mut reopened = DocumentCore::from_bytes(&saved).unwrap();
     reopened.convert_to_editable_native().unwrap();
     reopened.set_hangul2024_compat(false);
+    check_summary_properties(&reopened);
     let reopened_result = relations(&reopened, &expected[0]);
     assert_eq!(
         live["pass"], true,
@@ -204,4 +229,6 @@ fn inserted_summary_keeps_existing_body_flow_live_and_after_reopen() {
         reopened_result["pass"], true,
         "재열기 후 원본 본문 소유·내용·정렬: {reopened_result}"
     );
+    let hwp = core.export_hwp_native().unwrap();
+    check_summary_properties(&DocumentCore::from_bytes(&hwp).unwrap());
 }
