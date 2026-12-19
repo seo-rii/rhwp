@@ -1096,6 +1096,25 @@ pub(crate) fn declared_row_height_px(table: &Table, row: usize, dpi: f64) -> f64
         .fold(0.0f64, f64::max)
 }
 
+/// [#2063, #9703] 측정과 크기 고정 모두 한 번의 셀 순회로 행별 선언 높이를 구한다.
+/// 병합 칸과 범위 밖의 행은 단일 행의 높이를 결정하지 않는다.
+fn collect_declared_rows<'a>(
+    cells: impl IntoIterator<Item = &'a crate::model::table::Cell>,
+    declared: &mut [f64],
+    dpi: f64,
+    mut visit: impl FnMut(usize, &'a crate::model::table::Cell),
+) {
+    declared.fill(0.0);
+    for cell in cells {
+        let row = usize::from(cell.row);
+        if cell.row_span != 1 || row >= declared.len() {
+            continue;
+        }
+        declared[row] = declared[row].max(hwpunit_to_px(cell.height as i32, dpi));
+        visit(row, cell);
+    }
+}
+
 /// [#2063] 행별 선언 높이와 저장 줄 없는 칸의 존재를 한 번의 셀 순회로 구한다.
 /// 한 행에서 선언 높이가 가장 큰 칸과 재조판되는 칸은 서로 다를 수 있다.
 fn measure_declared_rows<'a, S: crate::storage::Storage>(
@@ -1106,21 +1125,15 @@ fn measure_declared_rows<'a, S: crate::storage::Storage>(
     storage: &S,
 ) -> Result<f64, S::Error> {
     debug_assert_eq!(declared.len(), row_heights.len());
-    declared.fill(0.0);
     let mut reflowed = storage.filled(declared.len(), false)?;
-    for cell in cells {
-        let row = usize::from(cell.row);
-        if cell.row_span != 1 || row >= declared.len() {
-            continue;
-        }
-        declared[row] = declared[row].max(hwpunit_to_px(cell.height as i32, dpi));
+    collect_declared_rows(cells, declared, dpi, |row, cell| {
         if !reflowed[row] {
             reflowed[row] = cell
                 .paragraphs
                 .iter()
                 .any(crate::renderer::para_has_no_stored_line_segs);
         }
-    }
+    });
     Ok((0..declared.len())
         .filter(|&row| reflowed[row])
         .map(|row| (row_heights[row] - declared[row]).max(0.0))
@@ -1150,12 +1163,19 @@ pub(crate) fn undersized_plain_stored_cell(
 /// 약 17px(=1282HU)이다. 크기 고정을 끈 같은 표는 내용만큼 약 187px 로 커진다.
 /// 행 선언(세로 병합 없는 칸)이 없는 행은 측정값을 그대로 둔다. 측정과 배치가 같은
 /// 행 높이를 쓰도록 두 경로가 이 함수를 같은 단계에서 호출한다.
-pub(crate) fn keep_size_protected_declared_rows(table: &Table, row_heights: &mut [f64], dpi: f64) {
+pub(crate) fn keep_size_protected_declared_rows(
+    table: &Table,
+    row_heights: &mut [f64],
+    scratch: &mut [f64],
+    dpi: f64,
+) {
     if !table.common.size_protect {
         return;
     }
-    for (row, height) in row_heights.iter_mut().enumerate() {
-        let declared = declared_row_height_px(table, row, dpi);
+    // 병합 칸 배분이 끝난 행 버퍼를 재사용한다.
+    debug_assert_eq!(scratch.len(), row_heights.len());
+    collect_declared_rows(&table.cells, scratch, dpi, |_, _| {});
+    for (height, &declared) in row_heights.iter_mut().zip(scratch.iter()) {
         if declared > 0.0 {
             *height = declared;
         }
@@ -5912,7 +5932,7 @@ let body_height=match nested_body_heights
             &mut content_row_floor,
             self.dpi,
         );
-        let initial_span_rows = crate::storage::try_clone(&row_heights, storage)?;
+        let mut initial_span_rows = crate::storage::try_clone(&row_heights, storage)?;
         let mut span_content_requirements = Vec::new();
         // 2-b단계: 병합 셀에서 미지 행 높이를 반복적으로 해결
         {
@@ -6425,7 +6445,12 @@ let body_height=match nested_body_heights
                 );
             }
         }
-        keep_size_protected_declared_rows(table, &mut row_heights, self.dpi);
+        keep_size_protected_declared_rows(
+            table,
+            &mut row_heights,
+            &mut initial_span_rows,
+            self.dpi,
+        );
 
         // Measurement and paint consume the same independently closed saved
         // row boxes, before any declared-height fitting can redistribute them.
