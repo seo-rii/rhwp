@@ -390,7 +390,25 @@ impl SkiaTextReplay<'_> {
                 }
 
                 let metric_source = text;
-                let text = expand_pua_render_text_in_style(text, style);
+                // A spacing dot can be a projection of a Hangul tone mark.
+                // Record its display index after expansion, since one source
+                // scalar (e.g. an old Hangul PUA) can occupy several positions.
+                let mut tone_marks = Vec::new();
+                let text = if self.pdf_fonts.is_some() && text.contains('\u{302e}') {
+                    let mut display = String::with_capacity(text.len());
+                    let mut offset = 0;
+                    for part in text.split_inclusive('\u{302e}') {
+                        let expanded = expand_pua_render_text_in_style(part, style);
+                        offset += expanded.chars().count();
+                        if part.ends_with('\u{302e}') && expanded.ends_with('·') {
+                            tone_marks.push(offset - 1);
+                        }
+                        display.push_str(&expanded);
+                    }
+                    display
+                } else {
+                    expand_pua_render_text_in_style(text, style)
+                };
                 let text = text.as_str();
                 let symbol_sources =
                     crate::renderer::implicit_symbol::sources(metric_source, text, style);
@@ -437,14 +455,18 @@ impl SkiaTextReplay<'_> {
                 };
                 let pdf_bullet_font = std::cell::OnceCell::new();
                 let pdf_dot_font = std::cell::OnceCell::new();
+                let pdf_tone_font = std::cell::OnceCell::new();
                 let draw_pdf_symbol = |slot: &std::cell::OnceCell<Option<Font>>,
                                        symbol: char,
                                        origin: (f32, f32),
                                        advance: f32| {
                     let Some(font) = slot.get_or_init(|| {
                         super::pdf_fonts::semantic_symbol_font(
+                            self.pdf_fonts?,
                             self.font_mgr,
                             self.bundled_typefaces,
+                            self.custom_typefaces,
+                            &typeface_chain,
                             font_size,
                             symbol,
                         )
@@ -541,8 +563,14 @@ impl SkiaTextReplay<'_> {
                     let [dx, dy]: [f32; 2] = effect.unwrap_or_default();
                     // Even a zero-offset shadow is a separate decorative pass.
                     // Explicit stroke already draws the glyph as text in PDF.
-                    let semantic_fill =
-                        self.pdf_fonts.is_some() && effect.is_none() && style.text_paint.is_none();
+                    let pdf_pass = self.pdf_fonts.is_some() && effect.is_none();
+                    let semantic_fill = pdf_pass && style.text_paint.is_none();
+                    // Vector symbols have no glyph in either paint pass.
+                    // Publish text once, on the fill or the sole stroke.
+                    let symbol_pass = pdf_pass
+                        && style
+                            .text_paint
+                            .is_none_or(|explicit| explicit.paint.fill == stroke_width.is_none());
                     let mut text_paint = Paint::default();
                     text_paint.set_anti_alias(true);
                     text_paint.set_color(color);
@@ -750,7 +778,7 @@ impl SkiaTextReplay<'_> {
                                     canvas.draw_path(&outline.detach(), &text_paint);
                                 }
                             }
-                            if self.pdf_fonts.is_some()
+                            if symbol_pass
                                 && symbol_sources
                                     .as_deref()
                                     .and_then(|source| source.get(*char_idx))
@@ -822,8 +850,13 @@ impl SkiaTextReplay<'_> {
                             );
                             // #8480: keep the circle as the only visible ink. Publish the
                             // source dot once, excluding shadows and relief passes.
-                            if pdf_source == Some("·") && stroke_width.is_none() {
-                                draw_pdf_symbol(&pdf_dot_font, '·', (char_x, y as f32), advance);
+                            if symbol_pass {
+                                let (font, source) = if tone_marks.binary_search(char_idx).is_ok() {
+                                    (&pdf_tone_font, '\u{302e}')
+                                } else {
+                                    (&pdf_dot_font, '·')
+                                };
+                                draw_pdf_symbol(font, source, (char_x, y as f32), advance);
                             }
                             continue;
                         }

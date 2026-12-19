@@ -1,6 +1,6 @@
 //! 관계형. #8480 가운뎃점을 포함한 원문과 Direct PDF에서 추출한 문자열·문자 수를 대조한다.
-//! 주석을 2026-12-20T04:37:47+09:00에 갱신했다.
-//! saved/blank2010.hwp에 본문을 삽입하는 합성 입력으로 PDF 검색·복사 순서만 검사한다.
+//! 주석을 2026-12-20T05:14:31+09:00에 갱신했다.
+//! saved/blank2010.hwp에 본문을 삽입하는 합성 입력으로 PDF에서 검색·복사한 문자와 순서를 검사한다.
 //! 실제 문서의 시각 출력과 좌표를 단언하지 않아 Native·WASM raw는 해당하지 않는다.
 //! 별도 대조 문서는 samples/issue8480/prism-1351000-202000035.hwp와
 //! pdf/issue8480/prism-1351000-202000035-2024.pdf 17쪽이다.
@@ -10,16 +10,37 @@
     not(target_arch = "wasm32")
 ))]
 
+use rhwp::{model::style::CharShape, DocumentCore};
+
+fn extracted_text(source: &str, configure: impl Fn(&mut CharShape)) -> String {
+    let mut core = DocumentCore::from_bytes(include_bytes!("../../saved/blank2010.hwp")).unwrap();
+    let mut doc = core.document().clone();
+    for style in &mut doc.doc_info.char_shapes {
+        configure(style);
+    }
+    core.set_document(doc);
+    core.set_hangul2024_compat(true);
+    core.insert_text_native(0, 0, 0, source).unwrap();
+    let bytes = if source.contains('\u{302e}') {
+        // Supply a licensed face with U+302E even on a minimal Linux host.
+        let mut options = rhwp::renderer::pdf::DirectPdfExportOptions::default();
+        options.font_paths.push(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("ttfs/opensource/NotoSansKR-ExtraLight.ttf"),
+        );
+        core.render_pages_pdf_direct_native_with_options(&[0], &options)
+            .unwrap()
+    } else {
+        core.render_page_pdf_direct_native(0).unwrap()
+    };
+    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(bytes, Default::default()).unwrap();
+    pdf.extract_text(0).unwrap().split_whitespace().collect()
+}
+
 #[test]
 fn direct_pdf_preserves_vector_middle_dots_in_reading_order() {
-    let mut doc =
-        rhwp::DocumentCore::from_bytes(include_bytes!("../../saved/blank2010.hwp")).unwrap();
-    doc.set_hangul2024_compat(true);
     let source = "BF·편의증진 기술·제품개발 BF · 편의시설";
-    doc.insert_text_native(0, 0, 0, source).unwrap();
-    let bytes = doc.render_page_pdf_direct_native(0).unwrap();
-    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(bytes, Default::default()).unwrap();
-    let actual: String = pdf.extract_text(0).unwrap().split_whitespace().collect();
+    let actual = extracted_text(source, |_| {});
     let expected: String = source.split_whitespace().collect();
     assert!(actual.contains(&expected), "{actual}");
     assert_eq!(
@@ -27,4 +48,60 @@ fn direct_pdf_preserves_vector_middle_dots_in_reading_order() {
         source.matches('·').count(),
         "{actual}"
     );
+}
+
+#[test]
+fn direct_pdf_publishes_each_vector_dot_once_across_paint_passes() {
+    use rhwp::model::text_paint::TextPaint;
+
+    let source = "A·B · C";
+    for paint in [
+        "outline",
+        "emboss",
+        "engrave",
+        "shadow",
+        "stroke",
+        "fill_stroke",
+    ] {
+        let actual = extracted_text(source, |style| match paint {
+            "outline" => style.outline_type = 1,
+            "emboss" => style.emboss = true,
+            "engrave" => style.engrave = true,
+            "shadow" => style.shadow_type = 1,
+            "stroke" | "fill_stroke" => {
+                style.text_paint = Some(TextPaint {
+                    fill: paint == "fill_stroke",
+                    width_mpt: 300,
+                    stroke_color: 0,
+                    fill_alpha: 255,
+                    stroke_alpha: 255,
+                    line_join: 0,
+                    miter_limit_milli: 2000,
+                });
+            }
+            _ => unreachable!(),
+        });
+        assert_eq!(
+            actual.matches('·').count(),
+            source.matches('·').count(),
+            "{paint} {actual}"
+        );
+    }
+}
+
+#[test]
+fn direct_pdf_does_not_turn_a_hangul_tone_mark_into_a_searchable_middle_dot() {
+    let source = "\u{302e} 가·나 ·\u{302e}";
+    let actual = extracted_text(source, |_| {});
+    assert_eq!(
+        actual.matches('·').count(),
+        source.matches('·').count(),
+        "{actual}"
+    );
+    assert_eq!(
+        actual.matches('\u{302e}').count(),
+        source.matches('\u{302e}').count(),
+        "{actual}"
+    );
+    assert!(actual.contains("가·나"), "{actual}");
 }
