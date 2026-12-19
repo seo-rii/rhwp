@@ -438,7 +438,7 @@ impl Viewer {
     }
 
     fn choose_pdf(self: &Rc<Self>, whole_document: bool) {
-        if self.chooser.borrow().is_some() || self.state.borrow().file_busy() {
+        if self.chooser.borrow().is_some() || !self.can_queue_feature() {
             return;
         }
         let Some(source) = self.state.borrow().source.clone() else {
@@ -494,6 +494,7 @@ impl Viewer {
     pub(super) fn can_queue_feature(&self) -> bool {
         let state = self.state.borrow();
         !state.file_busy()
+            && self.require_complete_layout()
             && state.feature.is_none()
             && state.page.is_some()
             && !matches!(state.pending, Some(Work::Feature { .. }))

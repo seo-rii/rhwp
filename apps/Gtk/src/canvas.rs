@@ -127,18 +127,26 @@ impl PageCanvas {
     }
 
     pub fn set_geometry(&self, page: Page, zoom: f64) {
+        self.set_geometries(&[page], zoom);
+    }
+
+    pub fn set_geometries(&self, pages: &[Page], zoom: f64) {
+        let Some(&page) = pages.first() else { return };
         let (width, height) = {
             let mut layout = self.imp().layout.borrow_mut();
             if self.imp().zoom.get() == zoom
                 && layout.as_ref().is_some_and(|l| {
-                    l.count == page.count() && l.measured(page.index) == Some(page.size)
+                    l.count == page.count()
+                        && pages.iter().all(|p| l.measured(p.index) == Some(p.size))
                 })
             {
                 return;
             }
             let layout = layout.get_or_insert_with(|| DocumentLayout::new(page.count(), page.size));
             layout.count = page.count();
-            layout.measure(page.index, page.size);
+            for p in pages {
+                layout.measure(p.index, p.size);
+            }
             layout.extent(zoom)
         };
         self.imp().zoom.set(zoom);
@@ -152,6 +160,17 @@ impl PageCanvas {
         if let Some(layout) = self.imp().layout.borrow_mut().as_mut() {
             layout.invalidate(page.count());
         }
+    }
+
+    pub fn discard_provisional_layout(&self, page: Page) {
+        // The final page count can change fields on already painted sheets.
+        self.imp().sheets.borrow_mut().clear();
+        self.imp().failed_sizes.borrow_mut().clear();
+        self.imp().layout.replace(None);
+        let (first, last) = self.imp().visible.get();
+        let end = page.count().saturating_sub(1);
+        self.imp().visible.set((first.min(end), last.min(end)));
+        self.queue_draw();
     }
 
     pub fn visible_pages(&self) -> RangeInclusive<u32> {
@@ -257,7 +276,7 @@ impl PageCanvas {
 
     pub fn set_accessible_page(&self, page: Option<Page>, text: &str) {
         if let Some(p) = page {
-            self.set_accessible_label(p.index, p.count(), text);
+            self.set_accessible_label(p.index, p, text);
         } else {
             self.update_property(&[
                 gtk::accessible::Property::Label("문서"),
@@ -265,8 +284,8 @@ impl PageCanvas {
             ]);
         }
     }
-    pub fn set_accessible_label(&self, index: u32, count: u32, text: &str) {
-        let label = format!("문서 {}쪽, 전체 {}쪽", index + 1, count);
+    pub fn set_accessible_label(&self, index: u32, page: Page, text: &str) {
+        let label = page.accessible_label(index);
         self.update_property(&[
             gtk::accessible::Property::Label(&label),
             gtk::accessible::Property::Description(text),

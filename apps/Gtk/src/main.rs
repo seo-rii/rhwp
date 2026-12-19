@@ -6,6 +6,7 @@ mod preview;
 mod thumbnail;
 mod ui_editing;
 mod ui_features;
+mod ui_layout;
 mod ui_objects;
 mod ui_print;
 mod ui_reading;
@@ -40,6 +41,7 @@ const DEFAULT_ZOOM: usize = 3;
 enum Work {
     /// The flag asks for a PDF's body as editable paragraphs.
     Open(PathBuf, bool),
+    CancelOpen,
     New,
     OpenRecovery(RecoveryFile),
     CaptureRecovery {
@@ -50,7 +52,8 @@ enum Work {
     ReadCapabilities,
     Accessibility(Page),
     Close,
-    Page(u32),
+    LayoutProgress(Page),
+    PageSizes(Page, u32, u32),
     Render(Page, Viewport, bool),
     TypingBand(Page, Viewport, bool),
     Edit {
@@ -69,6 +72,7 @@ enum Work {
 
 enum Reply {
     Page(Page),
+    Pages(Vec<Page>),
     Opened(native::Opened),
     Frame(Frame),
     Scene(native::graphics::Scene),
@@ -83,6 +87,7 @@ enum Reply {
 struct Backend {
     requests: SyncSender<Work>,
     stopped: Arc<AtomicBool>,
+    cancel_open: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
@@ -92,6 +97,8 @@ impl Backend {
         let (outgoing, replies) = async_channel::bounded(1);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
+        let cancel_open = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel_open.clone();
         let thread = std::thread::Builder::new()
             .name("rhwp-native-owner".into())
             .spawn(move || {
@@ -103,7 +110,7 @@ impl Backend {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let response = execute(&mut worker, &mut candidate, work, &stop);
+                    let response = execute(&mut worker, &mut candidate, work, &stop, &cancelled);
                     if stop.load(Ordering::Relaxed) || outgoing.send_blocking(response).is_err() {
                         break;
                     }
@@ -113,6 +120,7 @@ impl Backend {
             Self {
                 requests,
                 stopped,
+                cancel_open,
                 thread,
             },
             replies,
@@ -121,6 +129,7 @@ impl Backend {
 
     fn stop(self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.cancel_open.store(true, Ordering::Relaxed);
         drop(self.requests);
         if self.thread.join().is_err() {
             eprintln!("Native 문서 worker가 비정상적으로 종료됐습니다.");
@@ -133,10 +142,11 @@ fn execute(
     candidate: &mut Option<Worker>,
     work: Work,
     stop: &AtomicBool,
+    cancel_open: &AtomicBool,
 ) -> Result<Reply> {
     let worker = match worker {
         Ok(worker) => worker,
-        Err(_) if matches!(work, Work::Close) => return Ok(Reply::Done),
+        Err(_) if matches!(work, Work::Close | Work::CancelOpen) => return Ok(Reply::Done),
         Err(error) => bail!("{error}"),
     };
     match work {
@@ -151,9 +161,14 @@ fn execute(
             drop(candidate.take());
             // A failed open drops the candidate; the current document stays open.
             let mut opened = worker.sibling()?;
-            let document = opened.open_file(&path, pdf_editable, stop)?;
+            let document = opened.open_file(&path, pdf_editable, true, cancel_open)?;
             *candidate = Some(opened);
             Ok(Reply::Opened(document))
+        }
+        Work::CancelOpen => {
+            // A late success still belongs to the private candidate, never the viewer.
+            drop(candidate.take());
+            Ok(Reply::Done)
         }
         Work::OpenRecovery(file) => {
             drop(candidate.take());
@@ -181,9 +196,12 @@ fn execute(
             worker.close_document(stop)?;
             Ok(Reply::Done)
         }
-        Work::Page(index) => worker.page(index, stop).map(Reply::Page),
+        Work::LayoutProgress(page) => worker.layout_progress(page, stop).map(Reply::Page),
+        Work::PageSizes(page, index, last) => worker
+            .visible_sizes(page, index, last, stop)
+            .map(Reply::Pages),
         Work::Render(page, view, gl) | Work::TypingBand(page, view, gl) => {
-            if gl {
+            if gl && page.complete() {
                 match worker.scene(page, view.scale / view.zoom, stop) {
                     Ok(Some(scene)) => return Ok(Reply::Scene(scene)),
                     Ok(None) => {}
@@ -212,6 +230,7 @@ struct State {
     pending: Option<Work>,
     page: Option<Page>,
     requested_page: u32,
+    layout_poll: ui_layout::Poll,
     needs_typing_band: bool,
     zoom: usize,
     source: Option<PathBuf>,
@@ -238,6 +257,7 @@ impl Default for State {
             pending: None,
             page: None,
             requested_page: 0,
+            layout_poll: ui_layout::Poll::Idle,
             needs_typing_band: false,
             zoom: DEFAULT_ZOOM,
             source: None,
@@ -268,6 +288,7 @@ impl State {
                 self.pending,
                 Some(
                     Work::Open(..)
+                        | Work::CancelOpen
                         | Work::New
                         | Work::OpenRecovery(_)
                         | Work::Close
@@ -679,7 +700,12 @@ impl Viewer {
     }
 
     fn file_action(self: &Rc<Self>, work: Work) {
-        if self.state.borrow().file_busy() {
+        let opening = self.state.borrow().opening();
+        if opening && matches!(work, Work::Close) {
+            self.begin_file_action(Work::CancelOpen);
+            return;
+        }
+        if self.state.borrow().file_busy() && !opening {
             self.show_status("현재 문서 작업이 끝난 뒤 다시 시도해 주세요.");
             return;
         }
@@ -691,9 +717,15 @@ impl Viewer {
     }
 
     fn begin_file_action(self: &Rc<Self>, work: Work) {
+        if matches!(self.state.borrow().pending, Some(Work::Open(..)))
+            && let Some(backend) = self.backend.borrow().as_ref()
+        {
+            backend.cancel_open.store(true, Ordering::Relaxed);
+        }
         self.show_status(match work {
             Work::New => "새 문서를 만드는 중…",
             Work::Open(..) | Work::OpenRecovery(_) => "문서를 여는 중…",
+            Work::CancelOpen => "문서 열기를 취소하는 중…",
             Work::Save { .. } => "문서를 저장하는 중…",
             _ => "",
         });
@@ -762,7 +794,7 @@ impl Viewer {
             if changed {
                 self.reader.clear();
                 if let Some(page) = self.state.borrow().page {
-                    self.canvas.set_accessible_label(index, page.count(), "");
+                    self.canvas.set_accessible_label(index, page, "");
                 }
                 self.refresh_controls();
             }
@@ -920,15 +952,18 @@ impl Viewer {
         let state = self.state.borrow();
         let usable = !state.file_busy();
         if let Some(page) = state.page {
-            let status = format!("{} / {}", state.requested_page + 1, page.count());
+            let status = page.count_label(state.requested_page);
             if self.page_label.label() != status.as_str() {
                 self.page_label.set_label(&status);
+                self.page_label.set_tooltip_text(
+                    (!page.complete())
+                        .then_some("표시된 쪽까지 준비됐습니다. 전체 쪽수를 계산하고 있습니다."),
+                );
                 self.restore_toolbar.set_label(&status);
                 self.restore_toolbar
                     .update_property(&[gtk::accessible::Property::Label(&format!(
-                        "현재 {}쪽, 전체 {}쪽. 도구 막대 표시",
-                        state.requested_page + 1,
-                        page.count()
+                        "{}. 도구 막대 표시",
+                        page.accessible_label(state.requested_page)
                     ))]);
             }
             self.previous
@@ -937,6 +972,7 @@ impl Viewer {
                 .set_sensitive(usable && state.requested_page + 1 < page.count());
         } else {
             self.page_label.set_label("—");
+            self.page_label.set_tooltip_text(None);
             self.previous.set_sensitive(false);
             self.next.set_sensitive(false);
         }
@@ -999,6 +1035,8 @@ impl Viewer {
             Work::Feature { page, feature }
         } else if let Some(action) = state.file_action.take() {
             action
+        } else if let Some(page) = state.take_layout_poll() {
+            Work::LayoutProgress(page)
         } else if let Some(page) = state
             .page
             .filter(|_| std::mem::take(&mut state.capture_recovery))
@@ -1025,7 +1063,11 @@ impl Viewer {
                 .chain(scale.filter(|p| *p != active))
                 .find_map(|index| {
                     if self.canvas.needs_size(index) {
-                        return Some(Work::Page(index));
+                        return Some(Work::PageSizes(
+                            page,
+                            index,
+                            *self.canvas.visible_pages().end(),
+                        ));
                     }
                     let sheet = page.at(index, self.canvas.measured(index)?);
                     let view = self.visible(sheet, zoom)?;
@@ -1042,7 +1084,8 @@ impl Viewer {
                 });
             if let Some(work) = action {
                 work
-            } else if !state.editor.composing
+            } else if page.complete()
+                && !state.editor.composing
                 && page.index == active
                 && state
                     .accessibility_page
@@ -1056,11 +1099,12 @@ impl Viewer {
         } else {
             return;
         };
-        let sent = self
-            .backend
-            .borrow()
-            .as_ref()
-            .is_some_and(|backend| backend.requests.try_send(work.clone()).is_ok());
+        let sent = self.backend.borrow().as_ref().is_some_and(|backend| {
+            if matches!(work, Work::Open(..)) {
+                backend.cancel_open.store(false, Ordering::Relaxed);
+            }
+            backend.requests.try_send(work.clone()).is_ok()
+        });
         if sent {
             state.pending = Some(work);
         } else {
@@ -1074,21 +1118,12 @@ impl Viewer {
         };
         // If a newer file was requested, none of the previous file's replies
         // may populate the canvas or update the title and controls.
-        if self.state.borrow().file_action.is_some()
-            && matches!(
-                work,
-                Work::Open(..)
-                    | Work::OpenRecovery(_)
-                    | Work::New
-                    | Work::Page(_)
-                    | Work::Render(..)
-                    | Work::TypingBand(..)
-            )
-        {
+        if self.state.borrow().superseded(&work) {
             self.queue_refresh();
             return;
         }
         match work {
+            Work::CancelOpen => self.show_status("문서 열기를 취소했습니다."),
             Work::New => match reply {
                 Ok(Reply::Page(page)) => {
                     self.adopt_opened_page(page, PathBuf::from("새 문서.hwpx"), true, None)
@@ -1171,27 +1206,8 @@ impl Viewer {
                 }
                 result => self.show_status(&failure("문서를 닫을 수 없습니다.", result)),
             },
-            Work::Page(index) => match reply {
-                Ok(Reply::Page(page)) => {
-                    let mut state = self.state.borrow_mut();
-                    if state
-                        .page
-                        .is_some_and(|current| current.same_document_revision(page))
-                    {
-                        if state.requested_page == index {
-                            state.page = Some(page);
-                        }
-                        let zoom = state.scale();
-                        drop(state);
-                        self.canvas.set_geometry(page, zoom);
-                        self.viewport_changed(false);
-                    }
-                }
-                result => {
-                    self.canvas.failed_size(index);
-                    self.show_status(&failure("쪽을 열 수 없습니다.", result));
-                }
-            },
+            Work::PageSizes(source, index, _) => self.apply_sizes(source, index, reply),
+            Work::LayoutProgress(source) => self.apply_progress(source, reply),
             Work::Accessibility(page) => {
                 let state = self.state.borrow();
                 if state.page.is_some_and(|visible| visible.same_content(page))
@@ -1292,6 +1308,7 @@ impl Viewer {
             }
         }
         self.refresh_controls();
+        self.schedule_layout_poll();
         self.queue_refresh();
     }
 
@@ -1335,7 +1352,12 @@ impl Viewer {
         };
         if !band {
             self.canvas.mark_attempt(page, view);
-            self.show_status(&failure("문서를 그릴 수 없습니다.", result));
+            if page.complete() {
+                self.show_status(&failure("문서를 그릴 수 없습니다.", result));
+            } else {
+                // Completion can retire an in-flight prefix frame.
+                self.state.borrow_mut().request_layout_poll();
+            }
         }
     }
 

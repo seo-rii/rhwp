@@ -198,7 +198,7 @@ impl Viewer {
             if viewer.close_approved.get() {
                 return glib::Propagation::Proceed;
             }
-            if viewer.state.borrow().file_busy() {
+            if viewer.state.borrow().file_busy() && !viewer.state.borrow().opening() {
                 viewer.show_status("현재 문서 작업이 끝난 뒤 창을 닫아 주세요.");
                 return glib::Propagation::Stop;
             }
@@ -215,6 +215,9 @@ impl Viewer {
     }
 
     fn request_context_menu(self: &Rc<Self>, x: f64, y: f64, word: bool) {
+        if !self.require_complete_layout() {
+            return;
+        }
         let Some(source) = self.state.borrow().page else {
             return;
         };
@@ -458,6 +461,10 @@ impl Viewer {
     }
 
     fn enqueue_edit(&self, page: u32, edit: Edit) {
+        // Never replay a provisional hit target after a table has repaginated.
+        if !self.require_complete_layout() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         if state.file_busy() {
             return;
@@ -529,6 +536,9 @@ impl Viewer {
     }
 
     fn choose_save(self: &Rc<Self>) {
+        if !self.require_complete_layout() {
+            return;
+        }
         if self.chooser.borrow().is_some() || self.state.borrow().file_busy() {
             return;
         }
@@ -579,6 +589,9 @@ impl Viewer {
     }
 
     fn save_document(self: &Rc<Self>, path: Option<PathBuf>) {
+        if !self.require_complete_layout() {
+            return;
+        }
         if path.is_none() && self.state.borrow().needs_save_as {
             self.choose_save();
             return;
