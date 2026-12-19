@@ -4,7 +4,7 @@ use super::{Document, Frame, FrameInfo, Page, PageSize, Target, Worker};
 use crate::viewport::Viewport;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // An older ABI 1 library has only synchronous opens.
 pub(super) fn complete() -> bool {
@@ -177,6 +177,21 @@ fn parse_batch(mut response: Value, page: Page, first: u32, count: u32) -> Resul
         .collect()
 }
 
+fn retry_first_size(
+    page: Page,
+    first: u32,
+    current: Document,
+    read: impl FnOnce(u32) -> Result<Page>,
+) -> Result<Vec<Page>> {
+    ensure!(
+        page.document.accepts(current)
+            && page.document.layout_generation == current.layout_generation
+            && first < page.count(),
+        "쪽 배치가 변경되었습니다."
+    );
+    Ok(vec![read(first)?])
+}
+
 fn preview_view(response: &Value, page: Page, requested: Viewport) -> Result<Viewport> {
     let scale = response["scale"]
         .as_f64()
@@ -231,7 +246,7 @@ impl Worker {
 
     fn read_layout(&self, document: Document, stop: &AtomicBool) -> Result<Document> {
         let mut response = self.submit(json!({"op": "info"}), stop)?;
-        let next = Document::from_open(response["info"].take(), true)?;
+        let next = Document::from_open(response["info"].take(), self.paging.viewport)?;
         ensure!(
             document.accepts(next),
             "문서 조판 응답이 현재 문서와 일치하지 않습니다."
@@ -274,14 +289,23 @@ impl Worker {
         let pages = if count == 1 {
             vec![self.page(first, stop)?]
         } else {
-            let response = self.submit(
+            self.submit(
                 json!({
                     "op": "pageSizes", "target": page.document.target,
                     "firstPage": first, "pageCount": count
                 }),
                 stop,
-            )?;
-            parse_batch(response, page, first, count)?
+            )
+            .and_then(|response| parse_batch(response, page, first, count))
+            .or_else(|error| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                // A bad prefetched sheet must not blacklist the visible one.
+                // Only try the single-page operation once, on a fresh layout stamp.
+                let current = self.read_layout(page.document, stop)?;
+                retry_first_size(page, first, current, |index| self.page(index, stop))
+            })?
         };
         // Neither pageSize nor pageSizes carries a layout generation.
         if !page.complete() {
@@ -402,6 +426,27 @@ mod tests {
         let mut invalid = reply;
         invalid["sizes"][1]["width"] = json!(0);
         assert!(parse_batch(invalid, page, 3, 2).is_err());
+    }
+
+    #[test]
+    fn a_bad_prefetch_can_only_retry_the_first_page_of_the_same_layout() {
+        let page = Page::fixture(7, 5, 1, false);
+        let invalid = json!({"kind":"pageSizes","target":page.document.target, "firstPage": 3,
+            "sizes": [{"width":600, "height":800}, {"width":0, "height":600}]});
+        let pages = parse_batch(invalid, page, 3, 2)
+            .or_else(|_| {
+                retry_first_size(page, 3, Page::fixture(7, 6, 1, false).document, |index| {
+                    assert_eq!(index, 3);
+                    Ok(page.at(index, page.size))
+                })
+            })
+            .unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].index, 3);
+        for other in [Page::fixture(8, 5, 1, false), Page::fixture(7, 5, 2, true)] {
+            assert!(retry_first_size(page, 3, other.document, |_| panic!("stale retry")).is_err());
+        }
+        assert!(retry_first_size(page, 3, page.document, |_| anyhow::bail!("failed")).is_err());
     }
 
     #[test]
