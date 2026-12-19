@@ -1210,12 +1210,25 @@ pub(crate) fn try_resolve_single_char_style<A: storage::Storage>(
     let mut latin_declared_hft = false;
     let latin_slot_explicit = false;
 
-    for lang in 0..LANG_COUNT {
+    let mut batang_leader_slots = [false; LANG_COUNT];
+    for (lang, batang_leader) in batang_leader_slots.iter_mut().enumerate() {
         let font_id = cs.font_ids[lang];
         let source_font = doc_info
             .font_faces
             .get(lang)
             .and_then(|faces| faces.get(font_id as usize));
+        // [#8480] A display chain alone cannot distinguish a declared TTF
+        // substitute from an HFT or a comma in the source face name.
+        *batang_leader = source_font.is_some_and(|font| {
+            font.alt_type == 1
+                && !font.is_embedded
+                && font.name.trim() == "-윤명조320"
+                && font.subst_font.as_ref().is_some_and(|sub| {
+                    sub.font_type == 1
+                        && !sub.is_embedded
+                        && matches!(sub.face.trim(), "한컴바탕" | "Haansoft Batang")
+                })
+        });
         font_families_source_hft.push(source_font.is_some_and(|face| face.alt_type == 2));
         font_families_hft_symbol_program.push(
             source_font
@@ -1423,6 +1436,7 @@ pub(crate) fn try_resolve_single_char_style<A: storage::Storage>(
         font_families_source_hft,
         font_families_hft_symbol_program,
         font_families_source_hft_substitute,
+        batang_leader_slots,
         font_families_source_ttf,
         fallback_heavy_faces: [false; LANG_COUNT],
         font_families_primary_program: vec![None; LANG_COUNT],
