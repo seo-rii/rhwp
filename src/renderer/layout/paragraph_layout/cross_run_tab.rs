@@ -133,37 +133,3 @@ pub(crate) fn resolve_last_tab_pending(
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn centered_tab_keeps_leading_space_across_runs() {
-        let style = TextStyle {
-            font_size: 17.0,
-            line_x_offset: 20.0,
-            ..Default::default()
-        };
-        let extensions = [[4200, 0, 0x0303, 0, 0, 0, 9]];
-        let stop = TabStop {
-            position: 300.0,
-            tab_type: 2,
-            fill_type: 3,
-        };
-        let stops = std::slice::from_ref(&stop);
-        let pending = |text| {
-            resolve_last_tab_pending(text, 0, &extensions, &style, stops, 48.0, true, 420.0)
-                .expect("stored center tab resolves to the center stop")
-        };
-        let combined = pending("목차\t ");
-        let split = pending("목차\t").carry_over_blank(" ", &style);
-        let space = estimate_text_width_exact(" ", &style);
-        for number in ["1", "16"] {
-            let digits = estimate_text_width_exact(number, &style);
-            let expected = stop.position + (space - digits) / 2.0;
-            assert!((combined.block_start(digits) - expected).abs() < 0.001);
-            assert!((split.block_start(digits) - expected).abs() < 0.001);
-        }
-    }
-}

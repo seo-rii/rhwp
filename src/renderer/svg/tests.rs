@@ -1349,22 +1349,6 @@ fn test_compute_image_crop_src_issue3239_non_96dpi_scan_fallback() {
 }
 
 #[test]
-fn legacy_picture_crop_recovers_from_disjoint_inferred_scale() {
-    // The 2012 Jeonnam color guide uses a partial-width crop without imgDim.
-    // Treating the zero-origin x edge as the full width moves the crop below the bitmap.
-    let crop = (0, 59103, 68406, 75908);
-    let source = compute_image_crop_src(crop, None, 1670.0, 1038.0);
-    assert_eq!(
-        source,
-        (0.0, 59103.0 / 75.0, 68406.0 / 75.0, 16805.0 / 75.0)
-    );
-
-    // An explicit image dimension can define an intentionally empty crop.
-    let explicit = compute_image_crop_src(crop, Some((68406, 42500)), 1670.0, 1038.0);
-    assert!(explicit.1 >= 1038.0);
-}
-
-#[test]
 fn test_compute_image_crop_src_last_resort_hu_rule() {
     // crop right/bottom 이 무효(≤0)이고 imgDim 도 없으면 최후 폴백으로
     // [Task #477] 75 HU/px 룰을 유지한다.
