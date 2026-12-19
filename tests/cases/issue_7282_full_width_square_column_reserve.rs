@@ -114,3 +114,39 @@ fn paper_table_above_its_host_preserves_the_saved_host_line_advance() {
         "saved two-line advance: {delta}"
     );
 }
+
+#[test]
+fn editing_a_late_column_does_not_reuse_a_prefix_fitted_against_its_stored_lines() {
+    let source = include_bytes!("../../samples/issue7282/kgs-paper-template-dummy_no_scripts.hwp");
+    let mut full = rhwp::DocumentCore::from_bytes(source).unwrap();
+    let mut preview = rhwp::DocumentCore::from_bytes_for_viewport(source, None).unwrap();
+    let paras = &full.document().sections[0].paragraphs;
+    let target = paras
+        .iter()
+        .rposition(|p| p.controls.is_empty() && !p.text.is_empty())
+        .unwrap();
+    assert!(target > 30);
+    for _ in 0..=paras.len() {
+        if preview.advance_viewport_layout(u32::MAX, 1).complete {
+            break;
+        }
+    }
+    assert!(preview.viewport_progress().complete);
+    assert_eq!(preview.page_count(), 3);
+    for offset in 0..2 {
+        for doc in [&mut full, &mut preview] {
+            doc.insert_text_native(0, target, offset, "가").unwrap();
+        }
+        assert_eq!(preview.viewport_progress().resumed_at, 0);
+        preview.finish_viewport_layout();
+        assert_eq!(full.page_count(), preview.page_count());
+        for page in 0..full.page_count() {
+            assert!(
+                full.render_page_svg_native(page).unwrap()
+                    == preview.render_page_svg_native(page).unwrap(),
+                "edit {offset} changed page {page} after viewport restart",
+            );
+        }
+        assert!(full.export_hwp_native().unwrap() == preview.export_hwp_native().unwrap());
+    }
+}

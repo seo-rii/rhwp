@@ -134,7 +134,13 @@ impl SectionLayoutCursor {
         raw_prefix: &mut Vec<super::PageContent>,
     ) -> Option<SectionLayoutCheckpoint> {
         let closed = self.closed_page_count();
-        if self.table_slice.is_some() || closed <= raw_prefix.len() {
+        // Column fit below a saved full-width Square table can inspect stored
+        // lines beyond the edit invalidation window. Keep advancing this cursor,
+        // but never restart a later revision from a prefix fitted that way.
+        if self.table_slice.is_some()
+            || self.state.stored_square_section_flow
+            || closed <= raw_prefix.len()
+        {
             return None;
         }
         Some(SectionLayoutCheckpoint {
