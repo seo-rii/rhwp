@@ -51,11 +51,32 @@ internal sealed partial class NativeWorkerDispatcher
                 return ReadPage(handle, info.Target, info.FontGeneration, Math.Min(previous.Page, info.PageCount - 1),
                     info.PageCount, token, info.PageCountComplete, info.LayoutGeneration);
             }
-            catch (NativeRequestException error) when (!info.PageCountComplete && error.Code == "invalidArgument")
+            catch (StaleViewportException)
             {
                 return null;
             }
         }, cancellation);
+
+    // A page or the end of a size window may disappear before Native processes
+    // the request. Only probe on failure, without adopting a different document.
+    private JsonElement SubmitViewport(ulong handle, object command, CancellationToken cancellation,
+        DocumentTarget expected, uint pageCount, ulong? provisionalGeneration, bool interactive = false)
+    {
+        try
+        {
+            return Submit(handle, command, cancellation, interactive);
+        }
+        catch (NativeRequestException error) when (error.Code == "invalidArgument" &&
+            provisionalGeneration is ulong generation && handle == worker && target == expected)
+        {
+            var reply = Submit(handle, new { op = "info" }, cancellation, interactive: true);
+            var latest = Read<NativeDocumentInfo>(reply.GetProperty("info"));
+            if (latest.Target == expected && latest.LayoutGeneration is ulong current &&
+                (current > generation || (current == generation && latest.PageCount < pageCount)))
+                throw new StaleViewportException();
+            throw;
+        }
+    }
 
     // Native has already replaced the document when InitialPage runs. Only
     // page zero is stable if a table retracts the rest of the initial prefix.
@@ -87,9 +108,11 @@ internal sealed partial class NativeWorkerDispatcher
             return info;
         }
 
+        ulong? provisionalGeneration = complete || initial ? null : layoutGeneration;
         if (handle != worker || !CanBatchPageSizes(pageSizeBatch, initial, complete))
         {
-            var reply = Submit(handle, new { op = "pageSize", target = current, page }, cancellation, interactive: true);
+            var reply = SubmitViewport(handle, new { op = "pageSize", target = current, page },
+                cancellation, current, pageCount, provisionalGeneration, interactive: true);
             return Parse(reply.GetProperty("size"), page);
         }
 
@@ -105,8 +128,8 @@ internal sealed partial class NativeWorkerDispatcher
         }
 
         uint length = Math.Min(pageSizeBatch, pageCount - firstPage);
-        JsonElement result = Submit(handle, new { op = "pageSizes", target = current, firstPage, pageCount = length },
-            cancellation, interactive: true);
+        JsonElement result = SubmitViewport(handle, new { op = "pageSizes", target = current, firstPage, pageCount = length },
+            cancellation, current, pageCount, provisionalGeneration, interactive: true);
         var sizes = result.GetProperty("sizes");
         if (result.GetProperty("firstPage").GetUInt32() != firstPage ||
             Read<DocumentTarget>(result.GetProperty("target")) != current || sizes.GetArrayLength() != length)

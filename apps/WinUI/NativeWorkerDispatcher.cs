@@ -419,7 +419,8 @@ internal sealed partial class NativeWorkerDispatcher
                 region, viewport.Scale, samplingBorder = PageTile.SamplingBorder }
             : new { op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
                 region, viewport.Scale };
-        JsonElement frame = Submit(handle, request, cancellation);
+        JsonElement frame = SubmitViewport(handle, request, cancellation, info.Target, info.PageCount,
+            info.PageCountComplete ? null : info.LayoutGeneration);
         if (!info.PageCountComplete && frame.GetProperty("kind").GetString() == "skipped" &&
             frame.GetProperty("reason").GetString() == "staleFrame")
             throw new StaleViewportException();

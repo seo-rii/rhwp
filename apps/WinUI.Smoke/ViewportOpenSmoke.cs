@@ -76,6 +76,25 @@ internal static class ViewportOpenSmoke
             }
             catch (StaleViewportException) { }
 
+            // Replay a provisional prefix against the settled worker so that a
+            // size batch and an already measured page fail without a timing race.
+            var prefix = current with { PageCountComplete = false, PageCount = current.PageCount + 1 };
+            uint batchPage = current.PageCount % 256 == 0 ? current.PageCount : current.PageCount - 1;
+            var placement = new PagePlacement(batchPage, 0, 0, current.Width, current.Height);
+            await ExpectTileRejection(worker.MeasureAndRenderTileAsync(prefix, placement, view, token), stale: true);
+            var removed = prefix with { Page = current.PageCount };
+            await ExpectTileRejection(worker.RenderAsync(removed, view, token), stale: true);
+            await ExpectTileRejection(worker.RenderAsync(removed with { PageCountComplete = true }, view, token),
+                stale: false);
+
+            // A changed generation invalidates old geometry even at the same count.
+            // The identical error on an unchanged prefix must reach the caller.
+            var invalid = view with { Region = view.Region with { Width = -1 } };
+            var provisional = current with { PageCountComplete = false };
+            await ExpectTileRejection(worker.RenderAsync(provisional with { LayoutGeneration = initial.LayoutGeneration },
+                invalid, token), stale: true);
+            await ExpectTileRejection(worker.RenderAsync(provisional, invalid, token), stale: false);
+
             var pixels = await worker.RenderAsync(current, view, token);
             var last = await worker.GetPageAsync(current, current.PageCount - 1, token);
             Require(last.Section is not null && last.LayoutGeneration == current.LayoutGeneration, "batch metadata");
@@ -88,6 +107,7 @@ internal static class ViewportOpenSmoke
             var full = await worker.OpenAsync(path, token);
             Require(full.PageCountComplete && full.PageCount == current.PageCount &&
                 full.Target != initial.Target, "synchronous open");
+            await ExpectTileRejection(worker.RenderAsync(removed, view, token), stale: false);
             var expected = await worker.RenderAsync(full, view, token);
             Require(pixels.Bgra.AsSpan(0, pixels.BgraLength).SequenceEqual(expected.Bgra.AsSpan(0, expected.BgraLength)),
                 "first-page pixels after finalization");
@@ -121,6 +141,14 @@ internal static class ViewportOpenSmoke
         {
             await worker.CloseAsync();
         }
+    }
+
+    private static async Task ExpectTileRejection(Task request, bool stale)
+    {
+        try { await request; }
+        catch (StaleViewportException) when (stale) { return; }
+        catch (NativeRequestException error) when (!stale && error.Code == "invalidArgument") { return; }
+        throw new InvalidOperationException("Invalid tile was accepted.");
     }
 
     private static void Require(bool valid, string step)
