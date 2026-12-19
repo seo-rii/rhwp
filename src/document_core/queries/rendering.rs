@@ -5984,6 +5984,12 @@ impl DocumentCore {
     pub(crate) fn paginate(&mut self) {
         if let Some(viewport) = &self.viewport_layout {
             let demand = viewport.demand;
+            // Invalidation drops the previous measurements. Keep the heights
+            // of edited inline tables until the new viewport reaches them.
+            let host_rows = self.tac_host_row_candidates();
+            if let Some(layout) = &mut self.viewport_layout {
+                layout.pending_tac_host_rows = host_rows;
+            }
             // The ready prefix is chosen before the first viewport pass.
             if self.refresh_pagination_conditions() {
                 if let Some(layout) = &mut self.viewport_layout {
@@ -6109,7 +6115,12 @@ impl DocumentCore {
             // The first edit (or restoring the last stream) switches the whole
             // document, including untouched sections and their projections.
             self.mark_all_sections_dirty();
-            self.measured_sections.clear();
+            // None in dirty_paragraphs forces every paragraph and table to be
+            // measured again. On entry to edit mode the previous measurements
+            // still own the loaded row floors, including before a host-row retry.
+            if !edited {
+                self.measured_sections.clear();
+            }
             self.measured_tables.clear();
             self.dirty_paragraphs.clear();
         } else if tolerance_changed {
@@ -6133,7 +6144,18 @@ impl DocumentCore {
         keep_opening: &dyn Fn() -> bool,
     ) -> Result<bool, S::Error> {
         // 이번에 바뀐 문단의 글자처럼 취급 표는 측정 뒤 저장 줄을 맞춘다(아래 끝).
-        let tac_host_rows = self.tac_host_row_candidates();
+        let tac_host_rows = if let Some((state, _)) = viewport.as_mut() {
+            // The viewport composes only this batch. Do not consume a later
+            // table's original height or force unrelated pages to be built.
+            let section = state.section;
+            let through = self.composed.get(section).map_or(0, Vec::len);
+            state
+                .pending_tac_host_rows
+                .extract_if(.., |&mut (s, p, _, _)| s == section && p < through)
+                .collect()
+        } else {
+            self.tac_host_row_candidates()
+        };
         let clean_prefix = if self.refresh_pagination_conditions() {
             0
         } else {
