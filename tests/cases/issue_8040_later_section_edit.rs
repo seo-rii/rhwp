@@ -10,6 +10,9 @@
 //! 독립 PDF가 보존한 중립 편집의 배치 불변 관계를 검사하며 절대 px 기준을 만들지 않는다.
 //! 원 머리말 결함 및 본문만 미보정한 1a7c5ad250에서 FAIL, 보정 source에서 PASS.
 //! 설치 글꼴을 전제하지 않으며 같은 실행 환경에서 원문·편집 후 소유/순서/상자를 비교한다.
+//! 주석 갱신 2026-12-20T08:35:03+09:00. 직전 파일 변경 2026-11-19T03:00:33+09:00 (dc5f347ae87f5156247ea14d40ab2b61209b6fc8).
+//! 동일한 중립 편집을 첫 화면 우선 조판과 캐시 없는 전체 조판에서도 대조한다.
+//! 편집하지 않은 원본 구역은 문서 전체를 다시 측정한 뒤에도 같은 표·셀의 프레임을 유지한다.
 #![cfg(not(target_arch = "wasm32"))]
 use rhwp::{
     renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType},
@@ -66,7 +69,30 @@ fn neutral_later_section_edit_preserves_body_and_nested_cell_frames() {
     assert_eq!(before.len(), 4);
     d.insert_text_native(1, 0, 1, "가").unwrap();
     d.delete_text_native(1, 0, 1, 1).unwrap();
-    let after = snapshot(&d);
+    assert_same_frames(&before, &d);
+}
+
+#[test]
+fn viewport_and_fresh_layout_preserve_untouched_section_frames() {
+    let bytes = include_bytes!("../../samples/exam_social.hwp");
+    let mut d = DocumentCore::from_bytes_for_viewport(bytes, None).unwrap();
+    d.finish_viewport_layout();
+    let before = snapshot(&d);
+    assert_eq!(before.len(), 4);
+    d.insert_text_native(1, 0, 1, "가").unwrap();
+    d.finish_viewport_layout();
+    d.delete_text_native(1, 0, 1, 1).unwrap();
+    while !d.viewport_progress().complete {
+        d.advance_viewport_layout(u32::MAX, 1);
+    }
+    assert_same_frames(&before, &d);
+    let mut fresh = DocumentCore::new_empty();
+    fresh.set_document(d.document().clone());
+    assert_same_frames(&before, &fresh);
+}
+
+fn assert_same_frames(before: &[Vec<Placement>], d: &DocumentCore) {
+    let after = snapshot(d);
     assert_eq!(after.len(), before.len());
     for (p, (old, new)) in before.iter().zip(&after).enumerate() {
         assert_eq!(

@@ -5087,9 +5087,10 @@ impl TypesetEngine {
         let style = styles.para_styles.get(para.para_shape_id as usize);
         let left = style.map_or(0.0, |s| s.margin_left);
         let right = style.map_or(0.0, |s| s.margin_right);
+        let edited_row = st.profile.uses_edited_inline_rows();
         let numbered_row = (numbered_stack.is_some()
             && tac_count == para.line_segs.len()
-            && !st.profile.session_edited()
+            && !edited_row
             && !self.render_normalization.table_text_reflowed(table)
             && ft.table_footnotes.is_empty())
         .then(|| {
@@ -5108,7 +5109,7 @@ impl TypesetEngine {
             .or_else(|| {
                 (tac_count > 1
                     && st.profile.hwp5_stored_pagination_layout()
-                    && !st.profile.session_edited()
+                    && !edited_row
                     && !self.render_normalization.table_text_reflowed(table)
                     && ft.table_footnotes.is_empty())
                 .then(|| {
@@ -5125,21 +5126,20 @@ impl TypesetEngine {
                 .flatten()
             })
             .or_else(|| {
-                ((st.profile.session_edited() || table.caption.is_some())
-                    && ft.table_footnotes.is_empty())
-                .then(|| {
-                    controls::stored_tac::owned_row::prepare_occupied(
-                        para,
-                        table,
-                        ctrl_idx,
-                        composed,
-                        &fmt.line_heights,
-                        ft.effective_height,
-                        styles,
-                        self.dpi,
-                    )
-                })
-                .flatten()
+                ((edited_row || table.caption.is_some()) && ft.table_footnotes.is_empty())
+                    .then(|| {
+                        controls::stored_tac::owned_row::prepare_occupied(
+                            para,
+                            table,
+                            ctrl_idx,
+                            composed,
+                            &fmt.line_heights,
+                            ft.effective_height,
+                            styles,
+                            self.dpi,
+                        )
+                    })
+                    .flatten()
             });
         let stored_host_frame = (st.profile.hwp5_stored_pagination_layout()
             && !st.profile.session_edited()
@@ -5483,7 +5483,7 @@ impl TypesetEngine {
                     });
             // 번호 제어 줄은 배치할 글리프가 없어 별도 PageItem을 만들지 않는다.
             // 이 줄의 전진을 소비한 첫 표의 pen과 끝을 함께 넘겨 paint가 단 위로 되돌리지 않게 한다.
-            let owns_vertical_frame = st.profile.session_edited()
+            let owns_vertical_frame = edited_row
                 || stored_vertical_pen.is_some()
                 || owns_numbered_row
                 || marker_prefix.is_some_and(|prefix| prefix.numbering_line);

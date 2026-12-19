@@ -6686,6 +6686,7 @@ impl DocumentCore {
                     )
                     .with_section_column_spacing_hu(i32::from(section.section_def.column_spacing))
                 };
+                let profile = profile.for_body_section(section);
                 let input = crate::renderer::typeset::SectionLayoutInput {
                     paragraphs: para_src,
                     composed,
@@ -6785,6 +6786,7 @@ impl DocumentCore {
                         section.section_def.hide_empty_line,
                         section.section_def.default_tab_spacing,
                         section.section_def.column_spacing,
+                        profile.uses_edited_inline_rows(),
                     ))
                     .ok();
                     let old_cache = &self.reflow_cache[idx];

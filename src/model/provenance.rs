@@ -145,6 +145,8 @@ pub struct LayoutCompatibilityProfile {
     /// 저장 시점 형상 전용 보정(선언 높이 fit-down 등)은 편집 문서에서 꺼야 한다 —
     /// 한글 편집기도 편집 중에는 측정 기반으로 재조판한다.
     session_edited: bool,
+    /// 현재 조판하는 구역에 봉인된 원본 본문이 남아 있는지 여부.
+    original_body_section: bool,
 }
 
 impl LayoutCompatibilityProfile {
@@ -169,6 +171,7 @@ impl LayoutCompatibilityProfile {
             hangul2024_layout: false,
             stored_rows_before_hancom_2020: false,
             session_edited: false,
+            original_body_section: false,
         }
     }
 
@@ -193,6 +196,18 @@ impl LayoutCompatibilityProfile {
     /// 이 세션에서 편집 명령이 문서를 변조했는가.
     pub fn session_edited(&self) -> bool {
         self.session_edited
+    }
+
+    pub(crate) fn for_body_section(mut self, section: &super::document::Section) -> Self {
+        self.original_body_section =
+            self.session_edited && section.raw_provenance.is_some() && section.raw_stream.is_some();
+        self
+    }
+
+    /// 문서 전체 측정 정책이 바뀌어도 원본 구역의 인라인 표는 편집으로
+    /// 갱신한 저장 줄을 소유하지 않는다. 같은 줄의 본문 정렬을 보존한다.
+    pub(crate) fn uses_edited_inline_rows(&self) -> bool {
+        self.session_edited && !self.original_body_section
     }
 
     /// HWP3 좌표 호환 경로 적용 여부. 실제 HWP5 컨테이너는 자체 저장 계약을 쓴다.
