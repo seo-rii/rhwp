@@ -370,20 +370,6 @@ pub(crate) fn project_current_source_program_rows(
     }
 }
 
-/// 한컴 2024 Print는 #8480의 한점 리더(바탕·돋움)와 #8153 편람의
-/// 한자 숫자 영(바탕)을 한컴바탕으로 보충하고 원래 KoPub Light 줄을 유지한다.
-/// 다른 기호·굵기, 한컴바탕 선언이 없는 조합까지 확대하지 않는다.
-fn preserves_kopub_symbol_rows(family: &str, ch: char) -> bool {
-    let mut faces = family
-        .split(',')
-        .map(|s| s.trim().trim_matches(['\'', '"']));
-    let primary = faces.next().unwrap_or_default();
-    let aliases = crate::renderer::installed_font_program_aliases(primary);
-    let matches_face = |face| primary == face || aliases.contains(&face);
-    (matches_face("KoPubBatangLight") || (ch == '․' && matches_face("KoPubDotumLight")))
-        && faces.any(|face| matches!(face, "한컴바탕" | "Haansoft Batang"))
-}
-
 /// 대체 프로그램을 명시했고 원래 프로그램의 cmap 결측이 확인된 글자만
 /// 저장 줄을 다시 나눌 근거로 쓴다. 표시용 폴백은 줄을 무효화하지 않는다.
 pub(crate) fn has_scoped_natural_runs(
@@ -421,12 +407,11 @@ fn has_scoped_natural_lines(lines: &[super::ComposedLine], styles: &ResolvedStyl
         run.text.chars().any(|ch| {
             // 자동 공급한 결측 기호 하나로 앞줄까지 다시 나누지 않는다.
             // 명시적 프로그램 교체는 위에서, 다른 결측은 글자별로 검사한다.
-            if matches!(ch, '․' | '〇')
-                && run.lang_index == 5
+            if run.lang_index == 5
                 && !cs.bold
                 && !cs.italic
                 && cs.font_families_natural_program_metrics.get(run.lang_index) != Some(&true)
-                && preserves_kopub_symbol_rows(family, ch)
+                && cs.batang_substitutes[run.lang_index].preserves_stored_rows(ch)
             {
                 return false;
             }

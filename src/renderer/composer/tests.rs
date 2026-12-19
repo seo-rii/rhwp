@@ -767,13 +767,24 @@ fn test_compose_multi_line() {
         }],
         ..Default::default()
     };
-    for (chain, rewrap) in [
-        ("바탕,함초롬바탕", true),
-        ("KoPub바탕체 Light,함초롬바탕", true),
-        ("KoPub바탕체 Light,Noto Serif,HCR Batang,한컴바탕", false),
-        ("KoPubDotumLight,Haansoft Batang", false),
+    use crate::renderer::symbol_slot_supply::BatangSubstituteSource::*;
+    for (chain, declared, rewrap) in [
+        ("바탕,함초롬바탕", Unverified, true),
+        ("KoPub바탕체 Light,함초롬바탕", Unverified, true),
+        (
+            "KoPub바탕체 Light,Noto Serif,HCR Batang,한컴바탕",
+            Unverified,
+            true,
+        ),
+        (
+            "KoPub바탕체 Light,Noto Serif,HCR Batang,한컴바탕",
+            KoPubBatangLight,
+            false,
+        ),
+        ("KoPubDotumLight,Haansoft Batang", KoPubDotumLight, false),
     ] {
         styles.char_styles[0].font_families[5] = chain.into();
+        styles.char_styles[0].batang_substitutes[5] = declared;
         assert_eq!(
             crate::renderer::font_metrics_data::verified_named_program_has_glyph(
                 chain, false, false, '․',
@@ -791,18 +802,20 @@ fn test_compose_multi_line() {
     assert!(has_scoped_natural_runs(&compose_paragraph(&para), &styles));
     // 관계형. #8153 편람의 KoPub바탕체 Light 대체 선언만 남긴 합성 문단이다.
     // 대조 입력에 대응하는 인쇄본이 없어 좌표 대신 저장 줄의 재분할 여부를 본다.
-    // 2026-12-20T06:56:31+09:00 갱신. 기존 한점 리더 검사는 b9831e2697a(2026-12-19T22:50:30+09:00)에 추가.
+    // 2026-12-20T07:12:29+09:00 갱신. 직전 검사는 5245222b368(2026-12-20T06:56:32+09:00)에 추가.
     para.text = "첫줄텍스트가〇나줄".into();
     let zero = compose_paragraph(&para);
-    for (chain, rewrap) in [
-        ("KoPubDotumLight,Haansoft Batang", true),
-        ("KoPub바탕체 Light,HCRBatang", true),
+    for (chain, declared, rewrap) in [
+        ("KoPubDotumLight,Haansoft Batang", KoPubDotumLight, true),
+        ("KoPub바탕체 Light,HCRBatang", Unverified, true),
         (
             "KoPub바탕체 Light,Noto Serif,HCRBatang,KoPubBatang Light,한컴바탕",
+            KoPubBatangLight,
             false,
         ),
     ] {
         styles.char_styles[0].font_families[5] = chain.into();
+        styles.char_styles[0].batang_substitutes[5] = declared;
         assert_eq!(
             crate::renderer::font_metrics_data::verified_named_program_has_glyph(
                 chain, false, false, '〇',
