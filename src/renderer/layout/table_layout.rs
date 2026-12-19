@@ -19434,7 +19434,7 @@ content_cell_y + pad_top + match cell.vertical_align {
                                 .filter(|cell| cell.row as usize == ri && cell.row_span == 1)
                                 .collect();
                             row_cells.sort_by_key(|cell| cell.col);
-                            let prior_span = Self::row_has_prior_rowspan_cover(nt, ri);
+                            let prior_span = self.row_has_prior_rowspan_cover(nt, ri);
                             let starts_span = nt
                                 .cells
                                 .iter()
@@ -27251,7 +27251,7 @@ content_cell_y + pad_top + match cell.vertical_align {
             && !native_hwp5_single_cell_topbottom_cross_para_reset;
         let allow_midpage_reset_absorb =
             self.profile.get().hwpx_stored_layout() || row_has_top_and_bottom_flow;
-        let rewind_internal_hard_break_orphan = Self::row_has_prior_rowspan_cover(table, row);
+        let rewind_internal_hard_break_orphan = self.row_has_prior_rowspan_cover(table, row);
         let rowbreak_atomic_non_inline_entry = matches!(
             table.layout_page_break(),
             crate::model::table::TablePageBreak::RowBreak
@@ -29186,11 +29186,10 @@ content_cell_y + pad_top + match cell.vertical_align {
         true
     }
 
-    fn row_has_prior_rowspan_cover(table: &crate::model::table::Table, row: usize) -> bool {
-        table.cells.iter().any(|cell| {
-            let start = cell.row as usize;
-            let end = start + (cell.row_span as usize).max(1);
-            cell.row_span > 1 && start < row && row < end
+    fn row_has_prior_rowspan_cover(&self, table: &crate::model::table::Table, row: usize) -> bool {
+        self.spanning_cells(table).any(|cell| {
+            let start = usize::from(cell.row);
+            start < row && row < start + usize::from(cell.row_span)
         })
     }
 
@@ -32552,9 +32551,9 @@ content_cell_y + pad_top + match cell.vertical_align {
     ) -> Option<f64> {
         // 병합 밴드의 일반 셀 내용이 모두 끝났으면 기존 밴드가 행을 닫는다.
         // 미소비 유닛이 있는 실제 분할만 독립 셀의 최소 높이를 이어받는다.
-        if Self::row_has_prior_rowspan_cover(table, row)
-            && accepted_cut.is_some_and(|cut| {
-                cut.is_empty()
+        if accepted_cut.is_some_and(|cut| {
+            self.row_has_prior_rowspan_cover(table, row)
+                && (cut.is_empty()
                     || self
                         .indexed_row_cut_cell_order(table, row)
                         .iter()
@@ -32563,15 +32562,12 @@ content_cell_y + pad_top + match cell.vertical_align {
                             cut.get(slot).is_none_or(|&end| {
                                 end >= self.cell_units(&table.cells[index], table, styles).len()
                             })
-                        })
-            })
-        {
+                        }))
+        }) {
             return None;
         }
-        table
-            .cells
-            .iter()
-            .filter(|cell| cell.row as usize == row && cell.row_span == 1)
+        self.cells_starting_on_row(table, row)
+            .filter(|cell| cell.row_span == 1)
             .filter(|cell| {
                 cell.height < 0x8000_0000
                     && Self::cell_has_plain_reflow_paragraphs(
@@ -34785,6 +34781,45 @@ mod row_cut_tests {
             paragraphs,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn row_minimum_uses_same_owners_with_and_without_index() {
+        // The last row ends a span. Source order is deliberately not row order.
+        let mut t = table(vec![
+            rscell(2, 1, 1, vec![text_para(1, 0)]),
+            rscell(1, 2, 1, vec![Paragraph::default()]),
+            rscell(0, 0, 3, vec![Paragraph::default()]),
+            rscell(0, 2, 1, vec![text_para(1, 0)]),
+            rscell(1, 1, 1, vec![text_para(1, 0)]),
+        ]);
+        for cell in &mut t.cells {
+            cell.height = 9000;
+        }
+        let engine = LayoutEngine::new(96.0);
+        let styles = ResolvedStyleSet::default();
+        let heights = [40.0, 40.0, 40.0];
+        let values = || {
+            (0..3)
+                .map(|r| {
+                    (
+                        engine
+                            .cells_starting_on_row(&t, r)
+                            .map(|cell| cell.col)
+                            .collect::<Vec<_>>(),
+                        engine.row_has_prior_rowspan_cover(&t, r),
+                        engine.row_has_continuing_reflow_minimum(&t, r, &heights, &styles),
+                        engine.reflow_row_physical_minimum(&t, r, heights[r], None, &styles),
+                        engine.reflow_row_physical_minimum(&t, r, heights[r], Some(&[]), &styles),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = values();
+        assert_eq!(expected[1], (vec![2, 1], true, true, Some(40.0), None));
+        assert!(!expected[0].1 && !expected[2].2);
+        let _scope = engine.table_rows_scope(&t);
+        assert_eq!(values(), expected);
     }
 
     /// [Task #1025] 단일 비-rowspan 행에서 advance_row_block_cut == advance_row_cut (회귀 0).
