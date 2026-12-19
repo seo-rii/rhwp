@@ -1411,8 +1411,7 @@ impl Viewer {
             }
             other => other,
         };
-        if !band {
-            self.canvas.mark_attempt(page, view);
+        if !band && !self.canvas.retry_failed_frame(page, view) {
             if page.complete() {
                 self.show_status(&failure("문서를 그릴 수 없습니다.", result));
             } else {

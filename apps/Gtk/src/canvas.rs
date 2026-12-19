@@ -16,6 +16,36 @@ struct Sheet {
     attempted: Option<(Page, Viewport)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FailedFrame {
+    Discard,
+    RetryPreview,
+    Stop,
+}
+
+fn failed_frame(
+    page: Page,
+    target: Viewport,
+    frame: Option<(Page, Viewport)>,
+    band: Option<Page>,
+    first_attempt: bool,
+) -> FailedFrame {
+    if frame.is_some_and(|(old, _)| !old.same_content(page))
+        || band.is_some_and(|old| !old.same_content(page))
+    {
+        FailedFrame::Discard
+    } else if first_attempt
+        && let Some((_, source)) = frame
+        && source.zoom == target.zoom
+        && source.region == target.region
+        && source.scale < target.scale
+    {
+        FailedFrame::RetryPreview
+    } else {
+        FailedFrame::Stop
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -318,13 +348,27 @@ impl PageCanvas {
         (sheet.band.is_none() && previous.same_content(page)).then_some(*old)
     }
 
-    pub fn mark_attempt(&self, page: Page, view: Viewport) {
-        self.imp()
-            .sheets
-            .borrow_mut()
-            .entry(page.index)
-            .or_default()
-            .attempted = Some((page, view));
+    pub fn retry_failed_frame(&self, page: Page, view: Viewport) -> bool {
+        let mut sheets = self.imp().sheets.borrow_mut();
+        let sheet = sheets.entry(page.index).or_default();
+        let frame = sheet.frame.as_ref().map(|layer| (layer.2, layer.3));
+        let band = sheet.band.as_ref().map(|layer| layer.2);
+        // Consume the previous successful presentation. A retry with no
+        // intervening frame must stop even if the preview is still visible.
+        let first_attempt = sheet.attempted.take().is_some();
+        match failed_frame(page, view, frame, band, first_attempt) {
+            FailedFrame::Discard => {
+                sheet.frame = None;
+                sheet.band = None;
+                self.queue_draw();
+                true
+            }
+            FailedFrame::RetryPreview => true,
+            FailedFrame::Stop => {
+                sheet.attempted = Some((page, view));
+                false
+            }
+        }
     }
 
     pub fn set_frame(&self, page: Page, frame: Frame, view: Viewport, typing_band: bool) {
@@ -377,5 +421,51 @@ impl PageCanvas {
             sheet.attempted = Some((page, view));
         }
         self.queue_draw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewport::Rect;
+
+    #[test]
+    fn a_failed_replacement_discards_stale_pixels_and_retries_only_once() {
+        let page = Page::fixture(4, 1, 1, true);
+        let previous = Page::fixture(4, 1, 0, true);
+        let target = Viewport {
+            region: Rect {
+                x: 0.,
+                y: 0.,
+                width: 80.,
+                height: 60.,
+            },
+            zoom: 2.,
+            scale: 2.,
+        };
+        let preview = Viewport {
+            scale: 1.,
+            ..target
+        };
+        assert_eq!(
+            failed_frame(page, target, Some((previous, target)), Some(page), true),
+            FailedFrame::Discard
+        );
+        assert_eq!(
+            failed_frame(page, target, Some((page, target)), Some(previous), true),
+            FailedFrame::Discard
+        );
+        assert_eq!(
+            failed_frame(page, target, None, None, false),
+            FailedFrame::Stop
+        );
+        assert_eq!(
+            failed_frame(page, target, Some((page, preview)), None, true),
+            FailedFrame::RetryPreview
+        );
+        assert_eq!(
+            failed_frame(page, target, Some((page, preview)), None, false),
+            FailedFrame::Stop
+        );
     }
 }
