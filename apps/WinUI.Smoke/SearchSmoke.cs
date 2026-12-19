@@ -99,6 +99,26 @@ internal static class SearchSmoke
             !navigation.Matches(target with { Revision = 3 }, "a", false) &&
             !navigation.Matches(target with { DocumentId = 2 }, "a", false), "criteria and target invalidate the cursor");
 
+        var active = new PageInfo(target, 1, 0, 1, 600, 800);
+        SearchHighlight Highlight() => new(navigation, navigation.Results!, navigation.Index, active.FontGeneration,
+            [new SearchRectangle(0, new CaretBounds(10, 20, 30, 15))]);
+        var shown = Highlight();
+        Assert(shown.CanReplace(navigation, active), "visible editable hit");
+        await Move(1);
+        Assert(!Highlight().CanReplace(navigation, active), "visible read-only hit");
+        await Move(1);
+        Assert(!shown.CanReplace(navigation, active), "failed highlight after crossing a page cannot reuse hit 128");
+        shown = Highlight();
+        Assert(shown.CanReplace(navigation, active) &&
+            !(shown with { Rectangles = [] }).CanReplace(navigation, active) &&
+            !shown.CanReplace(navigation, null) &&
+            !shown.CanReplace(navigation, active with { FontGeneration = 2 }) &&
+            !shown.CanReplace(navigation, active with { Target = target with { Revision = 3 } }) &&
+            !shown.CanReplace(new SearchNavigation(target, "b", false, true), active),
+            "missing geometry, suspended tab, stale layout, revision and query all block replacement");
+        await Move(1);
+        Assert(!shown.CanReplace(navigation, active), "failure on the same results page cannot reuse the previous hit");
+
         calls.Clear();
         count = 256;
         navigation = new SearchNavigation(target, "a", false, true);
@@ -137,7 +157,11 @@ internal static class SearchSmoke
         using var cancelled = new CancellationTokenSource();
         var delayed = new TaskCompletionSource<DocumentSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         Task moving = navigation.MoveAsync(1, _ => delayed.Task, cancelled.Token);
+        var prior = navigation;
         cancelled.Cancel();
+        navigation = new SearchNavigation(target, "b", false, true);
+        await Move(1);
+        var newer = Highlight();
         delayed.SetResult(await Load(128));
         try
         {
@@ -145,7 +169,9 @@ internal static class SearchSmoke
             throw new InvalidOperationException("A cancelled page was adopted.");
         }
         catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
-        Assert(navigation.Number == 128 && navigation.Count is null, "stale reply leaves selection unchanged");
+        Assert(prior.Number == 128 && prior.Count is null, "stale reply leaves selection unchanged");
+        Assert(newer.CanReplace(navigation, active) && !newer.CanReplace(prior, active),
+            "late reply belongs to the cancelled search and cannot discard the newer selection");
     }
 
     private static async Task CheckPagedSearchAsync(NativeWorkerDispatcher worker, CancellationToken token)

@@ -10,6 +10,20 @@ internal sealed record DocumentSearchResult(DocumentTarget Target, SearchMatch[]
 internal sealed record ReplaceAllResult(EditResult Edit, int ReplacedCount, int SkippedReadOnly, bool OmittedContent);
 internal sealed record SearchRectangle([property: JsonRequired] uint Page, CaretBounds Bounds);
 
+// MoveAsync can advance the cursor before the corresponding selectionRects
+// or page measurement finishes. Only the displayed selection is replaceable.
+internal sealed record SearchHighlight(SearchNavigation Owner, DocumentSearchResult Results, int Index,
+    ulong FontGeneration, SearchRectangle[] Rectangles)
+{
+    internal bool IsCurrent(SearchNavigation? navigation, PageInfo? active) =>
+        ReferenceEquals(navigation, Owner) && ReferenceEquals(Owner.Results, Results) && Owner.Index == Index &&
+        active is not null && active.Target == Results.Target && active.FontGeneration == FontGeneration;
+
+    internal bool CanReplace(SearchNavigation? navigation, PageInfo? active) =>
+        IsCurrent(navigation, active) && Rectangles.Length > 0 && (uint)Index < Results.Matches.Length &&
+        Results.Matches[Index].Editable;
+}
+
 // Keep the first, current and known last pages. Native offsets include read-only
 // matches, while highlights and replaceRange use a page-local index.
 internal sealed class SearchNavigation(DocumentTarget target, string query, bool caseSensitive, bool paging)

@@ -117,6 +117,7 @@ public sealed partial class DocumentEditor : UserControl
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = false;
         SetWindowActivation(false);
+        pendingSearch?.Cancel();
         renderRequest?.Cancel();
         renderTimer.Stop();
         UpdateAutomationDocument(null);
@@ -142,6 +143,7 @@ public sealed partial class DocumentEditor : UserControl
                 requestedNativeZoom = null;
         }
         suspendedView = null;
+        RefreshSearchActions();
         viewportMoving = false;
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = true;

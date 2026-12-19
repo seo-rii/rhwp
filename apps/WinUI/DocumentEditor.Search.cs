@@ -14,7 +14,10 @@ public sealed partial class DocumentEditor
     private bool searchComposing;
     private bool searchUiReady;
     private bool? replaceAllAvailable;
-    private (DocumentTarget Target, ulong FontGeneration, SearchRectangle[] Rectangles)? searchHighlight;
+    private SearchHighlight? searchHighlight;
+    private SearchHighlight? ReplaceableSearchMatch =>
+        !closing && suspendedView is null && pendingSearch is null && searchHighlight is { } shown &&
+        shown.CanReplace(searchNavigation, page) ? shown : null;
 
     private async void OnFindClicked(object sender, RoutedEventArgs args) => await ShowSearchPanelAsync(replace: false);
     private async void OnFindReplaceClicked(object sender, RoutedEventArgs args) => await ShowSearchPanelAsync(replace: true);
@@ -119,7 +122,8 @@ public sealed partial class DocumentEditor
 
             using var request = new CancellationTokenSource();
             pendingSearch = request;
-            bool IsCurrent() => !request.IsCancellationRequested && !closing && page is { } active &&
+            bool IsCurrent() => ReferenceEquals(pendingSearch, request) && !request.IsCancellationRequested &&
+                !closing && suspendedView is null && page is { } active &&
                 active.Target == current.Target && active.FontGeneration == current.FontGeneration && SearchQuery.Text == query &&
                 (SearchCaseSensitive.IsChecked == true) == caseSensitive;
             try
@@ -146,34 +150,42 @@ public sealed partial class DocumentEditor
             {
                 // Do not overwrite a newer query or document with a stale failure.
             }
+            catch
+            {
+                InvalidateSearchResults();
+                throw;
+            }
             finally
             {
-                pendingSearch = null;
+                if (ReferenceEquals(pendingSearch, request))
+                    pendingSearch = null;
             }
         });
     }
 
     private async void OnReplaceMatchClicked(object sender, RoutedEventArgs args)
     {
-        if (searchNavigation is not { Results: { Matches.Length: > 0 } results } navigation ||
-            !results.Matches[navigation.Index].Editable)
+        if (ReplaceableSearchMatch is not { } shown)
             return;
 
-        int index = navigation.Index;
         string replacement = ReplacementText.Text;
         await RunSearchActionAsync(async current =>
         {
-            if (!navigation.Matches(current.Target, SearchQuery.Text, SearchCaseSensitive.IsChecked == true))
+            bool IsCurrent() => ReferenceEquals(shown, ReplaceableSearchMatch) &&
+                shown.Owner.Matches(current.Target, SearchQuery.Text, SearchCaseSensitive.IsChecked == true);
+            if (!IsCurrent())
                 throw new InvalidOperationException("문서가 변경되었습니다. 다시 검색하세요.");
 
             CancellationToken token = CancellationToken.None;
             NativeDocumentInfo info = editorInfo is { } known && known.Target == current.Target
                 ? known : await worker.GetDocumentInfoAsync(current.Target, token);
+            if (!IsCurrent()) return;
             if (!info.Editing)
-                info = await worker.BeginEditAsync(current.Target, results.Matches[index].Selection, token);
+                info = await worker.BeginEditAsync(current.Target, shown.Results.Matches[shown.Index].Selection, token);
+            if (!IsCurrent()) return;
             editorInfo = info;
 
-            EditResult edit = await worker.ReplaceSearchMatchAsync(results, index, replacement, token);
+            EditResult edit = await worker.ReplaceSearchMatchAsync(shown.Results, shown.Index, replacement, token);
             InvalidateSearchResults();
             if (edit.Outcome.DocumentChanged)
             {
@@ -304,20 +316,29 @@ public sealed partial class DocumentEditor
         SearchRectangle? first = rectangles.OrderBy(rectangle => rectangle.Page)
             .ThenBy(rectangle => rectangle.Bounds.Y).ThenBy(rectangle => rectangle.Bounds.X).FirstOrDefault();
         string total = navigation.Count?.ToString() ?? $"{navigation.Found}+";
-        SearchStatus.Text = $"{navigation.Number} / {total}"
-            + (first is null ? " · 이 항목의 화면 위치를 확인할 수 없습니다." : $" · {first.Page + 1}쪽")
+        string Status(string location) => $"{navigation.Number} / {total} · {location}"
             + (match.Editable ? "" : PdfSource is null ? " · 읽기 전용"
                 : " · 읽기 전용 영역입니다. 본문으로 인식되지 않은 PDF 글자와 보호된 영역은 바꿀 수 없습니다.")
             + SearchLimitMessage(results, navigation.Limited);
-        if (first is null)
-            return;
 
-        PagePlacement? placement = await EnsurePagePlacementAsync(current, first.Page, token);
-        if (placement is not { } destination || !isCurrent())
+        PagePlacement? placement = first is null ? null : await EnsurePagePlacementAsync(current, first.Page, token);
+        if (!isCurrent())
             return;
+        if (first is null || placement is not { } destination)
+        {
+            SearchStatus.Text = Status("이 항목의 화면 위치를 확인할 수 없습니다.");
+            return;
+        }
 
-        searchHighlight = (current.Target, current.FontGeneration, rectangles);
+        searchHighlight = new(navigation, results, navigation.Index, current.FontGeneration, rectangles);
         DrawSearchHighlight(current);
+        if (SearchHighlightCanvas.Children.Count == 0)
+        {
+            searchHighlight = null;
+            SearchStatus.Text = Status("이 항목의 화면 위치를 확인할 수 없습니다.");
+            return;
+        }
+        SearchStatus.Text = Status($"{first.Page + 1}쪽");
         ShowDocumentPoint(destination, first.Bounds.X, first.Bounds.Y, first.Bounds.Height);
         QueueRender();
     }
@@ -358,8 +379,7 @@ public sealed partial class DocumentEditor
         SearchCaseSensitive.IsEnabled = enabled;
         PreviousMatchButton.IsEnabled = enabled && SearchQuery.Text.Length > 0;
         NextMatchButton.IsEnabled = PreviousMatchButton.IsEnabled;
-        ReplaceMatchButton.IsEnabled = enabled && searchNavigation is { Results: { Matches.Length: > 0 } results } current
-            && results.Matches[current.Index].Editable;
+        ReplaceMatchButton.IsEnabled = enabled && ReplaceableSearchMatch is not null;
         ReplaceAllButton.IsEnabled = PreviousMatchButton.IsEnabled && replaceAllAvailable == true;
         CloseSearchButton.IsEnabled = !editorBusy;
     }
@@ -370,8 +390,7 @@ public sealed partial class DocumentEditor
             return;
 
         SearchHighlightCanvas.Children.Clear();
-        if (current is null || searchHighlight is not { } highlight ||
-            highlight.Target != current.Target || highlight.FontGeneration != current.FontGeneration ||
+        if (searchHighlight is not { } highlight || !highlight.IsCurrent(searchNavigation, current) ||
             continuousPages is not { } layout)
             return;
 
