@@ -318,10 +318,10 @@ pub(super) fn append_table_rows(
     table.update_ctrl_dimensions();
 }
 
-/// 원본 괘선을 셀 테두리로 바꾸는 표는 편집 전에 한 프레임 안의 격자임을 확인한다.
-/// 줄 간격에 영향을 주지 않는 인라인 표 앞의 글줄은 표 높이를 소유하지 않는다.
-/// 이 줄을 지우면 다시 열 때 앞 글자와 표를 따로 줄바꿈해 괘선까지 이동할 수 있다.
-fn retained_grid_host_line(
+/// 줄 간격에 영향을 주지 않는 인라인 표와 앞 글자가 공유하는 저장 줄이다.
+/// 원본 괘선은 첫 편집에서 셀 테두리로 바뀌지만, 다음 행 편집이나 재열기
+/// 뒤에도 줄 높이는 본문이 결정한다. 표의 폭이 유지될 때만 이 줄을 재사용한다.
+fn shared_inline_table_line(
     host: &crate::model::paragraph::Paragraph,
     control: usize,
 ) -> Option<(u32, u32)> {
@@ -340,9 +340,8 @@ fn retained_grid_host_line(
         && line.text_start == 0
         && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
         && height > 0
-        && height < table.common.height
-        && super::border_paint_structure::table_has_border_paint(host, control))
-    .then_some((table.common.width, height))
+        && height < table.common.height)
+        .then_some((table.common.width, height))
 }
 
 impl DocumentCore {
@@ -364,7 +363,7 @@ impl DocumentCore {
             let saved_line = match edit {
                 StructureEdit::InsertRow(..) | StructureEdit::DeleteRow(..) => {
                     let host = self.resolve_paragraph_by_path(section, para, parents)?;
-                    retained_grid_host_line(host, control)
+                    shared_inline_table_line(host, control)
                 }
                 _ => None,
             };
