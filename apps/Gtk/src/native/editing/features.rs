@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_SEARCH_QUERY_BYTES: usize = 256;
@@ -31,12 +32,32 @@ struct SearchMatches {
 pub struct SearchResult {
     target: Target,
     request: Value,
+    cancelled: Arc<AtomicBool>,
     pub matches: Vec<SearchMatch>,
     pub truncated: bool,
     pub omitted_content: bool,
 }
 
 impl SearchResult {
+    fn current_for(&self, target: Target) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.target == target
+    }
+
+    pub fn matches_query(&self, page: Page, query: &str, case_sensitive: bool) -> bool {
+        self.current_for(page.document.target)
+            && self.request["query"] == query
+            && self.request["caseSensitive"] == case_sensitive
+    }
+
+    fn selected_match(&self, index: usize, current: Option<&Selection>) -> Result<&Selection> {
+        let hit = self.editable_match(index)?;
+        ensure!(
+            current == Some(hit),
+            "선택 영역이 바뀌었습니다. 바꿀 검색 결과를 다시 선택해 주세요."
+        );
+        Ok(hit)
+    }
+
     fn editable_match(&self, index: usize) -> Result<&Selection> {
         let matched = self
             .matches
@@ -114,8 +135,8 @@ impl Worker {
     ) -> Result<EditorInfo> {
         let info = self.feature_document(page, stop)?;
         ensure!(
-            info.document.target == result.target,
-            "문서가 변경되었습니다. 다시 검색해 주세요."
+            result.current_for(info.document.target),
+            "문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요."
         );
         Ok(info)
     }
@@ -125,6 +146,7 @@ impl Worker {
         page: Page,
         query: &str,
         case_sensitive: bool,
+        cancelled: Arc<AtomicBool>,
         stop: &AtomicBool,
     ) -> Result<SearchResult> {
         ensure!(
@@ -151,6 +173,7 @@ impl Worker {
         Ok(SearchResult {
             target,
             request,
+            cancelled,
             matches: result.matches,
             truncated: result.truncated,
             omitted_content: result.omitted_content,
@@ -185,10 +208,7 @@ impl Worker {
         stop: &AtomicBool,
     ) -> Result<EditReceipt> {
         let info = self.feature_search_result(page, result, stop)?;
-        let selection = result.editable_match(index)?;
-        if info.selection.is_none() {
-            self.edit_command(json!({"op": "beginEdit", "selection": selection}), stop)?;
-        }
+        let selection = result.selected_match(index, info.selection.as_ref())?;
         self.edit_command(
             json!({"op": "replaceRange", "selection": selection, "text": text}),
             stop,
@@ -223,6 +243,10 @@ impl Worker {
                 stop,
             )?;
         }
+        ensure!(
+            result.current_for(info.document.target),
+            "검색 조건이 바뀌었습니다. 다시 검색해 주세요."
+        );
         let mut response = self.current(
             json!({"op": "replaceAllMatches", "request": result.request, "text": text}),
             stop,
@@ -416,4 +440,55 @@ pub(super) fn check_target(response: &Value, kind: &str, target: Target) -> Resu
         "Native 응답의 문서가 일치하지 않습니다."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_for(page: Page) -> SearchResult {
+        let hit = serde_json::from_value(json!({
+            "editable": true,
+            "selection": {
+                "anchor": {"section":0, "paragraph":1, "scalarOffset":2, "cellPath":[]},
+                "focus": {"section":0, "paragraph":1, "scalarOffset":4, "cellPath":[]}
+            }
+        }))
+        .unwrap();
+        SearchResult {
+            target: page.document.target,
+            request: json!({"query":"Aa","caseSensitive":true}),
+            cancelled: Arc::default(),
+            matches: vec![hit],
+            truncated: false,
+            omitted_content: false,
+        }
+    }
+
+    #[test]
+    fn delayed_search_cannot_repopulate_changed_or_reentered_query() {
+        let page = Page::fixture(7, 2, 1, true);
+        let result = result_for(page);
+        assert!(result.matches_query(page, "Aa", true));
+        assert!(!result.matches_query(page, "Bb", true));
+        assert!(!result.matches_query(page, "Aa", false));
+        assert!(!result.matches_query(Page::fixture(8, 2, 1, true), "Aa", true));
+        let mut changed = page;
+        changed.document.target.revision += 1;
+        assert!(!result.matches_query(changed, "Aa", true));
+        let queued = result.clone();
+        result.cancelled.store(true, Ordering::Release);
+        assert!(!queued.matches_query(page, "Aa", true));
+        assert!(result_for(page).matches_query(page, "Aa", true));
+    }
+
+    #[test]
+    fn replacement_requires_the_highlighted_range_even_without_a_revision_change() {
+        let result = result_for(Page::fixture(7, 2, 1, true));
+        let mut selection = result.matches[0].selection.clone();
+        assert!(result.selected_match(0, Some(&selection)).is_ok());
+        selection.anchor = selection.focus.clone();
+        assert!(result.selected_match(0, Some(&selection)).is_err());
+        assert!(result.selected_match(0, None).is_err());
+    }
 }

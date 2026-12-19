@@ -8,13 +8,15 @@ use gtk::{gio, prelude::*};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub enum Feature {
     Find {
         query: String,
         case_sensitive: bool,
+        cancelled: Arc<AtomicBool>,
     },
     Select {
         result: SearchResult,
@@ -83,9 +85,14 @@ pub fn execute(
         Feature::Find {
             query,
             case_sensitive,
+            cancelled,
         } => {
-            let result = worker.search(page, &query, case_sensitive, stop)?;
-            let current = result.matches.iter().position(|hit| hit.editable);
+            let result = worker.search(page, &query, case_sensitive, cancelled, stop)?;
+            let current = result
+                .matches
+                .iter()
+                .position(|hit| hit.editable)
+                .filter(|_| result.matches_query(page, &query, case_sensitive));
             let edit = current
                 .map(|index| worker.select_match(page, &result, index, stop))
                 .transpose()?;
@@ -194,6 +201,7 @@ pub struct FindPanel {
     case_sensitive: gtk::CheckButton,
     count: gtk::Label,
     cache: RefCell<Option<FindCache>>,
+    cancelled: RefCell<Arc<AtomicBool>>,
 }
 
 impl FindPanel {
@@ -213,6 +221,7 @@ impl FindPanel {
             case_sensitive: gtk::CheckButton::with_label("대소문자 구분"),
             count,
             cache: RefCell::new(None),
+            cancelled: RefCell::default(),
         }
     }
 
@@ -221,8 +230,20 @@ impl FindPanel {
     }
 
     pub fn clear(&self) {
+        // Invalidate queued work even if the user re-enters the same query.
+        self.cancelled.take().store(true, Ordering::Release);
         self.cache.take();
         self.count.set_text("");
+    }
+
+    fn accepts(&self, page: Option<Page>, result: &SearchResult) -> bool {
+        page.is_some_and(|page| {
+            result.matches_query(
+                page,
+                self.query.text().as_str(),
+                self.case_sensitive.is_active(),
+            )
+        })
     }
 
     fn button(text: &str, action: &str) -> gtk::Button {
@@ -350,6 +371,7 @@ impl Viewer {
             self.queue_feature(Feature::Find {
                 query,
                 case_sensitive: self.find_panel.case_sensitive.is_active(),
+                cancelled: self.find_panel.cancelled.borrow().clone(),
             });
         }
     }
@@ -360,6 +382,13 @@ impl Viewer {
             self.start_search();
             return;
         };
+        if !self
+            .find_panel
+            .accepts(self.state.borrow().page, &cache.result)
+        {
+            self.show_status("문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요.");
+            return;
+        }
         let count = cache.result.matches.len();
         let Some(current) = cache.current else { return };
         let index = (1..=count)
@@ -381,6 +410,13 @@ impl Viewer {
             self.show_status("바꿀 내용을 먼저 찾아 주세요.");
             return;
         };
+        if !self
+            .find_panel
+            .accepts(self.state.borrow().page, &cache.result)
+        {
+            self.show_status("문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요.");
+            return;
+        }
         let text = self.find_panel.replacement.text().to_string();
         if all {
             self.queue_feature(Feature::ReplaceAll {
@@ -529,6 +565,14 @@ impl Viewer {
                 current,
                 edit,
             } => {
+                if !self.find_panel.accepts(self.state.borrow().page, &result) {
+                    // Selection may have committed before the query changed.
+                    // Keep editor state in sync without scrolling or enabling replacement.
+                    if let Some(edit) = edit {
+                        self.update_edit_receipt(edit, false, false);
+                    }
+                    return;
+                }
                 if let Some(edit) = edit {
                     self.apply_edit_receipt(edit);
                 }
