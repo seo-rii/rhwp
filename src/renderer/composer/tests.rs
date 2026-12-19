@@ -789,9 +789,34 @@ fn test_compose_multi_line() {
     // 같은 기호 슬롯에 원 프로그램이 공급하지 않는 다른 글자까지 들어 있다.
     para.text = "첫줄텍스트가․↚나".into();
     assert!(has_scoped_natural_runs(&compose_paragraph(&para), &styles));
+    // 관계형. #8153 편람의 KoPub바탕체 Light 대체 선언만 남긴 합성 문단이다.
+    // 대조 입력에 대응하는 인쇄본이 없어 좌표 대신 저장 줄의 재분할 여부를 본다.
+    // 2026-12-20T06:56:31+09:00 갱신. 기존 한점 리더 검사는 b9831e2697a(2026-12-19T22:50:30+09:00)에 추가.
+    para.text = "첫줄텍스트가〇나줄".into();
+    let zero = compose_paragraph(&para);
+    for (chain, rewrap) in [
+        ("KoPubDotumLight,Haansoft Batang", true),
+        ("KoPub바탕체 Light,HCRBatang", true),
+        (
+            "KoPub바탕체 Light,Noto Serif,HCRBatang,KoPubBatang Light,한컴바탕",
+            false,
+        ),
+    ] {
+        styles.char_styles[0].font_families[5] = chain.into();
+        assert_eq!(
+            crate::renderer::font_metrics_data::verified_named_program_has_glyph(
+                chain, false, false, '〇',
+            ),
+            Some(false),
+        );
+        assert_eq!(has_scoped_natural_runs(&zero, &styles), rewrap, "{chain}");
+    }
+    para.text = "첫줄텍스트가〇↚나".into();
+    assert!(has_scoped_natural_runs(&compose_paragraph(&para), &styles));
     std::sync::Arc::make_mut(&mut styles.source_program_projection_slots)
         .insert((0, 5), SourceProgramRowOwner::ScopedNaturalReplacement);
     assert!(has_scoped_natural_runs(&composed, &styles));
+    assert!(has_scoped_natural_runs(&zero, &styles));
 }
 
 /// 단일 LINE_SEG 안의 Shift+Enter 강제 줄바꿈도 실제 visual line 으로 분리한다.
