@@ -1,5 +1,5 @@
 //! 관계형. #8480 가운뎃점을 포함한 원문과 Direct PDF에서 추출한 문자열·문자 수를 대조한다.
-//! 주석을 2026-12-20T05:49:37+09:00에 갱신했다.
+//! 주석을 2026-12-20T06:23:31+09:00에 갱신했다. 최초 추가는 644e258e2c7 (2026-12-20T04:43:32+09:00)이다.
 //! saved/blank2010.hwp에 본문 또는 머리말·꼬리말을 삽입하는 합성 입력으로 PDF에서 검색·복사한 문자와 순서를 검사한다.
 //! 실제 문서의 시각 출력과 좌표를 단언하지 않아 Native·WASM raw는 해당하지 않는다.
 //! 별도 대조 문서는 samples/issue8480/prism-1351000-202000035.hwp와
@@ -127,4 +127,45 @@ fn direct_pdf_retains_tone_marks_next_to_header_and_footer_fields() {
         assert_eq!(actual.matches('·').count(), 1, "{actual}");
         assert!(actual.contains('1'), "{actual}");
     }
+}
+
+#[cfg(feature = "wasm-api")]
+#[test]
+fn direct_pdf_preserves_tone_marks_in_the_displayed_file_name() {
+    let name = "가\u{302e}·.hwp";
+    let mut doc =
+        rhwp::wasm_api::HwpDocument::from_bytes(include_bytes!("../../saved/blank2010.hwp"))
+            .unwrap();
+    doc.set_file_name(name);
+    doc.create_header_footer_native(0, true, 0).unwrap();
+    doc.insert_field_in_hf_native(0, true, 0, 0, 0, 3).unwrap();
+    let actual = pdf_text(&doc, name);
+    assert!(actual.contains(name), "{actual}");
+}
+
+#[test]
+fn direct_pdf_retains_both_tone_marks_around_an_automatic_page_number() {
+    use rhwp::model::control::{AutoNumber, Control};
+    let source = "\u{302e} \u{302e}·";
+    let mut core = DocumentCore::from_bytes(include_bytes!("../../saved/blank2010.hwp")).unwrap();
+    core.create_header_footer_native(0, false, 0).unwrap();
+    core.insert_text_in_header_footer_native(0, false, 0, 0, 0, source)
+        .unwrap();
+    let mut doc = core.document().clone();
+    let p = doc.sections[0]
+        .paragraphs
+        .iter_mut()
+        .flat_map(|p| &mut p.controls)
+        .find_map(|c| match c {
+            Control::Footer(f) => f.paragraphs.first_mut(),
+            _ => None,
+        })
+        .unwrap();
+    // The space is an eight-unit page-number control in the same run.
+    p.char_offsets = vec![0, 1, 9, 10];
+    p.char_count = 12;
+    p.controls.push(Control::AutoNumber(AutoNumber::default()));
+    core.set_document(doc);
+    let actual = pdf_text(&core, source);
+    assert!(actual.contains("\u{302e}1\u{302e}·"), "{actual}");
 }
