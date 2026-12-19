@@ -7,6 +7,8 @@ mod border_paint_structure;
 pub(crate) use border_paint_structure::StructureEdit;
 // 한/글 글머리표·그림 글머리표 사용자 정의 모양.
 mod bullet_create;
+// 표 칸 배경 그림 넣기·지우기.
+mod cell_background_image;
 mod clipboard;
 mod clone_identity;
 // 덧말·글자 겹침 넣기와 고치기.
@@ -32,6 +34,7 @@ mod html_import;
 mod master_page_ops;
 mod numbering_char_shape;
 mod numbering_define;
+mod numbering_restart;
 mod object_ops;
 pub(crate) mod paragraph_block;
 mod paragraph_format_path;
@@ -47,6 +50,8 @@ mod section_ops;
 #[cfg(feature = "wasm-api")]
 mod studio_table_grid;
 mod table_ops;
+// 표 안의 표·글상자 안의 표를 셀 경로로 고치는 호출(…ByPath).
+mod table_path_ops;
 mod text_editing;
 mod watermark;
 // [#5769] Stage 4 — 구역 raw 저널. SectionRawCapture 타입이 DocumentCore 필드로

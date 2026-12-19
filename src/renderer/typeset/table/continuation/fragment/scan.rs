@@ -898,7 +898,7 @@ impl TypesetEngine {
                         row,
                         (row_start, &split_end_cut),
                         available,
-                        carried,
+                        carried.map(|height| (height, input.start.accepted_row_height)),
                         styles,
                     )
                     .or_else(|| {
@@ -999,6 +999,34 @@ impl TypesetEngine {
                 consumed += physical - selected;
                 end_row_height_override = Some(physical);
                 split_end_reserved = physical;
+            }
+        }
+
+        // 저장 쪽 재시작에서 실제 컷이 닫히면 첫 셀이 선언한 빈 공간도
+        // 같은 조각의 높이에 포함한다. 다음 쪽에서 재개하는 컷은 유지한다.
+        if let Some(height) = input.prepared.source_closed_predecessor_opening_height {
+            if !is_continuation
+                && cursor_row == 0
+                && end_row == 1
+                && start_cut.is_empty()
+                && split_block_start.is_none()
+                && end_row_height_override.is_none()
+                && input.prepared.table_footnotes.is_empty()
+                && std::ptr::eq(table, row_geometry_table)
+                && table.cells[0].height == table.common.height
+                && height > consumed
+                && height <= avail_for_rows
+                && layout_engine.row_cut_ends_at_stored_page_reset(
+                    table,
+                    0,
+                    start_cut,
+                    &split_end_cut,
+                    styles,
+                )
+            {
+                source_frame_band += height - consumed;
+                consumed = height;
+                end_row_height_override = Some(height);
             }
         }
 

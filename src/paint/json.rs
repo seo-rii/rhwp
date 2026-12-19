@@ -3224,6 +3224,12 @@ fn write_gradient(buf: &mut String, gradient: &GradientFillInfo, bbox: BoundingB
         let _ = write!(buf, "{:.3}", position);
     }
     buf.push(']');
+    if let Some((cx, cy)) = crate::renderer::gradient_geometry::conical_center(
+        gradient,
+        (bbox.x, bbox.y, bbox.width, bbox.height),
+    ) {
+        let _ = write!(buf, ",\"conicalCenter\":[{cx:.6},{cy:.6}]");
+    }
     // Native·Canvas와 같은 물리 원을 전달해 소비자가 반경을 다시 계산하지 않게 한다.
     if gradient.gradient_type == 2 {
         if let Some((cx, cy, radius)) = crate::renderer::gradient_geometry::radial_circle(
@@ -3722,6 +3728,7 @@ fn underline_type_str(value: UnderlineType) -> &'static str {
         UnderlineType::None => "none",
         UnderlineType::Bottom => "bottom",
         UnderlineType::Top => "top",
+        UnderlineType::Center => "center",
     }
 }
 
@@ -5313,8 +5320,8 @@ mod tests {
                     PaintOp::equation(
                         BoundingBox::new(5.0, 6.0, 30.0, 20.0),
                         EquationNode {
-                            svg_content: "<text>x</text>".to_string(),
-                            layout_box: LayoutBox {
+                            svg_content: "<text>x</text>".into(),
+                            layout_box: std::sync::Arc::new(LayoutBox {
                                 font_size: 12.0,
                                 x: 0.0,
                                 y: 0.0,
@@ -5322,7 +5329,7 @@ mod tests {
                                 height: 12.0,
                                 baseline: 10.0,
                                 kind: LayoutKind::Text("x".to_string()),
-                            },
+                            }),
                             color_str: "#000000".to_string(),
                             color: 0x00000000,
                             font_size: 12.0,

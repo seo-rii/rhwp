@@ -16,9 +16,10 @@ PROFILE = {"lto": "thin", "codegen-units": 16}
 INPUTS = (
     "apps/AppKit", "apps/Gtk", "apps/Shared", "apps/WinUI", "apps/WinUI.Smoke", "bindings/Native", "bindings/csharp",
     "bindings/swift", "build.rs", "crates", "data", "src", "template", "ttfs", "vendor",
-    "Cargo.lock", "assets/logo", "rhwp-desk/icons", "LICENSE", "THIRD_PARTY.md",
+    "Cargo.lock", "assets/font-rules", "assets/fonts", "assets/native-skia", "assets/logo",
+    "rhwp-desk/icons", "LICENSE", "THIRD_PARTY.md",
     "THIRD_PARTY_LICENSES.md", "licenses", "samples", "tests/fixtures",
-    "pdf/hwp_table_test-hwp-2020.pdf",
+    "pdf/hwp_table_test-hwp-2020.pdf", "saved/blank2010.hwp",
 )
 
 

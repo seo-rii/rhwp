@@ -90,6 +90,14 @@ def edit(worker, target, a, b, kind, **args):
     )
 
 
+def cell_right_edge(worker, target, position):
+    selection = call(
+        worker, {"op": "tableCellSelection", "target": target, "page": 0, "fontGeneration": 0, "anchor": position}
+    )["selection"]
+    (box,) = selection["bounds"]
+    return box["x"] + box["width"], box["y"] + box["height"] / 2
+
+
 def paint_sample(library, data, expected_width=0.64):
     """Measure on an unoccupied scanline across the selected cell's right edge."""
     with NativeWorker(library) as w:
@@ -97,11 +105,7 @@ def paint_sample(library, data, expected_width=0.64):
             return None
         t = open_target(w, data)
         pos = landmarks(w, t)["cell A"]
-        sel = call(
-            w, {"op": "tableCellSelection", "target": t, "page": 0, "fontGeneration": 0, "anchor": pos}
-        )["selection"]
-        (box,) = sel["bounds"]
-        x, y = box["x"] + box["width"], box["y"] + box["height"] / 2
+        x, y = cell_right_edge(w, t, pos)
         scale = 8
         tile = call(
             w,
@@ -196,9 +200,17 @@ def verify(library, renderer=None):
                 call(w, {"op": "beginEdit", "target": t, "selection": {"anchor": start, "focus": start}})
                 baseline = snapshot(save(w, t, "hwpx"))
                 assert int.from_bytes(baseline[METADATA][8:12], "little") == 4
+                if kind == "insertRowBelow":
+                    original_edge = cell_right_edge(w, t, start)
                 changed = edit(w, t, start, pos[focus], kind, **options)
                 assert changed["ok"], (kind, changed)
                 t["revision"] = changed["outcome"]["revision"]
+                if kind == "insertRowBelow":
+                    # The untouched first row stays on its original text line, even before saving.
+                    edited_edge = cell_right_edge(w, t, landmarks(w, t)["cell A"])
+                    assert all(abs(a - b) <= CENTER_TOLERANCE for a, b in zip(original_edge, edited_edge)), (
+                        original_edge, edited_edge
+                    )
                 for fmt in ("hwp", "hwpx"):
                     out = save(w, t, fmt)
                     with NativeWorker(library) as reopened:

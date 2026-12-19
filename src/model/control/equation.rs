@@ -12,8 +12,15 @@ pub struct DeclaredEquationFrameSource {
 /// 수식 ('eqed' 컨트롤, HWP 스펙 표 105)
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Equation {
+    /// 문서를 열 때 수식 문법에서 파생하는 배치 모드. 파일에는 저장하지 않는다.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub align_equation_rows_independently: bool,
     /// 개체 공통 속성 (위치, 크기, 배치)
     pub common: CommonObjAttr,
+    /// 수식 개체에 속하는 캡션과 문단.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<crate::model::shape::Caption>,
     /// [#2727] HWPTAG_EQEDIT 속성 (HWP5 spec 표 105 attribute, UINT32).
     ///
     /// bit 0 = 수식이 차지하는 범위 (0 = 글자 단위, 1 = 줄 단위) — HWPX

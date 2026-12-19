@@ -491,6 +491,7 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
             if cursor_line == 0 {
                 // 첫 줄을 새 쪽으로 넘겼으면 그 쪽의 자기 개체 밴드로 시작을 다시 짚는다.
                 st.register_own_page_anchored_topbottom_bands(para_idx, para);
+                st.register_stored_later_host_page_anchored_bands(para_idx, paragraphs);
                 st.apply_visible_float_exclusions_absorbing(
                     fit::exclusion_probe_height(fmt),
                     page_band_absorbed_spacing_before(st, para, fmt),
@@ -510,7 +511,7 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
             // 통째 fit 실패 뒤 새 단에서 전체 문단을 수용하는 재시도도
             // 같은 첫 줄 계약을 쓴다. 항목 이름이 FullParagraph여도
             // 이 경로는 place_fitted_paragraph를 통과하지 않는다.
-            if st.starts_after_overheight_whole_float(paragraphs, para_idx, dpi) {
+            if st.starts_after_float_with_reserved_spacing(paragraphs, para_idx, sp_b, dpi) {
                 st.record_float_pushed_line_spacing(para_idx, sp_b);
             }
         }
@@ -701,8 +702,8 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
     record_stored_column_top_spacing_with_storage(
         st, paragraphs, para_idx, fmt, styles, dpi, storage,
     )?;
-    let after_overheight_whole_float =
-        st.starts_after_overheight_whole_float(paragraphs, para_idx, dpi);
+    let after_float_with_reserved_spacing =
+        st.starts_after_float_with_reserved_spacing(paragraphs, para_idx, fmt.spacing_before, dpi);
     record_note_body_rows(st, para_idx, fmt, storage)?;
     st.insert_fitted_paragraph_with_storage(para_idx, defer_preceding_float, storage)?;
     let stored_successor_flow =
@@ -728,10 +729,10 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
                 st.vpos_page_base.is_none(),
             )
         });
-    // 앞 단의 통째 표 뒤에서 새로 수용한 앞 간격이다. 이전 단의 저장 vpos를
+    // 앞 단의 표 또는 표 뒤 글줄 다음에 새로 수용한 앞 간격이다. 이전 단의 저장 vpos를
     // 새 단의 원점으로 해석하거나 출력 단계의 상단 트림으로 버리지 않는다.
     // 흐름이 이미 이 간격을 포함하므로 다시 더하지 않고 확정값만 공유한다.
-    if after_overheight_whole_float
+    if after_float_with_reserved_spacing
         && stored_successor_flow.is_none()
         && stored_guide_advance.is_none()
         && advance + dpi / 7200.0 >= fmt.total_height
@@ -1204,6 +1205,7 @@ pub(super) fn place_after_failed_fit_with_storage<S: crate::storage::Storage>(
         // 떠나는 쪽 흐름 위치로 했으므로 새 쪽 시작에서 다시 짚는다(6500000-201700118 부록
         // 271쪽: 앵커 빈 문단 저장 vpos 57964 = 그림 밴드 아래끝).
         st.register_own_page_anchored_topbottom_bands(para_idx, para);
+        st.register_stored_later_host_page_anchored_bands(para_idx, paragraphs);
         st.apply_visible_float_exclusions_absorbing(
             fit::exclusion_probe_height(fmt),
             page_band_absorbed_spacing_before(st, para, fmt),
@@ -1384,6 +1386,7 @@ pub(super) fn prepare_fit_budget_with_storage<S: crate::storage::Storage>(
     // 생성기별로 갈려 종전(미흡수)을 유지한다. 배치 `band_absorbed_spacing_before` 와 같은 조건.
     let absorbed_spacing_before = page_band_absorbed_spacing_before(st, para, fmt);
     st.register_own_page_anchored_topbottom_bands(para_idx, para);
+    st.register_stored_later_host_page_anchored_bands(para_idx, paragraphs);
     st.apply_visible_float_exclusions_absorbing(
         exclusion_probe_height,
         absorbed_spacing_before,
@@ -1403,6 +1406,7 @@ pub(super) fn prepare_fit_budget_with_storage<S: crate::storage::Storage>(
     );
     st.reclaim_flow_by(shared.min(st.current_height));
     st.resolve_computed_float_first_line(para_idx, fmt);
+    st.release_bottom_fixed_exclusion_below_band();
     let tail_overflow =
         st.take_paragraph_tail_overflow(strict_after_empty_host_float, fmt.height_for_fit);
     let available = (st.available_height() - safety + tail_overflow).max(0.0);

@@ -3,7 +3,6 @@
 //! LayoutBox를 HTML5 Canvas 2D API로 직접 렌더링한다.
 //! WASM 환경에서만 컴파일된다.
 
-use super::super::pua_glyph::FontCoverage;
 use super::ast::MatrixStyle;
 use super::layout::*;
 use super::symbols::{DecoKind, FontStyleKind};
@@ -18,26 +17,58 @@ pub fn render_equation_canvas(
     color: &str,
     base_font_size: f64,
 ) {
-    render_equation_with_fonts(ctx, layout, origin_x, origin_y, color, base_font_size, None);
+    render_equation(ctx, layout, origin_x, origin_y, color, base_font_size, None);
 }
 
-pub(crate) fn render_equation_with_fonts(
+/// 원 수식 face의 실제 공급 범위를 아는 표면에서 수식을 그린다. 그 face에 없는 PUA는
+/// 공개 수식 글꼴의 의미 문자로 그리고, 원점·기준선·크기·기울임은 생산값을 그대로 쓴다.
+pub(crate) fn render_equation_canvas_with_fallback(
     ctx: &CanvasRenderingContext2d,
     layout: &LayoutBox,
     origin_x: f64,
     origin_y: f64,
     color: &str,
     base_font_size: f64,
-    fonts: Option<&FontCoverage>,
+    source_covers: &dyn Fn(&str, char) -> bool,
 ) {
-    let mut canvas = EquationCanvas {
+    render_equation(
         ctx,
-        fonts,
-        source_glyphs: std::collections::HashMap::new(),
-    };
-    // hwpeq variables start italic. A nested Roman style resets that flag.
+        layout,
+        origin_x,
+        origin_y,
+        color,
+        base_font_size,
+        Some(source_covers),
+    );
+}
+
+/// Canvas와 원 face 공급 판정을 함께 전달한다. Canvas API는 `Deref`로 그대로 쓴다.
+struct EquationCanvas<'a> {
+    ctx: &'a CanvasRenderingContext2d,
+    source_covers: Option<&'a dyn Fn(&str, char) -> bool>,
+}
+
+impl std::ops::Deref for EquationCanvas<'_> {
+    type Target = CanvasRenderingContext2d;
+
+    fn deref(&self) -> &Self::Target {
+        self.ctx
+    }
+}
+
+fn render_equation(
+    ctx: &CanvasRenderingContext2d,
+    layout: &LayoutBox,
+    origin_x: f64,
+    origin_y: f64,
+    color: &str,
+    base_font_size: f64,
+    source_covers: Option<&dyn Fn(&str, char) -> bool>,
+) {
+    // 진입점 default: italic=true (hwpeq 변수 기본 스타일).
+    // FontStyle::Roman(`rm`) 적용 영역에서는 자식 렌더링 시 italic=false 로 전환된다.
     render_box(
-        &mut canvas,
+        &EquationCanvas { ctx, source_covers },
         layout,
         origin_x,
         origin_y,
@@ -48,53 +79,8 @@ pub(crate) fn render_equation_with_fonts(
     );
 }
 
-struct EquationCanvas<'a> {
-    ctx: &'a CanvasRenderingContext2d,
-    fonts: Option<&'a FontCoverage>,
-    source_glyphs: std::collections::HashMap<(&'static str, char), bool>,
-}
-
-impl EquationCanvas<'_> {
-    fn fallback_glyph(&mut self, family: &'static str, glyph: char) -> Option<(char, bool)> {
-        let semantic = super::hancom_glyphs::semantic_fallback_glyph(family, glyph)?;
-        let original = self
-            .source_glyphs
-            .entry((family, glyph))
-            .or_insert_with(|| {
-                self.fonts.is_some_and(|fonts| fonts.covers(family, glyph))
-                    || Self::has_local_glyph(self.ctx, family, glyph)
-            });
-        (!*original).then_some(semantic)
-    }
-
-    fn has_local_glyph(ctx: &CanvasRenderingContext2d, family: &str, glyph: char) -> bool {
-        // Local fonts can be available without a registered font program. Measure
-        // the same character with and without the source face to rule out tofu.
-        let mut buffer = [0; 4];
-        let text = glyph.encode_utf8(&mut buffer);
-        let measure = |font: &str| {
-            ctx.set_font(font);
-            let metrics = ctx.measure_text(text).ok()?;
-            Some([
-                metrics.width(),
-                metrics.actual_bounding_box_left(),
-                metrics.actual_bounding_box_right(),
-                metrics.actual_bounding_box_ascent(),
-                metrics.actual_bounding_box_descent(),
-            ])
-        };
-        ctx.save();
-        let source = measure(&format!("64px '{family}', monospace"));
-        let fallback = measure("64px monospace");
-        ctx.restore();
-        source.zip(fallback).is_some_and(|(ink, other)| {
-            ink != other && ink[1] + ink[2] > 0.0 && ink[3] + ink[4] > 0.0
-        })
-    }
-}
-
 fn render_box(
-    canvas: &mut EquationCanvas<'_>,
+    ctx: &EquationCanvas<'_>,
     lb: &LayoutBox,
     parent_x: f64,
     parent_y: f64,
@@ -103,17 +89,38 @@ fn render_box(
     italic: bool,
     bold: bool,
 ) {
-    let ctx = canvas.ctx;
     let fs = if lb.font_size > 0.0 { lb.font_size } else { fs };
     let x = parent_x + lb.x;
     let y = parent_y + lb.y;
 
     match &lb.kind {
         LayoutKind::HancomGlyphs(run) => {
-            ctx.set_font(&format!("{:.2}px {}", fs, run.font_family));
+            let source_font = format!("{:.2}px {}", fs, run.font_family);
+            // 원 face 요청은 호스트가 실제 프로그램을 공급·등록하는 신호다. 대체할 때도 남긴다.
+            ctx.set_font(&source_font);
             ctx.set_fill_style_str(color);
+            let mut source_selected = true;
             for ((glyph, offset), shear) in run.glyphs.chars().zip(&run.positions).zip(&run.shears)
             {
+                let fallback = ctx.source_covers.and_then(|covers| {
+                    super::hancom_glyphs::source_fallback_glyph(run.font_family, glyph, covers)
+                });
+                let glyph = if let Some((semantic, intrinsic_italic)) = fallback {
+                    // 글자 크기는 원 face와 같은 정밀도로 둔다. 소문자 PUA의 내재 기울임만 옮긴다.
+                    ctx.set_font(&format!(
+                        "{}{:.2}px {EQ_FONT_STACK}",
+                        if intrinsic_italic { "italic " } else { "" },
+                        fs,
+                    ));
+                    source_selected = false;
+                    semantic
+                } else {
+                    if !source_selected {
+                        ctx.set_font(&source_font);
+                        source_selected = true;
+                    }
+                    glyph
+                };
                 ctx.save();
                 let _ = ctx.transform(
                     1.0,
@@ -123,21 +130,13 @@ fn render_box(
                     x + offset,
                     y + lb.baseline + run.baseline_shift,
                 );
-                let drawn = if let Some((semantic, intrinsic_italic)) =
-                    canvas.fallback_glyph(run.font_family, glyph)
-                {
-                    set_font(ctx, fs, intrinsic_italic, false);
-                    semantic
-                } else {
-                    glyph
-                };
-                let _ = ctx.fill_text(drawn.encode_utf8(&mut [0; 4]), 0.0, 0.0);
+                let _ = ctx.fill_text(&glyph.to_string(), 0.0, 0.0);
                 ctx.restore();
             }
         }
         LayoutKind::Row(children) => {
             for child in children {
-                render_box(canvas, child, x, y, color, fs, italic, bold);
+                render_box(ctx, child, x, y, color, fs, italic, bold);
             }
         }
         LayoutKind::Text(text) => {
@@ -190,7 +189,29 @@ fn render_box(
             outline,
             paint,
         } => {
-            if let Some(commands) = outline {
+            // 원 face에 없는 PUA 한 글자의 대체(의미 문자 또는 관계 화살표 조각의 윤곽).
+            let fallback = if outline.is_none() {
+                ctx.source_covers.and_then(|covers| {
+                    super::hancom_glyphs::font_glyph_source_fallback(
+                        font_family,
+                        text,
+                        fs,
+                        lb.baseline,
+                        covers,
+                    )
+                })
+            } else {
+                None
+            };
+            let fallback_outline = match &fallback {
+                Some(super::hancom_glyphs::FontGlyphFallback::Outline(commands)) => {
+                    // 원 face 요청은 글리프 런과 같이 대체할 때도 남긴다.
+                    ctx.set_font(&format!("{fs:.1}px {font_family}"));
+                    Some(commands.as_slice())
+                }
+                _ => None,
+            };
+            if let Some(commands) = outline.as_deref().or(fallback_outline) {
                 ctx.save();
                 let _ = ctx.translate(x, y);
                 if let Some(p) = paint {
@@ -210,7 +231,8 @@ fn render_box(
                     }
                 }
                 ctx.fill();
-                if let Some(p) = paint {
+                // Canvas는 lineWidth 0을 무시하고 이전 두께로 긋는다. 획이 있는 윤곽만 긋는다.
+                if let Some(p) = paint.filter(|p| p.stroke_width > 0.0) {
                     ctx.set_stroke_style_str(color);
                     ctx.set_line_width(p.stroke_width);
                     ctx.set_line_join("miter");
@@ -220,7 +242,25 @@ fn render_box(
                 ctx.restore();
                 return;
             }
+            // 원 face 요청은 글리프 런과 같이 대체할 때도 남긴다.
             ctx.set_font(&format!("{fs:.1}px {font_family}"));
+            // 낱 글리프 상자가 원 face의 PUA 한 글자면 글리프 런과 같은 판정으로 의미 문자를 그린다.
+            let semantic = match fallback {
+                Some(super::hancom_glyphs::FontGlyphFallback::Semantic(fallback)) => Some(fallback),
+                _ => None,
+            };
+            let semantic = semantic.map(|fallback| {
+                ctx.set_font(&format!(
+                    "{}{fs:.1}px {EQ_FONT_STACK}",
+                    if fallback.intrinsic_italic {
+                        "italic "
+                    } else {
+                        ""
+                    },
+                ));
+                fallback.semantic.to_string()
+            });
+            let text = semantic.as_deref().unwrap_or(text);
             ctx.set_fill_style_str(color);
             ctx.set_text_align("start");
             let scale_x = paint.map_or(1.0, |p| p.scale_x);
@@ -261,7 +301,7 @@ fn render_box(
             rule_start,
             rule_end,
         } => {
-            render_box(canvas, numer, x, y, color, fs, italic, bold);
+            render_box(ctx, numer, x, y, color, fs, italic, bold);
             // 분수선 — baseline에서 axis_height 위에 배치 (SVG 경로와 동일)
             let line_y = y + lb.baseline - axis_height;
             let line_thick = *rule_thickness;
@@ -271,11 +311,11 @@ fn render_box(
             ctx.move_to(x + rule_start, line_y);
             ctx.line_to(x + rule_end, line_y);
             ctx.stroke();
-            render_box(canvas, denom, x, y, color, fs, italic, bold);
+            render_box(ctx, denom, x, y, color, fs, italic, bold);
         }
         LayoutKind::Atop { top, bottom } => {
-            render_box(canvas, top, x, y, color, fs, italic, bold);
-            render_box(canvas, bottom, x, y, color, fs, italic, bold);
+            render_box(ctx, top, x, y, color, fs, italic, bold);
+            render_box(ctx, bottom, x, y, color, fs, italic, bold);
         }
         LayoutKind::Sqrt { index, body } => {
             let geometry = super::radical_outline::geometry(lb, body, fs);
@@ -302,7 +342,7 @@ fn render_box(
 
             if let Some(idx) = index {
                 render_box(
-                    canvas,
+                    ctx,
                     idx,
                     x,
                     y,
@@ -312,20 +352,20 @@ fn render_box(
                     false,
                 );
             }
-            render_box(canvas, body, x, y, color, fs, italic, bold);
+            render_box(ctx, body, x, y, color, fs, italic, bold);
         }
         LayoutKind::Superscript { base, sup } => {
-            render_box(canvas, base, x, y, color, fs, italic, bold);
-            render_box(canvas, sup, x, y, color, fs * SCRIPT_SCALE, italic, bold);
+            render_box(ctx, base, x, y, color, fs, italic, bold);
+            render_box(ctx, sup, x, y, color, fs * SCRIPT_SCALE, italic, bold);
         }
         LayoutKind::Subscript { base, sub } => {
-            render_box(canvas, base, x, y, color, fs, italic, bold);
-            render_box(canvas, sub, x, y, color, fs * SCRIPT_SCALE, italic, bold);
+            render_box(ctx, base, x, y, color, fs, italic, bold);
+            render_box(ctx, sub, x, y, color, fs * SCRIPT_SCALE, italic, bold);
         }
         LayoutKind::SubSup { base, sub, sup } => {
-            render_box(canvas, base, x, y, color, fs, italic, bold);
-            render_box(canvas, sub, x, y, color, fs * SCRIPT_SCALE, italic, bold);
-            render_box(canvas, sup, x, y, color, fs * SCRIPT_SCALE, italic, bold);
+            render_box(ctx, base, x, y, color, fs, italic, bold);
+            render_box(ctx, sub, x, y, color, fs * SCRIPT_SCALE, italic, bold);
+            render_box(ctx, sup, x, y, color, fs * SCRIPT_SCALE, italic, bold);
         }
         LayoutKind::BigOp {
             symbol,
@@ -355,28 +395,10 @@ fn render_box(
             }
             // 위/아래 첨자 — LayoutBox 자식 좌표 사용 (적분/일반 공통)
             if let Some(sup_box) = sup {
-                render_box(
-                    canvas,
-                    sup_box,
-                    x,
-                    y,
-                    color,
-                    fs * SCRIPT_SCALE,
-                    false,
-                    false,
-                );
+                render_box(ctx, sup_box, x, y, color, fs * SCRIPT_SCALE, false, false);
             }
             if let Some(sub_box) = sub {
-                render_box(
-                    canvas,
-                    sub_box,
-                    x,
-                    y,
-                    color,
-                    fs * SCRIPT_SCALE,
-                    false,
-                    false,
-                );
+                render_box(ctx, sub_box, x, y, color, fs * SCRIPT_SCALE, false, false);
             }
         }
         LayoutKind::Limit {
@@ -387,7 +409,7 @@ fn render_box(
             sub,
         } => {
             if let Some(name) = name {
-                render_box(canvas, name, x, y, color, name.height, false, false);
+                render_box(ctx, name, x, y, color, name.height, false, false);
             } else {
                 // 일반 글꼴은 첨자를 포함한 전체 상자 높이를 글꼴 크기로 쓰지 않는다.
                 let name = if *is_upper { "Lim" } else { "lim" };
@@ -396,7 +418,7 @@ fn render_box(
                 let _ = ctx.fill_text(name, x, y + lb.baseline);
             }
             if let Some(sub_box) = sub {
-                render_box(canvas, sub_box, x, y, color, *sub_font_size, false, false);
+                render_box(ctx, sub_box, x, y, color, *sub_font_size, false, false);
             }
         }
         LayoutKind::Matrix { cells, style } => {
@@ -421,21 +443,21 @@ fn render_box(
             }
             for row in cells {
                 for cell in row {
-                    render_box(canvas, cell, x, y, color, fs, italic, bold);
+                    render_box(ctx, cell, x, y, color, fs, italic, bold);
                 }
             }
         }
         LayoutKind::Rel { arrow, over, under } => {
-            render_box(canvas, over, x, y, color, fs, italic, bold);
-            render_box(canvas, arrow, x, y, color, fs, italic, bold);
+            render_box(ctx, over, x, y, color, fs, italic, bold);
+            render_box(ctx, arrow, x, y, color, fs, italic, bold);
             if let Some(u) = under {
-                render_box(canvas, u, x, y, color, fs, italic, bold);
+                render_box(ctx, u, x, y, color, fs, italic, bold);
             }
         }
         LayoutKind::EqAlign { rows } => {
             for (left, right) in rows {
-                render_box(canvas, left, x, y, color, fs, italic, bold);
-                render_box(canvas, right, x, y, color, fs, italic, bold);
+                render_box(ctx, left, x, y, color, fs, italic, bold);
+                render_box(ctx, right, x, y, color, fs, italic, bold);
             }
         }
         LayoutKind::Paren {
@@ -471,7 +493,7 @@ fn render_box(
                     );
                 }
             }
-            render_box(canvas, body, x, y, color, fs, italic, bold);
+            render_box(ctx, body, x, y, color, fs, italic, bold);
             if !right.is_empty() {
                 let right_x = x + lb.width - right_width;
                 if let Some(commands) = right_outline {
@@ -500,7 +522,19 @@ fn render_box(
             negation,
             outline,
         } => {
-            render_box(canvas, body, x, y, color, fs, italic, bold);
+            if let Some(commands) = ctx.source_covers.and_then(|covers| {
+                super::hancom_glyphs::accented_variable_outline(*kind, body, bold, covers)
+            }) {
+                // 호스트의 원 face 등록 요청은 기존 글리프 런과 같이 남긴다.
+                ctx.set_font(&format!(
+                    "{:.2}px {}",
+                    body.font_size,
+                    super::hancom_glyphs::FONT_FAMILY
+                ));
+                draw_delimiter_outline(ctx, &commands, x + body.x, y + body.y, color);
+            } else {
+                render_box(ctx, body, x, y, color, fs, italic, bold);
+            }
             if let Some(commands) = outline {
                 draw_delimiter_outline(ctx, commands, x, y, color);
             } else if *kind == DecoKind::StrikeThrough {
@@ -525,7 +559,7 @@ fn render_box(
         }
         LayoutKind::Color { rgb, body } => {
             let body_color = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-            render_box(canvas, body, x, y, &body_color, fs, italic, bold);
+            render_box(ctx, body, x, y, &body_color, fs, italic, bold);
         }
         LayoutKind::FontStyle { style, body } => {
             let (new_italic, new_bold) = match style {
@@ -537,7 +571,7 @@ fn render_box(
                 FontStyleKind::Blackboard => (false, true),
                 FontStyleKind::Calligraphy | FontStyleKind::Fraktur => (false, false),
             };
-            render_box(canvas, body, x, y, color, fs, new_italic, new_bold);
+            render_box(ctx, body, x, y, color, fs, new_italic, new_bold);
         }
         LayoutKind::Space(_) | LayoutKind::Newline | LayoutKind::Empty => {}
     }
@@ -546,12 +580,12 @@ fn render_box(
 fn set_font(ctx: &CanvasRenderingContext2d, size: f64, italic: bool, bold: bool) {
     let style = if italic { "italic " } else { "" };
     let weight = if bold { "bold " } else { "" };
-    // svg_render.rs 의 EQ_FONT_FAMILY 와 동일 스택 유지. (Task #280)
-    ctx.set_font(&format!(
-        "{}{}{:.1}px 'Latin Modern Math', 'STIX Two Text', 'STIX Two Math', 'Times New Roman', 'Times', serif",
-        style, weight, size,
-    ));
+    ctx.set_font(&format!("{style}{weight}{size:.1}px {EQ_FONT_STACK}"));
 }
+
+/// svg_render.rs 의 EQ_FONT_FAMILY 와 동일 스택 유지. (Task #280)
+const EQ_FONT_STACK: &str =
+    "'Latin Modern Math', 'STIX Two Text', 'STIX Two Math', 'Times New Roman', 'Times', serif";
 
 /// 적분 기호(∫)를 stroke path 로 렌더 (Task #1317).
 ///

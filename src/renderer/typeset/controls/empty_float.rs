@@ -252,6 +252,17 @@ pub(super) fn prepare(
                     .source_prefix_origin_hu
                     .map_or(0.0, |origin| hwpunit_to_px(origin, dpi))
             });
+    // 직전 문단보다 되감긴 host 의 저장 vpos 는 새 쪽의 원점이다. 그 raw 앵커가 현재 쪽에
+    // 이미 수용한 흐름 위에 놓이면 새 쪽 상자를 현재 쪽에 겹치지 않는다. 아래 닫힌 상자
+    // 경로와 같은 규칙으로 block 경로의 쪽 전이에 맡긴다(#10239: 보도자료 pi=36 vpos 5131 →
+    // pi=37 vpos 200, 흐름 913.72px 인 3쪽의 0.79px 에 놓여 앞 표들을 덮었다).
+    if legacy_stored_top.is_some_and(|top| top + 0.5 < page.current_height)
+        && prev_para.is_some_and(|previous| {
+            crate::renderer::height_cursor::paragraph_origin_rewinds(previous, para)
+        })
+    {
+        return None;
+    }
     // 다음 저장 위치와의 차이는 높이 증거이며 절대 쪽 원점의 증거가 아니다.
     // 새로 수용하는 바깥 상자는 현재 문단의 흐름 원점에서 배치한다.
     let mut restored_stored_outer_box = false;
@@ -291,7 +302,34 @@ pub(super) fn prepare(
             .inspect(|_| restored_stored_outer_box = true)
             .unwrap_or(flow_top)
     });
-    let stored_single_topbottom_top = legacy_stored_top.or(outer_box_flow_top);
+    // 앞 문단 끝 + 표 바깥 상자 = host 저장 줄이면 host 줄은 표 아래로 밀린 것이다. 표 원점은
+    // 앞 문단 끝이다(저장 사다리가 정확히 증명한 경우만).
+    let pushed_host_top = (!page.profile.session_edited()
+        && page.profile.hwp5_stored_pagination_layout()
+        && !table_reflowed
+        && is_topbottom_para_float
+        && topbottom_float_count == 1)
+        .then(|| {
+            let prev_spacing_after_hu = prev_para
+                .and_then(|prev| styles.para_styles.get(prev.para_shape_id as usize))
+                .map_or(0, |style| {
+                    crate::renderer::px_to_hwpunit(style.spacing_after, dpi)
+                });
+            crate::renderer::stored_float_anchor::stored_pushed_host_float_top_hu(
+                prev_para,
+                prev_spacing_after_hu,
+                para,
+                table,
+            )
+        })
+        .flatten()
+        .map(|top| {
+            hwpunit_to_px(top as i32, dpi)
+                - page
+                    .source_prefix_origin_hu
+                    .map_or(0.0, |origin| hwpunit_to_px(origin, dpi))
+        });
+    let stored_single_topbottom_top = pushed_host_top.or(legacy_stored_top).or(outer_box_flow_top);
     // 원본 후속 줄이 본체·캡션·양쪽 여백의 바깥 상자를 정확히 닫으면 그 원점·끝을
     // lane 예약과 실제 출력에 공유한다. 일반 캡션 측정 원점은 증거가 없을 때 쓴다.
     // 직전 문단의 저장 위치보다 되감긴 호스트는 새 쪽의 저장 원점을 가진다.
@@ -481,6 +519,11 @@ pub(super) fn prepare(
             let Some(Control::Table(previous)) = para.controls.get(previous_ctrl) else {
                 return false;
             };
+            // 글자처럼 취급한 형제 표는 앵커 줄의 내용이지 block 경로의 자리차지 상자가
+            // 아니다. 문단 기준 오프셋은 문단 위에서 재며, 그 줄의 끝으로 밀지 않는다.
+            if previous.common.treat_as_char {
+                return false;
+            }
             let previous_width = hwpunit_to_px(signed_hwpunit(previous.common.width), dpi);
             let (previous_start, previous_end) =
                 horizontal_range(&previous.common, previous_width, placement_ctx, dpi);
@@ -578,6 +621,56 @@ pub(super) fn prepare(
                 occupied_bottom: anchor_y + hwpunit_to_px(occupied_height as i32, dpi),
             }
         });
+    // 밀린 host 줄은 표 바깥 상자 바로 뒤에서 자기 줄 높이와 줄간격을 점유한다(공백 host 의
+    // `stored_float_before_whitespace_line_frame` 과 같은 저장 형상). 표 끝만 예약하면 뒤
+    // 문단이 host 줄만큼 올라간다(71352 11쪽). 줄간격은 저장값 그대로다 — 음수면 다음 문단이 그만큼
+    // 당겨진다(08145 65쪽: host 13296 + 1100 − 220 = 다음 문단 14176).
+    let pushed_host_line = (!page.profile.session_edited()
+        && page.profile.hwp5_stored_pagination_layout()
+        && !table_reflowed
+        && is_topbottom_para_float
+        && topbottom_float_count == 1)
+        .then(|| crate::renderer::stored_float_anchor::stored_pushed_host_line_vpos_hu(para, table))
+        .flatten()
+        .map(|vpos| {
+            hwpunit_to_px(vpos as i32, dpi)
+                - page
+                    .source_prefix_origin_hu
+                    .map_or(0.0, |origin| hwpunit_to_px(origin, dpi))
+        });
+    let pushed_resolved = (crate::renderer::stored_float_anchor::pushed_host_line_is_blank(para)
+        && (pushed_host_top.is_some_and(|top| (lane_top - top).abs() <= 0.5)
+            || pushed_host_line.is_some_and(|line| {
+                (lane_top
+                    + hwpunit_to_px(table.common.height as i32, dpi)
+                    + hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi)
+                    - line)
+                    .abs()
+                    <= 0.5
+            })))
+    .then_some(())
+    .and_then(|_| {
+        let host = para.line_segs.first()?;
+        let host_line = hwpunit_to_px((host.line_height + host.line_spacing).max(0), dpi);
+        let host_origin = lane_top
+            + hwpunit_to_px(table.common.height as i32, dpi)
+            + hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi);
+        Some(crate::renderer::float_placement::ParagraphFloatPlacement {
+            flow: crate::renderer::float_placement::ParagraphFloatFlow::NextLine,
+            anchor_y: lane_top
+                - hwpunit_to_px(i32::from(table.outer_margin_top), dpi)
+                - hwpunit_to_px(
+                    crate::renderer::float_placement::signed_hwpunit(table.common.vertical_offset)
+                        .max(0),
+                    dpi,
+                ),
+            stored_host_origin: Some(host_origin),
+            stored_successor_line_origin: None,
+            table_left: None,
+            table_top: lane_top,
+            occupied_bottom: host_origin + host_line,
+        })
+    });
     let control_resolved = control_frame.map(|mut frame| {
         let lane_shift = lane_top - frame.anchor_y;
         frame.anchor_y = if closed_control_frame.is_some() && original_frame_follows_body {
@@ -599,6 +692,7 @@ pub(super) fn prepare(
         .or(control_resolved)
         .or(square_resolved)
         .or(outer_box_resolved)
+        .or(pushed_resolved)
         .or_else(|| {
             crate::renderer::float_placement::ParagraphFloatPlacement::from_empty_sibling_box(
                 para,
@@ -631,11 +725,43 @@ pub(super) fn prepare(
         }
         cleared
     });
+    // 다른 저장 근거로 확정한 상자(캡션 포함)도 그 끝이 host 저장 줄과 같으면 host 줄은 상자
+    // 아래로 밀린 것이다. 그 줄의 높이와 줄간격을 상자 뒤에 점유한다(07362 481쪽: 위 캡션
+    // 3100 + 바깥 상자 24330 = host 27430, 한/글은 다음 문단을 host 줄 1872 뒤에 둔다).
+    let resolved = resolved.map(|mut placement| {
+        if pushed_resolved.is_some()
+            || !crate::renderer::stored_float_anchor::pushed_host_line_is_blank(para)
+        {
+            return placement;
+        }
+        let Some(line) = pushed_host_line else {
+            return placement;
+        };
+        if (placement.occupied_bottom - line).abs() > 0.5 || placement.stored_host_origin.is_some()
+        {
+            return placement;
+        }
+        let Some(host) = para.line_segs.first() else {
+            return placement;
+        };
+        // 단에 남은 공간이 host 줄을 담지 못하면 그 줄은 다음 쪽으로 넘어가고 이 쪽에서는
+        // 상자 끝까지만 점유한다(07568 202쪽: 아래 캡션 표 끝이 단 바닥 근처의 host 줄이다).
+        let host_line_bottom =
+            line + hwpunit_to_px((host.line_height + host.line_spacing).max(0), dpi);
+        if host_line_bottom > available + 0.5 {
+            return placement;
+        }
+        placement.stored_host_origin = Some(line);
+        placement.stored_successor_line_origin = None;
+        placement.occupied_bottom = host_line_bottom;
+        placement
+    });
     let lane_bottom = resolved.map_or(lane_top + reserved_height, |p| {
         if square_resolved.is_some()
             || closed_source_resolved.is_some()
             || control_resolved.is_some()
             || outer_box_resolved.is_some()
+            || pushed_resolved.is_some()
         {
             p.occupied_bottom
         } else {

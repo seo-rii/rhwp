@@ -1335,3 +1335,13 @@ impl DocumentCore {
         }
     }
 }
+
+pub(super) fn table_has_border_paint(parent: &Paragraph, ti: usize) -> bool {
+    match parent.controls.get(ti) {
+        Some(Control::Table(table)) => {
+            let (has_cell, has_outside) = retained_paint(parent, table);
+            has_cell || has_outside
+        }
+        _ => false,
+    }
+}

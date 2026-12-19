@@ -35,14 +35,16 @@ pub mod ole_container;
 #[cfg(feature = "pdf-import")]
 pub mod pdf;
 pub mod record;
+mod shadow_margin_scope;
 pub mod tags;
 pub(crate) mod tracked_viewtext;
 
-use crate::model::bin_data::BinDataContent;
+use crate::model::bin_data::{BinDataContent, BinDataReadCache};
 use crate::model::document::{
     Document, FileHeader as ModelFileHeader, HwpVersion as ModelHwpVersion, Preview, PreviewImage,
     PreviewImageFormat,
 };
+use crate::model::shape::shadow_margin_provenance as shadow_margins;
 
 /// 파일 포맷 종류
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +75,10 @@ const DRM_PROTECTED_CODE: &str = "DRM_PROTECTED";
 const DRM_PROTECTED_HINT: &str =
     "DRM/보안 컨테이너로 보호된 문서입니다. 한컴오피스 등 DRM 클라이언트에서 보호를 해제한 뒤 저장해 열어주세요.";
 const EMPTY_FILE_CODE: &str = "EMPTY_FILE";
+/// [Issue #8561] 배포용 HWPX(`hpf:distribution="1"`)는 비밀번호 문서가 아니다.
+pub const HWPX_DISTRIBUTION_CODE: &str = "HWPX_DISTRIBUTION_UNSUPPORTED";
+const HWPX_DISTRIBUTION_HINT: &str =
+    "배포용으로 저장한 HWPX입니다. 사용자 비밀번호가 없는 문서이며, 배포용 복호화 키 규칙은 공개 사양이 없어 rhwp가 지원하지 않습니다. 한컴오피스에서 일반 HWPX 또는 HWP로 다시 저장하면 열 수 있습니다.";
 const EMPTY_FILE_HINT: &str = "빈 파일(0 바이트)입니다.";
 pub(crate) const PDF_IMPORT_DISABLED_HINT: &str =
     "이 빌드는 PDF 가져오기가 제외되었습니다. pdf-import feature를 포함해 다시 빌드하세요.";
@@ -305,6 +311,11 @@ impl From<hwpx::HwpxError> for ParseError {
     fn from(e: hwpx::HwpxError) -> Self {
         match e {
             hwpx::HwpxError::Encrypted(_) => ParseError::EncryptedDocument,
+            hwpx::HwpxError::DistributionProtected(_) => ParseError::UnsupportedFormat {
+                code: HWPX_DISTRIBUTION_CODE,
+                format: "배포용 HWPX",
+                hint: HWPX_DISTRIBUTION_HINT,
+            },
             other => ParseError::HwpxError(other),
         }
     }
@@ -493,10 +504,26 @@ fn parse_hwp_with_cfb(
         )
         .map(|bytes| crate::model::line_seg_tags::decode(&bytes))
         .unwrap_or_default();
+    let shadow_margin_producer = if cfb_reader::CfbReader::has_rhwp_writer_timestamp(raw_data) {
+        ShadowMarginProducer::Rhwp
+    } else if cfb
+        .read_stream_raw_limited("/\u{5}HwpSummaryInformation", 64 * 1024)
+        .is_ok_and(|summary| hwp_summary::has_hwp_shadow_margin_contract(&summary))
+    {
+        ShadowMarginProducer::Hancom
+    } else {
+        ShadowMarginProducer::Unknown
+    };
+    let mut shadow_sections = cfb
+        .read_stream_raw_limited(shadow_margins::STREAM, shadow_margins::MAX_BYTES)
+        .map(|bytes| shadow_margins::decode(&bytes))
+        .unwrap_or_default();
     let section_count = cfb.section_count();
     let sections = parse_sections_strict(
         &mut cfb,
         &rhwp_line_seg_sections,
+        shadow_margin_producer,
+        &mut shadow_sections,
         section_count,
         compressed,
         distribution,
@@ -530,13 +557,15 @@ fn parse_hwp_with_cfb(
         encrypted,
         password,
     );
-    let extra_streams = collect_extra_streams(
+    let mut extra_streams = collect_extra_streams(
         &mut cfb,
         &doc_info.bin_data_list,
         &bin_data_content,
         encrypted,
         password,
     );
+
+    store_shadow_section_metadata(&mut extra_streams, shadow_sections);
 
     // Document 조립
     let model_header = ModelFileHeader {
@@ -585,6 +614,7 @@ fn parse_hwp_with_cfb(
             hwpx_lineage: is_hwpx_variant,
             hft_ascii_halfwidth_witnessed: false,
             stored_rows_before_hancom_2020: false,
+            hancom_save_major: None,
         },
     };
 
@@ -852,13 +882,55 @@ fn decode_viewtext_paragraph_stream(
     }
 }
 
+fn store_shadow_section_metadata(
+    streams: &mut Vec<(String, Vec<u8>)>,
+    sections: shadow_margins::Sections,
+) {
+    streams.retain(|(path, _)| path != shadow_margins::STREAM);
+    if let Ok(Some(bytes)) = shadow_margins::encode(sections) {
+        streams.push((shadow_margins::STREAM.to_owned(), bytes));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowMarginProducer {
+    Rhwp,
+    Hancom,
+    Unknown,
+}
+
 fn parse_visible_section(
     data: &[u8],
     previous: &mut [crate::model::document::Section],
     doc_info: &crate::model::document::DocInfo,
+    producer: ShadowMarginProducer,
+    shadow_sections: &mut shadow_margins::Sections,
 ) -> Result<crate::model::document::Section, body_text::BodyTextError> {
     let projected = tracked_viewtext::project(data, doc_info)?;
-    body_text::parse_section_with_previous(projected.as_deref().unwrap_or(data), previous)
+    let native_hancom = producer == ShadowMarginProducer::Hancom;
+    let section_key = (native_hancom || !shadow_sections.is_empty()).then(|| {
+        (
+            previous.len(),
+            crate::model::line_seg_tags::section_digest(data),
+        )
+    });
+    let mut witness = section_key.and_then(|key| shadow_sections.get(&key).cloned());
+    if native_hancom && witness.is_none() {
+        witness = Some(shadow_margins::SectionMargins::Hancom);
+    }
+    // Change-tracking projection can change record ordinals. Only the original
+    // buffer can use the saved ordinal mapping.
+    if projected.is_some() && matches!(witness, Some(shadow_margins::SectionMargins::Explicit(_))) {
+        witness = None;
+    }
+    let shadow_scope =
+        shadow_margin_scope::Scope::enter(witness, producer == ShadowMarginProducer::Rhwp);
+    let section =
+        body_text::parse_section_with_previous(projected.as_deref().unwrap_or(data), previous)?;
+    if let Some(key) = section_key.filter(|_| shadow_scope.converted_hancom()) {
+        shadow_sections.insert(key, shadow_margins::SectionMargins::Hancom);
+    }
+    Ok(section)
 }
 
 /// CfbReader로 섹션들 파싱
@@ -866,6 +938,8 @@ fn parse_visible_section(
 fn parse_sections_strict(
     cfb: &mut cfb_reader::CfbReader,
     rhwp_line_seg_sections: &[[u8; 32]],
+    producer: ShadowMarginProducer,
+    shadow_sections: &mut shadow_margins::Sections,
     section_count: u32,
     compressed: bool,
     distribution: bool,
@@ -930,10 +1004,21 @@ fn parse_sections_strict(
             .consume(section_data.len())
             .map_err(ParseError::CfbError)?;
 
-        let _rhwp_line_seg_tags = rhwp_line_seg_sections
-            .contains(&crate::model::line_seg_tags::section_digest(&section_data))
-            .then(body_text::RhwpLineSegTagScope::enter);
-        match parse_visible_section(&section_data, &mut sections, doc_info) {
+        let rhwp_section = rhwp_line_seg_sections
+            .contains(&crate::model::line_seg_tags::section_digest(&section_data));
+        let _rhwp_line_seg_tags = rhwp_section.then(body_text::RhwpLineSegTagScope::enter);
+        let section_producer = if producer == ShadowMarginProducer::Hancom && rhwp_section {
+            ShadowMarginProducer::Unknown
+        } else {
+            producer
+        };
+        match parse_visible_section(
+            &section_data,
+            &mut sections,
+            doc_info,
+            section_producer,
+            shadow_sections,
+        ) {
             Ok(mut section) => {
                 // 원본 BodyText 스트림 보존 (라운드트립용)
                 section.raw_stream = Some(section_data);
@@ -1018,6 +1103,10 @@ fn parse_hwp_with_lenient(
     // BodyText 섹션별 파싱
     let section_count = lenient.section_count();
     let mut sections = Vec::new();
+    let mut shadow_sections = lenient
+        .read_stream_raw_limited(shadow_margins::STREAM, shadow_margins::MAX_BYTES)
+        .map(|bytes| shadow_margins::decode(&bytes))
+        .unwrap_or_default();
 
     for i in 0..section_count {
         let section_output_limit = decompression_budget.stream_limit();
@@ -1072,7 +1161,13 @@ fn parse_hwp_with_lenient(
             .consume(section_data.len())
             .map_err(ParseError::CfbError)?;
 
-        match parse_visible_section(&section_data, &mut sections, &doc_info) {
+        match parse_visible_section(
+            &section_data,
+            &mut sections,
+            &doc_info,
+            ShadowMarginProducer::Unknown,
+            &mut shadow_sections,
+        ) {
             Ok(mut section) => {
                 section.raw_stream = Some(section_data);
                 sections.push(section);
@@ -1102,7 +1197,10 @@ fn parse_hwp_with_lenient(
         password,
     );
 
-    // Document 조립 (preview, extra_streams는 lenient에서 생략)
+    let mut extra_streams = Vec::new();
+    store_shadow_section_metadata(&mut extra_streams, shadow_sections);
+
+    // Document 조립 (lenient에서는 원본 미리보기를 읽지 않는다.)
     let model_header = ModelFileHeader {
         version: ModelHwpVersion {
             major: file_header.version.major,
@@ -1125,7 +1223,7 @@ fn parse_hwp_with_lenient(
         sections,
         preview: None,
         bin_data_content,
-        extra_streams: Vec::new(),
+        extra_streams,
         is_hwpx_variant: false,
         hwpx_aux_entries: Vec::new(),
         is_hwp3_variant: false,
@@ -1135,6 +1233,7 @@ fn parse_hwp_with_lenient(
             hwpx_lineage: false,
             hft_ascii_halfwidth_witnessed: false,
             stored_rows_before_hancom_2020: false,
+            hancom_save_major: None,
         },
     };
 
@@ -1221,7 +1320,7 @@ fn load_bin_data_content_lenient(
             BinDataType::Storage => true,
             BinDataType::Link => {
                 // 연결 레코드도 순번 자리를 지켜야 뒤 그림이 제 항목을 가리킨다.
-                contents.push(crate::model::bin_data::hwp5_link_slot());
+                contents.push(crate::model::bin_data::link_slot());
                 continue;
             }
         };
@@ -1913,6 +2012,7 @@ fn serialized_bin_name<'a>(
 /// 수십 배 메모리를 쓰게 된다. CFB 안의 BinData 스트림은 zlib 압축 상태이므로,
 /// 원본 컨테이너만 들고 있다가 실제로 렌더·직렬화되는 항목만 그때 푼다.
 struct Hwp5BinResolver {
+    cache: BinDataReadCache,
     cfb: std::sync::Mutex<cfb_reader::CfbReader>,
     /// 선두 4-byte size prefix 정규화가 필요한 OLE Storage 스트림명
     ole_streams: std::collections::HashSet<String>,
@@ -1956,6 +2056,37 @@ impl Hwp5BinResolver {
             }
         }
     }
+
+    fn read_limited(&self, key: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let stream = {
+            let mut cfb = self.cfb.lock().unwrap_or_else(|e| e.into_inner());
+            if self.encrypted {
+                // 암호 문서는 블록 단위 복호화가 전체 스트림을 요구한다.
+                cfb.read_bin_data(key)
+            } else {
+                cfb.read_decoded_bin_data_limited(key, max_bytes)
+            }
+        };
+        let mut bytes = match stream {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("경고: BinData '{}' bounded 로드 실패: {}", key, error);
+                return None;
+            }
+        };
+        if self.encrypted {
+            let password = self.password.as_deref().unwrap_or(&[]);
+            let compressed = self.compressed_streams.get(key).copied().unwrap_or(false);
+            bytes = decode_encrypted_stream_limited(&bytes, password, compressed, max_bytes)?;
+        }
+        if self.ole_streams.contains(key) && bytes.len() >= 12 {
+            let cfb_magic = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+            if bytes[..8] != cfb_magic && bytes[4..12] == cfb_magic {
+                bytes.drain(..4);
+            }
+        }
+        (bytes.len() <= max_bytes).then_some(bytes)
+    }
 }
 
 impl crate::model::bin_data::BinDataResolver for Hwp5BinResolver {
@@ -1995,48 +2126,18 @@ impl crate::model::bin_data::BinDataResolver for Hwp5BinResolver {
         decompressed
     }
 
-    fn resolve_limited(&self, key: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        let mut cfb = match self.cfb.lock() {
-            Ok(cfb) => cfb,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        // 암호 문서는 블록 단위 복호화가 전체 스트림을 요구하므로 제한 없이 읽는다.
-        let raw = if self.encrypted {
-            match cfb.read_bin_data(key) {
-                Ok(data) => data,
-                Err(error) => {
-                    eprintln!("경고: BinData '{}' bounded 로드 실패: {}", key, error);
-                    return None;
-                }
-            }
-        } else {
-            match cfb.read_bin_data_limited(key, max_bytes) {
-                Ok(data) => data,
-                Err(error) => {
-                    eprintln!("경고: BinData '{}' bounded 로드 실패: {}", key, error);
-                    return None;
-                }
-            }
-        };
+    fn allows_document_cache(&self) -> bool {
+        true
+    }
 
-        let mut bytes = if self.encrypted {
-            let password = self.password.as_deref().unwrap_or(&[]);
-            let compressed = self.compressed_streams.get(key).copied().unwrap_or(false);
-            decode_encrypted_stream_limited(&raw, password, compressed, max_bytes)?
-        } else {
-            match cfb_reader::decompress_stream_limited(&raw, max_bytes) {
-                Ok(data) => data,
-                Err(cfb_reader::CfbError::LimitExceeded(_)) => return None,
-                Err(_) => raw,
-            }
-        };
-        if self.ole_streams.contains(key) && bytes.len() >= 12 {
-            let cfb_magic = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-            if bytes[..8] != cfb_magic && bytes[4..12] == cfb_magic {
-                bytes.drain(..4);
-            }
-        }
-        (bytes.len() <= max_bytes).then_some(bytes)
+    fn resolve_limited(&self, key: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        self.cache
+            .load_limited(key, max_bytes, || self.read_limited(key, max_bytes))
+    }
+
+    fn resolve_limited_shared(&self, key: &str, max_bytes: usize) -> Option<std::sync::Arc<[u8]>> {
+        self.cache
+            .load_limited_shared(key, max_bytes, || self.read_limited(key, max_bytes))
     }
 
     /// [#2550] 저장된 형태 그대로의 바이트 — 압축 해제 없이 반환한다.
@@ -2177,6 +2278,7 @@ fn load_bin_data_content(
     let resolver: Option<std::sync::Arc<dyn crate::model::bin_data::BinDataResolver>> =
         match cfb_reader::CfbReader::open(data) {
             Ok(reader) => Some(std::sync::Arc::new(Hwp5BinResolver {
+                cache: BinDataReadCache::default(),
                 cfb: std::sync::Mutex::new(reader),
                 ole_streams,
                 compressed_streams,
@@ -2202,7 +2304,7 @@ fn load_bin_data_content(
             BinDataType::Storage => true,
             BinDataType::Link => {
                 // 연결 레코드도 순번 자리를 지켜야 뒤 그림이 제 항목을 가리킨다.
-                contents.push(crate::model::bin_data::hwp5_link_slot());
+                contents.push(crate::model::bin_data::link_slot());
                 continue;
             }
         };
@@ -3145,82 +3247,20 @@ mod tests {
         bytes
     }
 
-    /// 기본 CFB reader가 열기 단계에서 거부하지만 LenientCfbReader는 계속 읽을 수 있는
-    /// FAT 메타데이터 불일치를 만든다. 실제 디렉터리/스트림 chain은 건드리지 않으므로
-    /// 아래 공개 parse 경로가 strict → lenient fallback을 실제로 지난다.
+    /// 합성 CFB의 바이트 순서 표지만 바꿔 공개 parse 경로가 표준 reader에서
+    /// lenient reader로 전환되게 한다. 스트림과 실제 데이터의 인코딩은 유지한다.
     fn force_lenient_cfb_fallback(data: &[u8]) -> Vec<u8> {
-        const CFB_HEADER_BYTES: usize = 512;
+        const BYTE_ORDER_MARK: std::ops::Range<usize> = 28..30;
 
         let mut corrupted = data.to_vec();
-        assert!(
-            corrupted.len() >= CFB_HEADER_BYTES,
-            "CFB fixture must include its header"
-        );
-        let sector_shift =
-            u16::from_le_bytes(corrupted[30..32].try_into().expect("sector shift bytes"));
-        assert!(
-            (9..=12).contains(&sector_shift),
-            "fixture must use a supported CFB sector size"
-        );
-        let sector_size = 1usize << sector_shift;
-        let fat_sectors_count =
-            u32::from_le_bytes(corrupted[44..48].try_into().expect("FAT count bytes")) as usize;
-        assert!(
-            (1..=109).contains(&fat_sectors_count),
-            "fixture must keep its FAT sector ids in the CFB header"
-        );
-        let fat_sector_ids: Vec<u32> = (0..fat_sectors_count)
-            .map(|index| {
-                let offset = 76 + index * 4;
-                u32::from_le_bytes(
-                    corrupted[offset..offset + 4]
-                        .try_into()
-                        .expect("FAT sector id bytes"),
-                )
-            })
-            .collect();
-        let entries_per_fat_sector = sector_size / 4;
-        let physical_sector_count = (corrupted.len() - CFB_HEADER_BYTES) / sector_size;
-        let fat_entry_offset = |sector_id: usize| {
-            let owner_index = sector_id / entries_per_fat_sector;
-            let owner_sector_id = *fat_sector_ids
-                .get(owner_index)
-                .expect("fixture FAT must cover each physical sector")
-                as usize;
-            CFB_HEADER_BYTES
-                + owner_sector_id * sector_size
-                + (sector_id % entries_per_fat_sector) * 4
-        };
-        let target = (0..physical_sector_count)
-            .filter_map(|sector_id| {
-                let offset = fat_entry_offset(sector_id);
-                let value = u32::from_le_bytes(
-                    corrupted[offset..offset + 4]
-                        .try_into()
-                        .expect("FAT entry bytes"),
-                );
-                (value < physical_sector_count as u32).then_some(value)
-            })
-            .next()
-            .expect("fixture must contain a live FAT pointee");
-        let padding_offset = fat_entry_offset(physical_sector_count);
-        assert!(
-            padding_offset + 4 <= corrupted.len(),
-            "fixture FAT padding entry must be in range"
-        );
-        // The padding slot is beyond the file's physical sectors and hence cannot
-        // be reached by the intact document. Reusing a live target makes the
-        // permissive cfb allocator reject duplicate pointees; LenientCfbReader
-        // ignores this unused tail entry and retains the real chains.
-        corrupted[padding_offset..padding_offset + 4].copy_from_slice(&target.to_le_bytes());
-
+        corrupted[BYTE_ORDER_MARK].fill(0);
         assert!(
             cfb_reader::CfbReader::open(&corrupted).is_err(),
-            "mutation must make the standard CFB reader fail"
+            "test header must make the standard CFB reader fail"
         );
         assert!(
             cfb_reader::LenientCfbReader::open(&corrupted).is_ok(),
-            "mutation must retain a usable lenient CFB path"
+            "test header must retain a usable lenient CFB path"
         );
         corrupted
     }

@@ -6,6 +6,14 @@ use super::style::{Fill, ShapeBorderLine};
 use super::*;
 
 pub mod shadow;
+pub(crate) mod shadow_margin_provenance;
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct StoredHwpShapeMargin {
+    pub(crate) physical: Padding,
+    pub(crate) logical: Padding,
+    pub(crate) shadow_extent: [i16; 4],
+}
 
 /// `raw_ctrl_data` (CTRL_HEADER) 바이트 오프셋 상수.
 ///
@@ -58,6 +66,9 @@ pub struct CommonObjAttr {
     pub z_order: i32,
     /// 바깥 여백 (좌, 우, 상, 하)
     pub margin: Padding,
+    /// HWP에서 읽은 물리 여백과 그 값이 유효한 조건. 조판과 편집은 일반 여백 `margin`을 사용한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwp_shadow_margin: Option<StoredHwpShapeMargin>,
     /// 인스턴스 ID
     pub instance_id: u32,
     /// 쪽나눔 방지 (0=off, 1=on)
@@ -121,6 +132,14 @@ pub struct CommonObjAttr {
     /// 파서가 이 속성을 읽지 않아 직렬화 시 항상 `lock="0"`으로 하드코딩되던 문제
     /// 해소 — 수식·공용 도형·표·차트/OLE 경로에 배선한다.
     pub locked: bool,
+}
+
+impl CommonObjAttr {
+    pub(crate) fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+        let lock_bit = 1 << 30;
+        self.attr = (self.attr & !lock_bit) | (u32::from(locked) << 30);
+    }
 }
 
 /// HWPX 개체 `numberingType` (캡션 번호 범주)
@@ -252,6 +271,24 @@ pub enum HorzAlign {
     Outside,
 }
 
+impl HorzAlign {
+    /// 안쪽·바깥쪽을 쪽 번호의 홀짝에 따라 왼쪽·오른쪽으로 푼다.
+    ///
+    /// 한/글은 제본 여백 종류와 관계없이 홀수 쪽의 안쪽을 왼쪽, 짝수 쪽의 안쪽을
+    /// 오른쪽에 둔다(바깥쪽은 반대). 쪽 번호가 아직 정해지지 않은 조판 단계는 0을
+    /// 넘기며 홀수 쪽과 같게 푼다.
+    pub fn on_page(self, page_number: u32) -> Self {
+        let even_page = page_number != 0 && page_number.is_multiple_of(2);
+        match self {
+            HorzAlign::Inside if even_page => HorzAlign::Right,
+            HorzAlign::Inside => HorzAlign::Left,
+            HorzAlign::Outside if even_page => HorzAlign::Left,
+            HorzAlign::Outside => HorzAlign::Right,
+            other => other,
+        }
+    }
+}
+
 /// 크기 기준 (너비/높이)
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub enum SizeCriterion {
@@ -278,6 +315,16 @@ pub enum TextWrap {
     TopAndBottom,
     BehindText,
     InFrontOfText,
+}
+
+impl TextWrap {
+    pub(crate) fn paint_plane(self) -> u8 {
+        match self {
+            Self::BehindText => 1,
+            Self::InFrontOfText => 3,
+            _ => 2,
+        }
+    }
 }
 
 /// 텍스트가 흐르는 방향 (attr bit 24-25)
@@ -435,6 +482,15 @@ impl ShapeComponentAttr {
             && matrix.iter().all(|v| v.is_finite())
             && self.render_sx * self.render_sy - self.render_b * self.render_c != 0.0
             && matrix != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    }
+
+    /// 저장된 현재 높이(HWPUNIT)를 부호 있는 값으로 읽는다.
+    ///
+    /// 사양(표 83)은 UINT32 로 적지만, 한/글은 렌더링 행렬의 세로 배율이 음수인
+    /// (세로로 뒤집힌) 개체에 `초기 높이 × 배율` 을 그대로 부호 있는 값으로 저장한다
+    /// (예: 초기 9159 × -2.995 → 0xFFFF_94D6 = -27434). 표시·조판 높이는 그 크기다.
+    pub(crate) fn signed_current_height_hu(&self) -> i32 {
+        self.current_height as i32
     }
 }
 
@@ -691,10 +747,14 @@ impl ShapeObject {
     /// `orgSz` 6768HU 인 글자처럼 글상자를 1284HU 줄에 놓는다(HWP5-nopassword hwpx 18쪽).
     pub fn flow_height_hu(&self) -> i32 {
         let attr = self.shape_attr();
-        let current = if attr.current_height_was_zero {
+        // 현재 크기는 회전 전 틀의 크기다. 회전한 개체의 흐름 외곽은 공통 크기
+        // (회전 뒤 외곽 상자)가 소유하므로 현재 높이를 더하지 않는다.
+        let current = if attr.current_height_was_zero || attr.rotation_angle != 0 {
             0
         } else {
-            attr.current_height as i32
+            attr.signed_current_height_hu()
+                .unsigned_abs()
+                .min(i32::MAX as u32) as i32
         };
         (self.common().height as i32)
             .max(current)

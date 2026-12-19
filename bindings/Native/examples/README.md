@@ -110,6 +110,73 @@ python3 bindings/Native/tests/native_pdf_word_selection.py \
 `--require-joined`는 추출 문자열과 선택 영역에 `Worker`와 `PDF`가 각각 온전한 단어로 남는지 검사한다.
 `--reference-pdf`는 같은 Poppler 환경에서 만든 비교 PDF의 픽셀과 단어 영역을 대조한다. 분리된 영역은 원래 단어별로 합친다.
 
+## 장문서의 Native Skia CPU 타일 탐색
+
+아래 명령은 실제 worker에서 첫 쪽·가운데 쪽·끝 쪽과 문서에 포함된 256·257쪽을 두 번씩 방문한다.
+각 쪽의 왼쪽 위 최대 512×512 픽셀을 96 DPI로 렌더하고 RGBA 버퍼를 복사·해제한다.
+
+```sh
+python3 bindings/Native/examples/native_long_document_probe.py \
+  --library /path/to/librhwp_native_ffi.so 'samples/2025 행정업무운영 편람(최종).hwp'
+```
+
+JSON에는 문서·라이브러리 해시, 실제 쪽수, 입력 바이트를 준비한 뒤 worker 생성부터 첫 타일 복사까지 걸린 시간,
+각 쪽의 크기 조회부터 타일 복사까지 걸린 시간, 첫 방문 후와 캐시를 0바이트로 줄이기 전후의 통계가 들어간다.
+`revisitTileHits`와 `revisitTileReplays`는 두 번째 방문에서 발생한 타일 적중 수와 재생 수다.
+worker가 `tileReplays`를 제공할 때만 재생 수를 기록한다.
+문서·리비전·글꼴 세대나 픽셀 형식이 요청과 다르거나
+같은 쪽의 RGBA 해시가 달라지거나 캐시가 설정한 한도를 넘으면 명령이 실패한다.
+Linux와 macOS에서는 Python 프로세스 전체의 최대 RSS를 바이트로 기록한다. 다른 플랫폼에서는 이 값이 `null`이다.
+타일의 반복 일치와 한컴 기준 전쪽 시각 대조는 별도로 판정한다.
+
+`--viewport`를 지정하면 `workerOpenViewport` 기능을 확인한 뒤 첫 쪽부터 열고
+`readyPagesAtOpen`, `completeAtOpen`, `firstTile`을 추가로 기록한다.
+`observedCompleteMs`는 첫 타일을 받은 뒤 `info` 조회에서 전체 조판 완료를 관찰한 시점이다.
+먼저 받은 타일은 전체 쪽 수 필드가 확정되면 달라질 수 있어 완료 후 재방문 검사에서 분리한다.
+아래 명령은 같은 라이브러리에서 두 경로의 확정 쪽 수와 전쪽 RGBA 해시를 비교한다.
+`--all-pages`는 탐색 지표를 기록한 뒤 캐시를 비우고 96 DPI로 각 쪽 전체를 그린다.
+
+```sh
+probe=bindings/Native/examples/native_long_document_probe.py
+lib=/path/to/librhwp_native_ffi.so
+doc='samples/2025 행정업무운영 편람(최종).hwp'
+mkdir -p output
+python3 "$probe" --library "$lib" --all-pages "$doc" >output/sync.json
+python3 "$probe" --library "$lib" --viewport --all-pages "$doc" >output/viewport.json
+jq -se 'length == 2 and (.[0].pageCount == .[1].pageCount) and (.[0].finalPages == .[1].finalPages)' output/sync.json output/viewport.json
+```
+
+`openTimingsUs`는 worker의 성공한 `Open` 또는 `OpenViewport` 완료 응답에서 읽은 단계별 시간이다.
+각 값은 정수 마이크로초이며 파싱(`parse`), 스타일 해석(`styles`), 문단 재구성(`recompose`),
+페이지네이션(`pagination`), Native Skia 글꼴 준비(`fontPreparation`)를 구분한다.
+글꼴 준비 중 다시 조판한 시간은 글꼴 준비에만 포함한다. 측정하지 않은 단계는 생략한다.
+구버전 worker가 이 필드를 제공하지 않으면 보고서에서도 생략한다.
+`openMs`에는 worker 생성, 대기, 데이터 전송과 기타 초기화도 포함되므로 단계 합과 다를 수 있다.
+
+## 표 안의 한글 입력 시간 측정
+
+저장소의 17쪽 중첩 표 HWP와 1쪽 휴가 신청서 HWPX를 열고 셀에 `한글입력확인`을 한 글자씩 확정한다. 문서 열기와 입력 위치 설정을 마친 뒤 각 `applyImeEdit` 호출의 경과 시간과 호출 스레드의 CPU 시간을 밀리초 단위로 기록한다. 화면에 새 프레임이 표시될 때까지의 시간은 별도로 측정해야 한다.
+
+```sh
+python3 bindings/Native/examples/benchmark_cell_typing.py \
+  --baseline-library /path/to/baseline/librhwp_native_ffi.so \
+  --library /path/to/candidate/librhwp_native_ffi.so --rounds 16 > typing.json
+```
+
+두 라이브러리를 같은 컴파일러와 빌드 옵션으로 준비한다. 각 회차는 버전마다 새 프로세스로 시작하며 기준과 후보의 실행 순서를 번갈아 배치한다. JSON에는 문서·버전별 중앙값과 음절별 원본 측정값이 담긴다. 하나의 빌드만 측정하려면 `--baseline-library`를 생략한다. Native Skia 빌드에 `--render-patch`를 추가하면 한 글자를 확정하기 직전부터 새 캐럿을 찾아 그 주변의 RGBA 픽셀을 호스트 메모리로 복사하기까지의 시간도 기록한다.
+
+`--worker-operations`를 추가하면 각 회차의 입력 측정을 마치고 별도 worker에서 같은 문서를 다시 연다.
+같은 셀에 `한글입력확인`을 한 번에 삽입한 뒤 아래 작업을 한 번씩 측정한다.
+`runs[].worker_ms`는 각 회차의 경과 시간이며 `median_worker_ms`는 작업별 중앙값이다.
+단위는 밀리초이며 요청 전송과 완료 대기가 포함된다.
+
+- `search_text`는 삽입한 문자열을 최대 2건까지 검색해 응답을 받는 시간이다.
+- `hit_test`는 편집 후 캐럿 위치에서 hit-test 응답을 받는 시간이다. 캐럿 좌표는 측정 전에 조회한다.
+- `recovery_autosave`는 HWPX 복구본 준비, 버퍼 복사, 임시 폴더에 게시 및 검증, 저장 토큰 취소까지의 시간이다.
+  원본을 덮어쓰지 않으며 저장 전후 편집 상태가 같은지 확인한다. 임시 폴더는 회차마다 삭제한다.
+
+worker가 제공하는 `canUndo`로 이력 생성 여부를 확인한다. 이력의 실제 메모리 사용량은 ABI에서 제공하지 않아 미측정이다.
+
 ## 지원 범위
 
 이 예제의 편집 데모는 지원되는 본문 텍스트 범위다. cell 편집·inline control affinity,

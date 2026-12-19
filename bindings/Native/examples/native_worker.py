@@ -34,6 +34,15 @@ class NativeWorker:
     def supports_page_dimensions(self):
         return self.capabilities.get("workerPageDimensions", False)
 
+    @cached_property
+    def max_page_sizes(self):
+        """Zero selects pageDimensions or pageSize on older ABI v1 libraries."""
+        capabilities = self.capabilities
+        limit = capabilities.get("maxPageSizes")
+        if capabilities.get("pageSizes") and type(limit) is int and limit > 0:
+            return limit
+        return 0
+
     def submit(self, command):
         self._check_open()
         return self.host.host_request(op="workerSubmit", worker=self.worker,
@@ -45,6 +54,14 @@ class NativeWorker:
         options = {} if pdf_layout is None else {"pdfLayout": pdf_layout}
         return self.host.host_request(op="workerOpen", worker=self.worker,
                                       replace=replace, data=data, **options)["requestId"]
+
+    def open_viewport_bytes(self, data, replace=None):
+        """Open the first available page. Query info until pageCountComplete."""
+        self._check_open()
+        if not self.capabilities.get("workerOpenViewport"):
+            raise RuntimeError("workerOpenViewport is not supported by this library")
+        return self.host.host_request(op="workerOpenViewport", worker=self.worker,
+                                      replace=replace, data=data)["requestId"]
 
     def open_recovery_bytes(self, data, replace=None):
         """Open explicit recovery bytes with no adopted user-save checkpoint."""

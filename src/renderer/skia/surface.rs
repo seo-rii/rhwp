@@ -35,21 +35,6 @@ impl Default for SkiaSurfaceRenderOptions {
     }
 }
 
-/// Destination and optional page background for a shared replay.
-pub(crate) struct ReplayCanvas<'a> {
-    pub(super) canvas: &'a Canvas,
-    pub(super) background: Option<skia_safe::Color>,
-}
-
-impl<'a> From<&'a Canvas> for ReplayCanvas<'a> {
-    fn from(canvas: &'a Canvas) -> Self {
-        Self {
-            canvas,
-            background: None,
-        }
-    }
-}
-
 impl SkiaLayerRenderer {
     /// Replay directly into a host-owned surface, with strict resource errors.
     ///
@@ -92,6 +77,19 @@ impl SkiaLayerRenderer {
         tree: &PageLayerTree,
         options: SkiaSurfaceRenderOptions,
     ) -> LayerRenderResult<()> {
+        self.render_to_canvas_strict_counted(canvas, tree, options, None)
+            .map(|_| ())
+    }
+
+    // Only the GL tile presenter supplies a clip in canonical device pixels.
+    // Record the entire page per plane, then apply that clip at playback.
+    pub(crate) fn render_to_canvas_strict_counted(
+        &self,
+        canvas: &Canvas,
+        tree: &PageLayerTree,
+        options: SkiaSurfaceRenderOptions,
+        tile_clip: Option<Rect>,
+    ) -> LayerRenderResult<usize> {
         let invalid = || HwpError::RenderError("invalid Skia host surface geometry".into());
         let scale = options.scale as f32;
         let origin_x = options.origin_x as f32;
@@ -133,14 +131,17 @@ impl SkiaLayerRenderer {
             return Err(invalid());
         }
         let _restore = AutoCanvasRestore::guard(canvas, true);
-        canvas.concat(&placement);
-        canvas.clip_rect(page, None, false);
-        let target = ReplayCanvas {
-            canvas,
-            background: options
-                .background_color
-                .map(|color| colorref_to_skia(color, 1.0)),
-        };
-        self.render_page_to_canvas_strict(target, tree, fallback_raster_scale)
+        // Shared replay validates first, before the host transform, clip or clear.
+        self.render_page_to_canvas_strict(tree, fallback_raster_scale, tile_clip.is_some(), || {
+            if let Some(clip) = tile_clip {
+                canvas.clip_rect(clip, None, false);
+            }
+            canvas.concat(&placement);
+            canvas.clip_rect(page, None, false);
+            if let Some(color) = options.background_color {
+                canvas.clear(colorref_to_skia(color, 1.0));
+            }
+            canvas
+        })
     }
 }

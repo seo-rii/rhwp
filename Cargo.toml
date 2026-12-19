@@ -2,7 +2,7 @@
 rust-version = "1.93.1"
 publish = ["crates-io"]
 name = "rhwp"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 description = "HWP/HWPX document engine for Rust applications, WebAssembly, and CLI automation"
 license = "MIT"
@@ -25,7 +25,10 @@ include = [
     "/assets/fonts/enclosed-pua-metrics.json",
     "/assets/fonts/LatinModernMath-VariableOutline-subset.otf",
     "/assets/fonts/MANIFEST-RHWP-LMM-VariableOutline.txt",
-    "/assets/fonts/licenses/**",
+    "/assets/fonts/licenses/*.txt",
+    "/assets/fonts/licenses/*.md",
+    "/assets/fonts/licenses/font-notices.json",
+    "/assets/fonts/licenses/HappinessSans-LICENSE.pdf",
     "/assets/native-skia/RHWPParagraphMark-Regular.ttf",
     "/assets/font-rules/font_rule_registry_v2.json",
     "/data/font-metrics/nimbus-roman/**",
@@ -276,14 +279,14 @@ path = "tests/overflow_cell_baseline.rs"
 chrono = "0.4"
 rhwp-codec-resource = { path = "vendor/rhwp-codec-resource", version = "=0.1.1" }
 rhwp-contracts = { path = "crates/rhwp-contracts", version = "0.1.0" }
-rhwp-ooxml-chart = { path = "crates/rhwp-ooxml-chart", version = "0.1.1" }
-rhwp-password-crypto = { path = "crates/rhwp-password-crypto", version = "0.1.0" }
+rhwp-ooxml-chart = { path = "crates/rhwp-ooxml-chart", version = "0.1.2" }
+rhwp-password-crypto = { path = "crates/rhwp-password-crypto", version = "0.1.1" }
 pdf_oxide = { package = "rhwp-pdf-import-backend", path = "vendor/rhwp-pdf-import-backend", version = "=0.3.78-rhwp.2", default-features = false, optional = true }
 # pdf_oxide 0.3.78's DocumentIR initializer is incompatible with office_oxide 0.1.13.
 # Keep the compatibility constraint for library consumers that do not use our lockfile.
 office_oxide = { version = "=0.1.9", default-features = false, optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
-cfb = "0.16"
+cfb = "0.17"
 crc32fast = "1"
 des = "0.9"
 flate2 = "1.0"
@@ -372,10 +375,12 @@ pdf-jpeg2000 = ["pdf-import", "pdf_oxide/jpeg2000"]
 # 기본값을 끈 Rust 소비자가 `wasm_api`를 쓰려면 `wasm-api`를 명시적으로 켠다.
 # Cargo feature는 합쳐지므로 다른 의존성이 이 feature를 켜면 다시 포함된다.
 wasm-api = ["dep:wasm-bindgen"]
-native-skia = ["dep:skia-safe", "dep:icy_sixel"]
-# Host-owned Linux GL context/FBO adapter. Default and native-skia stay CPU-only.
+native-skia = ["dep:skia-safe", "dep:icy_sixel", "image/webp"]
+# Host-owned Linux GL / Android GLES context/FBO adapter. CPU defaults stay unchanged.
 native-skia-gl = ["native-skia", "skia-safe/gl"]
-# Host-owned Metal device/queue/texture adapter, compiled only on macOS.
+# Host-owned Ganesh Vulkan context and surface. The host submits and presents.
+native-skia-vulkan = ["native-skia", "skia-safe/ganesh", "skia-safe/vulkan"]
+# Host-owned Metal device/queue/texture adapter for macOS and iOS.
 native-skia-metal = ["native-skia", "skia-safe/ganesh", "skia-safe/metal"]
 # Explicit Windows D3D12/Ganesh producer; CPU/default builds do not enable it.
 native-skia-d3d = ["native-skia", "skia-safe/d3d", "dep:windows"]
@@ -395,14 +400,14 @@ usvg = "0.45"
 pdf-writer = "0.12"
 read-fonts = "0.47"
 skera = "0.10"
-skia-safe = { version = "0.157.0", optional = true, default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "textlayout"] }
+skia-safe = { version = "0.158.0", optional = true, default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "textlayout"] }
 icy_sixel = { version = "=0.7.0", optional = true }
 ureq = "3.3.0"
 wuff = "0.2.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# Same COM types/version as skia-safe 0.156's D3D backend.
-windows = { version = "=0.62.2", optional = true, default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+# Same COM types/version as the pinned skia-safe D3D backend.
+windows = { version = "=0.62.2", optional = true, default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_Threading"] }
 
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -420,6 +425,8 @@ web-sys = { version = "0.3", features = [
     "CanvasGradient",
     "CanvasPattern",
     "HtmlCanvasElement",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
     "HtmlImageElement",
     "ImageData",
     "TextMetrics",
@@ -577,6 +584,10 @@ path = "tools/fixture_generators/build_side_by_side_photo_cell_fixture.rs"
 [[example]]
 name = "build_square_floor_empty_lead_fixture"
 path = "tools/fixture_generators/build_square_floor_empty_lead_fixture.rs"
+
+[[example]]
+name = "build_cell_tac_picture_rows_fixture"
+path = "tools/fixture_generators/build_cell_tac_picture_rows_fixture.rs"
 
 [[example]]
 name = "build_square_stamp_cell_fixture"

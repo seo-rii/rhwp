@@ -62,6 +62,10 @@ pub struct Paragraph {
     /// 파일 표기 출처이며 원문 문자·UTF-16 축은 바꾸지 않는다.
     #[serde(skip_serializing)]
     pub literal_figure_spaces: Vec<usize>,
+    /// 짝을 잃은 UTF-16 서로게이트에서 온 `□`(U+25A1)의 문자 인덱스와 원래 코드 단위.
+    /// 한/글은 하위 반쪽만 전진 없이 그리므로 실제 U+25A1 과 구분한다.
+    #[serde(skip_serializing)]
+    pub unpaired_surrogates: Vec<(usize, u16)>,
     /// 원본에서 묶음 빈칸 제어로 저장된 문자의 스칼라 위치. `Some`은 리터럴과
     /// 제어 표기를 각각 확인한 결과이며, `None`은 개별 출처를 알 수 없는 기존 입력이다.
     #[serde(skip_serializing)]
@@ -82,6 +86,10 @@ pub struct Paragraph {
     /// 재조판 입력을 무효화하거나 줄을 교체하면 지우며, 직렬화하지 않는다.
     #[serde(skip_serializing)]
     pub layout_object_projection: bool,
+    /// Saved row before reflow split a terminal inline shape onto its own line.
+    /// Layout uses the rebuilt rows, while saving retains this source row.
+    #[serde(skip)]
+    pub source_terminal_inline_shape_line: Option<Box<LineSeg>>,
     /// [#8399] 어울림 밴드 소유자(`layout_picture_band`)가 개체 바깥 상자로 확정한 줄 기하.
     /// 합성 줄(구현 태그)이라도 이 줄의 cs/sw 가 줄 상자다 — 밴드 없는 프레임이 다시 채우지 않는다.
     /// 줄을 교체하거나 재조판 입력을 무효화하면 지우며, 직렬화하지 않는다.
@@ -217,13 +225,15 @@ pub struct Paragraph {
     /// 행의 저장 프레임일 수 있지만, 편집이 지은 줄은 그런 프레임이 아니다. 직렬화하지 않는다.
     #[serde(skip_serializing)]
     pub cell_lines_edited: bool,
-    /// [#7436] 번호·개요 문단의 번호 문자열(본문과의 거리 공백 포함).
+    /// 새 표의 칸에서 시작한 문단. 원본에 줄 정보가 없던 문단과 구별한다.
+    #[serde(skip_serializing)]
+    pub created_table_cell: bool,
+    /// [#7436] 번호·개요·글머리표 문단의 해소된 머리 문자열과 속성.
     ///
-    /// 번호는 문서 순서의 계수기에서 정해지는데, 줄 나눔은 문단 하나만 보고 줄을 채운다.
-    /// 그래서 쪽 나누기 전에 문서 순서로 **한 번** 계산해 문단에 둔다
-    /// (`renderer::layout::assign_numbering_markers`). 줄 나눔은 이 문자열의 폭만큼 모든
-    /// 줄의 상자를 줄이고(행잉), 배치는 같은 문자열을 그린다 — 두 경로가 같은 값을 쓴다.
-    /// 파일에 실리는 값이 아니라 IR 안에서만 의미가 있다.
+    /// 쪽 나누기 전에 문서 순서로 계산한다
+    /// (`renderer::layout::assign_numbering_markers`). 번호·개요는 계수기를 진행하고,
+    /// 글머리표는 문서가 저장한 정의를 해소한다. 조판과 배치는 마커 속성으로
+    /// 들여쓰기 소유를 판정한다. 이 파생값은 파일에 저장하지 않는다.
     #[serde(skip_serializing)]
     pub numbering_marker: NumberingMarker,
 }
@@ -993,6 +1003,9 @@ impl Paragraph {
     /// cannot disagree about where source state ends.
     #[inline]
     pub fn serializable_line_segs(&self) -> &[LineSeg] {
+        if let Some(source) = self.source_terminal_inline_shape_line.as_deref() {
+            return std::slice::from_ref(source);
+        }
         let source_len = self
             .line_segs
             .len()
@@ -1027,6 +1040,7 @@ impl Paragraph {
         self.layout_stored_first_origin = None;
         self.hwp3_saved_space_corrections.clear();
         self.layout_object_projection = false;
+        self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
         self.layout_field_values.clear();
     }
@@ -1065,6 +1079,7 @@ impl Paragraph {
         self.line_segs = line_segs;
         self.hwp3_saved_space_corrections.clear();
         self.layout_object_projection = false;
+        self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
         self.layout_space_metrics.clear();
         // A fresh vector has no renderer-appended suffix and cannot reuse a
@@ -1485,6 +1500,58 @@ impl Paragraph {
             seg.text_start = seg.text_start.saturating_sub(released);
         }
         self.char_count = self.char_count.saturating_sub(released);
+    }
+
+    /// 구역 첫 자리에 들어서는 문단(`self`)이 밀려난 옛 첫 문단에서 구역 시작을 넘겨받는다.
+    ///
+    /// 구역 시작은 나누기 표식(`column_type`·`raw_break_type`)과 글 앞의 구역·단 정의
+    /// 컨트롤이다. 둘 다 문단 내용이 아니라 구역 첫 자리에 딸린다. 정의가 밀려난 문단에
+    /// 남으면 HWP 저장기가 정의 없는 첫 문단에 구역 정의를 새로 만들어 넣어 저장 파일에
+    /// 구역 정의가 둘이 된다. 컨트롤 자료(`ctrl_data_records`)도 정의와 함께 옮긴다.
+    pub(crate) fn take_section_start_from(&mut self, displaced: &mut Paragraph) {
+        self.column_type = std::mem::take(&mut displaced.column_type);
+        self.raw_break_type = std::mem::take(&mut displaced.raw_break_type);
+
+        let count = displaced
+            .controls
+            .iter()
+            .take_while(|c| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
+            .count();
+        if count == 0 {
+            return;
+        }
+        displaced.align_ctrl_data_records();
+        let definitions: Vec<Control> = displaced.controls.drain(..count).collect();
+        let records: Vec<Option<Vec<u8>>> = displaced.ctrl_data_records.drain(..count).collect();
+        for range in &mut displaced.field_ranges {
+            range.control_idx -= count;
+        }
+        // 파일에서 읽은 HWPX 첫 문단의 줄 시작은 정의 자리 일부를 세지 않는 축이다(#5961).
+        // 정의를 떼면 그 차이가 없어지므로 HWP5 축으로 올린 뒤 정의 자리를 거둔다.
+        let axis_shift = std::mem::take(&mut displaced.hwpx_axis_shift);
+        for seg in &mut displaced.line_segs {
+            seg.text_start += axis_shift;
+        }
+        displaced.release_leading_extended_control_slots(count);
+        displaced.control_mask = Self::compute_control_mask_for(
+            &displaced.text,
+            &displaced.controls,
+            &displaced.field_ranges,
+        );
+        displaced.forget_para_text_if_emptied();
+
+        for (index, (definition, record)) in definitions.into_iter().zip(records).enumerate() {
+            match self.insert_leading_definition(index, definition, &crate::storage::Unbounded) {
+                Ok(()) => {}
+                Err(never) => match never {},
+            }
+            self.ctrl_data_records[index] = record;
+        }
+        // 정의 컨트롤은 글자를 남기지 않고 `char_count` 로만 8칸씩 센다.
+        self.char_count += 8 * count as u32;
+        self.has_para_text = true;
+        self.control_mask =
+            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
     }
 
     /// 문단을 나눠 만든 새 문단(`self`)의 첫 글자 앞에 나눈 자리 갭에서 넘어온 자리를 비운다.
@@ -1918,15 +1985,18 @@ impl Paragraph {
         };
         // 이 자리 컨트롤 가운데 첫 개체의 차례 — 그 앞에 놓인 같은 자리 컨트롤 수와 같다.
         // 문단 끝 자동 번호는 자리표 글자가 8유닛을 차지하므로 이 자리 컨트롤로 세지 않는다.
-        let controls_before_object = self
+        let inline_object = self
             .controls
             .iter()
             .zip(control_positions.iter())
             .enumerate()
             .filter(|&(ci, (_, &pos))| pos == effective_char_offset && Some(ci) != trailing_number)
-            .position(|(_, (ctrl, _))| is_inline_object(ctrl));
-        let inserts_before_inline_control =
-            !after_inline_control && char_offset <= text_len && controls_before_object.is_some();
+            .enumerate()
+            .find(|(_, (_, (ctrl, _)))| is_inline_object(ctrl))
+            .map(|(preceding, (index, _))| (preceding, index));
+        let before_object =
+            inline_object.filter(|_| !after_inline_control && char_offset <= text_len);
+        let inserts_before_inline_control = before_object.is_some();
 
         // 바이트 삽입 위치 계산
         let byte_offset: usize = text_chars[..effective_char_offset]
@@ -1938,10 +2008,16 @@ impl Paragraph {
         let utf16_insert_pos: u32 = if char_offset > text_len && !self.char_offsets.is_empty() {
             // 텍스트 끝 이후 (인라인 컨트롤 뒤): 마지막 문자의 UTF-16 위치 + 폭 + 후행 갭
             let last_char_end = char_end(self.char_offsets.len() - 1);
-            // 후행 컨트롤 수 = char_offset - text_len
-            let trailing_ctrl_count = (char_offset - text_len) as u32;
+            // 건너뛸 슬롯은 문단 끝에 실제로 붙은 컨트롤까지다. 넘친 만큼 건너뛰면
+            // 컨트롤 없는 빈 슬롯이 글 앞에 남는다.
+            let trailing_ctrl_count = control_positions
+                .iter()
+                .enumerate()
+                .filter(|&(ci, &pos)| pos >= text_len && Some(ci) != trailing_number)
+                .count()
+                .min(char_offset - text_len) as u32;
             last_char_end + trailing_ctrl_count * 8
-        } else if inserts_before_inline_control {
+        } else if let Some((controls_before_object, object_index)) = before_object {
             let gap_start = if effective_char_offset == 0 || self.char_offsets.is_empty() {
                 0
             } else {
@@ -1950,7 +2026,27 @@ impl Paragraph {
             // 글은 개체 바로 앞에 넣는다. 개체보다 앞선 같은 자리 컨트롤(구역·단 정의 따위)과
             // 이 자리에 그대로 남는 표지는 글 앞에 둔다 — 갭 맨 앞에 넣으면 구역 첫 문단의
             // 정의 제어문자가 글 뒤로 밀리고, 한글은 그런 문서를 열다 멈춘다(#4680).
-            let kept_slots = controls_before_object.unwrap_or(0)
+            // 이 자리에서 끝나는, 경계 글을 품지 않는 필드의 끝 표지와 개체보다 앞선 빈 웹 링크의
+            // 끝 표지(컨트롤이 아님)도 개체 앞, 글 앞에 남는다 — 친 글은 범위로는 그 필드 밖(뒤)이다
+            // (#9630). 빈 누름틀·책갈피·코드는 친 글을 품으므로 세지 않는다.
+            let kept_field_ends = self
+                .field_ranges
+                .iter()
+                .filter(|range| {
+                    let control = self.controls.get(range.control_idx);
+                    let ends_here_outside = range.start_char_idx < range.end_char_idx
+                        && range.end_char_idx == effective_char_offset
+                        && keeps_boundary_text_outside(control);
+                    let empty_link_before_object = range.start_char_idx == effective_char_offset
+                        && range.end_char_idx == effective_char_offset
+                        && range.control_idx < object_index
+                        && matches!(control,
+                            Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink);
+                    ends_here_outside || empty_link_before_object
+                })
+                .count();
+            let kept_slots = controls_before_object
+                + kept_field_ends
                 + self
                     .orphan_field_ends
                     .iter()
@@ -1965,26 +2061,29 @@ impl Paragraph {
         } else if effective_char_offset < self.char_offsets.len() {
             self.char_offsets[effective_char_offset]
         } else if !self.char_offsets.is_empty() {
-            // 개체 뒤 입력이면 문단 끝에 붙은 개체 자리(개체당 8)도 건너뛴다.
+            let is_trailing_control =
+                |index, position| position >= text_len && Some(index) != trailing_number;
+            // 개체 뒤 입력이면 문단 끝에 붙은 컨트롤의 원시 슬롯도 건너뛴다.
             let trailing_ctrl_count = if after_inline_control {
                 control_positions
                     .iter()
                     .enumerate()
-                    .filter(|&(ci, &pos)| pos >= text_len && Some(ci) != trailing_number)
+                    .filter(|&(ci, &pos)| is_trailing_control(ci, pos))
                     .count() as u32
             } else {
                 0
             };
-            // 문단 끝에서 끝나는 블록 책갈피의 끝 표지(같은 문단 FIELD_END 또는 다른 문단에서 열린
-            // 필드의 고아 끝) 뒤에 넣는다. 그 앞에 넣으면 원시 스트림에서 글이 블록 안에 든다.
+            // 문단 끝에서 끝나는, 경계 글을 품지 않는 필드(웹 링크·날짜·파일 경로 코드·블록 책갈피 —
+            // 아래 시작 경계와 같은 판정)의 끝 표지 뒤에 넣는다. 같은 문단 FIELD_END 와, 다른 문단에서
+            // 열린 블록 책갈피의 고아 끝이다. 필드 범위는 이 글을 품지 않으므로, 끝 표지 앞에 넣으면 원시
+            // 스트림에서만 글이 필드 안에 들어 두 정보가 어긋난다(#9630).
             let outside_ends = self
                 .field_ranges
                 .iter()
                 .filter(|range| {
                     range.start_char_idx < range.end_char_idx
                         && range.end_char_idx == text_len
-                        && matches!(self.controls.get(range.control_idx),
-                            Some(Control::Field(field)) if field.field_type == FieldType::Bookmark)
+                        && keeps_boundary_text_outside(self.controls.get(range.control_idx))
                 })
                 .count() as u32
                 + self
@@ -1995,10 +2094,47 @@ impl Paragraph {
                             && end.begin_ctrl_id == crate::parser::tags::FIELD_BOOKMARK
                     })
                     .count() as u32;
-            char_end(self.char_offsets.len() - 1) + (trailing_ctrl_count + outside_ends) * 8
+            // 글을 모두 지운 웹 링크(빈 범위)가 문단 끝에 있으면, 친 글은 범위로는 링크 밖(뒤)이므로 원시 위치도
+            // 그 시작·끝 두 표지 뒤에 넣는다(링크 글을 통째로 덮어 치면 이 꼴이 된다, #9630). 빈 블록 책갈피와
+            // 빈 날짜·파일 경로 코드는 친 글을 품으므로(아래 absorbing_ends·5-1) 여기에 들지 않는다.
+            let empty_link_slots = self
+                .field_ranges
+                .iter()
+                .filter(|range| {
+                    range.start_char_idx == text_len
+                        && range.end_char_idx == text_len
+                        && matches!(self.controls.get(range.control_idx),
+                            Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink)
+                })
+                .map(|range| {
+                    // 개체 뒤 입력에서 이미 센 링크 시작 슬롯은 다시 더하지 않는다.
+                    let start_already_counted = after_inline_control
+                        && control_positions
+                            .get(range.control_idx)
+                            .is_some_and(|&pos| is_trailing_control(range.control_idx, pos));
+                    if start_already_counted {
+                        1
+                    } else {
+                        2
+                    }
+                })
+                .sum::<u32>();
+            char_end(self.char_offsets.len() - 1)
+                + (trailing_ctrl_count + outside_ends + empty_link_slots) * 8
         } else {
-            // 텍스트가 비어있을 때: 기존 컨트롤 뒤에 삽입 (각 컨트롤 = 8 code units)
-            (self.controls.len() as u32) * 8
+            // 텍스트가 비어있을 때: 기존 컨트롤 뒤에 삽입 (각 컨트롤 = 8 code units).
+            // 글을 모두 지운 웹 링크(빈 범위)는 끝 표지(컨트롤이 아님)도 건너뛴다 — 친 글은 범위로는
+            // 링크 밖(뒤)이다(문단 글 전부인 링크를 덮어 치면 이 꼴이 된다, #9630).
+            let empty_link_ends = self
+                .field_ranges
+                .iter()
+                .filter(|range| {
+                    range.start_char_idx == range.end_char_idx
+                        && matches!(self.controls.get(range.control_idx),
+                            Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink)
+                })
+                .count() as u32;
+            (self.controls.len() as u32 + empty_link_ends) * 8
         };
         let char_offset = effective_char_offset;
         // 링크 경계에 삽입하는 글자는 링크 밖에 둔다. 시작 경계에서는 링크의
@@ -2114,6 +2250,11 @@ impl Paragraph {
                 .filter_map(|(i, ch)| (*ch == '\u{2007}').then_some(char_offset + i)),
         );
         self.literal_figure_spaces.sort_unstable();
+        for (position, _) in &mut self.unpaired_surrogates {
+            if *position >= char_offset {
+                *position += new_chars.len();
+            }
+        }
         let mut nb_spaces = self.materialized_nb_space_controls();
         for index in &mut nb_spaces {
             if *index >= char_offset {
@@ -2133,8 +2274,8 @@ impl Paragraph {
             }
         }
 
-        // 구역·단 정의 뒤에서는 첫 글자가 원시 위치 0보다 뒤에 올 수 있다.
-        // 그 글자 바로 앞에 입력할 때는 첫 글자의 모양을 잇는다.
+        // 구역·단 정의 등의 원시 슬롯 뒤에서는 첫 글자 위치가 0보다
+        // 클 수 있다. 그 위치에 치는 글자도 첫 글자의 모양을 잇는다.
         let keep_first_text_shape = char_offset == 0
             && self.char_offsets.first() == Some(&utf16_insert_pos)
             && !at_hyperlink_start
@@ -2164,6 +2305,7 @@ impl Paragraph {
         self.char_offsets = updated_offsets;
 
         // 3. char_shapes: 삽입 지점 이후의 start_pos를 시프트
+        // 첫 글자 앞에서는 그 글자의 모양, 그 밖의 입력 경계에서는 앞 글자의 모양을 유지한다.
         for cs in &mut self.char_shapes {
             if cs.start_pos > utf16_insert_pos {
                 cs.start_pos += utf16_delta;
@@ -2223,7 +2365,13 @@ impl Paragraph {
                         Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink));
             let is_caret_memo = fr.start_char_idx == fr.end_char_idx
                 && is_memo_control(self.controls.get(fr.control_idx));
+            // The text is before the object and therefore before a memo that opens
+            // after that object in the same gap. Both memo boundaries must move.
+            let before_memo = fr.start_char_idx == char_offset
+                && before_object.is_some_and(|(_, index)| index < fr.control_idx)
+                && is_memo_control(self.controls.get(fr.control_idx));
             if fr.start_char_idx > char_offset
+                || before_memo
                 || (outside
                     && fr.start_char_idx == char_offset
                     && fr.start_char_idx < fr.end_char_idx)
@@ -2231,7 +2379,7 @@ impl Paragraph {
                 fr.start_char_idx += inserted_len;
             }
             if fr.end_char_idx > char_offset
-                || (fr.end_char_idx == char_offset && !outside && !is_caret_memo)
+                || (fr.end_char_idx == char_offset && (before_memo || (!outside && !is_caret_memo)))
             {
                 fr.end_char_idx += inserted_len;
             }
@@ -2346,6 +2494,13 @@ impl Paragraph {
         self.literal_figure_spaces
             .retain(|&position| position < char_offset || position >= del_end);
         for position in &mut self.literal_figure_spaces {
+            if *position >= del_end {
+                *position -= del_end - char_offset;
+            }
+        }
+        self.unpaired_surrogates
+            .retain(|&(position, _)| position < char_offset || position >= del_end);
+        for (position, _) in &mut self.unpaired_surrogates {
             if *position >= del_end {
                 *position -= del_end - char_offset;
             }
@@ -2532,6 +2687,7 @@ impl Paragraph {
     /// 문단의 원래 값을 되돌려야 한다 (Task #2342).
     pub fn split_at(&mut self, char_offset: usize) -> Paragraph {
         self.layout_object_projection = false;
+        self.source_terminal_inline_shape_line = None;
         self.layout_float_band = false;
         let control_positions = self.split_logical_control_positions();
         let split_pos = self.split_text_pos_for_logical_offset(char_offset, &control_positions);
@@ -2658,6 +2814,14 @@ impl Paragraph {
             .collect();
         self.literal_figure_spaces
             .retain(|&position| position < split_pos);
+        let new_unpaired_surrogates = self
+            .unpaired_surrogates
+            .iter()
+            .filter(|&&(position, _)| position >= split_pos)
+            .map(|&(position, unit)| (position - split_pos, unit))
+            .collect();
+        self.unpaired_surrogates
+            .retain(|&(position, _)| position < split_pos);
 
         // 2. char_offsets 분할
         let new_char_offsets: Vec<u32> = self.char_offsets[split_pos..]
@@ -2974,12 +3138,14 @@ impl Paragraph {
             text: new_text,
             char_offsets: new_char_offsets,
             literal_figure_spaces: new_literal_figure_spaces,
+            unpaired_surrogates: new_unpaired_surrogates,
             nb_space_control_indices: Some(new_nb_spaces),
             char_shapes: new_char_shapes,
             line_segs: new_line_segs,
             layout_space_metrics: Vec::new(),
             hwp3_saved_space_corrections: Vec::new(),
             layout_object_projection: false,
+            source_terminal_inline_shape_line: None,
             layout_float_band: false,
             layout_field_values: Vec::new(),
             // 분리된 문단의 줄은 새로 계산된 것이라 조판 전용 보강 줄이 없다 (#4677).
@@ -2993,6 +3159,7 @@ impl Paragraph {
             // 갈라진 문단은 앞 문단의 새 저장 줄에 이어 계산된다.
             stored_flow_shifted: false,
             cell_lines_edited: false,
+            created_table_cell: self.created_table_cell,
             layout_cell_grid: None,
             // 새로 계산된 줄은 `char_offsets` 와 같은 HWP5 축에서 나오므로 보정이 없다 (#5961).
             hwpx_axis_shift: 0,
@@ -3133,6 +3300,13 @@ impl Paragraph {
                 .literal_figure_spaces
                 .iter()
                 .map(|&position| position + self_text_len),
+        )?;
+        storage.extend(
+            &mut self.unpaired_surrogates,
+            other
+                .unpaired_surrogates
+                .iter()
+                .map(|&(position, unit)| (position + self_text_len, unit)),
         )?;
 
         // 2. char_offsets 결합 (other의 오프셋에 utf16_end 추가)
@@ -3972,7 +4146,8 @@ impl Paragraph {
             // 남기며 8 코드 유닛을 점유하지만(HWP5 `0x09`, HWPX `'\t'` 폭 8) `controls[]` 에는
             // 들어가지 않으므로, stride 만 보면 탭이 컨트롤 자리를 가로채 반대 방향으로 어순이
             // 깨진다.
-            //   (1) 이 글자의 stride 가 정확히 8 — 일반 글자는 자기 폭 + 8k 라 8 이 될 수 없다
+            //   (1) 이 글자의 stride 가 8 의 배수 — 일반 글자는 자기 폭 + 8k 라 8 의 배수가 될 수
+            //       없다. 8 을 넘는 몫은 번호 바로 뒤에 붙은 컨트롤의 자리다
             //   (2) 그 글자가 자동번호 placeholder 인 공백
             //   (3) 지금 자리를 기다리는 컨트롤이 번호 컨트롤
             // (3) 덕분에 HWPX `newNum`(placeholder 없이 순수 8 갭)은 종전 경로를 그대로 탄다.
@@ -3983,9 +4158,18 @@ impl Paragraph {
             if pending_is_number_control
                 && char_width == 1
                 && chars.get(i) == Some(&' ')
-                && next_off == current_off + 8
+                && next_off >= current_off + 8
+                && (next_off - current_off).is_multiple_of(8)
             {
                 positions.push(i);
+                let n_ctrls = ((next_off - current_off - 8) / 8)
+                    .saturating_sub(auxiliary_slots.get(&(i + 1)).copied().unwrap_or(0));
+                for _ in 0..n_ctrls {
+                    if positions.len() >= total_controls {
+                        break;
+                    }
+                    positions.push(i + 1);
+                }
                 continue;
             }
             if next_off > current_off + char_width {
