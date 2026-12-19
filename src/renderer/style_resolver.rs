@@ -149,7 +149,9 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                 // [#8480] 편의증진 계획의 한컴 2024 Print는 영문 슬롯이 지정한
                 // 한컴바탕으로 숫자·영문·구두점을 전진한다. 17쪽 밖에서도
                 // 하이픈 76개와 B 48개가 각각 HBATANG의 853/1024, 682/1024 em이다.
-                "산돌명조 L"
+                // 47·72·74쪽의 윤고딕310은 두 슬롯에 같은 원본이 있고,
+                // 한글과 함께 묶인 하이픈도 영문 프로그램의 전진을 쓴다.
+                "산돌명조 L" | "-윤고딕310"
                     if font.alt_type == 1
                         && !style.bold
                         && !style.italic
