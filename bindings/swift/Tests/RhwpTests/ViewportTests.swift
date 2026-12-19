@@ -194,6 +194,45 @@ final class ViewportTests: XCTestCase {
         }
     }
 
+    @MainActor func testFailedReplacementPublishesFinalPreviewDuringRefresh() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&
+                          capabilities["renderTiledRegion"] as? Bool == true, "Requires viewport and native-skia")
+        let session = try NativeDocumentSession()
+        var displayed: NativeDocumentState?
+        session.didChange = { displayed = session.state }
+        do {
+            let data = try fixture()
+            var finished = false
+            let opening = Task { @MainActor in
+                defer { finished = true }
+                try await session.openForDisplay(data)
+            }
+            // refresh() adopts the selection before awaiting caret and IME geometry.
+            // Request a replacement while observers still see the partial layout.
+            while session.state?.selection == nil && !finished { await Task.yield() }
+            let preview = try XCTUnwrap(displayed)
+            XCTAssertFalse(preview.pageCountComplete)
+            XCTAssertEqual(session.state?.pageCountComplete, true)
+            do {
+                try await session.openForDisplay(Data("invalid".utf8))
+                XCTFail("Invalid replacement was accepted")
+            } catch is RhwpNativeHostError {}
+            do {
+                try await opening.value
+                XCTFail("The replacement did not interrupt activation")
+            } catch is CancellationError {}
+            let completed = try XCTUnwrap(displayed)
+            XCTAssertEqual(completed.documentID, preview.documentID)
+            XCTAssertTrue(completed.matchesPageContentContext(session.state))
+            XCTAssertNotNil(completed.selection)
+            try await session.close()
+        } catch {
+            try? await session.close()
+            throw error
+        }
+    }
+
     @MainActor func testCancelPreviewAndFallbackToLegacyOpen() async throws {
         var capabilities = try Rhwp.sessionCapabilities()
         try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&

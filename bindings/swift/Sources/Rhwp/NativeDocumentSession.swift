@@ -187,7 +187,8 @@ public final class NativeDocumentSession {
     private var operationTail: Task<Void, Never>?
     private var inputTail: Task<Void, Never>?
     private var opening: Task<Void, Error>?
-    private var previewNeedsActivation = false
+    private enum PendingPreview { case activate, notify }
+    private var pendingPreview: PendingPreview?
     private var closing = false
     private var closeTask: Task<Void, Error>?
 
@@ -293,8 +294,14 @@ public final class NativeDocumentSession {
                 // A rejected replacement leaves the old worker document intact.
                 // If its open was interrupted, finish the visible HWP preview
                 // before returning the replacement error to the caller.
-                if previewNeedsActivation, let visible = state, !closing, !Task.isCancelled {
-                    try await activate(visible, layout: nil)
+                if let pendingPreview, let visible = state, !closing, !Task.isCancelled {
+                    switch pendingPreview {
+                    case .activate:
+                        try await activate(visible, layout: nil)
+                    case .notify:
+                        self.pendingPreview = nil
+                        didChange?()
+                    }
                 }
                 throw error
             }
@@ -307,7 +314,7 @@ public final class NativeDocumentSession {
             caret = nil; ime = nil; selectionRects = []; markedRects = []
             isUntitled = bytes == nil
             isPristineBlank = bytes == nil
-            previewNeedsActivation = !opened.pageCountComplete
+            pendingPreview = opened.pageCountComplete ? nil : .activate
             try await activate(opened, layout: layout)
         }
         opening = task
@@ -334,8 +341,11 @@ public final class NativeDocumentSession {
             _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
         }
         try await refresh()
-        previewNeedsActivation = false
+        // A cancelled refresh adopts the worker state but skips didChange.
+        // A rejected replacement must publish it without beginning another edit.
+        if pendingPreview != nil { pendingPreview = .notify }
         try Task.checkCancellation()
+        pendingPreview = nil
     }
 
     private func followLayout(_ initial: NativeDocumentState) async throws {
