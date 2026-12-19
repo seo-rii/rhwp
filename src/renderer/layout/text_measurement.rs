@@ -2864,13 +2864,12 @@ fn measure_scalar_advance<'a>(
             && font_metrics_data::find_metric(css_primary_face(measured_family), false, false)
                 .is_some_and(|found| found.metric.name == "HYGothic-Medium");
         // [#8480] 윤명조320이 한컴바탕을 대체 글꼴로 선언한 경우다.
-        // 한컴 2024 Print의 한점 리더 15개는 모두 HBATANG으로 출력된다.
-        // 10pt, 자간 -3%의 인쇄 전진은 1.68pt다. 실제 원본의 폭이나
-        // 사용자가 선택한 공급자, HFT 및 다른 스타일의 전진은 보존한다.
-        let yoon_leader = c == '․'
-            // HWP5 clears the general TTF flag. This pair has independent
-            // print evidence, and never promotes the primary to a TTF.
-            && style.batang_substitute == symbol_slot_supply::BatangSubstituteSource::YoonMyeongjo320
+        // 한컴 2024 Print의 10·20·22·40쪽과 한점 리더 15개에서
+        // HBATANG의 해당 글리프와 전진을 확인했다. 기호 슬롯 선언만으로
+        // 원본을 TTF로 간주하거나 확인하지 않은 기호에 확장하지 않는다.
+        let yoon_symbol = matches!(c, '․' | '※' | '∼' | '‧')
+            && style.batang_substitute
+                == symbol_slot_supply::BatangSubstituteSource::YoonMyeongjo320
             && embedded.width_px.is_none()
             && !supplied_primary_hit
             && latin.is_none()
@@ -2891,7 +2890,7 @@ fn measure_scalar_advance<'a>(
         // 해소한다. 표시 치환이 원본의 독립 Print 전진을 전각 추정으로 바꾸지 않는다.
         // HFT 원본은 대체 메트릭이 가리키는 TTF 프로그램을 쓰지 않으므로 그 cmap 결측이
         // 공급 근거가 아니다(#8619: `#세고딕` 기호 슬롯은 독립 Print 가 HFT 전각 점을 그린다).
-        let fallback_face = if empty_grave || yoon_leader {
+        let fallback_face = if empty_grave || yoon_symbol {
             Some("Haansoft Batang")
         } else if embedded.width_px.is_none()
             && !supplied_primary_hit
