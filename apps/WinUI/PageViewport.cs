@@ -4,6 +4,9 @@ internal sealed record DocumentTarget(ulong DocumentId, ulong Revision);
 internal sealed record PageInfo(DocumentTarget Target, ulong FontGeneration, uint Page,
     uint PageCount, double Width, double Height)
 {
+    public bool PageCountComplete { get; init; } = true;
+    public ulong? LayoutGeneration { get; init; }
+    internal string PageLabel => $"{Page + 1} / {(PageCountComplete ? PageCount.ToString() : "?")}쪽";
     public uint? Section { get; init; }
     public uint? SectionCount { get; init; }
 }

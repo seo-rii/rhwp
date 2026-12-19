@@ -241,6 +241,12 @@ if (args is ["--table-object-contract-only"])
     return;
 }
 
+if (args is ["--viewport-open-only", var viewportPath])
+{
+    await ViewportOpenSmoke.RunAsync(viewportPath);
+    return;
+}
+
 bool testLivePdf = args.Length == 3 && args[2] == "--live-pdf";
 await EditorLaunchSmoke.RunAsync();
 

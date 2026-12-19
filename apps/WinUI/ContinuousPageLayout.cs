@@ -43,6 +43,8 @@ internal sealed class ContinuousPageLayout
     private double nextReflowWidth = double.PositiveInfinity;
     private DocumentTarget? target;
     private ulong fontGeneration;
+    private ulong? layoutGeneration;
+    private bool pageCountComplete;
 
     public double Width { get; private set; }
     public double Height { get; private set; }
@@ -54,7 +56,10 @@ internal sealed class ContinuousPageLayout
     public bool UpdateDocument(PageInfo page, double viewportWidth)
     {
         int count = checked((int)page.PageCount);
-        bool replace = target?.DocumentId != page.Target.DocumentId;
+        bool replace = target?.DocumentId != page.Target.DocumentId ||
+            layoutGeneration != page.LayoutGeneration || fontGeneration != page.FontGeneration;
+        layoutGeneration = page.LayoutGeneration;
+        pageCountComplete = page.PageCountComplete;
         target = page.Target;
         fontGeneration = page.FontGeneration;
         if (replace)
@@ -91,7 +96,8 @@ internal sealed class ContinuousPageLayout
     }
 
     public bool Matches(PageInfo page) =>
-        target == page.Target && fontGeneration == page.FontGeneration && placements.Length == page.PageCount;
+        target == page.Target && fontGeneration == page.FontGeneration && placements.Length == page.PageCount &&
+        layoutGeneration == page.LayoutGeneration && pageCountComplete == page.PageCountComplete;
 
     public bool Measure(PageInfo page)
     {
@@ -156,7 +162,8 @@ internal sealed class ContinuousPageLayout
     {
         PageInfo? known = index < measured.Length ? measured[index] : null;
         return known?.Target == current.Target && known.FontGeneration == current.FontGeneration &&
-            known.PageCount == current.PageCount ? known : null;
+            known.PageCount == current.PageCount && known.LayoutGeneration == current.LayoutGeneration &&
+            known.PageCountComplete == current.PageCountComplete ? known : null;
     }
 
     public PageInfo Describe(PageInfo document, PagePlacement placement) =>

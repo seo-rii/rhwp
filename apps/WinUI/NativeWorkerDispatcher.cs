@@ -68,12 +68,13 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => OpenFile(path, discardChanges, token).Page, cancellation, cancelAfterSuccess: false);
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
-        bool discardChanges = false, DocumentWorkProgress? progress = null, bool pdfEditable = false) =>
-        Dispatch(token => OpenFile(path, discardChanges, token, progress, pdfEditable), cancellation, cancelAfterSuccess: false);
+        bool discardChanges = false, DocumentWorkProgress? progress = null, bool pdfEditable = false,
+        bool preferViewport = false) =>
+        Dispatch(token => OpenFile(path, discardChanges, token, progress, pdfEditable, preferViewport), cancellation, cancelAfterSuccess: false);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
-            page, info.PageCount, token), cancellation);
+            page, info.PageCount, token, info.PageCountComplete, info.LayoutGeneration), cancellation);
 
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation,
         byte[]? viewportScratch = null, bool whitePaper = false) =>
@@ -117,7 +118,7 @@ internal sealed partial class NativeWorkerDispatcher
         {
             ulong handle = EnsureWorker();
             PageInfo measured = ReadPage(handle, document.Target, document.FontGeneration, placement.Index,
-                document.PageCount, token);
+                document.PageCount, token, document.PageCountComplete, document.LayoutGeneration);
             // The estimated placement can be wrong for mixed paper sizes.
             // Let the UI reflow before using any pixels for that page.
             if (measured.Width != placement.Width || measured.Height != placement.Height)
@@ -169,7 +170,7 @@ internal sealed partial class NativeWorkerDispatcher
                 }
             }))
             {
-                throw new InvalidOperationException("이전 파일 요청을 처리하고 있습니다.");
+                throw new WorkerQueueFullException();
             }
 
             return completion.Task;
@@ -303,6 +304,7 @@ internal sealed partial class NativeWorkerDispatcher
         BackgroundSaveAvailable = backgroundSave;
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
         workerClearCachesAvailable = HasCapability(capabilities, "workerClearCaches");
+        ConfigureViewport(capabilities);
         tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
         EditorViewMarksAvailable = HasCapability(capabilities, "editorViewMarks");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
@@ -314,7 +316,7 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation,
-        DocumentWorkProgress? progress = null, bool pdfEditable = false)
+        DocumentWorkProgress? progress = null, bool pdfEditable = false, bool preferViewport = false)
     {
         CheckDirty(discardChanges);
         string fullPath = Path.GetFullPath(path);
@@ -338,7 +340,8 @@ internal sealed partial class NativeWorkerDispatcher
         using var submitted = layout is PdfOpenLayout chosen
             ? Send(new { op = "workerOpen", worker = handle, replace = target,
                 pdfLayout = PdfOpenContract.WireName(chosen) }, contents)
-            : Send(new { op = "workerOpen", worker = handle, replace = target }, contents);
+            : Send(new { op = preferViewport && viewportOpenAvailable ? "workerOpenViewport" : "workerOpen",
+                worker = handle, replace = target }, contents);
         // The accepted worker request already owns its input. Checksum the same
         // file snapshot for conflict detection while Native opens the document.
         DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);
@@ -362,7 +365,10 @@ internal sealed partial class NativeWorkerDispatcher
         if (info.PageCount == 0)
             throw new InvalidDataException("표시할 쪽이 없습니다.");
 
-        return ReadPage(handle, info.Target, info.FontGeneration, 0, info.PageCount, cancellation);
+        if (!info.PageCountComplete && info.LayoutGeneration is null)
+            throw new InvalidDataException("조판 중인 문서의 세대 번호가 없습니다.");
+        return ReadPage(handle, info.Target, info.FontGeneration, 0, info.PageCount, cancellation,
+            info.PageCountComplete, info.LayoutGeneration);
     }
 
     private void CheckDirty(bool discardChanges)
@@ -380,32 +386,13 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("문서가 바뀌었습니다.");
 
         if (expected is null)
+        {
+            pageWindow = [];
             ResetSaveHistory(info.IsDirty);
+        }
 
         target = info.Target;
         return info with { IsDirty = IsDirty };
-    }
-
-    private PageInfo ReadPage(ulong handle, DocumentTarget current, ulong fontGeneration, uint page,
-        uint pageCount, CancellationToken cancellation)
-    {
-        if (page >= pageCount)
-            throw new ArgumentOutOfRangeException(nameof(page));
-
-        JsonElement sized = Submit(handle, new { op = "pageSize", target = current, page }, cancellation,
-            interactive: true);
-        JsonElement size = sized.GetProperty("size");
-        double width = size.GetProperty("width").GetDouble();
-        double height = size.GetProperty("height").GetDouble();
-        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
-            throw new InvalidDataException("쪽 크기가 올바르지 않습니다.");
-
-        var info = new PageInfo(current, fontGeneration, page, pageCount, width, height);
-        if (size.TryGetProperty("section", out JsonElement sectionValue) && sectionValue.TryGetUInt32(out uint section) &&
-            size.TryGetProperty("sectionCount", out JsonElement countValue) && countValue.TryGetUInt32(out uint count) &&
-            section < count)
-            info = info with { Section = section, SectionCount = count };
-        return info;
     }
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation,
@@ -424,11 +411,17 @@ internal sealed partial class NativeWorkerDispatcher
             : new { op = "renderTiledRegion", target = info.Target, info.FontGeneration, info.Page,
                 region, viewport.Scale };
         JsonElement frame = Submit(handle, request, cancellation);
+        if (!info.PageCountComplete && frame.GetProperty("kind").GetString() == "skipped" &&
+            frame.GetProperty("reason").GetString() == "staleFrame")
+            throw new StaleViewportException();
         ulong buffer = frame.GetProperty("buffer").GetUInt64();
         try
         {
             CheckClosing();
             cancellation.ThrowIfCancellationRequested();
+            if (info.LayoutGeneration is ulong generation &&
+                (!frame.TryGetProperty("layoutGeneration", out var stamp) || stamp.GetUInt64() != generation))
+                throw new StaleViewportException();
             if (frame.GetProperty("documentId").GetUInt64() != info.Target.DocumentId ||
                 frame.GetProperty("revision").GetUInt64() != info.Target.Revision ||
                 frame.GetProperty("fontGeneration").GetUInt64() != info.FontGeneration ||

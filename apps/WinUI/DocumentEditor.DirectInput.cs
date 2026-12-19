@@ -542,7 +542,7 @@ public sealed partial class DocumentEditor
         SharesTextLeaf(left, right) && left.ScalarOffset == right.ScalarOffset &&
         left.InlineAffinity == right.InlineAffinity;
 
-    private bool CanQueueDirectEdit => !closing && !picking && documentRequest is null &&
+    private bool CanQueueDirectEdit => page is not { PageCountComplete: false } && !closing && !picking && documentRequest is null &&
         pageAreaEdit is null && (!editorBusy || directQueueRunning);
 
     private Task EnqueueDirectEdit(Func<Task> action, ImePhase? phase = null)

@@ -36,7 +36,7 @@ public sealed partial class DocumentEditor
 
     private bool TryZoomFromKey(VirtualKey key)
     {
-        if (!DocumentActionsAvailable || page is null || PinchOwnsViewport)
+        if (!ViewActionsAvailable || page is null || PinchOwnsViewport)
             return false;
 
         double? next = key switch
@@ -157,19 +157,19 @@ public sealed partial class DocumentEditor
 
     private async void OnFitWidthClicked(object sender, RoutedEventArgs args)
     {
-        if (DocumentActionsAvailable)
+        if (ViewActionsAvailable)
             await FitZoomAsync(ZoomFitMode.Width, userInitiated: true);
     }
 
     private async void OnFitPageClicked(object sender, RoutedEventArgs args)
     {
-        if (DocumentActionsAvailable)
+        if (ViewActionsAvailable)
             await FitZoomAsync(ZoomFitMode.Page, userInitiated: true);
     }
 
     private void ZoomTo(double value)
     {
-        if (!DocumentActionsAvailable || PinchOwnsViewport || page is not PageInfo current ||
+        if (!ViewActionsAvailable || PinchOwnsViewport || page is not PageInfo current ||
             continuousPages is not { } layout)
             return;
 
@@ -188,7 +188,7 @@ public sealed partial class DocumentEditor
         {
             PagePlacement? placement = await EnsurePagePlacementAsync(current, current.Page, CancellationToken.None);
             if (closing || PinchOwnsViewport || request != zoomRequest ||
-                (userInitiated ? !DocumentActionsAvailable : zoomFitMode != mode) ||
+                (userInitiated ? !ViewActionsAvailable : zoomFitMode != mode) ||
                 placement is not { } sheet || !ReferenceEquals(continuousPages, layout) ||
                 page is not { } active || active.Target != current.Target || active.Page != current.Page ||
                 active.FontGeneration != current.FontGeneration ||
