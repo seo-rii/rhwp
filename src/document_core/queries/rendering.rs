@@ -7082,14 +7082,17 @@ impl DocumentCore {
             }
             // A clean successor still depends on the carried number for title
             // fillers, facing pages and inherited numbering. Stop propagating
-            // as soon as the outgoing number is unchanged (e.g. a restart).
+            // once a section emits the same last number (e.g. a restart).
+            // A fully deleted section emits nothing and passes the incoming
+            // number through, even when both page lists are empty.
             if section_done
                 && idx + 1 < sec_count
-                && result.pages.last().map(|page| page.page_number)
-                    != self.pagination[idx]
-                        .pages
-                        .last()
-                        .map(|page| page.page_number)
+                && (result.pages.is_empty()
+                    || result.pages.last().map(|page| page.page_number)
+                        != self.pagination[idx]
+                            .pages
+                            .last()
+                            .map(|page| page.page_number))
             {
                 self.dirty_sections[idx + 1] = true;
                 self.reflow_cache[idx + 1] = Default::default();

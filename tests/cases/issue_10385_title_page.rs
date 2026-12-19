@@ -1,5 +1,5 @@
 //! 관계형. 표지 앞의 빈 쪽에 영향을 주는 편집 후 전체 조판과 재사용 경로를 대조한다.
-//! 주석을 2026-12-20T05:09:22+09:00에 갱신했다.
+//! 주석을 2026-12-20T05:44:03+09:00에 갱신했다.
 //! 합성 IR에서 두 경로의 쪽수와 SVG 일치만 검사한다. 실제 한컴 문서의 절대 좌표를
 //! 단언하지 않아 Native·WASM 인쇄 일치율은 해당하지 않는다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -89,4 +89,47 @@ fn title_filler_tracks_the_preceding_sections_last_page() {
         .clear_page_break_at_paragraph_start_native(0, 1)
         .unwrap());
     check_full_layout(&edited);
+}
+
+#[test]
+fn title_parity_passes_through_a_deleted_section() {
+    use rhwp::{
+        model::document::RawRecord,
+        parser::tags::{HWPTAG_PARA_HEADER, HWPTAG_PARA_RANGE_TAG, HWPTAG_TRACK_CHANGE},
+    };
+    let mut core = document_with_title(true);
+    let mut doc = core.document().clone();
+    let initial_pages = core.page_count();
+    // The only body token is a paragraph end covered by deletion 1. Its
+    // section is still addressable but contributes no page of its own.
+    let mut change = vec![0; 26];
+    change[0] = 0x11;
+    change[22] = 1;
+    doc.doc_info.extra_records.push(RawRecord {
+        tag_id: HWPTAG_TRACK_CHANGE,
+        level: 0,
+        data: change,
+    });
+    let records = [
+        u32::from(HWPTAG_PARA_HEADER) | (4 << 20),
+        1,
+        u32::from(HWPTAG_PARA_RANGE_TAG) | (1 << 10) | (12 << 20),
+        0,
+        1,
+        0x1100_0001,
+    ];
+    let hidden = Section {
+        raw_stream: Some(records.into_iter().flat_map(u32::to_le_bytes).collect()),
+        ..Section::default()
+    };
+    doc.sections.insert(1, hidden);
+    core.set_document(doc);
+    assert_eq!(core.page_count(), initial_pages);
+    core.insert_page_break_native(0, 0, 1).unwrap();
+    check_full_layout(&core);
+    assert_eq!(core.page_count(), initial_pages);
+    assert!(core
+        .clear_page_break_at_paragraph_start_native(0, 1)
+        .unwrap());
+    check_full_layout(&core);
 }
