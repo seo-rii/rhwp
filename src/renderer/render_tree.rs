@@ -73,14 +73,29 @@ pub(crate) fn fallback_point_ink(cluster: &str, style: &TextStyle, size: f64) ->
             // #8153 한컴 2024 편람 258쪽의 16pt 굵게·11pt·10pt 공통.
             // KoPub돋움체 Light에 없는 U+FF65를 한컴바탕으로 그린다.
             // F3 glyph 5, UPEM 1024, advance 512, bbox (180,279)..(332,428).
-            // 다른 프로그램이 전진을 소유한 경우에는 그 글리프를 그대로 쓴다.
+            // 같은 이름이라도 현재 주 프로그램에 글리프가 있으면 그 잉크를 보존한다.
+            if style
+                .native_otf_metrics
+                .as_ref()
+                .is_some_and(|font| font.primary_has_glyph('･') == Some(true))
+            {
+                return None;
+            }
             let advance = super::layout::char_width_decision(&['･'], &[1], 0, style, true);
-            (advance.width_source == "heuristicHalfwidthForm").then_some(PointInk {
-                center_x: x_size * (256.0 / 1024.0),
-                above_baseline: size * (353.5 / 1024.0),
-                radius_x: x_size * (76.0 / 1024.0 + outline),
-                radius_y: size * (74.5 / 1024.0 + outline),
-            })
+            // 실제 cmap 결측을 확인하면 같은 반각 칸이 선언된 한컴바탕의
+            // 전진으로 바뀐다. 이때도 다른 공급자에게 보정을 적용하지 않는다.
+            let batang_advance = advance.width_source == "declaredGlyphFallbackMetric"
+                && advance
+                    .metric
+                    .is_some_and(|found| found.metric.name == "Haansoft Batang");
+            (advance.width_source == "heuristicHalfwidthForm" || batang_advance).then_some(
+                PointInk {
+                    center_x: x_size * (256.0 / 1024.0),
+                    above_baseline: size * (353.5 / 1024.0),
+                    radius_x: x_size * (76.0 / 1024.0 + outline),
+                    radius_y: size * (74.5 / 1024.0 + outline),
+                },
+            )
         }
         _ => None,
     }
