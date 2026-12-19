@@ -25,28 +25,27 @@ mod marks;
 mod monochrome;
 mod overlap;
 
-// A header/footer field can split a run and project the adjacent tone
-// marks before replay. Only trust the source indices if its full expansion
-// matches what is painted. A field's generated value is not its source.
+// A projected field can replace one placeholder with several digits.
+// Match dots in reading order, including literal dots and PUA expansions,
+// and decline ambiguous projections that add or remove a dot.
 fn pdf_tone_marks(source: &str, display: &str, style: &TextStyle) -> Vec<usize> {
     let mut indices = Vec::new();
     if !source.contains('\u{302e}') {
         return indices;
     }
-    let mut remaining = display;
-    let mut offset = 0;
+    let mut dots = display.chars().enumerate().filter(|(_, ch)| *ch == '·');
     for part in source.split_inclusive('\u{302e}') {
         let expanded = expand_pua_render_text_in_style(part, style);
-        let Some(rest) = remaining.strip_prefix(expanded.as_str()) else {
-            return Vec::new();
-        };
-        remaining = rest;
-        offset += expanded.chars().count();
-        if part.ends_with('\u{302e}') && expanded.ends_with('·') {
-            indices.push(offset - 1);
+        for (offset, _) in expanded.match_indices('·') {
+            let Some((index, _)) = dots.next() else {
+                return Vec::new();
+            };
+            if part.ends_with('\u{302e}') && offset + '·'.len_utf8() == expanded.len() {
+                indices.push(index);
+            }
         }
     }
-    if !remaining.is_empty() {
+    if dots.next().is_some() {
         indices.clear();
     }
     indices
@@ -421,7 +420,14 @@ impl SkiaTextReplay<'_> {
                 let text = expand_pua_render_text_in_style(text, style);
                 let text = text.as_str();
                 let tone_marks = if self.pdf_fonts.is_some() {
-                    pdf_tone_marks(source_text.unwrap_or(metric_source), text, style)
+                    // A filename field can generate its own tone marks.
+                    // Its source marker has no displayed characters.
+                    let source = if metric_source.contains('\u{302e}') {
+                        metric_source
+                    } else {
+                        source_text.unwrap_or(metric_source)
+                    };
+                    pdf_tone_marks(source, text, style)
                 } else {
                     Vec::new()
                 };
