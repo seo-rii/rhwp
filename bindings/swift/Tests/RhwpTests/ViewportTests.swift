@@ -85,6 +85,38 @@ final class ViewportTests: XCTestCase {
         }
     }
 
+    @MainActor func testCloseDrainsInputWithoutWaitingForLayout() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&
+                          capabilities["renderTiledRegion"] as? Bool == true, "Requires viewport and native-skia")
+        let session = try NativeDocumentSession()
+        var closing: Task<Void, Error>?
+        session.didChange = {
+            guard closing == nil, session.state?.pageCountComplete == false else { return }
+            closing = Task { @MainActor in
+                // RhwpDocument.canClose waits for delivered input before asking
+                // AppKit to close, even while a read-only preview is visible.
+                await session.drainInput()
+                XCTAssertEqual(session.state?.pageCountComplete, false)
+                try await session.close()
+            }
+        }
+        do {
+            try await session.openForDisplay(fixture())
+            XCTFail("The close request waited for full pagination")
+        } catch is CancellationError {}
+        try await XCTUnwrap(closing).value
+        XCTAssertNil(session.state?.selection)
+
+        let editable = try NativeDocumentSession()
+        try await editable.open()
+        let input = editable.submitText("한")
+        await editable.drainInput()
+        XCTAssertTrue(editable.isDirty, "The save prompt must see the last delivered input")
+        try await input.value
+        try await editable.close()
+    }
+
     @MainActor func testCancelPreviewAndFallbackToLegacyOpen() async throws {
         var capabilities = try Rhwp.sessionCapabilities()
         try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&

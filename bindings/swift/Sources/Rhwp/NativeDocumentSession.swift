@@ -185,6 +185,7 @@ public final class NativeDocumentSession {
     private let watermarkEdit: Bool
     public let clipboardFragmentLimit: Int
     private var operationTail: Task<Void, Never>?
+    private var inputTail: Task<Void, Never>?
     private var opening: Task<Void, Error>?
     private var closing = false
     private var closeTask: Task<Void, Error>?
@@ -231,6 +232,9 @@ public final class NativeDocumentSession {
             return try await body()
         }
         operationTail = Task { @MainActor in _ = try? await operation.value }
+        // Closing must see any pending edit, but must be able to cancel a
+        // read-only preview without first paginating the rest of the file.
+        if !isOpen { inputTail = operationTail }
         return operation
     }
 
@@ -674,7 +678,7 @@ public final class NativeDocumentSession {
     }
 
     /// Wait for input callbacks already delivered by the operating system.
-    public func drainInput() async { await operationTail?.value }
+    public func drainInput() async { await inputTail?.value }
 
     public func close() async throws {
         if let closeTask { return try await closeTask.value }
