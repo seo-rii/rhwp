@@ -72,11 +72,14 @@ pub(super) fn semantic_symbol_font(
             && face.get_table_data(u32::from_be_bytes(*b"OS/2"), &mut os2) == os2.len()
             && u16::from_be_bytes([os2[8], os2[9]]) & 0x0302 == 0
     };
-    let face = candidates.find(&suitable).or_else(|| {
-        font_mgr
-            .match_family_style_character("sans-serif", style, &[], character)
-            .filter(suitable)
-    })?;
+    let face = candidates
+        .find(&suitable)
+        .or_else(|| supplied.symbol_fallback(&suitable))
+        .or_else(|| {
+            font_mgr
+                .match_family_style_character("sans-serif", style, &[], character)
+                .filter(suitable)
+        })?;
     Some(Font::new(for_output(Some(cache), font_mgr, face), size))
 }
 
