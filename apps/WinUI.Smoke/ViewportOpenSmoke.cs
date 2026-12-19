@@ -21,13 +21,17 @@ internal static class ViewportOpenSmoke
             ulong file = initial.Target.DocumentId;
             Require(access.CanView && access.CanTransferView(true, false) && !access.CanUseDocument &&
                 access.CanUsePartialFile(file, dirty: false), "provisional tab can leave but cannot edit/save/export");
+            Require(access.CanZoom && !access.CanJumpByNumber, "zoom before the final page range is known");
+            var empty = access with { Page = null };
+            Require(!empty.CanZoom && !empty.CanJumpByNumber, "number entry requires a displayed page");
             Require(!access.CanTransferView(false, false) && !access.CanTransferView(true, true) &&
                 !access.CanUsePartialFile(null, false) && !access.CanUsePartialFile(file + 1, false) &&
                 !access.CanUsePartialFile(file, dirty: true), "busy, untitled, replaced and dirty tabs protected");
             foreach (var blocked in new[] { access with { Busy = true }, access with { Saving = true },
                 access with { Exporting = true } })
                 Require(!blocked.CanView && !blocked.CanTransferView(true, false) && !blocked.CanUseDocument &&
-                    !blocked.CanUsePartialFile(file, false), "active operations block departure");
+                    !blocked.CanUsePartialFile(file, false) && !blocked.CanZoom && !blocked.CanJumpByNumber,
+                    "active operations block departure and number entry");
             var layout = new ContinuousPageLayout();
             layout.UpdateDocument(initial, 1200);
             var view = PageViewport.Visible(initial, 0, 0, 256, 256, 1, 1)!;
@@ -61,6 +65,7 @@ internal static class ViewportOpenSmoke
                 current.PageLabel == $"1 / {current.PageCount}쪽", "final page generation");
             var complete = access with { Page = current };
             Require(complete.CanUseDocument && !complete.CanUsePartialFile(file, false), "normal save prompt restored");
+            Require(complete.CanZoom && complete.CanJumpByNumber, "page and section entry after layout");
             layout.UpdateDocument(current, 1200);
             Require(!layout.Matches(initial) && layout.Measured(initial, 0) is null &&
                 layout.Measured(current, 0) == current, "old geometry invalidated");

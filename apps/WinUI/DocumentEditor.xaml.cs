@@ -561,9 +561,11 @@ public sealed partial class DocumentEditor : UserControl
         PreviousPageMenuItem.IsEnabled = ViewActionsAvailable && page is { Page: > 0 };
         NextPageMenuItem.IsEnabled = ViewActionsAvailable && page is PageInfo current && current.Page + 1 < current.PageCount;
         ViewPageNavigationMenu.IsEnabled = PreviousPageMenuItem.IsEnabled || NextPageMenuItem.IsEnabled;
-        ZoomOutButton.IsEnabled = ViewActionsAvailable && page is not null && ViewZoom > MinZoom;
-        ZoomInButton.IsEnabled = ViewActionsAvailable && page is not null && ViewZoom < MaxZoom;
-        RefreshFitZoomActions(ViewActionsAvailable && page is not null);
+        PagePositionButton.IsEnabled = DocumentSectionButton.IsEnabled = ViewAccess.CanJumpByNumber;
+        ZoomValueButton.IsEnabled = ViewAccess.CanZoom;
+        ZoomOutButton.IsEnabled = ViewAccess.CanZoom && ViewZoom > MinZoom;
+        ZoomInButton.IsEnabled = ViewAccess.CanZoom && ViewZoom < MaxZoom;
+        RefreshFitZoomActions(ViewAccess.CanZoom);
         UndoButton.IsEnabled = available && page is not null && editorInfo?.CanUndo == true;
         RedoButton.IsEnabled = available && page is not null && editorInfo?.CanRedo == true;
         RefreshDocumentStatusBar(page);

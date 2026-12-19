@@ -17,6 +17,9 @@ internal readonly record struct DocumentViewAccess(PageInfo? Page, bool Busy, bo
 {
     internal bool CanView => !Busy && !Saving && !Exporting;
     internal bool CanUseDocument => CanView && Page is not { PageCountComplete: false };
+    internal bool CanZoom => CanView && Page is not null;
+    // Number entry needs the final page range, unlike stepping through the visible prefix.
+    internal bool CanJumpByNumber => CanUseDocument && Page is not null;
     internal bool CanTransferView(bool canSwitchAway, bool manipulating) => CanView && canSwitchAway && !manipulating;
     internal bool CanUsePartialFile(ulong? fileDocumentId, bool dirty) =>
         CanView && !dirty && Page is { PageCountComplete: false } current && current.Target.DocumentId == fileDocumentId;

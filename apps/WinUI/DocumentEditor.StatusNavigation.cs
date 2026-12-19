@@ -25,13 +25,14 @@ public sealed partial class DocumentEditor
         if (sender is not Button { Tag: string kind } button)
             return;
         await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable || PinchOwnsViewport || page is not { } current ||
+        bool isZoom = kind == "Zoom";
+        bool CanEnterNumber() => isZoom ? ViewAccess.CanZoom : ViewAccess.CanJumpByNumber;
+        if (!CanEnterNumber() || PinchOwnsViewport || page is not { } current ||
             continuousPages is not { } layout || !layout.Matches(current))
             return;
 
         PageInfo measured = layout.Measured(current, current.Page) ?? current;
         bool section = kind == "Section";
-        bool isZoom = kind == "Zoom";
         if (section && (measured.Section is null || measured.SectionCount is null))
             return;
         string unit = isZoom ? "배율(%)" : section ? "구역 번호" : "쪽 번호";
@@ -83,14 +84,16 @@ public sealed partial class DocumentEditor
         };
         flyout.ShowAt(button);
 
+        // The prefix can grow or settle while the user types a zoom percentage.
         bool IsCurrent() => !closing && suspendedView is null && editorWindowActive &&
-            page?.Target == current.Target && ReferenceEquals(layout, continuousPages) && layout.Matches(current);
+            page is { } active && active.Target == current.Target && ReferenceEquals(layout, continuousPages) &&
+            layout.Matches(isZoom ? active : current);
 
         async Task SubmitAsync()
         {
             if (composing || busy || token.IsCancellationRequested)
                 return;
-            if (!IsCurrent() || !DocumentActionsAvailable || PinchOwnsViewport)
+            if (!IsCurrent() || !CanEnterNumber() || PinchOwnsViewport)
             {
                 flyout.Hide();
                 return;
