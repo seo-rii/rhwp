@@ -83,14 +83,20 @@ fn verified_technical_symbol_entry(metric: &FontMetric, ch: char) -> Option<(boo
     // gulim.ttc(05a38ff2…)의 GulimChe cmap/hmtx. 한글 2024 Print에서도
     // 10pt의 ┌─┬ 원점 간격은 약 10pt다. 이중선은 같은 글꼴에서 반각이며
     // cmap에 없는 나머지 선 문자는 기존 대체 글꼴 판정을 유지한다.
-    if (metric.name, metric.em_size, metric.bold, metric.italic)
-        == ("GulimChe", 1024, false, false)
+    if (metric.name, metric.em_size, metric.bold, metric.italic) == ("GulimChe", 1024, false, false)
     {
         match ch {
             '\u{2500}'..='\u{2503}' | '\u{250C}'..='\u{254B}' => return Some((true, 1024)),
             '\u{2550}'..='\u{256C}' => return Some((true, 512)),
             _ => {}
         }
+    }
+    // 교육혁신선도지역 보도자료 8쪽 한컴 2020 Print의 HCRDotum-Bold에서
+    // U+2981의 전진은 보통 굵기와 같은 970/1000em이다.
+    if (metric.name, metric.em_size, metric.bold, metric.italic, ch)
+        == ("HCR Dotum", 1000, true, false, '⦁')
+    {
+        return Some((true, 970));
     }
     // HANDotum.ttf(1d043790…)의 hmtx와 76076 독립 Print의 화살표 전진이다.
     if (metric.name, metric.em_size, metric.bold, metric.italic, ch)
