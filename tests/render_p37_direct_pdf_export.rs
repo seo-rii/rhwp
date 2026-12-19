@@ -870,7 +870,10 @@ mod connector_arrow_regressions {
 
     #[test]
     fn direct_pdf_records_both_triangle_heads_at_the_original_line_and_connector_tips() {
+        let mut compound = style(ArrowStyle::Arrow);
+        compound.line_type = LineRenderType::Double;
         for tree in [
+            line(compound),
             line(style(ArrowStyle::Arrow)),
             path(connector(style(ArrowStyle::Arrow))),
         ] {
@@ -1184,6 +1187,28 @@ mod connector_arrow_regressions {
     }
 
     #[test]
+    fn direct_pdf_records_a_solid_parallel_line_as_two_vector_strokes() {
+        let mut parallel = style(ArrowStyle::None);
+        parallel.width = 6.0;
+        parallel.line_type = LineRenderType::ThinThickDouble;
+        let commands = vector_commands(&layer_trees_to_pdf(&[line(parallel)]).unwrap());
+        assert_eq!(
+            commands
+                .split_whitespace()
+                .filter(|&token| token == "S")
+                .count(),
+            2
+        );
+        let starts: Vec<f64> = commands
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(" m"))
+            .filter_map(|point| point.split_whitespace().nth(1)?.parse().ok())
+            .collect();
+        assert_eq!(starts.len(), 2, "{commands}");
+        assert!(starts[0] < 40.0 && starts[1] > 40.0, "{commands}");
+    }
+
+    #[test]
     fn direct_pdf_keeps_unproved_line_styles_and_connector_tangents_closed() {
         let mut multiline = style(ArrowStyle::Arrow);
         multiline.line_type = LineRenderType::Double;
@@ -1195,12 +1220,17 @@ mod connector_arrow_regressions {
             offset_y: 2.0,
             alpha: 128,
         });
-        for style in [multiline, shadow] {
-            for invalid in [line(style.clone()), path(connector(style))] {
-                let error = layer_trees_to_pdf(&[invalid]).unwrap_err();
-                assert!(error.contains("multi-line or shadow style"), "{error}");
-                assert!(error.contains("use the svg backend"));
-            }
+        let mut dashed = multiline.clone();
+        dashed.dash_pattern = Some(vec![3.0, 2.0]);
+        for invalid in [
+            path(connector(multiline)),
+            line(dashed),
+            line(shadow.clone()),
+            path(connector(shadow)),
+        ] {
+            let error = layer_trees_to_pdf(&[invalid]).unwrap_err();
+            assert!(error.contains("multi-line or shadow style"), "{error}");
+            assert!(error.contains("use the svg backend"));
         }
         for unsupported in [
             PathCommand::ArcTo(40.0, 20.0, 0.0, false, true, 100.0, 40.0),
