@@ -2868,8 +2868,9 @@ fn measure_scalar_advance<'a>(
         // 10pt, 자간 -3%의 인쇄 전진은 1.68pt다. 실제 원본의 폭이나
         // 사용자가 선택한 공급자, HFT 및 다른 스타일의 전진은 보존한다.
         let yoon_leader = c == '․'
+            // HWP5 clears the general TTF flag. This pair has independent
+            // print evidence, and never promotes the primary to a TTF.
             && style.declared_batang_leader
-            && source_ttf
             && embedded.width_px.is_none()
             && !supplied_primary_hit
             && latin.is_none()
