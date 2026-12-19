@@ -40,13 +40,17 @@ fn collect<S: crate::storage::Storage>(
     ranges: &mut Vec<(usize, usize)>,
     storage: &S,
 ) -> Result<(), S::Error> {
-    walk_ref(paragraphs, storage, |node| match node {
-        RefNode::Paragraphs(paragraphs) if !paragraphs.is_empty() => {
-            storage.push(ranges, slice_range(paragraphs))
-        }
-        RefNode::Control(Control::Table(table)) => collect_table(table, ranges, storage),
-        _ => Ok(()),
-    })
+    walk_ref(
+        RefNode::Paragraphs(paragraphs),
+        storage,
+        |node| match node {
+            RefNode::Paragraphs(paragraphs) if !paragraphs.is_empty() => {
+                storage.push(ranges, slice_range(paragraphs))
+            }
+            RefNode::Control(Control::Table(table)) => collect_table(table, ranges, storage),
+            _ => Ok(()),
+        },
+    )
 }
 
 impl SourceMemory {
