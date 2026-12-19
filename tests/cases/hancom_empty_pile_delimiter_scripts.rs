@@ -9,7 +9,7 @@ use rhwp::DocumentCore;
 
 fn find_equation(node: &RenderNode) -> Option<LayoutBox> {
     if let RenderNodeType::Equation(equation) = &node.node_type {
-        return Some(equation.layout_box.clone());
+        return Some(equation.layout_box.as_ref().clone());
     }
     node.children.iter().find_map(find_equation)
 }
