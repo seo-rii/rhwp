@@ -1,6 +1,7 @@
 //! The GTK owner submits one request at a time. Only closed pages of an
 //! unfinished document can be measured and painted.
-use super::{Document, FrameInfo, Page, PageSize, Target, Worker};
+use super::{Document, Frame, FrameInfo, Page, PageSize, Target, Worker};
+use crate::viewport::Viewport;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
@@ -15,6 +16,7 @@ const MAX_BATCH: u32 = 16;
 #[derive(Clone, Copy)]
 pub(super) struct Paging {
     viewport: bool,
+    preview: bool,
     batch: u32,
 }
 
@@ -31,6 +33,7 @@ impl Paging {
         };
         Self {
             viewport: reply["workerOpenViewport"] == true,
+            preview: reply["cachedTiledPreview"] == true,
             batch,
         }
     }
@@ -174,7 +177,58 @@ fn parse_batch(mut response: Value, page: Page, first: u32, count: u32) -> Resul
         .collect()
 }
 
+fn preview_view(response: &Value, page: Page, requested: Viewport) -> Result<Viewport> {
+    let scale = response["scale"]
+        .as_f64()
+        .context("타일 원본 배율이 없습니다.")?;
+    ensure!(
+        response["kind"] == "cachedTiledPreview"
+            && response["hit"] == true
+            && response["page"].as_u64() == Some(u64::from(page.index))
+            && response["layoutGeneration"].as_u64() == Some(page.document.layout_generation)
+            && response["requestedScale"].as_f64() == Some(requested.scale)
+            && scale > 0.
+            && scale < requested.scale,
+        "타일 미리보기가 요청과 일치하지 않습니다."
+    );
+    Ok(Viewport { scale, ..requested })
+}
+
 impl Worker {
+    pub fn cached_preview(
+        &self,
+        page: Page,
+        requested: Viewport,
+        previous: Viewport,
+        stop: &AtomicBool,
+    ) -> Result<Option<(Frame, Viewport)>> {
+        if !self.paging.preview || !page.complete() || self.active != Some(page.document) {
+            return Ok(None);
+        }
+        let response = self.submit(
+            json!({
+                "op": "cachedTiledPreview", "target": page.document.target,
+                "fontGeneration": page.document.font_generation, "page": page.index,
+                "layoutGeneration": page.document.layout_generation,
+                "region": requested.region, "scale": requested.scale,
+            }),
+            stop,
+        )?;
+        if response["hit"] == false && response.get("buffer").is_none() {
+            return Ok(None);
+        }
+        self.with_frame_buffer(response, |buffer, response| {
+            let source = preview_view(&response, page, requested)?;
+            // A jump can hit the scale already visible in GTK. Avoid both
+            // copying those pixels and a round trip through the main loop.
+            if !source.improves(previous) {
+                return Ok(None);
+            }
+            let frame = self.copy_frame(buffer, response, page, source)?;
+            Ok(Some((frame, source)))
+        })
+    }
+
     fn read_layout(&self, document: Document, stop: &AtomicBool) -> Result<Document> {
         let mut response = self.submit(json!({"op": "info"}), stop)?;
         let next = Document::from_open(response["info"].take(), true)?;
@@ -271,6 +325,8 @@ mod tests {
     #[test]
     fn legacy_workers_and_headless_requests_keep_the_full_open() {
         let legacy = Paging::from_reply(&json!({}));
+        assert!(!legacy.preview);
+        assert!(Paging::from_reply(&json!({"cachedTiledPreview":true})).preview);
         assert_eq!(legacy.open_op(true), "workerOpen");
         assert_eq!(legacy.batch_count(1, 20, 40), 1);
         let info = json!({"documentId": 9, "revision": 1, "fontGeneration": 0, "pageCount": 12});
@@ -284,6 +340,44 @@ mod tests {
         assert_eq!(current.open_op(false), "workerOpen");
         assert_eq!(current.open_op(true), "workerOpenViewport");
         assert_eq!(current.batch_count(0, 2, 4), 1);
+    }
+
+    #[test]
+    fn previews_validate_both_scales_and_the_requested_page() {
+        let page = Page::fixture(8, 4, 3, true);
+        let requested = Viewport {
+            region: crate::viewport::Rect {
+                x: 1.,
+                y: 2.,
+                width: 5.,
+                height: 3.,
+            },
+            scale: 2.,
+            zoom: 2.,
+        };
+        let hit = json!({"kind":"cachedTiledPreview","hit":true,"page":0,
+            "layoutGeneration":3,"scale":0.75,"requestedScale":2.0});
+        let source = preview_view(&hit, page, requested).unwrap();
+        assert!(source.matches_pixels(0, 1, 5, 3));
+        assert!(!requested.matches_pixels(0, 1, 5, 3));
+        assert_eq!(source.zoom, requested.zoom);
+        assert!(source != requested);
+        for (field, invalid) in [
+            ("kind", json!("frame")),
+            ("hit", json!(false)),
+            ("page", json!(2)),
+            ("layoutGeneration", json!(2)),
+            ("layoutGeneration", Value::Null),
+            ("requestedScale", json!(1.)),
+            ("scale", json!(2.)),
+            ("scale", json!(0.)),
+            ("scale", json!(3.)),
+            ("scale", Value::Null),
+        ] {
+            let mut wrong = hit.clone();
+            wrong[field] = invalid;
+            assert!(preview_view(&wrong, page, requested).is_err(), "{field}");
+        }
     }
 
     #[test]
@@ -374,5 +468,57 @@ mod tests {
             sizes[1].size,
             worker.page(expected - 1, &stop).unwrap().size
         );
+    }
+
+    #[test]
+    #[ignore = "requires RHWP_NATIVE_LIBRARY with cachedTiledPreview and repository samples"]
+    fn preview_worker_preserves_source_pixels_then_renders_at_target_scale() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../samples/hwpx/basic-table-01.hwpx");
+        let stop = AtomicBool::new(false);
+        let mut worker = Worker::create().unwrap();
+        let page = worker.open(&path, &stop).unwrap();
+        let source = Viewport {
+            region: crate::viewport::Rect {
+                x: 5.25,
+                y: 7.5,
+                width: 224.,
+                height: 176.,
+            },
+            scale: 0.75,
+            zoom: 0.75,
+        };
+        let target = Viewport {
+            scale: 1.5,
+            zoom: 1.5,
+            ..source
+        };
+        let prior = Viewport {
+            scale: 0.5,
+            zoom: 0.5,
+            ..source
+        };
+        assert!(
+            worker
+                .cached_preview(page, target, prior, &stop)
+                .unwrap()
+                .is_none()
+        );
+        let old = worker.render(page, source, &stop).unwrap();
+        assert!(
+            worker
+                .cached_preview(page, target, source, &stop)
+                .unwrap()
+                .is_none()
+        );
+        let (preview, observed) = worker
+            .cached_preview(page, target, prior, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.scale, source.scale);
+        assert_eq!(observed.pixel_bounds(), source.pixel_bounds());
+        assert_eq!(old.pixels, preview.pixels);
+        let exact = worker.render(page, target, &stop).unwrap();
+        assert!(target.matches_pixels(exact.origin_x, exact.origin_y, exact.width, exact.height));
     }
 }

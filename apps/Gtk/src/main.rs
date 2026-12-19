@@ -54,7 +54,12 @@ enum Work {
     Close,
     LayoutProgress(Page),
     PageSizes(Page, u32, u32),
-    Render(Page, Viewport, bool),
+    Render {
+        page: Page,
+        view: Viewport,
+        gl: bool,
+        preview: Option<Viewport>,
+    },
     TypingBand(Page, Viewport, bool),
     Edit {
         page: u32,
@@ -75,6 +80,7 @@ enum Reply {
     Pages(Vec<Page>),
     Opened(native::Opened),
     Frame(Frame),
+    Preview(Frame, Viewport),
     Scene(native::graphics::Scene),
     GraphicsFailed(String),
     Edited(EditReceipt),
@@ -200,7 +206,7 @@ fn execute(
         Work::PageSizes(page, index, last) => worker
             .visible_sizes(page, index, last, stop)
             .map(Reply::Pages),
-        Work::Render(page, view, gl) | Work::TypingBand(page, view, gl) => {
+        Work::Render { page, view, gl, .. } | Work::TypingBand(page, view, gl) => {
             if gl && page.complete() {
                 match worker.scene(page, view.scale / view.zoom, stop) {
                     Ok(Some(scene)) => return Ok(Reply::Scene(scene)),
@@ -213,6 +219,18 @@ fn execute(
                     .render_typing_band(page, view, stop)
                     .map(Reply::Frame)
             } else {
+                // A miss, old library or invalid cache entry falls through to
+                // the exact render on this same trip to the owner thread.
+                if let Work::Render {
+                    preview: Some(old), ..
+                } = work
+                    && let Ok(Some((frame, source))) = worker.cached_preview(page, view, old, stop)
+                {
+                    return Ok(Reply::Preview(frame, source));
+                }
+                if stop.load(Ordering::Relaxed) {
+                    bail!("문서 창을 닫았습니다.");
+                }
                 worker.render(page, view, stop).map(Reply::Frame)
             }
         }
@@ -233,6 +251,8 @@ struct State {
     layout_poll: ui_layout::Poll,
     needs_typing_band: bool,
     zoom: usize,
+    zoom_tick: Option<gtk::TickCallbackId>,
+    zoom_preview: Option<Page>,
     source: Option<PathBuf>,
     /// Set while the document is an unsaved PDF import; `source` is that PDF.
     pdf: Option<PdfLayout>,
@@ -260,6 +280,8 @@ impl Default for State {
             layout_poll: ui_layout::Poll::Idle,
             needs_typing_band: false,
             zoom: DEFAULT_ZOOM,
+            zoom_tick: None,
+            zoom_preview: None,
             source: None,
             pdf: None,
             editor: EditorView::default(),
@@ -717,6 +739,7 @@ impl Viewer {
     }
 
     fn begin_file_action(self: &Rc<Self>, work: Work) {
+        self.cancel_zoom();
         if matches!(self.state.borrow().pending, Some(Work::Open(..)))
             && let Some(backend) = self.backend.borrow().as_ref()
         {
@@ -769,6 +792,7 @@ impl Viewer {
     }
 
     fn viewport_changed(self: &Rc<Self>, moved: bool) {
+        self.state.borrow_mut().zoom_preview = None;
         self.track_viewport(moved);
         self.queue_refresh();
     }
@@ -875,6 +899,14 @@ impl Viewer {
         self.set_zoom_at(zoom, None);
     }
 
+    fn cancel_zoom(&self) {
+        let mut state = self.state.borrow_mut();
+        state.zoom_preview = None;
+        if let Some(tick) = state.zoom_tick.take() {
+            tick.remove();
+        }
+    }
+
     fn set_zoom_at(self: &Rc<Self>, zoom: usize, center: Option<(f64, f64)>) {
         let h = self.scroller.hadjustment();
         let v = self.scroller.vadjustment();
@@ -883,44 +915,53 @@ impl Viewer {
         else {
             return;
         };
-        let (page, new_scale) = {
+        let (page, new_scale, enlarging) = {
             let mut state = self.state.borrow_mut();
             if state.zoom == zoom || state.file_busy() {
                 return;
             }
             let Some(page) = state.page else { return };
+            let enlarging = zoom > state.zoom;
             state.zoom = zoom;
-            (page, state.scale())
+            (page, state.scale(), enlarging)
         };
+        self.cancel_zoom();
         self.canvas.set_geometry(page, new_scale);
         let weak = Rc::downgrade(self);
-        self.canvas.add_tick_callback(move |canvas, _| {
+        let waited = Cell::new(0);
+        let tick = self.canvas.add_tick_callback(move |canvas, _| {
             let Some(ui) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if ui.state.borrow().zoom != zoom {
-                return glib::ControlFlow::Break;
-            }
-            let Some((width, height)) = canvas.content_extent() else {
-                return glib::ControlFlow::Break;
-            };
-            // GTK reallocates the viewport after the zoom notification.
-            if v.page_size() > 0. && (v.upper() - height.ceil().max(v.page_size())).abs() > 1. {
+            let extent = canvas.content_extent();
+            // GTK reallocates after the zoom notification. Avoid rendering the
+            // pre-anchor view, but don't stall if the viewport keeps resizing.
+            if let Some((_, height)) = extent
+                && v.page_size() > 0.
+                && (v.upper() - height.ceil().max(v.page_size())).abs() > 1.
+                && waited.get() < 3
+            {
+                waited.set(waited.get() + 1);
                 return glib::ControlFlow::Continue;
             }
-            let Some(size) = canvas.sheet_size(index) else {
-                return glib::ControlFlow::Break;
-            };
-            let left = viewport::page_left(width.max(h.page_size()), size.width * new_scale);
-            ui.with_fixed_scroll(|| {
-                h.set_value(left + anchor_x * new_scale - cx);
-                v.set_value(canvas.page_top(index) + anchor_y * new_scale - cy);
-            });
+            ui.state.borrow_mut().zoom_tick.take();
+            if let Some((width, _)) = extent
+                && let Some(size) = canvas.sheet_size(index)
+            {
+                let left = viewport::page_left(width.max(h.page_size()), size.width * new_scale);
+                ui.with_fixed_scroll(|| {
+                    h.set_value(left + anchor_x * new_scale - cx);
+                    v.set_value(canvas.page_top(index) + anchor_y * new_scale - cy);
+                });
+            }
             ui.viewport_changed(false);
+            if enlarging && page.complete() {
+                ui.state.borrow_mut().zoom_preview = Some(page);
+            }
             glib::ControlFlow::Break
         });
+        self.state.borrow_mut().zoom_tick = Some(tick);
         self.refresh_controls();
-        self.queue_refresh();
     }
 
     fn set_canvas_page(&self, page: Option<Page>) {
@@ -1048,9 +1089,13 @@ impl Viewer {
         } else if state.page.is_some() && std::mem::take(&mut state.needs_capabilities) {
             Work::ReadCapabilities
         } else if let Some(page) = state.page {
+            if state.zoom_tick.is_some() {
+                return;
+            }
             let zoom = state.scale();
             let scale = self.canvas.visible_pages();
             let active = state.requested_page;
+            let preview = state.take_zoom_preview(page);
             // Cairo or Vulkan GSK cannot directly sample our desktop-GL texture on all supported GTK versions.
             let gl = !self.gpu_failed.get()
                 && self.window.renderer().is_some_and(|r| {
@@ -1078,9 +1123,18 @@ impl Viewer {
                     {
                         return Some(Work::TypingBand(sheet, band, gl));
                     }
-                    self.canvas
-                        .needs_frame(sheet, view)
-                        .then_some(Work::Render(sheet, view, gl))
+                    self.canvas.needs_frame(sheet, view).then(|| Work::Render {
+                        page: sheet,
+                        view,
+                        gl,
+                        preview: if preview && index == active {
+                            self.canvas
+                                .preview_base(sheet)
+                                .filter(|old| view.needs_preview(*old))
+                        } else {
+                            None
+                        },
+                    })
                 });
             if let Some(work) = action {
                 work
@@ -1294,7 +1348,7 @@ impl Viewer {
                     self.paint(page, band, true, reply);
                 }
             }
-            Work::Render(page, view, _) => {
+            Work::Render { page, view, .. } => {
                 let state = self.state.borrow();
                 if self.canvas.visible_pages().contains(&page.index)
                     && state
@@ -1302,8 +1356,26 @@ impl Viewer {
                         .is_some_and(|current| current.same_document_revision(page))
                     && state.scale() == view.zoom
                 {
-                    drop(state);
-                    self.paint(page, view, false, reply);
+                    match reply {
+                        Ok(Reply::Preview(frame, source)) => {
+                            if state.can_show_preview(page)
+                                && self.visible(page, state.scale()) == Some(view)
+                                && self
+                                    .canvas
+                                    .preview_base(page)
+                                    .is_some_and(|old| source.improves(old))
+                            {
+                                // Keep the source scale. needs_frame(target)
+                                // stays true and the next refresh paints it.
+                                drop(state);
+                                self.canvas.set_frame(page, frame, source, false);
+                            }
+                        }
+                        exact => {
+                            drop(state);
+                            self.paint(page, view, false, exact);
+                        }
+                    }
                 }
             }
         }

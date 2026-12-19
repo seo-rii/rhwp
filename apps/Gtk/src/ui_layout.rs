@@ -30,7 +30,7 @@ impl State {
                     | Work::New
                     | Work::PageSizes(..)
                     | Work::LayoutProgress(_)
-                    | Work::Render(..)
+                    | Work::Render { .. }
                     | Work::TypingBand(..)
                     | Work::Accessibility(_)
             )
@@ -38,6 +38,25 @@ impl State {
 
     fn layout_pending(&self) -> bool {
         self.page.is_some_and(|page| !page.complete())
+    }
+
+    pub(super) fn can_show_preview(&self, page: Page) -> bool {
+        page.complete()
+            && self.requested_page == page.index
+            && self.page.is_some_and(|current| current.same_content(page))
+            && !self.file_busy()
+            && !self.edit_busy()
+            && self.zoom_tick.is_none()
+            && !self.editor.composing
+            && self.cell_preview.is_none()
+            && !self.needs_typing_band
+    }
+
+    pub(super) fn take_zoom_preview(&mut self, page: Page) -> bool {
+        self.zoom_preview
+            .take()
+            .is_some_and(|before| before.same_document_revision(page))
+            && self.can_show_preview(page)
     }
 
     pub(super) fn request_layout_poll(&mut self) {
@@ -157,6 +176,37 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_preview_is_spent_once_and_late_replies_yield_to_navigation_and_edits() {
+        let original = Page::fixture(8, 4, 3, true);
+        let mut state = State {
+            page: Some(original),
+            zoom_preview: Some(original),
+            ..State::default()
+        };
+        assert!(state.take_zoom_preview(original));
+        assert!(!state.take_zoom_preview(original));
+        assert!(state.can_show_preview(original));
+        state.requested_page = 1;
+        assert!(!state.can_show_preview(original));
+        state.requested_page = 0;
+        state.needs_typing_band = true;
+        assert!(!state.can_show_preview(original));
+        state.needs_typing_band = false;
+        state.editor.composing = true;
+        assert!(!state.can_show_preview(original));
+        state.editor.composing = false;
+        state.file_action = Some(Work::Close);
+        assert!(!state.can_show_preview(original));
+        state.file_action = None;
+        let revised = Page::fixture(8, 4, 4, true);
+        state.zoom_preview = Some(original);
+        state.page = Some(revised);
+        assert!(!state.can_show_preview(original));
+        assert!(!state.take_zoom_preview(revised));
+        assert!(state.zoom_preview.is_none());
+    }
 
     #[test]
     fn polling_preserves_navigation_and_clamps_retracted_pages() {

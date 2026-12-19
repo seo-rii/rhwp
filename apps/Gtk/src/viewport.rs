@@ -174,6 +174,31 @@ impl Viewport {
         })
     }
 
+    /// The canvas stretches the old frame during zoom. Replace it only for
+    /// more detail or if it leaves some of the requested area uncovered.
+    pub(super) fn improves(self, old: Self) -> bool {
+        if old.scale != self.scale {
+            return old.scale < self.scale;
+        }
+        let (x, y, right, bottom) = old.pixel_bounds();
+        let (cx, cy, cr, cb) = self.pixel_bounds();
+        cx < x || cy < y || cr > right || cb > bottom
+    }
+
+    pub(super) fn needs_preview(self, old: Self) -> bool {
+        // A one-step zoom normally keeps the whole visible area covered.
+        let at_old_scale = Self {
+            scale: old.scale,
+            ..self
+        };
+        old.scale < self.scale
+            && (at_old_scale.improves(old)
+                || crate::ZOOM_PERCENT.iter().any(|percent| {
+                    let level = f64::from(*percent) / 100.0;
+                    old.zoom < level && level < self.zoom
+                }))
+    }
+
     pub fn pixel_bounds(self) -> (i32, i32, i32, i32) {
         let region = self.region;
         (
@@ -216,6 +241,69 @@ pub fn page_left(available_width: f64, page_width: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_must_add_detail_or_fill_newly_exposed_pixels() {
+        let old = Viewport {
+            region: Rect {
+                x: 0.,
+                y: 0.,
+                width: 100.,
+                height: 80.,
+            },
+            zoom: 1.,
+            scale: 2.,
+        };
+        let step = Viewport {
+            region: Rect {
+                x: 10.,
+                y: 10.,
+                width: 80.,
+                height: 60.,
+            },
+            zoom: 1.25,
+            scale: 2.5,
+        };
+        assert!(!step.needs_preview(old));
+        let jump = Viewport {
+            zoom: 1.5,
+            scale: 3.,
+            ..step
+        };
+        assert!(jump.needs_preview(old));
+        assert!(step.improves(old));
+        assert!(!step.improves(jump));
+        assert!(
+            !Viewport {
+                scale: old.scale,
+                ..jump
+            }
+            .improves(old)
+        );
+        let shifted = Viewport {
+            region: Rect {
+                x: 24.,
+                ..step.region
+            },
+            ..step
+        };
+        assert!(shifted.needs_preview(old));
+        assert!(
+            Viewport {
+                scale: old.scale,
+                ..shifted
+            }
+            .improves(old)
+        );
+        assert!(
+            !Viewport {
+                scale: 1.5,
+                ..shifted
+            }
+            .improves(old)
+        );
+        assert!(!old.needs_preview(shifted));
+    }
 
     #[test]
     fn mixed_sheet_sizes_and_gutters_keep_page_origins_after_zoom_and_repagination() {

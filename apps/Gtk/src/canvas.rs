@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-struct Layer(gdk::Texture, graphene::Rect);
+struct Layer(gdk::Texture, graphene::Rect, Page, Viewport);
 
 #[derive(Default)]
 struct Sheet {
@@ -74,7 +74,8 @@ mod imp {
                 snapshot.append_color(&gdk::RGBA::WHITE, &paper);
                 snapshot.push_clip(&paper);
                 if let Some(sheet) = sheets.get(&index) {
-                    for Layer(texture, region) in [&sheet.frame, &sheet.band].into_iter().flatten()
+                    for Layer(texture, region, ..) in
+                        [&sheet.frame, &sheet.band].into_iter().flatten()
                     {
                         snapshot.append_texture(
                             texture,
@@ -308,6 +309,14 @@ impl PageCanvas {
             .and_then(|s| s.attempted)
             .is_some_and(|(old, v)| old.same_content(page) && view == v)
     }
+
+    pub fn preview_base(&self, page: Page) -> Option<Viewport> {
+        let sheets = self.imp().sheets.borrow();
+        let sheet = sheets.get(&page.index)?;
+        let Layer(_, _, previous, old) = sheet.frame.as_ref()?;
+        (sheet.band.is_none() && previous.same_content(page)).then_some(*old)
+    }
+
     pub fn mark_attempt(&self, page: Page, view: Viewport) {
         self.imp()
             .sheets
@@ -354,6 +363,8 @@ impl PageCanvas {
                 width as f32 * unit,
                 height as f32 * unit,
             ),
+            page,
+            view,
         );
         let mut sheets = self.imp().sheets.borrow_mut();
         let sheet = sheets.entry(page.index).or_default();

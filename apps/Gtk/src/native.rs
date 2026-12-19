@@ -580,10 +580,21 @@ impl Worker {
             }),
             stop,
         )?;
+        self.with_frame_buffer(response, |buffer, response| {
+            self.copy_frame(buffer, response, page, viewport)
+        })
+    }
+
+    fn with_frame_buffer<T>(
+        &self,
+        response: Value,
+        read: impl FnOnce(u64, Value) -> Result<T>,
+    ) -> Result<T> {
         let buffer = response["buffer"]
             .as_u64()
             .context("Native 픽셀 버퍼가 없습니다.")?;
-        let copied = self.copy_frame(buffer, response, page, viewport);
+        // A malformed preview scale still carries an owned Native buffer.
+        let copied = read(buffer, response);
         let released = self.api.release_buffer(buffer);
         let frame = copied?;
         released?;
