@@ -581,32 +581,48 @@ public final class NativeDocumentSession {
     // Like raster, this read must not wait behind the still-opening editor.
     // Limit the request to ready pages in the current viewport.
     func pageSizes(from first: Int, count: Int, expected: NativeDocumentState) async throws -> [CGSize] {
+        try await readPageSizes(from: first, count: count, expected: expected, request: send)
+    }
+
+    func readPageSizes(from first: Int, count: Int, expected: NativeDocumentState,
+                       request: (String, [String: Any]) async throws -> [String: Any]) async throws -> [CGSize] {
         guard !closing, !Task.isCancelled, expected.matchesLayout(state) else { throw CancellationError() }
         guard (0..<expected.pageCount).contains(first), count > 0 else { throw RhwpNativeHostError.invalidResponse }
         let limit = min(count, expected.pageCount - first, max(1, pageSizeLimit))
-        let reply: [String: Any]
-        let sizes: [[String: Any]]
-        if pageSizeLimit > 0 {
-            reply = try await send("pageSizes", ["firstPage": first, "pageCount": limit])
-            guard reply["kind"] as? String == "pageSizes", try nativeInt(reply, "firstPage") == first,
-                  let batch = reply["sizes"] as? [[String: Any]], batch.count == limit
-            else { throw RhwpNativeHostError.invalidResponse }
-            sizes = batch
-        } else {
-            reply = try await send("pageSize", ["page": first])
-            guard reply["kind"] as? String == "pageSize", try nativeInt(reply, "page") == first,
-                  let size = reply["size"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
-            sizes = [size]
+
+        func validate(_ reply: [String: Any]) throws {
+            guard !closing, !Task.isCancelled, expected.matchesLayout(state),
+                  let target = reply["target"] as? [String: Any],
+                  try nativeNumber(target, "documentId") == expected.documentID,
+                  try nativeNumber(target, "revision") == expected.revision else { throw CancellationError() }
         }
-        guard !closing, !Task.isCancelled, expected.matchesLayout(state),
-              let target = reply["target"] as? [String: Any],
-              try nativeNumber(target, "documentId") == expected.documentID,
-              try nativeNumber(target, "revision") == expected.revision else { throw CancellationError() }
-        return try sizes.map { size in
+        func parseSize(_ size: [String: Any]) throws -> CGSize {
             guard let width = size["width"] as? Double, let height = size["height"] as? Double,
                   width.isFinite, height.isFinite, width > 0, height > 0 else { throw RhwpNativeHostError.invalidResponse }
             return CGSize(width: width, height: height)
         }
+        if pageSizeLimit > 0 {
+            do {
+                let reply = try await request("pageSizes", ["firstPage": first, "pageCount": limit])
+                try validate(reply)
+                guard reply["kind"] as? String == "pageSizes", try nativeInt(reply, "firstPage") == first,
+                      let batch = reply["sizes"] as? [[String: Any]], batch.count == limit
+                else { throw RhwpNativeHostError.invalidResponse }
+                return try batch.map(parseSize)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // A later sheet may be unavailable even when the visible one is valid.
+                // Retry only that first sheet, once, against the same layout.
+                guard !closing, !Task.isCancelled, expected.matchesLayout(state) else { throw CancellationError() }
+                guard limit > 1 else { throw error }
+            }
+        }
+        let reply = try await request("pageSize", ["page": first])
+        try validate(reply)
+        guard reply["kind"] as? String == "pageSize", try nativeInt(reply, "page") == first,
+              let size = reply["size"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
+        return [try parseSize(size)]
     }
 
     public func raster(page: Int, x: Double, y: Double, width: Double, height: Double,

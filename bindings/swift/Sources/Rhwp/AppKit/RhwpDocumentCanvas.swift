@@ -50,10 +50,13 @@ import AppKit
         displayedState = state
         // A growing prefix preserves its pages. Retraction or the final page
         // count can change earlier content without changing the edit revision.
-        let reset = previous?.documentID != state.documentID || previous?.fontGeneration != state.fontGeneration ||
-            previous?.layoutGeneration != state.layoutGeneration
+        let newSource = previous?.documentID != state.documentID || previous?.fontGeneration != state.fontGeneration
+        let reset = newSource || previous?.layoutGeneration != state.layoutGeneration
         if reset {
-            tiles.removeAll(); sizes.removeAll(); sizeRevisions.removeAll()
+            // Keep known mixed sheet dimensions as estimates across pagination.
+            // The next draw still needs fresh measurements for the new generation.
+            sizes = newSource ? [:] : sizes.filter { $0.key < state.pageCount }
+            tiles.removeAll(); sizeRevisions.removeAll()
         }
         if !state.matchesLayout(previous) {
             // Page definitions can change without changing the total page count.
@@ -212,14 +215,18 @@ import AppKit
                         if current.matchesLayout(session.state) { return }
                     } catch {
                         if !invalidated, current.matchesLayout(session.state) {
-                            failedSizes.insert(index); editor?.report(error)
+                            failedSizes.insert(index)
+                            tiles = tiles.filter { $0.key.page != index }
+                            needsDisplay = true
+                            editor?.report(error)
                         }
                     }
                     continue
                 }
                 let visible = keys(in: viewport), nearby = keys(in: overscan)
                 guard let key = (visible + nearby).first(where: {
-                    self.tiles[$0]?.revision != current.revision && !self.failedTiles.contains($0) && self.sizes[$0.page] != nil
+                    self.tiles[$0]?.revision != current.revision && !self.failedTiles.contains($0)
+                        && self.sizeRevisions[$0.page] == current.revision
                 }) else { return }
                 let source = sourceRegion(key)
                 do {
@@ -262,7 +269,10 @@ import AppKit
                     if current.matchesLayout(session.state) { return }
                 } catch {
                     if current.matchesLayout(session.state), !invalidated {
-                        failedTiles.insert(key); editor?.report(error)
+                        failedTiles.insert(key)
+                        // Never leave earlier text visible after the replacement failed.
+                        if tiles.removeValue(forKey: key) != nil { needsDisplay = true }
+                        editor?.report(error)
                     }
                 }
             }

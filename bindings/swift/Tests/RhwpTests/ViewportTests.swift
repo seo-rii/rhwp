@@ -85,6 +85,51 @@ final class ViewportTests: XCTestCase {
         }
     }
 
+    @MainActor func testPageSizeFailureIsIsolatedToTheAffectedPage() async throws {
+        let capabilities = try Rhwp.sessionCapabilities()
+        try XCTSkipUnless(capabilities["pageSizes"] as? Bool == true &&
+                          capabilities["renderTiledRegion"] as? Bool == true, "Requires pageSizes and native-skia")
+        let session = try NativeDocumentSession()
+        try await session.open(fixture())
+        let current = try XCTUnwrap(session.state)
+        let good = ["width": 720.0, "height": 900.0]
+        let bad = ["width": 0.0, "height": 900.0]
+        var requests: [String] = []
+        let sizes = try await session.readPageSizes(from: 1, count: 2, expected: current) { op, args in
+            requests.append(op)
+            if op == "pageSizes" {
+                XCTAssertEqual(args["firstPage"] as? Int, 1)
+                XCTAssertEqual(args["pageCount"] as? Int, 2)
+                return ["kind": op, "firstPage": 1, "sizes": [good, bad], "target": current.target]
+            }
+            XCTAssertEqual(args["page"] as? Int, 1)
+            return ["kind": op, "page": 1, "size": good, "target": current.target]
+        }
+        XCTAssertEqual(sizes, [CGSize(width: 720, height: 900)])
+        XCTAssertEqual(requests, ["pageSizes", "pageSize"])
+        requests.removeAll()
+        do {
+            _ = try await session.readPageSizes(from: 2, count: 1, expected: current) { op, _ in
+                requests.append(op)
+                return ["kind": op, "firstPage": 2, "sizes": [bad], "target": current.target]
+            }
+            XCTFail("An invalid page was accepted")
+        } catch RhwpNativeHostError.invalidResponse {}
+        XCTAssertEqual(requests, ["pageSizes"])
+        requests.removeAll()
+        do {
+            _ = try await session.readPageSizes(from: 1, count: 2, expected: current) { op, _ in
+                requests.append(op)
+                var old = current.target
+                old["revision"] = current.revision + 1
+                return ["kind": op, "firstPage": 1, "sizes": [good, bad], "target": old]
+            }
+            XCTFail("Stale response was retried")
+        } catch is CancellationError {}
+        XCTAssertEqual(requests, ["pageSizes"])
+        try await session.close()
+    }
+
     @MainActor func testCloseDrainsInputWithoutWaitingForLayout() async throws {
         let capabilities = try Rhwp.sessionCapabilities()
         try XCTSkipUnless(capabilities["workerOpenViewport"] as? Bool == true &&
