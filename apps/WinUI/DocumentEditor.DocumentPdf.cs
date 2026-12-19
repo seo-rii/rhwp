@@ -50,11 +50,9 @@ public sealed partial class DocumentEditor
             }
 
             using var progress = BeginStatusProgress("PDF로 내보내는 중");
+            BeginPdfRendering();
             byte[] pdf = await worker.ExportDocumentPdfAsync(current, maxOutputBytes, token, progress.ReportPages);
-            token.ThrowIfCancellationRequested();
-            if (page is not { } active || active.Target != current.Target ||
-                active.FontGeneration != current.FontGeneration || active.PageCount != current.PageCount)
-                throw new InvalidOperationException("PDF로 저장할 문서가 바뀌었습니다.");
+            await PreparePdfPublicationAsync(current, token);
 
             progress.SetStage("PDF 저장");
             DocumentFileReceipt? saved = await PublishExportAsync(destination, pdf, token);
@@ -70,14 +68,7 @@ public sealed partial class DocumentEditor
         }
         finally
         {
-            pdfCancellation = null;
-            exportingDocumentPdf = false;
-            editorBusy = false;
-            if (!closing)
-            {
-                RefreshButtons();
-                RestorePageEditFocus();
-            }
+            EndPdfOperation();
         }
     }
 }

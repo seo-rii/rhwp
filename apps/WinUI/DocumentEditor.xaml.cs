@@ -37,7 +37,7 @@ public sealed partial class DocumentEditor : UserControl
     private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
     private bool DocumentActionsAvailable => ViewActionsAvailable && page is not { PageCountComplete: false };
-    private bool ViewActionsAvailable => backgroundAutoSave is null &&
+    private bool ViewActionsAvailable => backgroundAutoSave is null && pdfCancellation is null &&
         !closing && !editorBusy && !directQueueRunning && !picking &&
         documentRequest is null && !HasActiveComposition && pageAreaEdit is null;
 
@@ -91,7 +91,7 @@ public sealed partial class DocumentEditor : UserControl
     internal string DocumentTitle => (fileName ?? pendingWorkspaceTab?.Title ?? UntitledDocumentName) +
         (PdfSource is { } layout ? $" [{PdfOpenContract.Label(layout)}]" : "") +
         (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
-    internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
+    internal bool CanSwitchAway => !closing && !confirmingClose && !picking && pdfCancellation is null &&
         documentRequest is null && pageAreaEdit is null && (!editorBusy || directQueueRunning);
     internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
         dragPointer is null && !PinchOwnsViewport;

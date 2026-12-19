@@ -201,7 +201,11 @@ internal sealed partial class NativeWorkerDispatcher
             }
             finally
             {
-                try { AbandonPendingSave(); }
+                try
+                {
+                    AbandonPendingSave();
+                    AbandonPendingPdf();
+                }
                 finally { if (worker is ulong handle) CloseWorker(handle); }
             }
             stopped.SetResult();
@@ -221,20 +225,24 @@ internal sealed partial class NativeWorkerDispatcher
         int pendingWait = 0;
         while (!requests.IsCompleted)
         {
-            // A foreground poll may have unwound after receiving the save.
+            // A foreground poll may have unwound after receiving an export.
             // Its buffer is already ours. Never wait for that request ID twice.
             if (!closing && pendingSave is { Reply: not null } buffered)
                 WaitForSave(buffered);
+            if (!closing && pendingPdf is { Reply: not null } bufferedPdf)
+                WaitForPdf(bufferedPdf);
 
-            if (requests.TryTake(out Action? request, pendingSave is null ? Timeout.Infinite : pendingWait))
+            bool idle = pendingSave is null && pendingPdf is null;
+            if (requests.TryTake(out Action? request, idle ? Timeout.Infinite : pendingWait))
             {
                 request();
                 TrimViewportCache();
                 pendingWait = 0;
             }
-            else if (!closing && pendingSave is { } save)
+            else if (!closing)
             {
-                WaitForSave(save);
+                if (pendingSave is { } save) WaitForSave(save);
+                else if (pendingPdf is { } pdf) WaitForPdf(pdf);
                 // Without workerWait, poll once immediately and then wait on
                 // the input queue. Otherwise the native wait is already bounded.
                 pendingWait = workerWaitAvailable ? 0 : PollIntervalMs;
@@ -300,7 +308,8 @@ internal sealed partial class NativeWorkerDispatcher
         }
 
         bool backgroundSave = HasCapability(capabilities, "workerBackgroundSave");
-        using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = backgroundSave ? 2 : 1 } });
+        bool background = backgroundSave || HasCapability(capabilities, "workerBackgroundPdf");
+        using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = background ? 2 : 1 } });
         BackgroundSaveAvailable = backgroundSave;
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
         workerClearCachesAvailable = HasCapability(capabilities, "workerClearCaches");
@@ -576,9 +585,10 @@ internal sealed partial class NativeWorkerDispatcher
                 cancelSent = true;
             }
 
-            using var polled = pageProgress is null
-                ? PollWorker(handle)
-                : ReadSuccess(RhwpNative.WorkerPollWithPageProgress(handle, requestId, workerWaitAvailable ? PollIntervalMs : 0u));
+            using var polled = worker == handle && pendingPdf is { Reply: null } pdf
+                ? PollPdf(handle, pdf)
+                : pageProgress is null ? PollWorker(handle)
+                    : ReadSuccess(RhwpNative.WorkerPollWithPageProgress(handle, requestId, workerWaitAvailable ? PollIntervalMs : 0u));
             if (!cancelSent)
                 pageProgress?.Read(polled.RootElement, requestId);
             JsonElement completion = polled.RootElement.GetProperty("completion");
@@ -606,6 +616,13 @@ internal sealed partial class NativeWorkerDispatcher
                     // Validation may submit cancelSave or await a native saveCleanup.
                     // Drain the foreground request first to avoid consuming its reply there.
                     pending.Reply = completion.Clone();
+                    continue;
+                }
+                if (pendingPdf is { Reply: null } export && export.RequestId == id)
+                {
+                    // Adopt the foreground edit's target before accepting PDF
+                    // bytes or retrying the streaming document command.
+                    export.Reply = completion.Clone();
                     continue;
                 }
                 RejectUnknownReply(completion);
