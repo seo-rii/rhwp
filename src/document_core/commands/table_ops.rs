@@ -318,6 +318,33 @@ pub(super) fn append_table_rows(
     table.update_ctrl_dimensions();
 }
 
+/// 원본 괘선을 셀 테두리로 바꾸는 표는 편집 전에 한 프레임 안의 격자임을 확인한다.
+/// 줄 간격에 영향을 주지 않는 인라인 표 앞의 글줄은 표 높이를 소유하지 않는다.
+/// 이 줄을 지우면 다시 열 때 앞 글자와 표를 따로 줄바꿈해 괘선까지 이동할 수 있다.
+fn retained_grid_host_line(
+    host: &crate::model::paragraph::Paragraph,
+    control: usize,
+) -> Option<(u32, u32)> {
+    use crate::model::paragraph::LineSeg;
+    let ([Control::Table(table)], [line]) = (host.controls.as_slice(), host.line_segs.as_slice())
+    else {
+        return None;
+    };
+    let height = u32::try_from(line.line_height).ok()?;
+    (control == 0
+        && table.common.treat_as_char
+        && !table.common.affect_line_spacing
+        && !host.stored_text_partition_is_dirty()
+        && !host.cell_format_vpos_dirty
+        && !host.text.is_empty()
+        && line.text_start == 0
+        && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+        && height > 0
+        && height < table.common.height
+        && super::border_paint_structure::table_has_border_paint(host, control))
+    .then_some((table.common.width, height))
+}
+
 impl DocumentCore {
     pub(crate) fn edit_table_structure_at(
         &mut self,
@@ -330,9 +357,17 @@ impl DocumentCore {
         let (&(control, _, _), parents) = path
             .split_last()
             .ok_or_else(|| HwpError::RenderError("표 경로가 비어 있습니다".into()))?;
+        let mut host_to_invalidate = parents;
         let (rows, columns) = if parents.is_empty() {
             self.mutate_table_structure(section, para, control, edit)?
         } else {
+            let saved_line = match edit {
+                StructureEdit::InsertRow(..) | StructureEdit::DeleteRow(..) => {
+                    let host = self.resolve_paragraph_by_path(section, para, parents)?;
+                    retained_grid_host_line(host, control)
+                }
+                _ => None,
+            };
             let table = self.edit_table_topology_at(
                 section,
                 para,
@@ -340,6 +375,11 @@ impl DocumentCore {
                 super::border_paint_structure::TopologyChange::Grid,
                 |table| edit.apply(table, |_, _| {}),
             )?;
+            if saved_line.is_some_and(|(width, height)| {
+                table.common.width == width && table.common.height > height
+            }) {
+                host_to_invalidate = &[];
+            }
             (table.row_count, table.col_count)
         };
         let ctrl = path[0].0;
@@ -365,7 +405,7 @@ impl DocumentCore {
                 ctrl,
             },
         };
-        self.finish_grid_edit(section, para, parents, event)?;
+        self.finish_grid_edit(section, para, host_to_invalidate, event)?;
         Ok(super::super::helpers::json_ok_with(&format!(
             "\"rowCount\":{rows},\"colCount\":{columns}"
         )))
