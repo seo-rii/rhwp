@@ -24,6 +24,12 @@ internal sealed partial class NativeWorkerDispatcher
         pageWindow = [];
     }
 
+    // A layout failure can also break native info queries. Consult the same
+    // serialized save history as CheckDirty without asking for more layout.
+    internal Task<bool> CanLeaveCleanViewportAsync(DocumentTarget expected, CancellationToken cancellation) =>
+        Dispatch(_ => target == expected && !IsDirty && !unsettledSave && pendingSave is null && pendingPdf is null,
+            cancellation);
+
     internal Task<PageInfo?> RefreshViewportAsync(PageInfo previous, CancellationToken cancellation) =>
         Dispatch<PageInfo?>(token =>
         {
@@ -51,8 +57,14 @@ internal sealed partial class NativeWorkerDispatcher
             }
         }, cancellation);
 
+    // Native has already replaced the document when InitialPage runs. Only
+    // page zero is stable if a table retracts the rest of the initial prefix.
+    internal static bool CanBatchPageSizes(uint limit, bool initial, bool complete) =>
+        limit >= 2 && (!initial || complete);
+
     private PageInfo ReadPage(ulong handle, DocumentTarget current, ulong fontGeneration, uint page,
-        uint pageCount, CancellationToken cancellation, bool complete = true, ulong? layoutGeneration = null)
+        uint pageCount, CancellationToken cancellation, bool complete = true, ulong? layoutGeneration = null,
+        bool initial = false)
     {
         if (page >= pageCount)
             throw new ArgumentOutOfRangeException(nameof(page));
@@ -75,7 +87,7 @@ internal sealed partial class NativeWorkerDispatcher
             return info;
         }
 
-        if (handle != worker || pageSizeBatch < 2)
+        if (handle != worker || !CanBatchPageSizes(pageSizeBatch, initial, complete))
         {
             var reply = Submit(handle, new { op = "pageSize", target = current, page }, cancellation, interactive: true);
             return Parse(reply.GetProperty("size"), page);

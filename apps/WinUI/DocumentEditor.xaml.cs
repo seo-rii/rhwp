@@ -36,10 +36,13 @@ public sealed partial class DocumentEditor : UserControl
     private bool capabilitiesStarted;
     private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
-    private bool DocumentActionsAvailable => ViewActionsAvailable && page is not { PageCountComplete: false };
-    private bool ViewActionsAvailable => backgroundAutoSave is null && pdfCancellation is null &&
-        !closing && !editorBusy && !directQueueRunning && !picking &&
-        documentRequest is null && !HasActiveComposition && pageAreaEdit is null;
+    private DocumentViewAccess ViewAccess => new(page,
+        Busy: closing || editorBusy || directQueueRunning || picking || documentRequest is not null ||
+            HasActiveComposition || pageAreaEdit is not null,
+        Saving: backgroundAutoSave is not null, Exporting: pdfCancellation is not null);
+    private bool DocumentActionsAvailable => ViewAccess.CanUseDocument;
+    private bool ViewActionsAvailable => ViewAccess.CanView;
+    private bool CanUsePartialFile => ViewAccess.CanUsePartialFile(saveLocation?.DocumentId, editorInfo?.IsDirty == true);
 
     public DocumentEditor()
     {
@@ -93,8 +96,7 @@ public sealed partial class DocumentEditor : UserControl
         (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
     internal bool CanSwitchAway => !closing && !confirmingClose && !picking && pdfCancellation is null &&
         documentRequest is null && pageAreaEdit is null && (!editorBusy || directQueueRunning);
-    internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
-        dragPointer is null && !PinchOwnsViewport;
+    internal bool CanTransferView => ViewAccess.CanTransferView(CanSwitchAway, dragPointer is not null || PinchOwnsViewport);
 
     internal async Task SettleForTabSwitchAsync()
     {
@@ -225,7 +227,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private void OnFilesDragOver(object sender, DragEventArgs args)
     {
-        if (DocumentActionsAvailable && args.DataView.Contains(StandardDataFormats.StorageItems))
+        if (ViewActionsAvailable && args.DataView.Contains(StandardDataFormats.StorageItems))
         {
             args.AcceptedOperation = DataPackageOperation.Copy;
             args.Handled = true;
@@ -234,7 +236,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private async void OnFilesDropped(object sender, DragEventArgs args)
     {
-        if (!DocumentActionsAvailable || !args.DataView.Contains(StandardDataFormats.StorageItems))
+        if (!ViewActionsAvailable || !args.DataView.Contains(StandardDataFormats.StorageItems))
             return;
 
         args.Handled = true;
@@ -270,10 +272,12 @@ public sealed partial class DocumentEditor : UserControl
 
     private FileDropAction? PrepareFileDrop(IReadOnlyList<string> paths, Point? dropPoint, DocumentTarget? displayed)
     {
-        if (!DocumentActionsAvailable)
+        if (!ViewActionsAvailable)
             return null;
         if (FileActivation.FirstDocumentPath(paths) is { } document)
             return new FileDropAction(document, null, default);
+        if (!DocumentActionsAvailable)
+            return null;
 
         bool pictureEnabled = pictureLimits is { InputBytes: > 0 };
         string? picture = pictureEnabled ? FileActivation.FirstPicturePath(paths) : null;
@@ -292,7 +296,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal void OnShellFileDrop(IReadOnlyList<string> paths, Point? clientPoint)
     {
-        if (!DocumentActionsAvailable || Root.XamlRoot is not { } root)
+        if (!ViewActionsAvailable || Root.XamlRoot is not { } root)
             return;
 
         Point? point = null;
@@ -540,9 +544,9 @@ public sealed partial class DocumentEditor : UserControl
             return;
 
         bool available = DocumentActionsAvailable;
-        NewButton.IsEnabled = available;
+        NewButton.IsEnabled = ViewActionsAvailable;
         OpenButton.IsEnabled = ViewActionsAvailable;
-        RecentDocumentsMenu.IsEnabled = available && recentDocumentPaths.Length > 0;
+        RecentDocumentsMenu.IsEnabled = ViewActionsAvailable && recentDocumentPaths.Length > 0;
         SaveButton.IsEnabled = available && SaveTarget is not null;
         DocumentHistoryMenu.IsEnabled = available && page is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;

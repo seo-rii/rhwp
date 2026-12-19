@@ -377,7 +377,7 @@ internal sealed partial class NativeWorkerDispatcher
         if (!info.PageCountComplete && info.LayoutGeneration is null)
             throw new InvalidDataException("조판 중인 문서의 세대 번호가 없습니다.");
         return ReadPage(handle, info.Target, info.FontGeneration, 0, info.PageCount, cancellation,
-            info.PageCountComplete, info.LayoutGeneration);
+            info.PageCountComplete, info.LayoutGeneration, initial: true);
     }
 
     private void CheckDirty(bool discardChanges)

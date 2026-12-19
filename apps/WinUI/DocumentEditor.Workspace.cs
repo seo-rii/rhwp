@@ -14,7 +14,7 @@ public sealed partial class DocumentEditor
     private bool restoringWorkspaceTab;
     private Task? workspaceRestore;
     internal bool CanCheckpointWorkspace => !restoringWorkspaceTab && !confirmingClose &&
-        (pendingWorkspaceTab is not null || DocumentActionsAvailable) &&
+        (pendingWorkspaceTab is not null || DocumentActionsAvailable || CanUsePartialFile) &&
         Environment.TickCount64 - lastWorkspaceInput > 1000;
     private long lastWorkspaceInput;
 
@@ -34,7 +34,7 @@ public sealed partial class DocumentEditor
     {
         if (pendingWorkspaceTab is { } pending) return forClose && discardedOnClose ? null : pending;
         if (!HasDocument || page is not { } current) return null;
-        if (!DocumentActionsAvailable || restoringWorkspaceTab) return lastWorkspaceTab;
+        if (restoringWorkspaceTab || (!DocumentActionsAvailable && !CanUsePartialFile)) return lastWorkspaceTab;
 
         bool discard = forClose && discardedOnClose;
         DocumentFileLocation? location = saveLocation?.Location;

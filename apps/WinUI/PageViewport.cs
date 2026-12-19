@@ -10,6 +10,18 @@ internal sealed record PageInfo(DocumentTarget Target, ulong FontGeneration, uin
     public uint? Section { get; init; }
     public uint? SectionCount { get; init; }
 }
+
+// A provisional page belongs to a read-only file. Leaving the view does not
+// require the remaining pages, but editing, saving and exporting do.
+internal readonly record struct DocumentViewAccess(PageInfo? Page, bool Busy, bool Saving, bool Exporting)
+{
+    internal bool CanView => !Busy && !Saving && !Exporting;
+    internal bool CanUseDocument => CanView && Page is not { PageCountComplete: false };
+    internal bool CanTransferView(bool canSwitchAway, bool manipulating) => CanView && canSwitchAway && !manipulating;
+    internal bool CanUsePartialFile(ulong? fileDocumentId, bool dirty) =>
+        CanView && !dirty && Page is { PageCountComplete: false } current && current.Target.DocumentId == fileDocumentId;
+}
+
 internal sealed record RenderRegion(double X, double Y, double Width, double Height);
 
 internal readonly record struct RasterWindow(double Left, double Top, double Right, double Bottom)

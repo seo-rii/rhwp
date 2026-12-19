@@ -9,9 +9,25 @@ internal static class ViewportOpenSmoke
         var worker = new NativeWorkerDispatcher();
         try
         {
+            Require(!NativeWorkerDispatcher.CanBatchPageSizes(256, initial: true, complete: false) &&
+                NativeWorkerDispatcher.CanBatchPageSizes(256, initial: false, complete: false) &&
+                NativeWorkerDispatcher.CanBatchPageSizes(256, initial: true, complete: true) &&
+                !NativeWorkerDispatcher.CanBatchPageSizes(1, initial: false, complete: true),
+                "a shrinking provisional prefix cannot reject the first page");
             var initial = (await worker.OpenWithLocationAsync(path, token, preferViewport: true)).Page;
             Require(initial.Page == 0 && initial.PageCount > 0 && !initial.PageCountComplete &&
                 initial.LayoutGeneration is not null && initial.PageLabel == "1 / ?쪽", "provisional open");
+            var access = new DocumentViewAccess(initial, Busy: false, Saving: false, Exporting: false);
+            ulong file = initial.Target.DocumentId;
+            Require(access.CanView && access.CanTransferView(true, false) && !access.CanUseDocument &&
+                access.CanUsePartialFile(file, dirty: false), "provisional tab can leave but cannot edit/save/export");
+            Require(!access.CanTransferView(false, false) && !access.CanTransferView(true, true) &&
+                !access.CanUsePartialFile(null, false) && !access.CanUsePartialFile(file + 1, false) &&
+                !access.CanUsePartialFile(file, dirty: true), "busy, untitled, replaced and dirty tabs protected");
+            foreach (var blocked in new[] { access with { Busy = true }, access with { Saving = true },
+                access with { Exporting = true } })
+                Require(!blocked.CanView && !blocked.CanTransferView(true, false) && !blocked.CanUseDocument &&
+                    !blocked.CanUsePartialFile(file, false), "active operations block departure");
             var layout = new ContinuousPageLayout();
             layout.UpdateDocument(initial, 1200);
             var view = PageViewport.Visible(initial, 0, 0, 256, 256, 1, 1)!;
@@ -32,6 +48,7 @@ internal static class ViewportOpenSmoke
                 throw new InvalidOperationException("cancelled layout request was accepted");
             }
             catch (OperationCanceledException) { }
+            Require(await worker.CanLeaveCleanViewportAsync(initial.Target, token), "cancelled progress query");
 
             var current = initial;
             while (!current.PageCountComplete)
@@ -42,6 +59,8 @@ internal static class ViewportOpenSmoke
             }
             Require(current.LayoutGeneration > initial.LayoutGeneration &&
                 current.PageLabel == $"1 / {current.PageCount}쪽", "final page generation");
+            var complete = access with { Page = current };
+            Require(complete.CanUseDocument && !complete.CanUsePartialFile(file, false), "normal save prompt restored");
             layout.UpdateDocument(current, 1200);
             Require(!layout.Matches(initial) && layout.Measured(initial, 0) is null &&
                 layout.Measured(current, 0) == current, "old geometry invalidated");
@@ -70,12 +89,27 @@ internal static class ViewportOpenSmoke
             var final = await worker.GetPageAsync(full, full.PageCount - 1, token);
             Require(final.Width == last.Width && final.Height == last.Height && final.Section == last.Section,
                 "final page dimensions");
+            var reopened = (await worker.OpenWithLocationAsync(path, token, preferViewport: true)).Page;
             try
             {
                 await worker.RefreshViewportAsync(initial, token);
                 throw new InvalidDataException("replaced document resumed layout");
             }
             catch (InvalidOperationException) { }
+            Require(!await worker.CanLeaveCleanViewportAsync(initial.Target, token) &&
+                await worker.CanLeaveCleanViewportAsync(reopened.Target, token), "close after a stale progress query");
+            await worker.CloseDocumentAsync(token);
+            Require(!await worker.CanLeaveCleanViewportAsync(reopened.Target, token), "closed target is stale");
+
+            var blank = await worker.NewAsync(token);
+            var prepared = await worker.PrepareSaveAsync(blank.Target, DocumentFormat.Hwpx, token);
+            Require(!await worker.CanLeaveCleanViewportAsync(blank.Target, token), "unsettled save");
+            await worker.CancelSaveAsync(prepared);
+            Require(await worker.CanLeaveCleanViewportAsync(blank.Target, token), "save settled on worker");
+            var origin = new TextPosition(0, 0, 0, []);
+            await worker.BeginEditAsync(blank.Target, new(origin, origin), token);
+            var edit = await worker.ReplaceAsync(blank.Target, "한글", token);
+            Require(!await worker.CanLeaveCleanViewportAsync(edit.Target, token), "worker rejects unreported edits");
             Console.WriteLine($"Viewport OK: {initial.PageCount} -> {current.PageCount}, generations {initial.LayoutGeneration} -> {current.LayoutGeneration}.");
         }
         finally

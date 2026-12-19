@@ -46,7 +46,7 @@ public sealed partial class DocumentEditor
     private void PopulateRecentDocuments(string[] paths)
     {
         recentDocumentPaths = paths;
-        RecentDocumentsMenu.IsEnabled = paths.Length > 0 && DocumentActionsAvailable;
+        RecentDocumentsMenu.IsEnabled = paths.Length > 0 && ViewActionsAvailable;
         RecentDocumentsMenu.Items.Clear();
         if (paths.Length == 0)
         {
@@ -92,7 +92,7 @@ public sealed partial class DocumentEditor
         if (sender is not MenuFlyoutItem { Tag: string path })
             return;
         await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable || owner is not { } window)
+        if (!ViewActionsAvailable || owner is not { } window)
             return;
 
         // Check the live file before opening a tab or prompting to replace an unsaved document.
@@ -136,7 +136,7 @@ public sealed partial class DocumentEditor
     private async void OnClearRecentDocumentsClicked(object sender, RoutedEventArgs args)
     {
         await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable || Root.XamlRoot is null)
+        if (!ViewActionsAvailable || Root.XamlRoot is null)
             return;
 
         picking = true;
