@@ -3,8 +3,8 @@
 //! The owner dequeues commands in FIFO order. A background export takes its
 //! snapshot at that point and completes independently. Other commands, including
 //! edits and save acknowledgements, still complete in FIFO order.
-//! Only renders are coalesced: a newer accepted render supersedes older renders,
-//! and receipt suppresses frames from a document, revision, font or layout
+//! A newer render supersedes older renders and cached previews. A preview
+//! never supersedes a render. Receipt suppresses frames from a document, revision, font or layout
 //! generation that has since changed. Every accepted request retains one completion credit until
 //! receipt, so an unread completion cannot make the worker block or lose edits.
 //!
@@ -120,7 +120,9 @@ pub struct NativeRuntimeConfig {
     /// Includes queued, executing and completed-but-unread requests (1..=16).
     pub max_outstanding: usize,
     /// Aggregate buffer reservations (1..=128 MiB). Renders reserve their exact
-    /// enclosing RGBA output size. Synchronous saves and recovery exports each
+    /// enclosing RGBA output size. Cached previews reserve the actual source
+    /// grid on the owner immediately before allocating the output, zero on miss.
+    /// Synchronous saves and recovery exports each
     /// reserve 128 MiB, copy/cut 1 MiB, accessibility 8 MiB and PageSizes 24 bytes
     /// per page before acceptance.
     /// PDF and background saves reserve the caller's capped output budget. Render snapshot
@@ -495,6 +497,16 @@ pub enum NativeRuntimeCommand {
         #[serde(default)]
         sampling_border: u8,
     },
+    /// Query a fully covered lower grid without scheduling new raster work.
+    /// A preview never supersedes the target-scale render.
+    CachedTiledPreview {
+        target: NativeRuntimeTarget,
+        font_generation: u64,
+        layout_generation: u64,
+        page: u32,
+        region: NativeRuntimeRegion,
+        scale: f64,
+    },
     /// Release rebuildable document, raster and renderer caches on the owner thread.
     ClearCaches {
         target: NativeRuntimeTarget,
@@ -605,7 +617,10 @@ impl NativeRuntimeCommand {
     fn is_render(&self) -> bool {
         matches!(
             self,
-            Self::RenderRegion { .. } | Self::RenderPatch { .. } | Self::RenderTiledRegion { .. }
+            Self::RenderRegion { .. }
+                | Self::RenderPatch { .. }
+                | Self::RenderTiledRegion { .. }
+                | Self::CachedTiledPreview { .. }
         )
     }
 
@@ -726,7 +741,8 @@ impl NativeRuntimeCommand {
         }
         if let Self::RenderRegion { region, scale, .. }
         | Self::RenderPatch { region, scale, .. }
-        | Self::RenderTiledRegion { region, scale, .. } = self
+        | Self::RenderTiledRegion { region, scale, .. }
+        | Self::CachedTiledPreview { region, scale, .. } = self
         {
             NativeDocumentSession::check_scale(*scale)
                 .map_err(|_| NativeRuntimeError::InvalidArgument)?;
@@ -736,10 +752,15 @@ impl NativeRuntimeCommand {
             } else {
                 (options.max_dimension, MAX_FRAME_PIXELS)
             };
-            return RasterRegion::from(*region)
+            let window = RasterRegion::from(*region)
                 .pixel_window(*scale, dimension, pixels)
-                .map(|window| window.output_bytes)
-                .map_err(|_| NativeRuntimeError::InvalidArgument);
+                .map_err(|_| NativeRuntimeError::InvalidArgument)?;
+            // Only the owner knows whether a preview is cached and at which scale.
+            return Ok(if matches!(self, Self::CachedTiledPreview { .. }) {
+                0
+            } else {
+                window.output_bytes
+            });
         }
         let selection_bytes = |selection: &NativeTextSelection| {
             selection
@@ -1393,6 +1414,13 @@ pub enum NativeRuntimeOutput {
         layout_generation: u64,
         frame: NativeFrame,
     },
+    CachedTiledPreview {
+        document_id: NativeRequestId,
+        layout_generation: u64,
+        page: u32,
+        requested_scale: f64,
+        preview: Option<(f64, NativeFrame)>,
+    },
     /// Bytes and loss report from a single read-only export. There is no token to settle.
     RecoverySnapshot {
         target: NativeRuntimeTarget,
@@ -1459,6 +1487,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::ExportedPdf { .. } => "ExportedPdf",
             Self::ExportedDocumentMarkup { .. } => "ExportedDocumentMarkup",
             Self::Frame { .. } => "Frame",
+            Self::CachedTiledPreview { .. } => "CachedTiledPreview",
             Self::RecoverySnapshot { .. } => "RecoverySnapshot",
             Self::PreparedSave { .. } => "PreparedSave",
             Self::SaveStatus { .. } => "SaveStatus",
@@ -1889,6 +1918,8 @@ impl NativeRuntime {
         };
         let phase = Arc::new(RequestPhase::default());
         let render = command.is_render();
+        let supersedes_render =
+            render && !matches!(command, NativeRuntimeCommand::CachedTiledPreview { .. });
         let cancel_after_claim = render
             || background
             || matches!(
@@ -1935,7 +1966,7 @@ impl NativeRuntime {
                         pdf_progress,
                     },
                 );
-                if render {
+                if supersedes_render {
                     self.shared.latest_render.store(id.0, Ordering::Release);
                 }
                 Ok(id)
@@ -2036,11 +2067,19 @@ impl NativeRuntime {
                         ));
                     }
                 }
-                if let Ok(NativeRuntimeOutput::Frame {
-                    document_id,
-                    layout_generation,
-                    frame,
-                }) = &completion.result
+                if let Ok(
+                    NativeRuntimeOutput::Frame {
+                        document_id,
+                        layout_generation,
+                        frame,
+                    }
+                    | NativeRuntimeOutput::CachedTiledPreview {
+                        document_id,
+                        layout_generation,
+                        preview: Some((_, frame)),
+                        ..
+                    },
+                ) = &completion.result
                 {
                     let reason = if self.shared.superseded(completion.request_id) {
                         Some(NativeRuntimeSkipReason::SupersededRender)

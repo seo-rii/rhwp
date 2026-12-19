@@ -984,6 +984,49 @@ fn execute(
                 Err(NativeHostError::FeatureDisabled)
             }
         }
+        C::CachedTiledPreview {
+            target,
+            font_generation,
+            layout_generation,
+            page,
+            region,
+            scale,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let session = doc.session();
+            if session.font_generation() != font_generation
+                || session.layout_generation() != layout_generation
+            {
+                return Err(invalid("stale preview generation"));
+            }
+            #[cfg(feature = "native-skia")]
+            {
+                let preview = session.cached_tiled_preview_cancellable(
+                    page,
+                    region.into(),
+                    scale,
+                    |bytes| reservation.grow_to(bytes),
+                    || {
+                        !phase.is_cancelled()
+                            && shared.lifecycle.load(Ordering::Acquire) == RUNNING
+                            && !shared.superseded(id)
+                    },
+                )?;
+                Ok(O::CachedTiledPreview {
+                    document_id: doc.id,
+                    layout_generation,
+                    page,
+                    requested_scale: scale,
+                    preview,
+                })
+            }
+            #[cfg(not(feature = "native-skia"))]
+            {
+                let _ = (page, region, scale);
+                Err(NativeHostError::FeatureDisabled)
+            }
+        }
         C::RenderRegion {
             target,
             font_generation,
@@ -1501,7 +1544,13 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 .len()
                 .saturating_add(payload.plain_text.capacity())
                 .saturating_add(payload.html.as_ref().map_or(0, String::capacity)),
-            Ok(NativeRuntimeOutput::Frame { frame, .. }) => frame.pixels.bytes.capacity(),
+            Ok(
+                NativeRuntimeOutput::Frame { frame, .. }
+                | NativeRuntimeOutput::CachedTiledPreview {
+                    preview: Some((_, frame)),
+                    ..
+                },
+            ) => frame.pixels.bytes.capacity(),
             Ok(NativeRuntimeOutput::PageSizes { sizes, .. }) => {
                 std::mem::size_of_val(sizes.as_ref())
             }

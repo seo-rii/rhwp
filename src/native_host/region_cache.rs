@@ -559,8 +559,27 @@ impl NativeDocumentSession {
         region: RasterRegion,
         requested_scale: f64,
     ) -> Result<Option<(f64, NativeFrame)>, NativeHostError> {
+        self.cached_tiled_preview_cancellable(page, region, requested_scale, |_| true, || true)
+    }
+
+    pub(super) fn cached_tiled_preview_cancellable(
+        &self,
+        page: u32,
+        region: RasterRegion,
+        requested_scale: f64,
+        reserve: impl FnOnce(usize) -> bool,
+        mut should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<(f64, NativeFrame)>, NativeHostError> {
         let size = self.page_size(page)?;
         Self::check_scale(requested_scale)?;
+        region.pixel_window(
+            requested_scale,
+            RasterRenderOptions::default().max_dimension,
+            MAX_FRAME_PIXELS,
+        )?;
+        if !should_continue() {
+            return Ok(None);
+        }
         let requested = RegionKey::new(self, page, requested_scale);
         let mut cache = self.region_cache.borrow_mut();
         let scales = cache
@@ -592,6 +611,13 @@ impl NativeDocumentSession {
             if !plan.covered_by(|origin| cache.tile_index(key, origin).is_some()) {
                 continue;
             }
+            // A lower fractional scale may straddle an extra pixel boundary.
+            // Charge the actual grid before allocating or touching the LRU.
+            if !reserve(plan.output_bytes()) {
+                return Err(NativeHostError::LimitExceeded(
+                    "cached preview exceeds the worker byte budget".into(),
+                ));
+            }
             let output = plan.read_tiles(
                 options,
                 |bounds| {
@@ -599,7 +625,7 @@ impl NativeDocumentSession {
                         crate::HwpError::RenderError("missing cached preview tile".into())
                     })
                 },
-                || true,
+                should_continue,
             )?;
             return Ok(output.map(|pixels| (scale, self.region_frame(pixels))));
         }

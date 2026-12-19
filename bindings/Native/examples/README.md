@@ -21,6 +21,21 @@ macOS는 `.dylib`, Windows는 `rhwp_native_ffi.dll`을 사용한다.
 예제의 `/path/to/`와 target 경로는 실제 작업공간과 운영체제에 맞게 바꾼다.
 호출 시에는 라이브러리와 입력·출력 경로를 절대 경로로 지정하면 현재 디렉터리에 영향을 받지 않는다.
 
+## 확대할 때 캐시된 타일로 임시 화면 표시
+
+ABI 1의 `cachedTiledPreview` 기능이 있는 라이브러리에서는 같은 이름의 명령으로
+이미 그린 낮은 배율의 타일을 읽을 수 있다. `renderTiledRegion`과 같은 페이지 좌표와
+목표 `scale`을 사용한다. 직접 호출은 `page, x, y, width, height, scale`을 넘긴다.
+worker 호출은 `target, fontGeneration, layoutGeneration, page, region, scale`을 넘긴다.
+
+응답의 `kind`는 `cachedTiledPreview`이고 `requestedScale`은 목표 배율이다.
+요청 영역을 모두 덮는 낮은 배율이 없으면 `hit=false`로 끝나며 버퍼가 없다.
+`hit=true`이면 가능한 가장 높은 단일 배율이 `scale`에 담긴다.
+`originX, originY, width, height, stride`와 RGBA 픽셀은 이 실제 배율의 원본 격자에 있다.
+원점과 크기를 실제 배율로 나눠 문서 좌표로 표시하고 사용하지 않는 응답도 버퍼를 해제한다.
+배율을 높일 때에만 선별적으로 요청하고 문서·쪽·세대·표시 영역을 대조한다.
+더 선명한 화면이 이미 있으면 유지한다. 미리보기와 별개로 목표 배율의 본 렌더를 요청한다.
+
 ## 새 문서 편집·저장
 
 ```sh
