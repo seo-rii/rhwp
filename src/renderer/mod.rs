@@ -444,6 +444,9 @@ pub struct TextStyle {
     /// HWP3 원본의 HFT 굵기 전진 계약을 적용한다.
     #[serde(skip_serializing)]
     pub source_hwp3_hft_bold: bool,
+    /// 한양신명조의 숫자와 기호가 원본 전진을 유지하며 윤곽만 굵어지는 경우다.
+    #[serde(skip)]
+    pub hanyang_fallback_ink: bool,
     /// 휴먼명조의 전진에 적용할 세션의 한컴 2024 조판 여부다.
     #[serde(skip)]
     pub hangul2024_layout: bool,
@@ -680,7 +683,7 @@ pub struct TextStyle {
     #[serde(skip_serializing)]
     pub ascii_punct_latin: Option<Box<LatinSlotMetrics>>,
 }
-crate::storage::clone_fields!(TextStyle, {hft_symbol_program, literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, source_latin_slot_differs, fallback_heavy_face, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, replay_hangul_bold, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
+crate::storage::clone_fields!(TextStyle, {hft_symbol_program, literal_soft_hyphen, text_paint, continuous_shadow, inherited_half_space_em, script_metrics, shadow_offset_percent, space_compression, literal_figure_space, literal_figure_space_em, unpaired_low_surrogate, native_pua_metrics, native_otf_metrics, bidi_layout, emphasis_skip_first_cluster, top_underline_font_size, top_underline_phase, underline_line_descent, supplemental_metrics, isolated_jamo_font, font_family, font_size, fixed_glyph_advances, source_font_is_hft, source_font_is_ttf, source_latin_slot_differs, fallback_heavy_face, selected_primary_font_program, source_verified_hft_bold_tracking, source_hwp3_hft_bold, hanyang_fallback_ink, hangul2024_layout, modern_hft_triangle_advance, legacy_hft_symbol_point, preserve_hwp2007_hft_round_marker, h2gtrm_faux_bold_tracking, replay_hangul_bold, resolved_font_size, print_ink_font_size, font_position, hft_print_frame, print_text_device_frame, source_dc_frame, preserve_glyph_ink, natural_program_metrics, latin_decimal_halfwidth, color, bold, italic, underline, strikethrough, kerning, letter_spacing, ratio, default_tab_width, tab_stops, auto_tab_right, auto_left_tab_position, available_width, line_x_offset, text_start_offset, right_tab_block_width_override, tab_leaders, inline_tabs, extra_word_spacing, unjustified_leading_spaces, extra_char_spacing, cell_advance_scale, extra_dash_advance, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, underline_color, strike_color, shade_color, font_metric_trusted, glyph_fallback_advance_explicit, latin_slot_gulim_supply, metric_font_family, original_glyph_metric_family, font_space_em, layout_half_space, layout_half_space_em, regenerated_font_metrics, hft_hangul_face, hft_font_face, hft_fullwidth_dot, ascii_punct_latin});
 
 /// [#7418] 영문 슬롯의 기본 메트릭 — [`TextStyle::ascii_punct_latin`] 참조.
 #[derive(Debug, Clone, PartialEq)]
@@ -906,6 +909,7 @@ impl Default for TextStyle {
             selected_primary_font_program: None,
             source_verified_hft_bold_tracking: false,
             source_hwp3_hft_bold: false,
+            hanyang_fallback_ink: false,
             hangul2024_layout: false,
             modern_hft_triangle_advance: false,
             legacy_hft_symbol_point: false,
