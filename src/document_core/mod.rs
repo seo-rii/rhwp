@@ -312,6 +312,8 @@ pub struct DocumentCore {
     pub(crate) pagination: Vec<PaginationResult>,
     /// Document-wide line tolerance used by the last pagination pass.
     pub(crate) paginated_hwp3_tolerance: bool,
+    /// HWP5 loads and edits use different normalization and table measurement.
+    pub(crate) paginated_session_edited: bool,
     /// Whole-paragraph/page fit checkpoints; invalidated with derived layout.
     pub(crate) reflow_cache: Vec<crate::renderer::typeset::reflow::Cache>,
     pub(crate) viewport_layout: Option<ViewportLayout>,
@@ -834,6 +836,7 @@ impl DocumentCore {
             document: Document::default(),
             pagination: Vec::new(),
             paginated_hwp3_tolerance: false,
+            paginated_session_edited: false,
             reflow_cache: Vec::new(),
             styles: ResolvedStyleSet::default(),
             native_pua_fonts: Default::default(),

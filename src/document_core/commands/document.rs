@@ -597,6 +597,7 @@ impl DocumentCore {
             document,
             pagination: Vec::new(),
             paginated_hwp3_tolerance: false,
+            paginated_session_edited: false,
             reflow_cache: Vec::new(),
             styles,
             canvas_metrics: None,

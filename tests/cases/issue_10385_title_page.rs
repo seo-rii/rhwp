@@ -1,7 +1,7 @@
-//! 관계형. 표지 앞의 빈 쪽에 영향을 주는 편집 후 전체 조판과 재사용 경로를 대조한다.
-//! 주석을 2026-12-20T05:44:03+09:00에 갱신했다.
-//! 합성 IR에서 두 경로의 쪽수와 SVG 일치만 검사한다. 실제 한컴 문서의 절대 좌표를
-//! 단언하지 않아 Native·WASM 인쇄 일치율은 해당하지 않는다.
+//! 관계형. 문서 전체 조건을 바꾸는 편집 후 증분 조판과 전체 조판의 쪽수 및 SVG를 대조한다.
+//! 주석을 2026-12-20T06:14:50+09:00에 갱신했다. 최초 추가는 39d3f79c1b7 (2026-12-20T04:52:27+09:00)이다.
+//! 합성 표지와 exambank_math_equations_min.hwp에 새 구역을 붙여 다시 쓴 합성 HWP를 사용한다.
+//! 이 구성에 대응하는 독립 인쇄본이 없어 Native·WASM 일치율과 절대 좌표는 단언하지 않는다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::{
@@ -150,4 +150,44 @@ fn title_parity_passes_through_a_deleted_section() {
         .clear_page_break_at_paragraph_start_native(0, 1)
         .unwrap());
     check_full_layout(&core);
+}
+
+fn edited_profile_reflows_earlier_equations(viewport: bool) {
+    let source = include_bytes!("../../samples/hml/exambank_math_equations_min.hwp");
+    let mut core = DocumentCore::from_bytes(source).unwrap();
+    let mut doc = core.document().clone();
+    assert_eq!(doc.sections.len(), 1);
+    let mut tail = Section::default();
+    let mut p = Paragraph::new_empty();
+    p.insert_text_at(0, "끝");
+    tail.paragraphs.push(p);
+    doc.sections.push(tail);
+    core.set_document(doc);
+
+    // Seal both section streams as a single, unedited HWP5 document.
+    let bytes = core.export_hwp_native().unwrap();
+    let mut core = if viewport {
+        DocumentCore::from_bytes_for_viewport(&bytes, None).unwrap()
+    } else {
+        DocumentCore::from_bytes(&bytes).unwrap()
+    };
+    core.finish_viewport_layout();
+    assert!(!core.document().layout_profile().session_edited());
+    check_full_layout(&core);
+    for offset in 0..2 {
+        core.insert_text_native(1, 0, offset, "가").unwrap();
+        assert!(core.document().layout_profile().session_edited());
+        core.finish_viewport_layout();
+        check_full_layout(&core);
+    }
+}
+
+#[test]
+fn first_edit_in_last_section_refreshes_equation_layout() {
+    edited_profile_reflows_earlier_equations(false);
+}
+
+#[test]
+fn first_edit_in_last_section_drops_obsolete_viewport_prefix() {
+    edited_profile_reflows_earlier_equations(true);
 }

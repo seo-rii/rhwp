@@ -5949,6 +5949,13 @@ impl DocumentCore {
     pub(crate) fn paginate(&mut self) {
         if let Some(viewport) = &self.viewport_layout {
             let demand = viewport.demand;
+            // The ready prefix is chosen before the first viewport pass.
+            if self.refresh_pagination_conditions() {
+                if let Some(layout) = &mut self.viewport_layout {
+                    layout.checkpoints.clear();
+                    layout.text_edit = None;
+                }
+            }
             self.invalidate_viewport_after_edit();
             // Existing edit commands can query their caret immediately after this call.
             // Rebuild only enough of the dirty flow to make that viewport available.
@@ -6049,6 +6056,36 @@ impl DocumentCore {
         self.settle_body_page_fields(force_breaks);
     }
 
+    /// A change to either policy can affect pages on both sides of an edit,
+    /// even when the edited section itself still emits the same page numbers.
+    fn refresh_pagination_conditions(&mut self) -> bool {
+        let profile = self.document.layout_profile();
+        let tolerance = profile.hwp3_layout() || uses_hwp3_origin_page_tolerance(&self.document);
+        let edited = profile.session_edited();
+        let measurement_changed = self.paginated_session_edited != edited;
+        let tolerance_changed = self.paginated_hwp3_tolerance != tolerance;
+        self.paginated_session_edited = edited;
+        self.paginated_hwp3_tolerance = tolerance;
+        if self.pagination.is_empty() {
+            return false;
+        }
+        if measurement_changed {
+            // Raw HWP5 streams enable stored equation and table geometry.
+            // The first edit (or restoring the last stream) switches the whole
+            // document, including untouched sections and their projections.
+            self.mark_all_sections_dirty();
+            self.measured_sections.clear();
+            self.measured_tables.clear();
+            self.dirty_paragraphs.clear();
+        } else if tolerance_changed {
+            // Splitting or merging a paragraph can cross a document-wide
+            // threshold for stored-line resets and title fillers.
+            self.dirty_sections.fill(true);
+            self.reflow_cache.clear();
+        }
+        measurement_changed || tolerance_changed
+    }
+
     pub(crate) fn paginate_viewport_pass_with_storage<S: crate::storage::Storage>(
         &mut self,
         force_breaks: &[std::collections::HashSet<usize>],
@@ -6060,19 +6097,14 @@ impl DocumentCore {
         storage: &S,
         keep_opening: &dyn Fn() -> bool,
     ) -> Result<bool, S::Error> {
-        // Splitting or merging a paragraph can change this document-wide
-        // policy even if the edited section emits exactly the same pages.
-        // It affects stored-line resets as well as title pages on either side.
-        let hwp3_origin_page_tolerance = self.document.layout_profile().hwp3_layout()
-            || uses_hwp3_origin_page_tolerance(&self.document);
-        let clean_prefix = if self.paginated_hwp3_tolerance != hwp3_origin_page_tolerance {
-            self.paginated_hwp3_tolerance = hwp3_origin_page_tolerance;
-            self.dirty_sections.fill(true);
-            self.reflow_cache.clear();
+        // 이번에 바뀐 문단의 글자처럼 취급 표는 측정 뒤 저장 줄을 맞춘다(아래 끝).
+        let tac_host_rows = self.tac_host_row_candidates();
+        let clean_prefix = if self.refresh_pagination_conditions() {
             0
         } else {
             clean_prefix
         };
+        let hwp3_origin_page_tolerance = self.paginated_hwp3_tolerance;
         // [#4968 R4C-3] 이번 pass의 모든 fresh-layout 경로가 동일한 exact-source
         // generation을 읽는다. 등록 source가 없으면 None으로 K0 fast path를 고정한다.
         self.ensure_exact_font_measurement_contexts();
@@ -6147,8 +6179,6 @@ impl DocumentCore {
         let issue2424_invalidate_elapsed = issue2424_invalidate_started
             .map(|started| started.elapsed())
             .unwrap_or_default();
-        // 이번에 바뀐 문단의 글자처럼 취급 표는 측정 뒤 저장 줄을 맞춘다(아래 끝).
-        let tac_host_rows = self.tac_host_row_candidates();
         // [#2308] #2004 revision cache와 #2195 sparse overlay를 source IR에서 갱신한다.
         let issue2424_normalize_started = issue2424_profile_enabled.then(std::time::Instant::now);
         if let Some((state, _)) = viewport
