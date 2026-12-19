@@ -493,6 +493,9 @@ hwpx	k-water-rfp.hwpx	sections[].paragraphs[].controls[].paragraphs[].controls[]
 hwpx	k-water-rfp.hwpx	sections[].paragraphs[].controls[].paragraphs[].raw_header_extra[]	7
 hwpx	k-water-rfp.hwpx	sections[].paragraphs[].controls[].text_box.paragraphs[].raw_header_extra[]	3
 hwpx	k-water-rfp.hwpx	sections[].paragraphs[].raw_header_extra[]	682
+hwpx	korean-public-institutions/kmcc-meeting-results-2026.hwpx	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra[]	27
+hwpx	korean-public-institutions/kmcc-meeting-results-2026.hwpx	sections[].paragraphs[].controls[].paragraphs[].raw_header_extra[]	1
+hwpx	korean-public-institutions/kmcc-meeting-results-2026.hwpx	sections[].paragraphs[].raw_header_extra[]	52
 hwpx	landscape-001.hwpx	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra[]	65
 hwpx	landscape-001.hwpx	sections[].paragraphs[].raw_header_extra[]	4
 hwpx	local-font-nanumsquare-bold.hwpx	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra[]	28
