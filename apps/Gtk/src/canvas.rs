@@ -166,8 +166,9 @@ impl PageCanvas {
     pub fn discard_provisional_layout(&self, page: Page) {
         // The final page count can change fields on already painted sheets.
         self.imp().sheets.borrow_mut().clear();
-        self.imp().failed_sizes.borrow_mut().clear();
-        self.imp().layout.replace(None);
+        // Keep known heights as estimates. Rebuilding from the current sheet
+        // would also give every earlier page that sheet's paper size.
+        self.invalidate_layout(page);
         let (first, last) = self.imp().visible.get();
         let end = page.count().saturating_sub(1);
         self.imp().visible.set((first.min(end), last.min(end)));

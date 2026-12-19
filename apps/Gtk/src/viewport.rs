@@ -331,6 +331,41 @@ mod tests {
     }
 
     #[test]
+    fn final_layout_remeasures_mixed_sheets_without_estimating_every_page_from_the_active_one() {
+        let tall = PageSize {
+            width: 900.,
+            height: 1400.,
+        };
+        let short = PageSize {
+            width: 640.,
+            height: 420.,
+        };
+        let mut layout = DocumentLayout::new(6, tall);
+        layout.measure(0, tall);
+        layout.measure(1, short);
+        let y = layout.top(1, 1.) + 27.;
+        let index = layout.page_at(y, 1.);
+        let old_top = layout.top(index, 1.);
+        assert_eq!(index, 1);
+
+        layout.invalidate(8);
+        layout.measure(1, short);
+        assert!(layout.measured(0).is_none());
+        assert_eq!(layout.size(0), tall);
+        assert_eq!(layout.page_at(y, 1.), index);
+        assert_eq!(layout.top(index, 1.), old_top);
+
+        // A late size batch may contain a page above the current viewport.
+        layout.measure(0, short);
+        let adjusted = y + (layout.top(index, 1.) - old_top);
+        assert_eq!(layout.page_at(adjusted, 1.), index);
+        assert_eq!(adjusted - layout.top(index, 1.), 27.);
+        layout.invalidate(1);
+        assert_eq!(layout.page_at(adjusted, 1.), 0);
+        assert!(layout.measured(1).is_none());
+    }
+
+    #[test]
     fn centered_page_and_hidpi_scroll_use_page_coordinates() {
         let page = PageSize {
             width: 600.0,

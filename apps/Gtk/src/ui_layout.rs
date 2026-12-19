@@ -2,7 +2,7 @@
 //! advances pagination, while navigation and file replacement stay interactive.
 use super::{Page, Reply, State, Viewer, Work, failure};
 use anyhow::Result;
-use gtk::glib;
+use gtk::{glib, prelude::*};
 use std::{rc::Rc, time::Duration};
 
 const LAYOUT_INTERVAL: Duration = Duration::from_millis(100);
@@ -144,6 +144,26 @@ impl Viewer {
         });
     }
 
+    fn preserve_reading_position(&self, update: impl FnOnce()) {
+        let vertical = self.scroller.vadjustment();
+        let y = vertical.value();
+        let anchor = self
+            .canvas
+            .anchor(0., y)
+            .map(|(index, ..)| (index, self.canvas.page_top(index)));
+        update();
+        // A reply may update sheets above the one reached while it was in
+        // flight. Let GTK clamp a retracted page to the new scroll extent.
+        if let Some((index, top)) = anchor
+            && self.canvas.sheet_size(index).is_some()
+        {
+            let delta = self.canvas.page_top(index) - top;
+            if delta != 0. {
+                self.with_fixed_scroll(|| vertical.set_value(y + delta));
+            }
+        }
+    }
+
     pub(super) fn apply_progress(&self, source: Page, reply: Result<Reply>) {
         let Ok(Reply::Page(next)) = reply else {
             self.show_status(&failure("전체 쪽수를 확인할 수 없습니다.", reply));
@@ -153,13 +173,15 @@ impl Viewer {
         let Some((page, invalidate)) = state.advance_layout(source, next) else {
             return;
         };
-        let requested = state.requested_page;
         drop(state);
-        if invalidate {
-            self.canvas.discard_provisional_layout(page);
-            self.reader.clear();
-        }
-        self.set_canvas_page(Some(page));
+        self.preserve_reading_position(|| {
+            if invalidate {
+                self.canvas.discard_provisional_layout(page);
+                self.reader.clear();
+            }
+            self.set_canvas_page(Some(page));
+        });
+        let requested = self.state.borrow().requested_page;
         self.canvas.set_accessible_label(requested, page, "");
         if page.complete() && self.status.label() == WAIT_FOR_LAYOUT {
             self.show_status("");
@@ -189,7 +211,7 @@ impl Viewer {
         }
         let zoom = state.scale();
         drop(state);
-        self.canvas.set_geometries(&pages, zoom);
+        self.preserve_reading_position(|| self.canvas.set_geometries(&pages, zoom));
         self.viewport_changed(false);
     }
 }
