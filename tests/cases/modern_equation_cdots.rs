@@ -1,0 +1,113 @@
+//! 관계형 검사 — 현대 한컴 수식 CDOTS의 전진과 피연산자 경계.
+
+use rhwp::model::{control::Control, control::Equation, paragraph::Paragraph};
+use rhwp::renderer::equation::layout::{LayoutBox, LayoutKind};
+use rhwp::renderer::render_tree::{RenderNode, RenderNodeType};
+use rhwp::DocumentCore;
+
+fn layout(script: &str, version_info: &str) -> LayoutBox {
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    let mut doc = core.document().clone();
+    let mut equation = Equation {
+        script: script.into(),
+        version_info: version_info.into(),
+        font_name: "HYhwpEQ".into(),
+        font_size: 900,
+        baseline: 66,
+        ..Default::default()
+    };
+    equation.common.width = 15_629;
+    equation.common.height = 2070;
+    equation.common.treat_as_char = true;
+    equation.common.attr = 1;
+    let mut paragraph = Paragraph::new_empty();
+    paragraph.text = "\u{fffc}".into();
+    paragraph.char_count = 2;
+    paragraph.char_offsets = vec![0];
+    paragraph.controls = vec![Control::Equation(Box::new(equation))];
+    doc.sections[0].paragraphs = vec![paragraph];
+    core.set_document(doc);
+
+    fn equation_layout(node: &RenderNode) -> Option<&LayoutBox> {
+        if let RenderNodeType::Equation(equation) = &node.node_type {
+            return Some(&equation.layout_box);
+        }
+        node.children.iter().find_map(equation_layout)
+    }
+
+    let tree = core.build_page_render_tree(0).unwrap();
+    equation_layout(&tree.root).expect(script).clone()
+}
+
+fn glyphs<'a>(value: &'a LayoutBox, x: f64, out: &mut Vec<(&'a LayoutBox, f64)>) {
+    let x = x + value.x;
+    match &value.kind {
+        LayoutKind::Row(items) => items.iter().for_each(|child| glyphs(child, x, out)),
+        LayoutKind::Space(_) | LayoutKind::Empty => {}
+        _ => out.push((value, x)),
+    }
+}
+
+const MODERN: &str = "Equation Version 60";
+
+#[test]
+fn modern_cdots_keeps_its_source_advance_and_operand_spacing() {
+    let value = layout("43 CDOTS 50", MODERN);
+    let mut glyphs_in_row = Vec::new();
+    glyphs(&value, 0.0, &mut glyphs_in_row);
+    let [(before, before_x), (dots, dots_x), (_, after_x)] = glyphs_in_row.as_slice() else {
+        panic!("expected two numbers and CDOTS: {glyphs_in_row:?}");
+    };
+    assert!(
+        matches!(&dots.kind, LayoutKind::FontGlyph { text, font_family, .. }
+        if text == "⋯" && font_family.starts_with("HYhwpEQ,"))
+    );
+    let em = dots.font_size;
+    assert!((dots.width / em - 1.0).abs() < 0.02);
+    for gap in [
+        dots_x - before_x - before.width,
+        after_x - dots_x - dots.width,
+    ] {
+        assert!((gap / em - 0.21).abs() < 0.02, "CDOTS gap {gap}");
+    }
+}
+
+#[test]
+fn neighboring_operators_share_cdots_edges_until_an_explicit_gap() {
+    fn gaps(script: &str) -> [f64; 2] {
+        let value = layout(script, MODERN);
+        let mut ink = Vec::new();
+        glyphs(&value, 0.0, &mut ink);
+        let [_, (before, before_x), (dots, dots_x), (_, after_x), _] = ink.as_slice() else {
+            panic!("expected two numbers, two operators and CDOTS: {ink:?}");
+        };
+        [
+            (dots_x - before_x - before.width) / dots.font_size,
+            (after_x - dots_x - dots.width) / dots.font_size,
+        ]
+    }
+
+    let joined = gaps("43+CDOTS+50");
+    let spaced = gaps("43+`CDOTS`+50");
+    assert!(joined.into_iter().all(|gap| gap.abs() < 0.01), "{joined:?}");
+    assert!(spaced.into_iter().all(|gap| gap > 0.3), "{spaced:?}");
+}
+
+#[test]
+fn other_dot_commands_and_legacy_cdots_keep_their_existing_glyph_paths() {
+    for (script, version, expected) in [
+        ("43 LDOTS 50", MODERN, "…"),
+        ("43 VDOTS 50", MODERN, "⋮"),
+        ("43 CDOTS 50", "", "⋯"),
+    ] {
+        let value = layout(script, version);
+        let mut ink = Vec::new();
+        glyphs(&value, 0.0, &mut ink);
+        assert!(
+            ink.iter().any(|(leaf, _)| matches!(&leaf.kind,
+            LayoutKind::MathSymbol(text) if text == expected)),
+            "{script}: {ink:?}"
+        );
+    }
+}

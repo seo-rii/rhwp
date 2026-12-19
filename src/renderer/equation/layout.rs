@@ -693,6 +693,10 @@ impl EqLayout {
         }
     }
 
+    fn uses_modern_hyhwpeq_commands(&self) -> bool {
+        self.hancom_math_face && !self.legacy_math_face && !self.legacy_hft_metrics
+    }
+
     fn layout_math_symbol(&self, text: &str, fs: f64) -> LayoutBox {
         if (self.hancom_math_face || self.hancom_eqn)
             && !self.legacy_math_face
@@ -719,7 +723,7 @@ impl EqLayout {
                 return value;
             }
         }
-        if self.hancom_math_face && !self.legacy_math_face && !self.legacy_hft_metrics {
+        if self.uses_modern_hyhwpeq_commands() {
             if let Some(result) = source_font_symbol::layout_command(text, fs, self.dpi) {
                 return result;
             }
