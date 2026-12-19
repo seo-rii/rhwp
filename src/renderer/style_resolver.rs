@@ -632,6 +632,8 @@ pub(crate) fn resolve_styles_with_environment(
                             ));
                     if keep_source_metrics
                         && source_font.is_none_or(|face| face.native_program.is_none())
+                        // 대체 글꼴의 이름으로 원본 혼합 서식의 빗금 폭을 덮지 않는다.
+                        && source_metric_face != super::legacy_font_advances::POPPY_SLASH_METRIC_FACE
                     {
                         style.font_families_metric_face[lang] =
                             source_metric_table.map(str::to_owned);

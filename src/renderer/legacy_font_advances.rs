@@ -17,6 +17,8 @@ pub(crate) const HANYANG_HFT_METRIC_FACE: &str = "한양신명조 (HFT)";
 // 실제 표시 family나 파일 이름이 아닌, HWP 꾸밈의 측정 계약 식별자다.
 const MALGUN_BOLD_DECORATION_METRIC_FACE: &str = "MalgunGothic-HancomBoldDecoration";
 pub(crate) const HUMAN_BOLD_DECORATION_METRIC_FACE: &str = "HumanMyeongJo-HancomBoldDecoration";
+// 글꼴을 바꾸지 않고 해당 슬롯의 인쇄 전진 조건만 표시한다.
+pub(crate) const POPPY_SLASH_METRIC_FACE: &str = "HCI Poppy-HancomSlash";
 
 /// 같은 원본 HFT 프로그램의 2020·2024 Print에서 확인된 굵기 전진이다.
 /// 실제 공급 프로그램의 소유 확인은 글리프 측정 단계에서 별도로 수행한다.
@@ -26,6 +28,7 @@ pub(crate) fn has_verified_hft_bold_tracking_source(face: &crate::model::style::
 
 pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedStyleSet) {
     use crate::model::provenance::SourceFormat;
+    let hwpx = document.layout_profile().hwpx_stored_layout();
     let source_format = document.provenance.format;
     if !matches!(
         source_format,
@@ -33,7 +36,7 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
     ) {
         return;
     }
-    let modern_hwpx = document.layout_profile().hwpx_stored_layout()
+    let modern_hwpx = hwpx
         && document
             .provenance
             .hancom_save_major
@@ -44,6 +47,31 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
         .iter()
         .zip(&mut styles.char_styles)
     {
+        // 한컴 2020 Print는 휴먼명조와 함께 저장한 HCI Poppy를 굴림으로
+        // 대체할 때 굵은 슬래시의 윤곽만 두껍게 그린다. 한글 슬롯의 선언은
+        // TTF와 HFT 모두 관측됐다. 표시 치환 전에 원본 슬롯으로 검증한다.
+        if hwpx && shape.bold && !shape.italic && style.metric_face_for_lang(1) == Some("HCI Poppy")
+        {
+            let declared = |lang: usize| {
+                document
+                    .doc_info
+                    .font_faces
+                    .get(lang)?
+                    .get(shape.font_ids[lang] as usize)
+                    .filter(|face| {
+                        !face.is_embedded
+                            && face.native_program.is_none()
+                            && face.subst_font.is_none()
+                    })
+            };
+            if declared(0).is_some_and(|face| {
+                matches!(face.alt_type, 1 | 2)
+                    && matches!(face.name.as_str(), "휴먼명조" | "HumanMyeongJo")
+            }) && declared(1).is_some_and(|face| face.alt_type == 2 && face.name == "HCI Poppy")
+            {
+                style.font_families_metric_face[1] = Some(POPPY_SLASH_METRIC_FACE.to_owned());
+            }
+        }
         for (lang, &font_id) in shape.font_ids.iter().enumerate() {
             let face = document
                 .doc_info
@@ -146,6 +174,7 @@ pub(crate) fn measurement_face(declared: &str) -> &str {
     match declared {
         HUMAN_HFT_METRIC_FACE | HUMAN_BOLD_DECORATION_METRIC_FACE => "HumanMyeongJo",
         MALGUN_BOLD_DECORATION_METRIC_FACE => "Malgun Gothic",
+        POPPY_SLASH_METRIC_FACE => "HCI Poppy",
         _ => declared,
     }
 }

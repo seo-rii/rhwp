@@ -1008,6 +1008,31 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                     cs.strike_color,
                 )
             };
+        // 원본 서식으로 고른 인쇄 전진은 표시용 웹폰트 치환에도 유지한다.
+        // 명시적인 프로그램·개별 글리프 공급과 2024 호환 조판은 원래 표를 쓴다.
+        let metric_face = |slot| {
+            let face = cs.metric_face_for_lang(slot);
+            if face == Some(crate::renderer::legacy_font_advances::POPPY_SLASH_METRIC_FACE)
+                && (styles.hangul2024_layout
+                    || cs.glyph_fallback_advance_explicit_for_lang(1)
+                    || cs
+                        .font_families_preserve_glyph_ink
+                        .get(1)
+                        .copied()
+                        .unwrap_or(false)
+                    || cs.original_glyph_metric_face_for_lang(1) != Some("HCI Poppy")
+                    || [0, 1].into_iter().any(|lang| {
+                        cs.font_families_primary_program
+                            .get(lang)
+                            .is_some_and(Option::is_some)
+                            || styles.has_exact_font_source(char_style_id, lang)
+                    }))
+            {
+                Some("HCI Poppy")
+            } else {
+                face
+            }
+        };
         Ok(TextStyle {
             print_ink_font_size: None,
             script_metrics: styles.script_metrics,
@@ -1119,8 +1144,7 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                     "Gulim" | "굴림"
                 ),
             // [#7391] 폭만 선언 face 의 표로 되돌린다. 표시 글꼴(`font_family`)은 그대로다.
-            metric_font_family: cs
-                .metric_face_for_lang(lang_index)
+            metric_font_family: metric_face(lang_index)
                 .map(|face| storage.string(face))
                 .transpose()?,
             original_glyph_metric_family: try_original_metric_family(
@@ -1232,8 +1256,7 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                             )
                         })
                         .flatten(),
-                        metric_font_family: cs
-                            .metric_face_for_lang(1)
+                        metric_font_family: metric_face(1)
                             .map(|face| storage.string(face))
                             .transpose()?,
                         original_glyph_metric_family: try_original_metric_family(
@@ -2513,9 +2536,12 @@ fn measure_scalar_advance<'a>(
             metric_family,
             style.bold,
             style.regenerated_font_metrics,
-        ) && !(metric_family == "HCI Poppy"
-            && css_primary_face(display_family) == "Gulim"
-            && !style.italic);
+        ) && !(measured_family == "HCI Poppy"
+            && !style.italic
+            && (css_primary_face(display_family) == "Gulim"
+                || (c == '/'
+                    && metric_family
+                        == crate::renderer::legacy_font_advances::POPPY_SLASH_METRIC_FACE)));
         // 표시할 옛한글 한 음절에 원 프로그램의 가시 호환 글리프가 있으면
         // 다음 글자도 그 글리프의 hmtx 뒤에서 시작한다. 자모 주소는 유지한다.
         let cluster_glyph = (cluster_len[i] > 1)
