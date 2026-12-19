@@ -2909,11 +2909,32 @@ fn measure_scalar_advance<'a>(
             && !style.glyph_fallback_advance_explicit
             && font_metrics_data::find_metric(css_primary_face(measured_family), false, false)
                 .is_some_and(|found| found.metric.name == "HYGothic-Medium");
+        // [#8480] 윤명조320이 한컴바탕을 대체 글꼴로 선언한 경우다.
+        // 한컴 2024 Print의 한점 리더 15개는 모두 HBATANG으로 출력된다.
+        // 10pt, 자간 -3%의 인쇄 전진은 1.68pt다. 실제 원본의 폭이나
+        // 사용자가 선택한 공급자, HFT 및 다른 스타일의 전진은 보존한다.
+        let yoon_leader = c == '․'
+            && embedded.width_px.is_none()
+            && !supplied_primary_hit
+            && latin.is_none()
+            && !source_hft
+            && !style.hft_hangul_face
+            && !style.hft_fullwidth_dot
+            && !style.bold
+            && !style.italic
+            && !style.natural_program_metrics
+            && !style.glyph_fallback_advance_explicit
+            && measured_family
+                .split_once(',')
+                .is_some_and(|(first, rest)| {
+                    css_primary_face(first) == "-윤명조320"
+                        && matches!(css_primary_face(rest), "한컴바탕" | "Haansoft Batang")
+                });
         // 표시용 family로 내려가기 전에 원본 결측 기호의 검증된 공급 계약을
         // 해소한다. 표시 치환이 원본의 독립 Print 전진을 전각 추정으로 바꾸지 않는다.
         // HFT 원본은 대체 메트릭이 가리키는 TTF 프로그램을 쓰지 않으므로 그 cmap 결측이
         // 공급 근거가 아니다(#8619: `#세고딕` 기호 슬롯은 독립 Print 가 HFT 전각 점을 그린다).
-        let fallback_face = if empty_grave {
+        let fallback_face = if empty_grave || yoon_leader {
             Some("Haansoft Batang")
         } else if embedded.width_px.is_none()
             && !supplied_primary_hit
