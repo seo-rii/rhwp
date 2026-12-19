@@ -1163,6 +1163,7 @@ impl DocumentCore {
 
         self.viewport_layout = staged.viewport_layout.take();
         self.pagination = std::mem::take(&mut staged.pagination);
+        self.paginated_hwp3_tolerance = staged.paginated_hwp3_tolerance;
         self.reflow_cache = std::mem::take(&mut staged.reflow_cache);
         self.composed = std::mem::take(&mut staged.composed);
         self.render_normalization = std::mem::take(&mut staged.render_normalization);

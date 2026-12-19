@@ -596,6 +596,7 @@ impl DocumentCore {
             native_pua_fonts: Default::default(),
             document,
             pagination: Vec::new(),
+            paginated_hwp3_tolerance: false,
             reflow_cache: Vec::new(),
             styles,
             canvas_metrics: None,

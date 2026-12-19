@@ -92,6 +92,24 @@ fn title_filler_tracks_the_preceding_sections_last_page() {
 }
 
 #[test]
+fn title_filler_tracks_document_wide_line_tolerance() {
+    let mut core = document_with_title(true);
+    let mut doc = core.document().clone();
+    doc.sections[1].paragraphs.truncate(49);
+    core.set_document(doc);
+    let initial_pages = core.page_count();
+
+    // The first section still fits on one page, but crossing the document's
+    // paragraph-count threshold enables the title policy in the next section.
+    core.split_paragraph_native(0, 0, 1, None).unwrap();
+    check_full_layout(&core);
+    assert_eq!(core.page_count(), initial_pages + 1);
+    core.merge_paragraph_native(0, 1).unwrap();
+    check_full_layout(&core);
+    assert_eq!(core.page_count(), initial_pages);
+}
+
+#[test]
 fn title_parity_passes_through_a_deleted_section() {
     use rhwp::{
         model::document::RawRecord,

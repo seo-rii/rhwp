@@ -6060,6 +6060,19 @@ impl DocumentCore {
         storage: &S,
         keep_opening: &dyn Fn() -> bool,
     ) -> Result<bool, S::Error> {
+        // Splitting or merging a paragraph can change this document-wide
+        // policy even if the edited section emits exactly the same pages.
+        // It affects stored-line resets as well as title pages on either side.
+        let hwp3_origin_page_tolerance = self.document.layout_profile().hwp3_layout()
+            || uses_hwp3_origin_page_tolerance(&self.document);
+        let clean_prefix = if self.paginated_hwp3_tolerance != hwp3_origin_page_tolerance {
+            self.paginated_hwp3_tolerance = hwp3_origin_page_tolerance;
+            self.dirty_sections.fill(true);
+            self.reflow_cache.clear();
+            0
+        } else {
+            clean_prefix
+        };
         // [#4968 R4C-3] 이번 pass의 모든 fresh-layout 경로가 동일한 exact-source
         // generation을 읽는다. 등록 source가 없으면 None으로 K0 fast path를 고정한다.
         self.ensure_exact_font_measurement_contexts();
@@ -6478,8 +6491,6 @@ impl DocumentCore {
             }
 
             let issue2424_typeset_started = issue2424_profile_enabled.then(std::time::Instant::now);
-            let hwp3_origin_page_tolerance = self.document.layout_profile().hwp3_layout()
-                || uses_hwp3_origin_page_tolerance(&self.document);
             let column_def = Self::find_initial_column_def(para_src);
             // TypesetEngine을 main pagination으로 사용. RHWP_USE_PAGINATOR=1 로 fallback 가능.
             let use_paginator = std::env::var("RHWP_USE_PAGINATOR")
