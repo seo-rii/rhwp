@@ -1,6 +1,7 @@
 //! 관계형 검사. 안쪽 표 편집·저장·실행 취소 전후에 바깥 셀의 그림과 옆 셀의 소유·내용을 대조한다.
-//! 주석 갱신 2026-12-01T03:31:37+09:00. 직전 파일 변경 2026-12-01T00:02:41+09:00 (8ec3c468e634de75fac1f4fb689085f0d402fe14).
+//! 주석 갱신 2026-12-20T08:03:06+09:00. 직전 파일 변경 2026-12-18T02:55:30+09:00 (36108e5c8de126b2af80e90c523b923caa06604b).
 //! `bindings/Native/tests/fixtures/nested-cell-retained-rule.hwpx`의 안쪽 그림을 바깥 셀에도 배치한다.
+//! 합성한 부모 줄을 셀 폭에 맞춘 뒤, 편집 전에 실제 안쪽 표와 바깥 그림의 교집합도 확인한다.
 //! 서로 떨어진 경우 안쪽 표의 행만 줄고 HWP·HWPX 재열기 후에도 지정한 그림의 HWPUNIT 위치가 유지된다.
 //! 겹친 경우 문서·선택·이력의 원자적 보존을 검사한다. 별도 실물 PDF 선과의 대조는
 //! `bindings/Native/tests/native_nested_border_contract.py`에 있다. 이 검사는 모델 소유권과 저장값을
@@ -16,6 +17,7 @@ use rhwp::native_host::{
     save::NativeSaveFormat,
     NativeDocumentSession,
 };
+use rhwp::renderer::render_tree::RenderNodeType;
 use rhwp::DocumentCore;
 
 const SOURCE: &[u8] =
@@ -50,7 +52,14 @@ fn fixture(x: u32, short_prefix: bool) -> (NativeEditor, NativeTextSelection) {
                 .map(|slot| (cp, slot))
         })
         .unwrap();
+    let parent_width = outer.cells[0].width;
     let host = &mut outer.cells[0].paragraphs[cp];
+    // 원본의 16,000 HU짜리 줄에는 36,000 HU인 자식 표만으로도 폭을 초과한다.
+    // 합성한 한 줄에서 앞 글자와 표가 같은 줄을 소유하도록 부모 칸의 폭을 준다.
+    let [line] = host.line_segs.as_mut_slice() else {
+        panic!("부모 표의 단일 저장 줄");
+    };
+    line.segment_width = i32::try_from(parent_width).unwrap();
     if short_prefix {
         // "before" 6자와 문단 여백이 4,000 HU를 차지하면 36,000 HU짜리
         // 인라인 표가 칸의 오른쪽 끝까지 닿는다. 분리 사례만 앞 글자를
@@ -83,6 +92,30 @@ fn fixture(x: u32, short_prefix: bool) -> (NativeEditor, NativeTextSelection) {
     // Exercise the importer/sidecar's restored frame role before editing.
     let bytes = core.export_hwpx_native().unwrap();
     let session = NativeDocumentSession::open_bytes(&bytes, None).unwrap();
+    // 보호 코드가 다른 사유로 편집을 거절해도 겹침 검사가 통과하지 않도록
+    // 재열기 직후의 표와 그림을 각각 한 번만 찾아 실제 배치부터 대조한다.
+    let tree = session.document().build_page_render_tree(0).unwrap();
+    let mut pending = vec![&tree.root];
+    let (mut child, mut drawing) = (None, None);
+    while let Some(node) = pending.pop() {
+        pending.extend(&node.children);
+        match &node.node_type {
+            RenderNodeType::Table(t) if t.cell_context.is_some() => {
+                assert!(child.replace(node.bbox).is_none());
+            }
+            RenderNodeType::Image(i)
+                if i.cell_context.as_ref().is_some_and(|c| c.path.len() == 1) =>
+            {
+                assert!(drawing.replace(node.bbox).is_none());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        child.unwrap().intersects(&drawing.unwrap()),
+        !short_prefix,
+        "그림 x={x}, 짧은 앞 글자={short_prefix}"
+    );
     let point = NativeTextPosition {
         section: 0,
         paragraph: pi as u32,
