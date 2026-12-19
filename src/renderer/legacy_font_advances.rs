@@ -32,6 +32,11 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
     ) {
         return;
     }
+    let modern_hwpx = document.layout_profile().hwpx_stored_layout()
+        && document
+            .provenance
+            .hancom_save_major
+            .is_some_and(|major| major >= 11);
     for (shape, style) in document
         .doc_info
         .char_shapes
@@ -61,6 +66,13 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
                 style.font_families_source_hft[lang] = true;
             }
             if let Some(face) = face.filter(|face| !face.is_embedded) {
+                style.hanyang_fallback_ink[lang] = modern_hwpx
+                    && shape.bold
+                    && !shape.italic
+                    && face.alt_type == 2
+                    && face.name == "한양신명조"
+                    && face.native_program.is_none()
+                    && face.subst_font.is_none();
                 let metric_face = match face.native_program {
                     Some(NativeFontProgram::HumanMyeongJo) => Some(HUMAN_HFT_METRIC_FACE),
                     Some(NativeFontProgram::HanyangSinMyeongJo) => Some(HANYANG_HFT_METRIC_FACE),
