@@ -7517,6 +7517,16 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
     }
 }
 
+impl MeasuredCell {
+    /// Only single-row owners participate in the ordinary row-cut stream.
+    fn allows_row_cut(&self) -> bool {
+        self.row_span == 1
+            && (self.line_heights.len() > 1
+                || self.nested_split_row_count > 1
+                || self.deferrable_top_and_bottom_picture)
+    }
+}
+
 impl MeasuredTable {
     /// 지정 행의 셀별 남은 콘텐츠 높이 최대값을 반환한다.
     /// 셀의 콘텐츠 높이가 행 높이(패딩 제외)를 초과하면 행 높이로 캡핑한다.
@@ -7613,23 +7623,23 @@ impl MeasuredTable {
     }
 
     /// 지정 행이 인트라-로우 분할 가능한지 판별한다.
-    /// 행의 모든 셀이 단일 줄(≤1)이면 분할 불가 (이미지 셀).
-    /// 2줄 이상의 셀이 하나라도 있으면 분할 가능 (텍스트 셀).
+    /// 여러 글줄, 중첩 표의 분할 행 또는 다음 조각으로 이월할 그림이 근거다.
     pub fn is_row_splittable(&self, row: usize) -> bool {
-        let cells_in_row: Vec<&MeasuredCell> = self
-            .cells
+        self.cells
             .iter()
-            .filter(|c| c.row == row && c.row_span == 1)
-            .collect();
-        if cells_in_row.is_empty() {
-            return false;
+            .any(|cell| cell.row == row && cell.allows_row_cut())
+    }
+
+    /// 표의 측정값이 같은 동안 모든 조각이 이 행별 판정을 공유한다.
+    /// 원본 셀 순서가 뒤섞이거나 한 행에 여러 소유자가 있어도 판정은 같다.
+    pub(crate) fn splittable_rows(&self) -> Vec<bool> {
+        let mut rows = vec![false; self.row_heights.len()];
+        for cell in &self.cells {
+            if let Some(slot) = rows.get_mut(cell.row) {
+                *slot |= cell.allows_row_cut();
+            }
         }
-        // [Task #1073] 다줄 셀 또는 per-중첩행 분해 가능한 중첩 표 셀(2행 이상)이면 분할 가능.
-        cells_in_row.iter().any(|c| {
-            c.line_heights.len() > 1
-                || c.nested_split_row_count > 1
-                || c.deferrable_top_and_bottom_picture
-        })
+        rows
     }
 
     /// 지정 행에서 첫 번째 줄의 최소 높이를 반환한다 (인트라-로우 분할 가능 여부 판단용).
@@ -8360,6 +8370,48 @@ mod tests {
         }
         // 0행은 4−3, 3행은 8−6만큼 늘었다. 선언보다 작은 4행은 다른 행을 줄이지 않는다.
         assert_eq!(growth, 3.0);
+    }
+
+    #[test]
+    fn split_flags_preserve_each_kind_of_single_row_owner() {
+        let table = make_table_with_cells(6, 1, (0..6).map(|row| cell_rs(row, 0, 1)).collect());
+        let mut measured = HeightMeasurer::with_default_dpi().measure_table(
+            &table,
+            0,
+            0,
+            &ResolvedStyleSet::default(),
+        );
+        let owner = |row, row_span, lines, nested, defer| MeasuredCell {
+            row,
+            col: 0,
+            row_span,
+            padding_top: 0.0,
+            padding_bottom: 0.0,
+            content_width: 12.0,
+            line_heights: vec![12.0; lines],
+            total_content_height: lines as f64 * 12.0,
+            para_line_counts: vec![lines],
+            has_nested_table: nested > 0,
+            nested_split_row_count: nested,
+            deferrable_top_and_bottom_picture: defer,
+        };
+        measured.cells = vec![
+            owner(3, 1, 1, 0, true),
+            owner(0, 1, 1, 0, false),
+            owner(1, 1, 2, 0, false),
+            owner(1, 1, 0, 0, false),
+            owner(4, 2, 4, 3, true),
+            owner(2, 1, 1, 2, false),
+            owner(2, 0, 0, 0, false),
+            owner(usize::MAX, 1, 3, 0, true),
+        ];
+        let flags = measured.splittable_rows();
+        assert_eq!(flags, [false, true, true, true, false, false]);
+        for (row, &flag) in flags.iter().enumerate() {
+            assert_eq!(flag, measured.is_row_splittable(row));
+        }
+        measured.cells.clear();
+        assert_eq!(measured.splittable_rows(), [false; 6]);
     }
 
     #[test]
