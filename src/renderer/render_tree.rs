@@ -36,8 +36,7 @@ pub const MIDDLE_DOT_RADIUS_EM: f64 = 0.060;
 /// 실측 중앙값 0.3520~0.3559 로 종전 값이 정확해 유지한다.
 pub const MIDDLE_DOT_CY_OFFSET_EM: f64 = 0.35;
 
-/// 독립 Print의 전각 한점 리더 잉크. 원 프로그램의 결측을 전각으로
-/// 해소한 공통 전진 결정만 소비하며 실제 공급자의 자연 글리프는 보존한다.
+/// 독립 인쇄에서 확인한 대체 점의 잉크. 전진은 조판에서 확정한 값을 유지한다.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PointInk {
     pub center_x: f64,
@@ -46,20 +45,45 @@ pub(crate) struct PointInk {
     pub radius_y: f64,
 }
 
-pub(crate) fn fullwidth_onepoint_ink(style: &TextStyle, draw_font_size: f64) -> Option<PointInk> {
-    let advance = super::layout::char_width_decision(&['․'], &[1], 0, style, true);
-    if advance.width_source != "heuristicFullwidth" {
-        return None;
+pub(crate) fn fallback_point_ink(cluster: &str, style: &TextStyle, size: f64) -> Option<PointInk> {
+    use super::symbol_slot_supply::BatangSubstituteSource;
+    let outline = if style.bold {
+        super::HANCOM_FAUX_BOLD_STROKE_EM / 2.0
+    } else {
+        0.0
+    };
+    let x_size = size * style.ratio;
+    match cluster {
+        "․" => {
+            let advance = super::layout::char_width_decision(&['․'], &[1], 0, style, true);
+            // 한컴 Print T1/T2의 중심(500,347.5)/1000와 대칭 cubic의 극값.
+            (advance.width_source == "heuristicFullwidth").then_some(PointInk {
+                center_x: x_size * 0.5,
+                above_baseline: size * 0.3475,
+                radius_x: x_size * (0.07575 + outline),
+                radius_y: size * (0.0725 + outline),
+            })
+        }
+        "･" if style.hangul2024_layout
+            && style.batang_substitute == BatangSubstituteSource::KoPubDotumLight
+            && !style.italic
+            && !style.natural_program_metrics
+            && !style.fixed_glyph_advances =>
+        {
+            // #8153 한컴 2024 편람 258쪽의 16pt 굵게·11pt·10pt 공통.
+            // KoPub돋움체 Light에 없는 U+FF65를 한컴바탕으로 그린다.
+            // F3 glyph 5, UPEM 1024, advance 512, bbox (180,279)..(332,428).
+            // 다른 프로그램이 전진을 소유한 경우에는 그 글리프를 그대로 쓴다.
+            let advance = super::layout::char_width_decision(&['･'], &[1], 0, style, true);
+            (advance.width_source == "heuristicHalfwidthForm").then_some(PointInk {
+                center_x: x_size * (256.0 / 1024.0),
+                above_baseline: size * (353.5 / 1024.0),
+                radius_x: x_size * (76.0 / 1024.0 + outline),
+                radius_y: size * (74.5 / 1024.0 + outline),
+            })
+        }
+        _ => None,
     }
-    // 한컴 Print T1/T2의 중심(500,347.5)/1000와 대칭 cubic의 극값.
-    // 굵은 프로그램만20/1000 stroke가 있어 반폭10/1000을 더한다.
-    let outline = if style.bold { 0.01 } else { 0.0 };
-    Some(PointInk {
-        center_x: draw_font_size * style.ratio * 0.5,
-        above_baseline: draw_font_size * 0.3475,
-        radius_x: draw_font_size * style.ratio * (0.07575 + outline),
-        radius_y: draw_font_size * (0.0725 + outline),
-    })
 }
 
 /// 가운뎃점만 공통 벡터 경로를 사용한다. U+2024는 공급 글꼴과 전진 소유를 따른다.

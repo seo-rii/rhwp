@@ -476,6 +476,8 @@ impl SkiaTextReplay<'_> {
                 };
                 let pdf_bullet_font = std::cell::OnceCell::new();
                 let pdf_dot_font = std::cell::OnceCell::new();
+                let pdf_leader_font = std::cell::OnceCell::new();
+                let pdf_half_dot_font = std::cell::OnceCell::new();
                 let pdf_tone_font = std::cell::OnceCell::new();
                 let draw_pdf_symbol = |slot: &std::cell::OnceCell<Option<Font>>,
                                        symbol: char,
@@ -830,27 +832,37 @@ impl SkiaTextReplay<'_> {
                             );
                             continue;
                         }
-                        if cluster == "․" {
-                            if let Some(ink) = crate::renderer::render_tree::fullwidth_onepoint_ink(
-                                style,
-                                font_size as f64,
-                            ) {
-                                let cx = bbox.x
-                                    + char_positions.get(*char_idx).copied().unwrap_or(0.0)
-                                    + ink.center_x
-                                    + dx as f64;
-                                let cy = y + dy as f64 - ink.above_baseline;
-                                canvas.draw_oval(
-                                    Rect::from_xywh(
-                                        (cx - ink.radius_x) as f32,
-                                        (cy - ink.radius_y) as f32,
-                                        (2.0 * ink.radius_x) as f32,
-                                        (2.0 * ink.radius_y) as f32,
-                                    ),
-                                    &text_paint,
+                        if let Some(ink) = crate::renderer::render_tree::fallback_point_ink(
+                            cluster,
+                            style,
+                            f64::from(font_size),
+                        ) {
+                            let origin_x = bbox.x + cluster_offset + f64::from(dx);
+                            let cx = origin_x + ink.center_x;
+                            let cy = y + f64::from(dy) - ink.above_baseline;
+                            canvas.draw_oval(
+                                Rect::from_xywh(
+                                    (cx - ink.radius_x) as f32,
+                                    (cy - ink.radius_y) as f32,
+                                    (2.0 * ink.radius_x) as f32,
+                                    (2.0 * ink.radius_y) as f32,
+                                ),
+                                &text_paint,
+                            );
+                            if symbol_pass {
+                                let (font, source) = if cluster == "･" {
+                                    (&pdf_half_dot_font, '･')
+                                } else {
+                                    (&pdf_leader_font, '․')
+                                };
+                                draw_pdf_symbol(
+                                    font,
+                                    source,
+                                    (origin_x as f32, y as f32 + dy),
+                                    cluster_advance(*char_idx, cluster),
                                 );
-                                continue;
                             }
+                            continue;
                         }
                         if is_middle_dot(cluster) {
                             let advance = cluster_advance(*char_idx, cluster);
