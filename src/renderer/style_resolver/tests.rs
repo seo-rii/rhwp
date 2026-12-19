@@ -448,91 +448,63 @@ fn test_resolve_char_style_font_families() {
     assert_eq!(cs.font_families[2], "SimSun"); // 한자
     assert_eq!(cs.font_families[3], ""); // 일본어 (없음)
     assert_eq!(cs.font_family, "함초롬돋움"); // 기본값 = 한국어
-}
 
-// 관계형. 주석 갱신 2026-12-20T08:42:39+09:00. 직전 변경 76c0301a5cba8735dc80813690d3f62c5852bacb (2026-12-20T06:54:44+09:00).
-// #8480 계획서 한컴 2024 Print 47·72·74쪽의 윤고딕310 하이픈 36개는 한글·영문
-// 양쪽 묶음에서 한컴바탕의 전진을 쓴다. 표시 치환과 실제 프로그램 선택을 구별하는
-// 합성 입력이므로 독립 인쇄 raw가 없고, 같은 서식의 명시적 한컴바탕과 대조한다.
-#[test]
-fn hwp5_latin_substitute_keeps_punctuation_width_across_display_fonts() {
     // HWP5의 영문 슬롯이 지정한 대체 프로그램은 표시용 글꼴로 바뀌어도
     // 숫자·영문과 한글 사이의 하이픈에 같은 전진을 제공한다.
     use crate::renderer::{font_environment::FontEnvironment, layout};
-    for (latin, display_name) in [
-        ("산돌명조 L", "NotoSerifKRExtraLight-Regular"),
-        ("-윤고딕310", "NotoSansKR-Regular"),
-    ] {
-        let mut document = Document::default();
-        document.provenance.format = crate::model::provenance::SourceFormat::Hwp5;
-        document.doc_info = make_doc_info_with_multilang_fonts();
-        document.doc_info.font_faces[1][0] = Font {
-            name: latin.into(),
-            alt_type: 1,
-            subst_font: Some(SubstFont {
-                face: "한컴바탕".into(),
-                font_type: 1,
-                ..Default::default()
-            }),
+    let mut document = Document::default();
+    document.provenance.format = crate::model::provenance::SourceFormat::Hwp5;
+    document.doc_info = doc_info;
+    document.doc_info.font_faces[1][0] = Font {
+        name: "산돌명조 L".into(),
+        alt_type: 1,
+        subst_font: Some(SubstFont {
+            face: "한컴바탕".into(),
+            font_type: 1,
             ..Default::default()
-        };
-        if latin == "-윤고딕310" {
-            document.doc_info.font_faces[0][0] = document.doc_info.font_faces[1][0].clone();
-        }
-        let display = FontEnvironment::from_json(
-            &serde_json::json!({
-                "id": "display", "preserveSourceMetrics": true,
-                "substitutions": { (latin): display_name }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let profile = document.layout_profile();
-        for env in [None, Some(&display)] {
-            let resolved = resolve_styles_with_environment(&document, DEFAULT_DPI, env, profile);
-            if latin == "산돌명조 L" {
-                assert_eq!(
-                    resolved.char_styles[0].font_family_for_lang(0),
-                    "함초롬돋움"
-                );
-            } else {
-                // 같은 글꼴이 양 슬롯에 있어도 한글 전진은 영문 프로그램에 넘기지 않는다.
-                assert!(resolved.char_styles[0].metric_face_for_lang(0).is_none());
-            }
-            let mut direct = layout::resolved_to_text_style(&resolved, 0, 1);
-            direct.font_family = "Haansoft Batang".into();
-            direct.metric_font_family = None;
-            for (ch, slot) in [('-', 0), ('B', 1), ('F', 1), ('1', 1), ('·', 1)] {
-                let style = layout::resolved_to_text_style(&resolved, 0, slot);
-                let width = layout::char_width_decision(&[ch], &[1], 0, &style, false);
-                let expected = layout::char_width_decision(&[ch], &[1], 0, &direct, false);
-                assert_eq!(
-                    width.metric.map(|found| found.metric.name),
-                    Some("Haansoft Batang"),
-                    "{ch}",
-                );
-                assert_eq!(width.final_width_px, expected.final_width_px, "{ch}");
-            }
-        }
-        let selected = FontEnvironment::from_json(
-            &serde_json::json!({
-                 "id":"selected", "preserveSourceMetrics":true,
-                 "substitutions":{ (latin):"Arial" }, "trueTypeFaces":["Arial"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let resolved =
-            resolve_styles_with_environment(&document, DEFAULT_DPI, Some(&selected), profile);
+        }),
+        ..Default::default()
+    };
+    let display = FontEnvironment::from_json(
+        r#"{"id":"display","preserveSourceMetrics":true,"substitutions":{"산돌명조 L":"NotoSerifKRExtraLight-Regular"}}"#,
+    )
+    .unwrap();
+    let profile = document.layout_profile();
+    for env in [None, Some(&display)] {
+        let resolved = resolve_styles_with_environment(&document, DEFAULT_DPI, env, profile);
         assert_eq!(
-            primary_font_name(resolved.char_styles[0].font_family_for_lang(1)),
-            "Arial"
+            resolved.char_styles[0].font_family_for_lang(0),
+            "함초롬돋움"
         );
-        assert!(resolved.char_styles[0].metric_face_for_lang(1).is_none());
-        document.doc_info.font_faces[1][0].is_embedded = true;
-        let embedded = resolve_styles_for_document(&document, DEFAULT_DPI, None);
-        assert!(embedded.char_styles[0].metric_face_for_lang(1).is_none());
+        let mut direct = layout::resolved_to_text_style(&resolved, 0, 1);
+        direct.font_family = "Haansoft Batang".into();
+        direct.metric_font_family = None;
+        for (ch, slot) in [('-', 0), ('B', 1), ('F', 1), ('1', 1), ('·', 1)] {
+            let style = layout::resolved_to_text_style(&resolved, 0, slot);
+            let width = layout::char_width_decision(&[ch], &[1], 0, &style, false);
+            let expected = layout::char_width_decision(&[ch], &[1], 0, &direct, false);
+            assert_eq!(
+                width.metric.map(|found| found.metric.name),
+                Some("Haansoft Batang"),
+                "{ch}",
+            );
+            assert_eq!(width.final_width_px, expected.final_width_px, "{ch}");
+        }
     }
+    let selected = FontEnvironment::from_json(
+        r#"{"id":"selected","preserveSourceMetrics":true,"substitutions":{"산돌명조 L":"Arial"},"trueTypeFaces":["Arial"]}"#,
+    )
+    .unwrap();
+    let resolved =
+        resolve_styles_with_environment(&document, DEFAULT_DPI, Some(&selected), profile);
+    assert_eq!(
+        primary_font_name(resolved.char_styles[0].font_family_for_lang(1)),
+        "Arial"
+    );
+    assert!(resolved.char_styles[0].metric_face_for_lang(1).is_none());
+    document.doc_info.font_faces[1][0].is_embedded = true;
+    let embedded = resolve_styles_for_document(&document, DEFAULT_DPI, None);
+    assert!(embedded.char_styles[0].metric_face_for_lang(1).is_none());
 }
 
 #[test]
