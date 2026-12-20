@@ -1,5 +1,7 @@
 //! 관계형·고정형. 표의 행 경계·호스트 줄간격과 기존 쪽·칸 좌표.
-//! 주석 갱신 2026-12-20T16:18:10+09:00. 직전 파일 커밋 2026-11-19T03:00:33+09:00 (dc5f347ae87f5156247ea14d40ab2b61209b6fc8).
+//! 주석 갱신 2026-12-20T17:35:48+09:00. 직전 파일 커밋 2026-12-20T16:23:57+09:00 (769bdb692554d1e9af5d105053a8e3b4151795d7).
+//! 바깥 표의 배치와 용지 높이를 바꾼 분할 대조본에는 독립 인쇄본이 없다.
+//! 중첩 표와 뒤 문단이 한 조각에 온전히 남으면 두 상자 사이 거리가 같아야 한다.
 //! 36384689 원본의 칸·여백·글줄에서 계산한 상대 거리. 2026-12-20 KST 한컴 2022·2024
 //! 두 인쇄본의 600dpi 선 경계와 PDFium 글자 원점을 대조했다. 96dpi 환산 시 표 아래끝
 //! 800.16px부터 `붙임` 줄 827.20px까지 27.04px, 마지막 행 높이 34.24px다.
@@ -196,21 +198,99 @@ fn continued_list_paragraph_lines_keep_the_marker_area() {
     near(line.1, 266.7, 1.5, "70833 13쪽 이어진 줄 x");
 }
 
+fn table_and_attachment(root: &RenderNode) -> Option<(&RenderNode, f64)> {
+    let mut tables = nodes(root)
+        .into_iter()
+        .filter(|n| matches!(&n.node_type, RenderNodeType::Table(t) if t.row_count == 8 && t.col_count == 3));
+    let all = lines(root);
+    let mut attachments = all
+        .iter()
+        .flat_map(|(y, _, text)| text.matches("붙임").map(move |_| *y));
+    match (tables.next(), attachments.next()) {
+        (None, None) => None,
+        (Some(table), Some(y)) => {
+            assert!(tables.next().is_none(), "8×3 중첩 표가 중복됨");
+            assert!(attachments.next().is_none(), "붙임 문구가 중복됨");
+            Some((table, y))
+        }
+        _ => panic!("중첩 표와 붙임 문구 중 하나만 배치됨"),
+    }
+}
+
+#[test]
+fn whole_nested_host_keeps_its_advance_in_a_continued_outer_table() {
+    use rhwp::model::control::Control;
+    fn gap(split: bool, extra_space: bool) -> f64 {
+        let mut core = load(DOC_36384689);
+        let mut doc = core.document().clone();
+        let section = &mut doc.sections[0];
+        if split {
+            section.section_def.page_def.height = 71100;
+            for para in &mut section.paragraphs {
+                for ctrl in &mut para.controls {
+                    if let Control::SectionDef(def) = ctrl {
+                        def.page_def.height = 71100;
+                    }
+                }
+            }
+        }
+        let Control::Table(outer) = &mut section.paragraphs[0].controls[2] else {
+            panic!("바깥 표");
+        };
+        // 같은 바깥 표를 글자처럼 취급하지 않으면 셀 단위로 쪽을 나눌 수 있다.
+        outer.common.treat_as_char = false;
+        outer.invalidate_layout_page_break();
+        if extra_space {
+            let cell = outer.cells.iter_mut().find(|cell| cell.row == 2).unwrap();
+            for para in &mut cell.paragraphs[1..] {
+                for line in &mut para.line_segs {
+                    line.vertical_pos += 750;
+                }
+            }
+        }
+        core.set_document(doc);
+        let index = u32::from(split);
+        assert_eq!(core.page_count(), index + 1);
+        if split {
+            assert!(
+                table_and_attachment(&page(&core, 0)).is_none(),
+                "첫 쪽에도 중첩 표가 남음"
+            );
+        }
+        let root = page(&core, index);
+        let (table, attachment) = table_and_attachment(&root).expect("칸[2]의 중첩 표와 붙임 문구");
+        attachment - (table.bbox.y + table.bbox.height)
+    }
+
+    let normal = gap(false, false);
+    let separated = gap(false, true);
+    // 합성 호스트는 실제 높이에 맞춘다. 따로 띄웠다면 저장한 표 높이와
+    // 실측 행의 차이(547 HU)와 추가한 공백(750 HU)을 모두 남긴다.
+    let after_table = 141.0 + 600.0 + 800.0 + 480.0;
+    assert!(
+        (normal - after_table / 75.0).abs() < 0.1,
+        "기본 간격 {normal}"
+    );
+    assert!(
+        (separated - (after_table + 547.0 + 750.0) / 75.0).abs() < 0.1,
+        "별도 간격 {separated}"
+    );
+    for (extra, full) in [(true, separated), (false, normal)] {
+        let continued = gap(true, extra);
+        assert!(
+            (continued - full).abs() < 0.1,
+            "추가 공백 {extra}, 일반 셀 {full:.2}, 이월된 셀 {continued:.2}",
+        );
+    }
+}
+
 /// 36384689의 셋째 칸. 저장 줄이 없는 표 문단은 위아래 바깥 여백을 포함해
 /// 합성한다. 합성 줄에 이미 포함된 600 HU를 뒤 문단으로 갈 때 더하면 안 된다.
 #[test]
 fn host_line_spacing_is_not_added_again_over_a_synthesized_host_line() {
     let core = load(DOC_36384689);
     let root = page(&core, 0);
-    let table = nodes(&root)
-        .into_iter()
-        .find(|n| matches!(&n.node_type, RenderNodeType::Table(t) if t.row_count == 8 && t.col_count == 3))
-        .expect("칸[2] 의 8×3 중첩 표");
-    let all = lines(&root);
-    let line = all
-        .iter()
-        .find(|(_, _, t)| t.starts_with("붙임"))
-        .expect("`붙임` 줄");
+    let (table, attachment) = table_and_attachment(&root).expect("칸[2]의 중첩 표와 붙임 문구");
     // 칸 위 안 여백 141 HU와 표 위 바깥 여백 141 HU는 별개다.
     near(
         table.bbox.y - row_top(&root, 0, 2),
@@ -221,7 +301,7 @@ fn host_line_spacing_is_not_added_again_over_a_synthesized_host_line() {
     // 저장 vertpos 30040 HU는 표 위끝이 아닌 문단 원점 기준이며 옛 표 높이를
     // 포함한다. 실제 표 아래끝부터 아래 여백 + 줄간격 한 번 + 빈 줄을 잰다.
     near(
-        line.0 - (table.bbox.y + table.bbox.height),
+        attachment - (table.bbox.y + table.bbox.height),
         (141.0 + 600.0 + 800.0 + 480.0) / 75.0,
         1.0,
         "36384689 `붙임` 줄 − 중첩 표 아래끝",

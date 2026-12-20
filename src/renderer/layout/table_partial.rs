@@ -3993,6 +3993,7 @@ impl LayoutEngine {
                 }
 
                 let mut stored_exclusion_successor = None;
+                let mut closed_synthetic_host = false;
                 // 이 문단의 컨트롤(이미지/도형/중첩테이블) 배치
                 // 제목행 반복 셀에서는 컨트롤을 건너뜀 (이미지/도형 중복 방지)
                 if !is_repeated_header_cell {
@@ -6525,6 +6526,7 @@ cell_y + pad_top + match cell.vertical_align {
                             )
                             .filter(|_| nested_cursor_split.is_none() && mixed_nested_split.is_none())
                         {
+                            closed_synthetic_host = cp_idx == 0 && owns_paragraph_entry;
                             para_y += spacing
                                 + styles
                                     .para_styles
@@ -6756,9 +6758,30 @@ cell_y + pad_top + match cell.vertical_align {
                                             self.dpi,
                                         )
                                 } else {
+                                    // [#7418] 끝까지 그린 첫 합성 표 줄만 온전한 셀과
+                                    // 같은 후속 원점을 쓴다. 자식 표를 나눈 조각이나
+                                    // 독립된 저장 공백은 원래의 조각 좌표를 유지한다.
+                                    let next_top = (closed_synthetic_host
+                                        && host_owned_here
+                                        && wrap_successor.is_none())
+                                    .then(|| {
+                                        super::table_layout::projected_successor_top(
+                                            &cell.paragraphs[cp_idx],
+                                            composed_store.get(
+                                                cp_idx,
+                                                cell,
+                                                inner_width,
+                                                styles,
+                                                self,
+                                            ),
+                                            next_seg.vertical_pos,
+                                        )
+                                    })
+                                    .flatten()
+                                    .unwrap_or(next_seg.vertical_pos);
                                     text_y_start
                                         + hwpunit_to_px(
-                                            (next_seg.vertical_pos - frag_vpos_origin).max(0),
+                                            (next_top - frag_vpos_origin).max(0),
                                             self.dpi,
                                         )
                                 } - next_spacing_before;

@@ -11,7 +11,7 @@ use crate::{
 
 /// 첫 합성 줄의 뒤 문단이 원래 표 높이·여백·줄간격의 합에서 곧바로 시작하면
 /// 그 원점은 옛 표 높이를 포함한다. 독립된 공백을 저장한 문단은 이동하지 않는다.
-pub(super) fn projected_successor_top(
+pub(in crate::renderer::layout) fn projected_successor_top(
     host: &Paragraph,
     composed: &ComposedParagraph,
     next_top: i32,

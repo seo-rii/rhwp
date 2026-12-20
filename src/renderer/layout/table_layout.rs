@@ -61,6 +61,7 @@ mod stored_zero_origin;
 mod straddle_continuation;
 mod tac_host_end;
 pub(crate) use stored_zero_origin::SavedZeroOriginWitness;
+pub(super) use tac_host_end::projected_successor_top;
 pub(super) mod unit_diagnostics;
 mod wrapper_cell_viewport;
 pub(super) use stored_nested_host_flow::StoredNestedHostFlow;
@@ -12309,7 +12310,7 @@ content_cell_y + pad_top + match cell.vertical_align {
                                 && wrap_successor.is_none()
                                 && owns_tac_host_end)
                                 .then(|| {
-                                    tac_host_end::projected_successor_top(
+                                    projected_successor_top(
                                         &cell.paragraphs[cp_idx],
                                         composed,
                                         next_seg.vertical_pos,
