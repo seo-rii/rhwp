@@ -455,7 +455,25 @@ pub(in crate::renderer::typeset) fn place(
                     }
                 }
                 let page = st.stored_tac_page(paragraphs_all);
-                if page.profile.hwp5_stored_pagination_layout() && !page.profile.session_edited() {
+                // 원생 HWPX에서도 이어진 첫 표가 저장 앵커 줄의 시작점에서
+                // 끝나면 그 줄은 아직 소비되지 않았다. 뒤 문단과의 저장 간격도
+                // 맞을 때만, 보류한 표보다 먼저 이 줄을 본문 흐름에 넣는다.
+                let closes_at_hwpx_host = page.profile.hwpx_container()
+                    && page.profile.hwpx_stored_layout()
+                    && matches!(
+                        st.coanchored_table_page().1.last(),
+                        Some(PageItem::PartialTable {
+                            para_index, control_index, end_row, end_cut, is_continuation: true, ..
+                        }) if *para_index == para_idx && *control_index == ctrl_idx
+                            && *end_row == usize::from(table.row_count) && end_cut.is_empty()
+                    )
+                    && para.line_segs.first().is_some_and(|line| {
+                        line.vertical_pos
+                            == crate::renderer::px_to_hwpunit(st.current_height, engine.dpi)
+                    });
+                if !page.profile.session_edited()
+                    && (page.profile.hwp5_stored_pagination_layout() || closes_at_hwpx_host)
+                {
                     if let Some(advance) = next_para.and_then(|next| {
                         let before = styles
                             .para_styles
