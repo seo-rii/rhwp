@@ -1,9 +1,25 @@
+//! 관계형·고정형. 표의 행 경계·호스트 줄간격과 기존 쪽·칸 좌표.
+//! 주석 갱신 2026-12-20T16:18:10+09:00. 직전 파일 커밋 2026-11-19T03:00:33+09:00 (dc5f347ae87f5156247ea14d40ab2b61209b6fc8).
+//! 36384689 원본의 칸·여백·글줄에서 계산한 상대 거리. 2026-12-20 KST 한컴 2022·2024
+//! 두 인쇄본의 600dpi 선 경계와 PDFium 글자 원점을 대조했다. 96dpi 환산 시 표 아래끝
+//! 800.16px부터 `붙임` 줄 827.20px까지 27.04px, 마지막 행 높이 34.24px다.
+//! 후속 문단에 여유를 둔 대조와 크기 보호 대조는 같은 모델의 한 조건만 바꾼다.
+//! 이 변형에는 독립 인쇄본이 없어 원본 행·문단 사이의 관계만 검사한다.
+//! 기존 절대 좌표의 선행 자료는 아래 mydocs/pr/assets/의 96dpi 2px 실루엣 raw다.
+//! 수치는 Native / fresh WASM 순서이며 이 변경의 측정과 구분한다.
+//! - issue7642/bitmap_visible_palette_20261019/의 78494(74쪽) 20쪽 96.95049 / 96.95624%,
+//!   전쪽 최저 94.95118 / 94.80658%. 위치는 한컴 PDF의 괘선으로 대조했다.
+//! - issues7777_7787/의 7784-76076-hwp(82쪽) 34쪽 99.93 / 99.93%, 최저 98.91 / 98.94%.
+//! - issue7728/phase10-all-pages-98-20261106/의 70833(18쪽) 12쪽 99.84 / 99.84%,
+//!   13쪽 99.97 / 99.97%, 최저 98.83905 / 98.83565%.
+//! - planet6897_green_20261002/의 hy_ladder3(2쪽) 1쪽 90.86083 / 90.86083%(최저),
+//!   2쪽 100 / 100%. 이 원본은 표 뒤 문단이 어느 쪽에 속하는지만 검사한다.
 //! 전체 피델리티 미달의 차단 검사만 #7445(comment5981655880)로 이관했습니다. 나머지 검사는 유지합니다.
 //! [#7418] 저장 줄 없는 문서에서 표 host 글·칸 조각의 기하를 한/글 출력에 맞춘다.
 //!
-//! 모든 기대값은 같은 원본의 한/글 PDF(`pdf/` 정본)에서 잰 좌표다(px@96dpi, 허용 2px —
-//! Visual Sweep 실루엣 판정과 같은 관용). 두 문서 모두 HWP5 저장본이지만 본문·칸 문단에
-//! `LINE_SEG` 가 없어 rhwp 가 직접 조판한다.
+//! 기존 절대 좌표는 같은 원본의 한/글 PDF(`pdf/` 정본)에서 쟀다(px@96dpi, 허용 2px —
+//! Visual Sweep 실루엣 판정과 같은 관용). 78494·76076·70833의 대상 표 호스트와 칸에는
+//! 저장 `LINE_SEG` 가 없어 rhwp가 직접 조판한다.
 //!
 //! | 검사 | 원인 | 수정 전 |
 //! |---|---|---|
@@ -180,31 +196,35 @@ fn continued_list_paragraph_lines_keep_the_marker_area() {
     near(line.1, 266.7, 1.5, "70833 13쪽 이어진 줄 x");
 }
 
-/// host 줄 뒤 줄간격은 한 번만 붙는다. 36384689 칸[2] 의 TAC 표 host 문단은 저장 줄이 없어
-/// rhwp 가 줄을 합성하고, 그 합성 줄의 줄간격(600 HU)을 배치가 이미 전진시킨다. 뒤 문단은
-/// 한/글 저장 사다리 그대로 host 줄 위끝 + vertpos 30040 HU(400.5px) 에 선다 — 저장 줄이
-/// **아예 없는** host(70833)에만 줄간격을 따로 더한다.
+/// 36384689의 셋째 칸. 저장 줄이 없는 표 문단은 위아래 바깥 여백을 포함해
+/// 합성한다. 합성 줄에 이미 포함된 600 HU를 뒤 문단으로 갈 때 더하면 안 된다.
 #[test]
 fn host_line_spacing_is_not_added_again_over_a_synthesized_host_line() {
     let core = load(DOC_36384689);
     let root = page(&core, 0);
-    let host_top = nodes(&root)
+    let table = nodes(&root)
         .into_iter()
-        .find_map(|n| match &n.node_type {
-            RenderNodeType::Table(t) if t.row_count == 8 && t.col_count == 3 => Some(n.bbox.y),
-            _ => None,
-        })
+        .find(|n| matches!(&n.node_type, RenderNodeType::Table(t) if t.row_count == 8 && t.col_count == 3))
         .expect("칸[2] 의 8×3 중첩 표");
     let all = lines(&root);
     let line = all
         .iter()
         .find(|(_, _, t)| t.starts_with("붙임"))
         .expect("`붙임` 줄");
+    // 칸 위 안 여백 141 HU와 표 위 바깥 여백 141 HU는 별개다.
     near(
-        line.0 - host_top,
-        30040.0 * 96.0 / 7200.0,
+        table.bbox.y - row_top(&root, 0, 2),
+        (141.0 + 141.0) / 75.0,
         1.0,
-        "36384689 `붙임` 줄 − host 줄 위끝",
+        "36384689 셋째 칸 위끝에서 중첩 표 위끝까지",
+    );
+    // 저장 vertpos 30040 HU는 표 위끝이 아닌 문단 원점 기준이며 옛 표 높이를
+    // 포함한다. 실제 표 아래끝부터 아래 여백 + 줄간격 한 번 + 빈 줄을 잰다.
+    near(
+        line.0 - (table.bbox.y + table.bbox.height),
+        (141.0 + 600.0 + 800.0 + 480.0) / 75.0,
+        1.0,
+        "36384689 `붙임` 줄 − 중첩 표 아래끝",
     );
 
     // 셀 글줄을 새로 계산한 표도 옛 host 줄높이로 다시 압축해서는 안 된다.
@@ -244,4 +264,99 @@ fn host_line_spacing_is_not_added_again_over_a_synthesized_host_line() {
             .all(|node| !matches!(node.node_type, RenderNodeType::Table(_))),
         "원본의 글자처럼 취급 표를 임의로 분할하지 않는다"
     );
+}
+
+/// 같은 문서에서 칸의 실측으로 자란 행과, 저장 칸 높이로 닫히는 행을 구별한다.
+#[test]
+fn nested_inline_rows_keep_content_growth_without_an_object_height_surplus() {
+    let root = page(&load(DOC_36384689), 0);
+    let tables = nodes(&root);
+    let cell_height = |rows, cols, row| {
+        let table = tables
+            .iter()
+            .find(|n| {
+                matches!(
+                    &n.node_type,
+                    RenderNodeType::Table(t) if t.row_count == rows && t.col_count == cols
+                )
+            })
+            .expect("중첩 표");
+        table
+            .children
+            .iter()
+            .find_map(|n| match &n.node_type {
+                RenderNodeType::TableCell(cell) if cell.row == row && cell.col == 0 => {
+                    Some(n.bbox.height)
+                }
+                _ => None,
+            })
+            .expect("첫 열 칸")
+    };
+    // 결재란 첫 행은 두 줄과 위아래 안 여백이 2018 HU보다 크다.
+    near(
+        cell_height(6, 5, 0),
+        (1600.0 + 1000.0 + 282.0) / 75.0,
+        1.0,
+        "36384689 결재란의 두 줄을 담은 첫 행",
+    );
+    // 피해 내역 표는 병합 칸까지 정확히 닫힌다. 개체 높이 27878 HU와
+    // 행 합 27331 HU의 차이 547 HU를 마지막 행에 다시 붙이지 않는다.
+    near(
+        cell_height(8, 3, 7),
+        2576.0 / 75.0,
+        1.0,
+        "36384689 참고사항 행의 칸 높이",
+    );
+}
+
+/// 원본의 다음 줄이 옛 표 바로 뒤에 놓이지 않았거나 개체 크기를 고정한 경우.
+#[test]
+fn an_independent_successor_or_protected_table_keeps_its_own_frame() {
+    use rhwp::model::control::Control;
+    for protected in [false, true] {
+        let mut core = load(DOC_36384689);
+        let mut doc = core.document().clone();
+        let Control::Table(outer) = &mut doc.sections[0].paragraphs[0].controls[2] else {
+            panic!("바깥 표");
+        };
+        let cell = outer.cells.iter_mut().find(|cell| cell.row == 2).unwrap();
+        let Control::Table(inner) = &mut cell.paragraphs[0].controls[0] else {
+            panic!("칸[2]의 중첩 표");
+        };
+        if protected {
+            inner.common.size_protect = true;
+        } else {
+            for paragraph in &mut cell.paragraphs[1..] {
+                for line in &mut paragraph.line_segs {
+                    line.vertical_pos += 750;
+                }
+            }
+        }
+        let saved_top = cell.paragraphs[2].line_segs[0].vertical_pos;
+        core.set_document(doc);
+        let root = page(&core, 0);
+        let y = lines(&root)
+            .into_iter()
+            .find(|(_, _, t)| t.starts_with("붙임"))
+            .unwrap()
+            .0;
+        near(
+            y - row_top(&root, 0, 2),
+            (141.0 + f64::from(saved_top)) / 75.0,
+            1.0,
+            "저장 원점이 독립적인 뒤 문단",
+        );
+        if protected {
+            let h = nodes(&root)
+                .into_iter()
+                .find_map(|n| match &n.node_type {
+                    RenderNodeType::Table(t) if t.row_count == 8 && t.col_count == 3 => {
+                        Some(n.bbox.height)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            near(h, 27878.0 / 75.0, 1.0, "보호된 표 선언 높이");
+        }
+    }
 }

@@ -6942,7 +6942,8 @@ impl LayoutEngine {
                 // 선언을 낡은 값으로 보고 늘리지 않는다. 법제처 HWPX 머리글/꼬리글(1×1·1×3)은 cellSz
                 // 26.4px 인데 `hp:sz` 가 758.0px 로 남아 있어, 이 검사가 없으면 행이 758.0px 로 부풀고
                 // 꼬리글이 쪽 밖으로 밀린다.
-                // 배수 기준 미만의 격차(샘플 코퍼스에서 최대 9%)는 반올림·측정 오차 범위로 보고 종전대로
+                // 저장 줄 없는 단독 중첩 표는 칸과 행의 경계가 일치하면 그 높이를 따른다.
+                // 그 밖의 배수 기준 미만 격차는 반올림·측정 오차 범위로 보고 종전대로
                 // 표 선언까지 늘린다. 떠 있는(비-TAC) 표도 대상이 아니다 — 쪽 아래 정렬 고정 틀은 표
                 // 선언이 바깥 높이를 정하고 배치가 그 높이를 쓴다(issue_1658 관악구: 선언 357.2px·칸 합
                 // 351.4px, 한글 실측으로 쪽 하단 배치를 고정한 시험). 비-TAC 에서 칸 선언을 권위로 삼을
@@ -6950,9 +6951,10 @@ impl LayoutEngine {
                 if table.common.treat_as_char
                     && self.table_height_is_stale_against_cell_rows(
                         table,
-                        row_heights.len(),
+                        row_heights,
                         current,
                         target_row_sum,
+                        resolve_unmeasured_rows,
                     )
                 {
                     return;
@@ -6984,19 +6986,35 @@ impl LayoutEngine {
     ///
     /// Why: `fit_row_heights_to_common_height` 가 낡은 표 선언으로 마지막 행을 부풀리지 않게 한다.
     /// `HeightMeasurer::measure_table` 의 "칸 선언이 모든 행을 담으면 칸 선언이 권위" 원칙을 미측정 경로의
-    /// TAC 표에 적용하되, 표 선언이 칸 선언 합의 `STALE_COMMON_HEIGHT_FACTOR` 배를 넘는 경우로 한정한다.
-    /// 참 조건: 앞 `row_count` 행이 모두 유효한 선언(0 도 미설정 센티넬 0x8000_0000 이상도 아님)을 갖고,
+    /// TAC 표에 적용한다. 합성 줄의 단독 표가 칸 선언으로 닫히면 그 경계가 우선한다.
+    /// 머리글·꼬리글 등 나머지 표의 참 조건: 앞 `row_count` 행이 모두 유효한 선언(0 도 미설정 센티넬 0x8000_0000 이상도 아님)을 갖고,
     /// 내용 반영 행합(`content_row_sum`)이 선언 합 + 0.5px 이내(내용이 행을 키우지 않음)이며,
     /// 표 선언이 가리키는 행합(`target_row_sum`)이 선언 합의 배수 기준을 넘는다.
     /// 시험: `tests/cases/header_footer_table_stale_common_height_contract.rs`.
     fn table_height_is_stale_against_cell_rows(
         &self,
         table: &crate::model::table::Table,
-        row_count: usize,
+        rows: &[f64],
         content_row_sum: f64,
         target_row_sum: f64,
+        resolve_unmeasured_rows: bool,
     ) -> bool {
+        let row_count = rows.len();
         let raw_rows = self.indexed_raw_row_heights(table);
+        let profile = self.profile.get();
+        if resolve_unmeasured_rows
+            && profile.hwpx_stored_layout()
+            && !profile.session_edited()
+            && self
+                .render_normalization
+                .borrow()
+                .has_synthetic_table_line(table)
+            && crate::renderer::table_row_frame::inline_cells_close_at_rows(
+                table, rows, &raw_rows, self.dpi,
+            )
+        {
+            return true;
+        }
         let all_rows_declared = raw_rows.len() >= row_count
             && raw_rows
                 .iter()
@@ -12239,8 +12257,6 @@ content_cell_y + pad_top + match cell.vertical_align {
                         cell.paragraphs.get(wrap_successor.unwrap_or(cp_idx + 1))
                     {
                         if let Some(next_seg) = next_para.line_segs.first() {
-                            let next_vpos_y =
-                                text_y_start + hwpunit_to_px(next_seg.vertical_pos, self.dpi);
                             // layout_table 기반 para_y와 다음 문단 vpos 중
                             // 더 큰 값 사용 (표가 LINE_SEG보다 클 수 있으므로)
                             // [#6044] 저장 vpos 는 한글 줄 top 이라 spacing_before 가
@@ -12286,6 +12302,22 @@ content_cell_y + pad_top + match cell.vertical_align {
                                     para_y = y;
                                 }
                             }
+                            // 합성 표 줄을 원본보다 줄여 그린 경우, 바로 이어지는
+                            // 저장 원점이 그 차이를 다시 최소 높이로 만들지 않게 한다.
+                            let next_top = (cp_idx == 0
+                                && host_owned_here
+                                && wrap_successor.is_none()
+                                && owns_tac_host_end)
+                                .then(|| {
+                                    tac_host_end::projected_successor_top(
+                                        &cell.paragraphs[cp_idx],
+                                        composed,
+                                        next_seg.vertical_pos,
+                                    )
+                                })
+                                .flatten()
+                                .unwrap_or(next_seg.vertical_pos);
+                            let next_vpos_y = text_y_start + hwpunit_to_px(next_top, self.dpi);
                             para_y = para_y.max(next_vpos_y - next_spacing_before);
                         }
                     }

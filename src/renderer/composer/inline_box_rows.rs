@@ -35,6 +35,7 @@ pub(super) fn normalized_host_with_table_height(
     match normalized_host_with_table_height_with_storage(
         source,
         styles,
+        false,
         |table, index| Ok(measure(table, index)),
         &crate::storage::Unbounded,
     ) {
@@ -45,6 +46,7 @@ pub(super) fn normalized_host_with_table_height(
 pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::Storage>(
     source: &Paragraph,
     styles: &ResolvedStyleSet,
+    synthetic_table_line: bool,
     mut measure: impl FnMut(&Table, usize) -> Result<Option<i32>, S::Error>,
     storage: &S,
 ) -> Result<Option<Paragraph>, S::Error> {
@@ -115,7 +117,9 @@ pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::
                         // 높이로 그리고 줄도 그만큼만 차지한다(`inline_control_occupied_size_hwp`
                         // 와 같은 규칙). 선언은 내용이 넘칠 때만 행에 밀려 커진다.
                         let height = crate::storage::optional(measure(table, index), failure)??;
-                        shrunk_to_table = owns_row && height < declared;
+                        // 합성 줄에는 개체 선언 외의 저장 높이가 없다. 더 작은 행 합으로
+                        // 그릴 때도 본체와 바깥 여백을 함께 반영해 뒤 문단을 전진시킨다.
+                        shrunk_to_table = (owns_row || synthetic_table_line) && height < declared;
                         if height > declared || shrunk_to_table {
                             table_height = Some(u32::try_from(height).ok()?);
                         }

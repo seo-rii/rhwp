@@ -99,6 +99,12 @@ pub struct NestedTableWidthProjection {
     table_pointer: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellTableHost {
+    SyntheticTableLine,
+    Other,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RenderNormalizationOverlay {
     nested_table_widths_by_path: HashMap<RenderPath, Arc<NestedTableWidthProjection>>,
@@ -110,7 +116,7 @@ pub struct RenderNormalizationOverlay {
     expanded_inline_host_tables_by_pointer: HashSet<usize>,
     nested_tables_with_reflowed_hosts: HashSet<usize>,
     /// 칸 안에 놓인 표. 호스트 칸의 저장 프레임 안에서 개체 상자가 첫 조각을 증언한다.
-    cell_hosted_tables_by_pointer: HashSet<usize>,
+    cell_table_hosts: HashMap<usize, CellTableHost>,
     stored_nested_text_frames_by_pointer: HashMap<usize, Arc<StoredNestedTextFrames>>,
     /// 주소 키 메모가 키로 받는 원본·정규화 사본의 주소 범위.
     source_memory: source_memory::SourceMemory,
@@ -316,9 +322,22 @@ impl RenderNormalizationOverlay {
                     let Control::Table(nested) = control else {
                         continue;
                     };
-                    storage.reserve_set(&mut self.cell_hosted_tables_by_pointer, 1)?;
-                    self.cell_hosted_tables_by_pointer
-                        .insert(nested.as_ref() as *const Table as usize);
+                    // 저장 줄이 없는 단독 표의 합성 줄은 개체 높이에서 만들어진다.
+                    // 따라서 그 줄 자체는 칸 선언보다 큰 표 높이의 근거가 아니다.
+                    let host = if !host_reflowed
+                        && paragraph.text.is_empty()
+                        && paragraph.controls.len() == 1
+                        && !paragraph.cell_format_vpos_dirty
+                        && !paragraph.cell_lines_edited
+                        && super::para_has_no_stored_line_segs(paragraph)
+                    {
+                        CellTableHost::SyntheticTableLine
+                    } else {
+                        CellTableHost::Other
+                    };
+                    storage.reserve_map(&mut self.cell_table_hosts, 1)?;
+                    self.cell_table_hosts
+                        .insert(nested.as_ref() as *const Table as usize, host);
                     if host_reflowed {
                         storage.reserve_set(&mut self.nested_tables_with_reflowed_hosts, 1)?;
                         self.nested_tables_with_reflowed_hosts
@@ -851,6 +870,11 @@ impl RenderNormalizationOverlay {
             .contains(&(table as *const Table as usize))
     }
 
+    pub(crate) fn has_synthetic_table_line(&self, table: &Table) -> bool {
+        self.cell_table_hosts.get(&(table as *const Table as usize))
+            == Some(&CellTableHost::SyntheticTableLine)
+    }
+
     /// 부모 폭 변경 전의 개체 선언은 현재 첫 조각의 물리 프레임을 인증하지 않는다.
     /// 측정·행 유닛·실제 배치는 같은 출처 판정을 거친 결과를 소비한다.
     pub(crate) fn stored_opening_row_frame(
@@ -862,8 +886,8 @@ impl RenderNormalizationOverlay {
         }
         super::float_placement::stored_plain_opening_row_frame(
             table,
-            self.cell_hosted_tables_by_pointer
-                .contains(&(table as *const Table as usize)),
+            self.cell_table_hosts
+                .contains_key(&(table as *const Table as usize)),
         )
     }
 }
