@@ -353,6 +353,9 @@ pub(super) fn draw_svg_fragment(
                 0,
                 0,
                 sampling,
+                // A recorded PDF has no device pixel grid. Preserve the requested
+                // raster scale there and let printer surfaces use their canvas.
+                sampling.direct_pdf.then_some(raster_scale),
             );
         }
     }
