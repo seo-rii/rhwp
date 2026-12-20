@@ -108,6 +108,7 @@ impl TypesetState {
             prefilled_paras,
             prefilled_line_prefixes,
             pre_emitted_host_paras,
+            offset_spent_hosts,
             restart_block_table_para,
             pre_emitted_host_heights,
             pre_emitted_host_content_heights,
@@ -312,6 +313,7 @@ impl TypesetState {
         prefilled_paras.append(&mut key, storage)?;
         prefilled_line_prefixes.append(&mut key, storage)?;
         pre_emitted_host_paras.append(&mut key, storage)?;
+        offset_spent_hosts.append(&mut key, storage)?;
         restart_block_table_para.append(&mut key, storage)?;
         pre_emitted_host_heights.append(&mut key, storage)?;
         pre_emitted_host_content_heights.append(&mut key, storage)?;
