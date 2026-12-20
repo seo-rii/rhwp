@@ -733,17 +733,34 @@ impl SkiaLayerRenderer {
         character: char,
     ) -> crate::renderer::font_decision::BackendDecision {
         use super::font_lookup::{
-            font_style_for_text, resolve_typeface_for_character, text_typeface_candidates_for_style,
+            font_style_for_text, resolve_typeface_for_character,
+            text_typeface_candidates_for_source, text_typeface_candidates_for_style,
         };
 
         let requested = crate::renderer::native_font_family_for_style(style);
-        let (mut candidates, typefaces) = text_typeface_candidates_for_style(
-            &self.font_mgr,
-            &self.system_families,
-            &self.custom_typefaces,
-            &self.bundled_typefaces,
-            style,
-        );
+        // 요청 이름은 원본 그대로 두고, 측정에서 별도 공급자를 정한 낱글자만
+        // 실제 text_replay의 font_for_text와 같은 후보 순서로 관측한다.
+        let (mut candidates, typefaces) = if let Some(family) =
+            crate::renderer::measured_glyph_supplier::family_for_char(style, character)
+        {
+            text_typeface_candidates_for_source(
+                &self.font_mgr,
+                &self.system_families,
+                &self.custom_typefaces,
+                &self.bundled_typefaces,
+                family,
+                font_style_for_text(style),
+                style.source_font_is_ttf,
+            )
+        } else {
+            text_typeface_candidates_for_style(
+                &self.font_mgr,
+                &self.system_families,
+                &self.custom_typefaces,
+                &self.bundled_typefaces,
+                style,
+            )
+        };
         let selected = resolve_typeface_for_character(
             &typefaces,
             character,

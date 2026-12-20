@@ -569,15 +569,7 @@ pub(super) fn resolve_typeface_for_character<'a>(
     };
     // 한컴 2020 인쇄본에서 맑은 고딕의 작은 네모는 보통·굵게 모두 함초롬돋움으로 찍힌다.
     // 표시용으로만 대체한 단일 기호의 잉크에 한정한다. 원본 글꼴의 cmap과 조판 폭은 추정하지 않는다.
-    if character == '▪'
-        && text_style.is_some_and(|request| {
-            request.malgun_square_ink
-                && !request.hangul2024_layout
-                && !request.glyph_fallback_advance_explicit
-                && request.selected_primary_font_program.is_none()
-                && request.native_otf_metrics.is_none()
-        })
-    {
+    if character == '▪' && text_style.is_some_and(|request| request.uses_malgun_print_symbols()) {
         if let Some(ink) = match_supplied_family(custom, "HCR Dotum", style)
             .filter(|face| {
                 let supplied = face.font_style();

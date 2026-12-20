@@ -1,3 +1,5 @@
+//! 관계형. 갱신 2026-12-20T13:42:31+09:00. 직전 변경 0d715419c660f5d00db1e6fde000d0a544ed414b (2026-12-20T10:35:31+09:00).
+//! 합성한 슬롯별 프로그램 지정의 우선순위와 U+2027의 측정·그리기 후보가 일치하는지 검사한다.
 //! 관계형. 갱신 2026-12-20T10:26:40+09:00. 직전 변경 ed9bee7ab202e6df1f2bd4003457104b206b285a (2026-12-20T10:19:06+09:00).
 //! 합성한 명시 프로그램 조회명 두 가지에서 사용자 선택을 보존하는지 추가 검증한다.
 //! 관계형. 교육혁신선도지역 9쪽 글머리표의 조판과 표시용 대체 글꼴 선택을 분리한다.
@@ -43,9 +45,19 @@ fn renderer(primary: &str, supply: bool) -> SkiaLayerRenderer {
 }
 
 fn sample(source: &str, compat_2024: bool, explicit: bool, hft: bool) -> DocumentCore {
+    symbol_sample(source, compat_2024, explicit, hft, "▪")
+}
+
+fn symbol_sample(
+    source: &str,
+    compat_2024: bool,
+    explicit: bool,
+    hft: bool,
+    symbol: &str,
+) -> DocumentCore {
     let mut core = DocumentCore::new_empty();
     core.create_blank_document_native().unwrap();
-    core.insert_text_native(0, 0, 0, "▪").unwrap();
+    core.insert_text_native(0, 0, 0, symbol).unwrap();
     let mut doc = core.document().clone();
     doc.provenance.format = rhwp::model::provenance::SourceFormat::Hwpx;
     for f in doc.doc_info.font_faces.iter_mut().flatten() {
@@ -72,19 +84,26 @@ fn sample(source: &str, compat_2024: bool, explicit: bool, hft: bool) -> Documen
 }
 
 fn resolved(core: &DocumentCore, renderer: &SkiaLayerRenderer) -> String {
+    observed(core, renderer, "▪")["paint"]["native"]["resolved"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn observed(core: &DocumentCore, renderer: &SkiaLayerRenderer, symbol: &str) -> serde_json::Value {
     let trace: serde_json::Value = serde_json::from_str(
         &renderer
             .get_font_decision_trace(core, 0, r#"{"maxCharacters":8}"#)
             .unwrap(),
     )
     .unwrap();
-    let row = trace["records"]
+    trace["records"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["source"]["character"] == "▪")
-        .unwrap();
-    row["paint"]["native"]["resolved"].as_str().unwrap().into()
+        .find(|r| r["source"]["character"] == symbol)
+        .unwrap()
+        .clone()
 }
 
 #[test]
@@ -142,5 +161,60 @@ fn an_explicit_display_program_takes_precedence_over_automatic_ink() {
         ))
         .unwrap();
         assert_eq!(resolved(&core, &renderer), DISPLAY, "{query}");
+    }
+}
+
+#[test]
+fn a_scoped_program_does_not_need_a_query_to_preserve_the_display_choice() {
+    let supplied = renderer(DISPLAY, true);
+    for symbol in ["▪", "‧"] {
+        let mut core = symbol_sample("맑은 고딕", false, false, false, symbol);
+        let record = observed(&core, &supplied, symbol);
+        let slot = record["document"]["languageSlot"].as_u64().unwrap() as usize;
+        let id = record["source"]["charShapeId"].as_u64().unwrap() as usize;
+        let font = core.document().doc_info.char_shapes[id].font_ids[slot];
+        for query in [Some("Pretendard-Regular"), None] {
+            let mut choice = serde_json::json!({
+                "languageSlot":slot, "fontId":font, "source":"맑은 고딕",
+                "target":"Pretendard-Regular", "programId":"scoped-regular"
+            });
+            if let Some(name) = query {
+                choice["query"] = name.into();
+            }
+            let config = serde_json::json!({
+                "id":"scoped", "preserveSourceMetrics":true, "substitutions":{},
+                "documentSubstitutions":[choice]
+            });
+            core.set_font_environment(Some(
+                FontEnvironment::from_json(&config.to_string()).unwrap(),
+            ))
+            .unwrap();
+            let row = observed(&core, &supplied, symbol);
+            if symbol == "▪" {
+                assert_eq!(row["paint"]["native"]["resolved"], DISPLAY, "{query:?}");
+            } else {
+                assert_ne!(
+                    row["layoutMetric"]["aliasResolvedFace"], "HCR Dotum",
+                    "{query:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn point_observer_starts_with_the_measured_paint_family() {
+    let core = symbol_sample("맑은 고딕", false, false, false, "‧");
+    for supplied in [false, true] {
+        let face = renderer(DISPLAY, supplied);
+        let record = observed(&core, &face, "‧");
+        let metric = &record["layoutMetric"];
+        assert_eq!(metric["aliasResolvedFace"], "HCR Dotum", "{metric}");
+        let paint = &record["paint"]["native"];
+        // 실제 파일이 없거나 글리프가 없을 때는 이 사다리의 다음 후보로 넘어간다.
+        assert_eq!(
+            paint["candidates"][0], metric["aliasResolvedFace"],
+            "{paint}"
+        );
     }
 }

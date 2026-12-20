@@ -1,3 +1,9 @@
+//! 관계형·고정형. 맑은 고딕 기호 슬롯의 U+2027 전진과 인쇄 공급자를 보통·굵게에서 대조한다.
+//! 갱신 2026-12-20T12:22:04+09:00. 직전 변경 4c5f8f36e0b4e7d73a083f88f9f0bccec411fd62 (2026-12-20T06:49:39+09:00).
+//! 2026-12-20 KST, 아래 institution-086의 원본·한컴 2020 Print, 2022 호환, PDFium 96dpi
+//! 2px 실루엣 raw. 변경 전 b613b1f7a6f의 전 1쪽 최저 Native 99.95836%, fresh WASM 99.94051%.
+//! 원본 기호 2개의 공급 글꼴은 HCRDotum이고 인쇄 전진은 각각 288/1000em이다.
+//! 변형한 굵기·기울임·호환 버전·명시 공급은 합성 대조이며 독립적인 쪽 인쇄 좌표를 가정하지 않는다.
 //! 관계형·고정형 검사. 글머리표의 글자 크기 대비 전진폭 및 보통 6개와 굵게 4개.
 //! 주석 갱신 2026-12-19T22:21:09+09:00. 직전 파일 커밋 2026-12-13T09:03:20+09:00 (68e9ec43275f8d611ccb1562eac3f410e5abc5b0).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-12, fresh WASM 2026-12-13.
@@ -20,21 +26,37 @@ use rhwp::{
 };
 use serde_json::Value;
 
-#[test]
-fn substituted_malgun_spots_keep_the_suppliers_width_in_both_weights() {
+fn regional_bullets() -> DocumentCore {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/institution-rendering/regional-bullets-source-host.hwpx");
-    let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
-    core.set_hangul2024_compat(false);
-    core.set_font_environment(Some(FontEnvironment::from_json(
-        r#"{"id":"spot-display-only","preserveSourceMetrics":true,"substitutions":{"맑은 고딕":"Pretendard-Regular"}}"#,
-    ).unwrap())).unwrap();
-    let trace: Value = serde_json::from_str(
+    DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn trace(core: &mut DocumentCore, compat_2024: bool, explicit: bool) -> Value {
+    core.set_hangul2024_compat(compat_2024);
+    let mut config = serde_json::json!({
+        "id": "spot-display-only", "preserveSourceMetrics": true,
+        "substitutions": {"맑은 고딕": "Pretendard-Regular"}
+    });
+    if explicit {
+        config["glyphFallbacks"] = serde_json::json!({"Pretendard-Regular": ["Haansoft Batang"]});
+    }
+    core.set_font_environment(Some(
+        FontEnvironment::from_json(&config.to_string()).unwrap(),
+    ))
+    .unwrap();
+    serde_json::from_str(
         &core
             .get_font_decision_trace_native(0, r#"{"maxCharacters":4096}"#)
             .unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn substituted_malgun_spots_keep_the_suppliers_width_in_both_weights() {
+    let mut core = regional_bullets();
+    let trace = trace(&mut core, false, false);
     let mut counts = [0usize; 2];
     for record in trace["records"].as_array().unwrap() {
         if record["source"]["character"] != "⦁" {
@@ -79,4 +101,64 @@ fn spot_does_not_override_the_legacy_fullwidth_contract() {
     let hft = width(&style);
     assert!((hft - style.font_size).abs() < 0.06);
     assert!((ttf / hft - 0.97).abs() < 0.004);
+}
+
+fn hyphenation_points(result: &Value) -> Vec<&Value> {
+    let points: Vec<_> = result["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["source"]["character"] == "‧")
+        .collect();
+    assert_eq!(points.len(), 2);
+    points
+}
+
+#[test]
+fn malgun_hyphenation_point_uses_the_observed_print_advance() {
+    let mut core = regional_bullets();
+    let regular = trace(&mut core, false, false);
+    let mut bold = core.document().clone();
+    for record in hyphenation_points(&regular) {
+        let id = record["source"]["charShapeId"].as_u64().unwrap() as usize;
+        assert!(!core.document().doc_info.char_shapes[id].bold);
+        bold.doc_info.char_shapes[id].bold = true;
+    }
+    let check = |core: &DocumentCore, result: &Value, is_bold: bool| {
+        for record in hyphenation_points(result) {
+            assert_eq!(record["document"]["face"], "맑은 고딕");
+            let id = record["source"]["charShapeId"].as_u64().unwrap() as usize;
+            let slot = record["document"]["languageSlot"].as_u64().unwrap() as usize;
+            let shape = &core.document().doc_info.char_shapes[id];
+            assert_eq!(shape.bold, is_bold);
+            let em = f64::from(shape.base_size) * f64::from(shape.relative_sizes[slot]) / 100.0;
+            let metric = &record["layoutMetric"];
+            assert_eq!(metric["widthSource"], "metricGlyphFallback", "{metric}");
+            assert_eq!(metric["aliasResolvedFace"], "HCR Dotum");
+            let base = metric["baseAdvanceHwpunit"].as_f64().unwrap();
+            assert!((base - em * 0.288).abs() <= 1.0, "{metric}");
+        }
+    };
+    check(&core, &regular, false);
+    core.set_document(bold);
+    let result = trace(&mut core, false, false);
+    check(&core, &result, true);
+}
+
+#[test]
+fn newer_compatibility_explicit_supply_and_italic_do_not_inherit_the_point_metric() {
+    let mut core = regional_bullets();
+    let newer = trace(&mut core, true, false);
+    let explicit = trace(&mut core, false, true);
+    let mut doc = core.document().clone();
+    for record in hyphenation_points(&explicit) {
+        let id = record["source"]["charShapeId"].as_u64().unwrap() as usize;
+        doc.doc_info.char_shapes[id].italic = true;
+    }
+    core.set_document(doc);
+    for result in [newer, explicit, trace(&mut core, false, false)] {
+        for record in hyphenation_points(&result) {
+            assert_ne!(record["layoutMetric"]["aliasResolvedFace"], "HCR Dotum");
+        }
+    }
 }

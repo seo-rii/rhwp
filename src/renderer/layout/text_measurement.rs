@@ -1191,7 +1191,7 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             hft_hangul_face: styles.hft_ascii_halfwidth && cs.hft_hangul_face_for_lang(lang_index),
             hft_font_face: cs.hft_hangul_face_for_lang(lang_index),
             hft_fullwidth_dot: cs.hft_fullwidth_dot_for_lang(lang_index),
-            malgun_square_ink: cs.malgun_square_ink
+            malgun_print_symbols: cs.malgun_print_symbols
                 && lang_index == crate::renderer::style_resolver::detect_lang_category('▪'),
             batang_substitute: cs
                 .batang_substitutes
@@ -2959,6 +2959,15 @@ fn measure_scalar_advance<'a>(
                 && !style.italic
                 && (explicit_glyph_primary.is_none() || style.metric_font_family.is_some());
             embedded.metric.and_then(|primary| {
+                // 지역교육 3쪽과 독립 한컴 2020 Print의 맑은 고딕 U+2027은
+                // 보통·굵게 모두 HCRDotum의 288/1000em이다. 표시용 Pretendard의
+                // 504/2048em보다 이 인쇄 전진을 먼저 쓴다. 원본 cmap 결측은 추정하지 않는다.
+                if c == '‧'
+                    && primary.metric.name == "Malgun Gothic"
+                    && style.uses_malgun_print_symbols()
+                {
+                    return Some("HCR Dotum");
+                }
                 font_metrics_data::verified_missing_glyph_supplier(
                     primary.metric,
                     c,
