@@ -6501,19 +6501,27 @@ let body_height=match nested_body_heights
 
         // Measurement and paint consume the same independently closed saved
         // row boxes, before any declared-height fitting can redistribute them.
-        let stored_rows = (!self.session_edited
-            && !self.is_hwp3_variant
-            && !self.render_normalization.table_text_reflowed(table))
-        .then(|| {
-            super::float_placement::stored_complete_row_frame_heights(
-                table,
-                styles,
-                stored,
-                self.hwpx_stored_layout,
-            )
-            .or_else(|| super::float_placement::stored_plain_object_row_frame_heights(table))
-        })
-        .flatten();
+        let stored_rows =
+            if self.is_hwp3_variant || self.render_normalization.table_text_reflowed(table) {
+                None
+            } else if self.session_edited {
+                // 본문을 편집하면 원본 HWP5의 다른 표도 다시 측정한다. 병합 셀이
+                // 행 전체를 덮고 저장한 글줄만으로 표 높이가 닫히는 경우에 한해
+                // 높이 0인 행에 기본 높이를 넣지 않는다 (#9566).
+                if self.is_native_hwp5 && recomposed_rows.is_empty() {
+                    super::float_placement::closed_sparse_text_rows(table)
+                } else {
+                    None
+                }
+            } else {
+                super::float_placement::stored_complete_row_frame_heights(
+                    table,
+                    styles,
+                    stored,
+                    self.hwpx_stored_layout,
+                )
+                .or_else(|| super::float_placement::stored_plain_object_row_frame_heights(table))
+            };
         if let Some(rows) = &stored_rows {
             if !recomposed_rows.is_empty() {
                 // 줄이 바뀐 행만 내용과 여백으로 계산한 높이를 유지한다.
