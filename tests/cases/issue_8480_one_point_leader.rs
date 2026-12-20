@@ -1,3 +1,8 @@
+//! 관계형. 주석 갱신 2026-12-20T09:34:55+09:00. 직전 파일 변경 b613b1f7a6f6edc94133d9d22827a4fa2bae15c1 (2026-12-20T08:56:22+09:00).
+//! #8480 한컴 2024 Print의 65·72·74쪽 제목과 121·123쪽 꼬리말, #2809 한컴 2020 Print의
+//! 첫 쪽에서 같은 기본 영문 이름의 윤고딕 320·330은 원본이 없을 때 한컴바탕으로 진행한다.
+//! #2809 원본은 samples/issues/2809/jubo_20260104.hwp, 정본은 pdf/issue-2809-jubo_20260104-2020.pdf이다.
+//! 별도 프로그램 선택과 글꼴 이름 불일치를 합성해 공급 우선순위를 확인한다. 합성 입력의 독립 출력은 없다.
 //! 관계형. 주석 갱신 2026-12-20T08:53:30+09:00. 직전 변경 6ad165df94f8e9be74b4e0155f651bde19e80f80 (2026-12-20T08:39:46+09:00).
 //! 같은 인쇄본 47·72·74쪽의 윤고딕310 하이픈 36개는 한글·영문 묶음 모두 한컴바탕 전진이다.
 //! 표시 치환과 실제 프로그램 선택을 구별하는 합성 입력도 공개 글자별 결정 추적으로 대조한다.
@@ -171,5 +176,72 @@ fn yoon_gothic_latin_slot_preserves_hyphen_advance_across_display_fonts() {
         let unrelated = advances(&trace(&mut other, text));
         assert_eq!(unrelated.len(), expected.len());
         assert_ne!(unrelated, expected);
+    }
+}
+
+#[test]
+fn missing_yoon_gothic_print_metrics_require_the_matching_legacy_name() {
+    let measure = |mut core: DocumentCore| {
+        let metrics = trace(&mut core, "표-3 F2");
+        ["-", "3", "F", "2"].map(|ch| glyph(&metrics, ch)["finalAdvanceHwpunit"].as_i64().unwrap())
+    };
+    let expected = measure(styled_document("Haansoft Batang", None, false, false, 1, 1));
+    for (source, default) in [("-윤고딕320", "YDIYGO320"), ("-윤고딕330", "YDIYGO330")] {
+        let sample = |bold, italic, edit: fn(&mut Font)| {
+            let mut core = styled_document(source, None, bold, italic, 1, 1);
+            let mut doc = core.document().clone();
+            for font in doc.doc_info.font_faces.iter_mut().flatten() {
+                font.default_name = Some(default.into());
+                edit(font);
+            }
+            core.set_document(doc);
+            core
+        };
+        let regular = || sample(false, false, |_| {});
+        let with_supply = |target: Option<&str>, installed: Option<&str>| {
+            let mut core = regular();
+            let mut env = serde_json::json!({
+                "id": "fallback",
+                "preserveSourceMetrics": true,
+                "substitutions": {},
+            });
+            if let Some(face) = target {
+                env["substitutions"][source] = face.into();
+            }
+            if let Some(face) = installed {
+                env["trueTypeFaces"] = serde_json::json!([face]);
+            }
+            core.set_font_environment(Some(FontEnvironment::from_json(&env.to_string()).unwrap()))
+                .unwrap();
+            core
+        };
+        assert_eq!(measure(regular()), expected, "{source}");
+        assert_eq!(
+            measure(with_supply(Some("NotoSansKR-Regular"), None)),
+            expected,
+            "{source}"
+        );
+        for other in [
+            sample(false, false, |f| f.default_name = None),
+            sample(false, false, |f| f.default_name = Some("YDIYGO310".into())),
+            sample(false, false, |f| f.alt_type = 2),
+            sample(false, false, |f| f.is_embedded = true),
+            sample(false, false, |f| f.alt_name = Some("함초롬바탕".into())),
+            sample(false, false, |f| {
+                f.subst_font = Some(SubstFont {
+                    face: "함초롬바탕".into(),
+                    font_type: 1,
+                    ..Default::default()
+                });
+            }),
+            sample(true, false, |_| {}),
+            sample(false, true, |_| {}),
+            with_supply(Some("Arial"), Some("Arial")),
+            with_supply(Some(source), Some(source)),
+            with_supply(None, Some(source)),
+            with_supply(None, Some(default)),
+        ] {
+            assert_ne!(measure(other), expected, "{source}");
+        }
     }
 }
