@@ -1,3 +1,6 @@
+//! 관계형. 갱신 2026-12-20T16:07:59+09:00. 직전 변경 965a7f7adcf0fbea96bc39932ba38f4d4c9ecc5f (2026-12-20T15:19:35+09:00).
+//! 굵은 서식의 긍정 대조에는 두 기호의 윤곽과 굵은 속성을 확인한 저장소 글꼴을 명시한다.
+//! 보통만 공급한 경우의 대체도 비교한다. 합성 입력이므로 독립 한컴 인쇄본은 없다.
 //! 관계형. 갱신 2026-12-20T15:18:16+09:00. 직전 변경 f62ef9d46710030cf1ca83da9e7e35a146b9f413 (2026-12-20T14:23:28+09:00).
 //! 합성한 굵은 서식에서도 원본 이름으로 두 기호의 공급자를 찾는지 확인한다.
 //! 합성 입력은 한컴 인쇄본이 없어 전쪽 일치율이나 위치를 단언하지 않는다.
@@ -224,7 +227,27 @@ fn point_observer_starts_with_the_measured_paint_family() {
 
 #[test]
 fn bold_decoration_uses_the_declared_malgun_symbol_supplier() {
-    let renderer = renderer(DISPLAY, true);
+    // 보통 글꼴만 제공한 경우와 실제 굵은 글리프를 제공한 경우를 분리한다.
+    let regular_only = renderer(DISPLAY, true);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ink = std::fs::read(
+        root.join("vendor/rhwp-pdf-import-backend/src/fonts/assets/DejaVuSans-Bold.ttf"),
+    )
+    .unwrap();
+    let bold_face = ttf_parser::Face::parse(&ink, 0).unwrap();
+    assert!(bold_face.is_bold());
+    for c in ['▪', '‧'] {
+        let glyph = bold_face.glyph_index(c).unwrap();
+        assert!(bold_face.glyph_bounding_box(glyph).is_some());
+    }
+    let display = std::fs::read(root.join("ttfs/opensource/NotoSansSymbols2-Regular.ttf")).unwrap();
+    let supplied = SkiaLayerRenderer::new()
+        .try_with_font_data(&[display, ink])
+        .unwrap()
+        .with_font_family_alias("Pretendard-Regular", DISPLAY)
+        .unwrap()
+        .with_font_family_alias("HCR Dotum", "DejaVu Sans")
+        .unwrap();
     for symbol in ["▪", "‧"] {
         let mut core = symbol_sample("맑은 고딕", false, false, false, symbol);
         let env = core.font_environment().cloned();
@@ -234,12 +257,16 @@ fn bold_decoration_uses_the_declared_malgun_symbol_supplier() {
         }
         core.set_document(bold);
         core.set_font_environment(env).unwrap();
-        let record = observed(&core, &renderer, symbol);
+        let record = observed(&core, &supplied, symbol);
         assert_eq!(record["document"]["face"], "맑은 고딕");
         let id = record["source"]["charShapeId"].as_u64().unwrap() as usize;
         assert!(core.document().doc_info.char_shapes[id].bold);
+        assert_eq!(
+            record["paint"]["native"]["resolved"], "DejaVu Sans",
+            "{record}"
+        );
         if symbol == "▪" {
-            assert_eq!(record["paint"]["native"]["resolved"], SUPPLIER);
+            assert_eq!(resolved(&core, &regular_only), DISPLAY);
         } else {
             assert_eq!(record["layoutMetric"]["aliasResolvedFace"], "HCR Dotum");
             assert_eq!(record["paint"]["native"]["candidates"][0], "HCR Dotum");
