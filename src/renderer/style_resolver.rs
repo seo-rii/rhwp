@@ -64,6 +64,12 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
     let mut styles = try_resolve_styles_with_variant(&lookup, dpi, profile.hwp3_layout(), storage)?;
     styles.source_hwp3_native = profile.hwp3_native_layout();
     styles.hangul2024_layout = profile.hangul2024_layout();
+    styles.script_metrics = super::script_metrics::ScriptMetricsContract::for_profile(profile);
+    // 독립 동일 입력의 2020은 HCRDotum을 강제하고, 2024는 원 face/대체 face의
+    // 자모 전진을 유지한다. 세대는 기존 명시적 출력 profile에서만 받는다.
+    styles.isolated_jamo_font = (!profile.hangul2024_layout()
+        && document.provenance.format != crate::model::provenance::SourceFormat::Pdf)
+        .then_some(crate::renderer::IsolatedJamoFont::HcrDotum);
     styles.legacy_body_symbols = document.uses_legacy_body_symbols();
     // 한컴 2014 계열(9.x) HWP5도 한양신명조 기호 슬롯의 U+2027을 반각으로 전진한다.
     styles.legacy_hft_symbol_point = document.provenance.format
@@ -317,12 +323,6 @@ pub(crate) fn resolve_styles_with_environment(
     let mut styles = resolve_styles_for_document(document, dpi, environment, profile);
     styles.inferred_ttf_requires_selection =
         environment.is_some_and(|env| env.explicitly_replaces_source_metrics());
-    styles.script_metrics = super::script_metrics::ScriptMetricsContract::for_profile(profile);
-    // 독립 동일 입력의 2020은 HCRDotum을 강제하고, 2024는 원 face/대체 face의
-    // 자모 전진을 유지한다. 세대는 기존 명시적 출력 profile에서만 받는다.
-    styles.isolated_jamo_font = (!profile.hangul2024_layout()
-        && document.provenance.format != crate::model::provenance::SourceFormat::Pdf)
-        .then_some(crate::renderer::IsolatedJamoFont::HcrDotum);
     if !missing_fonts::missing_char_table(document) {
         (
             styles.page_number_char_style_id,
