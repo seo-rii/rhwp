@@ -503,7 +503,8 @@ fn test_resolve_char_style_font_families() {
     );
     assert!(resolved.char_styles[0].metric_face_for_lang(1).is_none());
     document.doc_info.font_faces[1][0].is_embedded = true;
-    let embedded = resolve_styles_for_document(&document, DEFAULT_DPI, None);
+    let embedded =
+        resolve_styles_for_document(&document, DEFAULT_DPI, None, document.layout_profile());
     assert!(embedded.char_styles[0].metric_face_for_lang(1).is_none());
 }
 

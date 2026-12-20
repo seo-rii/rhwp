@@ -39,14 +39,15 @@ pub fn resolve_styles(doc_info: &DocInfo, dpi: f64) -> ResolvedStyleSet {
 }
 
 /// Resolve styles with the document's format-specific style normalization.
-/// Layout provenance itself remains owned by `LayoutCompatibilityProfile` and
-/// is passed separately to consumers that need it.
+/// The caller supplies the effective profile, including session compatibility overrides.
 pub(crate) fn resolve_styles_for_document(
     document: &Document,
     dpi: f64,
     environment: Option<&super::font_environment::FontEnvironment>,
+    profile: crate::model::provenance::LayoutCompatibilityProfile,
 ) -> ResolvedStyleSet {
-    match try_resolve_styles_for_document(document, dpi, environment, &storage::Unbounded) {
+    match try_resolve_styles_for_document(document, dpi, environment, profile, &storage::Unbounded)
+    {
         Ok(styles) => styles,
         Err(never) => match never {},
     }
@@ -56,9 +57,9 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
     document: &Document,
     dpi: f64,
     environment: Option<&super::font_environment::FontEnvironment>,
+    profile: crate::model::provenance::LayoutCompatibilityProfile,
     storage: &S,
 ) -> Result<ResolvedStyleSet, S::Error> {
-    let profile = document.layout_profile();
     let lookup = missing_fonts::try_lookup_context(document, storage)?;
     let mut styles = try_resolve_styles_with_variant(&lookup, dpi, profile.hwp3_layout(), storage)?;
     styles.source_hwp3_native = profile.hwp3_native_layout();
@@ -312,17 +313,11 @@ pub(crate) fn resolve_styles_with_environment(
     environment: Option<&super::font_environment::FontEnvironment>,
     profile: crate::model::provenance::LayoutCompatibilityProfile,
 ) -> ResolvedStyleSet {
-    let mut styles = resolve_styles_for_document(document, dpi, environment);
-    styles.hangul2024_layout = profile.hangul2024_layout();
+    // 인쇄 글꼴 슬롯도 세션에서 선택한 한컴 버전으로 처음부터 해소한다.
+    let mut styles = resolve_styles_for_document(document, dpi, environment, profile);
     styles.inferred_ttf_requires_selection =
         environment.is_some_and(|env| env.explicitly_replaces_source_metrics());
     styles.script_metrics = super::script_metrics::ScriptMetricsContract::for_profile(profile);
-    styles.word_spacing = word_compat::WordSpacing::for_document(
-        crate::model::document_compatibility::DocumentCompatibility::from_records(
-            &document.doc_info,
-        ),
-        profile.hangul2024_layout(),
-    );
     // 독립 동일 입력의 2020은 HCRDotum을 강제하고, 2024는 원 face/대체 face의
     // 자모 전진을 유지한다. 세대는 기존 명시적 출력 profile에서만 받는다.
     styles.isolated_jamo_font = (!profile.hangul2024_layout()
