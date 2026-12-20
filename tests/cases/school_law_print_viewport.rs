@@ -1,3 +1,8 @@
+//! 관계형·고정형. 한컴 2024 Print의 채우기 전후 텍스트 투영과 화면 좌표 대조.
+//! 주석 갱신 2026-12-20T15:16:00+09:00. 직전 파일 커밋 2026-12-20T14:10:39+09:00 (f3c9fee391f656e3979e438701b8a2b87c472f80).
+//! 기준 `samples/hwpx_sample2.hwpx`와 `pdf/hwpx_sample2-2024.pdf`. 호환 2024로 비교한다.
+//! 변경 전 3c568476dfd의 Native, 2026-12-20 KST, PDFium 96dpi 2px 실루엣 raw.
+//! 1쪽 99.77105%, 8쪽 78.62613% (전 29쪽 최저). 아래 좌표의 독립 근거는 PDF cm 연산이다.
 //! 관계형 검사. 화면과 인쇄의 논리 원점·기준선 및 용지 크기로 계산한 배율 비교.
 //! 주석 갱신 2026-12-19T22:21:10+09:00. 직전 파일 커밋 2026-12-13T12:16:02+09:00 (21e5d05ac58db3ee134387977bbee26140590f64).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-13, fresh WASM 2026-12-13.
@@ -89,4 +94,54 @@ fn malgun_hwpx_print_keeps_the_original_paper_frame_with_display_substitution() 
         .build_page_layer_tree_with_profile(0, RenderProfile::Print)
         .unwrap();
     assert!(sample(&print.root, "전자적").unwrap().3.is_none());
+}
+
+#[test]
+fn malgun_hwpx_2024_uses_the_print_dc_precision_at_each_run() {
+    // 실제 한컴 2024 PDF의 첫 장에서 맑은 고딕은 음영을 칠하기 전에는
+    // 0.119935 / -0.119869, 칠한 뒤부터는 0.120 / -0.120을 쓴다.
+    // 가운데 쪽부터 열어도 앞 쪽의 정밀도 전환을 유지해야 한다.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/hwpx_sample2.hwpx");
+    let bytes = std::fs::read(path).unwrap();
+    let display = FontEnvironment::from_json(
+        r#"{"id":"display-only","substitutions":{"맑은 고딕":"Pretendard-Regular"},"preserveSourceMetrics":true}"#,
+    ).unwrap();
+    for env in [None, Some(display)] {
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        core.set_hangul2024_compat(true);
+        core.set_font_environment(env).unwrap();
+        for (page, needles) in [
+            (7, &[("신청 편의", false)][..]),
+            (
+                0,
+                &[
+                    ("건설위치", true),
+                    ("콜센터", false),
+                    ("고객 여러분", false),
+                ][..],
+            ),
+        ] {
+            let print = core
+                .build_page_layer_tree_with_profile(page, RenderProfile::Print)
+                .unwrap();
+            let screen = core
+                .build_page_layer_tree_with_profile(page, RenderProfile::Screen)
+                .unwrap();
+            for &(needle, precise) in needles {
+                let (x, y, bold, frame) = sample(&print.root, needle)
+                    .unwrap_or_else(|| panic!("{}쪽 {needle}", page + 1));
+                assert_eq!(sample(&screen.root, needle), Some((x, y, bold, None)));
+                assert_eq!(
+                    frame.is_some(),
+                    precise,
+                    "{}쪽 {needle}: {frame:?}",
+                    page + 1
+                );
+                if let Some(m) = frame {
+                    assert!((m.a * 0.12 - 0.119935).abs() <= 0.0000005);
+                    assert!((m.d * 0.12 - 0.119869).abs() <= 0.0000005);
+                }
+            }
+        }
+    }
 }

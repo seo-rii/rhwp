@@ -123,7 +123,14 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                             && style.font_family_for_lang(lang) == face.name.as_str()
                     })
                 {
-                    style.font_families_print_text_device_frame[lang] = true;
+                    // 한컴 2024 Print의 hwpx_sample2는 같은 맑은 고딕도 최초
+                    // 채우기 전에는 6자리, 이후에는 3자리 DC 행렬로 출력한다.
+                    // 쪽 사이와 한 쪽 안의 전환은 공통 Print 경로가 처리한다.
+                    if profile.hangul2024_layout() {
+                        style.font_families_source_dc_frame[lang] = true;
+                    } else {
+                        style.font_families_print_text_device_frame[lang] = true;
+                    }
                 }
             }
         }
@@ -677,7 +684,7 @@ pub(crate) fn resolve_styles_with_environment(
                     }
                     style.font_families_source_dc_frame[lang] = preserve_source_metrics
                         && original.embedded != Some(true)
-                        && selected_source_truetype
+                        && (selected_source_truetype || style.font_families_source_dc_frame[lang])
                         && !primary_true_type_program;
                     // 표시용 TrueType을 명시해도 검증된 옛 face의 폭을 보존할 수 있다.
                     // 한컴 Print는 HCI Poppy를 TTF로 기록한 문서에서도 대체 face로
