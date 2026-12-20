@@ -541,6 +541,29 @@ pub(crate) fn resolve_styles_with_environment(
                     if display_only_fonts.contains(&(lang, shape.font_ids[lang]))
                         && !selected_source_programs.contains(&(lang, shape.font_ids[lang]))
                     {
+                        // 2020 Print의 비내장 맑은 고딕 기호 슬롯은 U+25AA를 함초롬돋움으로
+                        // 그렸다. 선언과 표시 대체가 모두 일치할 때만 공용 글자 폭을 유지하고
+                        // 잉크를 선택한다. 카탈로그 조회로 직접 고른 대체 프로그램은 보존한다.
+                        if lang == detect_lang_category('▪') {
+                            style.malgun_square_ink = style.font_families_print_text_device_frame
+                                [lang]
+                                && style.source_ttf_for_lang(lang)
+                                && !style.font_families_glyph_fallback_advance_explicit[lang]
+                                && !profile.hangul2024_layout()
+                                && matches!(
+                                    source_metric_face.as_str(),
+                                    "맑은 고딕" | "Malgun Gothic"
+                                )
+                                && style.font_families[lang] == "Pretendard-Regular"
+                                && environment.is_some_and(|env| {
+                                    env.selected_program_query_for(
+                                        &source_metric_face,
+                                        lang,
+                                        shape.font_ids[lang],
+                                    )
+                                    .is_none()
+                                });
+                        }
                         // 표시용 치환은 원본 TTF/HFT의 폭 표와 추정 규칙을 바꾸지 않는다.
                         // family를 먼저 바꾸면 숫자·영문 슬롯까지 대체 face의 반각
                         // 추정으로 떨어지므로, 치환 전 실제 측정 face와 신뢰·프레임을
@@ -1419,6 +1442,7 @@ pub(crate) fn try_resolve_single_char_style<A: storage::Storage>(
         font_families_source_hft,
         font_families_hft_symbol_program,
         font_families_source_hft_substitute,
+        malgun_square_ink: false,
         batang_substitutes,
         font_families_source_ttf,
         font_families_primary_program: vec![None; LANG_COUNT],

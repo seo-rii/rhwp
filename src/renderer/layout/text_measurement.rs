@@ -1191,6 +1191,8 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             hft_hangul_face: styles.hft_ascii_halfwidth && cs.hft_hangul_face_for_lang(lang_index),
             hft_font_face: cs.hft_hangul_face_for_lang(lang_index),
             hft_fullwidth_dot: cs.hft_fullwidth_dot_for_lang(lang_index),
+            malgun_square_ink: cs.malgun_square_ink
+                && lang_index == crate::renderer::style_resolver::detect_lang_category('▪'),
             batang_substitute: cs
                 .batang_substitutes
                 .get(lang_index)

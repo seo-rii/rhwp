@@ -571,18 +571,9 @@ pub(super) fn resolve_typeface_for_character<'a>(
     // 표시용으로만 대체한 단일 기호의 잉크에 한정한다. 원본 글꼴의 cmap과 조판 폭은 추정하지 않는다.
     if character == '▪'
         && text_style.is_some_and(|request| {
-            request.font_family == "Pretendard-Regular"
-                && matches!(
-                    request.metric_font_family.as_deref(),
-                    Some("맑은 고딕" | "Malgun Gothic")
-                )
-                && request.source_font_is_ttf
-                && !request.source_font_is_hft
-                && !request.italic
+            request.malgun_square_ink
                 && !request.hangul2024_layout
                 && !request.glyph_fallback_advance_explicit
-                && !request.natural_program_metrics
-                && request.original_glyph_metric_family.is_none()
                 && request.selected_primary_font_program.is_none()
                 && request.native_otf_metrics.is_none()
         })
