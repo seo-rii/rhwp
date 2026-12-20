@@ -35,6 +35,7 @@ pub(crate) enum InkShape {
     Ellipse,
     Rectangle,
     Diamond,
+    CircledRightArrow,
     /// 바깥 타원에서 같은 중심의 안쪽 타원(반지름 × `inner`)을 뺀 고리.
     Ring {
         inner: f64,
@@ -57,11 +58,32 @@ pub(crate) fn diamond_vertices(cx: f64, cy: f64, rx: f64, ry: f64) -> [(f64, f64
     ]
 }
 
+/// Wingdings 0xDC. 양봉 농가 복구 자료 4쪽과 교육혁신선도지역 8쪽의
+/// 한컴 2020 Print에서 같은 전진과 윤곽을 확인했다. 왼쪽을 연 원호를
+/// −angle에서 +angle까지 그린 뒤 아래쪽부터 화살표를 따라 닫는다.
+/// 내부는 투명해야 하므로 배경색으로 덧칠하지 않는다.
+pub(crate) fn circled_right_arrow(cx: f64, cy: f64, rx: f64, ry: f64) -> (f64, [(f64, f64); 5]) {
+    let angle = std::f64::consts::PI - (1.0_f64 / 3.0).asin();
+    let neck = cx + rx * (4.0 / 15.0);
+    let tip = cx + rx * (14.0 / 15.0);
+    let half = ry / 3.0;
+    (
+        angle,
+        [
+            (neck, cy + half),
+            (neck, cy + 2.0 * half),
+            (tip, cy),
+            (neck, cy - 2.0 * half),
+            (neck, cy - half),
+        ],
+    )
+}
+
 pub(crate) fn advance_em(source: char) -> Option<f64> {
     match source {
         '\u{f077}' => Some(1183.0 / 2048.0),
         '\u{f09f}' | '\u{f0a7}' => Some(937.0 / 2048.0),
-        '\u{f0a1}' | '\u{f06f}' => Some(1825.0 / 2048.0),
+        '\u{f0a1}' | '\u{f06f}' | '\u{f0dc}' => Some(1825.0 / 2048.0),
         '\u{f06c}' => Some(1529.0 / 2048.0),
         _ => None,
     }
@@ -144,6 +166,7 @@ pub(crate) fn ink(
         // 윤곽 (173,148)..(1358,1332): 가로 반지름 592.5, 세로 592.
         '\u{f06c}' => (InkShape::Ellipse, 765.5, 740.0, 592.5),
         '\u{f0a7}' => (InkShape::Rectangle, 469.0, 740.0, 296.0),
+        '\u{f0dc}' => (InkShape::CircledRightArrow, 913.0, 740.0, 740.0),
         // 안쪽 반지름 592 / 바깥 740.
         '\u{f0a1}' => (
             InkShape::Ring {
