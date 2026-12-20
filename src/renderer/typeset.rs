@@ -2399,7 +2399,7 @@ pub(crate) fn stored_control_only_reset_host(
     profile: crate::model::provenance::LayoutCompatibilityProfile,
 ) -> bool {
     profile.hwp5_stored_pagination_layout()
-        && !profile.session_edited()
+        && !profile.uses_edited_body_rows()
         && para.text.is_empty()
         && !para.stored_text_partition_is_dirty()
         && para
@@ -5159,7 +5159,7 @@ impl TypesetEngine {
         let style = styles.para_styles.get(para.para_shape_id as usize);
         let left = style.map_or(0.0, |s| s.margin_left);
         let right = style.map_or(0.0, |s| s.margin_right);
-        let edited_row = st.profile.uses_edited_inline_rows();
+        let edited_row = st.profile.uses_edited_body_rows();
         let numbered_row = (numbered_stack.is_some()
             && tac_count == para.line_segs.len()
             && !edited_row

@@ -6786,7 +6786,7 @@ impl DocumentCore {
                         section.section_def.hide_empty_line,
                         section.section_def.default_tab_spacing,
                         section.section_def.column_spacing,
-                        profile.uses_edited_inline_rows(),
+                        profile.uses_edited_body_rows(),
                     ))
                     .ok();
                     let old_cache = &self.reflow_cache[idx];
@@ -9631,11 +9631,16 @@ impl DocumentCore {
             .set_show_editor_visuals(show_editor_visuals);
         self.layout_engine
             .set_show_control_codes(show_editor_visuals && self.show_control_codes);
+        let (base_page_content, paragraphs, composed) = self.find_page(page_num)?;
+        // 조판 때와 같은 본문 구역을 기준으로 저장 줄의 소유와 쪽 원점을 정한다.
+        let mut profile = self.effective_layout_profile();
+        if let Some(section) = self.document.sections.get(base_page_content.section_index) {
+            profile = profile.for_body_section(section);
+        }
         // [#2403] 소스분기 파생 일원화 — paginate_pass 와 동일하게 layout_profile
         // 단일 소유 (Issue #1770 규칙 승계). set_layout_profile 의 결합 부수효과
         // (variant → flow spacing_before)는 다음 줄이 종전 순서대로 덮어쓴다.
-        self.layout_engine
-            .set_layout_profile(self.effective_layout_profile());
+        self.layout_engine.set_layout_profile(profile);
         self.layout_engine.set_hwp3_origin_flow_spacing_before(
             uses_hwp3_origin_flow_spacing_before(&self.document),
         );
@@ -9654,7 +9659,6 @@ impl DocumentCore {
                     af.cell_path.clone(),
                 )
             }));
-        let (base_page_content, paragraphs, composed) = self.find_page(page_num)?;
         let master_override = header_footer_override.and_then(|(section_idx, _, apply_to)| {
             crate::document_core::master_page_slot(apply_to).map(|slot| (section_idx, slot))
         });

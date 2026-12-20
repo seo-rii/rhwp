@@ -12805,7 +12805,7 @@ impl LayoutEngine {
                 .get()
                 .hwp5_stored_pagination_layout()
                 || self.profile.get().hwpx_stored_layout())
-                && !self.profile.get().session_edited()
+                && !self.profile.get().uses_edited_body_rows()
                 && hcursor.vpos_page_base.is_some()
                 && matches!(item, PageItem::Table { para_index, control_index }
                 if matches!(

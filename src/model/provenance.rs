@@ -204,9 +204,9 @@ impl LayoutCompatibilityProfile {
         self
     }
 
-    /// 문서 전체 측정 정책이 바뀌어도 원본 구역의 인라인 표는 편집으로
-    /// 갱신한 저장 줄을 소유하지 않는다. 같은 줄의 본문 정렬을 보존한다.
-    pub(crate) fn uses_edited_inline_rows(&self) -> bool {
+    /// 문서 전체 측정 정책이 바뀌어도 원본 본문이 남은 구역은 저장된
+    /// 줄의 소유 관계와 쪽 시작 위치를 그대로 사용한다.
+    pub(crate) fn uses_edited_body_rows(&self) -> bool {
         self.session_edited && !self.original_body_section
     }
 
