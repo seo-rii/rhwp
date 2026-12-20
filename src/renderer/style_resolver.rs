@@ -163,10 +163,12 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                 }
                 // [#8480, #2809] 한컴 2024·2020 인쇄에서 윤고딕 보통체는
                 // 아래 기본 영문 이름을 쓸 때 숫자·영문을 한컴바탕으로 전진했다.
-                // 실제로 공급된 원본, 다른 판본과 명시적인 대체 선언은 제외한다.
+                // 대조한 두 문서 모두 useFontSpace가 꺼져 있다. 전용 공백을 쓰는
+                // 다른 인쇄 조건과 명시적으로 선택된 프로그램의 전진은 유지한다.
                 ("-윤고딕320", Some(default @ "YDIYGO320"))
                 | ("-윤고딕330", Some(default @ "YDIYGO330"))
                     if font.alt_type == 1
+                        && !shape.use_font_space
                         && !style.bold
                         && !style.italic
                         && font.alt_name.is_none()
@@ -175,7 +177,7 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                             env.selects_true_type(&font.name)
                                 || env.selects_true_type(default)
                                 || env
-                                    .selected_program_identity_for(&font.name, 1, latin_id)
+                                    .selected_program_query_for(&font.name, 1, latin_id)
                                     .is_some()
                         }) =>
                 {
