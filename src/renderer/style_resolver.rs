@@ -139,11 +139,11 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
             else {
                 continue;
             };
-            let metric = match font.name.as_str() {
+            let metric = match (font.name.as_str(), font.default_name.as_deref()) {
                 // #7092의 한글용 HY신명조 대체 폭은 영문 프로그램을 확정하지 않는다.
                 // 82846 한컴 2020 Print 9쪽의 한글은 H2mjsM, 숫자·괄호는
                 // 굴림으로 표시한 한양신명조 원본 전진이다.
-                "한양신명조" if verified_ttf_substitute(font) == Some("HY신명조") => {
+                ("한양신명조", _) if verified_ttf_substitute(font) == Some("HY신명조") => {
                     super::legacy_font_advances::HANYANG_HFT_METRIC_FACE
                 }
                 // [#8480] 편의증진 계획의 한컴 2024 Print는 영문 슬롯이 지정한
@@ -151,12 +151,32 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                 // 하이픈 76개와 B 48개가 각각 HBATANG의 853/1024, 682/1024 em이다.
                 // 47·72·74쪽의 윤고딕310은 두 슬롯에 같은 원본이 있고,
                 // 한글과 함께 묶인 하이픈도 영문 프로그램의 전진을 쓴다.
-                "산돌명조 L" | "-윤고딕310"
+                ("산돌명조 L" | "-윤고딕310", _)
                     if font.alt_type == 1
                         && !style.bold
                         && !style.italic
                         && font.subst_font.as_ref().is_some_and(|sub| {
                             sub.font_type == 1 && !sub.is_embedded && sub.face == "한컴바탕"
+                        }) =>
+                {
+                    "Haansoft Batang"
+                }
+                // [#8480, #2809] 한컴 2024·2020 인쇄에서 윤고딕 보통체는
+                // 아래 기본 영문 이름을 쓸 때 숫자·영문을 한컴바탕으로 전진했다.
+                // 실제로 공급된 원본, 다른 판본과 명시적인 대체 선언은 제외한다.
+                ("-윤고딕320", Some(default @ "YDIYGO320"))
+                | ("-윤고딕330", Some(default @ "YDIYGO330"))
+                    if font.alt_type == 1
+                        && !style.bold
+                        && !style.italic
+                        && font.alt_name.is_none()
+                        && font.subst_font.is_none()
+                        && !environment.is_some_and(|env| {
+                            env.selects_true_type(&font.name)
+                                || env.selects_true_type(default)
+                                || env
+                                    .selected_program_identity_for(&font.name, 1, latin_id)
+                                    .is_some()
                         }) =>
                 {
                     "Haansoft Batang"
