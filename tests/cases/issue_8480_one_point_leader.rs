@@ -1,3 +1,5 @@
+//! 관계형. 갱신 2026-12-20T13:42:31+09:00. 직전 변경 00625741c377ab5e4868f952576c269fa3e41ff9 (2026-12-20T10:32:28+09:00).
+//! 합성한 문서 슬롯에서 조회 이름 유무에 따라 선택한 프로그램의 폭이 달라지지 않는지 확인한다.
 //! 관계형. 갱신 2026-12-20T10:25:01+09:00. 직전 변경 ee8131da9e183e8c9141e301f54f5ae50f5d3bdd (2026-12-20T09:59:09+09:00).
 //! 표기용 ID로 직접 선택한 CFF 프로그램에서 기본 영문 이름의 유무만 다른 두 합성 문서의 전진을 비교한다.
 //! 이 조합의 독립 인쇄본은 없어 실제 글꼴 바이트의 진위나 절대 폭을 단언하지 않는다.
@@ -239,6 +241,33 @@ fn missing_yoon_gothic_print_metrics_require_the_matching_legacy_name() {
             with_cff(sample(false, false, |f| f.default_name = None)),
             "{source} CFF",
         );
+        // 이전 문서 슬롯에는 programId만 있고 조회 이름은 없을 수 있다.
+        let with_slot = |mut core: DocumentCore, with_query: bool| {
+            let entries: Vec<_> = (0..core.document().doc_info.font_faces[1].len())
+                .map(|id| {
+                    let mut entry = serde_json::json!({
+                        "languageSlot": 1, "fontId": id, "source": source,
+                        "target": "Pretendard-Regular", "programId": "latin-catalog"
+                    });
+                    if with_query {
+                        entry["query"] = "Pretendard-Regular".into();
+                    }
+                    entry
+                })
+                .collect();
+            let config = serde_json::json!({
+                "id": "latin-slot", "preserveSourceMetrics": true,
+                "substitutions": {}, "documentSubstitutions": entries
+            });
+            core.set_font_environment(Some(
+                FontEnvironment::from_json(&config.to_string()).unwrap(),
+            ))
+            .unwrap();
+            measure(core)
+        };
+        let scoped = with_slot(regular(), true);
+        assert_ne!(scoped, expected, "{source}");
+        assert_eq!(with_slot(regular(), false), scoped, "{source}");
         // #8480과 #2809의 인쇄 조건 밖인 글꼴별 공백에서는 기존 전진을 유지한다.
         let with_font_space = |mut core: DocumentCore| {
             let mut doc = core.document().clone();
