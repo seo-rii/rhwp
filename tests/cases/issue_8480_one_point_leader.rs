@@ -1,3 +1,6 @@
+//! 관계형. 갱신 2026-12-20T10:25:01+09:00. 직전 변경 ee8131da9e183e8c9141e301f54f5ae50f5d3bdd (2026-12-20T09:59:09+09:00).
+//! 표기용 ID로 직접 선택한 CFF 프로그램에서 기본 영문 이름의 유무만 다른 두 합성 문서의 전진을 비교한다.
+//! 이 조합의 독립 인쇄본은 없어 실제 글꼴 바이트의 진위나 절대 폭을 단언하지 않는다.
 //! 관계형. 주석 갱신 2026-12-20T09:34:55+09:00. 직전 파일 변경 b613b1f7a6f6edc94133d9d22827a4fa2bae15c1 (2026-12-20T08:56:22+09:00).
 //! #8480 한컴 2024 Print의 65·72·74쪽 제목과 121·123쪽 꼬리말, #2809 한컴 2020 Print의
 //! 첫 쪽에서 같은 기본 영문 이름의 윤고딕 320·330은 원본이 없을 때 한컴바탕으로 진행한다.
@@ -215,6 +218,46 @@ fn missing_yoon_gothic_print_metrics_require_the_matching_legacy_name() {
                 .unwrap();
             core
         };
+        // 카탈로그의 표기 ID는 해시가 아니어도 유효한 프로그램 선택이다.
+        let with_cff = |mut core: DocumentCore| {
+            let programs = serde_json::json!([{
+                "query": source, "family": source, "programId": "yoon-catalog",
+                "openTypeCff": true
+            }]);
+            let supply = FontEnvironment::from_available_programs(
+                &core.document().doc_info,
+                &programs.to_string(),
+            )
+            .unwrap();
+            let recorded = serde_json::to_value(supply.as_ref().unwrap()).unwrap();
+            assert_eq!(recorded["selectedPrograms"][source]["query"], source);
+            core.set_font_environment(supply).unwrap();
+            measure(core)
+        };
+        assert_eq!(
+            with_cff(regular()),
+            with_cff(sample(false, false, |f| f.default_name = None)),
+            "{source} CFF",
+        );
+        // #8480과 #2809의 인쇄 조건 밖인 글꼴별 공백에서는 기존 전진을 유지한다.
+        let with_font_space = |mut core: DocumentCore| {
+            let mut doc = core.document().clone();
+            for shape in &mut doc.doc_info.char_shapes {
+                shape.use_font_space = true;
+            }
+            core.set_document(doc);
+            let evidence = trace(&mut core, "A B");
+            ["A", " ", "B"].map(|ch| {
+                glyph(&evidence, ch)["finalAdvanceHwpunit"]
+                    .as_i64()
+                    .unwrap()
+            })
+        };
+        assert_eq!(
+            with_font_space(regular()),
+            with_font_space(sample(false, false, |f| f.default_name = None)),
+            "{source} useFontSpace",
+        );
         assert_eq!(measure(regular()), expected, "{source}");
         assert_eq!(
             measure(with_supply(Some("NotoSansKR-Regular"), None)),
