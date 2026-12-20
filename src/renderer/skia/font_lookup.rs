@@ -554,17 +554,8 @@ pub(super) fn resolve_typeface_for_character<'a>(
     style: FontStyle,
     custom: &TypefaceCatalog,
     bundled: &TypefaceCatalog,
+    text_style: Option<&crate::renderer::TextStyle>,
 ) -> Option<std::borrow::Cow<'a, TypefaceCandidate>> {
-    if let Some(candidate) = select_typeface_for_character(chain, character) {
-        return Some(std::borrow::Cow::Borrowed(candidate));
-    }
-    // Private-use glyphs require the declared program's meaning. An unrelated
-    // installed font cannot establish that meaning by sharing its codepoint.
-    if crate::renderer::text_glyph_visibility::is_nonprinting_character(character)
-        || character.general_category() == GeneralCategory::PrivateUse
-    {
-        return None;
-    }
     let covered = |face, source| {
         let candidate = TypefaceCandidate {
             typeface: face,
@@ -576,6 +567,47 @@ pub(super) fn resolve_typeface_for_character<'a>(
             .is_some()
             .then_some(std::borrow::Cow::Owned(candidate))
     };
+    // 한컴 2020 인쇄본에서 맑은 고딕의 작은 네모는 보통·굵게 모두 함초롬돋움으로 찍힌다.
+    // 표시용으로만 대체한 단일 기호의 잉크에 한정한다. 원본 글꼴의 cmap과 조판 폭은 추정하지 않는다.
+    if character == '▪'
+        && text_style.is_some_and(|request| {
+            request.font_family == "Pretendard-Regular"
+                && matches!(
+                    request.metric_font_family.as_deref(),
+                    Some("맑은 고딕" | "Malgun Gothic")
+                )
+                && request.source_font_is_ttf
+                && !request.source_font_is_hft
+                && !request.italic
+                && !request.hangul2024_layout
+                && !request.glyph_fallback_advance_explicit
+                && !request.natural_program_metrics
+                && request.original_glyph_metric_family.is_none()
+                && request.selected_primary_font_program.is_none()
+                && request.native_otf_metrics.is_none()
+        })
+    {
+        if let Some(ink) = match_supplied_family(custom, "HCR Dotum", style)
+            .filter(|face| {
+                let supplied = face.font_style();
+                (*supplied.weight() >= 600) == (*style.weight() >= 600)
+                    && supplied.slant() == skia_safe::font_style::Slant::Upright
+            })
+            .and_then(|face| covered(face, "custom"))
+        {
+            return Some(ink);
+        }
+    }
+    if let Some(candidate) = select_typeface_for_character(chain, character) {
+        return Some(std::borrow::Cow::Borrowed(candidate));
+    }
+    // Private-use glyphs require the declared program's meaning. An unrelated
+    // installed font cannot establish that meaning by sharing its codepoint.
+    if crate::renderer::text_glyph_visibility::is_nonprinting_character(character)
+        || character.general_category() == GeneralCategory::PrivateUse
+    {
+        return None;
+    }
     if let Some(candidate) = font_mgr
         .match_family_style_character("", style, &["ko"], character as i32)
         .and_then(|face| covered(face, "system"))
