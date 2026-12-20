@@ -1,5 +1,5 @@
-//! 고정형(파서·저장 필드 계약): 한글 2024 열기 암호 HWP 의 문서 속성 필드 값과 저장 바이트 보존을 검사한다.
-//! 주석 갱신 2026-12-20T19:04:00+09:00. 직전 변경 1023c5a1cae 2026-12-20T19:03:20+09:00.
+//! 관계형·고정형. 한글 2024 열기 암호 HWP 의 문서 속성 필드 값과 저장 바이트 보존을 검사한다.
+//! 주석 갱신 2026-12-20T22:56:13+09:00. 직전 변경 17e007e92f0 2026-12-20T21:13:23+09:00.
 //! 시각 측정 비해당: 문서 속성의 구역 수·시작 번호·캐럿 필드를 읽고 쓰는 자리만 검사하며
 //! 조판·렌더링 좌표와 쪽수 기대값이 없다.
 //!
@@ -96,7 +96,7 @@ fn hangul2024_password_doc_properties_save_keeps_leading_256_bytes() {
 
     // 저장기가 구역 수와 캐럿을 고쳐 쓰는 두 자리.
     let mut stream = original.clone();
-    surgical_update_section_count(&mut stream, 1).expect("구역 수");
+    surgical_update_section_count(&mut stream, 2).expect("구역 수");
     surgical_update_caret(&mut stream, 0, 3, 5).expect("캐럿");
 
     let record = first_record_data(&stream);
@@ -107,8 +107,7 @@ fn hangul2024_password_doc_properties_save_keeps_leading_256_bytes() {
         "앞 256바이트는 그대로"
     );
     let (_, props) = parse_doc_info(&stream).expect("다시 읽기");
-    assert_eq!(props.section_count, 1);
-    assert_eq!(props.page_start_num, 1);
+    assert_eq!(numbers(&props), [2, 1, 1, 1, 1, 1, 1]);
     assert_eq!(
         (
             props.caret_list_id,
@@ -248,6 +247,11 @@ fn edit_stamps_the_same_caret_in_the_record_and_stream() {
                 let stream = doc.doc_info.raw_stream.as_deref().expect("원본 스트림");
                 assert_eq!(first_record_data(stream), expected);
             }
+            // 전체 저장은 모델에서 26바이트를 재생성할 수 있다. 원본 속성
+            // 레코드만 옮긴 경우도 따로 확인해 재생성으로 누락이 가려지지 않게 한다.
+            let standalone =
+                rhwp::serializer::doc_info::serialize_doc_info(&Default::default(), props);
+            assert_eq!(first_record_data(&standalone), expected);
             let saved = core.export_hwp_native().expect("저장");
             let reopened = parse_document(&saved).expect("다시 열기");
             let saved_props = &reopened.doc_properties;
@@ -260,6 +264,42 @@ fn edit_stamps_the_same_caret_in_the_record_and_stream() {
                 caret
             );
             assert_eq!(numbers(saved_props), numbers(props));
+            let record = saved_props.raw_data.as_deref().expect("저장된 문서 속성");
+            assert!(record == expected || record == &expected[prefix..]);
         }
+    }
+}
+
+/// 서로 다른 시작 번호를 사용해 이웃 필드를 바꿔 쓰는 오류도 검출한다.
+#[test]
+fn section_and_caret_updates_leave_distinct_start_numbers_intact() {
+    for prefix in [0, PREFIX] {
+        let size = prefix + 26;
+        let header = 0x10u32 | ((size as u32) << 20);
+        let mut stream = header.to_le_bytes().to_vec();
+        stream.resize(4 + prefix, 0xa5);
+        for n in [1u16, 3, 5, 7, 11, 13, 17] {
+            stream.extend_from_slice(&n.to_le_bytes());
+        }
+        stream.extend_from_slice(&[0; 12]);
+        let original = first_record_data(&stream).to_vec();
+        surgical_update_section_count(&mut stream, 2).unwrap();
+        surgical_update_caret(&mut stream, 1, 23, 29).unwrap();
+        let record = first_record_data(&stream);
+        assert_eq!(&record[..prefix], &original[..prefix]);
+        assert_eq!(
+            &record[prefix + 2..prefix + 14],
+            &original[prefix + 2..prefix + 14]
+        );
+        let (_, props) = parse_doc_info(&stream).unwrap();
+        assert_eq!(numbers(&props), [2, 3, 5, 7, 11, 13, 17]);
+        assert_eq!(
+            (
+                props.caret_list_id,
+                props.caret_para_id,
+                props.caret_char_pos
+            ),
+            (1, 23, 29)
+        );
     }
 }
