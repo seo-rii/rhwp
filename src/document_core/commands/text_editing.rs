@@ -1689,8 +1689,11 @@ impl BodyEditPage {
         section_idx: usize,
         para_idx: usize,
     ) -> Option<u32> {
-        let paragraphs = &core.document.sections[section_idx].paragraphs;
-        (self.profile == core.effective_layout_profile()
+        let section = &core.document.sections[section_idx];
+        let paragraphs = &section.paragraphs;
+        // The session can already be edited while this section still owns
+        // original inline table rows. Its first edit changes their layout.
+        (self.profile == core.effective_layout_profile().for_body_section(section)
             && paragraphs[para_idx].line_segs.as_slice() == std::slice::from_ref(&self.row)
             && self.following.is_none_or(|(next, y)| {
                 paragraphs[next]
@@ -2190,7 +2193,7 @@ impl DocumentCore {
             });
         Some(BodyEditPage {
             page: *page,
-            profile: self.effective_layout_profile(),
+            profile: self.effective_layout_profile().for_body_section(section),
             row: para.line_segs[0].clone(),
             following,
         })

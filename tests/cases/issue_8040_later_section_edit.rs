@@ -13,6 +13,9 @@
 //! 주석 갱신 2026-12-20T08:35:03+09:00. 직전 파일 변경 2026-11-19T03:00:33+09:00 (dc5f347ae87f5156247ea14d40ab2b61209b6fc8).
 //! 동일한 중립 편집을 첫 화면 우선 조판과 캐시 없는 전체 조판에서도 대조한다.
 //! 편집하지 않은 원본 구역은 문서 전체를 다시 측정한 뒤에도 같은 표·셀의 프레임을 유지한다.
+//! 주석 갱신 2026-12-20T09:20:36+09:00. 직전 파일 변경 a048461fba9da389e949930f308e8acdff0832bf (2026-12-20T08:40:00+09:00).
+//! 뒤 구역에 먼저 입력한 다음 앞 구역 20번 문단의 한 글자를 교체하고, 같은 문서의 새 조판과 대조한다.
+//! 이 순서의 독립 인쇄본은 없으므로 위 중립 편집의 일치율이나 별도 절대 좌표를 이 검사에 적용하지 않는다.
 #![cfg(not(target_arch = "wasm32"))]
 use rhwp::{
     renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType},
@@ -89,6 +92,30 @@ fn viewport_and_fresh_layout_preserve_untouched_section_frames() {
     let mut fresh = DocumentCore::new_empty();
     fresh.set_document(d.document().clone());
     assert_same_frames(&before, &fresh);
+}
+
+#[test]
+fn first_local_change_in_the_original_section_rechecks_inline_row_ownership() {
+    let mut d = DocumentCore::from_bytes(include_bytes!("../../samples/exam_social.hwp")).unwrap();
+    d.insert_text_native(1, 0, 1, "가").unwrap();
+    // The document has been edited, but the first section still uses its stored rows.
+    // A same-length replacement keeps paragraph 20 on one line. It also changes
+    // which line owns the inline table in paragraph 6.
+    for (replacement, first) in [("가", true), ("라", false)] {
+        let result = d
+            .replace_body_text_local_native(0, 20, 1, 1, replacement)
+            .unwrap();
+        let change: serde_json::Value = serde_json::from_str(&result).unwrap();
+        if change["documentPaginationPending"] == true {
+            d.flush_deferred_pagination();
+        }
+        let mut fresh = DocumentCore::new_empty();
+        fresh.set_document(d.document().clone());
+        assert_same_frames(&snapshot(&fresh), &d);
+        if !first {
+            assert_eq!(change["affectedPageIndex"], 0);
+        }
+    }
 }
 
 fn assert_same_frames(before: &[Vec<Placement>], d: &DocumentCore) {
