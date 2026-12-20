@@ -1,8 +1,8 @@
 {
-  "core": "62d11e44d0003acb6a0f5c52d552d567e60e2daa",
-  "app": "62d11e44d0003acb6a0f5c52d552d567e60e2daa",
-  "appTree": "b350347a04c67ed420b214a29c9acf5243a67d39",
-  "coreTree": "b350347a04c67ed420b214a29c9acf5243a67d39",
+  "core": "d23757bcc41d5c133c44fa1d88837413c4de33c1",
+  "app": "d23757bcc41d5c133c44fa1d88837413c4de33c1",
+  "appTree": "eb7ef18bc606013e150997e7943a6c98f8ac0705",
+  "coreTree": "eb7ef18bc606013e150997e7943a6c98f8ac0705",
   "inputs": {
     "apps/AppKit": "238df4983bd97ec0d6d8ab50b2f53509bc0a9c9d",
     "apps/Gtk": "b57a8ed190f6bd3547cb1896cf4199d88aa9e4d2",
@@ -13,9 +13,9 @@
     "bindings/csharp": "e0276c347cca57a31d14bc0cf62584e273526a3f",
     "bindings/swift": "f467a6d9b90ae90b7352d53c1e58e622a5803a8b",
     "build.rs": "a3103a33faf38a899edb68f64fd0739dd4950787",
-    "crates": "0258604e821e7b0e5a2c79832b81079c132f15b7",
+    "crates": "0432230d4983dfee5ace8e9c1ff77d0b6ff037b2",
     "data": "0075aad0d0f8d69295e780362c76225cf6fb0b1e",
-    "src": "5bc2eac68d83e5fbe13dba17eeae6210c4817ef5",
+    "src": "c6459f5cb6a247c5455f49902dd6aa491a1c1235",
     "template": "00f489a300c2347f81c02b5038d8f744d2a38039",
     "ttfs": "790e77203ea8f9950c4a24c04c870c3c0234880b",
     "vendor": "b6a71ba42810e20b21b07b934432f47bfeb208e6",
@@ -29,12 +29,12 @@
     "THIRD_PARTY.md": "649a48f983198ef1f86ddfa03dda95a029e4e8c6",
     "THIRD_PARTY_LICENSES.md": "a4c2e46fc1c3396a8c5f52b7059641d2a9d9ab69",
     "licenses": "9117f65a9898e6976f67a69985f0b3295e89a333",
-    "samples": "cc6dbe883ce82f3290239a3f9f97734d9d2472b0",
-    "tests/fixtures": "5dcc41f248bf4b363fabee5f7ab33d1db04f1d79",
+    "samples": "a8751fe73b84a1635f29503a6a1fd16b42db7fef",
+    "tests/fixtures": "2c838f9e8d195f6b64ca8d37540238599e68b44f",
     "pdf/hwp_table_test-hwp-2020.pdf": "a91528d21ec383102cf61589ff74794f7ce857ad",
     "saved/blank2010.hwp": "e8b886f370f6801188696aede9115fea31433774"
   },
-  "cargoDefinitionSha256": "a197f3e9fd138c9aa46a0119d1586c2c7a884d0b80aaa8cbdc7fd1d3c832cbad",
+  "cargoDefinitionSha256": "09631a976e67aae53c90166fe28aeda04e3c959abd0b59bf8dfb35ec115dbd69",
   "releaseProfile": {
     "lto": "thin",
     "codegen-units": 16
