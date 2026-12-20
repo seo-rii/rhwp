@@ -149,9 +149,7 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                         && !environment.is_some_and(|env| {
                             env.selects_true_type(&font.name)
                                 || env.selects_true_type(default)
-                                || env
-                                    .selected_program_query_for(&font.name, 1, latin_id)
-                                    .is_some()
+                                || env.has_program_selection_for(&font.name, 1, latin_id)
                         }) =>
                 {
                     "Haansoft Batang"
