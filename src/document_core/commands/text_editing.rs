@@ -2234,7 +2234,8 @@ impl DocumentCore {
         // A table edit can discard the DocInfo stream while leaving the
         // DOCUMENT_PROPERTIES record available for independent raw reuse.
         if let Some(raw) = &mut document.doc_properties.raw_data {
-            if let Some(caret) = raw.get_mut(14..26) {
+            let range = crate::serializer::doc_info::document_properties_caret_range(raw.len());
+            if let Some(caret) = raw.get_mut(range) {
                 crate::serializer::doc_info::write_caret_bytes(caret, sec, para, caret_utf16);
             } else {
                 // A short record cannot represent the new focus. Rebuild it from the model.

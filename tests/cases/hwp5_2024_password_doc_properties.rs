@@ -1,5 +1,5 @@
 //! 고정형(파서·저장 필드 계약): 한글 2024 열기 암호 HWP 의 문서 속성 필드 값과 저장 바이트 보존을 검사한다.
-//! 주석 갱신 2026-12-20T08:05+09:00. 새 파일이라 직전 파일 변경 커밋은 없다.
+//! 주석 갱신 2026-12-20T19:04:00+09:00. 직전 변경 1023c5a1cae 2026-12-20T19:03:20+09:00.
 //! 시각 측정 비해당: 문서 속성의 구역 수·시작 번호·캐럿 필드를 읽고 쓰는 자리만 검사하며
 //! 조판·렌더링 좌표와 쪽수 기대값이 없다.
 //!
@@ -203,4 +203,63 @@ fn plain_26_byte_doc_properties_are_read_from_record_start() {
         ),
         (2, 5, 7)
     );
+}
+
+/// 표를 편집하면 DocInfo 스트림만 폐기하고 단일 레코드는 재사용할 수 있다.
+/// 텍스트 삽입 후 캐럿 12바이트를 제외한 원본과 다시 연 캐럿을 두 경로에서 비교한다.
+#[test]
+fn edit_stamps_the_same_caret_in_the_record_and_stream() {
+    for prefix in [PREFIX, 0] {
+        for keep_stream in [true, false] {
+            let mut core = if prefix == 0 {
+                let path =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("saved/blank2010.hwp");
+                DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap()
+            } else {
+                DocumentCore::from_bytes_with_password(&sample(), PASSWORD).unwrap()
+            };
+            let mut expected = core.document().doc_properties.raw_data.clone().unwrap();
+            assert_eq!(expected.len(), prefix + 26);
+            if !keep_stream {
+                core.document_mut().doc_info.raw_stream = None;
+            }
+            core.insert_text_native(0, 0, 0, "가").expect("편집");
+            let doc = core.document();
+            let props = &doc.doc_properties;
+            let caret = (
+                props.caret_list_id,
+                props.caret_para_id,
+                props.caret_char_pos,
+            );
+            assert_eq!((caret.0, caret.1), (0, 0));
+            assert!(caret.2 > 0);
+            for (slot, value) in expected[prefix + 14..]
+                .chunks_exact_mut(4)
+                .zip([caret.0, caret.1, caret.2])
+            {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            assert_eq!(
+                props.raw_data.as_deref(),
+                Some(expected.as_slice()),
+                "원본 레코드 {prefix}/{keep_stream}"
+            );
+            if keep_stream {
+                let stream = doc.doc_info.raw_stream.as_deref().expect("원본 스트림");
+                assert_eq!(first_record_data(stream), expected);
+            }
+            let saved = core.export_hwp_native().expect("저장");
+            let reopened = parse_document(&saved).expect("다시 열기");
+            let saved_props = &reopened.doc_properties;
+            assert_eq!(
+                (
+                    saved_props.caret_list_id,
+                    saved_props.caret_para_id,
+                    saved_props.caret_char_pos
+                ),
+                caret
+            );
+            assert_eq!(numbers(saved_props), numbers(props));
+        }
+    }
 }
