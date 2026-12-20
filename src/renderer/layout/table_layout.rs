@@ -5404,7 +5404,17 @@ impl LayoutEngine {
                     }
                 }
             }
+            // Hancom centers the outer rule of a paper-relative inline grid
+            // on the actual paper/body origin, even when its ink enters the
+            // top margin. The final body clip includes the rule's ink bbox.
+            let paper_relative_inline = table.common.treat_as_char
+                && table.common.width_criterion == crate::model::shape::SizeCriterion::Paper
+                && table.common.height_criterion == crate::model::shape::SizeCriterion::Paper
+                && table.row_count == 1
+                && table.common.width as f64 * self.dpi / 7200.0
+                    >= self.current_paper_width.get() - 0.5;
             let body_top_clip = (depth == 0
+                && !paper_relative_inline
                 && self.is_body_flow_col_area(col_area)
                 && (table_y - col_area.y).abs() <= 0.5)
                 .then_some(col_area.y);
@@ -18554,10 +18564,21 @@ content_cell_y + pad_top + match cell.vertical_align {
             // 띠를 그림 수만큼 부풀려 행이 쪽에 못 들어간다.
             let no_stored_ladder = crate::renderer::para_has_no_stored_line_segs(p);
             let parallel_other_band = if (native_hwp5_rowbreak_float_ladder || no_stored_ladder)
-                && p.text.trim().is_empty()
                 && !p.text.contains(['\r', '\n'])
             {
-                self.paragraph_parallel_other_non_inline_flow_band_height(&p.controls)
+                if p.text.trim().is_empty() {
+                    self.paragraph_parallel_other_non_inline_flow_band_height(&p.controls)
+                } else if p.line_segs.len() <= 1
+                    && para_top_and_bottom_h == 0.0
+                    && stored_square_picture_controls.is_empty()
+                {
+                    crate::renderer::float_placement::parallel_text_cell_float_band_height(
+                        &p.controls,
+                        self.dpi,
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
             };
