@@ -1,3 +1,6 @@
+//! 관계형. 갱신 2026-12-20T15:18:16+09:00. 직전 변경 f62ef9d46710030cf1ca83da9e7e35a146b9f413 (2026-12-20T14:23:28+09:00).
+//! 합성한 굵은 서식에서도 원본 이름으로 두 기호의 공급자를 찾는지 확인한다.
+//! 합성 입력은 한컴 인쇄본이 없어 전쪽 일치율이나 위치를 단언하지 않는다.
 //! 관계형. 갱신 2026-12-20T13:42:31+09:00. 직전 변경 0d715419c660f5d00db1e6fde000d0a544ed414b (2026-12-20T10:35:31+09:00).
 //! 합성한 슬롯별 프로그램 지정의 우선순위와 U+2027의 측정·그리기 후보가 일치하는지 검사한다.
 //! 관계형. 갱신 2026-12-20T10:26:40+09:00. 직전 변경 ed9bee7ab202e6df1f2bd4003457104b206b285a (2026-12-20T10:19:06+09:00).
@@ -216,5 +219,30 @@ fn point_observer_starts_with_the_measured_paint_family() {
             paint["candidates"][0], metric["aliasResolvedFace"],
             "{paint}"
         );
+    }
+}
+
+#[test]
+fn bold_decoration_uses_the_declared_malgun_symbol_supplier() {
+    let renderer = renderer(DISPLAY, true);
+    for symbol in ["▪", "‧"] {
+        let mut core = symbol_sample("맑은 고딕", false, false, false, symbol);
+        let env = core.font_environment().cloned();
+        let mut bold = core.document().clone();
+        for shape in &mut bold.doc_info.char_shapes {
+            shape.bold = true;
+        }
+        core.set_document(bold);
+        core.set_font_environment(env).unwrap();
+        let record = observed(&core, &renderer, symbol);
+        assert_eq!(record["document"]["face"], "맑은 고딕");
+        let id = record["source"]["charShapeId"].as_u64().unwrap() as usize;
+        assert!(core.document().doc_info.char_shapes[id].bold);
+        if symbol == "▪" {
+            assert_eq!(record["paint"]["native"]["resolved"], SUPPLIER);
+        } else {
+            assert_eq!(record["layoutMetric"]["aliasResolvedFace"], "HCR Dotum");
+            assert_eq!(record["paint"]["native"]["candidates"][0], "HCR Dotum");
+        }
     }
 }

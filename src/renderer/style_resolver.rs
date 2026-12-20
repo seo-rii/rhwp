@@ -555,8 +555,10 @@ pub(crate) fn resolve_styles_with_environment(
                                 && style.source_ttf_for_lang(lang)
                                 && !style.font_families_glyph_fallback_advance_explicit[lang]
                                 && !profile.hangul2024_layout()
+                                // 굵은 꾸밈의 전진을 고르는 내부 이름은 실제 측정
+                                // 글꼴로 비교하고, 아래 저장할 전진 계약은 유지한다.
                                 && matches!(
-                                    source_metric_face.as_str(),
+                                    super::legacy_font_advances::measurement_face(&source_metric_face),
                                     "맑은 고딕" | "Malgun Gothic"
                                 )
                                 && style.font_families[lang] == "Pretendard-Regular"
