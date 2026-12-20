@@ -1,3 +1,7 @@
+//! 관계형·고정형. 주석 갱신 2026-12-20T18:12:54+09:00. 직전 파일 커밋 2026-12-20T16:14:22+09:00 (9a36436a6d6d7fd7a76a5fe6cf99617d3b70c111).
+//! tests/fixtures/issue8406/synam-001.hwpx와 pdf/issue8406/synam-001-2024.pdf, 2024 호환.
+//! 2026-12-20 KST 변경 전 024bb90a7bc8의 Native PDFium 96dpi 2px 실루엣 raw.
+//! 1쪽 99.96880%, 2쪽 99.99173%, 전체 35쪽 최저 98.83054%. 정밀도는 독립 PDF의 cm·Tf로 확인한다.
 //! 관계형·고정형. 주석 갱신 2026-12-20T16:07:59+09:00. 직전 변경 87ba77d4e3ce55fc42053f2e55173274f1054c65 (2026-12-20T15:18:00+09:00).
 //! 한컴 2024 원본 PDF 7쪽의 맑은 고딕은 앞 쪽의 첫 채우기 이후 세 자리 행렬로 인쇄되며
 //! 7쪽 자체 채우기는 없다. 같은 원본의 인쇄·화면 변환 관계를 비교한다.
@@ -148,5 +152,30 @@ fn malgun_hwpx_2024_uses_the_print_dc_precision_at_each_run() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn simple_shape_rectangles_keep_the_precise_print_frame_after_a_page_break() {
+    // 한컴 2024의 synam-001은 35쪽에서 7,353개 도형을 모두 PDF re로 칠한다.
+    // 첫 녹색 사각형은 HWPX polygon이고 표의 셀 테두리는 별도 rect 도형이다.
+    // 한 쪽 안의 판단과 이전 쪽의 상태 계산이 같은 규칙을 써야 한다.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(root.join("tests/fixtures/issue8406/synam-001.hwpx")).unwrap();
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    core.set_hangul2024_compat(true);
+    for (page, needle) in [(1, "임대조건"), (0, "숙지하시기")] {
+        let print = core
+            .build_page_layer_tree_with_profile(page, RenderProfile::Print)
+            .unwrap();
+        let transform = sample(&print.root, needle).expect(needle).3;
+        // 같은 문서의 맑은 고딕 Tf 27,852개가 모두 0.120008 / −0.119989다.
+        // 여기서는 정밀도 전환만 검사하며 세로 용지 배율 계산은 별도다.
+        let m = transform
+            .unwrap_or_else(|| panic!("{}쪽 {needle}: 직각 도형 뒤 정밀 인쇄 좌표 누락", page + 1));
+        assert!(
+            (m.a * 0.12 - 0.120008).abs() <= 0.0000005,
+            "{needle}: {m:?}"
+        );
     }
 }

@@ -7,9 +7,10 @@ use crate::paint::{
 };
 use crate::renderer::image_resolver::detect_image_mime_type;
 use crate::renderer::render_tree::{
-    BoundingBox, ImageNode, NodeId, RectangleNode, RenderNode, RenderNodeType, TextRunNode,
+    BoundingBox, ImageNode, NodeId, RectangleNode, RenderNode, RenderNodeType, ShapeTransform,
+    TextRunNode,
 };
-use crate::renderer::{hwpunit_to_px, DEFAULT_DPI, HWPUNIT_PER_INCH};
+use crate::renderer::{hwpunit_to_px, PathCommand, ShapeStyle, DEFAULT_DPI, HWPUNIT_PER_INCH};
 
 /// 원래 정수 HU를 정확히 재현하는 px만 정수 단위로 되돌린다.
 /// 역변환 오차로 반 장치 픽셀의 위/아래가 바뀌지 않게 하며 연속 좌표는 보존한다.
@@ -309,6 +310,7 @@ impl PagePaintContext {
         node: &mut LayerNode,
         prior_solid_fill: bool,
         hangul2024_print: bool,
+        print_rectangles: &std::collections::HashSet<NodeId>,
     ) {
         if !self.print {
             return;
@@ -344,7 +346,7 @@ impl PagePaintContext {
             rounded: &mut bool,
             plane: crate::paint::PaintReplayPlane,
             inherited_layer: Option<crate::renderer::render_tree::RenderLayerInfo>,
-            hangul2024_print: bool,
+            polygon_fill: &impl Fn(&LayerNode, &PaintOp) -> bool,
         ) {
             let active_layer = node.layer.or(inherited_layer);
             match &node.kind {
@@ -357,7 +359,7 @@ impl PagePaintContext {
                             rounded,
                             plane,
                             active_layer,
-                            hangul2024_print,
+                            polygon_fill,
                         );
                     }
                 }
@@ -369,7 +371,7 @@ impl PagePaintContext {
                         rounded,
                         plane,
                         active_layer,
-                        hangul2024_print,
+                        polygon_fill,
                     )
                 }
                 LayerNodeKind::Leaf { ops } => {
@@ -378,7 +380,7 @@ impl PagePaintContext {
                         {
                             continue;
                         }
-                        *rounded |= PagePaintContext::op_has_print_solid_fill(op, hangul2024_print);
+                        *rounded = *rounded || polygon_fill(node, op);
                         if !*rounded {
                             if let (Some(id), PaintOp::Equation { equation, .. }) =
                                 (node.source_node_id, op)
@@ -466,7 +468,11 @@ impl PagePaintContext {
                 }
             }
         }
-        fn header_footer_fill(node: &LayerNode, owned: bool, hangul2024_print: bool) -> bool {
+        fn header_footer_fill(
+            node: &LayerNode,
+            owned: bool,
+            polygon_fill: &impl Fn(&LayerNode, &PaintOp) -> bool,
+        ) -> bool {
             match &node.kind {
                 LayerNodeKind::Group {
                     children,
@@ -481,23 +487,25 @@ impl PagePaintContext {
                         );
                     children
                         .iter()
-                        .any(|child| header_footer_fill(child, owned, hangul2024_print))
+                        .any(|child| header_footer_fill(child, owned, polygon_fill))
                 }
                 LayerNodeKind::ClipRect { child, .. } | LayerNodeKind::ClipPath { child, .. } => {
-                    header_footer_fill(child, owned, hangul2024_print)
+                    header_footer_fill(child, owned, polygon_fill)
                 }
-                LayerNodeKind::Leaf { ops } => {
-                    owned
-                        && ops.iter().any(|op| {
-                            PagePaintContext::op_has_print_solid_fill(op, hangul2024_print)
-                        })
-                }
+                LayerNodeKind::Leaf { ops } => owned && ops.iter().any(|op| polygon_fill(node, op)),
             }
         }
         // 인쇄기는 머리말·꼬리말 개체를 본문보다 먼저 출력한다. 그림 테두리
         // 비트만 바꾼 독립 Print에서 첫 본문 이전의 장치 정밀도 전환을 확인했다.
         // 편집·가림의 레이어 및 원문 순서는 보존하고 공통 Print 상태만 질의한다.
-        let mut rounded = prior_solid_fill || header_footer_fill(node, false, hangul2024_print);
+        let polygon_fill = |leaf: &LayerNode, op: &PaintOp| {
+            Self::op_has_print_solid_fill(op, hangul2024_print)
+                && !(matches!(op, PaintOp::Rectangle { .. } | PaintOp::Path { .. })
+                    && leaf
+                        .source_node_id
+                        .is_some_and(|id| print_rectangles.contains(&id)))
+        };
+        let mut rounded = prior_solid_fill || header_footer_fill(node, false, &polygon_fill);
         for plane in crate::paint::PaintReplayPlane::ORDERED {
             collect(
                 node,
@@ -506,7 +514,7 @@ impl PagePaintContext {
                 &mut rounded,
                 plane,
                 None,
-                hangul2024_print,
+                &polygon_fill,
             );
         }
         publish(node, &sources, transform);
@@ -519,6 +527,59 @@ impl PagePaintContext {
 
     fn shape_has_print_solid_fill(style: &crate::renderer::ShapeStyle) -> bool {
         style.opacity > 0.0 && style.fill_color.is_some()
+    }
+
+    // 한컴 2024 Print가 원본 직각 도형을 PDF re로 칠하면 다각형과 달리
+    // 다음 글자의 DC 정밀도가 유지된다. #8406의 첫 사각형도 원본은 polygon이다.
+    fn plain_shape_brush(style: &ShapeStyle, transform: &ShapeTransform) -> bool {
+        style.fill_color.is_some()
+            && style.opacity == 1.0
+            && style.pattern.is_none()
+            && style.shadow.is_none()
+            && style.stroke_color.is_none()
+            && !transform.has_transform()
+            && transform.skew.is_none()
+    }
+
+    fn is_closed_axis_aligned_rect(commands: &[PathCommand]) -> bool {
+        use PathCommand::{ClosePath, LineTo, MoveTo};
+        let [MoveTo(x, y), LineTo(a, b), LineTo(u, v), LineTo(c, d), tail @ .., ClosePath] =
+            commands
+        else {
+            return false;
+        };
+        // 원본에 시작점이 한 번 또는 두 번 더 저장될 수 있다. 면적이 없는
+        // 경로, 추가 선분, 대각선으로 건너가는 네 꼭짓점은 포함하지 않는다.
+        [x, y, u, v].iter().all(|f| f.is_finite())
+            && x != u
+            && y != v
+            && ((a == x && b == v && c == u && d == y) || (a == u && b == y && c == x && d == v))
+            && (1..=2).contains(&tail.len())
+            && tail
+                .iter()
+                .all(|cmd| matches!(cmd, LineTo(px, py) if px == x && py == y))
+    }
+
+    pub(super) fn is_plain_print_rectangle(node: &RenderNode) -> bool {
+        match &node.node_type {
+            RenderNodeType::Rectangle(rect) => {
+                rect.control_index.is_some()
+                    && rect.corner_radius == 0.0
+                    && !rect.picture_border
+                    && rect.image_frame_owner.is_none()
+                    && rect.gradient.is_none()
+                    && Self::plain_shape_brush(&rect.style, &rect.transform)
+            }
+            RenderNodeType::Path(path) => {
+                path.control_index.is_some()
+                    && path.connector_endpoints.is_none()
+                    && path.line_style.is_none()
+                    && path.gradient.is_none()
+                    && Self::plain_shape_brush(&path.style, &path.transform)
+                    && Self::is_closed_axis_aligned_rect(&path.commands)
+            }
+            _ => false,
+        }
     }
 
     fn rectangle_has_print_polygon_fill(
@@ -566,7 +627,14 @@ impl PagePaintContext {
     }
 
     pub(crate) fn node_has_print_solid_fill(node: &RenderNode, hangul2024_print: bool) -> bool {
-        use crate::renderer::render_tree::RenderNodeType;
+        Self::subtree_has_print_solid_fill(node, hangul2024_print, false)
+    }
+
+    fn subtree_has_print_solid_fill(
+        node: &RenderNode,
+        hangul2024_print: bool,
+        in_group: bool,
+    ) -> bool {
         if !node.visible || node.editor_only {
             return false;
         }
@@ -588,11 +656,13 @@ impl PagePaintContext {
             }
             _ => false,
         };
-        filled
-            || node
-                .children
-                .iter()
-                .any(|child| Self::node_has_print_solid_fill(child, hangul2024_print))
+        if filled && !(hangul2024_print && !in_group && Self::is_plain_print_rectangle(node)) {
+            return true;
+        }
+        let in_group = in_group || matches!(node.node_type, RenderNodeType::Group(_));
+        node.children
+            .iter()
+            .any(|child| Self::subtree_has_print_solid_fill(child, hangul2024_print, in_group))
     }
 
     /// Hancom Print places solid horizontal underlines in its physical paper

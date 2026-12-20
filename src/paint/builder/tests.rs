@@ -934,3 +934,113 @@ fn form_object_node() -> FormObjectNode {
         cell_location: None,
     }
 }
+
+// 관계형. 주석 갱신 2026-12-20T18:30:18+09:00. 직전 파일 커밋 2026-12-13T18:32:57+09:00 (738c710f250fd1cc6ea48b894a534c084cba8d5a).
+// 합성 트리의 도형만 바꾸므로 한컴 원본 대조용 PDF가 없다. 같은 원본의 현재 쪽과
+// 다음 쪽 인쇄 상태를 비교한다. 2024 실제 직각 채움 근거는 school_law_print_viewport의 #8406.
+
+#[test]
+fn print_rectangle_fills_keep_the_source_classification_after_lowering() {
+    use crate::renderer::ShadowStyle;
+    use PathCommand::{ClosePath, LineTo, MoveTo};
+
+    let bounds = BoundingBox::new(10.0, 20.0, 40.0, 10.0);
+    let brush = ShapeStyle {
+        fill_color: Some(0x123456),
+        ..ShapeStyle::default()
+    };
+    let mut rect = RectangleNode::new(0.0, brush.clone(), None);
+    rect.control_index = Some(0);
+    rect.drawing_border_width_hu = Some(60);
+    let mut outlined = rect.clone();
+    outlined.style.stroke_width = 0.8;
+    outlined.style.stroke_color = Some(0x000000);
+    let mut shaded = rect.clone();
+    shaded.style.shadow = Some(ShadowStyle {
+        shadow_type: 1,
+        color: 0x333333,
+        offset_x: 2.0,
+        offset_y: 2.0,
+        alpha: 0,
+    });
+    let mut rounded = rect.clone();
+    rounded.corner_radius = 2.0;
+    let mut background = rect.clone();
+    background.control_index = None;
+    let mut path = PathNode::new(
+        vec![
+            MoveTo(10.0, 20.0),
+            LineTo(50.0, 20.0),
+            LineTo(50.0, 30.0),
+            LineTo(10.0, 30.0),
+            LineTo(10.0, 20.0),
+            ClosePath,
+        ],
+        brush,
+        None,
+    );
+    path.control_index = Some(1);
+    let mut diagonal = path.clone();
+    diagonal.commands[1] = LineTo(50.0, 30.0);
+    diagonal.commands[2] = LineTo(50.0, 20.0);
+    let mut group = RenderNode::new(
+        3,
+        RenderNodeType::Group(GroupNode {
+            paint_transform: Some([0.0, 1.0, -1.0, 0.0, 80.0, 0.0]),
+            section_index: Some(0),
+            para_index: Some(0),
+            control_index: Some(0),
+            cell_context: None,
+        }),
+        bounds,
+    );
+    let rectangle = |r| RenderNode::new(1, RenderNodeType::Rectangle(r), bounds);
+    group.children.push(rectangle(rect.clone()));
+
+    // 쪽마다 노드 ID 1을 재사용한다. 앞 쪽의 사각형 판정이 남아 있어도 실패해야 한다.
+    let mut builder = LayerBuilder::new(RenderProfile::Print).with_hangul2024_print(true);
+    for (shape, precise, case) in [
+        (rectangle(rect), true, "무테 직각"),
+        (rectangle(outlined), false, "채움과 테두리 분리"),
+        (rectangle(shaded), false, "그림자 분리"),
+        (rectangle(rounded), false, "둥근 모서리"),
+        (rectangle(background), false, "배경"),
+        (group, false, "회전한 묶음"),
+        (
+            RenderNode::new(1, RenderNodeType::Path(path), bounds),
+            true,
+            "직각 다각형",
+        ),
+        (
+            RenderNode::new(1, RenderNodeType::Path(diagonal), bounds),
+            false,
+            "대각선 교차",
+        ),
+    ] {
+        let mut tree = PageRenderTree::new(0, 794.0, 1122.0);
+        tree.root.children.push(shape);
+        let prefix = LayerBuilder::node_has_print_solid_fill(&tree.root, true);
+        assert_eq!(!prefix, precise, "{case} 다음 쪽");
+        let mut run = text_run("가");
+        run.style.source_dc_frame = true;
+        tree.root.children.push(RenderNode::new(
+            2,
+            RenderNodeType::TextRun(run),
+            BoundingBox::new(10.0, 50.0, 16.0, 16.0),
+        ));
+        let page = builder.build(&tree);
+        let LayerNodeKind::Group { children, .. } = &page.root.kind else {
+            panic!("쪽")
+        };
+        let LayerNodeKind::Leaf { ops } = &children.last().unwrap().kind else {
+            panic!("글자")
+        };
+        let PaintOp::TextRun {
+            paint_transform, ..
+        } = &ops[0]
+        else {
+            panic!("텍스트 런")
+        };
+        assert_eq!(paint_transform.is_some(), precise, "{case} 현재 쪽");
+    }
+}
