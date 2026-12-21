@@ -127,11 +127,25 @@ pub(super) fn closed_row_heights(table: &Table) -> Option<Vec<i32>> {
     Some(rows)
 }
 
+pub(crate) enum SparseTextRows {
+    /// 저장 격자와 표 높이가 일치해 행별 경계를 그대로 쓸 수 있다.
+    Closed(Vec<i32>),
+    /// 원본 셀의 행 합이 표보다 커서 열 때와 같은 높이 맞춤이 필요하다.
+    Overfull,
+}
+
+pub(super) fn closed_sparse_text_rows(table: &Table) -> Option<Vec<i32>> {
+    match sparse_text_rows(table)? {
+        SparseTextRows::Closed(rows) => Some(rows),
+        SparseTextRows::Overfull => None,
+    }
+}
+
 /// A saved text grid may contain rows that are wholly covered by merged cells.
 /// The stored line ends and cell declarations still define its earliest
-/// boundaries, including zero-height rows. Accept the result only when the
-/// complete grid closes at the declared table height within HU rounding.
-pub(crate) fn closed_sparse_text_rows(table: &Table) -> Option<Vec<i32>> {
+/// boundaries, including zero-height rows. Only a grid that closes within HU
+/// rounding supplies row boxes. A shorter declaration can still require fitting.
+pub(crate) fn sparse_text_rows(table: &Table) -> Option<SparseTextRows> {
     let row_count = usize::from(table.row_count);
     if !table.common.treat_as_char
         || table.cell_spacing != 0
@@ -141,6 +155,7 @@ pub(crate) fn closed_sparse_text_rows(table: &Table) -> Option<Vec<i32>> {
     {
         return None;
     }
+    let mut padding_extends_cell = false;
     let mut rows = vec![0.0; row_count];
     let mut constraints = Vec::with_capacity(table.cells.len());
     for cell in &table.cells {
@@ -155,10 +170,12 @@ pub(crate) fn closed_sparse_text_rows(table: &Table) -> Option<Vec<i32>> {
         let ink_end = super::stored_cell_ink_height(cell, first_origin, false, |para| {
             para.controls.is_empty().then_some(0)
         })?;
+        let declared = i32::try_from(cell.height).ok()?;
         let floor = ink_end
             .checked_add(i32::from(padding.top))?
             .checked_add(i32::from(padding.bottom))?
-            .max(i32::try_from(cell.height).ok()?);
+            .max(declared);
+        padding_extends_cell |= floor > declared && floor > ink_end;
         constraints.push((
             usize::from(cell.row),
             usize::from(cell.row_span),
@@ -172,12 +189,28 @@ pub(crate) fn closed_sparse_text_rows(table: &Table) -> Option<Vec<i32>> {
     }
     let target = f64::from(i32::try_from(table.common.height).ok()?);
     let remainder = target - rows.iter().sum::<f64>();
+    if remainder < 0.0 {
+        // 안 여백만 키워도 저장 글줄을 유지한 채 셀의 하한이 커진다.
+        // 이때는 다른 행을 줄여서 예전 표 높이에 맞추지 않는다.
+        if padding_extends_cell {
+            return None;
+        }
+        // 편집 명령이 저장 태그를 유지하며 새 줄을 발행한 셀은 제외한다.
+        return table
+            .cells
+            .iter()
+            .flat_map(|cell| &cell.paragraphs)
+            .all(|p| !p.cell_lines_edited && p.layout_space_metrics.is_empty())
+            .then_some(SparseTextRows::Overfull);
+    }
     if !(0.0..=1.0).contains(&remainder) {
         return None;
     }
     // The table's declared outer height retains the single HU rounding unit.
     *rows.iter_mut().rev().find(|height| **height > 0.0)? += remainder;
-    Some(rows.into_iter().map(|height| height as i32).collect())
+    Some(SparseTextRows::Closed(
+        rows.into_iter().map(|height| height as i32).collect(),
+    ))
 }
 
 /// 보이는 행 경계가 개체 높이와 병합 칸의 저장 높이로 확정된 그림 표를 보존한다.

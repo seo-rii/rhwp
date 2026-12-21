@@ -21,9 +21,14 @@
 //! 셀 속성으로 좁힌 표를 HWP로 다시 연 뒤 원래 너비로 복원한다. 후속 입력, 복원,
 //! 재저장 후 다음 표와의 간격과 마지막 행의 상대 높이를 비교한다.
 //!
+//! 주석 갱신 2026-12-22T12:04:24+09:00. 직전 파일 커밋 2026-12-22T12:03:43+09:00 115d99805717cc15ee51c3f5ed0447b3e5c8c2ae.
+//! 표 높이만 줄인 파생본은 편집 전의 행 위치와 간격을 편집 직후, 새 조판과 두 형식의 재열기에 대조한다.
+//! 파생본의 독립 인쇄 결과가 없어 절대 좌표는 고정하지 않는다.
+//!
 //! #9566: rewriting a Hancom section must not transfer its cell metrics to rhwp.
 use rhwp::{
     diagnostics::render_geom_diff::diff_render_geometry,
+    model::{control::Control, document::Document, table::Table},
     renderer::render_tree::{RenderNode, RenderNodeType},
     DocumentCore,
 };
@@ -235,18 +240,58 @@ fn vertical_padding_keeps_the_following_table_outside_the_grown_chart() {
     }
 }
 
-fn check_rewrapped_chart(shorter_by: u32) {
-    use rhwp::model::{control::Control, document::Document, table::Table};
-    fn chart_mut(state: &mut Document) -> &mut Table {
-        state.sections[0].paragraphs[19]
-            .controls
-            .iter_mut()
-            .find_map(|c| match c {
-                Control::Table(t) => Some(t.as_mut()),
-                _ => None,
-            })
-            .unwrap()
+fn chart_mut(state: &mut Document) -> &mut Table {
+    state.sections[0].paragraphs[19]
+        .controls
+        .iter_mut()
+        .find_map(|c| match c {
+            Control::Table(t) => Some(t.as_mut()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn editing_body_preserves_a_fitted_sparse_chart_and_its_following_gap() {
+    fn spacing(doc: &DocumentCore) -> f64 {
+        let page = doc.build_page_render_tree(1).unwrap();
+        let (chart, next) = chart_and_following_table(&page.root);
+        next.bbox.y - (chart.bbox.y + chart.bbox.height)
     }
+
+    // 너비와 셀의 저장 줄은 그대로 두고 표의 바깥 높이만 1px 줄인 HWP를 연다.
+    let mut source =
+        DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
+    let mut state = source.document().clone();
+    state.sections[0].raw_stream = None;
+    chart_mut(&mut state).common.height -= 75;
+    source.set_document(state);
+    let mut doc = DocumentCore::from_bytes(&source.export_hwp_native().unwrap()).unwrap();
+    let (height, last_row) = chart_frame(&doc);
+    let gap = spacing(&doc);
+    assert!(gap > 0.0);
+    let check = |doc: &DocumentCore| {
+        let (h, last) = chart_frame(doc);
+        let after = spacing(doc);
+        assert!((after - gap).abs() < 1e-6, "표 사이 간격 {gap} → {after}");
+        assert!((height - h).abs() < 1e-6);
+        assert!((last_row - last).abs() < 1e-6);
+    };
+
+    doc.insert_text_native(0, 15, 0, "가").unwrap();
+    check(&doc);
+    let mut fresh = DocumentCore::new_empty();
+    fresh.set_document(doc.document().clone());
+    check(&fresh);
+    for bytes in [
+        doc.export_hwp_with_adapter_snapshot().unwrap(),
+        doc.export_hwpx_native().unwrap(),
+    ] {
+        check(&DocumentCore::from_bytes(&bytes).unwrap());
+    }
+}
+
+fn check_rewrapped_chart(shorter_by: u32) {
     fn collect_runs<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
         if matches!(&node.node_type, RenderNodeType::TextRun(run) if !run.text.is_empty()) {
             out.push(node);
@@ -351,8 +396,6 @@ fn check_rewrapped_chart(shorter_by: u32) {
 
 #[test]
 fn widening_a_reopened_merged_cell_releases_the_old_line_heights() {
-    use rhwp::model::control::Control;
-
     for inner in [2000, 1100] {
         let mut doc =
             DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
