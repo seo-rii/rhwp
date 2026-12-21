@@ -1,5 +1,5 @@
 //! 관계형·고정형 검사. 그림문자 대체 전진폭과 가운데 정렬 및 집·축구공 기호의 글꼴 단위 폭.
-//! 주석 갱신 2026-12-19T22:21:09+09:00. 직전 파일 커밋 2026-12-13T09:37:36+09:00 (38f82efd9948d137cfc8166983a10e049b065f81).
+//! 주석 갱신 2026-12-21T11:29:02+09:00. 직전 파일 커밋 2026-12-20T09:05:34+09:00 (9013b756472be8f7562ac31e36f546c68f95a875).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-13, fresh WASM 2026-12-13.
 //! PDFium 96 DPI 인쇄 비교. 색상 경계 보정 전 2px 실루엣 raw (`silhouette_raw_match_percent`).
 //! `regional-school-symbol.hwpx` (`moe-regional-education-brief-2026` 원본 9쪽 발췌), 한컴 2020 Print 기준, 2022 호환.
@@ -206,5 +206,53 @@ fn print_keeps_the_narrow_display_pictograph_centered_without_stretching() {
             ..style
         };
         assert_eq!(paint(&text, spaced, advance + gap), (start, end));
+    }
+}
+
+#[test]
+fn theme_font_references_keep_source_metrics_when_a_substitute_is_available() {
+    let doc = DocumentCore::from_bytes(include_bytes!(
+        "../fixtures/institution-rendering/regional-school-symbol.hwpx"
+    ))
+    .unwrap();
+    let programs = serde_json::json!([
+        {"query":"한컴바탕", "family":"Haansoft Batang", "programId":"01".repeat(32), "trueType":true},
+        {"query":"함초롬바탕", "family":"HCR Batang", "programId":"02".repeat(32), "trueType":true}
+    ])
+    .to_string();
+    // 원본의 테마 이름만 바꾼다. 같은 접두사가 붙은 일반 서체에는
+    // #9707의 누락된 TrueType 글꼴에 대한 조판 규칙을 그대로 적용한다.
+    for source in [
+        "+mn-ea",
+        "+mj-ea",
+        "+mn-lt",
+        "+mj-lt",
+        "+mn-cs",
+        "+mj-cs",
+        "+mn-ea-local",
+    ] {
+        let mut info = doc.document().doc_info.clone();
+        for font in info.font_faces.iter_mut().flatten() {
+            if font.name == "+mn-ea" {
+                font.name = source.to_owned();
+            }
+        }
+        let environment = FontEnvironment::from_available_programs(&info, &programs)
+            .unwrap()
+            .unwrap();
+        let env = serde_json::to_value(environment).unwrap();
+        assert!(
+            env["substitutions"].get(source).is_some()
+                || env["documentSubstitutions"]
+                    .as_array()
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| entry["source"] == source)
+                    }),
+            "대체 프로그램 선택 {source}"
+        );
+        let natural = env["replaceSourceMetricsFor"]
+            .as_array()
+            .is_some_and(|faces| faces.iter().any(|face| face == source));
+        assert_eq!(natural, source == "+mn-ea-local", "자연 전진 {source}");
     }
 }

@@ -513,7 +513,14 @@ impl FontEnvironment {
             // Resolve the actual default in each language slot before collapsing
             // equal program choices. A different document substitute in another
             // slot must not erase this slot's default.
+            // DrawingML 테마 참조는 설치할 서체 이름이 아니다. 표시용 대체를
+            // 계속 선택하되 문서의 대체 글꼴과 그림문자 전진은 유지한다.
+            let theme_reference = matches!(
+                request.source.as_str(),
+                "+mj-lt" | "+mj-ea" | "+mj-cs" | "+mn-lt" | "+mn-ea" | "+mn-cs"
+            );
             let unmeasured_ttf = !primary_present
+                && !theme_reference
                 && !public_fallback_blocked_sources.contains(&request.source)
                 && doc_info
                     .font_faces
