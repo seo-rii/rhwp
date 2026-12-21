@@ -1,5 +1,5 @@
 //! 관계형·고정형: 실제 원본 및 독립 기대값 검증.
-//! 주석 갱신 2026-12-21T12:48:54+09:00. 직전 파일 커밋 2026-12-21T12:33:56+09:00 b5fe4e4c13135d579a390880b51a3b42b3e4ccdb.
+//! 주석 갱신 2026-12-21T14:36:17+09:00. 직전 파일 커밋 2026-12-21T14:36:11+09:00 3b9c80f14f9d55b8131c8fb47707fdba90d3eebd.
 //! 측정일 2026-12-20, 96 DPI Visual Sweep raw 실루엣: 9566, Native 2쪽 최저 99.64%, fresh WASM 2쪽 최저 99.53%.
 //! Native 쪽별 점수: 99.64, 100.00%.
 //! WASM 쪽별 점수: 99.53, 100.00%.
@@ -13,6 +13,9 @@
 //!
 //! 표의 선언과 행 합이 맞지 않아 저장 격자를 쓸 수 없는 경우에도 같은 선언을 가진
 //! 너비 대조군과 비교하고, 저장 후 다시 연 문서에서 뒤 표가 겹치지 않는지 확인한다.
+//!
+//! 셀 속성으로 좁힌 표를 HWP로 다시 연 뒤 원래 너비로 복원한다. 후속 입력, 복원,
+//! 재저장 후 다음 표와의 간격과 마지막 행의 상대 높이를 비교한다.
 //!
 //! #9566: rewriting a Hancom section must not transfer its cell metrics to rhwp.
 use rhwp::{
@@ -170,6 +173,19 @@ fn rewrapped_chart_reserves_its_height_when_the_stored_grid_does_not_close() {
     check_rewrapped_chart(2);
 }
 
+fn chart_and_following_table(root: &RenderNode) -> (&RenderNode, &RenderNode) {
+    let mut tables = Vec::new();
+    collect_tables(root, &mut tables);
+    let table_at = |para| {
+        tables
+            .iter()
+            .copied()
+            .find(|node| matches!(&node.node_type, RenderNodeType::Table(t) if t.para_index == Some(para)))
+            .unwrap()
+    };
+    (table_at(19), table_at(20))
+}
+
 fn check_rewrapped_chart(shorter_by: u32) {
     use rhwp::model::{control::Control, document::Document, table::Table};
     fn chart_mut(state: &mut Document) -> &mut Table {
@@ -222,17 +238,7 @@ fn check_rewrapped_chart(shorter_by: u32) {
 
     let check = |doc: &DocumentCore| {
         let tree = doc.build_page_render_tree(1).unwrap();
-        let mut tables = Vec::new();
-        collect_tables(&tree.root, &mut tables);
-        let table_at = |para| {
-            tables
-                .iter()
-                .copied()
-                .find(|node| matches!(&node.node_type, RenderNodeType::Table(t) if t.para_index == Some(para)))
-                .unwrap()
-        };
-        let chart = table_at(19);
-        let next = table_at(20);
+        let (chart, next) = chart_and_following_table(&tree.root);
         let end = chart.bbox.y + chart.bbox.height;
         assert!(
             next.bbox.y + 0.5 >= end,
@@ -292,4 +298,68 @@ fn check_rewrapped_chart(shorter_by: u32) {
     check(&reopened);
     let twice = DocumentCore::from_bytes(&reopened.export_hwp_native().unwrap()).unwrap();
     check(&twice);
+}
+
+#[test]
+fn widening_a_reopened_merged_cell_releases_the_old_line_heights() {
+    use rhwp::model::control::Control;
+
+    for inner in [2000, 1100] {
+        let mut doc =
+            DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
+        let Control::Table(table) = &doc.document().sections[0].paragraphs[19].controls[0] else {
+            panic!("조직도");
+        };
+        let (index, cell) = table
+            .cells
+            .iter()
+            .enumerate()
+            .find(|(_, cell)| cell.paragraphs.iter().any(|p| p.text == "정책보좌관"))
+            .unwrap();
+        assert!(cell.row_span > 1);
+        let pad = cell.effective_padding(&table.padding);
+        let original = serde_json::json!({
+            "paddingLeft":pad.left, "paddingRight":pad.right, "applyInnerMargin":true,
+        });
+        let inset = cell.width.checked_sub(inner).unwrap();
+        let narrow = serde_json::json!({
+            "paddingLeft":inset/2, "paddingRight":inset-inset/2, "applyInnerMargin":true,
+        });
+        let resize = |doc: &mut DocumentCore, value: &serde_json::Value| {
+            doc.set_cell_properties_native(0, 19, 0, index, &value.to_string())
+                .unwrap();
+        };
+        resize(&mut doc, &narrow);
+        doc.insert_text_native(0, 15, 0, "가").unwrap();
+        let mut reopened = DocumentCore::from_bytes(&doc.export_hwp_native().unwrap()).unwrap();
+        let narrow_frame = chart_frame(&reopened);
+        let before = reopened.save_snapshot_native();
+        resize(&mut reopened, &original);
+
+        let check = |doc: &DocumentCore| {
+            let tree = doc.build_page_render_tree(1).unwrap();
+            let (chart, next) = chart_and_following_table(&tree.root);
+            let end = chart.bbox.y + chart.bbox.height;
+            assert!(
+                end <= next.bbox.y + 0.5,
+                "너비를 복원한 조직도 끝 {end}px, 다음 표의 시작 {}px",
+                next.bbox.y
+            );
+            let frame = chart_frame(doc);
+            assert!(frame.0 < narrow_frame.0);
+            assert!((frame.0 - frame.1 - (narrow_frame.0 - narrow_frame.1)).abs() < 1e-6);
+            frame
+        };
+        let wide_frame = check(&reopened);
+        let after = reopened.save_snapshot_native();
+        // 이어 편집해도 줄어든 행을 로드 시점의 높이로 되돌리지 않는다.
+        reopened.insert_text_native(0, 15, 1, "나").unwrap();
+        assert_eq!(check(&reopened), wide_frame);
+        reopened.restore_snapshot_native(before).unwrap();
+        assert_eq!(chart_frame(&reopened), narrow_frame);
+        reopened.restore_snapshot_native(after).unwrap();
+        assert_eq!(check(&reopened), wide_frame);
+        let saved = DocumentCore::from_bytes(&reopened.export_hwp_native().unwrap()).unwrap();
+        assert_eq!(check(&saved), wide_frame);
+    }
 }

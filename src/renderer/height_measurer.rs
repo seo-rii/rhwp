@@ -1036,7 +1036,8 @@ pub struct MeasuredTable {
     pub row_frame_heights: Option<Vec<f64>>,
     /// [편집 세션] 로드 시점(비편집) 측정의 행 배분 — 편집 재측정의 행별 하한 기준.
     /// 직전 측정이 아니라 이 값을 하한으로 써야 undo/삭제로 내용이 줄었을 때
-    /// 행이 로드 배분까지 되돌아온다. 비편집 측정은 None(자기 자신이 기준).
+    /// 행이 로드 배분까지 되돌아온다. 다만 가로로 넓힌 병합 셀이 더 적은 줄을
+    /// 쓰면 그 셀이 차지하던 행의 하한도 낮춘다. 비편집 측정은 None(자기 자신이 기준).
     pub baseline_row_heights: Option<Vec<f64>>,
     /// 행별 하한 기준(`baseline_row_heights`, 없으면 이 측정)을 잰 때의 행 선언 높이(px).
     /// 편집으로 줄인 행 선언만큼 그 행의 하한을 낮추는 데 쓴다. 비어 있으면 낮추지 않는다.
@@ -7366,29 +7367,25 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
     /// 편집기의 행 배분은 선언 높이 비례 팽창이라, 한 셀이 자라면 다른 행의
     /// 몫을 잠식해 행 경계가 위로 밀린다. 한글은 편집한 행만 키우고 나머지
     /// 행의 저장 배분을 보존한다.
-    fn floor_rows_to_prev(mt: &mut MeasuredTable, prev: &MeasuredTable, cell_spacing: f64) {
-        match Self::floor_rows_to_prev_with_storage(
-            mt,
-            prev,
-            cell_spacing,
-            &crate::storage::Unbounded,
-        ) {
+    fn floor_rows_to_prev(&self, mt: &mut MeasuredTable, prev: &MeasuredTable, table: &Table) {
+        match self.floor_rows_to_prev_with_storage(mt, prev, table, &crate::storage::Unbounded) {
             Ok(value) => value,
             Err(never) => match never {},
         }
     }
 
     pub(crate) fn floor_rows_to_prev_with_storage<S: crate::storage::Storage>(
+        &self,
         mt: &mut MeasuredTable,
         prev: &MeasuredTable,
-        cell_spacing: f64,
+        table: &Table,
         storage: &S,
     ) -> Result<(), S::Error> {
         // 하한 기준은 직전 측정이 아니라 **로드 시점 배분**이다 — 직전 측정을
         // 기준으로 삼으면 편집으로 커진 행이 undo/삭제 뒤에도 하한에 걸려
         // 되돌아오지 못한다(셀 끝 Enter 4회 → 역병합 4회: 표가 커진 채 잔존,
         // 하단 문구·개체가 페이지 밖으로 밀려 소실). baseline 체인은 최초
-        // (비편집) 측정의 배분을 편집 내내 보존한다.
+        // (비편집) 측정의 배분을 편집하지 않은 행에 계속 적용한다.
         let baseline = prev
             .baseline_row_heights
             .as_ref()
@@ -7396,7 +7393,7 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
         if baseline.len() != mt.row_heights.len() {
             return Ok(());
         }
-        mt.baseline_row_heights = Some(crate::storage::try_clone(baseline, storage)?);
+        let mut baseline = crate::storage::try_clone(baseline, storage)?;
         // 하한은 편집하지 않은 행의 로드 배분을 지키는 값이다. 편집으로 행 선언을 줄인 행은
         // 줄인 만큼 하한도 낮춰야 화면이 새 선언을 따른다. 낮추지 않으면 로드 높이에 묶여
         // 다시 열기 전까지 줄어들지 않는다.
@@ -7411,6 +7408,36 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
             (Some(before), Some(now)) => (before - now).max(0.0),
             _ => 0.0,
         };
+        // 좁은 병합 셀을 저장하고 다시 열면 여러 줄의 높이가 로드 하한에 들어 있다.
+        // 가로 여백 등을 바꿔 실제 줄 수가 줄면 셀의 선언 높이는 그대로여도
+        // 그 행의 하한을 낮춰야 한다. 그렇지 않으면 다음 표만 위로 올라간다 (#9566).
+        if self.is_native_hwp5
+            && mt.cells.len() == prev.cells.len()
+            && mt.cells.len() == table.cells.len()
+            && reflowable_merged_text_table(table)
+            && mt.cells.iter().zip(&prev.cells).all(|(now, old)| {
+                (now.row, now.col, now.row_span) == (old.row, old.col, old.row_span)
+            })
+        {
+            for ((now, old), cell) in mt.cells.iter().zip(&prev.cells).zip(&table.cells) {
+                if now.row_span > 1
+                    && now.content_width > old.content_width
+                    && now.line_heights.len() < old.line_heights.len()
+                    && now.total_content_height < old.total_content_height
+                    && cell.paragraphs.iter().any(|p| p.cell_lines_edited)
+                {
+                    for (row, floor) in baseline
+                        .iter_mut()
+                        .enumerate()
+                        .skip(now.row)
+                        .take(now.row_span)
+                    {
+                        // 선언을 함께 줄인 경우 아래에서 같은 양을 두 번 빼지 않는다.
+                        *floor = floor.min(mt.row_heights[row] + declared_shrink(row));
+                    }
+                }
+            }
+        }
         let mut changed = false;
         for (row, (h, b)) in mt.row_heights.iter_mut().zip(baseline.iter()).enumerate() {
             let floor = b - declared_shrink(row);
@@ -7419,9 +7446,11 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
                 changed = true;
             }
         }
+        mt.baseline_row_heights = Some(baseline);
         if !changed {
             return Ok(());
         }
+        let cell_spacing = hwpunit_to_px(table.cell_spacing as i32, self.dpi);
         let row_count = mt.row_heights.len();
         let mut cumulative = storage.filled(row_count + 1, 0.0f64)?;
         for (i, &h) in mt.row_heights.iter().enumerate() {
@@ -7513,11 +7542,10 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
                     // 편집 세션 재측정: 로드 시점 행 배분을 하한으로 유지한다.
                     if self.session_edited {
                         if let Some(prev) = prev_measured.get_measured_table(para_idx, ctrl_idx) {
-                            let cs = hwpunit_to_px(table.cell_spacing as i32, self.dpi);
-                            Self::floor_rows_to_prev_with_storage(
+                            self.floor_rows_to_prev_with_storage(
                                 &mut measured_table,
                                 prev,
-                                cs,
+                                table,
                                 storage,
                             )?;
                         }
@@ -7663,8 +7691,7 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
                     // 편집 세션 재측정: 로드 시점 행 배분을 하한으로 유지한다.
                     if self.session_edited {
                         if let Some(prev) = prev_measured.get_measured_table(para_idx, ctrl_idx) {
-                            let cs = hwpunit_to_px(table.cell_spacing as i32, self.dpi);
-                            Self::floor_rows_to_prev_with_storage(&mut mt, prev, cs, storage)?;
+                            self.floor_rows_to_prev_with_storage(&mut mt, prev, table, storage)?;
                         }
                     }
                     storage.push(&mut measured_tables, mt)?;
