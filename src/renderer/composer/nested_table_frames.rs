@@ -100,9 +100,10 @@ pub(crate) fn recompose_cell_lines_with_nested_tables_with_storage<S: crate::sto
             native_hwp5,
             short_table_line && crate::renderer::para_has_no_stored_line_segs(source),
             |table, _| {
-                let measured = nested_height(table)?;
-                Ok((measured.is_finite() && measured > 0.0)
-                    .then(|| crate::renderer::px_to_hwpunit(measured, dpi)))
+                Ok(super::inline_box_rows::InlineTableHeight::height_only(
+                    nested_height(table)?,
+                    dpi,
+                ))
             },
             storage,
         )?

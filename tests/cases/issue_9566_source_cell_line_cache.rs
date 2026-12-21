@@ -1,5 +1,5 @@
 //! 관계형·고정형: 실제 원본 및 독립 기대값 검증.
-//! 주석 갱신 2026-12-21T11:23:36+09:00. 직전 파일 커밋 2026-12-21T08:59:20+09:00 9a327576e8a670ca03f5bdbb90ee5c502f402a3e.
+//! 주석 갱신 2026-12-21T12:48:54+09:00. 직전 파일 커밋 2026-12-21T12:33:56+09:00 b5fe4e4c13135d579a390880b51a3b42b3e4ccdb.
 //! 측정일 2026-12-20, 96 DPI Visual Sweep raw 실루엣: 9566, Native 2쪽 최저 99.64%, fresh WASM 2쪽 최저 99.53%.
 //! Native 쪽별 점수: 99.64, 100.00%.
 //! WASM 쪽별 점수: 99.53, 100.00%.
@@ -10,6 +10,9 @@
 //! 조직도 높이와 마지막 행의 상대 위치를 편집 전과 비교한다. 편집본의 고정 좌표는 쓰지 않는다.
 //!
 //! 편집 중 병합 셀의 가로 여백만 바꾼 대조군에서 글자가 셀 안에 남고 다음 표도 함께 내려가는지 확인한다.
+//!
+//! 표의 선언과 행 합이 맞지 않아 저장 격자를 쓸 수 없는 경우에도 같은 선언을 가진
+//! 너비 대조군과 비교하고, 저장 후 다시 연 문서에서 뒤 표가 겹치지 않는지 확인한다.
 //!
 //! #9566: rewriting a Hancom section must not transfer its cell metrics to rhwp.
 use rhwp::{
@@ -161,8 +164,24 @@ fn an_edited_chart_expands_and_aligns_a_rewrapped_merged_cell() {
     check_rewrapped_chart(1);
 }
 
-fn check_rewrapped_chart(rounding_hu: u32) {
-    use rhwp::model::control::Control;
+#[test]
+fn rewrapped_chart_reserves_its_height_when_the_stored_grid_does_not_close() {
+    // 같은 원본에서 표 선언만 줄여 행 높이 합보다 1 HU 작게 만든다.
+    check_rewrapped_chart(2);
+}
+
+fn check_rewrapped_chart(shorter_by: u32) {
+    use rhwp::model::{control::Control, document::Document, table::Table};
+    fn chart_mut(state: &mut Document) -> &mut Table {
+        state.sections[0].paragraphs[19]
+            .controls
+            .iter_mut()
+            .find_map(|c| match c {
+                Control::Table(t) => Some(t.as_mut()),
+                _ => None,
+            })
+            .unwrap()
+    }
     fn collect_runs<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
         if matches!(&node.node_type, RenderNodeType::TextRun(run) if !run.text.is_empty()) {
             out.push(node);
@@ -175,17 +194,15 @@ fn check_rewrapped_chart(rounding_hu: u32) {
     let mut doc =
         DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
     doc.insert_text_native(0, 15, 0, "가").unwrap();
+    if shorter_by != 0 {
+        let mut state = doc.document().clone();
+        chart_mut(&mut state).common.height -= shorter_by;
+        doc.set_document(state);
+    }
     let (original_height, original_last_row) = chart_frame(&doc);
-    // 원본의 세로 치수와 한 줄짜리 글줄 기록은 그대로 두고 안쪽 너비만 줄인다.
+    // 같은 세로 치수와 한 줄짜리 글줄 기록을 둔 채 안쪽 너비만 줄인다.
     let mut state = doc.document().clone();
-    let table = state.sections[0].paragraphs[19]
-        .controls
-        .iter_mut()
-        .find_map(|c| match c {
-            Control::Table(t) => Some(t),
-            _ => None,
-        })
-        .unwrap();
+    let table = chart_mut(&mut state);
     let cell = table
         .cells
         .iter_mut()
@@ -193,7 +210,6 @@ fn check_rewrapped_chart(rounding_hu: u32) {
         .unwrap();
     assert!(cell.row_span > 1);
     assert_eq!(cell.paragraphs[0].line_segs.len(), 1);
-    table.common.height -= rounding_hu;
     let original_line = f64::from(cell.paragraphs[0].line_segs[0].line_height) / 75.0;
     let mut padding = cell.effective_padding(&table.padding);
     let inset = cell.width.checked_sub(2000).unwrap();
