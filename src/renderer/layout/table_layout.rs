@@ -12501,6 +12501,8 @@ content_cell_y + pad_top + match cell.vertical_align {
         nested_non_tac_cell_margin_compat: bool,
         cellzone_diagonal_origin_covered: &[Vec<bool>],
     ) {
+        let merged_text = self.profile.get().hwp5_stored_pagination_layout()
+            && crate::renderer::height_measurer::reflowable_merged_text_table(table);
         let mut independent_border_nodes: Vec<RenderNode> = Vec::new();
         for (cell_idx, cell) in table.cells.iter().enumerate() {
             let c = cell.col as usize;
@@ -12797,11 +12799,12 @@ content_cell_y + pad_top + match cell.vertical_align {
 
             // 새 줄을 그리면서 정렬·저장 extent만 원본 줄로 되돌리지 않는다.
             let source_cell = cell;
-            let stale_recomposed_cell = self.profile.get().hwpx_stored_layout()
-                && crate::renderer::height_measurer::undersized_plain_stored_cell(
-                    table,
-                    source_cell,
-                )
+            let stale_recomposed_cell = (merged_text
+                || (self.profile.get().hwpx_stored_layout()
+                    && crate::renderer::height_measurer::undersized_plain_stored_cell(
+                        table,
+                        source_cell,
+                    )))
                 && composed_paras
                     .iter()
                     .zip(&source_cell.paragraphs)
