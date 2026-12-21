@@ -13338,6 +13338,7 @@ impl LayoutEngine {
         frame_cell_w: f64,
         cell_h: f64,
         nested_non_tac_cell_margin_compat: bool,
+        merged_text: bool,
     ) -> CellParagraphComposition {
         // 전체 셀도 부분 컷과 같은 원래 물리 행으로 안 여백을 판단한다.
         let (mut pad_left, mut pad_right, pad_top, pad_bottom) =
@@ -13467,8 +13468,9 @@ impl LayoutEngine {
             }
         }
 
-        let stale_recomposed_cell = self.profile.get().hwpx_stored_layout()
-            && crate::renderer::height_measurer::undersized_plain_stored_cell(table, cell)
+        let stale_recomposed_cell = (merged_text
+            || (self.profile.get().hwpx_stored_layout()
+                && crate::renderer::height_measurer::undersized_plain_stored_cell(table, cell)))
             && composed_paras
                 .iter()
                 .zip(&cell.paragraphs)
@@ -14306,6 +14308,8 @@ impl LayoutEngine {
         nested_non_tac_cell_margin_compat: bool,
         cellzone_diagonal_origin_covered: &[Vec<bool>],
     ) {
+        let merged_text = self.profile.get().hwp5_stored_pagination_layout()
+            && crate::renderer::height_measurer::reflowable_merged_text_table(table);
         let mut independent_border_nodes: Vec<RenderNode> = Vec::new();
         for (cell_idx, cell) in table.cells.iter().enumerate() {
             let c = cell.col as usize;
@@ -14456,6 +14460,7 @@ impl LayoutEngine {
                 frame_cell_w,
                 cell_h,
                 nested_non_tac_cell_margin_compat,
+                merged_text,
             );
             // 새 줄을 그리면서 정렬·저장 extent만 원본 줄로 되돌리지 않는다.
             let source_cell = cell;
