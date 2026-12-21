@@ -7654,7 +7654,7 @@ impl DocumentCore {
                 for (index, paragraph) in source_paragraphs.iter().enumerate() {
                     let mut projected = crate::renderer::layout::normalized_single_line_inline_textbox_host_with_storage(paragraph, &self.styles, self.dpi, storage)?;
                     if projected.is_none() {
-                        projected = crate::renderer::composer::inline_box_rows::normalized_host_with_table_height_with_storage(paragraph, &self.styles, profile.hwp5_stored_pagination_layout(), false, |table, ci| {
+                        projected = crate::renderer::composer::inline_box_rows::normalized_host_with_table_height_with_storage(paragraph, &self.styles, profile.hwp5_stored_pagination_layout(), false, |table, ci, _| {
                             let measured = crate::renderer::height_measurer::HeightMeasurer::new(self.dpi)
                                 .with_stored_geometry_policy(profile.stored_geometry_policy())
                                 .with_native_hwp5(profile.hwp5_stored_pagination_layout())

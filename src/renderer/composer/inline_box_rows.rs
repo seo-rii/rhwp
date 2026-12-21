@@ -67,7 +67,7 @@ pub(super) fn normalized_host_with_table_height(
         styles,
         native_hwp5,
         false,
-        |table, index| Ok(measure(table, index)),
+        |table, index, _| Ok(measure(table, index)),
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
@@ -79,7 +79,8 @@ pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::
     styles: &ResolvedStyleSet,
     native_hwp5: bool,
     synthetic_table_line: bool,
-    mut measure: impl FnMut(&Table, usize) -> Result<Option<InlineTableHeight>, S::Error>,
+    // 마지막 인자가 참이면 새 행 프레임을 확인할 수 있는 측정만 필요하다.
+    mut measure: impl FnMut(&Table, usize, bool) -> Result<Option<InlineTableHeight>, S::Error>,
     storage: &S,
 ) -> Result<Option<Paragraph>, S::Error> {
     crate::storage::with_optional(|failure| {
@@ -153,7 +154,8 @@ pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::
                     // 줄은 실제로 그리는 표를 담는다. 행 합이 선언보다 작으면 한/글은 행
                     // 높이로 그리고 줄도 그만큼만 차지한다(`inline_control_occupied_size_hwp`
                     // 와 같은 규칙). 선언은 내용이 넘칠 때만 행에 밀려 커진다.
-                    let measured = crate::storage::optional(measure(table, index), failure)??;
+                    let measured =
+                        crate::storage::optional(measure(table, index, !needs_height), failure)??;
                     // 저장 행의 합이 맞지 않아도 다시 줄을 나눈 셀은 새 높이를 차지한다.
                     // 개체가 없는 글자 표에서만 새 행 프레임이 그 재조판의 근거가 된다.
                     let rewrapped = merged_text && measured.has_row_frames;

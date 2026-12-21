@@ -99,7 +99,11 @@ pub(crate) fn recompose_cell_lines_with_nested_tables_with_storage<S: crate::sto
             styles,
             native_hwp5,
             short_table_line && crate::renderer::para_has_no_stored_line_segs(source),
-            |table, _| {
+            |table, _, require_row_frames| {
+                // 이 경로는 높이만 돌려준다. 행 프레임이 꼭 필요하면 중첩 표를 다시 재지 않는다.
+                if require_row_frames {
+                    return Ok(None);
+                }
                 Ok(super::inline_box_rows::InlineTableHeight::height_only(
                     nested_height(table)?,
                     dpi,
