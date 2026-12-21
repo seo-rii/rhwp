@@ -11,8 +11,8 @@ use crate::model::table::Table;
 use crate::renderer::height_measurer::MeasuredTable;
 use crate::renderer::style_resolver::ResolvedStyleSet;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 /// 행 높이를 푼 때의 조판 문맥. 하나라도 다르면 다시 푼다.
 #[derive(Clone, Copy, PartialEq)]
@@ -38,7 +38,7 @@ const CONTEXTS_PER_TABLE: usize = 4;
 struct Ledger {
     styles: usize,
     /// 범위를 연 표와 그 셀 안의 표. Strong 소유자가 사는 동안 모두 살아 있다.
-    tables: HashSet<usize>,
+    tables: HashMap<usize, OnceLock<bool>>,
     rows: Mutex<HashMap<usize, SolvedRows>>,
     reflow_blocks: Mutex<HashMap<usize, ReflowBlockMeasurement>>,
 }
@@ -47,8 +47,8 @@ fn address(table: &Table) -> usize {
     table as *const Table as usize
 }
 
-fn collect(table: &Table, tables: &mut HashSet<usize>) {
-    tables.insert(address(table));
+fn collect(table: &Table, tables: &mut HashMap<usize, OnceLock<bool>>) {
+    tables.entry(address(table)).or_default();
     for control in table
         .cells
         .iter()
@@ -78,6 +78,27 @@ pub(super) struct TableRowHeightScopes {
 }
 
 impl TableRowHeightScopes {
+    /// 표와 그 안의 자식 표를 같은 범위에서 빌리는 동안에만 원본 검사를 공유한다.
+    /// 저장 레코드와 줄 정보는 스타일·페이지 높이와 무관하다.
+    pub(super) fn source_is_current(&self, table: &Table) -> bool {
+        let check = || {
+            // 중첩 셀을 경로로 편집하면 원본 레코드와 행 속성이 남아도
+            // 자식 안에서 다시 만든 글줄은 저장 줄이 아니다.
+            crate::renderer::float_placement::stored_complete_table_source_is_current(table)
+                && !table.has_edited_cell_lines()
+        };
+        self.live
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(Weak::upgrade)
+            .find_map(|ledger| {
+                let current = ledger.tables.get(&address(table))?;
+                Some(*current.get_or_init(check))
+            })
+            .unwrap_or_else(check)
+    }
+
     fn ledger(&self, table: &Table, styles: &ResolvedStyleSet) -> Option<Arc<Ledger>> {
         let table = address(table);
         let styles = styles as *const ResolvedStyleSet as usize;
@@ -86,7 +107,7 @@ impl TableRowHeightScopes {
             .iter()
             .rev()
             .filter_map(Weak::upgrade)
-            .find(|ledger| ledger.styles == styles && ledger.tables.contains(&table))
+            .find(|ledger| ledger.styles == styles && ledger.tables.contains_key(&table))
     }
 
     /// 이미 바깥 범위가 받는 표에서는 새 원장을 열지 않는다. 원장의 Strong 소유자는
@@ -99,7 +120,7 @@ impl TableRowHeightScopes {
         if self.ledger(table, styles).is_some() {
             return TableRowHeights { _owner: None };
         }
-        let mut tables = HashSet::new();
+        let mut tables = HashMap::new();
         collect(table, &mut tables);
         let ledger = Arc::new(Ledger {
             styles: styles as *const ResolvedStyleSet as usize,
@@ -184,5 +205,45 @@ impl TableRowHeightScopes {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(address(table), (profile, column_spacing, measured));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Control, ResolvedStyleSet, TableRowHeightScopes};
+    use crate::DocumentCore;
+
+    #[test]
+    fn nested_cell_edits_invalidate_original_lines_after_scope_exit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("samples/issue10555/artist_rights_act_comparison.hwp");
+        let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let styles = ResolvedStyleSet::default();
+        let scopes = TableRowHeightScopes::default();
+        let check = |core: &DocumentCore, original: bool| {
+            let Control::Table(parent) = &core.document().sections[0].paragraphs[7].controls[0]
+            else {
+                panic!("바깥 표");
+            };
+            let Control::Table(child) = &parent.cells[0].paragraphs[8].controls[0] else {
+                panic!("중첩 표");
+            };
+            let scope = scopes.scope(parent, &styles);
+            assert_eq!(scopes.source_is_current(child), original);
+            assert_eq!(scopes.source_is_current(parent), original);
+            drop(scope);
+            assert_eq!(scopes.source_is_current(parent), original);
+            assert_eq!(scopes.source_is_current(child), original);
+            child
+                .cells
+                .iter()
+                .position(|c| c.row == 6 && c.col == 1)
+                .unwrap()
+        };
+        let cell = check(&core, true);
+        let text = "추가 문장을 넣어 줄을 늘리는 시험입니다. ".repeat(4);
+        core.insert_text_in_cell_by_path(0, 7, &[(0, 0, 8), (0, cell, 0)], 0, &text)
+            .unwrap();
+        check(&core, false);
     }
 }
