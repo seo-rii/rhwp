@@ -15336,9 +15336,22 @@ impl LayoutEngine {
             } else {
                 None
             };
+            // [#8040] 첫 편집 뒤 세로 점유를 다시 확인한 표도 단독 저장 줄이면
+            // 열 때와 같은 문단 정렬을 쓴다. 쪽 번호 위치 같은 설정은 줄 폭을 쓰지 않는다.
+            let keep_paragraph_alignment = inline_placement.is_some()
+                && self.profile.get().uses_edited_body_rows()
+                && t.caption.is_none()
+                && matches!(para.line_segs.as_slice(), [line]
+                    if line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
+                && para
+                    .controls
+                    .iter()
+                    .enumerate()
+                    .all(|(i, control)| i == control_index || !control.is_logical_inline());
             let tbl_inline_x = inline_placement
                 .filter(|placement| {
-                    placement.resolved_x || placement.stored_horizontal_pen.is_some()
+                    placement.resolved_x
+                        || (placement.stored_horizontal_pen.is_some() && !keep_paragraph_alignment)
                 })
                 .map(|placement| {
                     col_area.x

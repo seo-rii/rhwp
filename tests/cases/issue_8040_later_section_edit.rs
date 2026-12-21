@@ -16,6 +16,9 @@
 //! 주석 갱신 2026-12-20T09:20:36+09:00. 직전 파일 변경 a048461fba9da389e949930f308e8acdff0832bf (2026-12-20T08:40:00+09:00).
 //! 뒤 구역에 먼저 입력한 다음 앞 구역 20번 문단의 한 글자를 교체하고, 같은 문서의 새 조판과 대조한다.
 //! 이 순서의 독립 인쇄본은 없으므로 위 중립 편집의 일치율이나 별도 절대 좌표를 이 검사에 적용하지 않는다.
+//! 주석 갱신 2026-12-21T17:52:59+09:00. 직전 파일 변경 c603e6de2b17576329d2d3fcbaee64c8f081cb0a (2026-12-20T09:55:40+09:00).
+//! 2026-12-21, 39edc7acb63, 원본 4쪽 Print 96DPI raw2px 최저 Native 98.69%, WASM 98.35%.
+//! 첫 편집으로 바로 교체했을 때도 같은 모델의 전체 조판 및 HWP 재열기와 비교한다. 교체 후 인쇄의 절대 기준은 아니다.
 #![cfg(not(target_arch = "wasm32"))]
 use rhwp::{
     renderer::render_tree::{BoundingBox, RenderNode, RenderNodeType},
@@ -96,11 +99,20 @@ fn viewport_and_fresh_layout_preserve_untouched_section_frames() {
 
 #[test]
 fn first_local_change_in_the_original_section_rechecks_inline_row_ownership() {
-    let mut d = DocumentCore::from_bytes(include_bytes!("../../samples/exam_social.hwp")).unwrap();
+    let bytes = include_bytes!("../../samples/exam_social.hwp");
+    let mut d = DocumentCore::from_bytes(bytes).unwrap();
     d.insert_text_native(1, 0, 1, "가").unwrap();
-    // The document has been edited, but the first section still uses its stored rows.
-    // A same-length replacement keeps paragraph 20 on one line. It also changes
-    // which line owns the inline table in paragraph 6.
+    assert_local_replacements_match_fresh(d);
+
+    // The first change in this section can also be the first edit in the session.
+    assert_local_replacements_match_fresh(DocumentCore::from_bytes(bytes).unwrap());
+    let mut viewport = DocumentCore::from_bytes_for_viewport(bytes, None).unwrap();
+    viewport.finish_viewport_layout();
+    assert_local_replacements_match_fresh(viewport);
+}
+
+fn assert_local_replacements_match_fresh(mut d: DocumentCore) {
+    // Paragraph 20 stays on one line, but paragraph 6 can acquire a new inline table pen.
     for (replacement, first) in [("가", true), ("라", false)] {
         let result = d
             .replace_body_text_local_native(0, 20, 1, 1, replacement)
@@ -109,9 +121,17 @@ fn first_local_change_in_the_original_section_rechecks_inline_row_ownership() {
         if change["documentPaginationPending"] == true {
             d.flush_deferred_pagination();
         }
+        d.finish_viewport_layout();
+        assert_eq!(
+            d.document().sections[0].paragraphs[20].text.chars().nth(1),
+            replacement.chars().next()
+        );
         let mut fresh = DocumentCore::new_empty();
         fresh.set_document(d.document().clone());
-        assert_same_frames(&snapshot(&fresh), &d);
+        let expected = snapshot(&fresh);
+        assert_same_frames(&expected, &d);
+        let saved = d.export_hwp_with_adapter_snapshot().unwrap();
+        assert_same_frames(&expected, &DocumentCore::from_bytes(&saved).unwrap());
         if !first {
             assert_eq!(change["affectedPageIndex"], 0);
         }
