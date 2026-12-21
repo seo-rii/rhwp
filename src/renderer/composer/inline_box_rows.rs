@@ -14,27 +14,34 @@ pub(crate) fn normalized_host(
     dpi: f64,
     profile: LayoutCompatibilityProfile,
 ) -> Option<Paragraph> {
-    normalized_host_with_table_height(source, styles, |table, index| {
-        let measured = HeightMeasurer::new(dpi)
-            .with_stored_geometry_policy(profile.stored_geometry_policy())
-            .with_native_hwp5(profile.hwp5_stored_pagination_layout())
-            .with_hwpx_stored_layout(profile.hwpx_stored_layout())
-            .with_session_edited(profile.session_edited())
-            .measure_table(table, 0, index, styles);
-        (measured.total_height.is_finite() && measured.total_height > 0.0)
-            .then(|| px_to_hwpunit(measured.total_height, dpi))
-    })
+    normalized_host_with_table_height(
+        source,
+        styles,
+        profile.hwp5_stored_pagination_layout(),
+        |table, index| {
+            let measured = HeightMeasurer::new(dpi)
+                .with_stored_geometry_policy(profile.stored_geometry_policy())
+                .with_native_hwp5(profile.hwp5_stored_pagination_layout())
+                .with_hwpx_stored_layout(profile.hwpx_stored_layout())
+                .with_session_edited(profile.session_edited())
+                .measure_table(table, 0, index, styles);
+            (measured.total_height.is_finite() && measured.total_height > 0.0)
+                .then(|| px_to_hwpunit(measured.total_height, dpi))
+        },
+    )
 }
 
 /// 셀의 호출자는 같은 깊이·너비·호환 정책으로 이미 사용하는 표 측정기를 전달한다.
 pub(super) fn normalized_host_with_table_height(
     source: &Paragraph,
     styles: &ResolvedStyleSet,
+    native_hwp5: bool,
     mut measure: impl FnMut(&Table, usize) -> Option<i32>,
 ) -> Option<Paragraph> {
     match normalized_host_with_table_height_with_storage(
         source,
         styles,
+        native_hwp5,
         false,
         |table, index| Ok(measure(table, index)),
         &crate::storage::Unbounded,
@@ -46,6 +53,7 @@ pub(super) fn normalized_host_with_table_height(
 pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::Storage>(
     source: &Paragraph,
     styles: &ResolvedStyleSet,
+    native_hwp5: bool,
     synthetic_table_line: bool,
     mut measure: impl FnMut(&Table, usize) -> Result<Option<i32>, S::Error>,
     storage: &S,
@@ -101,12 +109,17 @@ pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::
                 let outside_row = declared.checked_add(margins)? > stored.line_height;
                 // 표와 바깥 여백만으로 닫힌 줄은 표가 재조판으로 작아질 때도
                 // 새 행 합을 따른다. 별도 글자나 줄 자체의 추가 공간은 줄이지 않는다.
-                let owns_row = source.text.is_empty()
+                let single_table = source.text.is_empty() && !outside_row;
+                let changed_advances = single_table
                     && declared.checked_add(margins)? == stored.line_height
                     && crate::storage::optional(
                         super::inline_table_advances_changed(table, styles, storage),
                         failure,
-                    )?
+                    )?;
+                let merged_text = native_hwp5
+                    && single_table
+                    && crate::renderer::height_measurer::reflowable_merged_text_table(table);
+                let owns_row = (changed_advances || merged_text)
                     && crate::renderer::float_placement::stored_complete_row_frame_heights(
                         table, styles, false, false,
                     )
@@ -119,8 +132,12 @@ pub(crate) fn normalized_host_with_table_height_with_storage<S: crate::storage::
                         let height = crate::storage::optional(measure(table, index), failure)??;
                         // 합성 줄에는 개체 선언 외의 저장 높이가 없다. 더 작은 행 합으로
                         // 그릴 때도 본체와 바깥 여백을 함께 반영해 뒤 문단을 전진시킨다.
-                        shrunk_to_table = (owns_row || synthetic_table_line) && height < declared;
-                        if height > declared || shrunk_to_table {
+                        shrunk_to_table = ((owns_row && changed_advances) || synthetic_table_line)
+                            && height < declared;
+                        // 병합 셀의 줄이 늘어나면 다음 문단은 새 줄 높이만큼 내린다.
+                        // 표 선언은 재측정 때 원본 격자를 검증하는 데 다시 쓴다 (#9566).
+                        let keep_grid = owns_row && merged_text && !changed_advances;
+                        if (height > declared && !keep_grid) || shrunk_to_table {
                             table_height = Some(u32::try_from(height).ok()?);
                         }
                         height

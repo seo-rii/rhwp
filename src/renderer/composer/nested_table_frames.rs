@@ -97,6 +97,7 @@ pub(crate) fn recompose_cell_lines_with_nested_tables_with_storage<S: crate::sto
         super::inline_box_rows::normalized_host_with_table_height_with_storage(
             source,
             styles,
+            native_hwp5,
             short_table_line && crate::renderer::para_has_no_stored_line_segs(source),
             |table, _| {
                 let measured = nested_height(table)?;

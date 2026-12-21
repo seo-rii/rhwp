@@ -1,5 +1,5 @@
 //! 관계형·고정형: 실제 원본 및 독립 기대값 검증.
-//! 주석 갱신 2026-12-21T08:38:53+09:00. 직전 파일 커밋 2026-12-21T07:06:02+09:00 a69ac5d2f1d7f831be3862c96e9f9add6efd7b0f.
+//! 주석 갱신 2026-12-21T11:23:36+09:00. 직전 파일 커밋 2026-12-21T08:59:20+09:00 9a327576e8a670ca03f5bdbb90ee5c502f402a3e.
 //! 측정일 2026-12-20, 96 DPI Visual Sweep raw 실루엣: 9566, Native 2쪽 최저 99.64%, fresh WASM 2쪽 최저 99.53%.
 //! Native 쪽별 점수: 99.64, 100.00%.
 //! WASM 쪽별 점수: 99.53, 100.00%.
@@ -8,6 +8,8 @@
 //!
 //! 본문 15번 문단 편집 직후와 측정 캐시를 비운 직후에도 원본 19번 문단의
 //! 조직도 높이와 마지막 행의 상대 위치를 편집 전과 비교한다. 편집본의 고정 좌표는 쓰지 않는다.
+//!
+//! 편집 중 병합 셀의 가로 여백만 바꾼 대조군에서 글자가 셀 안에 남고 다음 표도 함께 내려가는지 확인한다.
 //!
 //! #9566: rewriting a Hancom section must not transfer its cell metrics to rhwp.
 use rhwp::{
@@ -150,4 +152,128 @@ fn rebuilding_section_wire_keeps_source_owned_lines() {
         assert_same_layout(&original, &first, input);
         assert_same_layout(&first, &second, input);
     }
+}
+
+#[test]
+fn an_edited_chart_expands_and_aligns_a_rewrapped_merged_cell() {
+    // 1 HU의 반올림 차이로 표가 저장 줄보다 약간 작은 경우도 같은 경로다.
+    check_rewrapped_chart(0);
+    check_rewrapped_chart(1);
+}
+
+fn check_rewrapped_chart(rounding_hu: u32) {
+    use rhwp::model::control::Control;
+    fn collect_runs<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
+        if matches!(&node.node_type, RenderNodeType::TextRun(run) if !run.text.is_empty()) {
+            out.push(node);
+        }
+        for child in &node.children {
+            collect_runs(child, out);
+        }
+    }
+
+    let mut doc =
+        DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
+    doc.insert_text_native(0, 15, 0, "가").unwrap();
+    let (original_height, original_last_row) = chart_frame(&doc);
+    // 원본의 세로 치수와 한 줄짜리 글줄 기록은 그대로 두고 안쪽 너비만 줄인다.
+    let mut state = doc.document().clone();
+    let table = state.sections[0].paragraphs[19]
+        .controls
+        .iter_mut()
+        .find_map(|c| match c {
+            Control::Table(t) => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    let cell = table
+        .cells
+        .iter_mut()
+        .find(|cell| cell.paragraphs.iter().any(|p| p.text == "정책보좌관"))
+        .unwrap();
+    assert!(cell.row_span > 1);
+    assert_eq!(cell.paragraphs[0].line_segs.len(), 1);
+    table.common.height -= rounding_hu;
+    let original_line = f64::from(cell.paragraphs[0].line_segs[0].line_height) / 75.0;
+    let mut padding = cell.effective_padding(&table.padding);
+    let inset = cell.width.checked_sub(2000).unwrap();
+    padding.left = (inset / 2).try_into().unwrap();
+    padding.right = (inset - inset / 2).try_into().unwrap();
+    cell.padding = padding;
+    cell.set_apply_inner_margin(true);
+    let position = (cell.row, cell.col);
+    doc.set_document(state);
+
+    let check = |doc: &DocumentCore| {
+        let tree = doc.build_page_render_tree(1).unwrap();
+        let mut tables = Vec::new();
+        collect_tables(&tree.root, &mut tables);
+        let table_at = |para| {
+            tables
+                .iter()
+                .copied()
+                .find(|node| matches!(&node.node_type, RenderNodeType::Table(t) if t.para_index == Some(para)))
+                .unwrap()
+        };
+        let chart = table_at(19);
+        let next = table_at(20);
+        let end = chart.bbox.y + chart.bbox.height;
+        assert!(
+            next.bbox.y + 0.5 >= end,
+            "조직도의 아래 경계 {end}px, 다음 표의 시작 {}px",
+            next.bbox.y
+        );
+        let cell = chart
+            .children
+            .iter()
+            .find(|node| matches!(&node.node_type, RenderNodeType::TableCell(c) if (c.row, c.col) == position))
+            .unwrap();
+        let mut runs = Vec::new();
+        collect_runs(cell, &mut runs);
+        let text: String = runs
+            .iter()
+            .filter_map(|n| match &n.node_type {
+                RenderNodeType::TextRun(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "정책보좌관");
+        let first = runs.first().unwrap().bbox.y;
+        let last = &runs.last().unwrap().bbox;
+        assert!(last.y > first, "줄이 바뀌는 대조군");
+        assert!(
+            cell.bbox.height + 0.5 >= last.y + last.height - first,
+            "세로 병합 셀의 높이 {}px, 글줄의 높이 {}px",
+            cell.bbox.height,
+            last.y + last.height - first
+        );
+        assert!(
+            first >= cell.bbox.y - 0.5
+                && last.y + last.height <= cell.bbox.y + cell.bbox.height + 0.5,
+            "셀의 아래 경계 {}px, 마지막 글줄의 끝 {}px",
+            cell.bbox.y + cell.bbox.height,
+            last.y + last.height
+        );
+        // 이 표는 셀의 위아래 여백이 없다. 늘어난 글줄 외에 뒤쪽의
+        // 가늘거나 비어 있는 행까지 키우지 않는다.
+        let growth = last.y + last.height - first - original_line;
+        let (height, last_row) = chart_frame(doc);
+        assert!(
+            (height - original_height - growth).abs() < 0.5,
+            "글줄 증가 {growth}px, 표 증가 {}px",
+            height - original_height
+        );
+        assert!(
+            (last_row - original_last_row - growth).abs() < 0.5,
+            "글줄 증가 {growth}px, 마지막 행 이동 {}px",
+            last_row - original_last_row
+        );
+    };
+    check(&doc);
+    let mut reopened = DocumentCore::from_bytes(&doc.export_hwp_native().unwrap()).unwrap();
+    check(&reopened);
+    reopened.insert_text_native(0, 15, 1, "나").unwrap();
+    check(&reopened);
+    let twice = DocumentCore::from_bytes(&reopened.export_hwp_native().unwrap()).unwrap();
+    check(&twice);
 }
