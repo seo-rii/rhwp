@@ -13,14 +13,13 @@ pub(super) fn layout_command(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox>
         // Vert·VERT는 AST에서 이중 세로선이다. 한컴 2020·2024 Print는
         // U+2225를 사용하지만, 관계 기호의 양옆 여백은 붙이지 않는다.
         "‖" => ("∥", BATANG),
-        "⋯" => ("⋯", "HYhwpEQ, Latin Modern Math, STIX Two Math, serif"),
         _ => return None,
     };
     Some(LayoutBox {
         font_size: fs,
         x: 0.0,
         y: 0.0,
-        // 세 표시 기호 모두 1024/1024 전진이다. 자동 여백은 경계에서만 더한다.
+        // 두 표시 기호 모두 1024/1024 전진이다. 자동 여백은 경계에서만 더한다.
         width: scaled_metrics(1024, 0.0, fs, dpi).0,
         height: fs,
         baseline: fs * 0.8,
@@ -31,12 +30,6 @@ pub(super) fn layout_command(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox>
             outline: None,
         },
     })
-}
-
-/// HYhwpEQ CDOTS는 한 em을 전진하고 피연산자 쪽에 자동 여백을 둔다.
-/// 독립 한컴 Print의 9pt 숫자·인접 연산자·백틱 대조에서 두 값을 구분했다.
-pub(super) fn cdots_metrics(fs: f64, dpi: f64) -> (f64, f64) {
-    scaled_metrics(1024, 0.21, fs, dpi)
 }
 
 /// 한컴 Print의 수학 전진폭과 자동 간격. 정체 ASCII 글꼴의 폭과 구분한다.
@@ -54,12 +47,17 @@ pub(super) fn operator_metrics(text: &str, fs: f64, dpi: f64) -> Option<(f64, f6
         "≤" | "≥" => (1024, 0.21),
         "≠" => (1024, 0.15),
         "×" => (831, 0.14),
+        // 독립 한컴 2020 Print: 점열은 양옆 0.21em, 작은 합집합/교집합은
+        // HYhwpEQ의 한 em 글리프만 전진한다. LDOTS는 한컴바탕 전진이다.
+        "⋯" => (1024, 0.21),
+        "…" => (850, 0.21),
+        "∩" | "∪" => (1024, 0.0),
         // 독립 6/9/12/18pt Print와 설치 HYhwpEQ의 UPM 1024 전진폭.
         "±" => (831, 0.14),
         "∓" => (1024, 0.14),
         // 독립 9/11/16/22pt Print: BULLET은 U+2219, CDOT은 U+22C5다.
         // 같은 논리 em 전진을 갖지만 CDOT에는 이항 자동 여백이 없다.
-        "∙" => (1024, 0.14),
+        "∙" | "∘" => (1024, 0.14),
         "⋅" => (1024, 0.0),
         // slash는 이항 연산자 여백이 없는 수학 구분자다.
         "/" => (512, 0.0),
@@ -134,7 +132,26 @@ pub(super) fn layout(text: &str, fs: f64, dpi: f64) -> Option<LayoutBox> {
             },
         });
     }
-    if matches!(text, "±" | "∓" | "∙" | "⋅") {
+    if text == "…" {
+        let (width, _) = operator_metrics(text, fs, dpi)?;
+        return Some(LayoutBox {
+            font_size: fs,
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: fs * 1.35,
+            baseline: fs * 0.8,
+            kind: LayoutKind::HancomGlyphs(super::super::hancom_glyphs::GlyphRun {
+                font_family: "Haansoft Batang",
+                glyphs: text.to_owned(),
+                positions: vec![0.0],
+                shears: vec![0.0],
+                width,
+                baseline_shift: fs * 0.35,
+            }),
+        });
+    }
+    if matches!(text, "±" | "∓" | "∙" | "⋅" | "∘" | "⋯" | "∩" | "∪") {
         let (width, _) = operator_metrics(text, fs, dpi)?;
         return Some(LayoutBox {
             font_size: fs,

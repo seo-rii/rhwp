@@ -320,6 +320,35 @@ pub(crate) fn project_current_body_box_rows_with_storage<S: crate::storage::Stor
     })
 }
 
+/// 대체 글꼴로 본문 줄 수가 달라지면 바뀐 줄과 뒤 문단의 원점을 함께 갱신한다.
+/// 줄이 다른 단·쪽에 걸치면 두 원점의 차이는 한 문단의 전진이 아니다.
+pub(crate) fn project_resupplied_body_rows_with_storage<S: crate::storage::Storage>(
+    para: &Paragraph,
+    box_: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<Option<(Vec<LineSeg>, Vec<(u32, SpaceMetric)>)>, S::Error> {
+    if !styles.hangul2024_layout
+        || !styles.stored_rows_before_hancom_2024
+        || para.line_segs.len() < 2
+        || !para.controls.is_empty()
+        || para.text.chars().any(char::is_control)
+        || !stored_rows_match_paragraph_box(para, box_)
+        || super::stored_row_fragments::crosses_physical_frame(para)
+    {
+        return Ok(None);
+    }
+    let composed = super::compose_paragraph_in_context_with_storage(para, styles, storage)?;
+    if !super::stored_advances_changed(&composed, styles, storage)? {
+        return Ok(None);
+    }
+    let frame = box_.frame(para.line_segs[0].vertical_pos);
+    let projected =
+        project_stored_rows_with_storage(para, &frame, styles, dpi, false, true, storage)?;
+    Ok(projected.filter(|(rows, _)| rows.len() != para.line_segs.len()))
+}
+
 /// 원본 TTF로 잰 같은 상자에서 저장 경계가 본문을 먼저 끊었는지 확인한다.
 /// 줄 수 감소나 글꼴 이름만으로 캐시를 버리지 않는다. 대체 선언과 달리 원본
 /// 프로그램을 실제 측정에 사용하고, 새 채움이 그 경계의 글자를 앞줄에 보존해야 한다.
@@ -460,6 +489,27 @@ pub(crate) fn project_missing_numbered_cell_rows_with_storage<S: crate::storage:
     )))
 }
 
+/// 후보 글꼴의 줄 구성은 저장 정보 검증에만 사용하고 실제 배치에는 전달하지 않는다.
+fn reproduces_stored_rows<S: crate::storage::Storage>(
+    para: &Paragraph,
+    frame: &LayoutFrame,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let mut trial = crate::storage::try_clone(frame, storage)?;
+    let rows = line_breaking::layout_paragraph_in_frame_with_storage(
+        para, &mut trial, styles, dpi, storage,
+    )?;
+    Ok(rows.is_some_and(|rows| {
+        rows.len() == para.line_segs.len()
+            && rows
+                .iter()
+                .enumerate()
+                .all(|(i, row)| row.text_start == para.line_seg_text_start(i))
+    }))
+}
+
 pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage::Storage>(
     para: &Paragraph,
     box_: &ParagraphBox,
@@ -474,7 +524,15 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
                     .split(',')
                     .any(|value| value.parse().ok() == Some(para.para_shape_id))
         });
-        if styles.source_program_projection_slots.is_empty()
+        let legacy_bold = para.line_segs.len() > 1
+            && para.char_shapes.iter().any(|shape| {
+                styles
+                    .char_styles
+                    .get(shape.char_shape_id as usize)
+                    .is_some_and(|cs| cs.legacy_bold_candidate)
+            });
+        if !legacy_bold
+            && styles.source_program_projection_slots.is_empty()
             && !(styles.hangul2024_layout
                 && para.char_shapes.iter().any(|shape| {
                     styles
@@ -563,6 +621,27 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
                 start = end;
             }
             return changed.then_some((rows, spaces));
+        }
+        // 문서 이슈 #1185. 현재 글꼴로 더 들어가는 사실만으로 줄을 합치지
+        // 않는다. 이전 굵기 전진이 모든 저장 경계를 재현해야 한다.
+        if legacy_bold && !footnote_host && !super::stored_rows_cross_physical_frame(para) {
+            let frame = box_.frame(para.line_segs[0].vertical_pos);
+            if let Some(current) = crate::storage::optional(
+                project_stored_rows_with_storage(para, &frame, styles, dpi, false, true, storage),
+                failure,
+            )? {
+                let mut previous =
+                    crate::storage::optional(crate::storage::try_clone(styles, storage), failure)?;
+                for cs in &mut previous.char_styles {
+                    cs.replay_hangul_bold = cs.legacy_bold_candidate;
+                }
+                if crate::storage::optional(
+                    reproduces_stored_rows(para, &frame, &previous, dpi, storage),
+                    failure,
+                )? {
+                    return Some(current);
+                }
+            }
         }
         if footnote_host || styles.source_program_projection_slots.is_empty() {
             return None;
@@ -685,25 +764,10 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
                     failure,
                 )?;
             }
-            let fallback_rows = crate::storage::optional(
-                line_breaking::layout_paragraph_in_frame_with_storage(
-                    para,
-                    &mut crate::storage::optional(
-                        crate::storage::try_clone(&frame, storage),
-                        failure,
-                    )?,
-                    &fallback_styles,
-                    dpi,
-                    storage,
-                ),
+            if !crate::storage::optional(
+                reproduces_stored_rows(para, &frame, &fallback_styles, dpi, storage),
                 failure,
-            )??;
-            if fallback_rows.len() != para.line_segs.len()
-                || fallback_rows
-                    .iter()
-                    .enumerate()
-                    .any(|(index, row)| row.text_start != para.line_seg_text_start(index))
-            {
+            )? {
                 return None;
             }
         }

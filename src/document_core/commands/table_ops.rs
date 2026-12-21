@@ -3303,14 +3303,16 @@ impl DocumentCore {
         table: &mut crate::model::table::Table,
         updates: &[CellResizeUpdate],
         drawn_rows: &[u32],
+        object_height: Option<u32>,
     ) -> (Vec<(usize, usize)>, bool) {
         let original_width = table.common.width;
         let original_height = table.common.height;
-        let height_surplus = if updates.iter().any(|u| u.height_delta != 0) {
-            table.row_height_surplus(drawn_rows)
-        } else {
-            0
-        };
+        let height_surplus =
+            if object_height.is_none() && updates.iter().any(|u| u.height_delta != 0) {
+                table.row_height_surplus(drawn_rows)
+            } else {
+                0
+            };
         let columns_before = table.column_bounds();
         let mut applied_width_delta: i64 = 0;
         let mut applied_height_delta: i64 = 0;
@@ -3340,7 +3342,11 @@ impl DocumentCore {
             }
         }
         table.update_ctrl_dimensions();
-        if applied_height_delta == 0 {
+        if let Some(height) = object_height {
+            // 전체 표의 높이를 지정하면 이미 그 높이 안에서 행과 간격을 배분했다.
+            // 칸 경계 조절에 쓰는 이전 여유분을 다시 더하지 않는다.
+            table.sync_ctrl_height(height);
+        } else if applied_height_delta == 0 {
             // 이웃 셀의 크기로 보상한 편집은 표 외곽 높이를 보존한다.
             // 최소 셀 크기에 걸릴 수 있으므로 실제 적용한 변화량을 합한다.
             table.sync_ctrl_height(original_height);
@@ -3469,7 +3475,7 @@ impl DocumentCore {
         let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
         // 최상위 표의 측정값을 같은 셀 번호의 중첩 표에 적용하지 않는다.
         let (reflow_cells, inline_height_changed) =
-            Self::apply_cell_resize_updates(table, &updates, &[]);
+            Self::apply_cell_resize_updates(table, &updates, &[], None);
         if inline_height_changed {
             self.invalidate_resized_table_host(
                 section_idx,
@@ -3519,7 +3525,7 @@ impl DocumentCore {
         parent_para_idx: usize,
         control_idx: usize,
         json: &str,
-        unchanged_single_row_height: Option<u32>,
+        object_height: Option<u32>,
     ) -> Result<String, HwpError> {
         let (updates, force_local_resize) = Self::parse_cell_resize_updates(json)?;
 
@@ -3531,21 +3537,15 @@ impl DocumentCore {
             return Err(HwpError::RenderError(LOCAL_RESIZE_UNSUPPORTED.to_string()));
         }
 
-        let drawn_rows = if updates.iter().any(|u| u.height_delta != 0) {
+        let drawn_rows = if object_height.is_none() && updates.iter().any(|u| u.height_delta != 0) {
             self.measured_top_level_row_heights(section_idx, parent_para_idx, control_idx)
         } else {
             Vec::new()
         };
         let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
         let prior_height = table.common.height;
-        let (reflow_cells, _) = Self::apply_cell_resize_updates(table, &updates, &drawn_rows);
-        if let Some(height) = unchanged_single_row_height {
-            // A fixed single row can already have the requested height while
-            // the declared table extent still carries an older, taller size.
-            debug_assert_eq!(table.row_count, 1);
-            debug_assert!(updates.iter().all(|update| update.height_delta == 0));
-            table.sync_ctrl_height(height);
-        }
+        let (reflow_cells, _) =
+            Self::apply_cell_resize_updates(table, &updates, &drawn_rows, object_height);
         if table.common.treat_as_char && prior_height != table.common.height {
             self.invalidate_resized_table_host(section_idx, parent_para_idx, &[])?;
         }
@@ -3897,7 +3897,7 @@ impl DocumentCore {
                         height_delta: 0,
                     })
                     .collect();
-                let (reflow, _) = Self::apply_cell_resize_updates(table, &updates, &[]);
+                let (reflow, _) = Self::apply_cell_resize_updates(table, &updates, &[], None);
                 let cells = table.cells.len();
                 self.reflow_table_cell_paragraphs(
                     section_idx,
@@ -4055,6 +4055,74 @@ impl DocumentCore {
     /// JSON 객체 내 정수 키 값을 파싱하는 헬퍼.
     pub(crate) fn parse_json_i32(json: &str, key: &str) -> Option<i32> {
         super::super::helpers::json_i32(json, key)
+    }
+
+    /// 구역 정의나 다른 본문 내용을 옮기지 않고, 표 하나를 담은 TAC 문단을 이동할 수 있는지.
+    pub fn can_move_standalone_table_native(
+        &self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        control_idx: usize,
+    ) -> bool {
+        parent_para_idx > 0 && self.document.sections.get(section_idx)
+            .and_then(|section| section.paragraphs.get(parent_para_idx))
+            .is_some_and(|para| {
+                control_idx == 0 && para.controls.len() == 1
+                    && para.text.chars().all(|ch| ch == '\u{fffc}')
+                    && matches!(&para.controls[0], Control::Table(table) if table.common.treat_as_char)
+            })
+    }
+
+    /// 표 문단을 같은 구역의 지정한 문단 앞(구역 끝 포함)으로 통째로 이동한다.
+    /// `before_para_idx`는 이동 전 문단 번호다. 이웃 문단과 개체 자체의 속성을 유지한다.
+    pub fn move_standalone_table_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        control_idx: usize,
+        before_para_idx: usize,
+    ) -> Result<String, HwpError> {
+        if !self.can_move_standalone_table_native(section_idx, parent_para_idx, control_idx) {
+            return Err(HwpError::RenderError(
+                "이동할 수 있는 독립 표 문단이 아닙니다".into(),
+            ));
+        }
+        let count = self.document.sections[section_idx].paragraphs.len();
+        if before_para_idx == 0 || before_para_idx > count {
+            return Err(HwpError::RenderError(
+                "표 문단의 이동 위치가 범위를 벗어났습니다".into(),
+            ));
+        }
+        let target = if before_para_idx > parent_para_idx {
+            before_para_idx - 1
+        } else {
+            before_para_idx
+        };
+        if target != parent_para_idx {
+            self.materialize_managed_cell_metrics_for_edit(section_idx);
+            let first = target.min(parent_para_idx);
+            let last = target.max(parent_para_idx);
+            let hwp3_layout = self.document.layout_profile().hwp3_layout();
+            let section = &mut self.document.sections[section_idx];
+            let para = section.paragraphs.remove(parent_para_idx);
+            section.paragraphs.insert(target, para);
+            section.raw_stream = None;
+            crate::renderer::composer::recalculate_section_vpos(
+                &mut section.paragraphs,
+                first,
+                Some(first..last + 1),
+                None,
+                &self.styles,
+                self.dpi,
+                hwp3_layout,
+            );
+            self.recompose_section(section_idx);
+            self.paginate_if_needed();
+        }
+        Ok(format!(
+            "{{\"ok\":true,\"ppi\":{},\"ci\":{}}}",
+            target, control_idx
+        ))
     }
 
     /// 표 위치 오프셋을 이동한다 (네이티브).

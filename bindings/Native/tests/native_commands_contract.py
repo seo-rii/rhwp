@@ -979,6 +979,31 @@ def table_object_properties(library):
         assert not unchanged["documentChanged"]
         changed_properties = {"outerLeft": 500, "paddingTop": 250, "cellSpacing": 100,
                               "repeatHeader": True, "pageBreak": 2}
+
+        # Check a new, non-inline grid before toggling its placement below.
+        assert not placement["treatAsChar"]
+        width, height = properties["tableWidth"] - 5000, properties["tableHeight"] + 3500
+        apply("setTableObjectProperties", properties=changed_properties)
+        apply("resizeTableObject", width=width, height=height)
+        grid_properties = {**properties, **changed_properties, "tableWidth": width, "tableHeight": height}
+        grid_hwpx = check_saved_properties(grid_properties)
+        # #10605: a retained outer height alone does not enlarge the rows in
+        # Hancom. This unmerged grid must carry the resize in every column.
+        with ZipFile(BytesIO(grid_hwpx)) as saved_hwpx:
+            root = minidom.parseString(saved_hwpx.read("Contents/section0.xml"))
+        rows = root.getElementsByTagName("hp:tr")
+        assert len(rows) == baseline["rowCount"]
+        heights = [[int(size.getAttribute("height")) for size in row.getElementsByTagName("hp:cellSz")]
+                   for row in rows]
+        assert all(len(row) == baseline["columnCount"] for row in heights), heights
+        # One gap at each outer edge, plus one between adjacent rows.
+        gaps = (len(rows) + 1) * grid_properties["cellSpacing"]
+        assert all(sum(column) + gaps == height for column in zip(*heights)), heights
+
+        for _ in range(2):
+            target["revision"] = call(worker, op="undo", target=target)["outcome"]["revision"]
+        assert table()["properties"] == properties
+
         changed_properties["placement"] = {**placement, "treatAsChar": not placement["treatAsChar"],
             "textWrap": "TopAndBottom", "horzRelTo": "Column", "horzAlign": "Center", "horzOffset": -170,
             "vertRelTo": "Para", "vertAlign": "Top", "vertOffset": 270, "allowOverlap": True}
@@ -990,7 +1015,6 @@ def table_object_properties(library):
         assert target["revision"] == initial_revision + 1
         before_resize = {**properties, **changed_properties}
         assert table()["properties"] == before_resize
-        width, height = properties["tableWidth"] - 5000, properties["tableHeight"] + 3500
         outcome = apply("resizeTableObject", width=width, height=height)
         assert outcome["documentChanged"] and target["revision"] == initial_revision + 2
         expected = {**before_resize, "tableWidth": width, "tableHeight": height}

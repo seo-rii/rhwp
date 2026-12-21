@@ -3,6 +3,10 @@
 
 use super::{estimate_text_width, source_font_symbol, EqLayout, EqNode, LayoutBox, LayoutKind};
 
+pub(super) fn is_dot_or_set_operator(text: &str) -> bool {
+    matches!(text, "⋯" | "…" | "∩" | "∪")
+}
+
 /// 명시적인 공백은 자동 연산자 간격을 지우는 인접 경계가 아니다.
 /// 한컴 Print의 `x<`-2`와 `x=-2`는 이 경계에서 서로 다른 전진을 갖는다.
 fn explicit_gap(nodes: &[EqNode], left: usize, right: usize) -> bool {
@@ -131,13 +135,11 @@ fn boundary_element(node: &EqNode, first: bool) -> &EqNode {
 impl EqLayout {
     fn operator_text<'a>(&self, node: &'a EqNode) -> Option<&'a str> {
         match node.ungrouped() {
-            EqNode::MathSymbol(text) if text == "⋯" && self.uses_modern_hyhwpeq_commands() => {
-                Some(text)
-            }
             EqNode::Symbol(text) | EqNode::MathSymbol(text)
                 if super::super::hancom_glyphs::is_operator(text)
                     || super::super::symbols::is_binary_symbol(text)
-                    || matches!(text.as_str(), "=" | "≠" | "<" | ">" | "≤" | "≥") =>
+                    || matches!(text.as_str(), "=" | "≠" | "<" | ">" | "≤" | "≥")
+                    || (!self.legacy_hft_metrics && is_dot_or_set_operator(text)) =>
             {
                 Some(text)
             }
@@ -146,9 +148,6 @@ impl EqLayout {
     }
 
     fn row_operator_metrics(&self, text: &str, fs: f64) -> Option<(f64, f64)> {
-        if text == "⋯" && self.uses_modern_hyhwpeq_commands() {
-            return Some(source_font_symbol::cdots_metrics(fs, self.dpi));
-        }
         source_font_symbol::operator_metrics(text, fs, self.dpi)
     }
 

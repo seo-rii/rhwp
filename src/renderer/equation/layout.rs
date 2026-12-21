@@ -776,7 +776,10 @@ impl EqLayout {
                 LayoutKind::MathSymbol(text.to_string())
             }
         };
-        if self.hancom_math_face {
+        // 옛 HFT 명령은 점열과 작은 집합 연산자를 원래 수학 기호로 유지한다.
+        if self.hancom_math_face
+            && !(self.legacy_hft_metrics && symbol_spacing::is_dot_or_set_operator(text))
+        {
             if let Some(width) = source_roman_advance::measured(text, fs, self.dpi) {
                 return LayoutBox {
                     font_size: fs,
@@ -968,7 +971,9 @@ impl EqLayout {
                 fs * 0.5
             }
             SpaceKind::Normal => fs * 0.33,
-            SpaceKind::Thin if self.hancom_math_face || self.implicit_legacy_font => {
+            SpaceKind::Thin
+                if self.hancom_math_face || self.hancom_eqn || self.implicit_legacy_font =>
+            {
                 // 한컴의 명시적 Thin은 BaseUnit/8을 정수 HWPUNIT로 게시한다.
                 let size = super::font_frame_metrics::base_unit_at_dpi(fs, self.dpi);
                 super::super::hwpunit_to_px((size / 8) as i32, self.dpi)
