@@ -1673,6 +1673,20 @@ pub(crate) struct LocalBodyTextEdit {
     pub(crate) affected_page_index: Option<u32>,
 }
 
+/// Page numbering resets carry no glyph or separate line box. A single
+/// unchanged reset on the same accepted line does not invalidate local editing.
+fn plain_body_page_reset(para: &Paragraph) -> Option<Option<u16>> {
+    match para.controls.as_slice() {
+        [] => Some(None),
+        [Control::NewNumber(number)]
+            if number.number_type == crate::model::control::AutoNumberType::Page =>
+        {
+            Some(Some(number.number))
+        }
+        _ => None,
+    }
+}
+
 /// The old single line and the first following line bound the effect of a
 /// body edit. A changed profile can affect every page, even with equal rows.
 struct BodyEditPage {
@@ -1680,6 +1694,7 @@ struct BodyEditPage {
     profile: crate::model::provenance::LayoutCompatibilityProfile,
     row: LineSeg,
     following: Option<(usize, i32)>,
+    page_number_reset: Option<u16>,
 }
 
 impl BodyEditPage {
@@ -1691,9 +1706,11 @@ impl BodyEditPage {
     ) -> Option<u32> {
         let section = &core.document.sections[section_idx];
         let paragraphs = &section.paragraphs;
-        // The session can already be edited while this section still owns
-        // original inline table rows. Its first edit changes their layout.
-        (self.profile == core.effective_layout_profile().for_body_section(section)
+        let profile = core.effective_layout_profile().for_body_section(section);
+        // 같은 줄과 후속 원점을 유지하면 첫 편집의 세션 표시만 무시한다 (#10020).
+        // 이미 편집 중인 문서에서 원본 구역의 저장 행 소유권이 바뀌면 다시 조판한다 (#8040).
+        (self.profile.with_session_edited(profile.session_edited()) == profile
+            && plain_body_page_reset(&paragraphs[para_idx]) == Some(self.page_number_reset)
             && paragraphs[para_idx].line_segs.as_slice() == std::slice::from_ref(&self.row)
             && self.following.is_none_or(|(next, y)| {
                 paragraphs[next]
@@ -2102,6 +2119,16 @@ impl DocumentCore {
         let para = &section.paragraphs[para_idx];
         let rendered_paragraphs = self.section_render_paragraphs(section_idx);
         let rendered = rendered_paragraphs.get(para_idx)?;
+        let page_number_reset = plain_body_page_reset(para)?;
+        let edit_end = char_offset.checked_add(delete_count)?;
+        if page_number_reset.is_some()
+            && para
+                .control_text_positions()
+                .iter()
+                .any(|&position| (char_offset..=edit_end).contains(&position))
+        {
+            return None;
+        }
         if self.batch_mode
             || self.dirty_sections.iter().any(|&dirty| dirty)
             || self.pending_pagination_job.is_some()
@@ -2113,7 +2140,6 @@ impl DocumentCore {
             || para.column_type != ColumnBreakType::None
             || para.line_segs.len() != 1
             || para.stored_text_partition_is_dirty()
-            || !para.controls.is_empty()
             || !para.title_marks.is_empty()
             || !para.orphan_field_ends.is_empty()
             || para.layout_only_fill_lines != 0
@@ -2196,6 +2222,7 @@ impl DocumentCore {
             profile: self.effective_layout_profile().for_body_section(section),
             row: para.line_segs[0].clone(),
             following,
+            page_number_reset,
         })
     }
 
@@ -2346,7 +2373,6 @@ impl DocumentCore {
             char_offset,
             after_inline_control,
             text,
-            false,
         )?;
         Ok(super::super::helpers::json_ok_with(&format!(
             "\"charOffset\":{}",
@@ -2365,7 +2391,7 @@ impl DocumentCore {
         char_offset: usize,
         text: &str,
     ) -> Result<Option<u32>, HwpError> {
-        self.insert_body_text(section_idx, para_idx, char_offset, false, text, true)
+        self.insert_body_text(section_idx, para_idx, char_offset, false, text)
             .map(|(_, page)| page)
     }
 
@@ -2376,7 +2402,6 @@ impl DocumentCore {
         char_offset: usize,
         after_inline_control: bool,
         text: &str,
-        allow_local: bool,
     ) -> Result<(usize, Option<u32>), HwpError> {
         let normalized = normalize_text_newlines(text);
         let text = normalized.as_ref();
@@ -2408,7 +2433,7 @@ impl DocumentCore {
             char_offset,
         );
         let new_offset = inserted_at + new_chars_count;
-        let local_page = if allow_local && self.viewport_layout.is_none() {
+        let local_page = if self.viewport_layout.is_none() {
             self.page_for_plain_body_edit(section_idx, para_idx, char_offset, 0, text)
         } else {
             None
@@ -2491,7 +2516,18 @@ impl DocumentCore {
                 );
             }
         };
-        self.apply_body_text_edit(section_idx, para_idx, char_offset, None, &apply_delete)?;
+        let local_page = if self.viewport_layout.is_none() {
+            self.page_for_plain_body_edit(section_idx, para_idx, char_offset, count, "")
+        } else {
+            None
+        };
+        self.apply_body_text_edit(
+            section_idx,
+            para_idx,
+            char_offset,
+            local_page,
+            &apply_delete,
+        )?;
 
         self.event_log.push(DocumentEvent::TextDeleted {
             section: section_idx,
@@ -6746,7 +6782,7 @@ impl DocumentCore {
             para: &crate::model::paragraph::Paragraph,
             char_offset: usize,
         ) -> Option<(usize, usize, &'static str)> {
-            let positions = crate::document_core::find_control_text_positions(para);
+            let positions = para.control_edit_positions();
             for ci in (0..para.controls.len()).rev() {
                 if let Some(&pos) = positions.get(ci) {
                     if pos < char_offset {
@@ -6763,7 +6799,7 @@ impl DocumentCore {
         fn find_last_in_para(
             para: &crate::model::paragraph::Paragraph,
         ) -> Option<(usize, usize, &'static str)> {
-            let positions = crate::document_core::find_control_text_positions(para);
+            let positions = para.control_edit_positions();
             for ci in (0..para.controls.len()).rev() {
                 if let Some(ty) = classify_control(&para.controls[ci]) {
                     let pos = positions.get(ci).copied().unwrap_or(0);
@@ -6837,7 +6873,7 @@ impl DocumentCore {
             para: &crate::model::paragraph::Paragraph,
             char_offset: usize,
         ) -> Option<(usize, usize, &'static str)> {
-            let positions = crate::document_core::find_control_text_positions(para);
+            let positions = para.control_edit_positions();
             for ci in 0..para.controls.len() {
                 if let Some(&pos) = positions.get(ci) {
                     if pos > char_offset {
@@ -6853,7 +6889,7 @@ impl DocumentCore {
         fn find_first_in_para(
             para: &crate::model::paragraph::Paragraph,
         ) -> Option<(usize, usize, &'static str)> {
-            let positions = crate::document_core::find_control_text_positions(para);
+            let positions = para.control_edit_positions();
             for ci in 0..para.controls.len() {
                 if let Some(ty) = classify_control(&para.controls[ci]) {
                     let pos = positions.get(ci).copied().unwrap_or(0);
