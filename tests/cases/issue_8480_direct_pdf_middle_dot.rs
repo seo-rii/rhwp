@@ -18,6 +18,12 @@ fn extracted_text(source: &str, configure: impl Fn(&mut CharShape)) -> String {
     for style in &mut doc.doc_info.char_shapes {
         configure(style);
     }
+    if source.contains('\u{302f}') {
+        // 동봉 한글 글꼴에는 쌍방점의 표시 글자(U+205A)가 없다. 지원하는 공급 글꼴을 본문에 지정한다.
+        for font in doc.doc_info.font_faces.iter_mut().flatten() {
+            font.name = "DejaVu Sans".to_owned();
+        }
+    }
     core.set_document(doc);
     core.set_hangul2024_compat(true);
     core.insert_text_native(0, 0, 0, source).unwrap();
@@ -25,13 +31,18 @@ fn extracted_text(source: &str, configure: impl Fn(&mut CharShape)) -> String {
 }
 
 fn pdf_text(core: &DocumentCore, source: &str) -> String {
-    let bytes = if source.contains('\u{302e}') {
-        // Supply a licensed face with U+302E even on a minimal Linux host.
+    let bytes = if source.contains(['\u{302e}', '\u{302f}']) {
+        // Supply a licensed face with both tone marks even on a minimal Linux host.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut options = rhwp::renderer::pdf::DirectPdfExportOptions::default();
-        options.font_paths.push(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("ttfs/opensource/NotoSansKR-ExtraLight.ttf"),
-        );
+        options
+            .font_paths
+            .push(root.join("ttfs/opensource/NotoSansKR-ExtraLight.ttf"));
+        if source.contains('\u{302f}') {
+            options
+                .font_paths
+                .push(root.join("vendor/rhwp-pdf-import-backend/src/fonts/assets/DejaVuSans.ttf"));
+        }
         core.render_pages_pdf_direct_native_with_options(&[0], &options)
             .unwrap()
     } else {
@@ -108,6 +119,46 @@ fn direct_pdf_does_not_turn_a_hangul_tone_mark_into_a_searchable_middle_dot() {
         "{actual}"
     );
     assert!(actual.contains("가·나"), "{actual}");
+}
+
+#[test]
+fn direct_pdf_keeps_the_double_tone_mark_apart_from_a_literal_two_dot_mark() {
+    // 화면에서는 둘 다 U+205A로 그리지만 검색·복사할 원문은 서로 다르다.
+    let source = "\u{302f} 가·나 \u{205a}\u{302f}·\u{302e}";
+    let expected: String = source.split_whitespace().collect();
+    let actual = extracted_text(source, |_| {});
+    assert!(actual.contains(&expected), "{actual}");
+    for mark in ['\u{302e}', '\u{302f}', '\u{205a}', '·'] {
+        assert_eq!(
+            actual.matches(mark).count(),
+            source.matches(mark).count(),
+            "{mark:?} {actual}"
+        );
+    }
+}
+
+#[test]
+fn direct_pdf_publishes_the_double_tone_mark_once_across_paint_passes() {
+    // 뒤의 결합 문자는 같은 글꼴의 앞 글자와 한 덩어리로 조판된다.
+    for source in ["A\u{302f}B", "\u{302f}\u{0301}"] {
+        for paint in ["plain", "bold", "outline", "emboss", "shadow", "narrow"] {
+            let actual = extracted_text(source, |style| match paint {
+                "plain" => {}
+                "bold" => style.bold = true,
+                "outline" => style.outline_type = 1,
+                "emboss" => style.emboss = true,
+                "shadow" => style.shadow_type = 1,
+                "narrow" => style.ratios = [70; 7],
+                _ => unreachable!(),
+            });
+            assert_eq!(
+                actual.matches('\u{302f}').count(),
+                1,
+                "{source:?} {paint} {actual}"
+            );
+            assert!(!actual.contains('\u{205a}'), "{source:?} {paint} {actual}");
+        }
+    }
 }
 
 #[test]

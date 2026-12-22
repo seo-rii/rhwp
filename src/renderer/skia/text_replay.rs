@@ -25,30 +25,41 @@ mod marks;
 mod monochrome;
 mod overlap;
 
+/// 방점과 쌍방점, 그리고 화면에서 이들을 대신하는 글자.
+const TONE_MARKS: [char; 2] = ['\u{302e}', '\u{302f}'];
+const TONE_MARK_DISPLAY: [char; 2] = ['·', '\u{205a}'];
+
 // A projected field can replace one placeholder with several digits.
-// Match dots in reading order, including literal dots and PUA expansions,
-// and decline ambiguous projections that add or remove a dot.
-fn pdf_tone_marks(source: &str, display: &str, style: &TextStyle) -> Vec<usize> {
-    let mut indices = Vec::new();
-    if !source.contains('\u{302e}') {
-        return indices;
+// Match displayed marks in reading order, including literal ones and PUA
+// expansions, and decline ambiguous projections that add or remove a mark.
+fn pdf_tone_marks(source: &str, display: &str, style: &TextStyle) -> Vec<(usize, char)> {
+    let mut marks = Vec::new();
+    if !source.contains(TONE_MARKS) {
+        return marks;
     }
-    let mut dots = display.chars().enumerate().filter(|(_, ch)| *ch == '·');
-    for part in source.split_inclusive('\u{302e}') {
+    let mut shown = display
+        .chars()
+        .enumerate()
+        .filter(|(_, ch)| TONE_MARK_DISPLAY.contains(ch));
+    for part in source.split_inclusive(TONE_MARKS) {
         let expanded = expand_pua_render_text_in_style(part, style);
-        for (offset, _) in expanded.match_indices('·') {
-            let Some((index, _)) = dots.next() else {
+        let tone = part
+            .chars()
+            .next_back()
+            .filter(|ch| TONE_MARKS.contains(ch));
+        for (offset, mark) in expanded.match_indices(TONE_MARK_DISPLAY) {
+            let Some((index, _)) = shown.next().filter(|(_, ch)| mark.starts_with(*ch)) else {
                 return Vec::new();
             };
-            if part.ends_with('\u{302e}') && offset + '·'.len_utf8() == expanded.len() {
-                indices.push(index);
+            if let Some(tone) = tone.filter(|_| offset + mark.len() == expanded.len()) {
+                marks.push((index, tone));
             }
         }
     }
-    if dots.next().is_some() {
-        indices.clear();
+    if shown.next().is_some() {
+        marks.clear();
     }
-    indices
+    marks
 }
 
 pub(super) struct SkiaTextReplay<'a> {
@@ -149,7 +160,7 @@ impl SkiaTextReplay<'_> {
                 let hft_outlines = std::cell::RefCell::new(std::collections::HashMap::new());
                 let draw_hft_outline = |canvas: &Canvas,
                                         text: &str,
-                                        source: &str,
+                                        source: Option<&str>,
                                         font: &Font,
                                         origin,
                                         paint: &Paint| {
@@ -169,7 +180,7 @@ impl SkiaTextReplay<'_> {
                     let primary_pass = style.text_paint.is_none_or(|explicit| {
                         explicit.paint.fill == (paint.style() == paint::Style::Fill)
                     });
-                    let pdf_source = (self.pdf_fonts.is_some() && primary_pass).then_some(source);
+                    let pdf_source = source.filter(|_| self.pdf_fonts.is_some() && primary_pass);
                     outline.as_ref().is_some_and(|outline| {
                         outline.draw(canvas, text, font, origin, paint, pdf_source)
                     })
@@ -385,7 +396,7 @@ impl SkiaTextReplay<'_> {
                 let tone_marks = if self.pdf_fonts.is_some() {
                     // A filename field can generate its own tone marks.
                     // Its source marker has no displayed characters.
-                    let source = if metric_source.contains('\u{302e}') {
+                    let source = if metric_source.contains(TONE_MARKS) {
                         metric_source
                     } else {
                         source_text.unwrap_or(metric_source)
@@ -393,6 +404,12 @@ impl SkiaTextReplay<'_> {
                     pdf_tone_marks(source, text, style)
                 } else {
                     Vec::new()
+                };
+                let tone_mark = |index: usize| {
+                    tone_marks
+                        .binary_search_by_key(&index, |(at, _)| *at)
+                        .ok()
+                        .map(|found| tone_marks[found].1)
                 };
                 let symbol_sources =
                     crate::renderer::implicit_symbol::sources(metric_source, text, style);
@@ -440,11 +457,9 @@ impl SkiaTextReplay<'_> {
                 let pdf_bullet_font = std::cell::OnceCell::new();
                 let pdf_dot_font = std::cell::OnceCell::new();
                 let pdf_tone_font = std::cell::OnceCell::new();
-                let draw_pdf_symbol = |slot: &std::cell::OnceCell<Option<Font>>,
-                                       symbol: char,
-                                       origin: (f32, f32),
-                                       advance: f32| {
-                    let Some(font) = slot.get_or_init(|| {
+                let pdf_double_tone_font = std::cell::OnceCell::new();
+                let pdf_symbol_font = |slot: &std::cell::OnceCell<Option<Font>>, symbol: char| {
+                    slot.get_or_init(|| {
                         super::pdf_fonts::semantic_symbol_font(
                             self.pdf_fonts?,
                             self.font_mgr,
@@ -454,12 +469,18 @@ impl SkiaTextReplay<'_> {
                             font_size,
                             symbol,
                         )
-                    }) else {
+                    })
+                    .clone()
+                };
+                let draw_pdf_symbol = |slot: &std::cell::OnceCell<Option<Font>>,
+                                       symbol: char,
+                                       origin: (f32, f32),
+                                       advance: f32| {
+                    let Some(mut font) = pdf_symbol_font(slot, symbol) else {
                         return;
                     };
                     let mut paint = Paint::default();
                     paint.set_alpha(0);
-                    let mut font = font.clone();
                     let mut bytes = [0u8; 4];
                     let text: &str = symbol.encode_utf8(&mut bytes);
                     let width = font.measure_str(text, None).0;
@@ -469,6 +490,10 @@ impl SkiaTextReplay<'_> {
                     canvas.draw_str(text, origin, &font, &paint);
                 };
                 let has_ratio = style.has_horizontal_ratio();
+                // 쌍방점은 글꼴 윤곽으로 그리고 원문을 따로 기록한다. 원문을 지원하는
+                // 글꼴이 없으면 검색할 글자가 사라지지 않게 표시 글자를 그대로 쓴다.
+                let restores_double_tone = tone_marks.iter().any(|(_, mark)| *mark == '\u{302f}')
+                    && pdf_symbol_font(&pdf_double_tone_font, '\u{302f}').is_some();
                 let shaped_spans = if suppress_glyphs {
                     Vec::new()
                 } else {
@@ -479,7 +504,13 @@ impl SkiaTextReplay<'_> {
                         self.text_shaper,
                         self.font_mgr,
                         self.font_fallback_observer.is_some(),
-                        |text| font_for_text(text, font_size),
+                        |text| {
+                            // 옛한글 등과 한 덩어리로 조판하면 표시 글자가 PDF 문자로 남는다.
+                            if restores_double_tone && text == "\u{205a}" {
+                                return None;
+                            }
+                            font_for_text(text, font_size)
+                        },
                     )
                 };
                 let segments = visual_positions
@@ -774,7 +805,7 @@ impl SkiaTextReplay<'_> {
                             // #8480: keep the circle as the only visible ink. Publish the
                             // source dot once, excluding shadows and relief passes.
                             if symbol_pass {
-                                let (font, source) = if tone_marks.binary_search(char_idx).is_ok() {
+                                let (font, source) = if tone_mark(*char_idx).is_some() {
                                     (&pdf_tone_font, '\u{302e}')
                                 } else {
                                     (&pdf_dot_font, '·')
@@ -896,6 +927,20 @@ impl SkiaTextReplay<'_> {
                             }
                         }
                         if let Some(mut font) = font_for_text(cluster, font_size) {
+                            let double_tone = restores_double_tone
+                                && tone_mark(*char_idx) == Some('\u{302f}')
+                                && fonts::cluster_outline(&font, cluster).is_some();
+                            if double_tone && symbol_pass {
+                                draw_pdf_symbol(
+                                    &pdf_double_tone_font,
+                                    '\u{302f}',
+                                    (char_x, y as f32),
+                                    cluster_advance(*char_idx, cluster),
+                                );
+                            }
+                            // 쌍방점의 표시 글자는 어느 경로에서도 PDF 문자를 남기지 않는다.
+                            let pdf_source = pdf_source.filter(|_| !double_tone);
+                            let hft_source = (!double_tone).then_some(cluster);
                             // 독립 Print의 regular 프로그램 합성 굵기는 같은 윤곽선의
                             // fill+stroke(0.02em)다. 실제 bold face와 outline pass는 보존한다.
                             let regular = (style.bold && stroke_width.is_none())
@@ -918,6 +963,26 @@ impl SkiaTextReplay<'_> {
                             let compatibility =
                                 fonts::compatibility_glyph(&font, cluster).map(|ch| ch.to_string());
                             let glyph_text = compatibility.as_deref().unwrap_or(cluster);
+                            let draw_cluster = |origin: (f32, f32), font: &Font, paint: &Paint| {
+                                let outline = double_tone
+                                    .then(|| fonts::cluster_outline(font, glyph_text))
+                                    .flatten();
+                                if let Some(outline) = outline {
+                                    canvas.save();
+                                    canvas.translate(origin);
+                                    canvas.draw_path(&outline, paint);
+                                    canvas.restore();
+                                } else {
+                                    fonts::draw_positioned_cluster(
+                                        canvas,
+                                        glyph_text,
+                                        origin,
+                                        font,
+                                        paint,
+                                        self.geometric_text,
+                                    );
+                                }
+                            };
                             // 측정에서 폭을 소유한 경로가 paint의 축소도 결정한다.
                             // Unicode 범위만으로 이미 좁은 자연 글리프를 다시 줄이지 않는다.
                             let needs_halfwidth_scale = !has_ratio
@@ -1034,14 +1099,7 @@ impl SkiaTextReplay<'_> {
                                     self.raster_target,
                                     pdf_source,
                                 ) {
-                                    fonts::draw_positioned_cluster(
-                                        canvas,
-                                        glyph_text,
-                                        (char_x, char_y),
-                                        &font,
-                                        glyph_paint,
-                                        self.geometric_text,
-                                    );
+                                    draw_cluster((char_x, char_y), &font, glyph_paint);
                                 }
                                 continue;
                             }
@@ -1055,37 +1113,23 @@ impl SkiaTextReplay<'_> {
                                 if !draw_hft_outline(
                                     canvas,
                                     glyph_text,
-                                    cluster,
+                                    hft_source,
                                     &font,
                                     (0.0, 0.0),
                                     glyph_paint,
                                 ) {
-                                    fonts::draw_positioned_cluster(
-                                        canvas,
-                                        glyph_text,
-                                        (0.0, 0.0),
-                                        &font,
-                                        glyph_paint,
-                                        self.geometric_text,
-                                    );
+                                    draw_cluster((0.0, 0.0), &font, glyph_paint);
                                 }
                                 canvas.restore();
                             } else if !draw_hft_outline(
                                 canvas,
                                 glyph_text,
-                                cluster,
+                                hft_source,
                                 &font,
                                 (char_x, char_y),
                                 glyph_paint,
                             ) {
-                                fonts::draw_positioned_cluster(
-                                    canvas,
-                                    glyph_text,
-                                    (char_x, char_y),
-                                    &font,
-                                    glyph_paint,
-                                    self.geometric_text,
-                                );
+                                draw_cluster((char_x, char_y), &font, glyph_paint);
                             }
                         }
                     }
