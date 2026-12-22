@@ -34,6 +34,7 @@ use super::commands::{
 use super::editable_object::{NativeEditableObject, NativeEquationPatch};
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::header_footer_edit::NativeHeaderFooter;
 use super::page_setup::NativePageSetup;
 use super::paragraph_style::NativeParagraphStyles;
 use super::picture_object::{NativePictureObject, NativePictureObjectAddress, MAX_PICTURE_BYTES};
@@ -46,6 +47,7 @@ use super::table_cell_selection::{
     CELL_SELECTION_RESERVATION, CELL_SUMMARY_RESERVATION,
 };
 use super::table_object::NativeTableObject;
+use super::watermark_edit::NativeWatermark;
 use super::NativePageSize;
 use super::{
     NativeDocumentSession, NativeFrame, NativeHostError, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS,
@@ -208,6 +210,15 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         page: Option<u32>,
         section: Option<u32>,
+    },
+    HeaderFooter {
+        target: NativeRuntimeTarget,
+        page: u32,
+        is_header: bool,
+    },
+    Watermark {
+        target: NativeRuntimeTarget,
+        page: u32,
     },
     TableObject {
         target: NativeRuntimeTarget,
@@ -746,6 +757,14 @@ pub enum NativeRuntimeOutput {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
     },
+    HeaderFooter {
+        target: NativeRuntimeTarget,
+        header_footer: NativeHeaderFooter,
+    },
+    Watermark {
+        target: NativeRuntimeTarget,
+        watermark: NativeWatermark,
+    },
     TableObject {
         target: NativeRuntimeTarget,
         font_generation: u64,
@@ -864,6 +883,8 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
+            Self::HeaderFooter { .. } => "HeaderFooter",
+            Self::Watermark { .. } => "Watermark",
             Self::TableObject { .. } => "TableObject",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",

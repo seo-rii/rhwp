@@ -31,6 +31,7 @@ pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};
 
 use super::editable_object::{NativeEquationPatch, NativeObjectAddress, NativeShapeSizePatch};
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::header_footer_edit::NativeHeaderFooterTextEdit;
 use super::page_setup::NativePageSetupSettings;
 use super::picture_object::NativePictureObjectAddress;
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
@@ -284,6 +285,16 @@ pub enum NativeEditCommand {
         section: u32,
         settings: NativePageSetupSettings,
     },
+    SetHeaderFooterText {
+        section: u32,
+        is_header: bool,
+        apply_to: u8,
+        paragraphs: Vec<NativeHeaderFooterTextEdit>,
+    },
+    SetWatermark {
+        section: u32,
+        text: String,
+    },
     DeleteTableObject {
         position: NativeTextPosition,
     },
@@ -458,6 +469,21 @@ impl NativeEditor {
             }
             NativeEditCommand::SetPageSetup { section, settings } => {
                 self.set_page_setup(expected_revision, section, settings)?
+            }
+            NativeEditCommand::SetHeaderFooterText {
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            } => self.set_header_footer_text(
+                expected_revision,
+                section,
+                is_header,
+                apply_to,
+                paragraphs,
+            )?,
+            NativeEditCommand::SetWatermark { section, text } => {
+                self.set_watermark(expected_revision, section, &text)?
             }
             NativeEditCommand::DeleteTableObject { position } => {
                 self.delete_table_object(expected_revision, position)?

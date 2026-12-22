@@ -5,7 +5,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show MissingPluginException, PlatformException;
+    show LogicalKeyboardKey, MissingPluginException, PlatformException;
 import 'package:rhwp_native_reference/rhwp_native_flutter.dart';
 
 import 'mobile_about.dart';
@@ -91,7 +91,12 @@ enum _AppAction { settings, about }
 
 enum _ViewAction { fitWidth, fitPage, actualSize, readPage }
 
-enum _Activity { documentOperation, choosingPage, objectProperties }
+enum _Activity {
+  documentOperation,
+  choosingPage,
+  objectProperties,
+  pageContent,
+}
 
 typedef _ObjectCell = ({int page, Map<String, Object?> position});
 
@@ -113,6 +118,7 @@ enum _EditAction {
   footnote,
   header,
   footer,
+  watermark,
   table,
   symbol,
   equation,
@@ -166,9 +172,12 @@ class _MobileEditorState extends State<_MobileEditor>
   bool _chromeHidden = false, _keepChromeShown = false;
   double _chromeTravel = 0;
   NativeDocumentViewport? _displayedLayout;
+  NativeDocumentInfo? _displayedLayoutSource;
   ({NativeDocumentInfo source, MobilePicturePoint point})? _lastPagePoint;
 
-  bool get _busy => _activity != null;
+  MobilePageContentEdit? _pageContent;
+
+  bool get _busy => _activity != null || _pageContent != null;
   NativeDocument? get _document => _lifecycle?.document;
 
   @override
@@ -185,7 +194,11 @@ class _MobileEditorState extends State<_MobileEditor>
     Future<void> Function() action, {
     _Activity activity = _Activity.documentOperation,
   }) async {
-    if (!mounted || _busy) return;
+    if (!mounted ||
+        _activity != null ||
+        (_pageContent != null && activity != _Activity.pageContent)) {
+      return;
+    }
     setState(() {
       _activity = activity;
       _failure = null;
@@ -234,6 +247,18 @@ class _MobileEditorState extends State<_MobileEditor>
         if (!mounted) return;
         final inspectorSource = _objectInspectorSource;
         final current = document.info;
+        final pageContent = _pageContent;
+        if (pageContent != null &&
+            _activity != _Activity.pageContent &&
+            !pageContent.matches(current)) {
+          setState(() {
+            _pageContent = null;
+            _failure = '문서가 바뀌었습니다. 쪽 영역 편집을 다시 열어 주세요.';
+          });
+          if (_activationPending && _activity == null) {
+            scheduleMicrotask(_fileAvailable);
+          }
+        }
         if (inspectorSource != null &&
             (!_sameObjectSource(inspectorSource, current) ||
                 jsonEncode(inspectorSource.selection) !=
@@ -696,6 +721,7 @@ class _MobileEditorState extends State<_MobileEditor>
       _format = format;
       if (_paintedDocument != _document?.info?.documentId) {
         _displayedLayout = null;
+        _displayedLayoutSource = null;
         _currentPage = 0;
         _chromeHidden = false;
         _keepChromeShown = false;
@@ -923,6 +949,13 @@ class _MobileEditorState extends State<_MobileEditor>
           await editor?.copy(cut: true);
         case _EditAction.paste:
           await editor?.paste();
+        case _EditAction.header:
+        case _EditAction.footer:
+        case _EditAction.watermark:
+          await _openPageContent(
+            document,
+            MobilePageContentArea.values.byName(action.name),
+          );
         case _EditAction.format:
         case _EditAction.paragraphStyle:
         case _EditAction.pageSetup:
@@ -932,8 +965,6 @@ class _MobileEditorState extends State<_MobileEditor>
         case _EditAction.hyperlink:
         case _EditAction.bookmark:
         case _EditAction.footnote:
-        case _EditAction.header:
-        case _EditAction.footer:
         case _EditAction.table:
         case _EditAction.symbol:
         case _EditAction.equation:
@@ -971,14 +1002,6 @@ class _MobileEditorState extends State<_MobileEditor>
                 context,
                 document,
                 MobileReference.values.byName(action.name),
-              );
-            case _EditAction.header:
-            case _EditAction.footer:
-              await editMobileHeaderFooter(
-                context,
-                document,
-                page: _currentPage,
-                isHeader: action == _EditAction.header,
               );
             case _EditAction.insertPicture:
               await insertMobilePicture(context, document, widget.documents);
@@ -1023,8 +1046,160 @@ class _MobileEditorState extends State<_MobileEditor>
       _EditAction.objectProperties ||
       _EditAction.resizePicture ||
       _EditAction.resizeTable => _Activity.objectProperties,
+      _EditAction.header ||
+      _EditAction.footer ||
+      _EditAction.watermark => _Activity.pageContent,
       _ => _Activity.documentOperation,
     },
+  );
+
+  Future<void> _openPageContent(
+    NativeDocument document,
+    MobilePageContentArea area,
+  ) async {
+    final source = document.info;
+    final page = _currentPage;
+    if (source == null ||
+        page >= source.pageCount ||
+        !area.isSupported(document.transport.capabilities)) {
+      return;
+    }
+    if (!_sameObjectSource(source, _displayedLayoutSource) ||
+        _displayedLayout?.visiblePages.containsKey(page) != true) {
+      throw const FormatException('현재 쪽이 표시된 뒤 편집을 다시 시작해 주세요.');
+    }
+    await _settleInput();
+    if (!mounted || !identical(_document, document)) return;
+    if (!_sameObjectSource(source, document.info)) {
+      throw const FormatException('현재 쪽이 바뀌었습니다. 편집을 다시 시작해 주세요.');
+    }
+    final edit = await MobilePageContentEdit.read(document, source, page, area);
+    if (mounted &&
+        identical(_document, document) &&
+        edit.matches(document.info)) {
+      _showPageContent(edit);
+    }
+  }
+
+  Future<bool> _pageContentDoubleTap(
+    int page,
+    double x,
+    double y,
+    bool Function() stillCurrent,
+  ) async {
+    final document = _document;
+    final source = document?.info;
+    final layout = _displayedLayout;
+    if (document == null ||
+        source == null ||
+        layout == null ||
+        !layout.visiblePages.containsKey(page) ||
+        !_sameObjectSource(source, _displayedLayoutSource) ||
+        _busy ||
+        !MobilePageContentArea.header.isSupported(
+          document.transport.capabilities,
+        )) {
+      return false;
+    }
+    final area = y < layout.pages[page].height / 2
+        ? MobilePageContentArea.header
+        : MobilePageContentArea.footer;
+    final MobilePageContentEdit edit;
+    try {
+      edit = await MobilePageContentEdit.read(document, source, page, area);
+    } on NativeCallException {
+      // Unsupported stories do not intercept ordinary double-tap selection.
+      return false;
+    } on FormatException {
+      return false;
+    } on NativeDisposedException {
+      return false;
+    }
+    if (edit.bounds?.contains(Offset(x, y)) != true ||
+        !mounted ||
+        !stillCurrent() ||
+        _busy ||
+        !identical(_document, document) ||
+        !edit.matches(document.info)) {
+      return false;
+    }
+    await _run(() async {
+      await _settleInput();
+      if (!mounted || !stillCurrent() || !identical(_document, document)) {
+        return;
+      }
+      if (!edit.matches(document.info)) {
+        throw const FormatException('현재 쪽이 바뀌었습니다. 편집을 다시 시작해 주세요.');
+      }
+      _showPageContent(edit);
+    }, activity: _Activity.pageContent);
+    return true;
+  }
+
+  void _showPageContent(MobilePageContentEdit edit) {
+    _keepChromeShown = true;
+    _chromeTravel = 0;
+    setState(() {
+      _chromeHidden = false;
+      _pageContent = edit;
+    });
+  }
+
+  void _cancelPageContent() {
+    if (_pageContent == null || _activity != null) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _pageContent = null;
+      _failure = null;
+    });
+    _scheduleRecovery();
+    if (_activationPending) scheduleMicrotask(_fileAvailable);
+  }
+
+  Future<void> _applyPageContent() => _run(() async {
+    final edit = _pageContent;
+    final document = _document;
+    if (edit == null || document == null) return;
+    await _settleInput();
+    if (!mounted || !identical(_document, document)) return;
+    await edit.apply(document);
+    if (!mounted) return;
+    setState(() => _pageContent = null);
+    await _editor?.refresh();
+  }, activity: _Activity.pageContent);
+
+  Widget _pageContentToolbar(MobilePageContentEdit edit) => SizedBox(
+    height: 56,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${edit.area.label} 편집', overflow: TextOverflow.ellipsis),
+                Text(
+                  edit.scope,
+                  style: Theme.of(context).textTheme.bodySmall,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: _activity == null ? _cancelPageContent : null,
+            child: Text(edit.hasEditableParagraphs ? '취소' : '닫기'),
+          ),
+          if (edit.hasEditableParagraphs)
+            FilledButton(
+              onPressed: _activity == null ? _applyPageContent : null,
+              child: const Text('적용'),
+            ),
+        ],
+      ),
+    ),
   );
 
   Future<void> _search() => _run(() async {
@@ -1189,6 +1364,8 @@ class _MobileEditorState extends State<_MobileEditor>
         unawaited(_editAction(_EditAction.header));
       case MobileToolbarAction.footer:
         unawaited(_editAction(_EditAction.footer));
+      case MobileToolbarAction.watermark:
+        unawaited(_editAction(_EditAction.watermark));
       case MobileToolbarAction.readPage:
         _viewAction(_ViewAction.readPage);
       case MobileToolbarAction.bold:
@@ -1374,7 +1551,7 @@ class _MobileEditorState extends State<_MobileEditor>
   }) {
     final documentId = document.info!.documentId;
     return IgnorePointer(
-      ignoring: _busy && !inspectorPresenting,
+      ignoring: _activity != null && !inspectorPresenting,
       child: Listener(
         onPointerDown: (_) {
           _keepChromeShown = false;
@@ -1397,6 +1574,40 @@ class _MobileEditorState extends State<_MobileEditor>
             }
           },
           onPagePoint: _rememberPagePoint,
+          onPageDoubleTap:
+              document.transport.capabilities['watermarkEdit'] == true
+              ? _pageContentDoubleTap
+              : null,
+          pageOverlay: switch (_pageContent) {
+            final edit? => NativePageOverlay(
+              page: edit.page,
+              bounds: edit.bounds,
+              placement: switch (edit.area) {
+                MobilePageContentArea.header => NativePageOverlayPlacement.top,
+                MobilePageContentArea.footer =>
+                  NativePageOverlayPlacement.bottom,
+                MobilePageContentArea.watermark =>
+                  NativePageOverlayPlacement.center,
+              },
+              child: CallbackShortcuts(
+                bindings: {
+                  const SingleActivator(LogicalKeyboardKey.escape):
+                      _cancelPageContent,
+                  const SingleActivator(
+                    LogicalKeyboardKey.enter,
+                    control: true,
+                  ): () =>
+                      unawaited(_applyPageContent()),
+                },
+                child: MobilePageContentField(
+                  key: ObjectKey(edit),
+                  edit: edit,
+                  busy: _activity != null,
+                ),
+              ),
+            ),
+            null => null,
+          },
           onPageContextMenu:
               supportsMobileObjectProperties(document.transport.capabilities)
               ? (page, x, y, _) {
@@ -1413,12 +1624,14 @@ class _MobileEditorState extends State<_MobileEditor>
           readClipboard: widget.documents.readClipboard,
           writeClipboard: widget.documents.writeClipboard,
           onViewportReady: (layout) {
+            final source = document.info;
             if (!mounted ||
                 !identical(_document, document) ||
-                document.info?.documentId != documentId) {
+                source?.documentId != documentId) {
               return;
             }
             _displayedLayout = layout;
+            _displayedLayoutSource = source;
             if (_paintedDocument != documentId) {
               setState(() => _paintedDocument = documentId);
             }
@@ -1485,7 +1698,11 @@ class _MobileEditorState extends State<_MobileEditor>
     final caps = document?.transport.capabilities ?? const {};
     final editing = info != null && !_busy;
     final error = _failure;
-    final hidden = _chromeHidden && !MediaQuery.accessibleNavigationOf(context);
+    final pageContent = _pageContent;
+    final hidden =
+        pageContent == null &&
+        _chromeHidden &&
+        !MediaQuery.accessibleNavigationOf(context);
     final appBar = AppBar(
       primary: info == null,
       centerTitle: info == null ? true : null,
@@ -1560,6 +1777,8 @@ class _MobileEditorState extends State<_MobileEditor>
                 },
                 if (caps['headerFooterEdit'] == true) _EditAction.header: '머리말',
                 if (caps['headerFooterEdit'] == true) _EditAction.footer: '꼬리말',
+                if (caps['watermarkEdit'] == true)
+                  _EditAction.watermark: '텍스트 워터마크',
                 if (caps['createTable'] == true) _EditAction.table: '표 삽입',
                 if (caps['worker'] == true) _EditAction.symbol: '문자표',
                 if (caps['insertEquation'] == true)
@@ -1655,7 +1874,9 @@ class _MobileEditorState extends State<_MobileEditor>
       canPop: info == null && !_busy,
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
-        if (_objectInspector.isPresenting) {
+        if (pageContent != null) {
+          _cancelPageContent();
+        } else if (_objectInspector.isPresenting) {
           _queuedObjectInspector = null;
           _objectInspector.invalidate();
         } else if (editing) {
@@ -1738,7 +1959,9 @@ class _MobileEditorState extends State<_MobileEditor>
                   child: MobileDocumentChrome(
                     hidden: hidden,
                     appBar: appBar,
-                    controls: tablet
+                    controls: pageContent != null
+                        ? _pageContentToolbar(pageContent)
+                        : tablet
                         ? MobileTabletToolbar(
                             onAction: _toolbarAction,
                             enabled: !_busy,

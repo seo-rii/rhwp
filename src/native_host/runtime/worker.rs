@@ -250,6 +250,27 @@ fn execute(
             let page_setup = doc.session().page_setup(target.revision, page, section)?;
             Ok(O::PageSetup { target, page_setup })
         }
+        C::HeaderFooter {
+            target,
+            page,
+            is_header,
+        } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let header_footer = doc
+                .session()
+                .header_footer(target.revision, page, is_header)?;
+            Ok(O::HeaderFooter {
+                target,
+                header_footer,
+            })
+        }
+        C::Watermark { target, page } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let watermark = doc.session().watermark(target.revision, page)?;
+            Ok(O::Watermark { target, watermark })
+        }
         C::TableObject {
             target,
             position,

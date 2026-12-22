@@ -120,6 +120,11 @@ enum MobileToolbarAction {
   footnote('각주', Icons.notes, capability: 'insertDocumentReferences'),
   header('머리말', Icons.vertical_align_top, capability: 'headerFooterEdit'),
   footer('꼬리말', Icons.vertical_align_bottom, capability: 'headerFooterEdit'),
+  watermark(
+    '텍스트 워터마크',
+    Icons.branding_watermark_outlined,
+    capability: 'watermarkEdit',
+  ),
   readPage(
     '현재 쪽 읽기',
     Icons.record_voice_over_outlined,
@@ -195,6 +200,7 @@ enum _ToolbarGroup {
     MobileToolbarAction.insertPicture,
     MobileToolbarAction.header,
     MobileToolbarAction.footer,
+    MobileToolbarAction.watermark,
     MobileToolbarAction.resizeTable,
     MobileToolbarAction.resizePicture,
     MobileToolbarAction.pageBreak,
