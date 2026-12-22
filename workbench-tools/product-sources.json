@@ -1,8 +1,8 @@
 {
-  "core": "7da3fa0b4e5e46a1f8a1ad1cdc2a63aa1658d240",
-  "app": "652063a8d86aa04d123024dc489bd8ca8c77fcd0",
-  "appTree": "f06a56f12685878cf6860a259bed6e01c9322343",
-  "coreTree": "1d23b64aaafa057c3a2c3bf97fa37ee19d80fca7",
+  "core": "6adca46625eb08f8ae0c5002bdc6c47b13201bd3",
+  "app": "6adca46625eb08f8ae0c5002bdc6c47b13201bd3",
+  "appTree": "a02e1fe626ddff53ac24e22a99f6b19651f88f06",
+  "coreTree": "a02e1fe626ddff53ac24e22a99f6b19651f88f06",
   "inputs": {
     "apps/AppKit": "48971a2b3c597c1a3161b68eb04cf7cb59c6c0a8",
     "apps/Gtk": "cba39f8f664f6309317b05357db9a1fbbf6ff19e",
@@ -18,7 +18,7 @@
     "src": "a58909c38ed0e9937f1c6eb27ae1d4f09d3156a3",
     "template": "00f489a300c2347f81c02b5038d8f744d2a38039",
     "ttfs": "790e77203ea8f9950c4a24c04c870c3c0234880b",
-    "vendor": "e4d530bf15c5ba159e7dc16f35c531566d7f26e7",
+    "vendor": "3513d5d9a9ffe3dc8544bcaaf9ca643fd4a1f6e9",
     "Cargo.lock": "86d1a70fa88d89130d0c9676d6a643ac06688c66",
     "assets/logo": "abd14fdf7e11cb58e8fdf7d5c81956cbfc6b77b8",
     "rhwp-desk/icons": "55e491a39c406bb2ec5d62ef64adc6e859a91071",
