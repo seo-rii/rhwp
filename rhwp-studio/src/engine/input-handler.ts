@@ -1,4 +1,6 @@
 import { executeFormButton, applyFormActionPlan } from './input-handler-form-action';
+import { EditTextMirror, type EditTextContext } from './edit-text-mirror';
+import { currentEditText } from './edit-text-context';
 import { assertFormActionsEnabled } from '../core/form-action-policy.ts';
 import type { FormActionPlan } from '../../../rhwp-shared/forms/action-runtime';
 import { CommandErrorBoundary, type CommandErrorV1 } from '../core/command-error';
@@ -326,6 +328,10 @@ export class InputHandler {
   private selectionRenderer: SelectionRenderer;
   private history: CommandHistory;
   private textarea: HTMLTextAreaElement;
+  /** 화면 읽기 프로그램이 캐럿을 따라가도록 입력 요소에 현재 문단과 선택을 비춘다. */
+  private textMirror: EditTextMirror | null = null;
+  private textMirrorTimer: ReturnType<typeof setTimeout> | null = null;
+  private imeActive = false;
   private active = false;
   private cancelPendingObjectCut: (() => void) | null = null;
   private insertMode = true;  // true=삽입, false=수정(덮어쓰기)
@@ -670,6 +676,19 @@ export class InputHandler {
       this.textarea.setAttribute('spellcheck', 'false');
       this.textarea.setAttribute('aria-label', '문서 편집 입력');
       inputHost.appendChild(this.textarea);
+      // iOS·Android 입력기는 캐럿 둘레의 글을 조합 대상으로 다시 잡으므로 비추지 않는다.
+      if (!/Android/i.test(navigator.userAgent)) {
+        this.textMirror = new EditTextMirror(this.textarea);
+        this.textarea.addEventListener('compositionstart', () => { this.imeActive = true; });
+        this.textarea.addEventListener('compositionend', () => {
+          this.imeActive = false;
+          this.scheduleTextMirror();
+        });
+        // 처리하지 않은 키나 입력이 비춘 글과 선택을 바꿨어도 문서 상태로 되돌린다.
+        for (const type of ['input', 'keyup', 'focus']) {
+          this.textarea.addEventListener(type, () => this.scheduleTextMirror());
+        }
+      }
     }
 
     this.onClickBound = this.onClick.bind(this);
@@ -4172,7 +4191,7 @@ export class InputHandler {
             this.caret.update(rect, zoom);
           } else {
             const charWidth = rect.x - startRect.x;
-            const text = _text.hangulCompositionText(this.textarea.value || '', this._lastCompositionText);
+            const text = _text.hangulCompositionText(_text.typedText.call(this) || '', this._lastCompositionText);
             // 현재 커서 위치의 글꼴 정보
             let fontFamily = 'sans-serif';
             try {
@@ -4401,8 +4420,24 @@ export class InputHandler {
     }
   }
 
+  /** 한 이벤트에서 여러 번 바뀐 캐럿과 선택은 마지막 상태로 한 번만 비춘다. */
+  private scheduleTextMirror(): void {
+    if (!this.textMirror || this.textMirrorTimer !== null) return;
+    this.textMirrorTimer = setTimeout(() => {
+      this.textMirrorTimer = null;
+      // 조합 중에 입력 요소를 바꾸면 IME가 끊긴다. 확정되면 다시 예약된다.
+      if (this.imeActive || this.isComposing) return;
+      let context: EditTextContext | null = null;
+      try {
+        if (this.active) context = currentEditText(this.cursor, this.wasm);
+      } catch { /* 문서 교체·편집 도중의 낡은 위치. 다음 캐럿 갱신에서 다시 읽는다. */ }
+      this.textMirror?.show(context);
+    }, 0);
+  }
+
   /** 선택 영역 하이라이트를 갱신한다 */
   private updateSelection(): void {
+    this.scheduleTextMirror();
     const hfSel = this.cursor.getHeaderFooterSelectionOrdered();
     if (hfSel) {
       const { start, end } = hfSel;
@@ -4913,7 +4948,7 @@ export class InputHandler {
     this._iosCommittedText = '';
     this._iosRequestedOffset = undefined;
     this._iosRequiresFullRefresh = false;
-    this.textarea.value = '';
+    _text.setTypedText.call(this, '');
     this.caret.hide();
     this.fieldMarker.hide();
     this.f11Field = null;
@@ -4989,6 +5024,8 @@ export class InputHandler {
     this.textarea.removeEventListener('copy', this.onCopyBound);
     this.textarea.removeEventListener('cut', this.onCutBound);
     this.textarea.removeEventListener('paste', this.onPasteBound);
+    if (this.textMirrorTimer !== null) clearTimeout(this.textMirrorTimer);
+    this.textMirror = null;
     this.textarea.remove();
     this.caret.dispose();
     this.fieldMarker.dispose();
