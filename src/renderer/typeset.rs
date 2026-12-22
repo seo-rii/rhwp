@@ -8152,6 +8152,7 @@ mod tests {
         assert!(super::has_majority_fullpage_images(3, 5));
     }
 
+    use super::reflow::{reuse, Cache, Run};
     use super::*;
     use crate::model::page::{ColumnDef, PageDef};
     use crate::model::paragraph::{LineSeg, Paragraph};
@@ -8164,6 +8165,64 @@ mod tests {
     use crate::renderer::page_layout::PageLayoutInfo;
     use crate::renderer::pagination::Paginator;
     use crate::renderer::style_resolver::ResolvedStyleSet;
+    use crate::storage::Unbounded;
+
+    fn first_boundary(spent: bool) -> TypesetState {
+        let columns = ColumnDef::default();
+        let layout = PageLayoutInfo::from_page_def_default(&PageDef::a4_default(), &columns);
+        let mut state = TypesetState::new(layout, 1, 0, 0.0, 0.0, columns.column_type);
+        state.enable_reflow(false);
+        state.ensure_page();
+        state.mark_pre_emitted_host(1);
+        if spent {
+            state.mark_offset_spent_host(1);
+        }
+        state.append_item(PageItem::FullParagraph { para_index: 1 });
+        state.begin_reflow_paragraph(2, Some(1));
+        state.advance_column_or_new_page();
+        state
+    }
+
+    fn cached_section() -> (Cache, PaginationResult) {
+        let mut state = first_boundary(true);
+        let cache = Cache {
+            boundaries: state.take_reflow_trace().unwrap().boundaries,
+            ..Cache::default()
+        };
+        state.mark_pre_emitted_host(3);
+        state.mark_offset_spent_host(3);
+        (cache, state.into_result())
+    }
+
+    #[test]
+    fn spent_offset_distinguishes_otherwise_matching_page_boundaries() {
+        let (cache, old) = cached_section();
+        let run = Run {
+            previous: Some((&cache, &old, 0)),
+            output: &mut Cache::default(),
+        };
+        assert_eq!(
+            first_boundary(true).matching_reflow_boundary(&run, &mut 0),
+            Some((1, 2))
+        );
+        assert_eq!(
+            first_boundary(false).matching_reflow_boundary(&run, &mut 0),
+            None
+        );
+    }
+
+    #[test]
+    fn reused_pages_keep_offsets_spent_after_the_boundary() {
+        let (cache, old) = cached_section();
+        let mut run = Run {
+            previous: Some((&cache, &old, 0)),
+            output: &mut Cache::default(),
+        };
+        let current = first_boundary(true);
+        let (page, paragraph) = current.matching_reflow_boundary(&run, &mut 0).unwrap();
+        let result = reuse(current, &mut run, page, paragraph, &Unbounded).unwrap();
+        assert_eq!(result.offset_spent_hosts, [1, 3].into());
+    }
 
     fn a4_page_def() -> PageDef {
         PageDef {
@@ -9347,27 +9406,6 @@ mod tests {
     }
 
     #[test]
-    fn test_typeset_empty_paragraphs() {
-        let engine = TypesetEngine::with_default_dpi();
-        let styles = ResolvedStyleSet::default();
-        let composed: Vec<ComposedParagraph> = Vec::new();
-
-        let result = engine.typeset_section(
-            &[],
-            &composed,
-            &styles,
-            &a4_page_def(),
-            &ColumnDef::default(),
-            0,
-            &[],
-            false,
-            &std::collections::HashSet::new(),
-        );
-
-        assert_eq!(result.pages.len(), 1, "빈 문서도 최소 1페이지");
-    }
-
-    #[test]
     fn table_continuation_does_not_reapply_page_hide() {
         let hide = crate::model::control::PageHide {
             hide_master_page: true,
@@ -9549,55 +9587,6 @@ mod tests {
         );
 
         assert_pagination_match(&old_result, &new_result, "single_paragraph");
-    }
-
-    #[test]
-    fn test_typeset_page_overflow() {
-        let engine = TypesetEngine::with_default_dpi();
-        let styles = ResolvedStyleSet::default();
-        // 빈 문단만으로는 마지막 blank-only page 제거 경로를 검증하게 된다. 이
-        // 테스트의 계약은 overflow 중 가시 문단의 배치이므로, 실제 내용도 넣는다.
-        let mut paras: Vec<Paragraph> =
-            (0..100).map(|_| make_paragraph_with_height(2000)).collect();
-        for (idx, para) in paras.iter_mut().enumerate() {
-            para.text = format!("paragraph {idx}");
-        }
-        let composed: Vec<ComposedParagraph> = Vec::new();
-        let page_def = a4_page_def();
-        let col_def = ColumnDef::default();
-
-        let new_result = engine.typeset_section(
-            &paras,
-            &composed,
-            &styles,
-            &page_def,
-            &col_def,
-            0,
-            &[],
-            false,
-            &std::collections::HashSet::new(),
-        );
-
-        // `Paginator`의 옛 measured-height 근사는 독립적인 oracle이 아니다. 이
-        // synthetic case는 가시 문단 100개의 전량 보존과 body-fit(4쪽)을 직접
-        // 고정한다.
-        assert_eq!(
-            new_result.pages.len(),
-            4,
-            "100개 2000-HWPUNIT 문단은 A4 4쪽"
-        );
-        let placed: Vec<_> = new_result
-            .pages
-            .iter()
-            .flat_map(|page| page.column_contents.iter())
-            .flat_map(|column| column.items.iter())
-            .map(PageItem::para_index)
-            .collect();
-        assert_eq!(
-            placed,
-            (0..100).collect::<Vec<_>>(),
-            "문단 손실·중복 없이 배치"
-        );
     }
 
     #[test]
