@@ -148,7 +148,7 @@ internal sealed class WindowsPrintJob : IDisposable
     }
 
     public static async Task<RenderedPage> RenderPageAsync(NativeWorkerDispatcher worker, PageInfo current,
-        uint number, PaperSize? printerPaper, CancellationToken token)
+        uint number, PaperSize? printerPaper, CancellationToken token, bool whitePaper = false)
     {
         PageInfo page = await worker.GetPageAsync(current, number - 1, token).ConfigureAwait(false);
         PaperSize paper = printerPaper ?? PaperSize.FromPage(page);
@@ -164,7 +164,7 @@ internal sealed class WindowsPrintJob : IDisposable
         double scale = Math.Min(Math.Min(MaxRasterDpi, Math.Max(paper.DpiX, paper.DpiY) * fit) / PageUnitsPerInch,
             (PageViewport.MaxRasterDimension - 2) / Math.Max(page.Width, page.Height));
         var viewport = new PageViewport(new RenderRegion(0, 0, page.Width, page.Height), scale, 1);
-        PageFrame frame = await worker.RenderAsync(page, viewport, token).ConfigureAwait(false);
+        PageFrame frame = await worker.RenderAsync(page, viewport, token, whitePaper: whitePaper).ConfigureAwait(false);
         return new RenderedPage(paper, frame, x, y, width, height);
     }
 
@@ -188,7 +188,7 @@ internal sealed class WindowsPrintJob : IDisposable
                 for (ulong number = range.From; number <= range.To; number++)
                 {
                     token.ThrowIfCancellationRequested();
-                    RenderedPage page = RenderPageAsync(worker, current, (uint)number, Paper, token)
+                    RenderedPage page = RenderPageAsync(worker, current, (uint)number, Paper, token, whitePaper: true)
                         .GetAwaiter().GetResult();
                     SpoolPage(page, token);
                     reportPages(++completedPages, totalPages);
@@ -210,20 +210,6 @@ internal sealed class WindowsPrintJob : IDisposable
     private void SpoolPage(RenderedPage page, CancellationToken token)
     {
         PageFrame frame = page.Frame;
-        // The worker returns top-down premultiplied BGRA. BI_RGB ignores alpha,
-        // so composite any transparent pixels onto the white paper first.
-        byte[] pixels = frame.Bgra;
-        for (int i = 0; i < pixels.Length; i += 4)
-        {
-            int white = 255 - pixels[i + 3];
-            if (white == 0)
-                continue;
-            pixels[i] = (byte)(pixels[i] + white);
-            pixels[i + 1] = (byte)(pixels[i + 1] + white);
-            pixels[i + 2] = (byte)(pixels[i + 2] + white);
-            pixels[i + 3] = 255;
-        }
-
         var bitmap = new BitmapInfoHeader
         {
             Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
@@ -237,7 +223,7 @@ internal sealed class WindowsPrintJob : IDisposable
         if (SetStretchBltMode(device, Halftone) != 0)
             SetBrushOrgEx(device, 0, 0, 0);
         Check(StretchDIBits(device, page.X, page.Y, page.Width, page.Height, 0, 0, frame.PixelWidth, frame.PixelHeight,
-            pixels, ref bitmap, 0, SrcCopy), "인쇄 쪽 그리기", token);
+            frame.Bgra, ref bitmap, 0, SrcCopy), "인쇄 쪽 그리기", token);
         Check(EndPage(device), "인쇄 쪽 완료", token);
     }
 

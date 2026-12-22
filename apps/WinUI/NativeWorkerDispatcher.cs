@@ -26,18 +26,24 @@ internal sealed partial class NativeWorkerDispatcher
     private static readonly JsonSerializerOptions WireJson = new(JsonSerializerDefaults.Web);
     private static readonly Vector128<byte> BgraShuffle = Vector128.Create(
         (byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    private static readonly Vector128<byte> AlphaShuffle = Vector128.Create(
+        (byte)3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
 
-    private readonly BlockingCollection<Action> requests = new(boundedCapacity: 4);
+    // Reserve one FIFO position for settling a prepared token, even under input load.
+    private const int RequestCapacity = 4;
+    private readonly BlockingCollection<Action> requests = new(boundedCapacity: RequestCapacity + 1);
     private readonly object gate = new();
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool closing;
     private volatile bool expandViewportCache;
+    private int clearRequested;
     private bool tileSamplingAvailable;
 
     // These fields are read and written by Run's owning OS thread.
     private ulong? worker;
     private DocumentTarget? target;
     private bool workerWaitAvailable;
+    private bool workerClearCachesAvailable;
     private ulong? expandedCacheDocument;
     private bool rasterCacheLimitUnavailable;
     internal bool EditorViewMarksAvailable { get; private set; }
@@ -70,8 +76,8 @@ internal sealed partial class NativeWorkerDispatcher
             page, info.PageCount, token), cancellation);
 
     public Task<PageFrame> RenderAsync(PageInfo info, PageViewport viewport, CancellationToken cancellation,
-        byte[]? viewportScratch = null) =>
-        Dispatch(token => Render(EnsureWorker(), info, viewport, token, viewportScratch), cancellation);
+        byte[]? viewportScratch = null, bool whitePaper = false) =>
+        Dispatch(token => Render(EnsureWorker(), info, viewport, token, viewportScratch, whitePaper), cancellation);
 
     internal void SetViewportCacheExpanded(bool expanded)
     {
@@ -79,12 +85,21 @@ internal sealed partial class NativeWorkerDispatcher
             return;
 
         expandViewportCache = expanded;
-        if (expanded)
-            return;
+        if (!expanded) WakeForTrim();
+    }
 
+    internal void TrimForMemoryPressure()
+    {
+        if (closing) return;
+        expandViewportCache = false;
+        if (Interlocked.Exchange(ref clearRequested, 1) == 0) WakeForTrim();
+    }
+
+    private void WakeForTrim()
+    {
         lock (gate)
         {
-            // Wake an idle dispatcher so a hidden tab returns the extra memory.
+            // Wake an idle dispatcher without adding work ahead of a queued edit.
             // A full queue already guarantees a trim check after the next job.
             if (!closing && requests.Count == 0)
                 requests.TryAdd(TrimViewportCache);
@@ -124,7 +139,7 @@ internal sealed partial class NativeWorkerDispatcher
         }, cancellation);
 
     private Task<T> Dispatch<T>(Func<CancellationToken, T> operation, CancellationToken cancellation,
-        bool cancelAfterSuccess = true)
+        bool cancelAfterSuccess = true, bool settleSave = false)
     {
         lock (gate)
         {
@@ -132,7 +147,7 @@ internal sealed partial class NativeWorkerDispatcher
                 throw new InvalidOperationException("The native dispatcher is closing.");
 
             var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!requests.TryAdd(() =>
+            if ((!settleSave && requests.Count >= RequestCapacity) || !requests.TryAdd(() =>
             {
                 try
                 {
@@ -179,14 +194,15 @@ internal sealed partial class NativeWorkerDispatcher
     {
         try
         {
-            foreach (Action request in requests.GetConsumingEnumerable())
+            try
             {
-                request();
-                TrimViewportCache();
+                RunRequests();
             }
-
-            if (worker is ulong handle)
-                CloseWorker(handle);
+            finally
+            {
+                try { AbandonPendingSave(); }
+                finally { if (worker is ulong handle) CloseWorker(handle); }
+            }
             stopped.SetResult();
         }
         catch (Exception error)
@@ -199,20 +215,56 @@ internal sealed partial class NativeWorkerDispatcher
         }
     }
 
+    private void RunRequests()
+    {
+        int pendingWait = 0;
+        while (!requests.IsCompleted)
+        {
+            // A foreground poll may have unwound after receiving the save.
+            // Its buffer is already ours. Never wait for that request ID twice.
+            if (!closing && pendingSave is { Reply: not null } buffered)
+                WaitForSave(buffered);
+
+            if (requests.TryTake(out Action? request, pendingSave is null ? Timeout.Infinite : pendingWait))
+            {
+                request();
+                TrimViewportCache();
+                pendingWait = 0;
+            }
+            else if (!closing && pendingSave is { } save)
+            {
+                WaitForSave(save);
+                // Without workerWait, poll once immediately and then wait on
+                // the input queue. Otherwise the native wait is already bounded.
+                pendingWait = workerWaitAvailable ? 0 : PollIntervalMs;
+            }
+        }
+    }
+
     private ulong EnsureWorker() => worker ??= CreateWorker();
 
     private void TrimViewportCache()
     {
-        if (closing || expandViewportCache || worker is not ulong handle ||
-            target is not { } current || expandedCacheDocument != current.DocumentId)
+        bool clear = Interlocked.Exchange(ref clearRequested, 0) != 0;
+        if (closing || worker is not ulong handle || target is not { } current)
             return;
 
         try
         {
-            SetViewportCacheLimit(handle, current, DefaultViewportCacheBytes, CancellationToken.None);
+            if (!expandViewportCache && expandedCacheDocument == current.DocumentId)
+                SetViewportCacheLimit(handle, current, DefaultViewportCacheBytes, CancellationToken.None);
+            if (clear && workerClearCachesAvailable)
+                Submit(handle, new { op = "clearCaches", target = current }, CancellationToken.None);
         }
         catch (OperationCanceledException) when (closing)
         {
+        }
+        catch (NativeRequestException error)
+        {
+            // This is an advisory cache request. A stale revision or a rejected
+            // command must not stop the document owner or discard queued edits.
+            if (error.Code is "unsupported" or "invalidArgument")
+                workerClearCachesAvailable = false;
         }
     }
 
@@ -246,8 +298,11 @@ internal sealed partial class NativeWorkerDispatcher
             throw new InvalidOperationException("Windows x64 native-skia DLL이 필요합니다.");
         }
 
-        using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = 1 } });
+        bool backgroundSave = HasCapability(capabilities, "workerBackgroundSave");
+        using var created = Send(new { op = "workerCreate", config = new { maxOutstanding = backgroundSave ? 2 : 1 } });
+        BackgroundSaveAvailable = backgroundSave;
         workerWaitAvailable = HasCapability(capabilities, "workerWait");
+        workerClearCachesAvailable = HasCapability(capabilities, "workerClearCaches");
         tileSamplingAvailable = HasCapability(capabilities, "workerTileSampling");
         EditorViewMarksAvailable = HasCapability(capabilities, "editorViewMarks");
         drawingObjectSelectionAvailable = HasCapability(capabilities, "drawingObjectSelection");
@@ -312,6 +367,8 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckDirty(bool discardChanges)
     {
+        if (pendingSave is not null)
+            throw new InvalidOperationException("저장할 문서를 준비하고 있습니다.");
         if (IsDirty && !discardChanges)
             throw new InvalidOperationException("문서를 닫기 전에 변경 사항을 저장할지 확인해야 합니다.");
     }
@@ -352,7 +409,7 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     private PageFrame Render(ulong handle, PageInfo info, PageViewport viewport, CancellationToken cancellation,
-        byte[]? viewportScratch = null)
+        byte[]? viewportScratch = null, bool whitePaper = false)
     {
         if (expandViewportCache && viewport.TilePixels is not null && target == info.Target &&
             expandedCacheDocument != info.Target.DocumentId)
@@ -399,7 +456,8 @@ internal sealed partial class NativeWorkerDispatcher
 
             byte[] bytes = CopyExactBuffer(buffer, length, viewportScratch);
             return new PageFrame(pixelWidth, pixelHeight, originX, originY, viewport.DeviceScale,
-                ToBgra(bytes, pixelWidth, pixelHeight, stride));
+                whitePaper ? ToPrintBgra(bytes, pixelWidth, pixelHeight, stride)
+                           : ToBgra(bytes, pixelWidth, pixelHeight, stride));
         }
         finally
         {
@@ -454,6 +512,39 @@ internal sealed partial class NativeWorkerDispatcher
         for (; offset < pixelBytes; offset += 4)
             (bgra[offset], bgra[offset + 2]) = (bgra[offset + 2], bgra[offset]);
 
+        return bgra;
+    }
+
+    // BI_RGB ignores alpha. For premultiplied RGBA, adding 255 - A to each
+    // shuffled channel also makes A opaque. Read and write each pixel once.
+    private static byte[] ToPrintBgra(byte[] rgba, int width, int height, int stride)
+    {
+        int rowBytes = width * 4;
+        byte[] bgra = stride == rowBytes ? rgba : new byte[rowBytes * height];
+        for (int row = 0; row < height; row++)
+        {
+            ReadOnlySpan<byte> source = rgba.AsSpan(row * stride, rowBytes);
+            Span<byte> output = bgra.AsSpan(row * rowBytes, rowBytes);
+            int offset = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                for (; offset <= rowBytes - Vector128<byte>.Count; offset += Vector128<byte>.Count)
+                {
+                    var pixels = MemoryMarshal.Read<Vector128<byte>>(source[offset..]);
+                    var paper = Vector128.Shuffle(pixels, BgraShuffle) + ~Vector128.Shuffle(pixels, AlphaShuffle);
+                    MemoryMarshal.Write(output[offset..], in paper);
+                }
+            }
+            for (; offset < rowBytes; offset += 4)
+            {
+                int white = 255 - source[offset + 3];
+                byte red = source[offset]; // Packed rows are converted in place.
+                output[offset] = (byte)(source[offset + 2] + white);
+                output[offset + 1] = (byte)(source[offset + 1] + white);
+                output[offset + 2] = (byte)(red + white);
+                output[offset + 3] = 255;
+            }
+        }
         return bgra;
     }
 
@@ -514,13 +605,21 @@ internal sealed partial class NativeWorkerDispatcher
                 continue;
             }
 
-            if (completion.GetProperty("requestId").GetUInt64() != requestId)
+            ulong id = completion.GetProperty("requestId").GetUInt64();
+            if (id != requestId)
             {
-                if (completion.TryGetProperty("buffer", out JsonElement buffer))
-                    ReleaseBuffer(buffer.GetUInt64());
-                throw new InvalidDataException("Unexpected native worker request ID.");
+                if (pendingSave is { Reply: null } pending && pending.RequestId == id)
+                {
+                    // Validation may submit cancelSave or await a native saveCleanup.
+                    // Drain the foreground request first to avoid consuming its reply there.
+                    pending.Reply = completion.Clone();
+                    continue;
+                }
+                RejectUnknownReply(completion);
             }
 
+            if (pendingSave is { Reply: not null } save)
+                WaitForSave(save);
             return completion.Clone();
         }
     }
