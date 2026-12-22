@@ -2,7 +2,12 @@ namespace Rhwp.WinUI;
 
 internal sealed record DocumentAutomationSnapshot(
     IReadOnlyList<DocumentAutomationParagraph> Paragraphs,
-    bool Truncated);
+    bool Truncated,
+    uint? Page = null,
+    int? NextNodeOffset = null);
+
+/// One laid-out page in the automation tree and its unscaled document origin.
+internal sealed record DocumentAutomationPage(DocumentAutomationSnapshot Snapshot, double Left, double Top);
 
 internal sealed record DocumentAutomationParagraph(
     string Key,
@@ -24,6 +29,7 @@ internal sealed record DocumentAutomationCell(
 internal enum DocumentAutomationRole
 {
     Document,
+    Page,
     Table,
     Cell,
     Paragraph,
@@ -46,7 +52,11 @@ internal sealed class DocumentAutomationNode(
 
     internal static DocumentAutomationNode Build(DocumentAutomationSnapshot snapshot)
     {
-        var document = new DocumentAutomationNode(DocumentAutomationRole.Document, "document");
+        // A paragraph continued on the next page has a node on each page, so
+        // page identity keeps the automation IDs distinct.
+        var document = snapshot.Page is { } page
+            ? new DocumentAutomationNode(DocumentAutomationRole.Page, $"page:{page}", $"{page + 1}쪽")
+            : new DocumentAutomationNode(DocumentAutomationRole.Document, "document");
         var groups = new Dictionary<(DocumentAutomationNode Parent, DocumentAutomationRole Role, string Key),
             DocumentAutomationNode>();
 
@@ -64,8 +74,9 @@ internal sealed class DocumentAutomationNode(
                     parent.Layout = item;
             }
 
+            string scope = snapshot.Page is null ? "" : $"{document.Key}/";
             parent.Children.Add(new DocumentAutomationNode(DocumentAutomationRole.Paragraph,
-                $"paragraph:{paragraph.Key}", paragraph.Text, paragraph.TextComplete, paragraph.PageBounds));
+                $"{scope}paragraph:{paragraph.Key}", paragraph.Text, paragraph.TextComplete, paragraph.PageBounds));
         }
 
         return document;
@@ -85,6 +96,7 @@ internal sealed class DocumentAutomationNode(
 
     internal string Name => Role switch
     {
+        DocumentAutomationRole.Page => Text,
         DocumentAutomationRole.Table when Layout is { RowCount: int rows, ColumnCount: int columns } =>
             $"표, {rows}행 {columns}열",
         DocumentAutomationRole.Table => "표",
@@ -95,6 +107,22 @@ internal sealed class DocumentAutomationNode(
         DocumentAutomationRole.Paragraph => TextComplete ? "빈 문단" : "문단",
         _ => "문서 내용",
     };
+
+    internal CaretBounds? Bounds
+    {
+        get
+        {
+            CaretBounds? all = null;
+            foreach (CaretBounds bounds in PageBounds)
+                all = Union(all, bounds);
+            foreach (DocumentAutomationNode child in Children)
+            {
+                if (child.Bounds is { } childBounds)
+                    all = Union(all, childBounds);
+            }
+            return all;
+        }
+    }
 
     // Test each layout fragment before taking their union, so an empty space
     // between disjoint lines cannot make the paragraph report as on-screen.
