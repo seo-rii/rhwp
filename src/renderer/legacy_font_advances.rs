@@ -180,6 +180,32 @@ pub(crate) fn uses_hanyang_bracket_ink_without_tracking(
         }) == Some(HANYANG_HFT_METRIC_FACE)
 }
 
+/// 한컴 2020의 HWPX 인쇄에서 한양신명조 HFT의 숫자와 구두점은 굴림 CID의 윤곽만 굵어지고
+/// 보통 굵기의 전진을 쓴다. 같은 문단의 한글 Type3 전진과 실제 선택한 원본 프로그램은
+/// 보존한다. 전진과 따옴표 잉크의 정렬이 같은 글자에 적용되도록 이 판정을 함께 소비한다.
+pub(crate) fn uses_hanyang_fallback_ink(
+    style: &TextStyle,
+    latin: Option<&LatinSlotMetrics>,
+    ch: char,
+) -> bool {
+    latin.map_or(style.hanyang_fallback_ink, |slot| slot.hanyang_fallback_ink)
+        && style.bold
+        && !style.italic
+        && !style.natural_program_metrics
+        && matches!(
+            ch,
+            '0'..='9' | '(' | ')' | ',' | '.' | ':' | '‘' | '’' | '∼' | '～' | '□'
+        )
+        && latin.map_or(style.metric_font_family.as_deref(), |slot| {
+            slot.metric_font_family.as_deref()
+        }) == Some(HANYANG_HFT_METRIC_FACE)
+        && latin
+            .map_or(style.selected_primary_font_program, |slot| {
+                slot.selected_primary_font_program
+            })
+            .is_none()
+}
+
 /// 한양신명조 이름의 괘선 기호(U+2500–257F)는 HFT Type3 프로그램이 아니라 같은 이름의
 /// CID TrueType 동반 글꼴이 그린다. 2009 교원능력평가 여론조사 머리말의 굵은 ═×44
 /// (10pt·장평 101%·자간 −3%)를 한컴 2020 Print는 그 동반 글꼴(ToUnicode: 숫자·구두점·

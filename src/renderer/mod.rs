@@ -702,11 +702,13 @@ pub struct LatinSlotMetrics {
     pub source_font_is_ttf: bool,
     pub selected_primary_font_program: Option<font_environment::FontProgramIdentity>,
     pub source_verified_hft_bold_tracking: bool,
+    /// 영문 슬롯의 한양신명조가 윤곽만 굵어지는지 — [`TextStyle::hanyang_fallback_ink`] 참조.
+    pub hanyang_fallback_ink: bool,
     pub letter_spacing: f64,
     pub ratio: f64,
 }
 
-crate::storage::clone_fields!(LatinSlotMetrics, {font_family, native_otf_metrics, metric_font_family, original_glyph_metric_family, font_metric_trusted, source_font_is_hft, source_font_is_ttf, selected_primary_font_program, source_verified_hft_bold_tracking, letter_spacing, ratio});
+crate::storage::clone_fields!(LatinSlotMetrics, {font_family, native_otf_metrics, metric_font_family, original_glyph_metric_family, font_metric_trusted, source_font_is_hft, source_font_is_ttf, selected_primary_font_program, source_verified_hft_bold_tracking, hanyang_fallback_ink, letter_spacing, ratio});
 crate::storage::clone_copy!(crate::model::style::UnderlineType);
 
 /// 위첨자/아래첨자 글리프를 그릴 때 적용하는 본문 대비 글꼴 크기 배율.
@@ -5656,11 +5658,17 @@ mod tests {
         }
         // #10081 한양신명조(HFT) 작은따옴표는 한컴 2024 Print 가 그린 프로그램의
         // 1,024단위 왼쪽 베어링(여는 108, 닫는 97)을 원본 칸에서 유지한다.
-        // 큰따옴표·굵게·TTF 선언은 독립 기준이 없어 이 맞춤의 대상이 아니다.
+        // 큰따옴표·TTF 선언은 독립 기준이 없어 이 맞춤의 대상이 아니다. 굵게는 측정이
+        // 보통 굵기의 원본 칸을 주는 한컴 2020 HWPX 인쇄만 같은 잉크 위치를 쓴다.
         let sinmyeong = TextStyle {
             source_font_is_hft: true,
             metric_font_family: Some("한양신명조 (HFT)".into()),
             ..Default::default()
+        };
+        let bold_fallback = TextStyle {
+            bold: true,
+            hanyang_fallback_ink: true,
+            ..sinmyeong.clone()
         };
         for (quote, source_left, substitute_left) in [("‘", 108.0, 811.0), ("’", 97.0, 93.0)] {
             // 측정이 쓰는 원본 전진(0.23em)이 맞춤의 칸이다.
@@ -5679,6 +5687,18 @@ mod tests {
                     .expect("원 칸보다 넓은 대체 글리프의 잉크 정렬");
             assert_eq!(scale, 1.0);
             assert!((wide_left + shift - em * source_left / 1024.0).abs() < 1e-9);
+            assert_eq!(
+                canvas_cluster_fit(
+                    &bold_fallback,
+                    quote,
+                    cell,
+                    em,
+                    Some((wide_left, 1.0)),
+                    false
+                ),
+                Some((scale, shift)),
+                "윤곽만 굵어진 따옴표도 보통 굵기의 잉크 위치를 유지한다: {quote}",
+            );
             // 원본 칸과 같은 전진의 프로그램(굴림 공급 환경)은 옮기지 않는다.
             assert_eq!(
                 glyph_fit::hft_quote_ink_offset(&sinmyeong, quote, |_| Some((cell, wide_left))),
@@ -5691,6 +5711,16 @@ mod tests {
                 TextStyle {
                     bold: true,
                     ..sinmyeong.clone()
+                },
+                "‘",
+            ),
+            (bold_fallback.clone(), "“"),
+            (
+                // 원본 HFT 메트릭으로 측정하지 않은 굵은 글자에는 원본 칸이 없다.
+                TextStyle {
+                    font_family: "한양신명조".into(),
+                    metric_font_family: None,
+                    ..bold_fallback.clone()
                 },
                 "‘",
             ),

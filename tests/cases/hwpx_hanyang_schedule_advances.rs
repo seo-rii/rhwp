@@ -1,4 +1,6 @@
 //! 관계형 검사. 세 보도자료의 일정과 원문 숫자 순서 및 굵기별 전진폭 비교.
+//! 주석 갱신 2026-12-23T01:28:00+09:00. 직전 파일 커밋 2026-12-23T00:37:35+09:00 (b9481b382c8b0501f8ac2e5efe8a66d36b86e0ce).
+//! 한글 슬롯의 글꼴만 바꾼 대조는 합성 입력이라 시각 측정이 없으며, 같은 글자의 전진만 비교한다.
 //! 주석 갱신 2026-12-19T22:21:08+09:00. 직전 파일 커밋 2026-12-13T05:21:49+09:00 (8316fc463ee4ba92084a78c8b033cc7f47ca5860).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-12, fresh WASM 2026-12-13.
 //! PDFium 96 DPI 인쇄 비교. 색상 경계 보정 전 2px 실루엣 raw (`silhouette_raw_match_percent`).
@@ -18,9 +20,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::{
+    model::style::Font,
     renderer::{
         layout::{EmbeddedTextMeasurer, TextMeasurer},
         render_tree::{RenderNode, RenderNodeType},
+        TextStyle,
     },
     DocumentCore,
 };
@@ -103,5 +107,62 @@ fn synthetic_bold_does_not_widen_dates_or_times_in_hanyang_hwpx() {
         "nias-flood-response-2025",
     ] {
         check_schedule(name);
+    }
+}
+
+/// 글머리의 `가.`처럼 한글 슬롯으로 재는 문자열도 ASCII 구두점은 영문 슬롯의 글꼴로 잰다.
+/// 한글 슬롯이 다른 글꼴이어도 영문 슬롯이 한양신명조이면 보통 굵기의 전진을 유지해야 한다.
+#[test]
+fn hangul_slot_punctuation_follows_the_latin_slot_fallback_ink() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/institution-rendering/nias-dairy-farm-visit-2025.hwpx");
+    let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let mut document = core.document().clone();
+    let info = &mut document.doc_info;
+    let other = info.font_faces[0].len() as u16;
+    let (hangul_faces, latin_faces) = info.font_faces.split_at_mut(1);
+    for shape in info.char_shapes.iter_mut().filter(|shape| shape.bold) {
+        let latin = &latin_faces[0][shape.font_ids[1] as usize];
+        if latin.name == "한양신명조" && latin.alt_type == 2 {
+            shape.font_ids[0] = other;
+        }
+    }
+    hangul_faces[0].push(Font {
+        name: "휴먼명조".into(),
+        alt_type: 2,
+        ..Default::default()
+    });
+    core.set_document(document);
+    core.set_hangul2024_compat(false);
+
+    let mut hangul_style: Option<TextStyle> = None;
+    for page in 0..core.page_count() {
+        let tree = core.build_page_render_tree(page).unwrap();
+        let mut stack: Vec<&RenderNode> = vec![&tree.root];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter());
+            let RenderNodeType::TextRun(run) = &node.node_type else {
+                continue;
+            };
+            let latin_owner = run.style.ascii_punct_latin.as_deref();
+            if run.style.bold
+                && run.style.metric_font_family.as_deref() != Some("한양신명조 (HFT)")
+                && latin_owner.is_some_and(|latin| {
+                    latin.metric_font_family.as_deref() == Some("한양신명조 (HFT)")
+                })
+            {
+                hangul_style = Some(run.style.clone());
+            }
+        }
+    }
+    let mut bold = hangul_style.expect("한글 슬롯만 다른 굵은 한양신명조");
+    bold.extra_char_spacing = 0.0;
+    bold.extra_word_spacing = 0.0;
+    let mut plain = bold.clone();
+    plain.bold = false;
+    for ch in ["(", ")", ",", ".", ":"] {
+        let width = |style: &TextStyle| EmbeddedTextMeasurer.compute_char_positions(ch, style)[1];
+        let difference = width(&bold) - width(&plain);
+        assert!(difference.abs() < 0.1, "{ch} 굵기 차이 {difference}");
     }
 }
