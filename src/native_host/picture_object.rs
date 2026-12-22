@@ -156,8 +156,8 @@ impl NativePictureTransform {
             ]
             .into_iter()
             .any(|value| value < 0)
-                || i64::from(self.crop_left) + i64::from(self.crop_right) >= i64::from(width)
-                || i64::from(self.crop_top) + i64::from(self.crop_bottom) >= i64::from(height)
+                || i64::from(self.crop_left) + i64::from(self.crop_right) >= width
+                || i64::from(self.crop_top) + i64::from(self.crop_bottom) >= height
             {
                 return Err(NativeHostError::InvalidArgument(
                     "crop margins must leave part of the picture visible".into(),
@@ -618,8 +618,10 @@ fn picture_from_node(
             caption,
             caption_paragraphs,
             transform: NativePictureTransform::read(picture),
-            crop_extent_width,
-            crop_extent_height,
+            // Keep the signed 32-bit desktop wire fields while validating
+            // edits against the full image extent in the core.
+            crop_extent_width: i32::try_from(crop_extent_width).unwrap_or(i32::MAX),
+            crop_extent_height: i32::try_from(crop_extent_height).unwrap_or(i32::MAX),
         },
         can_resize: owner_editable && can_resize(picture),
     })
@@ -1091,7 +1093,7 @@ impl NativeEditor {
         let (picture, owner_editable) = address.resolve(core).ok_or_else(|| {
             NativeHostError::InvalidArgument("picture address is outside the document".into())
         })?;
-        if !owner_editable || picture.common.locked || picture.lock {
+        if !owner_editable || !super::object_deletion::can_delete_picture(picture) {
             return Err(NativeHostError::Unsupported(
                 "locked pictures and pictures in protected cells cannot be deleted".into(),
             ));

@@ -1,5 +1,8 @@
 //! 바이너리 데이터 (BinData, 이미지/OLE 참조)
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 /// BinData 개별 항목의 압축 해제 상한 (바이트).
 ///
 /// [#2550] 저장·클립보드·렌더 경로가 무제한 `load()` 로 deflate bomb 에 노출되어
@@ -105,6 +108,13 @@ pub struct BinDataContent {
 pub trait BinDataResolver:
     std::fmt::Debug + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe
 {
+    /// 같은 키에 불변 바이트를 제공하고 매 호출마다 별도 승인이 필요 없는 원본만
+    /// 문서 캐시에 참여한다. 외부 리졸버의 기존 조회 동작은 그대로 유지한다.
+    #[doc(hidden)]
+    fn allows_document_cache(&self) -> bool {
+        false
+    }
+
     /// Allocation-free upper bound for one bounded materialization. Implementers
     /// returning Some must enforce it in `resolve_limited`; opaque resolvers may
     /// retain None and let the host reserve the full requested limit first.
@@ -167,6 +177,90 @@ pub trait BinDataResolver:
     }
 }
 
+/// 원본 컨테이너마다 별도로 유지하는 제한 읽기 결과. 스트림 키가 같아도
+/// OLE 접두사를 떼기 전의 읽기 상한이 다르면 원본에서 다시 확인한다.
+#[derive(Default)]
+pub(crate) struct BinDataReadCache {
+    entries: Mutex<VecDeque<DecodedBinData>>,
+}
+
+struct DecodedBinData {
+    key: Box<str>,
+    limit: usize,
+    bytes: Arc<[u8]>,
+}
+
+impl BinDataReadCache {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    // 최근 항목을 뒤에 둔다. 최대 16건이므로 별도 색인 없이 뒤부터 찾는다.
+    fn lookup(&self, key: &str, limit: usize, insert: Option<DecodedBinData>) -> Option<Arc<[u8]>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = if let Some(index) = entries
+            .iter()
+            .rposition(|item| item.limit == limit && item.key.as_ref() == key)
+        {
+            // 잠금 밖에서 읽는 사이 다른 스레드가 등록했다면 먼저 등록한 할당을 쓴다.
+            entries.remove(index)?
+        } else {
+            let item = insert?;
+            let mut used: usize = entries.iter().map(|entry| entry.bytes.len()).sum();
+            while entries.len() >= Self::MAX_ENTRIES || used + item.bytes.len() > Self::MAX_BYTES {
+                used -= entries.pop_front()?.bytes.len();
+            }
+            item
+        };
+        let bytes = Arc::clone(&entry.bytes);
+        entries.push_back(entry);
+        Some(bytes)
+    }
+
+    fn remember(&self, key: &str, limit: usize, bytes: &[u8]) -> Option<Arc<[u8]>> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_BYTES {
+            return None;
+        }
+        // 바이트와 경로 복사는 캐시 잠금을 얻기 전에 마친다.
+        let entry = DecodedBinData {
+            key: key.into(),
+            limit,
+            bytes: bytes.into(),
+        };
+        self.lookup(key, limit, Some(entry))
+    }
+
+    pub(crate) fn load_limited(
+        &self,
+        key: &str,
+        limit: usize,
+        read: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        if let Some(hit) = self.lookup(key, limit, None) {
+            return Some(hit.to_vec());
+        }
+        let bytes = read().filter(|bytes| bytes.len() <= limit)?;
+        let _ = self.remember(key, limit, &bytes);
+        // 특히 캐시 상한을 넘는 항목은 Vec → Arc → Vec 복사 없이 그대로 넘긴다.
+        Some(bytes)
+    }
+
+    pub(crate) fn load_limited_shared(
+        &self,
+        key: &str,
+        limit: usize,
+        read: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Arc<[u8]>> {
+        if let Some(hit) = self.lookup(key, limit, None) {
+            return Some(hit);
+        }
+        let bytes = read().filter(|bytes| bytes.len() <= limit)?;
+        Some(
+            self.remember(key, limit, &bytes)
+                .unwrap_or_else(|| bytes.into()),
+        )
+    }
+}
+
 /// 원본 ZIP 의 deflate 엔트리 — 압축 바이트와 그 해제 내용의 CRC-32·크기.
 #[derive(Debug, Clone)]
 pub struct DeflatedZipEntry {
@@ -193,6 +287,10 @@ impl std::fmt::Debug for InMemorySharedBinDataResolver {
 }
 
 impl BinDataResolver for InMemorySharedBinDataResolver {
+    fn allows_document_cache(&self) -> bool {
+        true
+    }
+
     fn stable_size_bound(&self, _key: &str) -> Option<usize> {
         Some(self.bytes.len())
     }
@@ -355,13 +453,13 @@ impl From<Vec<u8>> for BinDataBytes {
     }
 }
 
-/// HWP5 연결(Link) 레코드 자리를 지키는 빈 항목.
+/// 연결(Link) 레코드 자리를 지키는 빈 항목(HWP5·HWP3 파서 공통).
 ///
 /// 그림의 `bin_data_id` 는 BIN_DATA 레코드 순번이고 `content_index` 는 그 순번을
 /// 배열 위치로 쓴다. 연결 레코드는 저장 스트림이 없어 건너뛰면 뒤 항목이 한 칸씩
 /// 앞당겨져 뒤 그림이 다른 그림을 가리킨다. 저장 id 0 은 BIN0000 스트림이 될 수
 /// 없는 값이라 실제 항목과 겹치지 않는다.
-pub(crate) fn hwp5_link_slot() -> BinDataContent {
+pub(crate) fn link_slot() -> BinDataContent {
     BinDataContent {
         id: 0,
         data: BinDataBytes::Loaded(Vec::new()),
@@ -369,15 +467,19 @@ pub(crate) fn hwp5_link_slot() -> BinDataContent {
     }
 }
 
-/// `record`(같은 위치의 BIN_DATA 레코드) 자리를 지키는 `hwp5_link_slot` 인가.
+/// `record`(같은 위치의 BIN_DATA 레코드)가 연결 레코드이고 `content` 가 그 자리를 지키는
+/// `link_slot` 인가. 연결 레코드는 저장 스트림(HWP)·ZIP 항목(HWPX)이 없으므로 저장할 때 건너뛴다.
 ///
-/// HWP5 연결 레코드는 저장 id 가 없어 0 이다(HWP3·HWPX 연결 레코드는 0 이 아니다).
-/// 외부 그림이 채워져 id 가 바뀐 항목은 해당하지 않는다.
-pub(crate) fn is_hwp5_link_slot(content: &BinDataContent, record: Option<&BinData>) -> bool {
+/// 자리 항목의 모양은 원본 형식과 무관하다 — HWP5 연결 레코드는 저장 id 가 없어 0 이고, HWP3
+/// 연결 레코드는 그림 번호를 저장 id 로 갖지만(파서가 id 순으로 정렬해 자리와 맞춘다) 두 경우
+/// 모두 자리 항목은 id 0 의 빈 항목이다. 그래서 레코드의 저장 id 는 보지 않는다(종전에는 0 만
+/// 보아 HWP3 문서를 HWP5 로 저장하면 빈 `BinData/BIN0000.` 스트림이 생겼다). 외부 그림이 채워져
+/// id 가 바뀐 항목은 해당하지 않는다.
+pub(crate) fn is_link_slot(content: &BinDataContent, record: Option<&BinData>) -> bool {
     content.id == 0
         && content.extension.is_empty()
         && matches!(&content.data, BinDataBytes::Loaded(v) if v.is_empty())
-        && record.is_some_and(|bd| bd.data_type == BinDataType::Link && bd.storage_id == 0)
+        && record.is_some_and(|bd| bd.data_type == BinDataType::Link)
 }
 
 /// Resolve the document-record index first, with sparse storage IDs only as a fallback.
@@ -556,5 +658,48 @@ mod tests {
 
         assert!(bytes.load_limited(16).is_none());
         assert_eq!(resolver.requested_limit.load(Ordering::SeqCst), 16);
+        assert!(!resolver.allows_document_cache());
+
+        // 접두사를 제거한 OLE 본문은 8바이트여도, 12바이트를 허용한 조회의 결과로
+        // 더 작은 상한의 원본 읽기를 생략할 수 없다.
+        let cache = BinDataReadCache::default();
+        let read = |key: &str| cache.load_limited_shared(key, 12, || None);
+        assert_eq!(
+            cache.load_limited("OLE", 12, || Some(vec![7; 8])),
+            Some(vec![7; 8])
+        );
+        assert!(cache.load_limited_shared("OLE", 8, || None).is_none());
+        let first = read("OLE").unwrap();
+        assert!(cache
+            .load_limited("failed", 12, || Some(vec![0; 13]))
+            .is_none());
+        assert_eq!(
+            cache.load_limited("failed", 12, || Some(Vec::new())),
+            Some(Vec::new())
+        );
+        assert!(read("failed").is_none());
+
+        // 항목 수가 차면 최근에 읽은 OLE를 남기고 가장 오래된 항목을 내보낸다.
+        for i in 1..BinDataReadCache::MAX_ENTRIES {
+            cache
+                .load_limited(&i.to_string(), 12, || Some(vec![1]))
+                .unwrap();
+        }
+        assert!(Arc::ptr_eq(&first, &read("OLE").unwrap()));
+        cache.load_limited("new", 12, || Some(vec![1])).unwrap();
+        assert!(read("1").is_none());
+        assert!(Arc::ptr_eq(&first, &read("OLE").unwrap()));
+
+        // 용량을 넘는 Vec는 그대로 반환하고, 딱 맞는 항목은 이전 항목을 모두 밀어낸다.
+        let limit = BinDataReadCache::MAX_BYTES + 1;
+        let large = vec![0; limit];
+        let allocation = large.as_ptr();
+        let mut large = cache.load_limited("large", limit, || Some(large)).unwrap();
+        assert_eq!(large.as_ptr(), allocation);
+        assert!(cache.load_limited("large", limit, || None).is_none());
+        large.truncate(BinDataReadCache::MAX_BYTES);
+        cache.load_limited("full", limit, || Some(large)).unwrap();
+        assert!(read("OLE").is_none());
+        assert!(cache.load_limited_shared("full", limit, || None).is_some());
     }
 }

@@ -110,7 +110,18 @@ pub fn serialize_control(
                 &serialize_char_overlap(co),
             ));
         }
-        Control::Equation(eq) => serialize_equation_control(eq, level, records),
+        Control::Equation(eq) => {
+            match serialize_equation_control(
+                eq,
+                level,
+                ctrl_data_record,
+                records,
+                &crate::storage::Unbounded,
+            ) {
+                Ok(()) => return,
+                Err(never) => match never {},
+            }
+        }
         Control::Field(f) => {
             // 필드 컨트롤 직렬화 (표 154)
             // ctrl_id(4) + 속성(4) + 기타속성(1) + command_len(2) + command(가변) + id(4)
@@ -275,6 +286,9 @@ pub(crate) fn try_serialize_control<S: crate::storage::Storage>(
 ) -> Result<(), S::Error> {
     let insert_pos = records.len();
     match ctrl {
+        Control::Equation(eq) => {
+            return serialize_equation_control(eq, level, ctrl_data_record, records, storage);
+        }
         Control::Table(table) => try_serialize_table(table, level, records, storage)?,
         Control::Picture(picture) => {
             return try_serialize_picture_control(
@@ -864,7 +878,7 @@ fn write_column_def<W: std::io::Write>(
     w.write_u16(attr)?;
 
     // hwplib 기준: same_width 여부에 따라 바이트 순서가 다름
-    if !same_width {
+    if !same_width && count > 0 {
         // same_width=false: [attr2(2)] [col0_width(2) col0_gap(2)] ...
         w.write_u16(0)?; // attr2
         for i in 0..count {
@@ -873,7 +887,7 @@ fn write_column_def<W: std::io::Write>(
             w.write_i16(gap)?;
         }
     } else {
-        // same_width=true: [gap(2)] [attr2(2)]
+        // 너비 동일 또는 기본 단 정의(0단): [gap(2)] [attr2(2)]
         w.write_i16(cd.spacing)?;
         w.write_u16(0)?; // attr2
     }
@@ -2056,9 +2070,24 @@ fn try_serialize_shape_control<S: crate::storage::Storage>(
         ctrl_data_record,
         drop_cap.as_ref().map(|p| p.as_slice()),
     );
+    let logical_margin = common.margin;
+    let physical_margin = crate::model::shape::shadow::hwp_margin(shape);
+    let shadowed;
+    let common = if physical_margin != common.margin {
+        shadowed = crate::model::shape::CommonObjAttr {
+            margin: physical_margin,
+            ..common.clone()
+        };
+        &shadowed
+    } else {
+        common
+    };
     let mut header = storage.binary(&ControlPayload::Common(common))?;
     set_caption_attr_bit(&mut header, caption.is_some());
     let record = try_make_ctrl_record(tags::CTRL_GEN_SHAPE, level, &header, storage)?;
+    if physical_margin != logical_margin {
+        super::shadow_margin_metadata::record(&record, logical_margin, storage)?;
+    }
     storage.push(records, record)?;
     try_ctrl_data_record(header_data, level + 1, records, storage)?;
     if let Some(caption) = caption {
@@ -2539,14 +2568,23 @@ fn serialize_ole_data(ole: &OleShape) -> Vec<u8> {
         return ole.raw_tag_data.clone();
     }
 
+    // [#9893] 파서(`parse_ole_shape`)가 읽는 26바이트 배치로 쓴다: 속성, extent,
+    // BinData ID(UINT16), 테두리 색·두께·속성. 종전엔 BinData ID 를 UINT32 로 써
+    // 테두리 자리가 0 이 됐다. 속성 값은 읽은 레코드의 것을 이어 쓴다.
+    let property = ole
+        .raw_tag_data
+        .first_chunk::<4>()
+        .map_or(1, |bytes| u32::from_le_bytes(*bytes));
+    let border = &ole.drawing.border_line;
     let mut w = ByteWriter::new();
-    w.write_u32(1).unwrap(); // property/type
+    w.write_u32(property).unwrap();
     w.write_i32(ole.extent_x).unwrap();
     w.write_i32(ole.extent_y).unwrap();
-    w.write_u32(ole.bin_data_id).unwrap();
-    w.write_u32(0).unwrap();
-    w.write_u32(0).unwrap();
-    w.write_u16(0).unwrap();
+    // HWP BinData ID 는 UINT16 이다(DocInfo BinData 목록 번호).
+    w.write_u16(ole.bin_data_id as u16).unwrap();
+    w.write_u32(border.color).unwrap();
+    w.write_i32(border.width).unwrap();
+    w.write_u32(border.attr).unwrap();
     w.into_bytes()
 }
 
@@ -3339,19 +3377,34 @@ fn write_header_footer_list_header<W: std::io::Write>(
 /// 수식 컨트롤 직렬화
 ///
 /// raw_ctrl_data를 보존하여 라운드트립 무손실 직렬화.
-fn serialize_equation_control(eq: &Equation, level: u16, records: &mut Vec<Record>) {
+fn serialize_equation_control<S: crate::storage::Storage>(
+    eq: &Equation,
+    level: u16,
+    ctrl_data_record: Option<&[u8]>,
+    records: &mut Vec<Record>,
+    storage: &S,
+) -> Result<(), S::Error> {
     // CTRL_HEADER with CommonObjAttr (또는 원본 ctrl_data)
     // [#4495] 표 CTRL_HEADER 와 동일한 봉인 검증 — `common` 직접 변경 시 raw 대신
     // IR 합성으로 쓴다.
     let raw_permitted = eq
         .raw_ctrl_seal
         .is_none_or(|sealed| sealed == crate::model::raw_provenance::record_digest(&eq.common));
-    let ctrl_data = if eq.raw_ctrl_data.is_empty() || !raw_permitted {
-        serialize_common_obj_attr(&eq.common)
+    let mut ctrl_data = if eq.raw_ctrl_data.len() < 4 || !raw_permitted {
+        storage.binary(&ControlPayload::Common(&eq.common))?
     } else {
-        eq.raw_ctrl_data.clone()
+        storage.copy_slice(&eq.raw_ctrl_data)?
     };
-    records.push(make_ctrl_record(tags::CTRL_EQUATION, level, &ctrl_data));
+    set_caption_attr_bit(&mut ctrl_data, eq.caption.is_some());
+    storage.push(
+        records,
+        try_make_ctrl_record(tags::CTRL_EQUATION, level, &ctrl_data, storage)?,
+    )?;
+    if let Some(caption) = &eq.caption {
+        try_serialize_caption(caption, level + 1, records, storage)?;
+    }
+
+    try_ctrl_data_record(ctrl_data_record, level + 1, records, storage)?;
 
     // HWPTAG_EQEDIT 자식 레코드
     let mut w = ByteWriter::new();
@@ -3375,12 +3428,15 @@ fn serialize_equation_control(eq: &Equation, level: u16, records: &mut Vec<Recor
         w.write_hwp_string(&eq.font_name).unwrap();
     }
 
-    records.push(Record {
-        tag_id: tags::HWPTAG_EQEDIT,
-        level: level + 1,
-        size: 0,
-        data: w.into_bytes(),
-    });
+    storage.push(
+        records,
+        Record {
+            tag_id: tags::HWPTAG_EQEDIT,
+            level: level + 1,
+            size: 0,
+            data: w.into_bytes(),
+        },
+    )
 }
 
 // ============================================================

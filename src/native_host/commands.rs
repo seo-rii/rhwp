@@ -50,6 +50,7 @@ pub use body_paragraph_writing::NativeBodyParagraphPlacement;
 
 #[path = "cell_appearance.rs"]
 pub(super) mod cell_appearance;
+pub(super) use cell_appearance::with_batch;
 #[path = "text_shape.rs"]
 pub(crate) mod text_shape;
 pub use cell_appearance::{NativeCellBorderScope, NativeTableCellAppearance};

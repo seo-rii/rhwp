@@ -17,6 +17,19 @@ const MAX_COLLECTION_FACES: u32 = 64;
 
 include!("font_data.inc.rs");
 
+fn copy_font_source(bytes: &[u8]) -> Data {
+    crate::diagnostics::perf_counters::record_skia_font_source_copy();
+    Data::new_copy(bytes)
+}
+
+pub(super) fn typeface_from_data(
+    font_mgr: &FontMgr,
+    bytes: &[u8],
+    face_index: u32,
+) -> Option<Typeface> {
+    typeface_from_snapshot(font_mgr, &copy_font_source(bytes), face_index)
+}
+
 #[derive(Clone, Default)]
 pub(super) struct TypefaceCatalog {
     families: HashMap<String, Vec<Typeface>>,
@@ -63,6 +76,8 @@ impl TypefaceCatalog {
                     "native font collection face count must be in 1..=64",
                 ));
             }
+            // Keep the existing per-face limit. A host may still require each
+            // face to be repacked, even when the source Data is shared.
             let retained = length
                 .checked_mul(u64::from(faces))
                 .and_then(|bytes| retained_bytes.checked_add(bytes))
@@ -71,10 +86,12 @@ impl TypefaceCatalog {
                 return Err(invalid("native font retained copies exceed 64 MiB"));
             }
             retained_bytes = retained;
+            let mut snapshot = None;
             for face_index in 0..faces {
                 ttf_parser::Face::parse(bytes, face_index)
                     .map_err(|_| invalid("native font face could not be parsed"))?;
-                let face = typeface_from_data(font_mgr, bytes, face_index)
+                let source = snapshot.get_or_insert_with(|| copy_font_source(bytes));
+                let face = typeface_from_snapshot(font_mgr, source, face_index)
                     .ok_or_else(|| invalid("native font face could not be constructed by Skia"))?;
                 let family = face.family_name().trim().to_lowercase();
                 if family.is_empty() {

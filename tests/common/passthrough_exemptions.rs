@@ -5,6 +5,48 @@
 /// 파일 경로는 [`SCAN_ROOT`] 기준 상대 경로다. 병합 `devel` 기준 46건(2026-08-30 동결).
 const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
     (
+        "commands/object_ops/shape.rs",
+        "apply_shape_z_order_pairs_native",
+        Exempt::DelegatesTo("write_shape_z_order_pairs"),
+        "순위 대입을 위임한다. 대상 검증이 끝난 뒤 대입과 구역 raw_stream 무효화를 함께 수행한다.",
+    ),
+    (
+        "commands/object_ops/table.rs",
+        "create_table_with_options_native",
+        Exempt::DelegatesTo("create_block_table"),
+        "행 높이 없이 부르는 래퍼. 행 높이까지 받는 공통 생성 함수가 구역 raw_stream을 무효화한다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "swap_table_transpose_clipboard_native",
+        Exempt::SessionState,
+        "행/열 바꿈 버퍼 두 자리를 맞바꿀 뿐 문서 IR·저장 raw stream을 바꾸지 않는다.",
+    ),
+    (
+        "commands/table_ops.rs",
+        "set_cell_zone_properties_native",
+        Exempt::DelegatesTo("set_cell_zone_properties_at_path_native"),
+        "최상위 표의 셀 영역 편집을 Native 경로 함수에 위임한다. 위임 함수가 구역 원본 스트림을 무효화한다.",
+    ),
+    (
+        "viewport_layout.rs",
+        "set_viewport_editing_page",
+        Exempt::SessionState,
+        "편집 시 우선 계산할 쪽 수를 ViewportLayout.demand에 기록한다.",
+    ),
+    (
+        "viewport_layout.rs",
+        "finish_viewport_layout",
+        Exempt::SessionState,
+        "남은 조판을 advance_viewport_layout으로 완료한다. 저장할 문단·컨트롤과 DocInfo를 보존한다.",
+    ),
+    (
+        "viewport_layout.rs",
+        "advance_viewport_layout",
+        Exempt::SessionState,
+        "저장된 문단·필드를 읽어 조판 커서와 공개 쪽을 갱신한다. 번호 마커와 현재·전체 쪽 표시값은 조판 파생값이며 원본 필드·구역 스트림을 보존한다.",
+    ),
+    (
         "commands/table_ops.rs",
         "set_cell_properties_native",
         Exempt::DelegatesTo("set_cell_properties_by_path_native"),
@@ -798,54 +840,6 @@ const EXEMPT: &[(&str, &str, Exempt, &str)] = &[
         "replace_body_text_local_native",
         Exempt::DelegatesTo("replace_body_text_local"),
         "같은 본문 바꾸기에서 구역 원본을 무효화하고 호출자에 맞게 조판 시점만 정한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "insert_table_row_native",
-        Exempt::DelegatesTo("edit_table_structure_at"),
-        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "insert_table_column_native",
-        Exempt::DelegatesTo("edit_table_structure_at"),
-        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "delete_table_row_native",
-        Exempt::DelegatesTo("edit_table_structure_at"),
-        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "delete_table_column_native",
-        Exempt::DelegatesTo("edit_table_structure_at"),
-        "행·열을 편집한 뒤 소유 구역을 무효화하는 공통 표 구조 편집을 호출한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "merge_table_cells_native",
-        Exempt::DelegatesTo("merge_table_cells_at"),
-        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "split_table_cell_native",
-        Exempt::DelegatesTo("split_table_cell_at"),
-        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "split_table_cell_into_native",
-        Exempt::DelegatesTo("split_table_cell_into_at"),
-        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
-    ),
-    (
-        "commands/table_ops.rs",
-        "split_table_cells_in_range_native",
-        Exempt::DelegatesTo("split_table_cells_in_range_at"),
-        "셀 경로 편집이 성공하면 finish_grid_edit에서 소유 구역 원본을 무효화한다.",
     ),
     (
         "commands/object_ops/table.rs",

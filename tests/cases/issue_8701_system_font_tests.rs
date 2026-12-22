@@ -62,7 +62,7 @@ mod font_data {
                 .table(ttf_parser::Tag(tag))
                 .unwrap()
                 .to_vec();
-            let independent = typeface_from_data(&mgr, &bytes, 0).unwrap();
+            let independent = typeface_from_snapshot(&mgr, &Data::new_copy(&bytes), 0).unwrap();
             assert_eq!(
                 independent.copy_table_data(tag).unwrap().as_bytes(),
                 expected

@@ -209,9 +209,13 @@ def edit_and_save_contract(host, handle, other):
 def run(host, expected_native_skia):
     caps = accepted(host.call("capabilities"))
     require(caps["abiVersion"] == 1, "expected native ABI v1")
+    require(caps["workerClearCaches"] is True, "worker cache release not advertised")
+    require(caps["pageSizes"] is True and caps["maxPageSizes"] == 256,
+            "missing bounded page geometry query")
     require(caps["nativeSkia"] is expected_native_skia,
             f"wrong build artifact: expected nativeSkia={expected_native_skia}, got {caps['nativeSkia']}")
     require(caps["renderTiledRegion"] is expected_native_skia, "tiled capability mismatch")
+    require(caps["renderPatch"] is expected_native_skia, "patch capability mismatch")
     require(caps["rasterCacheControls"] is expected_native_skia, "raster cache capability mismatch")
     require(caps["cooperativeTiledCancellation"] is expected_native_skia,
             "cooperative tiled cancellation capability mismatch")
@@ -226,10 +230,18 @@ def run(host, expected_native_skia):
     try:
         b = accepted(host.call("open", None, 0, None, 0))["handle"]
         require(a != b, "live sessions shared a handle")
-        require(accepted(host.request(a, op="info"))["pageCount"] >= 1, "blank page is missing")
-        require(accepted(host.request(a, op="pageSize", page=0))["size"]["width"] > 0,
-                "blank page has no width")
+        page_count = accepted(host.request(a, op="info"))["pageCount"]
+        require(page_count >= 1, "blank page is missing")
+        single = accepted(host.request(a, op="pageSize", page=0))
+        require(single["size"]["width"] > 0, "blank page has no width")
         rejected(host.request(a, op="pageSize", page=2**32 - 1), "invalidArgument")
+        sizes = accepted(host.request(a, op="pageSizes", firstPage=0, pageCount=1))
+        require(sizes["firstPage"] == 0 and sizes["sizes"] == [single["size"]],
+                "pageSizes and pageSize returned different geometry")
+        for first, count in ((0, 0), (0, caps["maxPageSizes"] + 1), (2**32 - 1, 1),
+                             (0, page_count + 1)):
+            rejected(host.request(a, op="pageSizes", firstPage=first, pageCount=count),
+                     "invalidArgument")
         for operation in ("info", "fontState", "clearCaches", "cacheStats"):
             rejected(host.request(a, op=operation, unexpected=True), "invalidArgument")
         rejected(host.request(a, op="render", page=0, scale=-1), "invalidArgument")
@@ -264,6 +276,15 @@ def run(host, expected_native_skia):
                          viewport["byteLength"]) == (10, 20, 40, 800), "tiled extent mismatch")
                 copy_buffer_contract(host, viewport)
                 release_buffer_contract(host, viewport)
+            patch_region = dict(tiled, op="renderPatch", scale=1.25)
+            patch = accepted(host.request(a, **patch_region))
+            reference = accepted(host.request(a, **dict(patch_region, op="renderRegion")))
+            for key in ("originX", "originY", "width", "height", "stride"):
+                require(patch[key] == reference[key], f"patch {key} mismatch")
+            require(copy_buffer_contract(host, patch) == copy_buffer_contract(host, reference),
+                    "blank patch pixels differ from page crop")
+            for owned in (patch, reference):
+                release_buffer_contract(host, owned)
             stats = accepted(host.request(a, op="rasterCacheStats"))["stats"]
             require(stats["tileHits"] > 0 and stats["tileEntries"] > 0, "tiles were not reused")
             require(stats["retainedBytes"] <= 8 * 1024 * 1024, "combined raster limit exceeded")
@@ -278,6 +299,7 @@ def run(host, expected_native_skia):
             rejected(frame, "featureDisabled")
             rejected(host.request(a, **region), "featureDisabled")
             rejected(host.request(a, **dict(region, op="renderTiledRegion")), "featureDisabled")
+            rejected(host.request(a, **dict(region, op="renderPatch")), "featureDisabled")
             rejected(host.request(a, op="rasterCacheStats"), "featureDisabled")
             rejected(host.request(a, op="setRasterCacheLimit", maxBytes=0), "featureDisabled")
             before = accepted(host.request(a, op="fontState"))

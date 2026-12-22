@@ -6,7 +6,7 @@ use crate::renderer::composer::{
     char_overlap_display_text, char_overlap_size_ratio, decode_pua_overlap_number,
     expand_pua_render_text_in_style, pua_overlap_number_border, CharOverlapInfo,
 };
-use crate::renderer::layout::split_into_clusters;
+use crate::renderer::layout::borrowed_clusters;
 use crate::renderer::render_tree::BoundingBox;
 use crate::renderer::{boxed_pua_char_overlap_semantics, clamp_tab_leader_end_x, TextStyle};
 
@@ -49,7 +49,7 @@ impl PdfWordCapture {
         }
         use skia_safe::pdf::node_id;
         // Alternate markers because a separating space may not draw anything.
-        let marker = if self.page.len() % 2 == 0 {
+        let marker = if self.page.len().is_multiple_of(2) {
             node_id::OTHER_ARTIFACT
         } else {
             node_id::LAYOUT_ARTIFACT
@@ -62,6 +62,7 @@ impl PdfWordCapture {
 }
 
 pub(super) struct SkiaTextReplay<'a> {
+    pub(super) candidate_cache: &'a super::font_lookup::TextCandidateCache,
     pub(super) pdf_fonts: Option<&'a super::pdf_fonts::PdfFontCache>,
     pub(super) pdf_words: Option<&'a std::cell::RefCell<PdfWordCapture>>,
     pub(super) canvas: &'a Canvas,
@@ -69,6 +70,7 @@ pub(super) struct SkiaTextReplay<'a> {
     pub(super) raster_target: bool,
     pub(super) geometric_text: bool,
     pub(super) hft_outline_enabled: bool,
+    pub(super) hft_outlines: &'a super::legacy_font_outline::HftPageOutlines,
     pub(super) font_mgr: &'a FontMgr,
     pub(super) text_shaper: &'a std::cell::OnceCell<Option<skia_safe::Shaper>>,
     pub(super) custom_typefaces: &'a TypefaceCatalog,
@@ -121,13 +123,16 @@ impl SkiaTextReplay<'_> {
                 //
                 // 모든 후보를 chain 으로 보존 — char 단위 fallback 에 사용.
                 // 후보와 glyph 선택은 opt-in font decision trace도 그대로 사용한다.
-                let (_, typeface_chain) = text_typeface_candidates_for_style(
-                    self.font_mgr,
-                    self.system_families,
-                    self.custom_typefaces,
-                    self.bundled_typefaces,
-                    style,
-                );
+                let typeface_chain = self.candidate_cache.for_style(style, font_style, || {
+                    text_typeface_candidates_for_style(
+                        self.font_mgr,
+                        self.system_families,
+                        self.custom_typefaces,
+                        self.bundled_typefaces,
+                        style,
+                    )
+                    .1
+                });
                 let hft_outline_family = (self.hft_outline_enabled
                     && crate::renderer::legacy_font_outline::supports_style(style))
                 .then(|| {
@@ -152,24 +157,33 @@ impl SkiaTextReplay<'_> {
                 // 실제 glyph를 그리는 face의 윤곽을 지연 준비하고 다른 family의
                 // fallback에는 원본 HFT 윤곽 규칙을 적용하지 않는다.
                 let hft_outlines = std::cell::RefCell::new(std::collections::HashMap::new());
-                let draw_hft_outline =
-                    |canvas: &Canvas, text: &str, font: &Font, origin, paint: &Paint| {
-                        let Some((requested_family, primary_family)) = hft_outline_family.as_ref()
-                        else {
-                            return false;
-                        };
-                        let face = font.typeface();
-                        let mut outlines = hft_outlines.borrow_mut();
-                        let outline = outlines.entry(face.unique_id()).or_insert_with(|| {
-                            (face.family_name().eq_ignore_ascii_case(primary_family)
-                                || typeface_declares_family(&face, requested_family))
-                            .then(|| super::legacy_font_outline::HftOutlineReplay::new(&face))
-                            .flatten()
-                        });
-                        outline
-                            .as_ref()
-                            .is_some_and(|outline| outline.draw(canvas, text, font, origin, paint))
+                let draw_hft_outline = |canvas: &Canvas,
+                                        text: &str,
+                                        source: &str,
+                                        font: &Font,
+                                        origin,
+                                        paint: &Paint| {
+                    let Some((requested_family, primary_family)) = hft_outline_family.as_ref()
+                    else {
+                        return false;
                     };
+                    let face = font.typeface();
+                    let mut outlines = hft_outlines.borrow_mut();
+                    let outline = outlines.entry(face.unique_id()).or_insert_with(|| {
+                        (face.family_name().eq_ignore_ascii_case(primary_family)
+                            || typeface_declares_family(&face, requested_family))
+                        .then(|| self.hft_outlines.for_face(&face))
+                        .flatten()
+                    });
+                    // Explicit fill and stroke may draw the same cluster twice.
+                    let primary_pass = style.text_paint.is_none_or(|explicit| {
+                        explicit.paint.fill == (paint.style() == paint::Style::Fill)
+                    });
+                    let pdf_source = (self.pdf_fonts.is_some() && primary_pass).then_some(source);
+                    outline.as_ref().is_some_and(|outline| {
+                        outline.draw(canvas, text, font, origin, paint, pdf_source)
+                    })
+                };
                 let font_for_text = |sample: &str, size: f32| {
                     if let Some(family) =
                         crate::renderer::measured_glyph_supplier::family(style, sample)
@@ -408,7 +422,7 @@ impl SkiaTextReplay<'_> {
                         .and_then(|positions| positions.span_origin(start, end))
                         .unwrap_or_else(|| char_positions.get(start).copied().unwrap_or(0.0))
                 };
-                let clusters = split_into_clusters(text);
+                let clusters: Vec<_> = borrowed_clusters(text).collect();
                 let trailing = text.chars().rev().take_while(|ch| *ch == ' ').count();
                 let trim = trim_trailing_spaces.min(trailing);
                 let text_width = char_positions
@@ -421,11 +435,13 @@ impl SkiaTextReplay<'_> {
                     let (fs, r) = style.ratio_draw_params(font_size as f64);
                     (fs as f32, r as f32)
                 };
+                let pdf_bullet_font = std::cell::OnceCell::new();
                 let has_ratio = style.has_horizontal_ratio();
                 let shaped_spans = if suppress_glyphs {
                     Vec::new()
                 } else {
                     super::text_shaping::prepare_shaped_spans(
+                        text,
                         &clusters,
                         visual_positions.as_ref(),
                         self.text_shaper,
@@ -495,9 +511,12 @@ impl SkiaTextReplay<'_> {
                 });
                 let draw_text_pass = |color: Color,
                                       stroke_width: Option<f32>,
-                                      dx: f32,
-                                      dy: f32,
-                                      record_words: bool| {
+                                      effect: Option<_>| {
+                    let [dx, dy]: [f32; 2] = effect.unwrap_or_default();
+                    // Even a zero-offset shadow is a separate decorative pass.
+                    // Explicit stroke already draws the glyph as text in PDF.
+                    let semantic_fill =
+                        self.pdf_fonts.is_some() && effect.is_none() && style.text_paint.is_none();
                     let mut text_paint = Paint::default();
                     text_paint.set_anti_alias(true);
                     text_paint.set_color(color);
@@ -535,7 +554,9 @@ impl SkiaTextReplay<'_> {
                     let mut spans = shaped_spans.iter().peekable();
                     let mut marked_word = false;
                     for (cluster_index, (char_idx, cluster)) in clusters.iter().enumerate() {
-                        if let Some(words) = pdf_words.filter(|_| record_words) {
+                        if let Some(words) =
+                            pdf_words.filter(|_| semantic_fill && stroke_width.is_none())
+                        {
                             let bytes = text.as_bytes();
                             if bytes[*char_idx] == b' ' {
                                 if marked_word {
@@ -568,10 +589,11 @@ impl SkiaTextReplay<'_> {
                             }
                             continue;
                         }
+                        let pdf_source = semantic_fill.then_some(*cluster);
                         let painted = visual_positions
                             .as_ref()
                             .map(|p| p.mirrored(cluster, *char_idx))
-                            .unwrap_or(std::borrow::Cow::Borrowed(cluster.as_str()));
+                            .unwrap_or(std::borrow::Cow::Borrowed(*cluster));
                         let cluster = painted.as_ref();
                         // 공백·개체 마커는 원문 위치와 장식을 보존하되 글리프를 그리지 않는다.
                         // U+FFFC의 실제 개체는 별도 paint op가 소유한다. 문자 인덱스를
@@ -645,7 +667,9 @@ impl SkiaTextReplay<'_> {
                                     canvas.draw_path(&outline.detach(), &text_paint);
                                 }
                                 crate::renderer::implicit_symbol::InkShape::Ring { inner }
-                                | crate::renderer::implicit_symbol::InkShape::Frame { inner } => {
+                                | crate::renderer::implicit_symbol::InkShape::Frame {
+                                    inner, ..
+                                } => {
                                     let (irx, iry) = (rx * inner, ry * inner);
                                     let hole = skia_safe::Rect::from_xywh(
                                         (cx - irx) as f32,
@@ -666,6 +690,35 @@ impl SkiaTextReplay<'_> {
                                     }
                                     outline.set_fill_type(skia_safe::PathFillType::EvenOdd);
                                     canvas.draw_path(&outline.detach(), &text_paint);
+                                }
+                            }
+                            if self.pdf_fonts.is_some()
+                                && symbol_sources
+                                    .as_deref()
+                                    .and_then(|source| source.get(*char_idx))
+                                    == Some(&'\u{f09f}')
+                            {
+                                if let Some(font) = pdf_bullet_font.get_or_init(|| {
+                                    super::pdf_fonts::semantic_bullet_font(
+                                        self.font_mgr,
+                                        self.bundled_typefaces,
+                                        font_size,
+                                    )
+                                }) {
+                                    let mut semantic_paint = Paint::default();
+                                    semantic_paint.set_alpha(0);
+                                    let mut font = font.clone();
+                                    let width = font.measure_str("•", None).0;
+                                    let advance = cluster_advance(*char_idx, cluster);
+                                    if width > 0.0 && advance > 0.0 {
+                                        font.set_scale_x(advance / width);
+                                    }
+                                    canvas.draw_str(
+                                        "•",
+                                        (char_x, y as f32 + dy),
+                                        &font,
+                                        &semantic_paint,
+                                    );
                                 }
                             }
                             continue;
@@ -902,6 +955,7 @@ impl SkiaTextReplay<'_> {
                                         (char_x, char_y),
                                         glyph_paint,
                                         self.raster_target,
+                                        pdf_source,
                                     ) {
                                         canvas.draw_str(
                                             glyph_text,
@@ -940,9 +994,14 @@ impl SkiaTextReplay<'_> {
                                     font.unichar_to_glyph(ch as i32) == 0
                                 && crate::renderer::text_glyph_visibility::visible_missing_sign(ch)
                                 });
+                            let retain_print_outline = self.geometric_text
+                                && !style.fixed_glyph_advances
+                                && crate::renderer::contextual_text::is_single_stacked_script_base(
+                                    cluster,
+                                );
                             let (fit_scale, fit_dx) = fit_positions
                                 .get(*char_idx)
-                                .filter(|_| !missing_glyph)
+                                .filter(|_| !missing_glyph && !retain_print_outline)
                                 .and_then(|start| {
                                     let end = *char_idx + cluster.chars().count();
                                     let advance = fit_positions.get(end)? - start;
@@ -970,6 +1029,7 @@ impl SkiaTextReplay<'_> {
                                     (char_x + fit_dx, char_y),
                                     glyph_paint,
                                     self.raster_target,
+                                    pdf_source,
                                 ) {
                                     fonts::draw_positioned_cluster(
                                         canvas,
@@ -1004,6 +1064,7 @@ impl SkiaTextReplay<'_> {
                                 if !draw_hft_outline(
                                     canvas,
                                     glyph_text,
+                                    cluster,
                                     &font,
                                     (0.0, 0.0),
                                     glyph_paint,
@@ -1021,6 +1082,7 @@ impl SkiaTextReplay<'_> {
                             } else if !draw_hft_outline(
                                 canvas,
                                 glyph_text,
+                                cluster,
                                 &font,
                                 (char_x, char_y),
                                 glyph_paint,
@@ -1046,26 +1108,22 @@ impl SkiaTextReplay<'_> {
                         draw_text_pass(
                             colorref_to_skia(style.shadow_color, 1.0),
                             None,
-                            shadow_x as f32,
-                            shadow_y as f32,
-                            false,
+                            Some([shadow_x as f32, shadow_y as f32]),
                         );
                     }
                     if let Some((width, _)) = &outline {
                         draw_text_pass(
                             colorref_to_skia(style.color, 1.0),
                             Some(*width as f32),
-                            0.0,
-                            0.0,
-                            false,
+                            None,
                         );
                     }
                     if style.emboss {
-                        draw_text_pass(Color::WHITE, None, -1.0, -1.0, false);
-                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, 1.0, 1.0, false);
+                        draw_text_pass(Color::WHITE, None, Some([-1.0, -1.0]));
+                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, Some([1.0, 1.0]));
                     } else if style.engrave {
-                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, -1.0, -1.0, false);
-                        draw_text_pass(Color::WHITE, None, 1.0, 1.0, false);
+                        draw_text_pass(Color::from_argb(255, 96, 96, 96), None, Some([-1.0, -1.0]));
+                        draw_text_pass(Color::WHITE, None, Some([1.0, 1.0]));
                     }
                     if let Some(explicit) = style.text_paint {
                         let p = explicit.paint;
@@ -1073,20 +1131,16 @@ impl SkiaTextReplay<'_> {
                             draw_text_pass(
                                 colorref_to_skia(style.color, f32::from(p.fill_alpha) / 255.0),
                                 None,
-                                0.0,
-                                0.0,
-                                false,
+                                None,
                             );
                         }
                         draw_text_pass(
                             colorref_to_skia(p.stroke_color, f32::from(p.stroke_alpha) / 255.0),
                             Some(explicit.width as f32),
-                            0.0,
-                            0.0,
-                            false,
+                            None,
                         );
                     } else if outline.is_none() {
-                        draw_text_pass(colorref_to_skia(style.color, 1.0), None, 0.0, 0.0, true);
+                        draw_text_pass(colorref_to_skia(style.color, 1.0), None, None);
                     }
                 }
 
@@ -1113,7 +1167,12 @@ impl SkiaTextReplay<'_> {
                             for (dy_em, width_em) in multi_lines {
                                 lines.styled(
                                     start_x,
-                                    y as f32 + font_size * *dy_em as f32,
+                                    y as f32
+                                        + font_size * *dy_em as f32
+                                        + crate::renderer::text_decoration::bottom_underline_shift(
+                                            style,
+                                            font_size as f64,
+                                        ) as f32,
                                     end_x,
                                     color,
                                     (font_size * *width_em as f32).max(0.3),
@@ -1122,13 +1181,15 @@ impl SkiaTextReplay<'_> {
                                 );
                             }
                         } else {
-                            let line_y = match style.underline {
-                                UnderlineType::Top => y as f32 - font_size + 1.0,
-                                _ => y as f32
-                                    + font_size
-                                        * crate::renderer::text_decoration::UNDERLINE_BASELINE_RATIO
-                                            as f32,
-                            };
+                            let line_y =
+                                match style.underline {
+                                    UnderlineType::Top => y as f32 - font_size + 1.0,
+                                    _ => y as f32
+                                        + crate::renderer::text_decoration::bottom_underline_offset(
+                                            style,
+                                            font_size as f64,
+                                        ) as f32,
+                                };
                             lines.shape(start_x, line_y, end_x, color, style.underline_shape);
                         }
                     }

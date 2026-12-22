@@ -298,6 +298,7 @@ impl Words for PageItem {
                 is_block_split,
                 start_cut_is_block,
                 row_cursor_is_nested,
+                nested_row_trims,
                 end_row_height_override,
                 start_row_height_override,
                 remaining_child_row,
@@ -318,6 +319,14 @@ impl Words for PageItem {
                 is_block_split.append(into, storage)?;
                 start_cut_is_block.append(into, storage)?;
                 row_cursor_is_nested.append(into, storage)?;
+                let trims = crate::renderer::pagination::NestedRowTrims::slice(nested_row_trims);
+                trims.len().append(into, storage)?;
+                for trim in trims {
+                    trim.cell_index.append(into, storage)?;
+                    trim.para_index.append(into, storage)?;
+                    trim.child_row.append(into, storage)?;
+                    trim.trim.append(into, storage)?;
+                }
                 end_row_height_override.append(into, storage)?;
                 start_row_height_override.append(into, storage)?;
                 remaining_child_row.append(into, storage)?;
@@ -512,12 +521,14 @@ impl Words for FootnoteSource {
             Self::ShapeTextBox {
                 para_index,
                 shape_control_index,
+                textbox_index,
                 tb_para_index,
                 tb_control_index,
             } => {
                 storage.push(into, 3)?;
                 para_index.append(into, storage)?;
                 shape_control_index.append(into, storage)?;
+                textbox_index.append(into, storage)?;
                 tb_para_index.append(into, storage)?;
                 tb_control_index.append(into, storage)?;
             }

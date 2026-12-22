@@ -1,5 +1,5 @@
 {
-  "scope": "Canonical 37-font inventory. Each package ships its approved subset together with these notices; actual shipped bytes are checked against this list.",
+  "scope": "Canonical and repository-only font inventory. Each package ships its approved subset together with these notices. Actual shipped bytes are checked against this list.",
   "fonts": [
     {
       "file": "Cafe24Ssurround-v2.0.woff2",
@@ -832,6 +832,17 @@
       ]
     },
     {
+      "repositoryPath": "tests/fixtures/fonts/RHWPHftOutlineAscii.otf",
+      "sha256": "d740099bad1f7067db702d14c328c181db45b76c70d7df193ec468f61130c004",
+      "license": "MIT",
+      "licenseFiles": [
+        "LICENSE"
+      ],
+      "copyrightNotices": [
+        "Copyright (c) 2025-2026 Edward Kim"
+      ]
+    },
+    {
       "repositoryPath": "tests/fixtures/fonts/RHWPHftOutlineJamo.otf",
       "sha256": "4b83808ea8cfc6f20c2c03b7259155e1aa205f4f24f5b54ce0e6137ca431c588",
       "license": "MIT",
@@ -1118,6 +1129,18 @@
       "provenance": "tests/fixtures/issue8533/README.md"
     },
     {
+      "repositoryPath": "tests/fixtures/fonts/last-resort/LastResort-Regular.ttf",
+      "sha256": "ca7df8948cec84240f19508a17a74de037c98ba3a54e1aaa50ea6edbbdc37f64",
+      "license": "OFL-1.1",
+      "licenseFiles": [
+        "tests/fixtures/fonts/last-resort/OFL.txt"
+      ],
+      "copyrightNotices": [
+        "© 2020–2026 Unicode, Inc."
+      ],
+      "provenance": "tests/fixtures/fonts/last-resort/README.md"
+    },
+    {
       "repositoryPath": "tests/fixtures/fonts/last-resort/LastResortHE-Regular.ttf",
       "sha256": "3a936fe2379e9e164a8f9819095cbf53d9305a2d08532d9be5b496f4be45bcde",
       "license": "OFL-1.1",
@@ -1128,6 +1151,30 @@
         "© 2020–2025 Unicode, Inc."
       ],
       "provenance": "tests/fixtures/fonts/last-resort/README.md"
+    },
+    {
+      "repositoryPath": "tests/fixtures/native_stacked_scripts/tibetan.ttf",
+      "sha256": "1815d94e4b0529e99bff3ff4812a74715cb30791457ca012f193fc1ca65d6edf",
+      "license": "OFL-1.1",
+      "licenseFiles": [
+        "tests/fixtures/native_stacked_scripts/OFL.txt"
+      ],
+      "copyrightNotices": [
+        "Copyright 2018 Google LLC. All Rights Reserved."
+      ],
+      "provenance": "tests/fixtures/native_stacked_scripts/README.md"
+    },
+    {
+      "repositoryPath": "tests/fixtures/native_stacked_scripts/myanmar.ttf",
+      "sha256": "707ed5c9cd2d21c9c897144b9f1c1f80cde28b2d3fb054cf5f34143174aed26a",
+      "license": "OFL-1.1",
+      "licenseFiles": [
+        "tests/fixtures/native_stacked_scripts/OFL.txt"
+      ],
+      "copyrightNotices": [
+        "Copyright 2015 Google Inc. All Rights Reserved."
+      ],
+      "provenance": "tests/fixtures/native_stacked_scripts/README.md"
     }
   ]
 }
