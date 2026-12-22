@@ -124,11 +124,9 @@ fn stroke_axes_within_one_stored_unit_are_accepted_across_a_rounding_boundary() 
             [(x * width * 1000.0).round() as u32],
             "{x} {y} {width}"
         );
-        // 쪽 나눔은 이 테스트의 대상이 아니다. 본문이 어느 쪽에든 그려지는지만 본다.
-        let text: String = (0..core.page_count())
-            .map(|page| page_text(&core, page))
-            .collect();
-        assert!(text.contains("Stroke"), "{text}");
+        // 한 줄뿐인 본문이 구역 기준 줄에 밀려 다음 쪽으로 넘어가지 않는다(#8406).
+        assert_eq!(core.page_count(), 1, "{x} {y} {width}");
+        assert!(page_text(&core, 0).contains("Stroke"));
     }
 }
 
