@@ -1165,7 +1165,7 @@ impl DocumentCore {
     /// 호출자가 글꼴 ID 를 미리 알 수 없는 경우(CLI·에이전트)를 위한 축이다. 이름이 문서에 없으면
     /// HTML 붙여넣기와 같은 `find_or_register_font_ids` 로 슬롯마다 등록하고, 등록이 일어나면
     /// DocInfo 패스스루(`raw_stream`)를 무효화해 저장본에 새 글꼴이 실리게 한다.
-    /// `fontId`·`fontIds` 와 함께 주면 어느 쪽이 이길지 모호하므로 오류로 돌린다.
+    /// 글꼴 이름과 `fontId`·`fontIds`·`fontSlotIds`가 함께 오면 적용 순서가 모호해 거절한다.
     pub(crate) fn resolve_font_name_mods(
         &mut self,
         mods: &mut crate::model::style::CharShapeMods,
@@ -1175,9 +1175,9 @@ impl DocumentCore {
         if name.is_none() && slots.is_none() {
             return Ok(());
         }
-        if mods.font_id.is_some() || mods.font_ids.is_some() {
+        if mods.font_id.is_some() || mods.font_ids.is_some() || mods.font_slot_ids.is_some() {
             return Err(HwpError::RenderError(
-                "fontName 은 fontId·fontIds 와 함께 쓸 수 없음".to_string(),
+                "fontName·fontSlotNames는 fontId·fontIds·fontSlotIds와 함께 쓸 수 없음".to_string(),
             ));
         }
         let before: Vec<usize> = self
@@ -2353,16 +2353,58 @@ impl DocumentCore {
         let styles = self.resolve_render_styles();
         let paragraph_box =
             body_paragraph_box_for_para_shape(self, sec_idx, para_shape_id, &styles);
+        let stored_end = paragraph_flow_end(&self.document.sections[sec_idx].paragraphs[para_idx]);
         if let Some(para) = self
             .document
             .sections
             .get_mut(sec_idx)
             .and_then(|s| s.paragraphs.get_mut(para_idx))
         {
-            para.line_segs.clear();
+            // A style change can alter the surrounding spacing of an equation
+            // without changing its stored physical row. Retain that row's
+            // publishable flag only if reflow independently reconstructs it.
+            use crate::model::{control::Control, paragraph::LineSeg};
+            let original_equation_row = (para.text.is_empty()
+                && para.line_segs.len() == 1
+                && !para.stored_text_partition_is_dirty()
+                && para.controls.iter().any(
+                    |control| matches!(control, Control::Equation(eq) if eq.common.treat_as_char),
+                )
+                && para.controls.iter().all(|control| {
+                    matches!(control, Control::Equation(eq) if eq.common.treat_as_char)
+                        || matches!(
+                            control,
+                            Control::SectionDef(_) | Control::ColumnDef(_) | Control::Bookmark(_)
+                        )
+                }))
+            .then(|| para.line_segs[0].clone());
             reflow_line_segs(para, paragraph_box, &styles, self.dpi);
+            if let (Some(original), [row]) = (original_equation_row, para.line_segs.as_mut_slice())
+            {
+                if original.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                    && row.tag & !LineSeg::TAG_IMPLEMENTATION_PROPERTY == original.tag
+                    && row.text_start == original.text_start
+                    && row.line_height == original.line_height
+                    && row.text_height == original.text_height
+                    && row.baseline_distance == original.baseline_distance
+                    && row.column_start == original.column_start
+                    && row.segment_width == original.segment_width
+                {
+                    row.tag = original.tag;
+                }
+            }
         }
         self.fit_cell_grid(sec_idx, para_idx, &styles);
+        let hwp3 = self.document.layout_profile().hwp3_layout();
+        recalculate_section_vpos(
+            &mut self.document.sections[sec_idx].paragraphs,
+            para_idx,
+            None,
+            stored_end,
+            &styles,
+            self.dpi,
+            hwp3,
+        );
     }
 
     /// 구역의 본문 문단 전부를 현재 용지/단 기준으로 다시 접는다 — 쪽 설정이 바뀌어 본문
@@ -2489,6 +2531,7 @@ impl DocumentCore {
             Some(old) if current_psid != old.para_shape_id => current_psid,
             _ => self.resolve_style_para_shape_id(style_id, current_psid),
         };
+        let (old_indent, new_indent) = self.para_shape_indents(current_psid, new_para_shape_id);
 
         let para = self
             .document
@@ -2501,6 +2544,7 @@ impl DocumentCore {
 
         para.style_id = style_id as u8;
         para.para_shape_id = new_para_shape_id;
+        restamp_indentation(&mut para.line_segs, old_indent, new_indent);
         if let Some(old) = old_style {
             para.replace_style_char_shape_preserving_overrides(
                 old.char_shape_id as u32,
@@ -2878,7 +2922,8 @@ impl DocumentCore {
                 // 새 표식은 문단 맨 앞(글자 위치 0)에 둔다. 컨트롤 번호는 글자 위치 0의 컨트롤
                 // (구역·단 정의 따위) 뒤이고, 8유닛 자리를 첫 글 앞에 잡는다. 쪽 단위 감추기
                 // 경로(`set_page_hide_on_page_native`)와 같은 방식이다(#9944).
-                let insert_idx = crate::document_core::helpers::find_control_text_positions(para)
+                let insert_idx = para
+                    .control_edit_positions()
                     .iter()
                     .position(|&pos| pos > 0)
                     .unwrap_or(para.controls.len());
@@ -3054,7 +3099,8 @@ impl DocumentCore {
             } else {
                 self.get_cell_paragraph_mut_by_path(section_idx, para_idx, &cell_path)?
             };
-            let insert_idx = crate::document_core::helpers::find_control_text_positions(paragraph)
+            let insert_idx = paragraph
+                .control_edit_positions()
                 .iter()
                 .position(|&pos| pos > char_offset)
                 .unwrap_or(paragraph.controls.len());

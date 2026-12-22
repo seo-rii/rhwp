@@ -953,6 +953,7 @@ fn parse_sections_strict(
     for i in 0..section_count {
         let section_output_limit = decompression_budget.stream_limit();
         let section_raw_limit = decompression_budget.raw_stream_limit();
+        let mut from_viewtext = false;
         let section_data = if distribution {
             // 배포용 문서: ViewText 복호화
             let raw = cfb
@@ -968,7 +969,10 @@ fn parse_sections_strict(
                 section_output_limit,
             )?;
             match rendered {
-                Some(decoded) => decoded,
+                Some(decoded) => {
+                    from_viewtext = true;
+                    decoded
+                }
                 None => {
                     let raw = cfb
                         .read_body_text_section_raw_limited(i, section_raw_limit)
@@ -990,7 +994,10 @@ fn parse_sections_strict(
                 .ok()
                 .and_then(|raw| decode_rendered_viewtext(raw, compressed, section_output_limit));
             match rendered {
-                Some(decoded) => decoded,
+                Some(decoded) => {
+                    from_viewtext = true;
+                    decoded
+                }
                 None => {
                     let raw = cfb
                         .read_body_text_section_raw_limited(i, section_raw_limit)
@@ -1022,6 +1029,12 @@ fn parse_sections_strict(
             Ok(mut section) => {
                 // 원본 BodyText 스트림 보존 (라운드트립용)
                 section.raw_stream = Some(section_data);
+                if from_viewtext {
+                    section.seal_raw_provenance();
+                    if let Some(seal) = &mut section.raw_provenance {
+                        seal.from_viewtext = true;
+                    }
+                }
                 sections.push(section);
             }
             Err(
@@ -1111,6 +1124,7 @@ fn parse_hwp_with_lenient(
     for i in 0..section_count {
         let section_output_limit = decompression_budget.stream_limit();
         let section_raw_limit = decompression_budget.raw_stream_limit();
+        let mut from_viewtext = false;
         let section_data = if distribution {
             let raw = lenient
                 .read_viewtext_section_raw_limited(i, section_raw_limit)
@@ -1125,7 +1139,10 @@ fn parse_hwp_with_lenient(
                 section_output_limit,
             )?;
             match rendered {
-                Some(decoded) => decoded,
+                Some(decoded) => {
+                    from_viewtext = true;
+                    decoded
+                }
                 None => {
                     let raw = lenient
                         .read_body_text_section_raw_limited(i, section_raw_limit)
@@ -1147,7 +1164,10 @@ fn parse_hwp_with_lenient(
                 .ok()
                 .and_then(|raw| decode_rendered_viewtext(raw, compressed, section_output_limit));
             match rendered {
-                Some(decoded) => decoded,
+                Some(decoded) => {
+                    from_viewtext = true;
+                    decoded
+                }
                 None => {
                     let raw = lenient
                         .read_body_text_section_raw_limited(i, section_raw_limit)
@@ -1170,6 +1190,12 @@ fn parse_hwp_with_lenient(
         ) {
             Ok(mut section) => {
                 section.raw_stream = Some(section_data);
+                if from_viewtext {
+                    section.seal_raw_provenance();
+                    if let Some(seal) = &mut section.raw_provenance {
+                        seal.from_viewtext = true;
+                    }
+                }
                 sections.push(section);
             }
             Err(

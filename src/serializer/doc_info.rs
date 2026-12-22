@@ -28,7 +28,7 @@ enum Payload<'a> {
     BinData(&'a BinData),
     FaceName(&'a Font),
     BorderFill(&'a BorderFill),
-    CharShape(&'a crate::model::style::CharShape),
+    CharShape(&'a crate::model::style::CharShape, bool),
     TabDef(&'a TabDef),
     Numbering(&'a Numbering),
     Bullet(&'a Bullet),
@@ -45,7 +45,9 @@ impl super::byte_writer::BinaryProducer for Payload<'_> {
             Self::BinData(value) => write_serialize_bin_data(value, writer),
             Self::FaceName(value) => write_serialize_face_name(value, writer),
             Self::BorderFill(value) => write_serialize_border_fill(value, writer),
-            Self::CharShape(value) => super::char_shape::write_char_shape(value, writer),
+            Self::CharShape(value, legacy) => {
+                super::char_shape::write_char_shape(value, writer, *legacy)
+            }
             Self::TabDef(value) => write_serialize_tab_def(value, writer),
             Self::Numbering(value) => write_serialize_numbering(value, writer),
             Self::Bullet(value) => write_serialize_bullet(value, writer),
@@ -57,7 +59,7 @@ impl super::byte_writer::BinaryProducer for Payload<'_> {
 
 /// DocInfo + DocProperties를 레코드 바이너리 스트림으로 직렬화
 pub fn serialize_doc_info(doc_info: &DocInfo, doc_props: &DocProperties) -> Vec<u8> {
-    match try_serialize_doc_info(doc_info, doc_props, &crate::storage::Unbounded) {
+    match try_serialize_doc_info(doc_info, doc_props, None, &crate::storage::Unbounded) {
         Ok(bytes) => bytes,
         Err(never) => match never {},
     }
@@ -66,6 +68,7 @@ pub fn serialize_doc_info(doc_info: &DocInfo, doc_props: &DocProperties) -> Vec<
 pub(crate) fn try_serialize_doc_info<S: crate::storage::Storage>(
     doc_info: &DocInfo,
     doc_props: &DocProperties,
+    version: Option<&crate::model::document::HwpVersion>,
     storage: &S,
 ) -> Result<Vec<u8>, S::Error> {
     // 원본 스트림이 있고 변경되지 않았으면 그대로 반환 (완벽한 라운드트립).
@@ -180,10 +183,12 @@ pub(crate) fn try_serialize_doc_info<S: crate::storage::Storage>(
         )?;
     }
 
+    let legacy_strike_bit_one =
+        version.is_some_and(|v| (v.major, v.minor, v.build, v.revision) == (5, 0, 2, 4));
     for (i, cs) in doc_info.char_shapes.iter().enumerate() {
         let data = match sealed_raw(cs, &cs.raw_data, seals.map(|s| &s.char_shapes[..]), i) {
             Some(raw) => Cow::Borrowed(raw.as_slice()),
-            None => Cow::Owned(storage.binary(&Payload::CharShape(cs))?),
+            None => Cow::Owned(storage.binary(&Payload::CharShape(cs, legacy_strike_bit_one))?),
         };
         super::record_writer::try_append_record(
             &mut stream,
@@ -365,11 +370,9 @@ fn write_serialize_id_mappings<W: std::io::Write>(
     w.write_u32(doc_info.styles.len() as u32)?;
     // memo_shape_count (5.0.2.x 이후, 파싱 시 보존된 값 사용)
     w.write_u32(doc_info.memo_shape_count)?;
-    // 최근 한컴 생성 HWP는 ID_MAPPINGS 뒤쪽 reserved count 2개까지 포함한
-    // 18개 u32 테이블을 쓴다. HWPX에서 DocInfo를 새로 구성할 때도 이
-    // 길이를 맞춰 한컴의 DocInfo contract와 동일한 형태로 직렬화한다.
-    w.write_u32(0)?;
-    w.write_u32(0)?;
+    // 한컴의 18개 u32 테이블은 변경 추적 정의 및 작성자 개수도 보존한다.
+    w.write_u32(doc_info.track_change_count)?;
+    w.write_u32(doc_info.track_change_author_count)?;
 
     Ok(())
 }
@@ -764,21 +767,26 @@ fn serialize_fill<W: std::io::Write>(
     w: &mut ByteWriter<W>,
     fill: &crate::model::style::Fill,
 ) -> std::io::Result<()> {
+    // HWP 5 표 28의 단색·무늬와 그림은 독립 비트다. parse_fill과 같은
+    // 순서로 그림 앞에 바탕을 쓰고, 채우기를 지운 뒤 남은 색은 쓰지 않는다.
     let fill_type_val: u32 = match fill.fill_type {
         FillType::None => 0,
         FillType::Solid => 1,
+        FillType::Image if fill.solid.is_some() => 3,
         FillType::Image => 2,
         FillType::Gradient => 4,
     };
     w.write_u32(fill_type_val)?;
+    if fill_type_val & 0x01 != 0 {
+        if let Some(ref solid) = fill.solid {
+            w.write_color_ref(solid.background_color)?;
+            w.write_color_ref(solid.pattern_color)?;
+            w.write_i32(solid.pattern_type)?;
+        }
+    }
 
     match fill.fill_type {
         FillType::Solid => {
-            if let Some(ref solid) = fill.solid {
-                w.write_color_ref(solid.background_color)?;
-                w.write_color_ref(solid.pattern_color)?;
-                w.write_i32(solid.pattern_type)?;
-            }
             // 추가 채우기 속성: size(u32) = 0, 이어서 미확인 바이트로 alpha(u8).
             // hwplib 및 parse_fill(additional_size 만큼 skip 후 종류별 1바이트를
             // alpha 로 읽음)과 정합. 종전엔 size=1·0x00 을 내보내 skip 이 alpha
@@ -815,11 +823,13 @@ fn serialize_fill<W: std::io::Write>(
                 w.write_u8(img.effect)?;
                 w.write_u16(img.bin_data_id)?;
             }
-            // 추가 채우기 속성: size(u32) = 0, 이어서 미확인 바이트로 alpha(u8).
-            // parse_fill 의 image(0x02) 경로가 종류별 1바이트를 alpha 로 읽으므로
-            // 이 바이트가 없으면 EOF 로 alpha 가 0 이 됐다.
+            // 추가 속성 크기 뒤에 채움 종류마다 한 바이트씩 쓴다.
+            // 복합 채움의 alpha는 winBrush 값이며 그림에는 별도 투명도가 없다.
             w.write_u32(0)?;
             w.write_u8(fill.alpha)?;
+            if fill.solid.is_some() {
+                w.write_u8(0)?;
+            }
         }
         FillType::None => {
             // 추가 채우기 속성: size(u32) = 0
@@ -964,6 +974,19 @@ fn write_serialize_bullet<W: std::io::Write>(
     }
 
     // 체크 글머리표 문자 (WCHAR)
+    if bullet.check_bullet_char != '\0'
+        || bullet.raw_data.as_ref().is_some_and(|raw| raw.len() >= 25)
+    {
+        w.write_u8(
+            bullet
+                .raw_data
+                .as_ref()
+                .filter(|raw| raw.len() >= 25)
+                .and_then(|raw| raw.get(22))
+                .copied()
+                .unwrap_or(0),
+        )?;
+    }
     w.write_u16(char_to_wchar(bullet.check_bullet_char))?;
 
     Ok(())
@@ -1380,10 +1403,19 @@ pub fn surgical_update_section_count(
         ));
     }
 
-    let data_off = doc_props_pos.data_offset;
+    let data_off = doc_props_pos.data_offset
+        + crate::parser::doc_info::document_properties_fields_offset(
+            doc_props_pos.data_size as usize,
+        );
     doc_info_stream[data_off..data_off + 2].copy_from_slice(&section_count.to_le_bytes());
 
     Ok(())
+}
+
+/// 원본 속성 레코드를 재사용할 때와 DocInfo 전체를 쓸 때 같은 캐럿 필드를 갱신한다.
+pub(crate) fn document_properties_caret_range(record_len: usize) -> std::ops::Range<usize> {
+    let fields = crate::parser::doc_info::document_properties_fields_offset(record_len);
+    fields + 14..fields + 26
 }
 
 /// Return precisely the bytes overwritten by a caret stamp, even when the
@@ -1396,7 +1428,6 @@ pub(crate) fn raw_caret_range(raw_stream: &[u8]) -> Result<std::ops::Range<usize
         .find(|r| r.tag_id == tags::HWPTAG_DOCUMENT_PROPERTIES)
         .ok_or_else(|| "DOCUMENT_PROPERTIES 레코드를 찾을 수 없음".to_string())?;
 
-    let data_off = doc_props_pos.data_offset;
     if doc_props_pos.data_size < 26 {
         return Err(format!(
             "DOCUMENT_PROPERTIES 데이터 크기 부족: {} < 26",
@@ -1404,13 +1435,15 @@ pub(crate) fn raw_caret_range(raw_stream: &[u8]) -> Result<std::ops::Range<usize
         ));
     }
 
-    Ok(data_off + 14..data_off + 26)
+    let offset = doc_props_pos.data_offset;
+    let caret = document_properties_caret_range(doc_props_pos.data_size as usize);
+    Ok(offset + caret.start..offset + caret.end)
 }
 
 /// DocInfo raw_stream 내 DOCUMENT_PROPERTIES 레코드의 캐럿 위치만 갱신한다.
 ///
 /// raw_stream 전체를 재직렬화하지 않고, 캐럿 위치 3필드(12바이트)만 in-place 수정.
-/// DocProperties 레코드 구조:
+/// DocProperties 필드 시작점 기준 오프셋 (한글 2024 확장 레코드는 256바이트 뒤):
 ///   offset 0-1:  section_count (u16)
 ///   offset 2-13: page/footnote/endnote/picture/table/equation_start_num (u16 × 6)
 ///   offset 14-17: caret_list_id (u32)

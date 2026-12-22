@@ -103,13 +103,14 @@ fn uniform_column_width(page: &PageDef, columns: &ColumnDef, dpi: f64) -> Option
         .then_some(width)
 }
 
+fn line_advance_end(line: &LineSeg) -> Option<i32> {
+    line.vertical_pos
+        .checked_add(line.line_height)?
+        .checked_add(line.line_spacing)
+}
+
 fn frame_advance(lines: &[LineSeg]) -> Option<i32> {
-    let first = lines.first()?;
-    let last = lines.last()?;
-    last.vertical_pos
-        .checked_add(last.line_height)?
-        .checked_add(last.line_spacing)?
-        .checked_sub(first.vertical_pos)
+    line_advance_end(lines.last()?)?.checked_sub(lines.first()?.vertical_pos)
 }
 
 /// 겹쳐 그리는 개체는 보이더라도 문단 글줄의 간격을 대신 소비하지 않는다.
@@ -341,6 +342,10 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
         }
         let mut shift = 0_i32;
         let mut previous_source_vpos = None;
+        // 글꼴 교체로 줄 수가 바뀐 본문에서만 자동 쪽 경계를 다시 판정한다.
+        // shift는 같은 저장 프레임의 증감이고, flow_base는 새로 이은 프레임의 원점이다.
+        let mut reflow_end = None;
+        let mut flow_base = 0_i32;
         // A section (and each nested cell) can pass every projection unchanged.
         // Keep the output empty until the first modified paragraph is published.
         let mut result = Vec::new();
@@ -353,6 +358,8 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     .is_some_and(|style| style.page_break_before)
             {
                 shift = 0;
+                flow_base = 0;
+                reflow_end = None;
             }
             for control in &source.controls {
                 if let (Some(page), Control::ColumnDef(columns)) = (body_page, control) {
@@ -429,7 +436,31 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                 )? {
                     row_frames = closed;
                 }
-                for (cell_index, cell) in table.cells.iter().enumerate() {
+                if styles.hangul2024_layout && styles.stored_rows_before_hancom_2024 {
+                    changed |= crate::storage::optional(
+                        crate::renderer::float_placement::mark_stored_row_owners(
+                            table,
+                            storage,
+                            |ci, pi| {
+                                let copy = paragraph_mut(&mut paragraph, storage)?;
+                                let Control::Table(owner) = &mut copy.controls[control_index]
+                                else {
+                                    unreachable!("the projection preserves control order and kinds")
+                                };
+                                owner.cells[ci].paragraphs[pi].layout_owns_row_height = true;
+                                Ok(())
+                            },
+                        ),
+                        failure,
+                    )?;
+                }
+                // Resolve against the render copy once the first owner is marked.
+                // Never mark the source or overwrite a mark with an unmarked cell.
+                for cell_index in 0..table.cells.len() {
+                    let Control::Table(current) = &paragraph.controls[control_index] else {
+                        unreachable!("the projection preserves control order and kinds")
+                    };
+                    let cell = &current.cells[cell_index];
                     if cell.text_direction != 0 || cell.line_wrap != 0 {
                         continue;
                     }
@@ -494,21 +525,41 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     }
                 }
             }
+            // 개체나 빈 캐시에는 본문 줄의 전진으로 이어 갈 수 있는 축이 없다.
+            if reflow_end.is_some()
+                && (!source.controls.is_empty()
+                    || source.line_segs.is_empty()
+                    || source.stored_text_partition_is_dirty())
+            {
+                reflow_end = None;
+                flow_base = 0;
+            }
             let mut origin_changed = false;
             for (index, line) in source.line_segs.iter().enumerate() {
                 let source_vpos = line.vertical_pos;
-                if line.is_first_line_of_page()
-                    || line.is_first_line_of_column()
-                    || previous_source_vpos.is_some_and(|previous| source_vpos < previous)
-                {
+                if line.is_first_line_of_page() || line.is_first_line_of_column() {
+                    shift = 0;
+                    flow_base = 0;
+                    reflow_end = None;
+                } else if previous_source_vpos.is_some_and(|previous| source_vpos < previous) {
+                    // 단 위로 되감긴 저장 줄은 이전 조판의 자동 이월 결과다.
+                    // 시작 띠가 따로 있는 줄에는 앞 단의 끝을 덧붙이지 않는다.
+                    if source_vpos != 0 {
+                        reflow_end = None;
+                    }
+                    flow_base = reflow_end.unwrap_or(0);
                     shift = 0;
                 }
                 previous_source_vpos = Some(source_vpos);
-                if shift != 0 {
+                let projected_vpos = source_vpos.checked_add(shift)?.checked_add(flow_base)?;
+                if projected_vpos != source_vpos {
                     let owned =
                         crate::storage::optional(paragraph_mut(&mut paragraph, storage), failure)?;
-                    owned.line_segs[index].vertical_pos = source_vpos.checked_add(shift)?;
+                    owned.line_segs[index].vertical_pos = projected_vpos;
                     origin_changed = true;
+                }
+                if reflow_end.is_some() {
+                    reflow_end = Some(line_advance_end(&paragraph.line_segs[index])?);
                 }
             }
             if origin_changed {
@@ -601,14 +652,18 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                 } else {
                     None
                 };
+                if body_page.is_none() {
+                    current_rows = crate::storage::optional(
+                        crate::renderer::composer::project_missing_numbered_cell_rows_with_storage(
+                            &paragraph, &box_, styles, dpi, storage,
+                        ),
+                        failure,
+                    )?;
+                }
                 if current_rows.is_none() {
                     // 목록의 편집 프레임은 원점을 발행하지 않는다. 실제 저장 줄의
-                    // 원점이 문단 여백과 같으면 본문 조판과 같은 물리 상자를 사용한다.
-                    let program_box = if body_page.is_some() {
-                        box_.clone().for_stored_body_rows(&paragraph)
-                    } else {
-                        box_.clone()
-                    };
+                    // 원점이 문단 여백과 같으면 본문과 칸 모두 그 원점을 복원한다.
+                    let program_box = box_.clone().for_stored_body_rows(&paragraph);
                     current_rows = crate::storage::optional(
                         crate::renderer::composer::project_current_source_program_rows_with_storage(
                             &paragraph,
@@ -628,7 +683,23 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                         failure,
                     )?;
                 }
-                let selected_program_rows = crate::storage::optional(crate::renderer::composer::project_stored_rows_with_selected_program_with_storage(&paragraph, &box_, styles, dpi, storage), failure)?;
+                let selected_program_rows = crate::storage::optional(
+                    crate::renderer::composer::project_stored_rows_with_selected_program_with_storage(
+                        &paragraph, &box_, styles, dpi, storage,
+                    ),
+                    failure,
+                )?;
+                let mut resupplied_body = false;
+                if body_page.is_some() && selected_program_rows.is_none() && current_rows.is_none()
+                {
+                    current_rows = crate::storage::optional(
+                        crate::renderer::composer::project_resupplied_body_rows_with_storage(
+                            &paragraph, &box_, styles, dpi, storage,
+                        ),
+                        failure,
+                    )?;
+                    resupplied_body = current_rows.is_some();
+                }
                 let marker_rows = || {
                     if !refresh_markers
                         || !(refresh_text || spans_physical_frames)
@@ -679,6 +750,9 @@ fn normalize_flow_with_storage<S: crate::storage::Storage>(
                     crate::storage::optional(paragraph_mut(&mut paragraph, storage), failure)?
                         .replace_line_segs_with_space_metrics(lines, spaces);
                     changed = true;
+                }
+                if resupplied_body || reflow_end.is_some() {
+                    reflow_end = Some(line_advance_end(paragraph.line_segs.last()?)?);
                 }
             }
             if let Cow::Owned(owned) = paragraph {

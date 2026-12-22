@@ -2128,6 +2128,7 @@ impl DocumentCore {
             x: f64,
             y: f64,
             h: f64,
+            line_id: Option<u32>,
         }
 
         #[derive(Clone, Copy)]
@@ -2153,107 +2154,16 @@ impl DocumentCore {
             }
         }
 
-        fn update_best_cursor(best: &mut Option<(u8, CursorHit)>, score: u8, hit: CursorHit) {
+        fn update_best_cursor(
+            best: &mut Option<((usize, u8), CursorHit)>,
+            score: (usize, u8),
+            hit: CursorHit,
+        ) {
             if best
                 .as_ref()
                 .map_or(true, |(best_score, _)| score < *best_score)
             {
                 *best = Some((score, hit));
-            }
-        }
-
-        // Table and picture slots can own the entire line, with no TextRun on
-        // either side. Resolve their painted frame against the full model owner.
-        fn graphic_control_index(
-            node: &RenderNode,
-            section: usize,
-            paragraph: usize,
-            target: Option<SelectionCellTarget<'_>>,
-            source: &Paragraph,
-        ) -> Option<usize> {
-            let (s, parent, control, path) = match &node.node_type {
-                RenderNodeType::Table(table) => table.model_address(node)?,
-                RenderNodeType::Image(image)
-                    if image.fill_mode.is_none() && image.header_footer_ref.is_none() =>
-                {
-                    let (parent, path) = match &image.cell_context {
-                        Some(ctx) => (ctx.parent_para_index, ctx.path.as_slice()),
-                        None if image.cell_index.is_none() => (image.para_index?, &[][..]),
-                        None => return None,
-                    };
-                    (image.section_index?, parent, image.control_index?, path)
-                }
-                RenderNodeType::Placeholder(placeholder) => {
-                    let location = placeholder
-                        .control_ref
-                        .as_ref()
-                        .filter(|r| r.kind == "picture")?;
-                    let (owner, path) = placeholder
-                        .cell_context
-                        .as_ref()
-                        .map_or((location.para_index, &[][..]), |ctx| {
-                            (ctx.parent_para_index, ctx.path.as_slice())
-                        });
-                    (location.section_index, owner, location.control_index, path)
-                }
-                _ => return None,
-            };
-            let owns = target.map_or(path.is_empty() && parent == paragraph, |cell| {
-                cell.owns_path(parent, path, paragraph)
-            });
-            (s == section
-                && owns
-                && source
-                    .controls
-                    .get(control)
-                    .is_some_and(Control::is_treat_as_char_object))
-            .then_some(control)
-        }
-
-        // An inline table may be a sibling of the host TextLine. An empty run
-        // after it starts at the next logical slot, so text line starts cannot
-        // be used to limit a selection consisting entirely of painted objects.
-        fn collect_graphic_selection(
-            node: &RenderNode,
-            section: usize,
-            paragraph: usize,
-            target: Option<SelectionCellTarget<'_>>,
-            source: &Paragraph,
-            selected: &mut std::collections::BTreeMap<usize, bool>,
-            page: u32,
-            rects: &mut Vec<NativeSelectionRect>,
-        ) {
-            if !node.visible
-                || node.cell_frame_paint
-                || node.node_type.is_page_area()
-                || matches!(node.node_type, RenderNodeType::FootnoteArea)
-                || matches!(&node.node_type, RenderNodeType::TextLine(line) if line.caption_owner.is_some())
-            {
-                return;
-            }
-            if let Some(found) = graphic_control_index(node, section, paragraph, target, source)
-                .and_then(|index| selected.get_mut(&index))
-            {
-                let b = &node.bbox;
-                if b.width > 0.0 && b.height > 0.0 {
-                    *found = true;
-                    rects.push(NativeSelectionRect {
-                        page,
-                        bounds: NativeInteractionBounds {
-                            x: b.x,
-                            y: b.y,
-                            width: b.width,
-                            height: b.height,
-                        },
-                    });
-                }
-                // The contents of a selected table belong to its cells.
-                return;
-            }
-            for child in &node.children {
-                collect_graphic_selection(
-                    child, section, paragraph, target, source, selected, page, rects,
-                );
             }
         }
 
@@ -2307,7 +2217,7 @@ impl DocumentCore {
                 offset: usize,
                 page: u32,
                 bias: CursorBias,
-                best: &mut Option<(u8, CursorHit)>,
+                best: &mut Option<((usize, u8), CursorHit)>,
             ) {
                 if node.node_type.is_page_area()
                     || matches!(node.node_type, RenderNodeType::FootnoteArea)
@@ -2326,16 +2236,20 @@ impl DocumentCore {
                         };
                         update_best_cursor(
                             best,
-                            if matches!(node.node_type, RenderNodeType::Equation(_)) {
-                                0
-                            } else {
-                                cursor_score(offset, pos, 1, bias)
-                            },
+                            (
+                                0,
+                                if matches!(node.node_type, RenderNodeType::FormObject(_)) {
+                                    cursor_score(offset, pos, 1, bias)
+                                } else {
+                                    0
+                                },
+                            ),
                             CursorHit {
                                 page,
                                 x,
                                 y: node.bbox.y,
                                 h: node.bbox.height.max(10.0),
+                                line_id: None,
                             },
                         );
                     }
@@ -2362,12 +2276,13 @@ impl DocumentCore {
                             };
                             update_best_cursor(
                                 best,
-                                cursor_score(offset, cs, cc, bias),
+                                (0, cursor_score(offset, cs, cc, bias)),
                                 CursorHit {
                                     page,
                                     x: node.bbox.x + xr,
                                     y: node.bbox.y,
                                     h: node.bbox.height,
+                                    line_id: None,
                                 },
                             );
                         }
@@ -2412,6 +2327,7 @@ impl DocumentCore {
             offset: usize,
             page: u32,
             bias: CursorBias,
+            required_line: Option<u32>,
         ) -> Option<CursorHit> {
             fn visit(
                 node: &RenderNode,
@@ -2421,16 +2337,24 @@ impl DocumentCore {
                 render_para: &Paragraph,
                 control_positions: &[usize],
                 line_context: Option<&crate::renderer::layout::CellContext>,
+                line_id: Option<u32>,
+                required_line: Option<u32>,
                 offset: usize,
                 page: u32,
                 bias: CursorBias,
-                best: &mut Option<(u8, CursorHit)>,
+                best: &mut Option<((usize, u8), CursorHit)>,
             ) {
                 // 같은 주소를 쓰는 머리말·꼬리말·바탕쪽 표 칸은 본문 선택에서 제외한다.
                 if node.node_type.is_page_area() {
                     return;
                 }
                 // 양식은 평면 주소만 가지므로 같은 실제 글줄의 전체 셀 경로로 소유를 확인한다.
+                let line_id = if matches!(node.node_type, RenderNodeType::TextLine(_)) {
+                    Some(node.id)
+                } else {
+                    line_id
+                };
+                let matches_line = required_line.is_none() || line_id == required_line;
                 let line_context = if matches!(node.node_type, RenderNodeType::TextLine(_)) {
                     node.children.iter().find_map(|child| {
                         if let RenderNodeType::TextRun(run) = &child.node_type {
@@ -2465,22 +2389,35 @@ impl DocumentCore {
                 if let Some(position) =
                     inline_control.and_then(|control| control_positions.get(control).copied())
                 {
-                    if offset == position || offset == position + 1 {
-                        update_best_cursor(
-                            best,
-                            cursor_score(offset, position, 1, bias),
-                            CursorHit {
-                                page,
-                                x: node.bbox.x
-                                    + if offset == position {
-                                        0.0
-                                    } else {
-                                        node.bbox.width
-                                    },
-                                y: node.bbox.y,
-                                h: node.bbox.height.max(10.0),
-                            },
-                        );
+                    if matches_line {
+                        let end = position + 1;
+                        let hit_offset =
+                            if required_line.is_some() && matches!(bias, CursorBias::Trailing) {
+                                offset.min(end)
+                            } else {
+                                offset
+                            };
+                        if hit_offset == position || hit_offset == end {
+                            update_best_cursor(
+                                best,
+                                (
+                                    offset - hit_offset,
+                                    cursor_score(hit_offset, position, 1, bias),
+                                ),
+                                CursorHit {
+                                    page,
+                                    x: node.bbox.x
+                                        + if hit_offset == position {
+                                            0.0
+                                        } else {
+                                            node.bbox.width
+                                        },
+                                    y: node.bbox.y,
+                                    h: node.bbox.height.max(10.0),
+                                    line_id,
+                                },
+                            );
+                        }
                     }
                 }
                 if let RenderNodeType::TextRun(ref tr) = node.node_type {
@@ -2498,11 +2435,19 @@ impl DocumentCore {
                         } => path_cell_ctx_matches(ctx, parent_para_idx, path, cpi),
                     });
                     // 번호/글머리표 TextRun (char_start: None)은 건너뛴다
-                    if let (true, Some(cs)) = (matches_cell, tr.char_start) {
+                    if let (true, Some(cs)) = (matches_line && matches_cell, tr.char_start) {
                         let cc = tr.logical_char_count();
-                        if offset >= cs && offset <= cs + cc {
+                        // A hidden newline or an omitted stored character has no cursor.
+                        // Clamp only the trailing endpoint within the already identified physical line.
+                        let hit_offset =
+                            if required_line.is_some() && matches!(bias, CursorBias::Trailing) {
+                                offset.min(cs + cc)
+                            } else {
+                                offset
+                            };
+                        if hit_offset >= cs && hit_offset <= cs + cc {
                             let pos = cursor_positions_for_render_run(tr, node.bbox.width);
-                            let lo = offset - cs;
+                            let lo = hit_offset - cs;
                             let xr = if lo < pos.len() {
                                 pos[lo]
                             } else if !pos.is_empty() {
@@ -2512,14 +2457,15 @@ impl DocumentCore {
                             };
                             update_best_cursor(
                                 best,
-                                cursor_score(offset, cs, cc, bias)
+                                (offset - hit_offset, cursor_score(hit_offset, cs, cc, bias)
                                     + if tr.text.is_empty() && render_para.controls.iter().any(|control|
-                                        matches!(control, Control::Form(form) if form.common.treat_as_char)) { 3 } else { 0 },
+                                        matches!(control, Control::Form(form) if form.common.treat_as_char)) { 3 } else { 0 }),
                                 CursorHit {
                                     page,
                                     x: node.bbox.x + xr,
                                     y: node.bbox.y,
                                     h: node.bbox.height,
+                                line_id,
                                 },
                             );
                         }
@@ -2534,6 +2480,8 @@ impl DocumentCore {
                         render_para,
                         control_positions,
                         line_context,
+                        line_id,
+                        required_line,
                         offset,
                         page,
                         bias,
@@ -2552,6 +2500,8 @@ impl DocumentCore {
                 render_para,
                 &control_positions,
                 None,
+                None,
+                required_line,
                 offset,
                 page,
                 bias,
@@ -2584,6 +2534,7 @@ impl DocumentCore {
                             x: node.bbox.x + node.bbox.width,
                             y: node.bbox.y,
                             h: node.bbox.height,
+                            line_id: None,
                         });
                     }
                 }
@@ -2749,7 +2700,8 @@ impl DocumentCore {
                                    para_idx: usize,
                                    render_para: &Paragraph,
                                    offset: usize,
-                                   bias: CursorBias|
+                                   bias: CursorBias,
+                                   required_line: Option<u32>|
          -> Option<CursorHit> {
             if let Some(target) = cell_target {
                 find_cell_cursor(
@@ -2761,6 +2713,7 @@ impl DocumentCore {
                     offset,
                     page,
                     bias,
+                    required_line,
                 )
             } else {
                 find_body_cursor(
@@ -2867,42 +2820,43 @@ impl DocumentCore {
                 }
             }
 
-            if start_para_idx == end_para_idx
-                && para.controls.len() >= sel_end - sel_start
-                && para
-                    .controls
-                    .iter()
-                    .any(|c| matches!(c, Control::Table(_) | Control::Picture(_)))
+            // 글자처럼 취급하는 표와 그림은 글줄 사이의 독립 논리 칸을 소유한다.
+            // 양끝 캐럿 하나씩을 연결하면 개체 행과 뒤 글줄이 섞인다.
+            if para.controls.iter().any(|control| {
+                matches!(control, Control::Table(_) | Control::Picture(_))
+                    && control.is_treat_as_char_object()
+            }) && sel_start < sel_end
             {
-                let mut graphics: std::collections::BTreeMap<_, _> = para
-                    .controls
-                    .iter()
-                    .zip(find_logical_control_positions(para))
-                    .enumerate()
-                    .filter(|(_, (control, position))| {
-                        (sel_start..sel_end).contains(position)
-                            && matches!(control, Control::Table(_) | Control::Picture(_))
-                            && control.is_treat_as_char_object()
-                    })
-                    .map(|(index, _)| (index, false))
-                    .collect();
-                if graphics.len() == sel_end - sel_start {
-                    let mut frames = Vec::new();
-                    for (page, tree) in &tree_cache {
-                        collect_graphic_selection(
-                            &tree.root,
-                            section_idx,
-                            para_idx,
-                            cell_target,
-                            para,
-                            &mut graphics,
-                            *page,
-                            &mut frames,
-                        );
+                if used_hints {
+                    return self.get_selection_rects_for_target_native(
+                        section_idx,
+                        start_para_idx,
+                        start_char_offset,
+                        end_para_idx,
+                        end_char_offset,
+                        cell_target,
+                        None,
+                    );
+                }
+                let selection = InlineObjectSelection {
+                    section: section_idx,
+                    para: para_idx,
+                    target: cell_target,
+                    source: para,
+                    control_positions: find_logical_control_positions(para),
+                    range: sel_start..sel_end,
+                };
+                let first = rects.len();
+                for (page, tree) in &tree_cache {
+                    selection.collect(&tree.root, *page, &mut rects);
+                }
+                if rects.len() > first {
+                    if paragraph_mark_selected {
+                        if let Some(last) = rects.last_mut() {
+                            last.bounds.width += PARAGRAPH_MARK_SELECTION_WIDTH;
+                        }
                     }
-                    if graphics.values().all(|found| *found) {
-                        return Ok(frames);
-                    }
+                    continue;
                 }
             }
 
@@ -2915,7 +2869,8 @@ impl DocumentCore {
                 .line_segs
                 .iter()
                 .all(|line| line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0);
-            if only_generated_lines
+            if cell_target.is_some()
+                || only_generated_lines
                 || para.controls.iter().any(
                     |control| matches!(control, Control::Form(form) if form.common.treat_as_char),
                 )
@@ -2974,7 +2929,9 @@ impl DocumentCore {
                         para,
                         range_start,
                         CursorBias::Leading,
+                        None,
                     );
+                    let required_line = left_hit.as_ref().and_then(|hit| hit.line_id);
                     // range_end가 줄바꿈 등 비렌더링 문자 위치이면 같은 page tree에서 한 칸
                     // 앞으로 재시도한다. body line-end fallback도 같은 page로 제한한다.
                     let right_hit = find_cursor_in_tree(
@@ -2984,6 +2941,7 @@ impl DocumentCore {
                         para,
                         range_end,
                         CursorBias::Trailing,
+                        required_line,
                     )
                     .or_else(|| {
                         if range_end > range_start {
@@ -2994,6 +2952,7 @@ impl DocumentCore {
                                 para,
                                 range_end - 1,
                                 CursorBias::Trailing,
+                                required_line,
                             )
                         } else {
                             None
@@ -3085,6 +3044,155 @@ impl DocumentCore {
         }
 
         Ok(rects)
+    }
+}
+
+// Table and picture slots can own the entire line, with no TextRun on
+// either side. Resolve their painted frame against the full model owner.
+fn graphic_control_index(
+    node: &crate::renderer::render_tree::RenderNode,
+    section: usize,
+    paragraph: usize,
+    target: Option<SelectionCellTarget<'_>>,
+    source: &Paragraph,
+) -> Option<usize> {
+    use crate::renderer::render_tree::RenderNodeType;
+    let (s, parent, control, path) = match &node.node_type {
+        RenderNodeType::Table(table) => table.model_address(node)?,
+        RenderNodeType::Image(image)
+            if image.fill_mode.is_none() && image.header_footer_ref.is_none() =>
+        {
+            let (parent, path) = match &image.cell_context {
+                Some(ctx) => (ctx.parent_para_index, ctx.path.as_slice()),
+                None if image.cell_index.is_none() => (image.para_index?, &[][..]),
+                None => return None,
+            };
+            (image.section_index?, parent, image.control_index?, path)
+        }
+        RenderNodeType::Placeholder(placeholder) => {
+            let location = placeholder
+                .control_ref
+                .as_ref()
+                .filter(|r| r.kind == "picture")?;
+            let (owner, path) = placeholder
+                .cell_context
+                .as_ref()
+                .map_or((location.para_index, &[][..]), |ctx| {
+                    (ctx.parent_para_index, ctx.path.as_slice())
+                });
+            (location.section_index, owner, location.control_index, path)
+        }
+        _ => return None,
+    };
+    let owns = target.map_or(path.is_empty() && parent == paragraph, |cell| {
+        cell.owns_path(parent, path, paragraph)
+    });
+    (s == section
+        && owns
+        && source
+            .controls
+            .get(control)
+            .is_some_and(Control::is_treat_as_char_object))
+    .then_some(control)
+}
+
+/// Project a logical selection over the actual text runs and inline object owners.
+struct InlineObjectSelection<'a> {
+    section: usize,
+    para: usize,
+    target: Option<SelectionCellTarget<'a>>,
+    source: &'a Paragraph,
+    control_positions: Vec<usize>,
+    range: std::ops::Range<usize>,
+}
+
+impl InlineObjectSelection<'_> {
+    fn owns(
+        &self,
+        section: Option<usize>,
+        para: Option<usize>,
+        context: Option<&crate::renderer::layout::CellContext>,
+    ) -> bool {
+        section == Some(self.section)
+            && match self.target {
+                None => context.is_none() && para == Some(self.para),
+                Some(SelectionCellTarget::Flat {
+                    parent_para_idx,
+                    control_idx,
+                    cell_idx,
+                }) => context.is_some_and(|ctx| {
+                    flat_cell_ctx_matches(ctx, parent_para_idx, control_idx, cell_idx, self.para)
+                }),
+                Some(SelectionCellTarget::Path {
+                    parent_para_idx,
+                    path,
+                }) => context.is_some_and(|ctx| {
+                    path_cell_ctx_matches(ctx, parent_para_idx, path, self.para)
+                }),
+            }
+    }
+
+    fn collect(
+        &self,
+        node: &crate::renderer::render_tree::RenderNode,
+        page: u32,
+        rects: &mut Vec<NativeSelectionRect>,
+    ) {
+        use crate::renderer::render_tree::RenderNodeType;
+        if node.node_type.is_page_area() || matches!(node.node_type, RenderNodeType::FootnoteArea) {
+            return;
+        }
+        if let Some(index) =
+            graphic_control_index(node, self.section, self.para, self.target, self.source)
+        {
+            if self
+                .control_positions
+                .get(index)
+                .is_some_and(|pos| self.range.contains(pos))
+            {
+                rects.push(NativeSelectionRect {
+                    page,
+                    bounds: NativeInteractionBounds {
+                        x: node.bbox.x,
+                        y: node.bbox.y,
+                        width: node.bbox.width,
+                        height: node.bbox.height,
+                    },
+                });
+            }
+            return;
+        }
+        if let RenderNodeType::TextRun(run) = &node.node_type {
+            if self.owns(run.section_index, run.para_index, run.cell_context.as_ref()) {
+                if let Some(start) = run.char_start {
+                    let count = run.logical_char_count();
+                    let from = self.range.start.max(start);
+                    let to = self.range.end.min(start + count);
+                    if from < to {
+                        let positions = cursor_positions_for_render_run(run, node.bbox.width);
+                        if let (Some(left), Some(right)) =
+                            (positions.get(from - start), positions.get(to - start))
+                        {
+                            let width = (right - left).abs();
+                            if width > 0.01 {
+                                rects.push(NativeSelectionRect {
+                                    page,
+                                    bounds: NativeInteractionBounds {
+                                        x: node.bbox.x + left.min(*right),
+                                        y: node.bbox.y,
+                                        width,
+                                        height: node.bbox.height,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for child in &node.children {
+            self.collect(child, page, rects);
+        }
     }
 }
 

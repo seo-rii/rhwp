@@ -74,6 +74,7 @@ pub struct EqLayout {
     align_equation_rows_independently: bool,
     legacy_hft_metrics: bool,
     implicit_legacy_font: bool,
+    legacy_ole: bool,
 }
 
 /// 비율 상수
@@ -163,6 +164,7 @@ impl EqLayout {
             align_equation_rows_independently: false,
             legacy_hft_metrics: false,
             implicit_legacy_font: false,
+            legacy_ole: false,
         }
     }
 
@@ -200,6 +202,22 @@ impl EqLayout {
             align_equation_rows_independently: equation.align_equation_rows_independently,
             legacy_hft_metrics: super::uses_legacy_hft_metrics(equation),
             implicit_legacy_font: equation.uses_implicit_legacy_font(),
+            legacy_ole: false,
+        }
+    }
+
+    /// HwpEq5x Contents의 논리 격자는 물리 OLE extent와 독립적이다.
+    /// 한컴 Print는 16px 본체를 먼저 조판한 후 외곽 상자에 X/Y를 각각 투영한다.
+    pub(crate) fn for_legacy_ole() -> Self {
+        let equation = crate::model::control::Equation {
+            font_size: 1200,
+            version_info: "Equation Version 60".to_owned(),
+            font_name: "HYhwpEQ".to_owned(),
+            ..Default::default()
+        };
+        Self {
+            legacy_ole: true,
+            ..Self::for_equation(&equation, 96.0)
         }
     }
 
@@ -241,7 +259,13 @@ impl EqLayout {
             standalone_eqalign: matrix_geometry::is_standalone_eqalign(node),
             ..*self
         };
-        let result = root.layout_node(node, self.font_size);
+        let mut result = root.layout_node(node, self.font_size);
+        if self.legacy_ole {
+            // 옛 편집기의 우측·하단 1px 프레임 여유도 extent의 일부다.
+            result.width += 1.0;
+            result.height += 1.0;
+            return result;
+        }
         if implicit {
             return legacy::root(
                 implicit_legacy::line_frame(result, self.font_size),
@@ -693,7 +717,16 @@ impl EqLayout {
         }
     }
 
+    fn uses_modern_hyhwpeq_commands(&self) -> bool {
+        self.hancom_math_face && !self.legacy_math_face && !self.legacy_hft_metrics
+    }
+
     fn layout_math_symbol(&self, text: &str, fs: f64) -> LayoutBox {
+        if self.legacy_ole && text == "|" {
+            // 옛 OLE 수식의 vert는 선 자체의 잉크 폭이 아닌 한 em 슬롯을
+            // 소비한다. 선을 그 슬롯 가운데에 두고 뒤 분수의 전진을 유지한다.
+            return self.centered_symbol(text, fs, fs);
+        }
         if (self.hancom_math_face || self.hancom_eqn)
             && !self.legacy_math_face
             && !self.legacy_hft_metrics
@@ -719,7 +752,7 @@ impl EqLayout {
                 return value;
             }
         }
-        if self.hancom_math_face && !self.legacy_math_face && !self.legacy_hft_metrics {
+        if self.uses_modern_hyhwpeq_commands() {
             if let Some(result) = source_font_symbol::layout_command(text, fs, self.dpi) {
                 return result;
             }
@@ -743,7 +776,10 @@ impl EqLayout {
                 LayoutKind::MathSymbol(text.to_string())
             }
         };
-        if self.hancom_math_face {
+        // 옛 HFT 명령은 점열과 작은 집합 연산자를 원래 수학 기호로 유지한다.
+        if self.hancom_math_face
+            && !(self.legacy_hft_metrics && symbol_spacing::is_dot_or_set_operator(text))
+        {
             if let Some(width) = source_roman_advance::measured(text, fs, self.dpi) {
                 return LayoutBox {
                     font_size: fs,
@@ -935,7 +971,9 @@ impl EqLayout {
                 fs * 0.5
             }
             SpaceKind::Normal => fs * 0.33,
-            SpaceKind::Thin if self.hancom_math_face || self.implicit_legacy_font => {
+            SpaceKind::Thin
+                if self.hancom_math_face || self.hancom_eqn || self.implicit_legacy_font =>
+            {
                 // 한컴의 명시적 Thin은 BaseUnit/8을 정수 HWPUNIT로 게시한다.
                 let size = super::font_frame_metrics::base_unit_at_dpi(fs, self.dpi);
                 super::super::hwpunit_to_px((size / 8) as i32, self.dpi)

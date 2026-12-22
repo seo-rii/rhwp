@@ -1834,6 +1834,22 @@ impl WebCanvasRenderer {
                 self.draw_image(&bytes, bbox.x, bbox.y, bbox.width, bbox.height);
             }
         } else {
+            if self.render_profile == crate::paint::RenderProfile::Print {
+                if let Some(window) = super::svg_fragment::chart_print_window(
+                    &raw.svg,
+                    bbox.x,
+                    bbox.y,
+                    bbox.width,
+                    bbox.height,
+                ) {
+                    let [x, y, w, h] = window;
+                    let svg_doc = super::svg_fragment::wrap_chart_print_fragment(
+                        &raw.svg, bbox.x, bbox.width, window,
+                    );
+                    self.draw_image(svg_doc.as_bytes(), x, y, w, h);
+                    return;
+                }
+            }
             let svg_doc = wrap_svg_fragment(&raw.svg, bbox.x, bbox.y, bbox.width, bbox.height);
             self.draw_image(svg_doc.as_bytes(), bbox.x, bbox.y, bbox.width, bbox.height);
         }
@@ -3163,9 +3179,10 @@ impl Renderer for WebCanvasRenderer {
 
                     let ch = cluster_str.chars().next().unwrap_or(' ');
 
-                    if cluster_str == "․"
-                        && middle_dot::paint_onepoint(&self.ctx, style, font_size, char_x, y, false)
+                    if let Some(ink) =
+                        super::render_tree::fallback_point_ink(cluster_str, style, font_size)
                     {
+                        middle_dot::paint_point(&self.ctx, ink, char_x, y, false);
                         continue;
                     }
                     if cluster_str == "\u{00B7}" {
@@ -4237,9 +4254,8 @@ impl WebCanvasRenderer {
                     continue;
                 }
 
-                if cs == "․"
-                    && middle_dot::paint_onepoint(ctx, style, font_size, char_x, char_y, stroke)
-                {
+                if let Some(ink) = super::render_tree::fallback_point_ink(cs, style, font_size) {
+                    middle_dot::paint_point(ctx, ink, char_x, char_y, stroke);
                     continue;
                 }
                 if cs == "\u{00B7}" {

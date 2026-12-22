@@ -39,7 +39,15 @@ hwp5rb	biz_plan.hwp	sections[].paragraphs[].controls[].cells[].list_header_width
 hwp5rb	byeolpyo1.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	25
 hwp5rb	byeolpyo4.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	142
 hwp5rb	calc-cell.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	11
+hwp5rb	docs1199/venue-register.hwp	sections[].paragraphs[].controls[].section_def.raw_ctrl_extra.len	1
+hwp5rb	docs1199/venue-register.hwp	sections[].section_def.raw_ctrl_extra.len	1
 hwp5rb	endnote-01.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	2
+hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].cells[].paragraphs[].controls[].img_dim[]	4
+hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].cells[].paragraphs[].controls[].raw_picture_extra.len	2
+hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].img_dim[]	6
+hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].controls[].raw_picture_extra.len	3
+hwp5rb	flag-act-decree/flag-installation.hwp	sections[].paragraphs[].controls[].section_def.raw_ctrl_extra.len	1
+hwp5rb	flag-act-decree/flag-installation.hwp	sections[].section_def.raw_ctrl_extra.len	1
 hwp5rb	float-stack-defer.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	48
 hwp5rb	footnote-01.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	2
 hwp5rb	hcar-001.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	89
@@ -100,6 +108,12 @@ hwp5rb	hwpx_sample2.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].
 hwp5rb	img-start-001.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	84
 hwp5rb	inner-table-01.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	8
 hwp5rb	issue-986-receipt.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	240
+hwp5rb	issue10506/teacher-eval-survey-full40.hwp	sections[].paragraphs[].controls[].img_dim[]	20
+hwp5rb	issue10506/teacher-eval-survey-full40.hwp	sections[].paragraphs[].controls[].raw_picture_extra.len	10
+hwp5rb	issue10506/teacher-eval-survey-full40.hwp	sections[].paragraphs[].controls[].section_def.raw_ctrl_extra.len	3
+hwp5rb	issue10506/teacher-eval-survey-full40.hwp	sections[].paragraphs[].controls[][].drawing.text_box.raw_list_header_extra.len	6
+hwp5rb	issue10506/teacher-eval-survey-full40.hwp	sections[].section_def.raw_ctrl_extra.len	3
+hwp5rb	issue10520/1312000-201400067_restriction_overseas_study.hwp	sections[].paragraphs[].controls[][].drawing.fill.solid	1
 hwp5rb	issue1510_coanchored_float_tables.hwp	sections[].paragraphs[].controls[].cells[].list_header_width_ref	9
 hwp5rb	issue1510_coanchored_float_tables.hwp	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra.len	9
 hwp5rb	issue1510_coanchored_float_tables.hwp	sections[].paragraphs[].controls[].cells[].raw_list_extra.len	9
@@ -493,6 +507,9 @@ hwpx	k-water-rfp.hwpx	sections[].paragraphs[].controls[].paragraphs[].controls[]
 hwpx	k-water-rfp.hwpx	sections[].paragraphs[].controls[].paragraphs[].raw_header_extra[]	7
 hwpx	k-water-rfp.hwpx	sections[].paragraphs[].controls[].text_box.paragraphs[].raw_header_extra[]	3
 hwpx	k-water-rfp.hwpx	sections[].paragraphs[].raw_header_extra[]	682
+hwpx	korean-public-institutions/kmcc-meeting-results-2026.hwpx	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra[]	27
+hwpx	korean-public-institutions/kmcc-meeting-results-2026.hwpx	sections[].paragraphs[].controls[].paragraphs[].raw_header_extra[]	1
+hwpx	korean-public-institutions/kmcc-meeting-results-2026.hwpx	sections[].paragraphs[].raw_header_extra[]	52
 hwpx	landscape-001.hwpx	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra[]	65
 hwpx	landscape-001.hwpx	sections[].paragraphs[].raw_header_extra[]	4
 hwpx	local-font-nanumsquare-bold.hwpx	sections[].paragraphs[].controls[].cells[].paragraphs[].raw_header_extra[]	28
@@ -528,3 +545,5 @@ hwpx	tb-org-02.hwpx	sections[].paragraphs[].raw_header_extra[]	4
 hwpx	tbox-v-flow-01.hwpx	sections[].paragraphs[].controls[].text_box.paragraphs[].raw_header_extra[]	18
 hwpx	tbox-v-flow-01.hwpx	sections[].paragraphs[].raw_header_extra[]	4
 hwpx	water-mark.hwpx	sections[].paragraphs[].raw_header_extra[]	1
+hwp5rb	policy-research-review/1371000-201100058-evaluation-result.hwp	sections[].paragraphs[].controls[].section_def.raw_ctrl_extra.len	1
+hwp5rb	policy-research-review/1371000-201100058-evaluation-result.hwp	sections[].section_def.raw_ctrl_extra.len	1

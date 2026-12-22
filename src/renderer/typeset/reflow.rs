@@ -389,6 +389,7 @@ pub(super) fn reuse<S: Storage>(
     result.hidden_empty_paras = crate::storage::try_clone(&old.hidden_empty_paras, storage)?;
     result.pre_emitted_host_paras =
         crate::storage::try_clone(&old.pre_emitted_host_paras, storage)?;
+    result.offset_spent_hosts = crate::storage::try_clone(&old.offset_spent_hosts, storage)?;
     result.pre_emitted_host_heights =
         crate::storage::try_clone(&old.pre_emitted_host_heights, storage)?;
     result.pre_emitted_host_content_heights =

@@ -15,6 +15,24 @@ const HML_29: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
   <TAIL />
 </HWPML>"#;
 
+#[test]
+#[cfg(feature = "wasm-api")]
+fn blank_document_clears_hml_open_metadata() {
+    use rhwp::wasm_api::HwpDocument;
+
+    let mut doc = HwpDocument::new(HML_29.as_bytes()).unwrap();
+    assert_eq!(doc.get_source_format(), "hml");
+    assert_ne!(doc.get_hml_open_metadata(), "null");
+
+    doc.create_blank_document().unwrap();
+    assert_eq!(doc.get_source_format(), "hwp");
+    assert_eq!(doc.get_hml_open_metadata(), "null");
+    assert_eq!(doc.get_text_range(0, 0, 0, 4).unwrap(), "");
+
+    doc.insert_text(0, 0, 0, "새 문서").unwrap();
+    assert_eq!(doc.get_text_range(0, 0, 0, 4).unwrap(), "새 문서");
+}
+
 fn utf16le_bom(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xff, 0xfe];
     for unit in text.encode_utf16() {
@@ -232,15 +250,28 @@ fn does_not_detect_hwpml_named_xml_without_a_version_signature() {
 
 #[test]
 fn inline_controls_preserve_text_offsets_and_unsupported_paths() {
-    let xml = br#"<HWPML Version="2.91"><HEAD/><BODY><SECTION><P><TEXT CharShape="0"><CHAR>a</CHAR><EQUATION/><CHAR>b</CHAR><PICTURE/></TEXT></P></SECTION></BODY><TAIL><BINDATA/></TAIL></HWPML>"#;
+    let xml = br#"<HWPML Version="2.91"><HEAD/><BODY><SECTION><P><TEXT CharShape="0"><CHAR>a</CHAR><EQUATION/><CHAR>b</CHAR><ELLIPSE/></TEXT></P></SECTION></BODY><TAIL><BINDATA/></TAIL></HWPML>"#;
     let parsed = parse_hml(xml).expect("unsupported controls should not abort readable text");
     let paragraph = &parsed.document.sections[0].paragraphs[0];
 
     assert_eq!(paragraph.text, "ab");
     assert_eq!(paragraph.char_offsets, [0, 9]);
     assert!(matches!(paragraph.controls[0], Control::Equation(_)));
+
+    // #9031: 본문 PICTURE 는 이제 그림 컨트롤로 모델링되므로 미지원 경고 대상이 아니다.
+    // 미지원 인라인 경로는 아직 모델링하지 않는 ELLIPSE 로 계속 검사한다.
+    let picture_xml = br#"<HWPML Version="2.91"><HEAD/><BODY><SECTION><P><TEXT CharShape="0"><CHAR>a</CHAR><PICTURE/></TEXT></P></SECTION></BODY><TAIL/></HWPML>"#;
+    let picture_parsed = parse_hml(picture_xml).expect("inline PICTURE should parse");
+    assert!(picture_parsed.document.sections[0].paragraphs[0]
+        .controls
+        .iter()
+        .any(|control| matches!(control, Control::Picture(_))));
+    assert!(!picture_parsed
+        .warnings
+        .iter()
+        .any(|warning| warning.xml_path.ends_with("/PICTURE")));
     assert_eq!(parsed.metadata.resource_count, 1);
-    for path in ["/HWPML/BODY/SECTION/P/TEXT/PICTURE", "/HWPML/TAIL/BINDATA"] {
+    for path in ["/HWPML/BODY/SECTION/P/TEXT/ELLIPSE", "/HWPML/TAIL/BINDATA"] {
         assert!(
             parsed.warnings.iter().any(|warning| {
                 warning.code == HmlWarningCode::UnsupportedElement && warning.xml_path == path
@@ -547,14 +578,14 @@ fn preserves_tail_scriptcode_subtree_byte_verbatim_and_flags_warning_preserved()
 
 #[test]
 fn body_inline_unsupported_elements_are_not_envelope_preserved() {
-    let xml = br#"<HWPML Version="2.91"><HEAD/><BODY><SECTION><P><TEXT CharShape="0"><CHAR>a</CHAR><EQUATION/><CHAR>b</CHAR><PICTURE/></TEXT></P></SECTION></BODY><TAIL><BINDATA/></TAIL></HWPML>"#;
+    let xml = br#"<HWPML Version="2.91"><HEAD/><BODY><SECTION><P><TEXT CharShape="0"><CHAR>a</CHAR><EQUATION/><CHAR>b</CHAR><ELLIPSE/></TEXT></P></SECTION></BODY><TAIL><BINDATA/></TAIL></HWPML>"#;
     let parsed = parse_hml(xml).expect("unsupported controls should not abort readable text");
 
     assert!(!parsed
         .warnings
         .iter()
         .any(|warning| warning.xml_path.ends_with("/EQUATION")));
-    let path = "/HWPML/BODY/SECTION/P/TEXT/PICTURE";
+    let path = "/HWPML/BODY/SECTION/P/TEXT/ELLIPSE";
     let warning = parsed
         .warnings
         .iter()

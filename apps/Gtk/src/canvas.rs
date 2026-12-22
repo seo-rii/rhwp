@@ -7,13 +7,43 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-struct Layer(gdk::Texture, graphene::Rect);
+struct Layer(gdk::Texture, graphene::Rect, Page, Viewport);
 
 #[derive(Default)]
 struct Sheet {
     frame: Option<Layer>,
     band: Option<Layer>,
     attempted: Option<(Page, Viewport)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FailedFrame {
+    Discard,
+    RetryPreview,
+    Stop,
+}
+
+fn failed_frame(
+    page: Page,
+    target: Viewport,
+    frame: Option<(Page, Viewport)>,
+    band: Option<Page>,
+    first_attempt: bool,
+) -> FailedFrame {
+    if frame.is_some_and(|(old, _)| !old.same_content(page))
+        || band.is_some_and(|old| !old.same_content(page))
+    {
+        FailedFrame::Discard
+    } else if first_attempt
+        && let Some((_, source)) = frame
+        && source.zoom == target.zoom
+        && source.region == target.region
+        && source.scale < target.scale
+    {
+        FailedFrame::RetryPreview
+    } else {
+        FailedFrame::Stop
+    }
 }
 
 mod imp {
@@ -74,7 +104,8 @@ mod imp {
                 snapshot.append_color(&gdk::RGBA::WHITE, &paper);
                 snapshot.push_clip(&paper);
                 if let Some(sheet) = sheets.get(&index) {
-                    for Layer(texture, region) in [&sheet.frame, &sheet.band].into_iter().flatten()
+                    for Layer(texture, region, ..) in
+                        [&sheet.frame, &sheet.band].into_iter().flatten()
                     {
                         snapshot.append_texture(
                             texture,
@@ -127,18 +158,26 @@ impl PageCanvas {
     }
 
     pub fn set_geometry(&self, page: Page, zoom: f64) {
+        self.set_geometries(&[page], zoom);
+    }
+
+    pub fn set_geometries(&self, pages: &[Page], zoom: f64) {
+        let Some(&page) = pages.first() else { return };
         let (width, height) = {
             let mut layout = self.imp().layout.borrow_mut();
             if self.imp().zoom.get() == zoom
                 && layout.as_ref().is_some_and(|l| {
-                    l.count == page.count() && l.measured(page.index) == Some(page.size)
+                    l.count == page.count()
+                        && pages.iter().all(|p| l.measured(p.index) == Some(p.size))
                 })
             {
                 return;
             }
             let layout = layout.get_or_insert_with(|| DocumentLayout::new(page.count(), page.size));
             layout.count = page.count();
-            layout.measure(page.index, page.size);
+            for p in pages {
+                layout.measure(p.index, p.size);
+            }
             layout.extent(zoom)
         };
         self.imp().zoom.set(zoom);
@@ -152,6 +191,18 @@ impl PageCanvas {
         if let Some(layout) = self.imp().layout.borrow_mut().as_mut() {
             layout.invalidate(page.count());
         }
+    }
+
+    pub fn discard_provisional_layout(&self, page: Page) {
+        // The final page count can change fields on already painted sheets.
+        self.imp().sheets.borrow_mut().clear();
+        // Keep known heights as estimates. Rebuilding from the current sheet
+        // would also give every earlier page that sheet's paper size.
+        self.invalidate_layout(page);
+        let (first, last) = self.imp().visible.get();
+        let end = page.count().saturating_sub(1);
+        self.imp().visible.set((first.min(end), last.min(end)));
+        self.queue_draw();
     }
 
     pub fn visible_pages(&self) -> RangeInclusive<u32> {
@@ -257,7 +308,7 @@ impl PageCanvas {
 
     pub fn set_accessible_page(&self, page: Option<Page>, text: &str) {
         if let Some(p) = page {
-            self.set_accessible_label(p.index, p.count(), text);
+            self.set_accessible_label(p.index, p, text);
         } else {
             self.update_property(&[
                 gtk::accessible::Property::Label("문서"),
@@ -265,8 +316,8 @@ impl PageCanvas {
             ]);
         }
     }
-    pub fn set_accessible_label(&self, index: u32, count: u32, text: &str) {
-        let label = format!("문서 {}쪽, 전체 {}쪽", index + 1, count);
+    pub fn set_accessible_label(&self, index: u32, page: Page, text: &str) {
+        let label = page.accessible_label(index);
         self.update_property(&[
             gtk::accessible::Property::Label(&label),
             gtk::accessible::Property::Description(text),
@@ -289,13 +340,35 @@ impl PageCanvas {
             .and_then(|s| s.attempted)
             .is_some_and(|(old, v)| old.same_content(page) && view == v)
     }
-    pub fn mark_attempt(&self, page: Page, view: Viewport) {
-        self.imp()
-            .sheets
-            .borrow_mut()
-            .entry(page.index)
-            .or_default()
-            .attempted = Some((page, view));
+
+    pub fn preview_base(&self, page: Page) -> Option<Viewport> {
+        let sheets = self.imp().sheets.borrow();
+        let sheet = sheets.get(&page.index)?;
+        let Layer(_, _, previous, old) = sheet.frame.as_ref()?;
+        (sheet.band.is_none() && previous.same_content(page)).then_some(*old)
+    }
+
+    pub fn retry_failed_frame(&self, page: Page, view: Viewport) -> bool {
+        let mut sheets = self.imp().sheets.borrow_mut();
+        let sheet = sheets.entry(page.index).or_default();
+        let frame = sheet.frame.as_ref().map(|layer| (layer.2, layer.3));
+        let band = sheet.band.as_ref().map(|layer| layer.2);
+        // Consume the previous successful presentation. A retry with no
+        // intervening frame must stop even if the preview is still visible.
+        let first_attempt = sheet.attempted.take().is_some();
+        match failed_frame(page, view, frame, band, first_attempt) {
+            FailedFrame::Discard => {
+                sheet.frame = None;
+                sheet.band = None;
+                self.queue_draw();
+                true
+            }
+            FailedFrame::RetryPreview => true,
+            FailedFrame::Stop => {
+                sheet.attempted = Some((page, view));
+                false
+            }
+        }
     }
 
     pub fn set_frame(&self, page: Page, frame: Frame, view: Viewport, typing_band: bool) {
@@ -335,6 +408,8 @@ impl PageCanvas {
                 width as f32 * unit,
                 height as f32 * unit,
             ),
+            page,
+            view,
         );
         let mut sheets = self.imp().sheets.borrow_mut();
         let sheet = sheets.entry(page.index).or_default();
@@ -346,5 +421,51 @@ impl PageCanvas {
             sheet.attempted = Some((page, view));
         }
         self.queue_draw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewport::Rect;
+
+    #[test]
+    fn a_failed_replacement_discards_stale_pixels_and_retries_only_once() {
+        let page = Page::fixture(4, 1, 1, true);
+        let previous = Page::fixture(4, 1, 0, true);
+        let target = Viewport {
+            region: Rect {
+                x: 0.,
+                y: 0.,
+                width: 80.,
+                height: 60.,
+            },
+            zoom: 2.,
+            scale: 2.,
+        };
+        let preview = Viewport {
+            scale: 1.,
+            ..target
+        };
+        assert_eq!(
+            failed_frame(page, target, Some((previous, target)), Some(page), true),
+            FailedFrame::Discard
+        );
+        assert_eq!(
+            failed_frame(page, target, Some((page, target)), Some(previous), true),
+            FailedFrame::Discard
+        );
+        assert_eq!(
+            failed_frame(page, target, None, None, false),
+            FailedFrame::Stop
+        );
+        assert_eq!(
+            failed_frame(page, target, Some((page, preview)), None, true),
+            FailedFrame::RetryPreview
+        );
+        assert_eq!(
+            failed_frame(page, target, Some((page, preview)), None, false),
+            FailedFrame::Stop
+        );
     }
 }

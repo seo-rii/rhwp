@@ -157,6 +157,7 @@ pub(super) fn for_text(
             font_style_for_text(style),
             replay.custom_typefaces,
             replay.bundled_typefaces,
+            (sample.len() == ch.len_utf8()).then_some(style),
         ) else {
             if let Some(observer) = observer {
                 observer.missing(&style.font_family);

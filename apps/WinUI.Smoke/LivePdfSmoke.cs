@@ -2,6 +2,17 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Rhwp.WinUI;
 
+namespace Rhwp.WinUI
+{
+    internal sealed partial class NativeWorkerDispatcher
+    {
+        // Exercise a small background quota and the older ABI with the same
+        // real native library. No large PDF fixture is needed for the retry.
+        internal Task<byte[]> ExportWithLimitsAsync(LivePdfLimits limits, PageInfo page, int budget) =>
+            Dispatch(token => ExportPdf(limits, page, true, budget, token, null), default).Unwrap();
+    }
+}
+
 internal static class LivePdfSmoke
 {
     public static async Task RunAsync(bool expectExport, string? multipageDocument = null)
@@ -44,12 +55,22 @@ internal static class LivePdfSmoke
         using var invalid = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":"10000"}""");
         using var valid = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":10000}""");
         using var document = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":10000,"documentPdfExport":true,"maxDocumentPdfBytes":50000}""");
+        using var background = JsonDocument.Parse("""{"livePdfExport":true,"maxLivePdfPages":32,"maxLivePdfBytes":10000,"documentPdfExport":true,"maxDocumentPdfBytes":50000,"workerBackgroundPdf":true}""");
         Assert(LivePdfContract.Limits(missing.RootElement) is null &&
             LivePdfContract.Limits(disabled.RootElement) is null &&
             LivePdfContract.Limits(invalid.RootElement) is null &&
             LivePdfContract.Limits(valid.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: null } &&
-            LivePdfContract.Limits(document.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: 50000, DocumentProgress: false },
+            LivePdfContract.Limits(document.RootElement) is { MaxOutputBytes: 10000, MaxDocumentOutputBytes: 50000, DocumentProgress: false, Background: false } &&
+            LivePdfContract.Limits(background.RootElement) is { Background: true, MaxOutputBytes: 10000, MaxDocumentOutputBytes: 50000 },
             "PDF availability and negotiated budget");
+
+        Assert(LivePdfContract.IsCurrent(page, page with { Page = 0 }) &&
+            !LivePdfContract.IsCurrent(page, null) &&
+            !LivePdfContract.IsCurrent(page, page with { Target = new DocumentTarget(8, 3) }) &&
+            !LivePdfContract.IsCurrent(page, page with { Target = new DocumentTarget(7, 4) }) &&
+            !LivePdfContract.IsCurrent(page, page with { FontGeneration = 9 }) &&
+            !LivePdfContract.IsCurrent(page, page with { PageCount = 3 }),
+            "whole-document PDF ignores navigation but rejects a different document, revision, font or count");
 
         var reports = new List<(uint Done, uint Total)>();
         var progress = new PdfPageProgress(4, (done, total) => reports.Add((done, total)));
@@ -147,6 +168,8 @@ internal static class LivePdfSmoke
         EditResult undo = await worker.UndoAsync(edit.Target, token);
         Assert((await worker.ReadImeEditContextAsync(undo.Target, token)).Context.Text.Length == 0,
             "undo still targets the actual edit");
+        if (limits.Background && limits.MaxDocumentOutputBytes is int budget)
+            await CheckBackgroundAsync(worker, current with { Target = undo.Target }, limits, budget);
 
         await worker.CloseDocumentAsync(token, discardChanges: true);
         PageInfo first = await worker.OpenAsync(multipageDocument, token);
@@ -169,8 +192,99 @@ internal static class LivePdfSmoke
                 Assert(pages.Count == 0, "earlier native libraries keep whole-document export indeterminate");
             Assert(!document.AsSpan().SequenceEqual(next), "export all pages from the second-page viewport");
             await CheckPublishedAsync(document, token);
+            if (limits.Background)
+                await CheckShutdownAsync(worker, second, documentBudget);
         }
         Console.WriteLine($"Live PDF: current second page; unpublished edit export SHA256 {Convert.ToHexString(SHA256.HashData(pdf))}");
+    }
+
+    private static async Task CheckBackgroundAsync(NativeWorkerDispatcher worker, PageInfo page,
+        LivePdfLimits limits, int budget)
+    {
+        var viewport = new PageViewport(new RenderRegion(0, 0, 128, 128), 1, 1);
+        var reference = await worker.RenderAsync(page, viewport, default);
+        Task<byte[]> pdf = null!;
+        Task duplicate = null!;
+        Task save = null!;
+        Task<PageFrame> tile = null!;
+        // Queue together so the dispatcher cannot collect the PDF before the
+        // second submission. Either the tile or the PDF may finish first.
+        await worker.QueueStartupSmokeAction(() =>
+        {
+            pdf = worker.ExportDocumentPdfAsync(page, budget, default);
+            duplicate = worker.ExportPagePdfAsync(page, 1024 * 1024, default);
+            save = worker.PrepareSaveAsync(page.Target, DocumentFormat.Hwpx, default);
+            tile = worker.RenderAsync(page, viewport, default);
+        });
+        await RejectNative(duplicate, "PDF");
+        await RejectNative(save, "PDF");
+        LivePdfContract.ValidateBytes(await pdf);
+        Assert((await tile).Bgra.SequenceEqual(reference.Bgra), "tile during background PDF");
+
+        using var cancel = new CancellationTokenSource();
+        await worker.QueueStartupSmokeAction(() =>
+        {
+            pdf = worker.ExportDocumentPdfAsync(page, budget, cancel.Token);
+            _ = worker.QueueStartupSmokeAction(cancel.Cancel);
+            tile = worker.RenderAsync(page, viewport, default);
+        });
+        try
+        {
+            await pdf;
+            throw new Exception("Cancelled background PDF was returned.");
+        }
+        catch (OperationCanceledException) { }
+        Assert((await tile).Bgra.SequenceEqual(reference.Bgra), "tile after PDF cancellation");
+
+        if (limits.DocumentProgress)
+        {
+            await worker.QueueStartupSmokeAction(() =>
+            {
+                pdf = worker.ExportDocumentPdfAsync(page, budget, default,
+                    (_, _) => throw new IOException("progress interrupted"));
+                tile = worker.RenderAsync(page, viewport, default);
+            });
+            try
+            {
+                await pdf;
+                throw new Exception("A progress callback failure was lost.");
+            }
+            catch (IOException error) when (error.Message == "progress interrupted") { }
+            Assert((await tile).Bgra.SequenceEqual(reference.Bgra), "PDF callback interrupted a tile");
+        }
+
+        await worker.UseLegacyPollAsync();
+        LivePdfContract.ValidateBytes(await worker.ExportWithLimitsAsync(limits with { MaxOutputBytes = 1 }, page, budget));
+        LivePdfContract.ValidateBytes(await worker.ExportWithLimitsAsync(limits with { Background = false }, page, budget));
+        await RejectNative(worker.ExportDocumentPdfAsync(page, 1, default), "limitExceeded");
+
+        Task<EditResult> edit = null!;
+        await worker.QueueStartupSmokeAction(() =>
+        {
+            pdf = worker.ExportDocumentPdfAsync(page, budget, default);
+            edit = worker.ReplaceAsync(page.Target, "새 편집", default);
+        });
+        DocumentTarget later = (await edit).Target;
+        await RejectNative(pdf, "PDF");
+        Assert((await worker.ReadImeEditContextAsync(later, default)).Context.Text == "새 편집",
+            "late PDF completion preserves the newer edit");
+    }
+
+    private static async Task CheckShutdownAsync(NativeWorkerDispatcher worker, PageInfo page, int budget)
+    {
+        Task pdf = null!;
+        await worker.QueueStartupSmokeAction(() =>
+        {
+            pdf = worker.ExportDocumentPdfAsync(page, budget, default);
+            _ = worker.QueueStartupSmokeAction(() => _ = worker.CloseAsync());
+        });
+        try
+        {
+            await pdf;
+            throw new Exception("A pending PDF survived worker shutdown.");
+        }
+        catch (OperationCanceledException) { }
+        await worker.CloseAsync();
     }
 
     private static async Task CheckPublishedAsync(byte[] pdf, CancellationToken token)
@@ -194,6 +308,17 @@ internal static class LivePdfSmoke
             {
                 Assert(await DocumentFileStore.ReadFingerprintAsync(destination, token) == receipt.Fingerprint,
                     "existing PDF remains intact");
+            }
+            try
+            {
+                await DocumentFileStore.PublishAsync(destination, "cancelled"u8.ToArray(),
+                    receipt.Fingerprint, new CancellationToken(canceled: true));
+                throw new Exception("A cancelled replacement changed the destination.");
+            }
+            catch (OperationCanceledException)
+            {
+                Assert(await DocumentFileStore.ReadFingerprintAsync(destination, token) == receipt.Fingerprint &&
+                    Directory.GetFiles(directory.FullName).Length == 1, "cancelled PDF kept the original and no staging file");
             }
         }
         finally

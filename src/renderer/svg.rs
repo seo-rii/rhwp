@@ -47,6 +47,20 @@ fn implicit_symbol_svg(
         super::implicit_symbol::InkShape::Ellipse => format!(
             "<ellipse cx=\"{cx:.4}\" cy=\"{cy:.4}\" rx=\"{rx:.4}\" ry=\"{ry:.4}\" {attrs}/>\n"
         ),
+        super::implicit_symbol::InkShape::CircledRightArrow => {
+            let (angle, points) = super::implicit_symbol::circled_right_arrow(cx, cy, rx, ry);
+            let left = cx + rx * angle.cos();
+            let dy = ry * angle.sin();
+            let mut path = format!(
+                "M{left:.4} {:.4} A{rx:.4} {ry:.4} 0 1 1 {left:.4} {:.4}",
+                cy - dy,
+                cy + dy,
+            );
+            for (x, y) in points {
+                path.push_str(&format!(" L{x:.4} {y:.4}"));
+            }
+            format!("<path d=\"{path}Z\" {attrs}/>\n")
+        }
         super::implicit_symbol::InkShape::Diamond => {
             let [(lx, ly), (tx, ty), (rx, ry), (bx, by)] =
                 super::implicit_symbol::diamond_vertices(cx, cy, rx, ry);
@@ -1272,18 +1286,14 @@ impl SvgRenderer {
                         node.bbox.x, node.bbox.y,
                     ));
                 }
-                let equation_svg = if self.profile == crate::paint::RenderProfile::Print {
-                    std::borrow::Cow::Owned(
-                        super::equation::svg_render::render_equation_svg_with_fallback(
-                            &eq.layout_box,
-                            &eq.color_str,
-                            eq.font_size,
-                            &|family, glyph| self.source_font_coverage.covers(family, glyph),
-                        ),
-                    )
-                } else {
-                    std::borrow::Cow::Borrowed(&*eq.svg_content)
-                };
+                #[cfg(not(target_arch = "wasm32"))]
+                self.prepare_embedded_equation_font_coverage(&eq.svg_content);
+                let equation_svg = super::equation::svg_render::render_equation_svg_with_fallback(
+                    &eq.layout_box,
+                    &eq.color_str,
+                    eq.font_size,
+                    &|family, glyph| self.source_font_coverage.covers(family, glyph),
+                );
                 self.output.push_str(&equation_svg);
                 self.output.push_str("</g>\n");
                 // 폰트 임베딩: 수식에서 사용된 글자 수집
@@ -1577,6 +1587,16 @@ impl SvgRenderer {
             }
         }
 
+        let group_transform = match &node.node_type {
+            RenderNodeType::Group(group) => group.paint_transform,
+            _ => None,
+        };
+        if let Some([a, b, c, d, e, f]) = group_transform {
+            self.output.push_str(&format!(
+                "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\">\n"
+            ));
+        }
+
         // [Issue #1167] 자식을 z-order plane 순서로 순회한다.
         // SVG 는 후순위가 위로 합성되므로, BehindText 그림(워터마크)은 본문(Flow)
         // 보다 먼저, InFrontOfText 그림(직인 등)은 본문보다 나중에 그려야 한다.
@@ -1599,6 +1619,10 @@ impl SvgRenderer {
             for child in &node.children {
                 self.render_node(child);
             }
+        }
+
+        if group_transform.is_some() {
+            self.output.push_str("</g>\n");
         }
 
         // 디버그 오버레이: skip 깊이 복원
@@ -3948,16 +3972,14 @@ impl Renderer for SvgRenderer {
                     if super::text_glyph_visibility::is_nonprinting_cluster(cluster_str) {
                         continue;
                     }
-                    if cluster_str == "․" {
-                        if let Some(ink) =
-                            super::render_tree::fullwidth_onepoint_ink(style, font_size)
-                        {
-                            self.output.push_str(&format!(
+                    if let Some(ink) =
+                        super::render_tree::fallback_point_ink(cluster_str, style, font_size)
+                    {
+                        self.output.push_str(&format!(
                             "<ellipse cx=\"{:.4}\" cy=\"{:.4}\" rx=\"{:.4}\" ry=\"{:.4}\" fill=\"{}\"/>\n",
-                            x + char_positions[*char_idx] + ink.center_x + dx,
+                            x + cluster_x(*char_idx, cluster_str) + ink.center_x + dx,
                             y - ink.above_baseline + dy, ink.radius_x, ink.radius_y, shadow_color));
-                            continue;
-                        }
+                        continue;
                     }
                     if let Some((shape, cx, cy, rx, ry)) =
                         super::implicit_symbol::ink(symbol_sources.as_deref(), *char_idx, style)
@@ -4144,17 +4166,16 @@ impl Renderer for SvgRenderer {
                     ));
                     continue;
                 }
-                if cluster_str == "․" {
-                    if let Some(ink) = super::render_tree::fullwidth_onepoint_ink(style, font_size)
-                    {
-                        let origin = x + char_positions[*char_idx];
-                        self.output.push_str(&format!(
+                if let Some(ink) =
+                    super::render_tree::fallback_point_ink(cluster_str, style, font_size)
+                {
+                    let origin = x + cluster_x(*char_idx, cluster_str);
+                    self.output.push_str(&format!(
                             "<ellipse cx=\"{:.4}\" cy=\"{:.4}\" rx=\"{:.4}\" ry=\"{:.4}\" fill=\"{}\"/>\n",
                             origin + ink.center_x, y - ink.above_baseline, ink.radius_x, ink.radius_y, color));
-                        // 원문 문자·오프셋과 검색 가능성을 보존한다.
-                        self.output.push_str(&format!("<text x=\"{origin:.4}\" y=\"{y:.4}\" font-size=\"{font_size}\" fill-opacity=\"0\">․</text>\n"));
-                        continue;
-                    }
+                    // 원문 문자·오프셋과 검색 가능성을 보존한다.
+                    self.output.push_str(&format!("<text x=\"{origin:.4}\" y=\"{y:.4}\" font-size=\"{font_size}\" fill-opacity=\"0\">{cluster_str}</text>\n"));
+                    continue;
                 }
                 if is_middle_dot(cluster_str) {
                     let adv = cluster_advance(*char_idx, cluster_str);

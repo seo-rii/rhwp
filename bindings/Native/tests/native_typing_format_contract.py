@@ -112,11 +112,16 @@ def run(library):
         expect_context("앞😀한뒤")
         assert edit("redo")["selection"] == caret(0, 4)
         assert format_at(entered) == applied
-        assert format_at(caret(0, 4)) == base
+        # A caret inherits the preceding character. The following "뒤" keeps
+        # its own style even after undo/redo of the Korean composition.
+        assert format_at(caret(0, 4)) == applied
         set_format(textColor="#abcd12")
-        command("moveLeft")
-        command("moveRight")
-        assert format_at(caret(0, 4)) == base
+        assert format_at(caret(0, 4)) == {**applied, "textColor": uniform("#abcd12")}
+        assert command("moveLeft")["selection"] == caret(0, 3)
+        assert command("moveRight")["selection"] == caret(0, 4)
+        assert format_at(caret(0, 4)) == applied
+        assert format_at(selection_at(caret(0)["focus"], 4, 5)) == base
+        assert format_at(caret(0, 5)) == base
 
         new_document()
         assert capabilities["characterFontLanguageSlots"]

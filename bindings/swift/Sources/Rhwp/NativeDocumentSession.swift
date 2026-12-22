@@ -27,6 +27,8 @@ public struct NativeDocumentState {
     public let revision: UInt64
     public let fontGeneration: UInt64
     public let pageCount: Int
+    public let pageCountComplete: Bool
+    public let layoutGeneration: UInt64
     public let isDirty: Bool
     public let canUndo: Bool
     public let canRedo: Bool
@@ -38,6 +40,15 @@ public struct NativeDocumentState {
         revision = try nativeNumber(value, "revision")
         fontGeneration = try nativeNumber(value, "fontGeneration")
         pageCount = try nativeInt(value, "pageCount")
+        // Older workers publish only fully laid-out documents.
+        if let raw = value["pageCountComplete"] {
+            guard let complete = raw as? Bool else { throw RhwpNativeHostError.invalidResponse }
+            pageCountComplete = complete
+        } else { pageCountComplete = true }
+        layoutGeneration = value["layoutGeneration"] == nil ? 0 : try nativeNumber(value, "layoutGeneration")
+        guard pageCountComplete || (pageCount > 0 && value["layoutGeneration"] != nil) else {
+            throw RhwpNativeHostError.invalidResponse
+        }
         isDirty = value["isDirty"] as? Bool ?? false
         canUndo = value["canUndo"] as? Bool ?? false
         canRedo = value["canRedo"] as? Bool ?? false
@@ -46,8 +57,13 @@ public struct NativeDocumentState {
     }
     var target: [String: Any] { ["documentId": documentID, "revision": revision] }
 
+    func matchesLayout(_ other: Self?) -> Bool {
+        documentID == other?.documentID && revision == other?.revision &&
+        fontGeneration == other?.fontGeneration && layoutGeneration == other?.layoutGeneration
+    }
+
     func matchesPageContentContext(_ other: Self?) -> Bool {
-        documentID == other?.documentID && revision == other?.revision && fontGeneration == other?.fontGeneration
+        pageCountComplete && other?.pageCountComplete == true && matchesLayout(other)
     }
 }
 
@@ -60,6 +76,7 @@ public struct NativeRasterFrame {
     public let originY: Int
     public let scale: Double
     public let revision: UInt64
+    public let layoutGeneration: UInt64
 }
 
 public struct NativeImeSnapshot {
@@ -159,6 +176,8 @@ public final class NativeDocumentSession {
     public var isDirty: Bool { (state?.isDirty ?? false) && !isPristineBlank }
 
     private let owner: NativeWorkerOwner
+    private let viewportOpen: Bool
+    private let pageSizeLimit: Int
     private let samplingBorder: Int
     private let pdfLayouts: [String]
     private let pdfOutputLimit: Int
@@ -166,14 +185,24 @@ public final class NativeDocumentSession {
     private let watermarkEdit: Bool
     public let clipboardFragmentLimit: Int
     private var operationTail: Task<Void, Never>?
+    private var inputTail: Task<Void, Never>?
+    private var opening: Task<Void, Error>?
+    private enum PendingPreview { case activate, notify }
+    private var pendingPreview: PendingPreview?
     private var closing = false
     private var closeTask: Task<Void, Error>?
 
-    public init() throws {
-        let capabilities = try Rhwp.sessionCapabilities()
+    public convenience init() throws {
+        try self.init(capabilities: Rhwp.sessionCapabilities())
+    }
+
+    init(capabilities: [String: Any]) throws {
         guard capabilities["workerWait"] as? Bool == true, capabilities["renderTiledRegion"] as? Bool == true else {
             throw RhwpNativeHostError.failed(code: "unsupported", message: "네이티브 Skia 문서 엔진이 필요합니다.")
         }
+        viewportOpen = capabilities["workerOpenViewport"] as? Bool == true
+        pageSizeLimit = capabilities["pageSizes"] as? Bool == true
+            ? min(256, max(0, capabilities["maxPageSizes"] as? Int ?? 0)) : 0
         samplingBorder = capabilities["workerTileSampling"] as? Bool == true ? 2 : 0
         pdfLayouts = capabilities["pdfImportLayouts"] as? [String] ?? []
         pdfOutputLimit = capabilities["documentPdfExport"] as? Bool == true
@@ -192,7 +221,12 @@ public final class NativeDocumentSession {
         }
     }
 
-    private func enqueue<T>(_ body: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
+    private func enqueue<T>(isOpen: Bool = false, _ body: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
+        // Do not replay input or a save against the eventual document when the
+        // user acted on a preview. Only read-only size and tile requests bypass this queue.
+        if !isOpen && (opening != nil || state?.pageCountComplete == false) {
+            return Task { throw RhwpNativeHostError.failed(code: "layoutPending", message: "문서의 쪽 구성을 완료한 뒤 다시 시도해 주세요.") }
+        }
         let previous = operationTail
         let operation = Task { @MainActor in
             await previous?.value
@@ -200,6 +234,9 @@ public final class NativeDocumentSession {
             return try await body()
         }
         operationTail = Task { @MainActor in _ = try? await operation.value }
+        // Closing must see any pending edit, but must be able to cancel a
+        // read-only preview without first paginating the rest of the file.
+        if !isOpen { inputTail = operationTail }
         return operation
     }
 
@@ -222,38 +259,115 @@ public final class NativeDocumentSession {
     }
 
     public func open(_ bytes: Data? = nil, pdfLayout: NativePDFLayout? = nil) async throws {
-        try await queued { [self] in
+        try await open(bytes, pdfLayout: pdfLayout, preview: false)
+    }
+
+    func openForDisplay(_ bytes: Data?, pdfLayout: NativePDFLayout? = nil) async throws {
+        try await open(bytes, pdfLayout: pdfLayout, preview: viewportOpen)
+    }
+
+    private func open(_ bytes: Data?, pdfLayout: NativePDFLayout?, preview: Bool) async throws {
+        try Task.checkCancellation()
+        opening?.cancel()
+        let task = enqueue(isOpen: true) { [self] in
+            try Task.checkCancellation()
+            guard !isDirty else {
+                throw RhwpNativeHostError.failed(code: "invalidState", message: "변경한 문서를 저장한 뒤 열어 주세요.")
+            }
             let reply: [String: Any]
-            let layout = try NativePDFLayout.detect(bytes, requested: pdfLayout)
-            if let bytes {
-                var request: [String: Any] = ["op": "workerOpen", "replace": NSNull()]
-                if let layout {
-                    guard pdfLayouts.contains(layout.rawValue) else {
-                        throw RhwpNativeHostError.failed(code: "unsupported", message: "이 문서 엔진은 선택한 PDF 열기 방식을 지원하지 않습니다.")
+            let layout: NativePDFLayout?
+            do {
+                layout = try NativePDFLayout.detect(bytes, requested: pdfLayout)
+                let replace: Any = state.map { $0.target as Any } ?? NSNull()
+                if let bytes {
+                    let op = preview && layout == nil ? "workerOpenViewport" : "workerOpen"
+                    var request: [String: Any] = ["op": op, "replace": replace]
+                    if let layout {
+                        guard pdfLayouts.contains(layout.rawValue) else {
+                            throw RhwpNativeHostError.failed(code: "unsupported", message: "이 문서 엔진은 선택한 PDF 열기 방식을 지원하지 않습니다.")
+                        }
+                        request["pdfLayout"] = layout.rawValue
                     }
-                    request["pdfLayout"] = layout.rawValue
+                    reply = try await owner.open(request, data: bytes)
+                } else { reply = try await submit(["op": "new", "replace": replace]) }
+            } catch {
+                // A rejected replacement leaves the old worker document intact.
+                // If its open was interrupted, finish the visible HWP preview
+                // before returning the replacement error to the caller.
+                if let pendingPreview, let visible = state, !closing, !Task.isCancelled {
+                    switch pendingPreview {
+                    case .activate:
+                        try await activate(visible, layout: nil)
+                    case .notify:
+                        self.pendingPreview = nil
+                        didChange?()
+                    }
                 }
-                reply = try await owner.request(request, data: bytes)
-            } else { reply = try await submit(["op": "new", "replace": NSNull()]) }
-            guard let info = reply["info"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
-            state = try NativeDocumentState(info)
+                throw error
+            }
+            guard !closing else { throw CancellationError() }
+            guard reply["kind"] as? String == "info", let info = reply["info"] as? [String: Any] else {
+                throw RhwpNativeHostError.invalidResponse
+            }
+            let opened = try NativeDocumentState(info)
+            state = opened
+            caret = nil; ime = nil; selectionRects = []; markedRects = []
             isUntitled = bytes == nil
             isPristineBlank = bytes == nil
-            // A fixed-layout PDF may have no editable first position. Keep the
-            // viewer until the user clicks text, when submitSelection begins editing.
-            if layout == .fidelity {
-                try await refresh()
-                return
-            }
-            let snapshot = try await send("accessibility", ["request": ["maxNodes": 1]])
-            if let nodes = (snapshot["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]],
-               let start = nodes.compactMap({ $0["start"] as? [String: Any] }).first {
-                _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
-            } else if bytes == nil {
-                let start = NativeTextPosition().json
-                _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
-            }
+            pendingPreview = opened.pageCountComplete ? nil : .activate
+            try await activate(opened, layout: layout)
+        }
+        opening = task
+        defer { if opening == task { opening = nil } }
+        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func activate(_ opened: NativeDocumentState, layout: NativePDFLayout?) async throws {
+        try Task.checkCancellation()
+        if !opened.pageCountComplete { try await followLayout(opened) }
+        // A fixed-layout PDF may have no editable first position. Keep the
+        // viewer until the user clicks text, when submitSelection begins editing.
+        if layout == .fidelity {
             try await refresh()
+            return
+        }
+        let snapshot = try await send("accessibility", ["request": ["maxNodes": 1]])
+        try Task.checkCancellation()
+        if let nodes = (snapshot["snapshot"] as? [String: Any])?["nodes"] as? [[String: Any]],
+           let start = nodes.compactMap({ $0["start"] as? [String: Any] }).first {
+            _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
+        } else if isUntitled {
+            let start = NativeTextPosition().json
+            _ = try await send("beginEdit", ["selection": ["anchor": start, "focus": start]])
+        }
+        try await refresh()
+        // A cancelled refresh adopts the worker state but skips didChange.
+        // A rejected replacement must publish it without beginning another edit.
+        if pendingPreview != nil { pendingPreview = .notify }
+        try Task.checkCancellation()
+        pendingPreview = nil
+    }
+
+    private func followLayout(_ initial: NativeDocumentState) async throws {
+        var current = initial
+        didChange?()
+        while !current.pageCountComplete {
+            // The worker advances pagination while idle. Accessibility, selection,
+            // and editing would synchronously force the remaining pages.
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let reply = try await submit(["op": "info"])
+            try Task.checkCancellation()
+            guard !closing, current.matchesLayout(state) else { throw CancellationError() }
+            guard let info = reply["info"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
+            let next = try NativeDocumentState(info)
+            guard current.documentID == next.documentID, current.revision == next.revision,
+                  current.fontGeneration == next.fontGeneration, next.layoutGeneration >= current.layoutGeneration,
+                  next.pageCount >= current.pageCount || next.layoutGeneration > current.layoutGeneration
+            else { throw RhwpNativeHostError.invalidResponse }
+            let changed = current.pageCount != next.pageCount || current.layoutGeneration != next.layoutGeneration
+            current = next
+            state = next
+            if changed && !next.pageCountComplete { didChange?() }
         }
     }
 
@@ -280,7 +394,7 @@ public final class NativeDocumentSession {
            let focus = ime.position(atUTF16: NSMaxRange(marked)), marked.length > 0 {
             markedRects = (try? await send("selectionRects", ["selection": ["anchor": anchor, "focus": focus]])["rects"] as? [[String: Any]]) ?? []
         } else { markedRects = [] }
-        didChange?()
+        if !closing && !Task.isCancelled { didChange?() }
     }
 
     private func adopt(_ reply: [String: Any]) async throws {
@@ -296,7 +410,7 @@ public final class NativeDocumentSession {
     }
 
     func supportsPageContent(_ kind: NativePageContentKind) -> Bool {
-        kind == .watermark ? watermarkEdit : headerFooterEdit
+        state?.pageCountComplete == true && (kind == .watermark ? watermarkEdit : headerFooterEdit)
     }
 
     private func requirePageContentContext(_ expected: NativeDocumentState) throws -> NativeDocumentState {
@@ -344,7 +458,7 @@ public final class NativeDocumentSession {
     /// return values. An occupied owner returns immediately; the cached caret
     /// remains available during background layout.
     func inputGeometry(_ op: String, _ arguments: [String: Any]) -> [String: Any]? {
-        guard (op == "hitTest" || op == "caretRect"), !closing, let state else { return nil }
+        guard (op == "hitTest" || op == "caretRect"), !closing, let state, state.pageCountComplete else { return nil }
         var command = arguments
         command["op"] = op
         command["target"] = state.target
@@ -474,13 +588,69 @@ public final class NativeDocumentSession {
 
     var tileSamplingBorder: Int { samplingBorder }
 
+    // Like raster, this read must not wait behind the still-opening editor.
+    // Limit the request to ready pages in the current viewport.
+    func pageSizes(from first: Int, count: Int, expected: NativeDocumentState) async throws -> [CGSize] {
+        try await readPageSizes(from: first, count: count, expected: expected, request: send)
+    }
+
+    func readPageSizes(from first: Int, count: Int, expected: NativeDocumentState,
+                       request: (String, [String: Any]) async throws -> [String: Any]) async throws -> [CGSize] {
+        guard !closing, !Task.isCancelled, expected.matchesLayout(state) else { throw CancellationError() }
+        guard (0..<expected.pageCount).contains(first), count > 0 else { throw RhwpNativeHostError.invalidResponse }
+        let limit = min(count, expected.pageCount - first, max(1, pageSizeLimit))
+
+        func validate(_ reply: [String: Any]) throws {
+            guard !closing, !Task.isCancelled, expected.matchesLayout(state),
+                  let target = reply["target"] as? [String: Any],
+                  try nativeNumber(target, "documentId") == expected.documentID,
+                  try nativeNumber(target, "revision") == expected.revision else { throw CancellationError() }
+        }
+        func parseSize(_ size: [String: Any]) throws -> CGSize {
+            guard let width = size["width"] as? Double, let height = size["height"] as? Double,
+                  width.isFinite, height.isFinite, width > 0, height > 0 else { throw RhwpNativeHostError.invalidResponse }
+            return CGSize(width: width, height: height)
+        }
+        if pageSizeLimit > 0 {
+            do {
+                let reply = try await request("pageSizes", ["firstPage": first, "pageCount": limit])
+                try validate(reply)
+                guard reply["kind"] as? String == "pageSizes", try nativeInt(reply, "firstPage") == first,
+                      let batch = reply["sizes"] as? [[String: Any]], batch.count == limit
+                else { throw RhwpNativeHostError.invalidResponse }
+                return try batch.map(parseSize)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // A later sheet may be unavailable even when the visible one is valid.
+                // Retry only that first sheet, once, against the same layout.
+                guard !closing, !Task.isCancelled, expected.matchesLayout(state) else { throw CancellationError() }
+                guard limit > 1 else { throw error }
+            }
+        }
+        let reply = try await request("pageSize", ["page": first])
+        try validate(reply)
+        guard reply["kind"] as? String == "pageSize", try nativeInt(reply, "page") == first,
+              let size = reply["size"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
+        return [try parseSize(size)]
+    }
+
     public func raster(page: Int, x: Double, y: Double, width: Double, height: Double,
                        scale: Double, displayTile: Bool = false) async throws -> NativeRasterFrame {
-        guard let before = state else { throw RhwpNativeHostError.invalidResponse }
+        try Task.checkCancellation()
+        guard let before = state, (0..<before.pageCount).contains(page) else { throw RhwpNativeHostError.invalidResponse }
         var arguments: [String: Any] = ["page": page, "fontGeneration": before.fontGeneration,
             "region": ["x": x, "y": y, "width": width, "height": height], "scale": scale]
         if displayTile && samplingBorder != 0 { arguments["samplingBorder"] = samplingBorder }
         let frame = try await send("renderTiledRegion", arguments)
+        guard !closing, !Task.isCancelled, before.matchesLayout(state), frame["kind"] as? String != "skipped"
+        else { throw CancellationError() }
+        guard frame["kind"] as? String == "frame" else { throw RhwpNativeHostError.invalidResponse }
+        let generation = frame["layoutGeneration"] == nil ? 0 : try nativeNumber(frame, "layoutGeneration")
+        guard try nativeNumber(frame, "documentId") == before.documentID,
+              try nativeNumber(frame, "revision") == before.revision,
+              try nativeNumber(frame, "fontGeneration") == before.fontGeneration,
+              generation == before.layoutGeneration else { throw CancellationError() }
         let width = try nativeInt(frame, "width"), height = try nativeInt(frame, "height")
         let stride = try nativeInt(frame, "stride"), length = try nativeInt(frame, "byteLength")
         let (expected, overflow) = height.multipliedReportingOverflow(by: stride)
@@ -491,7 +661,8 @@ public final class NativeDocumentSession {
         else { throw RhwpNativeHostError.invalidBufferLength }
         return NativeRasterFrame(pixels: pixels, width: width, height: height, stride: stride,
             originX: frame["originX"] as? Int ?? Int((x * scale).rounded(.down)),
-            originY: frame["originY"] as? Int ?? Int((y * scale).rounded(.down)), scale: scale, revision: before.revision)
+            originY: frame["originY"] as? Int ?? Int((y * scale).rounded(.down)), scale: scale,
+            revision: before.revision, layoutGeneration: generation)
     }
 
     /// Export the current revision without acknowledging a native document save.
@@ -551,11 +722,12 @@ public final class NativeDocumentSession {
     }
 
     /// Wait for input callbacks already delivered by the operating system.
-    public func drainInput() async { await operationTail?.value }
+    public func drainInput() async { await inputTail?.value }
 
     public func close() async throws {
         if let closeTask { return try await closeTask.value }
         closing = true
+        opening?.cancel()
         didChange = nil
         let task = Task { [owner] in try await owner.close() }
         closeTask = task

@@ -1,5 +1,5 @@
 //! 관계형·고정형: 합성 PageLayerTree와 new_blank 문서의 crop 동등성, 고정 타일 겹침, LRU 용량·무효화 계약.
-//! 주석 갱신: 2026-11-07T12:39:55+09:00; 직전 파일 커밋: 2026-11-06T18:07:14+09:00 (0d70e975806ef52eca1506b960f80a23dd0f9aa5).
+//! 주석 갱신 2026-12-19T22:19:01+09:00. 직전 파일 커밋 2026-12-18T00:54:39+09:00 (b6d149045583dbf54bffae4a8a87ff3bc1476444).
 //! 실물 페이지의 조판 좌표를 고정하는 검사가 아니므로 이 assertion의 raw 시각 측정값은 비해당이다.
 //! 합성 알고리즘 계약과 별도의 Native/fresh WASM 실물 검증을 구분한다.
 //! 근거: mydocs/pr/assets/seo_rii_20261030/README.md.
@@ -917,6 +917,135 @@ fn session_with_pages(pages: usize) -> NativeDocumentSession {
 fn page_bytes(session: &NativeDocumentSession, page: u32, scale: f64) -> usize {
     let size = session.page_size(page).unwrap();
     (size.width * scale).ceil() as usize * (size.height * scale).ceil() as usize * 4
+}
+
+#[test]
+fn transient_exact_windows_keep_clipped_ink_and_fractional_page_pixels() {
+    let renderer = SkiaLayerRenderer::new().with_cache_limits(0, 0);
+    // The fractional clip protects a translucent ellipse and a gradient.
+    // Disabling it must not substitute the layer's estimated layout bounds.
+    let mut tree = page();
+    for scale in [0.75, 1.0, 1.25, 2.0] {
+        for clip in [true, false] {
+            tree.output_options.clip_enabled = clip;
+            let options = RasterRenderOptions {
+                scale,
+                transparent: true,
+                ..Default::default()
+            };
+            let full = renderer.render_pixels_with_options(&tree, options).unwrap();
+            for region in [
+                request(),
+                RasterRegion {
+                    x: -2.25,
+                    y: -1.5,
+                    ..request()
+                },
+                RasterRegion {
+                    x: 37.5,
+                    y: 25.5,
+                    ..request()
+                },
+            ] {
+                let actual = renderer
+                    .render_region_pixels_with_options(&tree, region, options)
+                    .unwrap();
+                assert_crop(&full, &actual, [0; 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn transient_exact_regions_keep_origin_and_never_enter_the_page_cache() {
+    let session = session(false);
+    for (limit, scale) in [
+        (0, 1.0),
+        (64 * 1024, 1.25),
+        (DEFAULT_REGION_CACHE_BYTES, 2.0),
+    ] {
+        session.set_region_cache_limit(limit).unwrap();
+        let page = session.render_page(0, scale).unwrap();
+        let size = session.page_size(0).unwrap();
+        let page_pixels = page_bytes(&session, 0, scale) as u64 / 4;
+        assert!(page_pixels * 4 > limit as u64);
+        // The first window is in the paper margin. The last one must reach
+        // the bottom-right page corner and include clear padding beyond it.
+        for (index, region) in [
+            request(),
+            RasterRegion {
+                x: -3.5,
+                y: -0.25,
+                ..request()
+            },
+            RasterRegion {
+                x: 509.75 / scale,
+                y: 511.75 / scale,
+                ..request()
+            },
+            RasterRegion {
+                x: size.width - 1.,
+                y: size.height - 1.,
+                ..request()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = session.region_cache_stats();
+            let frame = session.render_region(0, region, scale).unwrap();
+            let after = session.region_cache_stats();
+            assert_eq!(after.replays, before.replays + 1);
+            assert_eq!(after.bypassed_oversized, before.bypassed_oversized + 1);
+            assert_eq!(
+                (after.entries, after.retained_bytes, after.tile_entries),
+                (0, 0, 0)
+            );
+            let work = after.exact_replay_pixels - before.exact_replay_pixels;
+            assert!(work > 0 && work <= page_pixels);
+            if index < 2 {
+                assert!(
+                    work < page_pixels / 4,
+                    "margin used {work} of {page_pixels}"
+                );
+            } else if index == 3 {
+                assert_eq!(work, page_pixels);
+            }
+            assert_crop(
+                &page.pixels,
+                &RasterRegionPixels {
+                    pixels: frame.pixels,
+                    origin_x: frame.origin_x,
+                    origin_y: frame.origin_y,
+                },
+                [255; 4],
+            );
+        }
+    }
+    session
+        .set_region_cache_limit(DEFAULT_REGION_CACHE_BYTES)
+        .unwrap();
+    let before = session.region_cache_stats();
+    session.render_region(0, request(), 1.).unwrap();
+    let cold = session.region_cache_stats();
+    assert_eq!(cold.entries, 1);
+    assert_eq!(
+        cold.exact_replay_pixels - before.exact_replay_pixels,
+        page_bytes(&session, 0, 1.) as u64 / 4
+    );
+    session
+        .render_region(
+            0,
+            RasterRegion {
+                x: 510.,
+                ..request()
+            },
+            1.,
+        )
+        .unwrap();
+    let warm = session.region_cache_stats();
+    assert_eq!(warm.hits, cold.hits + 1);
+    assert_eq!(warm.exact_replay_pixels, cold.exact_replay_pixels);
 }
 
 #[test]

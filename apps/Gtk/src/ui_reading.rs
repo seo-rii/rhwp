@@ -73,6 +73,7 @@ impl ReadingPanel {
         self.current.take();
         self.awaiting.take();
         self.updating.set(true);
+        self.heading.set_label("본문 텍스트 읽기");
         self.change.set(self.change.get().wrapping_add(1));
         self.text.set_text("");
         self.text.set_placeholder_text(Some("현재 쪽을 읽는 중…"));
@@ -184,7 +185,7 @@ impl Viewer {
         menu.append(Some("본문 텍스트 읽기…"), Some("win.read-text"));
         self.action(app, "read-text", &["F7"], |ui| {
             let state = ui.state.borrow();
-            if state.page.is_none() || state.file_busy() {
+            if state.page.is_none() || state.file_busy() || !ui.require_complete_layout() {
                 return;
             }
             ui.reader.frame.set_visible(true);

@@ -21,6 +21,7 @@ public sealed partial class DocumentEditor
     private const double DocumentEndWidth = 120;
     private ContinuousPageLayout? continuousPages;
     private uint? preferredViewportPage;
+    private CancellationTokenSource? viewportLayoutRequest;
     private readonly Dictionary<uint, PageSurface> pageSurfaces = [];
     private ulong? firstPaintDocument;
     private uint? pendingPriorityRenderPage;
@@ -51,6 +52,8 @@ public sealed partial class DocumentEditor
 
     private void ResetContinuousPages()
     {
+        viewportLayoutRequest?.Cancel();
+        viewportLayoutRequest = null;
         ResetPresentationMetrics();
         ClearPageHover();
         ClearChatPreview();
@@ -93,6 +96,68 @@ public sealed partial class DocumentEditor
                 RestoreReadingAnchor(layout, saved);
         }
         RefreshViewportOverlays(current);
+        if (!current.PageCountComplete && viewportLayoutRequest is null)
+            _ = FollowViewportLayoutAsync(current.Target);
+    }
+
+    private async Task FollowViewportLayoutAsync(DocumentTarget target)
+    {
+        using var request = new CancellationTokenSource();
+        viewportLayoutRequest = request;
+        try
+        {
+            // Leave the dispatch thread free for the first tile and scrolling.
+            while (!closing && page is { PageCountComplete: false } active && active.Target == target)
+            {
+                await Task.Delay(80, request.Token);
+                if (closing || page is not { PageCountComplete: false } before || before.Target != target)
+                    return;
+                PageInfo? next;
+                try
+                {
+                    next = await worker.RefreshViewportAsync(before, request.Token);
+                }
+                catch (WorkerQueueFullException)
+                {
+                    // A progress query can yield to input and visible tiles.
+                    continue;
+                }
+                if (closing || request.IsCancellationRequested || page is not { } shown || shown.Target != target)
+                    return;
+                if (next is null || before.Page != shown.Page)
+                    continue;
+
+                // Growing a prefix preserves its pixels. Retraction or final
+                // total-page fields require a new set even at the same revision.
+                if (next.LayoutGeneration != shown.LayoutGeneration || next.FontGeneration != shown.FontGeneration)
+                {
+                    renderRequest?.Cancel();
+                    tilePlan = null;
+                    pageSurfaces.Clear();
+                    PageLayers.Children.Clear();
+                }
+                page = next;
+                SetPageSize(next);
+                RefreshButtons();
+                QueueRender(priorityPage: next.Page);
+            }
+        }
+        catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
+        {
+        }
+        catch (Exception error)
+        {
+            if (!closing && !request.IsCancellationRequested && page?.Target == target)
+            {
+                CompleteFirstPaint(target.DocumentId);
+                StatusText.Text = "나머지 쪽을 불러올 수 없습니다. " + error.Message;
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(viewportLayoutRequest, request))
+                viewportLayoutRequest = null;
+        }
     }
 
     private PageViewAnchor CaptureReadingAnchor(ContinuousPageLayout layout)
@@ -138,9 +203,9 @@ public sealed partial class DocumentEditor
     private void UpdateDocumentEnd(ContinuousPageLayout layout)
     {
         double paperBottom = layout.Height * zoom;
-        if (paperBottom <= 0)
+        if (paperBottom <= 0 || page is { PageCountComplete: false })
         {
-            PageCanvas.Height = 0;
+            PageCanvas.Height = Math.Max(0, paperBottom);
             DocumentEndMarker.Visibility = Visibility.Collapsed;
             return;
         }
@@ -435,7 +500,7 @@ public sealed partial class DocumentEditor
             else
             {
 #if RHWP_D3D_TILES
-                if (visible)
+                if (visible && measured.PageCountComplete)
                 {
                     published = await TryPaintD3dTileAsync(measured, viewport, deviceScale, request.Token,
                         () => version == viewVersion && OwnsRender(current, layout, placementVersion, renderZoom, deviceScale, request)
@@ -476,6 +541,11 @@ public sealed partial class DocumentEditor
         }
         catch (OperationCanceledException) when (closing || request.IsCancellationRequested)
         {
+        }
+        catch (StaleViewportException) when (!current.PageCountComplete)
+        {
+            // The info observer schedules a replacement for the settled layout.
+            more = false;
         }
         catch (Exception error)
         {
@@ -598,6 +668,7 @@ public sealed partial class DocumentEditor
         !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
         layout.PlacementVersion == placementVersion && page is { } active &&
         active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
+        active.LayoutGeneration == current.LayoutGeneration &&
         ViewZoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
 
     private IEnumerable<PagePlacement> VisiblePages(ContinuousPageLayout layout)

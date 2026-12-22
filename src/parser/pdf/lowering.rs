@@ -51,6 +51,11 @@ fn imported_font_family(name: &str) -> &str {
         "HCRBatang" | "HCRBatang-Bold" => "HCR Batang",
         "HCRDotum" | "HCRDotum-Bold" => "HCR Dotum",
         "Haansoft-Dotum" => "Haansoft Dotum",
+        "MalgunGothic" | "MalgunGothicBold" => "맑은 고딕",
+        "H2hdrM" => "HY헤드라인M",
+        "Wingdings-Regular" => "Wingdings",
+        // Hancom PDF encodes this legacy Korean family name as CP949 bytes.
+        "ÈÞ¸Õ¸íÁ¶" => "휴먼명조",
         _ => base,
     }
 }
@@ -150,6 +155,7 @@ fn text_para(
     shape: u32,
     width: u32,
     size: u32,
+    baseline: i32,
     allocation: Allocation<'_>,
 ) -> Result<Paragraph, String> {
     let mut length = 0;
@@ -175,7 +181,7 @@ fn text_para(
             .collect([LineSeg {
                 line_height: size as i32,
                 text_height: size as i32,
-                baseline_distance: (size as f32 * 0.95).round() as i32,
+                baseline_distance: baseline,
                 segment_width: width as i32,
                 tag: LineSeg::TAG_SINGLE_SEGMENT_LINE,
                 ..Default::default()
@@ -474,7 +480,7 @@ pub(super) fn lower(
             .and_then(|key| program_families.get(&key))
             .and_then(Option::as_deref);
         let font_name = if let Some(family) = declared_family {
-            family
+            imported_font_family(family)
         } else if span.font_name == "Unknown" || span.font_name.is_empty() {
             unknown_fonts += 1;
             "함초롬바탕"
@@ -564,19 +570,19 @@ pub(super) fn lower(
         cs.italic = span.is_italic;
         cs.text_color = rgb(span.color);
         cs.text_paint = page.span_paints[span_index];
-        // Type3 metrics-only glyph programs carry searchable text without ink.
-        // Retain the strings/advances in editable IR, but do not invent a second
-        // glyph from a host fallback font over the PDF's independent artwork.
+        // Keep searchable text and advances without inventing ink for an empty
+        // source glyph. Mixed Type3 runs below use a dedicated character shape.
+        let invisible_paint = Some(crate::model::text_paint::TextPaint {
+            fill: false,
+            width_mpt: 0,
+            stroke_color: 0,
+            fill_alpha: 0,
+            stroke_alpha: 0,
+            line_join: 0,
+            miter_limit_milli: 10_000,
+        });
         if scoped_font.is_some_and(|font| font.type3_metrics_only) {
-            cs.text_paint = Some(crate::model::text_paint::TextPaint {
-                fill: false,
-                width_mpt: 0,
-                stroke_color: 0,
-                fill_alpha: 0,
-                stroke_alpha: 0,
-                line_join: 0,
-                miter_limit_milli: 10_000,
-            });
+            cs.text_paint = invisible_paint;
         }
         // PDF space advances belong to the source font/text state, not HWP's
         // default half-em space. Select the existing common IR contract only
@@ -633,10 +639,22 @@ pub(super) fn lower(
                 .map_err(message)?;
             id
         };
-        // On the supported unrotated path, bbox.y is a baseline. Exact font metrics remain a limitation.
+        // Use the same row baseline as structured paragraphs and ordinary
+        // HWP edit reflow. The source baseline stays fixed when the desktop
+        // editor recomposes the positioned text box after opening the file.
+        let size = f64::from(hu(span.font_size)?) / 100.0;
+        let baseline = crate::renderer::composer::frame_metrics_for_line(
+            size,
+            size,
+            crate::model::style::LineSpacingType::Percent,
+            100.0,
+            72.0,
+        )
+        .baseline_distance;
+        let ascent = baseline as f32 / 100.0;
         let attrs = common(
             span.bbox.x - left,
-            top - span.bbox.y - span.font_size * 0.95,
+            top - span.bbox.y - ascent,
             span.bbox.width,
             span.font_size,
             id,
@@ -647,7 +665,47 @@ pub(super) fn lower(
             span,
             super::allocation::Allocation(&page.import_budget),
         )?;
-        let mut paragraph = text_para(text, shape, width, height, allocation)?;
+        let mut paragraph = text_para(text, shape, width, height, baseline, allocation)?;
+        if let Some(font) = scoped_font.filter(|font| !font.type3_empty_unicode.is_empty()) {
+            let hidden = |ch| font.type3_empty_unicode.binary_search(&ch).is_ok();
+            if paragraph.text.chars().any(hidden) {
+                let mut hidden_key = key;
+                hidden_key.7 = invisible_paint;
+                let invisible_shape = if let Some(&id) = source_shapes.get(&hidden_key) {
+                    id
+                } else {
+                    let mut invisible = allocation
+                        .clone_record(&doc.doc_info.char_shapes[shape as usize])
+                        .map_err(message)?;
+                    invisible.text_paint = invisible_paint;
+                    let id = doc.doc_info.char_shapes.len() as u32;
+                    allocation
+                        .push(&mut doc.doc_info.char_shapes, invisible)
+                        .map_err(message)?;
+                    allocation
+                        .insert(&mut source_shapes, hidden_key, id)
+                        .map_err(message)?;
+                    id
+                };
+                paragraph.char_shapes.clear();
+                let mut previous = None;
+                for (ch, &offset) in paragraph.text.chars().zip(&paragraph.char_offsets) {
+                    let id = if hidden(ch) { invisible_shape } else { shape };
+                    if previous != Some(id) {
+                        allocation
+                            .push(
+                                &mut paragraph.char_shapes,
+                                CharShapeRef {
+                                    start_pos: offset,
+                                    char_shape_id: id,
+                                },
+                            )
+                            .map_err(message)?;
+                        previous = Some(id);
+                    }
+                }
+            }
+        }
         paragraph.para_shape_id = single_line_id;
         paragraph.char_count_msb = true;
         let mut rect = RectangleShape {
@@ -663,7 +721,7 @@ pub(super) fn lower(
                     paint_clip: super::text_clip::local_paths(
                         page.span_clips[span_index].as_deref(),
                         span.bbox.x,
-                        span.bbox.y + span.font_size * 0.95,
+                        span.bbox.y + ascent,
                         allocation,
                     )?,
                     paragraphs: allocation.collect([paragraph]).map_err(message)?,

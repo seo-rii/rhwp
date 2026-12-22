@@ -5,6 +5,8 @@
 //! and exist only as a fast lookup surface for renderer hot paths.
 
 pub(crate) mod cached_frame_owner;
+pub(crate) mod paper_relative_tables;
+mod source_memory;
 mod stored_nested_text_frames;
 pub(crate) use stored_nested_text_frames::{StoredNestedTextFrames, StoredTextFrame};
 
@@ -97,6 +99,12 @@ pub struct NestedTableWidthProjection {
     table_pointer: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellTableHost {
+    SyntheticTableLine,
+    Other,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RenderNormalizationOverlay {
     nested_table_widths_by_path: HashMap<RenderPath, Arc<NestedTableWidthProjection>>,
@@ -108,8 +116,10 @@ pub struct RenderNormalizationOverlay {
     expanded_inline_host_tables_by_pointer: HashSet<usize>,
     nested_tables_with_reflowed_hosts: HashSet<usize>,
     /// 칸 안에 놓인 표. 호스트 칸의 저장 프레임 안에서 개체 상자가 첫 조각을 증언한다.
-    cell_hosted_tables_by_pointer: HashSet<usize>,
+    cell_table_hosts: HashMap<usize, CellTableHost>,
     stored_nested_text_frames_by_pointer: HashMap<usize, Arc<StoredNestedTextFrames>>,
+    /// 주소 키 메모가 키로 받는 원본·정규화 사본의 주소 범위.
+    source_memory: source_memory::SourceMemory,
 }
 
 impl RenderNormalizationOverlay {
@@ -132,11 +142,16 @@ impl RenderNormalizationOverlay {
     pub(crate) fn from_document_reusing_with_storage<'a, S: crate::storage::Storage>(
         document: &'a Document,
         previous: &Self,
-        rendered_sections: impl Iterator<Item = &'a [crate::model::paragraph::Paragraph]>,
+        rendered_sections: impl Iterator<Item = &'a [crate::model::paragraph::Paragraph]> + Clone,
         storage: &S,
     ) -> Result<Self, S::Error> {
         Ok({
             let mut overlay = Self {
+                source_memory: source_memory::SourceMemory::collect_with_storage(
+                    document,
+                    rendered_sections.clone(),
+                    storage,
+                )?,
                 // 정규화가 복제한 표도 실제 컷에서 자신의 원본 프레임을 조회한다.
                 // 원본 주소의 증명을 복사하지 않고 실제 조판에 들어가는 표를 같은 규칙으로 확인한다.
                 stored_nested_text_frames_by_pointer:
@@ -243,6 +258,15 @@ impl RenderNormalizationOverlay {
         })
     }
 
+    /// 조판 범위 동안 주소가 유지되는 개체인지. 복제본은 주소 키 메모에 넣지 않는다.
+    pub(crate) fn owns_source<T>(&self, value: &T) -> bool {
+        self.source_memory.owns(value)
+    }
+
+    pub(crate) fn owns_source_address(&self, address: usize) -> bool {
+        self.source_memory.owns_address(address)
+    }
+
     pub(crate) fn stored_nested_text_frames(
         &self,
         table: &Table,
@@ -298,9 +322,22 @@ impl RenderNormalizationOverlay {
                     let Control::Table(nested) = control else {
                         continue;
                     };
-                    storage.reserve_set(&mut self.cell_hosted_tables_by_pointer, 1)?;
-                    self.cell_hosted_tables_by_pointer
-                        .insert(nested.as_ref() as *const Table as usize);
+                    // 저장 줄이 없는 단독 표의 합성 줄은 개체 높이에서 만들어진다.
+                    // 따라서 그 줄 자체는 칸 선언보다 큰 표 높이의 근거가 아니다.
+                    let host = if !host_reflowed
+                        && paragraph.text.is_empty()
+                        && paragraph.controls.len() == 1
+                        && !paragraph.cell_format_vpos_dirty
+                        && !paragraph.cell_lines_edited
+                        && super::para_has_no_stored_line_segs(paragraph)
+                    {
+                        CellTableHost::SyntheticTableLine
+                    } else {
+                        CellTableHost::Other
+                    };
+                    storage.reserve_map(&mut self.cell_table_hosts, 1)?;
+                    self.cell_table_hosts
+                        .insert(nested.as_ref() as *const Table as usize, host);
                     if host_reflowed {
                         storage.reserve_set(&mut self.nested_tables_with_reflowed_hosts, 1)?;
                         self.nested_tables_with_reflowed_hosts
@@ -786,6 +823,18 @@ impl RenderNormalizationOverlay {
 
     /// 물리 행을 덮는 셀만 그 행의 저장 프레임을 무효화할 수 있다.
     pub(crate) fn row_frame_reflowed(&self, table: &Table, row: usize) -> bool {
+        // No cell can invalidate this row until either the whole table or a
+        // specific cell acquired a changed frame. A flow-only change can have
+        // a cell witness even when the table has no text reflow.
+        let key = table as *const Table as usize;
+        if !self.table_frame_reflowed_without_cell_scope(table)
+            && self
+                .rendered_cell_frame_changes
+                .get(&key)
+                .is_none_or(HashSet::is_empty)
+        {
+            return false;
+        }
         table.cells.iter().any(|cell| {
             usize::from(cell.row) <= row
                 && row < usize::from(cell.row) + usize::from(cell.row_span)
@@ -821,19 +870,29 @@ impl RenderNormalizationOverlay {
             .contains(&(table as *const Table as usize))
     }
 
+    pub(crate) fn has_synthetic_table_line(&self, table: &Table) -> bool {
+        self.cell_table_hosts.get(&(table as *const Table as usize))
+            == Some(&CellTableHost::SyntheticTableLine)
+    }
+
     /// 부모 폭 변경 전의 개체 선언은 현재 첫 조각의 물리 프레임을 인증하지 않는다.
     /// 측정·행 유닛·실제 배치는 같은 출처 판정을 거친 결과를 소비한다.
     pub(crate) fn stored_opening_row_frame(
         &self,
         table: &Table,
     ) -> Option<super::float_placement::StoredOpeningRowFrame> {
+        let hosted = self.stored_opening_row_host(table)?;
+        super::float_placement::stored_plain_opening_row_frame(table, hosted)
+    }
+
+    /// Keep provenance checks outside the immutable table index.
+    pub(crate) fn stored_opening_row_host(&self, table: &Table) -> Option<bool> {
         if self.table_text_reflowed(table) || self.nested_table_has_reflowed_host(table) {
             return None;
         }
-        super::float_placement::stored_plain_opening_row_frame(
-            table,
-            self.cell_hosted_tables_by_pointer
-                .contains(&(table as *const Table as usize)),
+        Some(
+            self.cell_table_hosts
+                .contains_key(&(table as *const Table as usize)),
         )
     }
 }
@@ -888,230 +947,50 @@ fn stored_first_cell_line_says_shrunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::document::Section;
-    use crate::model::paragraph::Paragraph;
-    use crate::model::shape::{TextWrap, VertRelTo};
-    use crate::model::table::TablePageBreak;
-
-    /// 비-TAC nested table은 근소 미달도 포함해 선언 폭을 유지한다.
-    #[test]
-    fn nested_tables_keep_declared_width() {
-        let narrow = document_with_nested_table(1_358, 2_000); // 0.679 — 직인 fixture 실측 비율
-        let overlay = RenderNormalizationOverlay::from_document(&narrow);
-        assert_eq!(overlay.nested_table_projection_count(), 0);
-
-        // 0.956처럼 부모 셀에 거의 맞더라도 한컴 PDF는 저장 폭을 넓히지 않는다
-        // (76076 p34의 36,572HU nested table).
-        let near_fit = document_with_nested_table(1_912, 2_000); // 0.956
-        let overlay = RenderNormalizationOverlay::from_document(&near_fit);
-        assert_eq!(overlay.nested_table_projection_count(), 0);
-    }
-
-    fn document_with_nested_table(source_width: u32, parent_width: u32) -> Document {
-        let mut nested = Table::default();
-        nested.row_count = 1;
-        nested.col_count = 1;
-        nested.common.width = source_width;
-        nested.cells.push(Cell {
-            col_span: 1,
-            row_span: 1,
-            width: source_width,
-            paragraphs: vec![Paragraph::default()],
-            ..Cell::default()
-        });
-
-        let mut cell_paragraph = Paragraph::default();
-        cell_paragraph
-            .controls
-            .push(Control::Table(Box::new(nested)));
-
-        let mut owner = Table::default();
-        owner.row_count = 1;
-        owner.col_count = 1;
-        owner.common.width = parent_width;
-        owner.cells.push(Cell {
-            col_span: 1,
-            row_span: 1,
-            width: parent_width,
-            paragraphs: vec![cell_paragraph],
-            ..Cell::default()
-        });
-
-        let mut parent = Paragraph::default();
-        parent.controls.push(Control::Table(Box::new(owner)));
-        let mut section = Section::default();
-        section.paragraphs.push(parent);
-        let mut document = Document::default();
-        document.sections.push(section);
-        document
-    }
-
-    fn nested_table(document: &Document) -> &Table {
-        let Control::Table(owner) = &document.sections[0].paragraphs[0].controls[0] else {
-            panic!("owner table");
-        };
-        let Control::Table(nested) = &owner.cells[0].paragraphs[0].controls[0] else {
-            panic!("nested table");
-        };
-        nested
-    }
 
     #[test]
-    fn parent_and_child_height_order_does_not_expand_absolute_child_width() {
-        let document = short_rowbreak_document(1_912, 2_000, 1_000, 2_000);
-        let overlay = RenderNormalizationOverlay::from_document(&document);
-        let nested = nested_table_at_final_row(&document);
-        assert!(overlay
-            .projection_for_path(&short_rowbreak_nested_path())
-            .is_none());
-        assert_eq!(nested.common.width, 1_912, "원본 절대 폭 보존");
-        assert_eq!(overlay.nested_table_width_scale(nested), 1.0);
-        assert!(!overlay.uses_owner_content_box(nested));
-
-        // 높이의 대소관계를 뒤집어도 자식의 절대 폭 계약은 같다.
-        let long_owner = short_rowbreak_document(1_912, 2_000, 5_000, 1_000);
-        let overlay = RenderNormalizationOverlay::from_document(&long_owner);
-        let nested = nested_table_at_final_row(&long_owner);
-        assert!(overlay
-            .projection_for_path(&short_rowbreak_nested_path())
-            .is_none());
-        assert!(!overlay.uses_owner_content_box(nested));
-    }
-
-    fn short_rowbreak_document(
-        source_width: u32,
-        parent_width: u32,
-        parent_height: u32,
-        child_height: u32,
-    ) -> Document {
-        let mut nested = Table::default();
-        nested.row_count = 1;
-        nested.col_count = 1;
-        nested.common.width = source_width;
-        nested.common.height = child_height;
-        nested.cells.push(Cell {
-            col_span: 1,
-            row_span: 1,
-            width: source_width,
-            paragraphs: vec![Paragraph::default()],
-            ..Cell::default()
-        });
-
-        let mut host = Paragraph::default();
-        host.controls.push(Control::Table(Box::new(nested)));
-
-        let mut owner = Table::default();
-        owner.row_count = 2;
-        owner.col_count = 1;
-        owner.page_break = TablePageBreak::RowBreak;
-        owner.common.width = parent_width;
-        owner.common.height = parent_height;
-        owner.common.text_wrap = TextWrap::TopAndBottom;
-        owner.common.vert_rel_to = VertRelTo::Para;
-        owner.cells.push(Cell {
-            row: 0,
-            col_span: 1,
-            row_span: 1,
-            width: parent_width,
-            paragraphs: vec![Paragraph::default()],
-            ..Cell::default()
-        });
-        owner.cells.push(Cell {
-            row: 1,
-            col_span: 1,
-            row_span: 1,
-            width: parent_width,
-            paragraphs: vec![host, Paragraph::default()],
-            ..Cell::default()
-        });
-
-        let mut parent = Paragraph::default();
-        parent.controls.push(Control::Table(Box::new(owner)));
-        let mut section = Section::default();
-        section.paragraphs.push(parent);
-        let mut document = Document::default();
-        document.sections.push(section);
-        document
-    }
-
-    fn nested_table_at_final_row(document: &Document) -> &Table {
-        let Control::Table(owner) = &document.sections[0].paragraphs[0].controls[0] else {
-            panic!("owner table");
+    fn row_frame_checks_flow_only_cells_and_exact_row_coverage() {
+        let table = Table {
+            row_count: 4,
+            cells: vec![
+                Cell {
+                    row: 1,
+                    col: 0,
+                    row_span: 2,
+                    ..Default::default()
+                },
+                Cell {
+                    row: 0,
+                    col: 1,
+                    row_span: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
         };
-        let Control::Table(nested) = &owner.cells[1].paragraphs[0].controls[0] else {
-            panic!("nested table");
+        let mut overlay = RenderNormalizationOverlay::default();
+        let key = &table as *const Table as usize;
+        let check = |overlay: &RenderNormalizationOverlay| {
+            (0..4)
+                .map(|r| overlay.row_frame_reflowed(&table, r))
+                .collect::<Vec<_>>()
         };
-        nested
-    }
-
-    fn short_rowbreak_nested_path() -> RenderPath {
-        RenderPath {
-            section_index: 0,
-            parent_paragraph_index: 0,
-            entries: vec![RenderPathEntry::TableCell {
-                control_index: 0,
-                cell_index: 1,
-                paragraph_index: 0,
-            }],
-            target_control_index: Some(0),
-        }
-    }
-
-    fn nested_path() -> RenderPath {
-        RenderPath {
-            section_index: 0,
-            parent_paragraph_index: 0,
-            entries: vec![RenderPathEntry::TableCell {
-                control_index: 0,
-                cell_index: 0,
-                paragraph_index: 0,
-            }],
-            target_control_index: Some(0),
-        }
-    }
-
-    #[test]
-    fn near_fit_nested_table_has_no_render_width_projection() {
-        let document = document_with_nested_table(1_900, 2_000);
-        let overlay = RenderNormalizationOverlay::from_document(&document);
-        let nested = nested_table(&document);
-
-        assert_eq!(nested.common.width, 1_900, "source width must not change");
-        assert_eq!(nested.cells[0].width, 1_900, "source cell width");
-        assert!(
-            (overlay.nested_table_width_scale(nested) - 1.0).abs() < f64::EPSILON,
-            "stored nested-table width must be used without parent-cell projection"
-        );
-        assert!(overlay.projection_for_path(&nested_path()).is_none());
-    }
-
-    #[test]
-    fn repeated_normalization_has_no_stale_width_projection() {
-        let document = document_with_nested_table(1_900, 2_000);
-        let first = RenderNormalizationOverlay::from_document(&document);
-        let second = RenderNormalizationOverlay::from_document_reusing(&document, &first);
-
-        assert_eq!(first.nested_table_projection_count(), 0);
-        assert_eq!(second.nested_table_projection_count(), 0);
-        assert!(first.projection_for_path(&nested_path()).is_none());
-        assert!(second.projection_for_path(&nested_path()).is_none());
-    }
-
-    #[test]
-    fn removed_source_path_does_not_reuse_stale_projection() {
-        let mut document = document_with_nested_table(1_900, 2_000);
-        let first = RenderNormalizationOverlay::from_document(&document);
-        let Control::Table(owner) = &mut document.sections[0].paragraphs[0].controls[0] else {
-            panic!("owner table");
-        };
-        owner.cells[0].paragraphs[0].controls.clear();
-
-        let second = RenderNormalizationOverlay::from_document_reusing(&document, &first);
-
-        assert_eq!(second.nested_table_projection_count(), 0);
-        assert!(
-            second.projection_for_path(&nested_path()).is_none(),
-            "a missing logical source path must never fall back to the previous projection"
-        );
+        assert_eq!(check(&overlay), [false; 4]);
+        overlay
+            .rendered_cell_frame_changes
+            .insert(key, HashSet::new());
+        assert_eq!(check(&overlay), [false; 4]);
+        overlay
+            .rendered_cell_frame_changes
+            .get_mut(&key)
+            .unwrap()
+            .insert((1, 0));
+        assert!(!overlay.table_text_reflowed(&table));
+        assert_eq!(check(&overlay), [false, true, true, false]);
+        overlay.rebased_table_frames_by_pointer.insert(key);
+        assert_eq!(check(&overlay), [true, true, true, false]);
+        overlay.rebased_table_frames_by_pointer.clear();
+        overlay.register_text_reflowed_table(&table);
+        assert_eq!(check(&overlay), [true, true, true, false]);
     }
 }

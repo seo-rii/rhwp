@@ -733,17 +733,34 @@ impl SkiaLayerRenderer {
         character: char,
     ) -> crate::renderer::font_decision::BackendDecision {
         use super::font_lookup::{
-            font_style_for_text, resolve_typeface_for_character, text_typeface_candidates_for_style,
+            font_style_for_text, resolve_typeface_for_character,
+            text_typeface_candidates_for_source, text_typeface_candidates_for_style,
         };
 
         let requested = crate::renderer::native_font_family_for_style(style);
-        let (mut candidates, typefaces) = text_typeface_candidates_for_style(
-            &self.font_mgr,
-            &self.system_families,
-            &self.custom_typefaces,
-            &self.bundled_typefaces,
-            style,
-        );
+        // 요청 이름은 원본 그대로 두고, 측정에서 별도 공급자를 정한 낱글자만
+        // 실제 text_replay의 font_for_text와 같은 후보 순서로 관측한다.
+        let (mut candidates, typefaces) = if let Some(family) =
+            crate::renderer::measured_glyph_supplier::family_for_char(style, character)
+        {
+            text_typeface_candidates_for_source(
+                &self.font_mgr,
+                &self.system_families,
+                &self.custom_typefaces,
+                &self.bundled_typefaces,
+                family,
+                font_style_for_text(style),
+                style.source_font_is_ttf,
+            )
+        } else {
+            text_typeface_candidates_for_style(
+                &self.font_mgr,
+                &self.system_families,
+                &self.custom_typefaces,
+                &self.bundled_typefaces,
+                style,
+            )
+        };
         let selected = resolve_typeface_for_character(
             &typefaces,
             character,
@@ -751,6 +768,7 @@ impl SkiaLayerRenderer {
             font_style_for_text(style),
             &self.custom_typefaces,
             &self.bundled_typefaces,
+            Some(style),
         );
         if let Some(std::borrow::Cow::Owned(candidate)) = selected.as_ref() {
             let family = candidate.typeface.family_name();
@@ -833,11 +851,10 @@ impl SkiaLayerRenderer {
 
     /// Render only an enclosing integer pixel window on the full-page grid.
     ///
-    /// Replay uses the full page's surface size and device origin, then copies
-    /// the intersecting pixels without resampling. Even an exact integer CTM
-    /// translation can change Skia antialiasing, so a translated small surface
-    /// cannot satisfy the full-page crop contract. Off-page pixels retain the
-    /// normal clear color. This is not subtree culling or a GPU surface.
+    /// Replay keeps the full page's device origin and copies pixels without
+    /// resampling. Screen draws with proven clip or ink bounds can omit
+    /// trailing rows and columns. Even an integer CTM translation can change
+    /// antialiasing. Off-page pixels retain the normal clear color.
     ///
     /// Output dimensions/pixels still use `options`. Independently, the working
     /// raster is limited to 16,384 per dimension and 16,777,216 pixels; working
@@ -967,12 +984,10 @@ impl SkiaLayerRenderer {
             .checked_mul(height as usize)
             .ok_or_else(|| HwpError::ResourceLimit("raster byte count overflow".into()))?;
         let (surface_width, surface_height, origin_x, origin_y) = match region {
-            Some(plan) => (
-                plan.page_width(),
-                plan.page_height(),
-                plan.origin_x(),
-                plan.origin_y(),
-            ),
+            Some(plan) => {
+                let (w, h) = plan.transient_size(tree, options.scale as f32);
+                (w, h, plan.origin_x(), plan.origin_y())
+            }
             None => (width, height, 0, 0),
         };
         // Region copy bounds and working/output budgets come from the same
@@ -1012,7 +1027,7 @@ impl SkiaLayerRenderer {
                 })?;
             let canvas = surface.canvas();
             canvas.clear(clear_color);
-            // Full-page and region replay have identical CTM and device clip.
+            // Keep the original CTM, including its unshifted origin.
             if options.scale != 1.0 {
                 canvas.scale((options.scale as f32, options.scale as f32));
             }
@@ -2251,6 +2266,7 @@ impl SkiaLayerRenderer {
                             };
                             text_replay.draw_text(
                                 run.metric_or_display_text(),
+                                Some(&run.text),
                                 bbox,
                                 style,
                                 run.baseline,
@@ -2283,6 +2299,7 @@ impl SkiaLayerRenderer {
                             let style = marker.paint_style();
                             text_replay.draw_text(
                                 &marker.text,
+                                None,
                                 *bbox,
                                 &style,
                                 marker.baseline,
@@ -2307,8 +2324,8 @@ impl SkiaLayerRenderer {
                                 ..Default::default()
                             };
                             text_replay.draw_text(
-                                label, *bbox, &style, 10.0, 0.0, false, None, false, false, false,
-                                None, 0, false, false,
+                                label, None, *bbox, &style, 10.0, 0.0, false, None, false, false,
+                                false, None, 0, false, false,
                             );
                         }
                         PaintOp::Line { bbox, line } => {

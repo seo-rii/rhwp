@@ -118,7 +118,7 @@ final class RhwpTests: XCTestCase {
     #endif
 
     func testReadTextCallsNativeLibraryWithoutExportingTxt() throws {
-        let inputFile = repoRoot().appendingPathComponent("samples/KTX.hwp")
+        let inputFile = repoRoot().appendingPathComponent("samples/basic/KTX.hwp")
 
         let document = try Rhwp.readText(inputFile: inputFile, page: .index(0))
 
@@ -130,7 +130,7 @@ final class RhwpTests: XCTestCase {
     }
 
     func testExportTextCallsNativeLibrary() throws {
-        let inputFile = repoRoot().appendingPathComponent("samples/KTX.hwp")
+        let inputFile = repoRoot().appendingPathComponent("samples/basic/KTX.hwp")
         let outputDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("rhwp-swift-\(UUID().uuidString)")
 

@@ -447,6 +447,14 @@ enum Request {
         height: f64,
         scale: f64,
     },
+    CachedTiledPreview {
+        page: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        scale: f64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -1069,6 +1077,18 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
                 value["layoutGeneration"] = json!(layout_generation);
                 value
             }
+            NativeRuntimeOutput::CachedTiledPreview {
+                document_id,
+                layout_generation,
+                page,
+                requested_scale,
+                preview,
+            } => {
+                let mut value = cached_preview_result(host, page, requested_scale, preview)?;
+                value["documentId"] = json!(document_id);
+                value["layoutGeneration"] = json!(layout_generation);
+                value
+            }
             NativeRuntimeOutput::DocumentSnapshot {
                 target,
                 font_generation,
@@ -1218,6 +1238,28 @@ fn picture_original_result(
     )
 }
 
+fn cached_preview_result(
+    host: &mut Host,
+    page: u32,
+    requested_scale: f64,
+    preview: Option<(f64, rhwp_core::native_host::NativeFrame)>,
+) -> Result<Value, NativeHostError> {
+    // A miss has no buffer to release. A hit retains the original grid and
+    // ownership contract, distinct from a completed target-scale frame.
+    let mut result = if let Some((scale, frame)) = preview {
+        let mut value = frame_result(host, frame)?;
+        value["hit"] = json!(true);
+        value["scale"] = json!(scale);
+        value
+    } else {
+        json!({"ok":true,"hit":false})
+    };
+    result["kind"] = json!("cachedTiledPreview");
+    result["page"] = json!(page);
+    result["requestedScale"] = json!(requested_scale);
+    Ok(result)
+}
+
 fn frame_result(
     host: &mut Host,
     frame: rhwp_core::native_host::NativeFrame,
@@ -1292,6 +1334,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
             "available": cfg!(all(feature = "native-skia-metal", any(target_os = "macos", target_os = "ios")))
         });
         capabilities["renderPatch"] = cfg!(feature = "native-skia").into();
+        capabilities["cachedTiledPreview"] = cfg!(feature = "native-skia").into();
         capabilities["maxPatchDimension"] = rhwp_core::native_host::MAX_PATCH_DIMENSION.into();
         capabilities["maxPatchPixels"] = rhwp_core::native_host::MAX_PATCH_PIXELS.into();
         capabilities["tableCellParagraphSelection"] = true.into();
@@ -1625,6 +1668,16 @@ pub unsafe extern "C" fn rhwp_session_request(
                     let frame = session.render_tiled_region(page,
                         rhwp_core::renderer::raster_pixels::RasterRegion { x, y, width, height }, scale)?;
                     frame_result(&mut host, frame)
+                }
+                Request::CachedTiledPreview { page, x, y, width, height, scale } => {
+                    #[cfg(feature = "native-skia")]
+                    {
+                        let preview = session.cached_tiled_preview(page,
+                            rhwp_core::renderer::raster_pixels::RasterRegion { x, y, width, height }, scale)?;
+                        cached_preview_result(&mut host, page, scale, preview)
+                    }
+                    #[cfg(not(feature = "native-skia"))]
+                    { let _ = (page, x, y, width, height, scale); Err(NativeHostError::FeatureDisabled) }
                 }
             }
         })

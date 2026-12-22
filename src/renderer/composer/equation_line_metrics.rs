@@ -1,7 +1,11 @@
 //! 실제 수식 상자로 바뀐 줄의 점유 메트릭을 공통 구성 결과에 반영한다.
 
 use super::{ComposedLine, ComposedParagraph, ResolvedStyleSet};
-use crate::model::{control::Control, paragraph::Paragraph};
+use crate::model::{
+    control::Control,
+    paragraph::Paragraph,
+    shape::{HorzAlign, HorzRelTo, TextWrap, VertRelTo},
+};
 use crate::renderer::{hwpunit_to_px, px_to_hwpunit, DEFAULT_DPI};
 
 pub(super) fn refresh_equation_rows(
@@ -146,6 +150,18 @@ fn try_refresh_rows<S: crate::storage::Storage>(
                         spacing_object_height = spacing_object_height.max(height);
                     }
                 }
+                // 문단 좌우에 떠 있는 어울림 그림은 별도의 배치로 줄 폭을 줄인다.
+                // 줄 높이는 글자와 인라인 개체의 실제 상자로 계산한다.
+                Control::Picture(picture)
+                    if !picture.common.treat_as_char
+                        && !picture.common.affect_line_spacing
+                        && picture.common.text_wrap == TextWrap::Square
+                        && picture.common.vert_rel_to == VertRelTo::Para
+                        && picture.common.horz_rel_to == HorzRelTo::Para
+                        && matches!(
+                            picture.common.horz_align,
+                            HorzAlign::Left | HorzAlign::Right
+                        ) => {}
                 Control::Picture(_) | Control::Table(_) | Control::Shape(_) => supported = false,
                 _ => {}
             }
@@ -228,7 +244,34 @@ fn try_refresh_rows<S: crate::storage::Storage>(
                         })
             })
             .map_or(0, |source| source.text_height);
-        let text_height = text_height.max(stored_text_strut_height);
+        // A visible paragraph number is also text occupying the first line.
+        // It is emitted separately from composed runs, so a larger number's
+        // font must be included before an inline equation refreshes the row.
+        let numbering_height = (line_index == 0)
+            .then(|| {
+                use crate::model::style::HeadType;
+                let style = styles.para_styles.get(para.para_shape_id as usize)?;
+                if style.head_type != HeadType::Number {
+                    return None;
+                }
+                let number = styles
+                    .numberings
+                    .get(usize::from(style.numbering_id.checked_sub(1)?))?;
+                let level =
+                    usize::from(style.para_level).min(crate::model::style::NUMBERING_LEVELS - 1);
+                if number.level_formats[level].is_empty() {
+                    return None;
+                }
+                let font = styles
+                    .char_styles
+                    .get(number.heads[level].char_shape_id as usize)?;
+                Some(px_to_hwpunit(font.font_size, dpi))
+            })
+            .flatten()
+            .unwrap_or(0);
+        let text_height = text_height
+            .max(stored_text_strut_height)
+            .max(numbering_height);
         let text_ascent = (f64::from(text_height) * 0.85).round() as i32;
         let text_descent = text_height - text_ascent;
         if !has_equation && !has_form && text_height == 0 {
@@ -270,6 +313,44 @@ fn try_refresh_rows<S: crate::storage::Storage>(
         // 소비한다. 본문 유무로 수식·양식의 점유·기준선을 제외하지 않는다.
         let owned_inline_row = (has_equation || has_form)
             && (generated_row || regenerated || para.line_segs.is_empty());
+        if owned_inline_row
+            && has_equation
+            && !has_form
+            && line_count == 1
+            && text_height > 0
+            && new_logical_height == text_height
+            && new_ascent == text_ascent
+            && new_descent == text_descent
+            && spacing_object_height <= text_height
+            && para.char_shapes.len() == 1
+        {
+            // 작은 인라인 수식이 글자 상자 안에 들어가는 경우에도 글자 테두리의
+            // 상하 두께와 그 비율 간격은 본문 줄의 실제 점유로 남는다.
+            let ps = styles.para_styles.get(para.para_shape_id as usize);
+            let spacing = ps.map_or(crate::model::style::LineSpacingType::Percent, |style| {
+                style.line_spacing_type
+            });
+            if let Some(style) = styles
+                .char_styles
+                .get(para.char_shapes[0].char_shape_id as usize)
+            {
+                if let Some(extent) =
+                    super::line_breaking::bordered_char_extent_px(style, styles, spacing, dpi)
+                {
+                    let frame = super::frame_metrics_for_line(
+                        extent,
+                        style.font_size,
+                        spacing,
+                        ps.map_or(160.0, |style| style.line_spacing),
+                        dpi,
+                    );
+                    line.line_height = frame.line_height;
+                    line.line_spacing = frame.line_spacing;
+                    line.baseline_distance = text_ascent;
+                    continue;
+                }
+            }
+        }
         if line_count == 1 && has_equation && (owned_inline_row || saved_equation_owns_line) {
             if let Some(frame) =
                 bordered_equation_host(para, styles, dpi, new_logical_height, new_ascent)
@@ -318,13 +399,20 @@ fn try_refresh_rows<S: crate::storage::Storage>(
             && new_descent <= line.line_height.saturating_sub(line.baseline_distance)
             && para.line_segs.get(line_index).is_some_and(|source| {
                 let style = styles.para_styles.get(usize::from(para.para_shape_id));
+                let spacing = style.map_or(crate::model::style::LineSpacingType::Percent, |s| {
+                    s.line_spacing_type
+                });
+                let text_spacing_fs = line.runs.iter()
+                    .filter(|run| !run.text.trim().is_empty())
+                    .filter_map(|run| styles.char_styles.get(run.char_style_id as usize))
+                    .filter_map(|style| super::line_breaking::bordered_char_extent_px(style, styles, spacing, dpi))
+                    .fold(hwpunit_to_px(text_height, dpi), f64::max);
                 crate::renderer::stored_line_ladder::inline_equations_explain_row(
                     para,
                     source,
                     hwpunit_to_px(text_height, dpi),
-                    style.map_or(crate::model::style::LineSpacingType::Percent, |s| {
-                        s.line_spacing_type
-                    }),
+                    text_spacing_fs,
+                    spacing,
                     style.map_or(160.0, |s| s.line_spacing),
                     dpi,
                 )

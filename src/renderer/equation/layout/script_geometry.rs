@@ -20,6 +20,11 @@ fn ends_with_uppercase_letter(node: &EqNode) -> bool {
     }
 }
 
+fn subscript_at_offset(base: &LayoutBox, sub: &LayoutBox, offset: f64) -> (f64, f64) {
+    let y = base.baseline + offset - sub.baseline;
+    (y, base.height.max(y + sub.height))
+}
+
 impl EqLayout {
     /// 빈 본체도 첨자의 기준선 프레임을 소유한다. 잉크와 전진폭은 없다.
     /// 일반 Empty나 공개 LaTeX의 배치를 빈 글줄로 바꾸지 않는다.
@@ -44,6 +49,41 @@ impl EqLayout {
         }
     }
 
+    /// 한컴 2024의 9·18pt 두 행·세 행 PILE 대조에서는 닫는 구분자가
+    /// 첨자를 소유한다. 첨자 기준선은 본체 기준선에서 구분자 높이의
+    /// 절반만큼 위아래로 이동한다. 원본 숫자의 기준선 여유는 각각
+    /// 1/16em과 1/4em이다. 한 행과 단독 분수의 자체 첨자 규칙은 다르다.
+    fn pile_delimiter_script_shifts(
+        &self,
+        base: &EqNode,
+        layout: &LayoutBox,
+        fs: f64,
+    ) -> Option<(f64, f64)> {
+        if !self.hancom_math_face || self.legacy_math_face {
+            return None;
+        }
+        let EqNode::Paren { left, right, body } = base.ungrouped() else {
+            return None;
+        };
+        if !matches!((left.as_str(), right.as_str()), ("[", "]") | ("(", ")")) {
+            return None;
+        }
+        let LayoutKind::Paren {
+            delimiter_height,
+            glyph_delimiters: false,
+            ..
+        } = &layout.kind
+        else {
+            return None;
+        };
+        let is_multirow_pile =
+            |node: &EqNode| matches!(node.ungrouped(), EqNode::Pile { rows, .. } if rows.len() > 1);
+        let has_pile = is_multirow_pile(body)
+            || matches!(body.ungrouped(), EqNode::Row(items) if items.iter().any(is_multirow_pile));
+        let half = *delimiter_height / 2.0;
+        has_pile.then_some((half - fs / 16.0, half - fs * 0.25))
+    }
+
     pub(super) fn script_superscript_shift(
         &self,
         base: &LayoutBox,
@@ -53,6 +93,15 @@ impl EqLayout {
         self.hancom_math_face
             .then(|| super::super::logical_font_frame::superscript_shift(base, sup, fs, self.dpi))
             .flatten()
+            .or_else(|| {
+                (self.hancom_math_face && !self.legacy_math_face)
+                    .then(|| {
+                        super::super::script_fraction_frame::source_ink_shift(
+                            base, sup, fs, self.dpi,
+                        )
+                    })
+                    .flatten()
+            })
             .unwrap_or_else(|| {
                 (fs * SUPERSCRIPT_SHIFT_UP)
                     .max(sup.height - sup.baseline + fs * SUPERSCRIPT_BOTTOM_MIN)
@@ -65,6 +114,10 @@ impl EqLayout {
         sub: &LayoutBox,
         fs: f64,
     ) -> (f64, f64) {
+        if self.legacy_ole {
+            let y = base.baseline + (fs * 3.0 / 16.0).round() - sub.baseline;
+            return (y, base.height.max(y + sub.height));
+        }
         if self.implicit_legacy_font {
             // 독립 10/20pt Print의 한글·수학 본체와 첨자 사이 논리 기준선을 구분한다.
             let shift = if super::implicit_legacy::has_cjk(base) {
@@ -117,7 +170,12 @@ impl EqLayout {
 
         // 위첨자의 깊이를 포함해 본체 기준선 위에 하단 여유를 확보한다.
         // 키 큰 본체는 원래 기준선을 유지하므로 위첨자를 맞추려고 본체를 올리지 않는다.
-        let shift = self.script_superscript_shift(&base_box, &sup_box, fs);
+        let shift = self
+            .pile_delimiter_script_shifts(base, &base_box, fs)
+            .map_or_else(
+                || self.script_superscript_shift(&base_box, &sup_box, fs),
+                |(shift, _)| shift,
+            );
         let baseline = base_box.baseline.max(sup_box.baseline + shift);
         base_box.x = 0.0;
         base_box.y = baseline - base_box.baseline;
@@ -154,7 +212,10 @@ impl EqLayout {
                 };
         }
 
-        let (sub_shift, total_h) = self.script_subscript_geometry(&b, &s, fs);
+        let (sub_shift, total_h) = self.pile_delimiter_script_shifts(base, &b, fs).map_or_else(
+            || self.script_subscript_geometry(&b, &s, fs),
+            |(_, shift)| subscript_at_offset(&b, &s, shift),
+        );
 
         let mut base_box = b;
         base_box.x = 0.0;
@@ -202,10 +263,17 @@ impl EqLayout {
         let sb = self.layout_node(sub, self.script_font_size(fs));
         let sp = self.layout_node(sup, self.script_font_size(fs));
 
-        let shift = self.script_superscript_shift(&b, &sp, fs);
+        let pile_shifts = self.pile_delimiter_script_shifts(base, &b, fs);
+        let shift = pile_shifts.map_or_else(
+            || self.script_superscript_shift(&b, &sp, fs),
+            |(shift, _)| shift,
+        );
         let sup_y = b.baseline - shift - sp.baseline;
         let letter_gap = self.script_uppercase_gap(base, fs);
-        let (sub_y, sub_height) = self.script_subscript_geometry(&b, &sb, fs);
+        let (sub_y, sub_height) = pile_shifts.map_or_else(
+            || self.script_subscript_geometry(&b, &sb, fs),
+            |(_, shift)| subscript_at_offset(&b, &sb, shift),
+        );
         let base_y = (-sup_y).max(-sub_y).max(0.0);
 
         let mut base_box = b;

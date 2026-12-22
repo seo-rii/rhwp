@@ -18,6 +18,7 @@ pub(crate) enum PendingTab {
     Center {
         position: f64,
         fill_type: u8,
+        leading_width: f64,
     },
 }
 
@@ -27,7 +28,11 @@ impl PendingTab {
         match self {
             Self::StoredStart { position, .. } => position,
             Self::Right { position, .. } => position - block_width,
-            Self::Center { position, .. } => position - block_width / 2.0,
+            Self::Center {
+                position,
+                leading_width,
+                ..
+            } => position + (leading_width - block_width) / 2.0,
         }
     }
 
@@ -43,7 +48,7 @@ impl PendingTab {
         }
     }
 
-    /// 저장 전진은 공백 앞까지다. 아직 정렬할 정지와 달리 후속 공백을 소비한다.
+    /// 저장 전진은 공백 앞까지다. 가운데 정렬 블록에도 가시 내용 앞 공백이 포함된다.
     pub(crate) fn carry_over_blank(self, text: &str, style: &TextStyle) -> Self {
         match self {
             Self::StoredStart {
@@ -52,6 +57,15 @@ impl PendingTab {
             } => Self::StoredStart {
                 position: position + estimate_text_width_exact(text, style),
                 fill_type,
+            },
+            Self::Center {
+                position,
+                fill_type,
+                leading_width,
+            } => Self::Center {
+                position,
+                fill_type,
+                leading_width: leading_width + estimate_text_width_exact(text, style),
             },
             _ => self,
         }
@@ -114,6 +128,7 @@ pub(crate) fn resolve_last_tab_pending(
         2 => Some(PendingTab::Center {
             position,
             fill_type,
+            leading_width: estimate_text_width_exact(&run_text[last_tab + 1..], style),
         }),
         _ => None,
     }

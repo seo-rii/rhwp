@@ -946,12 +946,64 @@ def table_object_properties(library):
             assert outcome["selection"] == typed["selection"], outcome
             return outcome
 
+        def check_saved_properties(expected):
+            assert table()["properties"] == expected
+            for file_format in ("hwp", "hwpx"):
+                saved = call(worker, op="prepareSave", target=target, format=file_format)
+                assert saved["report"]["count"] == 0, saved
+                data = worker.copy_buffer(saved)
+                call(worker, op="cancelSave", documentId=target["documentId"], token=saved["token"])
+                with NativeWorker(library) as verifier:
+                    opened = verifier.wait(verifier.open_bytes(data))
+                    assert opened["ok"], opened
+                    reopened = document_target(opened["info"])
+                    point = locate_table(verifier, reopened)
+                    actual = call(verifier, op="tableObject", target=reopened, position=point,
+                                  page=page)["table"]["properties"]
+                    assert actual == expected, (file_format, expected, actual)
+                    handle = verifier.host.open_bytes(data)
+                    try:
+                        direct = verifier.host.request(handle, op="tableObject", expectedRevision=0,
+                                                       position=point, page=page)
+                        assert direct["table"]["properties"] == expected, direct
+                    finally:
+                        verifier.host.call("close", handle)
+            return data  # HWPX for the protected and resized fixtures below.
+
+        # The default must persist before any placement edit.
+        assert properties["restrictInPage"] is True
+        check_saved_properties(properties)
         placement = properties["placement"]
         assert placement and isinstance(placement["treatAsChar"], bool)
         unchanged = apply("setTableObjectProperties", properties={"paddingTop": properties["paddingTop"], "placement": placement})
         assert not unchanged["documentChanged"]
         changed_properties = {"outerLeft": 500, "paddingTop": 250, "cellSpacing": 100,
                               "repeatHeader": True, "pageBreak": 2}
+
+        # Check a new, non-inline grid before toggling its placement below.
+        assert not placement["treatAsChar"]
+        width, height = properties["tableWidth"] - 5000, properties["tableHeight"] + 3500
+        apply("setTableObjectProperties", properties=changed_properties)
+        apply("resizeTableObject", width=width, height=height)
+        grid_properties = {**properties, **changed_properties, "tableWidth": width, "tableHeight": height}
+        grid_hwpx = check_saved_properties(grid_properties)
+        # #10605: a retained outer height alone does not enlarge the rows in
+        # Hancom. This unmerged grid must carry the resize in every column.
+        with ZipFile(BytesIO(grid_hwpx)) as saved_hwpx:
+            root = minidom.parseString(saved_hwpx.read("Contents/section0.xml"))
+        rows = root.getElementsByTagName("hp:tr")
+        assert len(rows) == baseline["rowCount"]
+        heights = [[int(size.getAttribute("height")) for size in row.getElementsByTagName("hp:cellSz")]
+                   for row in rows]
+        assert all(len(row) == baseline["columnCount"] for row in heights), heights
+        # One gap at each outer edge, plus one between adjacent rows.
+        gaps = (len(rows) + 1) * grid_properties["cellSpacing"]
+        assert all(sum(column) + gaps == height for column in zip(*heights)), heights
+
+        for _ in range(2):
+            target["revision"] = call(worker, op="undo", target=target)["outcome"]["revision"]
+        assert table()["properties"] == properties
+
         changed_properties["placement"] = {**placement, "treatAsChar": not placement["treatAsChar"],
             "textWrap": "TopAndBottom", "horzRelTo": "Column", "horzAlign": "Center", "horzOffset": -170,
             "vertRelTo": "Para", "vertAlign": "Top", "vertOffset": 270, "allowOverlap": True}
@@ -963,7 +1015,6 @@ def table_object_properties(library):
         assert target["revision"] == initial_revision + 1
         before_resize = {**properties, **changed_properties}
         assert table()["properties"] == before_resize
-        width, height = properties["tableWidth"] - 5000, properties["tableHeight"] + 3500
         outcome = apply("resizeTableObject", width=width, height=height)
         assert outcome["documentChanged"] and target["revision"] == initial_revision + 2
         expected = {**before_resize, "tableWidth": width, "tableHeight": height}
@@ -990,27 +1041,7 @@ def table_object_properties(library):
         assert table()["properties"] == properties
         for _ in range(2):
             target["revision"] = call(worker, op="redo", target=target)["outcome"]["revision"]
-        assert table()["properties"] == expected
-
-        for file_format in ("hwp", "hwpx"):
-            saved = call(worker, op="prepareSave", target=target, format=file_format)
-            assert saved["report"]["count"] == 0, saved
-            data = worker.copy_buffer(saved)
-            call(worker, op="cancelSave", documentId=target["documentId"], token=saved["token"])
-            with NativeWorker(library) as verifier:
-                opened = verifier.wait(verifier.open_bytes(data))
-                assert opened["ok"], opened
-                reopened = document_target(opened["info"])
-                point = locate_table(verifier, reopened)
-                assert call(verifier, op="tableObject", target=reopened, position=point,
-                            page=page)["table"]["properties"] == expected
-                handle = verifier.host.open_bytes(data)
-                try:
-                    direct = verifier.host.request(handle, op="tableObject", expectedRevision=0,
-                                                   position=point, page=page)
-                    assert direct["table"]["properties"] == expected, direct
-                finally:
-                    verifier.host.call("close", handle)
+        data = check_saved_properties(expected)
 
         with NativeWorker(library) as verifier:
             protected_data = update_hwpx(
@@ -1075,6 +1106,10 @@ def table_object_properties(library):
             reopened["revision"] = changed["revision"]
             resized_single = call(verifier, op="tableObject", target=reopened, position=point, page=page)["table"]
             assert resized_single["properties"]["tableHeight"] == 2000
+
+        outcome = apply("setTableObjectProperties", properties={"restrictInPage": False})
+        assert outcome["documentChanged"]
+        check_saved_properties({**expected, "restrictInPage": False})
     print("PASS: whole-table bounds, protected properties, resize, undo/redo and HWP/HWPX reopen")
 
 

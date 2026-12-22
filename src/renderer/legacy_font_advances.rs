@@ -16,6 +16,9 @@ pub(crate) const HUMAN_HFT_METRIC_FACE: &str = "HumanMyeongJo-HFT";
 pub(crate) const HANYANG_HFT_METRIC_FACE: &str = "한양신명조 (HFT)";
 // 실제 표시 family나 파일 이름이 아닌, HWP 꾸밈의 측정 계약 식별자다.
 const MALGUN_BOLD_DECORATION_METRIC_FACE: &str = "MalgunGothic-HancomBoldDecoration";
+pub(crate) const HUMAN_BOLD_DECORATION_METRIC_FACE: &str = "HumanMyeongJo-HancomBoldDecoration";
+// 글꼴을 바꾸지 않고 해당 슬롯의 인쇄 전진 조건만 표시한다.
+pub(crate) const POPPY_SLASH_METRIC_FACE: &str = "HCI Poppy-HancomSlash";
 
 /// 같은 원본 HFT 프로그램의 2020·2024 Print에서 확인된 굵기 전진이다.
 /// 실제 공급 프로그램의 소유 확인은 글리프 측정 단계에서 별도로 수행한다.
@@ -25,6 +28,7 @@ pub(crate) fn has_verified_hft_bold_tracking_source(face: &crate::model::style::
 
 pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedStyleSet) {
     use crate::model::provenance::SourceFormat;
+    let hwpx = document.layout_profile().hwpx_stored_layout();
     let source_format = document.provenance.format;
     if !matches!(
         source_format,
@@ -32,12 +36,42 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
     ) {
         return;
     }
+    let modern_hwpx = hwpx
+        && document
+            .provenance
+            .hancom_save_major
+            .is_some_and(|major| major >= 11);
     for (shape, style) in document
         .doc_info
         .char_shapes
         .iter()
         .zip(&mut styles.char_styles)
     {
+        // 한컴 2020 Print는 휴먼명조와 함께 저장한 HCI Poppy를 굴림으로
+        // 대체할 때 굵은 슬래시의 윤곽만 두껍게 그린다. 한글 슬롯의 선언은
+        // TTF와 HFT 모두 관측됐다. 표시 치환 전에 원본 슬롯으로 검증한다.
+        if hwpx && shape.bold && !shape.italic && style.metric_face_for_lang(1) == Some("HCI Poppy")
+        {
+            let declared = |lang: usize| {
+                document
+                    .doc_info
+                    .font_faces
+                    .get(lang)?
+                    .get(shape.font_ids[lang] as usize)
+                    .filter(|face| {
+                        !face.is_embedded
+                            && face.native_program.is_none()
+                            && face.subst_font.is_none()
+                    })
+            };
+            if declared(0).is_some_and(|face| {
+                matches!(face.alt_type, 1 | 2)
+                    && matches!(face.name.as_str(), "휴먼명조" | "HumanMyeongJo")
+            }) && declared(1).is_some_and(|face| face.alt_type == 2 && face.name == "HCI Poppy")
+            {
+                style.font_families_metric_face[1] = Some(POPPY_SLASH_METRIC_FACE.to_owned());
+            }
+        }
         for (lang, &font_id) in shape.font_ids.iter().enumerate() {
             let face = document
                 .doc_info
@@ -61,11 +95,31 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
                 style.font_families_source_hft[lang] = true;
             }
             if let Some(face) = face.filter(|face| !face.is_embedded) {
+                style.hanyang_fallback_ink[lang] = modern_hwpx
+                    && shape.bold
+                    && !shape.italic
+                    && face.alt_type == 2
+                    && face.name == "한양신명조"
+                    && face.native_program.is_none()
+                    && face.subst_font.is_none();
                 let metric_face = match face.native_program {
                     Some(NativeFontProgram::HumanMyeongJo) => Some(HUMAN_HFT_METRIC_FACE),
                     Some(NativeFontProgram::HanyangSinMyeongJo) => Some(HANYANG_HFT_METRIC_FACE),
                     None if source_format == SourceFormat::Hwp3 && face.name == "휴먼명조" => {
                         Some(HUMAN_HFT_METRIC_FACE)
+                    }
+                    // 현대 HWPX의 한컴 2020 인쇄는 HFT 선언이어도 휴먼명조
+                    // TrueType으로 한글을 출력한다. 굵은 윤곽과 별개로 정체의
+                    // 전진을 쓴다. 원본 HFT와 문서가 지정한 대체는 구분한다.
+                    None if modern_hwpx
+                        && lang == 0
+                        && shape.bold
+                        && !shape.italic
+                        && face.alt_type == 2
+                        && face.subst_font.is_none()
+                        && face.name == "휴먼명조" =>
+                    {
+                        Some(HUMAN_BOLD_DECORATION_METRIC_FACE)
                     }
                     None => None,
                 };
@@ -118,8 +172,9 @@ pub(crate) fn uses_human_myeongjo_replacement_metrics(style: &TextStyle) -> bool
 
 pub(crate) fn measurement_face(declared: &str) -> &str {
     match declared {
-        HUMAN_HFT_METRIC_FACE => "HumanMyeongJo",
+        HUMAN_HFT_METRIC_FACE | HUMAN_BOLD_DECORATION_METRIC_FACE => "HumanMyeongJo",
         MALGUN_BOLD_DECORATION_METRIC_FACE => "Malgun Gothic",
+        POPPY_SLASH_METRIC_FACE => "HCI Poppy",
         _ => declared,
     }
 }
@@ -151,6 +206,25 @@ pub(crate) fn uses_hanyang_bracket_ink_without_tracking(
         && !style.italic
         && !style.source_hwp3_hft_bold
         && matches!(ch, '[' | ']')
+        && latin.map_or(style.metric_font_family.as_deref(), |slot| {
+            slot.metric_font_family.as_deref()
+        }) == Some(HANYANG_HFT_METRIC_FACE)
+}
+
+/// 한양신명조 이름의 괘선 기호(U+2500–257F)는 HFT Type3 프로그램이 아니라 같은 이름의
+/// CID TrueType 동반 글꼴이 그린다. 2009 교원능력평가 여론조사 머리말의 굵은 ═×44
+/// (10pt·장평 101%·자간 −3%)를 한컴 2020 Print는 그 동반 글꼴(ToUnicode: 숫자·구두점·
+/// ※·○·═)의 /W 1000 으로 찍고, 원점 간격은 13.01px 로 HFT 굵기 0.05em 전진이 없다.
+/// 폭 표가 없을 때의 전각 폭과 굵기 전진 제외가 이 판정을 함께 소비한다. 다른 글꼴의
+/// 괘선(같은 문서 응답자 특성표의 글자 괘선)은 기존 폭 경로를 유지한다. #8480 한컴 2022
+/// Print에서 HFT Type3(T11)이 직접 그린 ┏├┗┬┕는 HFT 프로그램의 글자라 제외한다.
+pub(crate) fn is_hanyang_companion_box_drawing(
+    style: &TextStyle,
+    latin: Option<&LatinSlotMetrics>,
+    ch: char,
+) -> bool {
+    ('\u{2500}'..='\u{257F}').contains(&ch)
+        && !matches!(ch, '┏' | '├' | '┗' | '┬' | '┕')
         && latin.map_or(style.metric_font_family.as_deref(), |slot| {
             slot.metric_font_family.as_deref()
         }) == Some(HANYANG_HFT_METRIC_FACE)

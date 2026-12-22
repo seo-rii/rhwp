@@ -161,6 +161,57 @@ fn para_has_visible_text(para: &Paragraph) -> bool {
     para.text.chars().any(|c| c > '\u{001F}' && c != '\u{FFFC}')
 }
 
+/// 앞 표 하단보다 이른 다음 문단 원점이 음수 줄 간격으로 설명되는지 확인한다.
+/// 두 표의 저장 줄이 각각 바깥 여백까지 소유하고, 마지막 전진이 뒤 원점과
+/// 일치해야 한다. 표가 실측에서 자라거나 더 앞선 개체의 하한이 남으면 거절한다.
+pub(crate) fn stored_inline_table_boundary(
+    previous: &Paragraph,
+    previous_control: usize,
+    current: &Paragraph,
+    current_control: usize,
+    painted_excess_hu: i32,
+) -> bool {
+    let Some(last) = previous.line_segs.last() else {
+        return false;
+    };
+    let Some(first) = current.line_segs.first() else {
+        return false;
+    };
+    if painted_excess_hu <= 0
+        || last.line_spacing >= 0
+        || first.vertical_pos <= last.vertical_pos
+        || i64::from(first.vertical_pos)
+            != i64::from(last.vertical_pos)
+                + i64::from(last.line_height)
+                + i64::from(last.line_spacing)
+        || current.column_type != crate::model::paragraph::ColumnBreakType::None
+    {
+        return false;
+    }
+    let owns_line = |para: &Paragraph, control: usize, index: usize| {
+        let Control::Table(table) = para.controls.get(control)? else {
+            return None;
+        };
+        let line = para.line_segs.get(index)?;
+        (!para_has_visible_text(para)
+            && !para.stored_text_partition_is_dirty()
+            && !para.cell_format_vpos_dirty
+            && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+            && control_line_seg_index(para, control) == Some(index)
+            && table.common.treat_as_char
+            && table.caption.is_none()
+            && table.common.height > 0
+            && i64::from(line.line_height)
+                == i64::from(table.common.height)
+                    + i64::from(table.outer_margin_top)
+                    + i64::from(table.outer_margin_bottom))
+        .then_some(i64::from(table.outer_margin_bottom))
+    };
+    owns_line(previous, previous_control, previous.line_segs.len() - 1).is_some_and(|bottom| {
+        bottom + i64::from(last.line_spacing) == -i64::from(painted_excess_hu)
+    }) && owns_line(current, current_control, 0).is_some()
+}
+
 /// 글 앞뒤 장식과 인라인 개체가 같은 문단에 있어도, 마지막 저장 줄이
 /// 인라인 개체의 상자를 소유하면 뒤 문단의 저장 사다리를 이어갈 수 있다.
 fn stored_inline_tail_closes_before_successor(
@@ -1291,9 +1342,16 @@ impl HeightCursor {
                 && !prev_para.cell_format_vpos_dirty
                 && prev_para.controls.iter().any(|control| {
                     matches!(control, Control::Table(table)
-                        if !table.common.treat_as_char
+                        if (!table.common.treat_as_char
                             && table.common.text_wrap == TextWrap::Square
                             && matches!(table.common.vert_rel_to, VertRelTo::Page | VertRelTo::Paper))
+                            // [#10548] 쪽 기준 자리차지 표가 앵커 줄과 다음 저장 줄 사이를
+                            // 밀지 않았으면 그 줄 뒤 저장 줄도 같은 쪽 원점 축이다.
+                            || crate::renderer::float_placement::stored_page_topbottom_table_keeps_ladder(
+                                prev_para,
+                                table,
+                                paragraphs.get(item_para),
+                            ))
                 })
                 && paragraphs.get(item_para).is_some_and(|current| {
                     current.column_type == crate::model::paragraph::ColumnBreakType::None
@@ -1376,7 +1434,7 @@ impl HeightCursor {
         // 그 합성 좌표에는 그림 문단의 위 간격이 아직 담겨 있지 않다.
         // 이 경우 간격을 미리 빼면 실제 배치가 더하는 같은 간격과 상쇄된다.
         let inline_host_without_stored_anchor = !synthetic_prev_seg
-            && curr_first_vpos == Some(prev_vpos_end)
+            && curr_first_vpos.is_none_or(|origin| origin == prev_vpos_end)
             && paragraphs.get(item_para).is_some_and(|para| {
                 para.line_segs.first().is_none_or(|line| {
                     line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
@@ -1671,7 +1729,19 @@ impl HeightCursor {
                             base, plain_line_consumed,
                         );
                     }
-                    if plain_line_consumed {
+                    // A complete inline table can clear the active lazy/page
+                    // base even though its physical end still agrees with the
+                    // previously accepted column axis. In that case its
+                    // trailing spacing is already included in the cursor.
+                    let whole_table_consumed = !self.prev_item_was_partial_table
+                        && prev_para.line_segs.len() == 1
+                        && matches!(prev_para.controls.as_slice(), [Control::Table(table)]
+                            if table.common.treat_as_char && table.caption.is_none())
+                        && self.stored_column_origin.is_some_and(|(origin, anchor)| {
+                            let expected = anchor + hwpunit_to_px(prev_vpos_end - origin, self.dpi);
+                            (y_offset - expected).abs() < 0.1
+                        });
+                    if plain_line_consumed || whole_table_consumed {
                         Some(prev_vpos_end - y_delta_hu)
                     } else {
                         ((y_offset - self.col_area_y - hwpunit_to_px(curr_source, self.dpi)).abs()

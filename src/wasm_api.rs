@@ -1463,6 +1463,24 @@ impl HwpDocument {
         self.core.page_count()
     }
 
+    /// Release one page's cached render representations without editing the document.
+    #[wasm_bindgen(js_name = releasePageCache)]
+    pub fn release_page_cache(&self, page_num: u32) {
+        self.core.release_page_cache(page_num);
+    }
+
+    /// Release the document's render caches; the document remains loaded.
+    #[wasm_bindgen(js_name = clearRenderCaches)]
+    pub fn clear_render_caches(&self) {
+        self.core.clear_render_caches();
+    }
+
+    /// Limit retained pages in the render caches. Zero keeps the existing byte budgets only.
+    #[wasm_bindgen(js_name = setRenderCacheLimit)]
+    pub fn set_render_cache_limit(&self, max_pages: u32) {
+        self.core.set_render_cache_limit(max_pages as usize);
+    }
+
     /// 특정 페이지를 SVG 문자열로 렌더링한다.
     #[wasm_bindgen(js_name = renderPageSvg)]
     pub fn render_page_svg(&self, page_num: u32) -> Result<String, JsValue> {
@@ -2662,6 +2680,32 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 셀 선택 삭제의 논리 캐럿 축 (글자와 인라인 개체를 한 칸씩 센다).
+    #[wasm_bindgen(js_name = deleteRangeInCellByPathLogical)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_range_in_cell_by_path_logical(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+        start_para: u32,
+        start_offset: u32,
+        end_para: u32,
+        end_offset: u32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        self.delete_range_in_cell_by_path_logical_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            start_para as usize,
+            start_offset as usize,
+            end_para as usize,
+            end_offset as usize,
+        )
+        .map_err(Into::into)
+    }
+
     #[wasm_bindgen(js_name = splitParagraphInCellByPath)]
     pub fn split_paragraph_in_cell_by_path_api(
         &mut self,
@@ -3323,6 +3367,28 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// 선택된 직사각형 셀 블록을 일반 클립보드에 복사한다. 경로는 표의 셀 경로다.
+    #[wasm_bindgen(js_name = copyTableCellRangeByPath)]
+    pub fn copy_table_cell_range_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        cell_path_json: &str,
+        start_row: u16,
+        start_col: u16,
+        end_row: u16,
+        end_col: u16,
+    ) -> Result<String, JsValue> {
+        let path = parse_cell_path_arg(cell_path_json)?;
+        self.copy_table_cell_range_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            [start_row, start_col, end_row, end_col],
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 선택된 표 셀 범위를 행/열 바꿈 복사용 내부 버퍼에 저장한다.
     ///
     /// 반환값: JSON `{"ok":true,"sourceRows":N,"sourceCols":N,"targetRows":N,"targetCols":N}`
@@ -3454,6 +3520,18 @@ impl HwpDocument {
             char_offset as usize,
         )
         .map_err(|e| e.into())
+    }
+
+    /// 문단의 명시적 쪽 나눔만 해제한다. 다른 나눔 속성은 보존하며,
+    /// 변경할 명시적 쪽 나눔이 없으면 false를 반환한다.
+    #[wasm_bindgen(js_name = clearPageBreakAtParagraphStart)]
+    pub fn clear_page_break_at_paragraph_start(
+        &mut self,
+        section_idx: u32,
+        para_idx: u32,
+    ) -> Result<bool, JsValue> {
+        self.clear_page_break_at_paragraph_start_native(section_idx as usize, para_idx as usize)
+            .map_err(|e| e.into())
     }
 
     /// 단 나누기 삽입 (Ctrl+Shift+Enter)
@@ -3763,6 +3841,20 @@ impl HwpDocument {
         "[]".to_string()
     }
 
+    /// 문단 내 컨트롤의 캐럿 논리 위치 배열을 반환한다.
+    #[wasm_bindgen(js_name = getControlLogicalPositions)]
+    pub fn get_control_logical_positions(&self, section_idx: u32, para_idx: u32) -> String {
+        self.document
+            .sections
+            .get(section_idx as usize)
+            .and_then(|section| section.paragraphs.get(para_idx as usize))
+            .map(|para| {
+                serde_json::to_string(&para.logical_control_positions())
+                    .unwrap_or_else(|_| "[]".to_string())
+            })
+            .unwrap_or_else(|| "[]".to_string())
+    }
+
     /// 문서 트리 DFS 기반 다음/이전 편집 가능 위치를 반환한다.
     /// context_json: NavContextEntry 배열의 JSON (빈 배열 "[]" = body)
     #[wasm_bindgen(js_name = navigateNextEditable)]
@@ -3933,6 +4025,21 @@ impl HwpDocument {
             .resolve_paragraph_by_path(section_idx as usize, parent_para_idx as usize, &path)
             .map_err(|e| -> JsValue { e.into() })?;
         Ok(para.text.chars().count() as u32)
+    }
+
+    /// 셀 문단의 논리 캐럿 길이. 문자 수 조회는 기존 API를 사용한다.
+    #[wasm_bindgen(js_name = getCellLogicalLengthByPath)]
+    pub fn get_cell_logical_length_by_path(
+        &self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        path_json: &str,
+    ) -> Result<u32, JsValue> {
+        let path = DocumentCore::parse_cell_path(path_json)?;
+        let para = self
+            .resolve_paragraph_by_path(section_idx as usize, parent_para_idx as usize, &path)
+            .map_err(|e| -> JsValue { e.into() })?;
+        Ok(crate::document_core::helpers::logical_paragraph_length(para) as u32)
     }
 
     /// 표 셀의 텍스트 방향을 반환한다 (0=가로, 1=세로/영문눕힘, 2=세로/영문세움).
@@ -4715,8 +4822,10 @@ impl HwpDocument {
     /// 셀 블록의 너비 또는 높이를 같게 맞춘다 (한컴 [표 - 셀 너비를 같게 / 셀 높이를 같게]).
     ///
     /// 블록은 격자 행·열 범위(양 끝 포함)의 직사각형이고 `axis`는 `"width"` 또는 `"height"`다.
-    /// 블록 밖 셀이 제자리를 지키도록 표 격자를 다시 나눈다.
-    /// 반환: JSON `{"ok":true,"rowCount":N,"colCount":M,"cellMap":[..]}` — `cellMap[옛 셀 번호]`는 새 셀 번호다.
+    /// 블록 밖 셀이 제자리를 지키도록 표 격자를 다시 나눈다. 블록의 셀이 이미 거의 같은 크기면
+    /// (50HU 이내) 문서를 바꾸지 않는다.
+    /// 반환: JSON `{"ok":true,"changed":B,"rowCount":N,"colCount":M,"cellMap":[..]}` —
+    /// `cellMap[옛 셀 번호]`는 새 셀 번호다. `changed`가 `false`면 표를 그대로 두었다.
     #[wasm_bindgen(js_name = equalizeTableCellSizes)]
     #[allow(clippy::too_many_arguments)]
     pub fn equalize_table_cell_sizes(
@@ -4837,6 +4946,60 @@ impl HwpDocument {
             (block_start, block_end),
             axis,
             delta,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// 경로가 가리키는 표에서 셀 블록의 너비 또는 높이를 같게 맞춘다 (`equalizeTableCellSizes`의 경로판).
+    ///
+    /// `cell_path_json` 형식과 중첩 예시는 `getTableDimensionsByPath` 설명을 본다. 응답은 평면과 같다.
+    #[wasm_bindgen(js_name = equalizeTableCellSizesByPath)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn equalize_table_cell_sizes_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        cell_path_json: &str,
+        start_row: u16,
+        start_col: u16,
+        end_row: u16,
+        end_col: u16,
+        axis: &str,
+    ) -> Result<String, JsValue> {
+        let axis = cell_edge_axis(axis)?;
+        let path = DocumentCore::parse_table_path(cell_path_json).map_err(JsValue::from)?;
+        self.equalize_table_cell_sizes_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            (start_row, start_col, end_row, end_col),
+            axis,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// [#10403] 표 개체 손잡이(e·s·se) 끌기 — 경로가 가리키는 표를 새 표 크기(HWPUNIT, 표 선언 크기 기준)로
+    /// 비례 조절한다.
+    ///
+    /// `cell_path_json` 형식과 중첩 예시는 `getTableDimensionsByPath` 설명을 본다(깊이 1 이면 본문 표).
+    /// 0 이하인 방향은 그대로 둔다. 응답: `{"ok":true,"changed":bool}`.
+    #[wasm_bindgen(js_name = scaleTableByPath)]
+    pub fn scale_table_by_path(
+        &mut self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        cell_path_json: &str,
+        new_width: i32,
+        new_height: i32,
+    ) -> Result<String, JsValue> {
+        let path = DocumentCore::parse_table_path(cell_path_json).map_err(JsValue::from)?;
+        let size = |value: i32| u32::try_from(value).ok().filter(|&value| value > 0);
+        self.scale_table_by_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+            size(new_width),
+            size(new_height),
         )
         .map_err(|e| e.into())
     }
@@ -5269,6 +5432,37 @@ impl HwpDocument {
             section_idx as usize,
             parent_para_idx as usize,
             &path,
+        )
+        .map_err(|e| e.into())
+    }
+
+    #[wasm_bindgen(js_name = canMoveStandaloneTable)]
+    pub fn can_move_standalone_table(
+        &self,
+        section_idx: u32,
+        para_idx: u32,
+        control_idx: u32,
+    ) -> bool {
+        self.can_move_standalone_table_native(
+            section_idx as usize,
+            para_idx as usize,
+            control_idx as usize,
+        )
+    }
+
+    #[wasm_bindgen(js_name = moveStandaloneTable)]
+    pub fn move_standalone_table(
+        &mut self,
+        section_idx: u32,
+        para_idx: u32,
+        control_idx: u32,
+        before_para_idx: u32,
+    ) -> Result<String, JsValue> {
+        self.move_standalone_table_native(
+            section_idx as usize,
+            para_idx as usize,
+            control_idx as usize,
+            before_para_idx as usize,
         )
         .map_err(|e| e.into())
     }
@@ -9511,11 +9705,17 @@ impl HwpDocument {
             .map_err(|e| e.into())
     }
 
-    /// 그림 리사이즈 전에 원본 변환만 보관한다.
+    /// 그림 리사이즈 전에 원본 변환과 필요한 본문 줄 상태를 보관한다.
     #[wasm_bindgen(js_name = capturePictureTransform)]
     pub fn capture_picture_transform(&mut self, target_json: &str) -> Result<u32, JsValue> {
         self.capture_picture_transform_native(target_json)
             .map_err(|e| e.into())
+    }
+
+    /// 리사이즈가 발행한 줄의 차이만 저널에 남긴다.
+    #[wasm_bindgen(js_name = sealPictureTransform)]
+    pub fn seal_picture_transform(&mut self, id: u32) -> Result<(), JsValue> {
+        self.seal_picture_transform_native(id).map_err(|e| e.into())
     }
 
     /// 저장 상태와 현재 상태를 교환한다. 같은 ID로 Undo/Redo를 수행한다.
@@ -9845,7 +10045,7 @@ impl HwpDocument {
         let new_csid = updated_style.char_shape_id as u32;
         let new_psid = updated_style.para_shape_id;
         // [#7490] 셀 문단은 저장 줄 기록을 두고 재조판하므로 bit 20 도 새 들여쓰기로 단다.
-        // 본문 문단은 `reflow_body_paragraph` 가 줄을 비우고 다시 짠다.
+        // 본문 문단은 저장 원점을 유지하고 뒤 문단의 세로 위치까지 다시 잇는다.
         let (old_indent, new_indent) = self.core.para_shape_indents(old_psid, new_psid);
 
         for (sec_idx, para_idx) in body_targets {
@@ -9858,6 +10058,7 @@ impl HwpDocument {
             {
                 if style_type == 0 && para.para_shape_id == old_psid {
                     para.para_shape_id = new_psid;
+                    restamp_indentation(&mut para.line_segs, old_indent, new_indent);
                 }
                 para.replace_style_char_shape_preserving_overrides(old_csid, new_csid);
             }
@@ -11052,6 +11253,12 @@ impl HwpDocument {
         self.get_clipboard_text_native()
     }
 
+    /// Export HTML from the same selection fragment as getClipboardText.
+    #[wasm_bindgen(js_name = getClipboardHtml)]
+    pub fn get_clipboard_html(&self) -> String {
+        self.get_clipboard_html_native()
+    }
+
     /// 내부 클립보드를 초기화한다.
     #[wasm_bindgen(js_name = clearClipboard)]
     pub fn clear_clipboard(&mut self) {
@@ -11737,6 +11944,21 @@ impl HwpViewer {
     #[wasm_bindgen(js_name = pageCount)]
     pub fn page_count(&self) -> u32 {
         self.document.page_count()
+    }
+
+    #[wasm_bindgen(js_name = releasePageCache)]
+    pub fn release_page_cache(&self, page_num: u32) {
+        self.document.release_page_cache(page_num);
+    }
+
+    #[wasm_bindgen(js_name = clearRenderCaches)]
+    pub fn clear_render_caches(&self) {
+        self.document.clear_render_caches();
+    }
+
+    #[wasm_bindgen(js_name = setRenderCacheLimit)]
+    pub fn set_render_cache_limit(&self, max_pages: u32) {
+        self.document.set_render_cache_limit(max_pages);
     }
 
     /// 특정 페이지 SVG 렌더링

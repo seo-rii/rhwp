@@ -15,77 +15,167 @@ internal sealed partial class NativeWorkerDispatcher
         }, cancellation);
 
     public Task<byte[]> ExportPagePdfAsync(PageInfo page, int maxOutputBytes, CancellationToken cancellation) =>
-        Dispatch(token => ExportPagePdf(page, maxOutputBytes, token), cancellation);
+        Dispatch(token => ExportPdf(ReadLivePdfLimits(), page, false, maxOutputBytes, token, null), cancellation,
+            cancelAfterSuccess: false).Unwrap();
 
     public Task<byte[]> ExportDocumentPdfAsync(PageInfo page, int maxOutputBytes, CancellationToken cancellation,
         Action<uint, uint>? reportPages = null) =>
-        Dispatch(token => ExportDocumentPdf(page, maxOutputBytes, token, reportPages), cancellation);
+        Dispatch(token => ExportPdf(ReadLivePdfLimits(), page, true, maxOutputBytes, token, reportPages), cancellation,
+            cancelAfterSuccess: false).Unwrap();
 
-    private static LivePdfLimits? ReadLivePdfLimits()
+    private sealed record PendingPdf(ulong RequestId, PageInfo Page, uint FirstPage, uint PageCount, int Budget,
+        int? RetryBudget, CancellationToken Cancellation, PdfPageProgress? Progress)
+    {
+        internal TaskCompletionSource<byte[]> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal JsonElement? Reply { get; set; }
+        internal bool CancelSent { get; set; }
+    }
+
+    private PendingPdf? pendingPdf;
+
+    private static LivePdfLimits ReadLivePdfLimits()
     {
         using var response = ReadSuccess(RhwpNative.SessionCapabilities());
-        return LivePdfContract.Limits(response.RootElement);
-    }
-
-    private byte[] ExportPagePdf(PageInfo page, int maxOutputBytes, CancellationToken cancellation)
-    {
-        LivePdfLimits limits = ReadLivePdfLimits() ??
+        return LivePdfContract.Limits(response.RootElement) ??
             throw new NotSupportedException("이 Native 라이브러리는 열린 문서의 PDF 출력을 지원하지 않습니다.");
-        if (maxOutputBytes <= 0 || maxOutputBytes > limits.MaxOutputBytes)
-            throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
-        if (page.Page >= page.PageCount)
-            throw new ArgumentOutOfRangeException(nameof(page));
-
-        return ReadPdf(new
-        {
-            op = "exportPdf",
-            target = page.Target,
-            page.FontGeneration,
-            firstPage = page.Page,
-            pageCount = 1,
-            maxOutputBytes,
-        }, page, page.Page, 1, maxOutputBytes, cancellation);
     }
 
-    private byte[] ExportDocumentPdf(PageInfo page, int maxOutputBytes, CancellationToken cancellation,
-        Action<uint, uint>? reportPages)
+    private Task<byte[]> ExportPdf(LivePdfLimits limits, PageInfo page, bool document, int maxOutputBytes,
+        CancellationToken cancellation, Action<uint, uint>? reportPages)
     {
-        var limits = ReadLivePdfLimits();
-        if (limits?.MaxDocumentOutputBytes is not int maxBytes)
-            throw new NotSupportedException("이 Native 라이브러리는 전체 문서의 PDF 출력을 지원하지 않습니다.");
-        if (maxOutputBytes <= 0 || maxOutputBytes > maxBytes)
+        int maximum = document
+            ? limits.MaxDocumentOutputBytes ?? throw new NotSupportedException("이 Native 라이브러리는 전체 문서의 PDF 출력을 지원하지 않습니다.")
+            : limits.MaxOutputBytes;
+        if (maxOutputBytes <= 0 || maxOutputBytes > maximum)
             throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
-        if (page.PageCount == 0)
+        if (page.PageCount == 0 || (!document && page.Page >= page.PageCount))
             throw new ArgumentOutOfRangeException(nameof(page));
+        if (pendingPdf is not null || pendingSave is not null)
+            throw new InvalidOperationException("이전 PDF 출력 또는 저장 요청을 완료해야 합니다.");
 
-        var progress = limits.DocumentProgress && reportPages is not null
+        var progress = document && limits.DocumentProgress && reportPages is not null
             ? new PdfPageProgress(page.PageCount, reportPages) : null;
-        return ReadPdf(new
+        uint firstPage = document ? 0 : page.Page;
+        uint pageCount = document ? page.PageCount : 1;
+        if (!limits.Background)
+            return Task.FromResult(ExportLegacyPdf(page, document, maxOutputBytes, cancellation, progress));
+
+        // The range worker reserves the live-PDF budget (32 MiB), even for
+        // all pages. The streaming document command supports up to 128 MiB.
+        int budget = Math.Min(maxOutputBytes, limits.MaxOutputBytes);
+        using var submitted = Send(new
         {
-            op = "exportDocumentPdf",
-            target = page.Target,
-            page.FontGeneration,
-            maxOutputBytes,
-        }, page, 0, page.PageCount, maxOutputBytes, cancellation, progress);
+            op = "workerSubmit",
+            worker = EnsureWorker(),
+            command = new { op = "exportPdfBackground", target = page.Target, page.FontGeneration,
+                firstPage, pageCount, maxOutputBytes = budget },
+        });
+        pendingPdf = new PendingPdf(submitted.RootElement.GetProperty("requestId").GetUInt64(),
+            page, firstPage, pageCount, budget, document && budget < maxOutputBytes ? maxOutputBytes : null,
+            cancellation, progress);
+        return pendingPdf.Completion.Task;
     }
 
-    private byte[] ReadPdf(object command, PageInfo page, uint firstPage, uint pageCount, int maxOutputBytes,
-        CancellationToken cancellation, PdfPageProgress? progress = null)
+    private byte[] ExportLegacyPdf(PageInfo page, bool document, int maxOutputBytes,
+        CancellationToken cancellation, PdfPageProgress? progress)
     {
+        object command = document
+            ? new { op = "exportDocumentPdf", target = page.Target, page.FontGeneration, maxOutputBytes }
+            : new { op = "exportPdf", target = page.Target, page.FontGeneration, firstPage = page.Page,
+                pageCount = 1, maxOutputBytes };
         JsonElement receipt = Submit(EnsureWorker(), command, cancellation, pageProgress: progress);
-        ulong buffer = receipt.GetProperty("buffer").GetUInt64();
+        return ReadPdf(receipt, page, document ? 0 : page.Page, document ? page.PageCount : 1,
+            maxOutputBytes, cancellation, progress);
+    }
+
+    private JsonDocument PollPdf(ulong handle, PendingPdf pdf)
+    {
+        if (!pdf.CancelSent && (pdf.Cancellation.IsCancellationRequested || pdf.Progress?.Failure is not null))
+        {
+            using var cancelled = Send(new { op = "workerCancel", worker = handle, pdf.RequestId });
+            pdf.CancelSent = true;
+        }
+        if (pdf.Progress is null || pdf.CancelSent)
+            return PollWorker(handle);
+
+        var polled = ReadSuccess(RhwpNative.WorkerPollWithPageProgress(handle, pdf.RequestId,
+            workerWaitAvailable ? PollIntervalMs : 0u));
+        pdf.Progress.Read(polled.RootElement, pdf.RequestId);
+        return polled;
+    }
+
+    private void WaitForPdf(PendingPdf pdf)
+    {
         try
         {
+            if (pdf.Reply is not { } reply)
+            {
+                using var polled = PollPdf(EnsureWorker(), pdf);
+                JsonElement completion = polled.RootElement.GetProperty("completion");
+                if (completion.ValueKind == JsonValueKind.Null) return;
+                if (completion.GetProperty("requestId").GetUInt64() != pdf.RequestId)
+                    RejectUnknownReply(completion);
+                reply = completion.Clone();
+            }
+
+            pendingPdf = null;
+            byte[] bytes;
+            if (pdf.RetryBudget is int retry && !reply.GetProperty("ok").GetBoolean() &&
+                reply.TryGetProperty("code", out var code) &&
+                code.GetString() == "limitExceeded" && target == pdf.Page.Target)
+            {
+                pdf.Progress?.Failure?.Throw();
+                bytes = ExportLegacyPdf(pdf.Page, true, retry, pdf.Cancellation, pdf.Progress);
+            }
+            else
+            {
+                bytes = ReadPdf(reply, pdf.Page, pdf.FirstPage, pdf.PageCount, pdf.Budget, pdf.Cancellation, pdf.Progress);
+            }
+            pdf.Completion.SetResult(bytes);
+        }
+        catch (OperationCanceledException)
+        {
+            pendingPdf = null;
+            pdf.Completion.SetCanceled();
+        }
+        catch (Exception error)
+        {
+            pendingPdf = null;
+            pdf.Completion.SetException(error);
+        }
+    }
+
+    private void AbandonPendingPdf()
+    {
+        if (pendingPdf is not { } pdf) return;
+        pendingPdf = null;
+        pdf.Completion.TrySetCanceled();
+        if (pdf.Reply is { } reply && reply.TryGetProperty("buffer", out var buffer))
+            ReleaseBuffer(buffer.GetUInt64());
+    }
+
+    private byte[] ReadPdf(JsonElement receipt, PageInfo page, uint firstPage, uint pageCount,
+        int maxOutputBytes, CancellationToken cancellation, PdfPageProgress? progress)
+    {
+        try
+        {
+            CheckClosing();
             cancellation.ThrowIfCancellationRequested();
+            progress?.Failure?.Throw();
+            GetCompleted(receipt);
+            if (target != page.Target)
+                throw new InvalidOperationException("PDF로 저장할 문서가 바뀌었습니다.");
             int length = LivePdfContract.ValidateReceipt(receipt, page, firstPage, pageCount, maxOutputBytes);
-            byte[] bytes = CopyExactBuffer(buffer, length);
+            byte[] bytes = CopyExactBuffer(receipt.GetProperty("buffer").GetUInt64(), length);
             LivePdfContract.ValidateBytes(bytes);
             cancellation.ThrowIfCancellationRequested();
             return bytes;
         }
         finally
         {
-            ReleaseBuffer(buffer);
+            if (receipt.TryGetProperty("buffer", out var buffer))
+                ReleaseBuffer(buffer.GetUInt64());
         }
     }
 }

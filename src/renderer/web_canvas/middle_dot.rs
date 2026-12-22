@@ -30,17 +30,13 @@ pub(super) fn paint(
     }
 }
 
-pub(super) fn paint_onepoint(
+pub(super) fn paint_point(
     ctx: &CanvasRenderingContext2d,
-    style: &crate::renderer::TextStyle,
-    font_size: f64,
+    ink: super::super::render_tree::PointInk,
     x: f64,
     y: f64,
     stroke: bool,
-) -> bool {
-    let Some(ink) = super::super::render_tree::fullwidth_onepoint_ink(style, font_size) else {
-        return false;
-    };
+) {
     ctx.begin_path();
     let _ = ctx.ellipse(
         x + ink.center_x,
@@ -55,5 +51,4 @@ pub(super) fn paint_onepoint(
     if stroke {
         ctx.stroke();
     }
-    true
 }

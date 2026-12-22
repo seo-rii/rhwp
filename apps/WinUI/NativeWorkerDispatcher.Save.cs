@@ -125,6 +125,8 @@ internal sealed partial class NativeWorkerDispatcher
 
     private void CheckSaveSlot()
     {
+        if (pendingPdf is not null)
+            throw new InvalidOperationException("이전 PDF 출력을 완료해야 합니다.");
         if (pendingSave is not null || (BackgroundSaveAvailable && unsettledSave))
             throw new InvalidOperationException("이전 저장 요청을 완료해야 합니다.");
     }

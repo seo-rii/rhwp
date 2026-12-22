@@ -72,7 +72,7 @@ public sealed partial class DocumentEditor
 
     private async void OnCustomZoomClicked(object sender, RoutedEventArgs args)
     {
-        if (!DocumentActionsAvailable || page is not { } current)
+        if (!ViewAccess.CanZoom || page is not { } current)
             return;
 
         double min = MinZoom * 100;

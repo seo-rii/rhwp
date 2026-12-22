@@ -61,8 +61,10 @@ pub(crate) fn project_current_marker_geometry_rows_with_storage<S: crate::storag
     storage: &S,
 ) -> Result<Option<(Vec<LineSeg>, Vec<(u32, SpaceMetric)>)>, S::Error> {
     crate::storage::with_optional(|failure| {
+        let numbered_note = styles.stored_rows_before_hancom_2024
+            && line_breaking::supports_numbered_note_text_frame(para);
         if !projects_current_marker_geometry(para, box_, styles)
-            || !crate::renderer::cell_paragraph_has_only_text_metadata(para)
+            || !(crate::renderer::cell_paragraph_has_only_text_metadata(para) || numbered_note)
             || para.text.chars().any(char::is_control)
             || para.stored_text_partition_is_dirty()
             || para
@@ -90,12 +92,21 @@ pub(crate) fn project_current_marker_geometry_rows_with_storage<S: crate::storag
             return None;
         }
         let mut frame = box_.frame(first.vertical_pos);
-        let mut rows = crate::storage::optional(
-            line_breaking::layout_paragraph_in_frame_with_storage(
-                para, &mut frame, styles, dpi, storage,
-            ),
-            failure,
-        )??;
+        let mut rows = if numbered_note {
+            crate::storage::optional(
+                line_breaking::layout_numbered_note_in_frame_with_storage(
+                    para, &mut frame, styles, dpi, storage,
+                ),
+                failure,
+            )??
+        } else {
+            crate::storage::optional(
+                line_breaking::layout_paragraph_in_frame_with_storage(
+                    para, &mut frame, styles, dpi, storage,
+                ),
+                failure,
+            )??
+        };
         let same_line_count = rows.len() == para.line_segs.len();
         let changed_partition = !same_line_count
             || rows
@@ -110,7 +121,25 @@ pub(crate) fn project_current_marker_geometry_rows_with_storage<S: crate::storag
             .get(1)
             .zip(para.line_segs.get(1))
             .is_some_and(|(fresh, stored)| fresh.text_start == stored.text_start);
-        if !marker_changes_height {
+        // 한컴 구버전에서 재저장한 번호·미주 문단은 같은 물리 줄의
+        // 문자 소속만 달라질 수 있다. 수식 줄의 저장 높이/간격은 그대로 보존한다.
+        if numbered_note {
+            if !same_line_count
+                || !changed_partition
+                || spans_frames
+                || rows.iter().zip(&para.line_segs).any(|(fresh, stored)| {
+                    fresh.line_height > stored.line_height
+                        || fresh.text_start < para.line_seg_text_start_of(stored.text_start)
+                })
+            {
+                return None;
+            }
+            for (fresh, stored) in rows.iter_mut().zip(&para.line_segs) {
+                let text_start = fresh.text_start;
+                *fresh = stored.clone();
+                fresh.text_start = text_start;
+            }
+        } else if !marker_changes_height {
             if !changed_partition
                 || (marker_row_reproduced && !changed_advance)
                 || (spans_frames && !same_line_count)
@@ -291,6 +320,35 @@ pub(crate) fn project_current_body_box_rows_with_storage<S: crate::storage::Stor
     })
 }
 
+/// 대체 글꼴로 본문 줄 수가 달라지면 바뀐 줄과 뒤 문단의 원점을 함께 갱신한다.
+/// 줄이 다른 단·쪽에 걸치면 두 원점의 차이는 한 문단의 전진이 아니다.
+pub(crate) fn project_resupplied_body_rows_with_storage<S: crate::storage::Storage>(
+    para: &Paragraph,
+    box_: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<Option<(Vec<LineSeg>, Vec<(u32, SpaceMetric)>)>, S::Error> {
+    if !styles.hangul2024_layout
+        || !styles.stored_rows_before_hancom_2024
+        || para.line_segs.len() < 2
+        || !para.controls.is_empty()
+        || para.text.chars().any(char::is_control)
+        || !stored_rows_match_paragraph_box(para, box_)
+        || super::stored_row_fragments::crosses_physical_frame(para)
+    {
+        return Ok(None);
+    }
+    let composed = super::compose_paragraph_in_context_with_storage(para, styles, storage)?;
+    if !super::stored_advances_changed(&composed, styles, storage)? {
+        return Ok(None);
+    }
+    let frame = box_.frame(para.line_segs[0].vertical_pos);
+    let projected =
+        project_stored_rows_with_storage(para, &frame, styles, dpi, false, true, storage)?;
+    Ok(projected.filter(|(rows, _)| rows.len() != para.line_segs.len()))
+}
+
 /// 원본 TTF로 잰 같은 상자에서 저장 경계가 본문을 먼저 끊었는지 확인한다.
 /// 줄 수 감소나 글꼴 이름만으로 캐시를 버리지 않는다. 대체 선언과 달리 원본
 /// 프로그램을 실제 측정에 사용하고, 새 채움이 그 경계의 글자를 앞줄에 보존해야 한다.
@@ -318,38 +376,138 @@ pub(crate) fn has_scoped_natural_runs(
     composed: &super::ComposedParagraph,
     styles: &ResolvedStyleSet,
 ) -> bool {
+    has_scoped_natural_lines(&composed.lines, styles)
+}
+
+fn has_scoped_natural_lines(lines: &[super::ComposedLine], styles: &ResolvedStyleSet) -> bool {
     use crate::renderer::style_resolver::SourceProgramRowOwner;
-    composed
+    lines.iter().flat_map(|line| &line.runs).any(|run| {
+        if run.text.trim().is_empty() {
+            return false;
+        }
+        if matches!(
+            styles
+                .source_program_projection_slots
+                .get(&(run.char_style_id, run.lang_index)),
+            Some(
+                SourceProgramRowOwner::ScopedNaturalReplacement
+                    | SourceProgramRowOwner::MissingTrueTypeReplacement
+            )
+        ) {
+            return true;
+        }
+        let Some(cs) = styles.char_styles.get(run.char_style_id as usize) else {
+            return false;
+        };
+        if !styles.hangul2024_layout || !cs.glyph_fallback_advance_explicit_for_lang(run.lang_index)
+        {
+            return false;
+        }
+        let family = cs.font_family_for_lang(run.lang_index);
+        run.text.chars().any(|ch| {
+            // 자동 공급한 결측 기호 하나로 앞줄까지 다시 나누지 않는다.
+            // 명시적 프로그램 교체는 위에서, 다른 결측은 글자별로 검사한다.
+            if run.lang_index == 5
+                && !cs.bold
+                && !cs.italic
+                && cs.font_families_natural_program_metrics.get(run.lang_index) != Some(&true)
+                && cs.batang_substitutes[run.lang_index].preserves_stored_rows(ch)
+            {
+                return false;
+            }
+            crate::renderer::font_metrics_data::verified_named_program_has_glyph(
+                family, cs.bold, cs.italic, ch,
+            ) == Some(false)
+        })
+    })
+}
+
+/// 번호 문단의 실제 원본 TTF가 없으면 현재 대체 프로그램으로 셀의
+/// 줄 소속과 높이를 함께 다시 계산한다. 원본 문서의 저장 줄은 보존한다.
+pub(crate) fn project_missing_numbered_cell_rows_with_storage<S: crate::storage::Storage>(
+    para: &Paragraph,
+    box_: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<Option<(Vec<LineSeg>, Vec<(u32, SpaceMetric)>)>, S::Error> {
+    use crate::model::style::HeadType;
+    use crate::renderer::style_resolver::SourceProgramRowOwner;
+    if !para.char_shapes.iter().any(|shape| {
+        (0..crate::renderer::style_resolver::LANG_COUNT).any(|lang| {
+            matches!(
+                styles
+                    .source_program_projection_slots
+                    .get(&(shape.char_shape_id, lang)),
+                Some(SourceProgramRowOwner::MissingTrueTypeReplacement)
+            )
+        })
+    }) || !box_.is_usable()
+        || box_.line_wrap_squeeze()
+        || para.line_segs.is_empty()
+        || para.stored_text_partition_is_dirty()
+        || super::stored_row_fragments::crosses_physical_frame(para)
+        || !crate::renderer::cell_paragraph_has_only_text_metadata(para)
+        || !styles
+            .para_styles
+            .get(para.para_shape_id as usize)
+            .is_some_and(|style| matches!(style.head_type, HeadType::Number | HeadType::Outline))
+    {
+        return Ok(None);
+    }
+    let composed = super::compose_paragraph_in_context_with_storage(para, styles, storage)?;
+    if !composed
         .lines
         .iter()
         .flat_map(|line| &line.runs)
         .any(|run| {
-            if run.text.trim().is_empty() {
-                return false;
-            }
-            if matches!(
+            matches!(
                 styles
                     .source_program_projection_slots
                     .get(&(run.char_style_id, run.lang_index)),
-                Some(SourceProgramRowOwner::ScopedNaturalReplacement)
-            ) {
-                return true;
-            }
-            let Some(cs) = styles.char_styles.get(run.char_style_id as usize) else {
-                return false;
-            };
-            if !styles.hangul2024_layout
-                || !cs.glyph_fallback_advance_explicit_for_lang(run.lang_index)
-            {
-                return false;
-            }
-            let family = cs.font_family_for_lang(run.lang_index);
-            run.text.chars().any(|ch| {
-                crate::renderer::font_metrics_data::verified_named_program_has_glyph(
-                    family, cs.bold, cs.italic, ch,
-                ) == Some(false)
-            })
+                Some(SourceProgramRowOwner::MissingTrueTypeReplacement)
+            )
         })
+    {
+        return Ok(None);
+    }
+    let mut fresh = storage.clone_paragraph(para)?;
+    fresh.replace_line_segs(Vec::new());
+    let mut frame = box_.frame(para.line_segs[0].vertical_pos);
+    let Some(rows) = line_breaking::layout_paragraph_in_frame_with_storage(
+        &fresh, &mut frame, styles, dpi, storage,
+    )?
+    else {
+        return Ok(None);
+    };
+    if rows == para.line_segs {
+        return Ok(None);
+    }
+    Ok(Some((
+        rows,
+        frame.try_project_space_metrics_since(0, storage)?,
+    )))
+}
+
+/// 후보 글꼴의 줄 구성은 저장 정보 검증에만 사용하고 실제 배치에는 전달하지 않는다.
+fn reproduces_stored_rows<S: crate::storage::Storage>(
+    para: &Paragraph,
+    frame: &LayoutFrame,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let mut trial = crate::storage::try_clone(frame, storage)?;
+    let rows = line_breaking::layout_paragraph_in_frame_with_storage(
+        para, &mut trial, styles, dpi, storage,
+    )?;
+    Ok(rows.is_some_and(|rows| {
+        rows.len() == para.line_segs.len()
+            && rows
+                .iter()
+                .enumerate()
+                .all(|(i, row)| row.text_start == para.line_seg_text_start(i))
+    }))
 }
 
 pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage::Storage>(
@@ -366,7 +524,15 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
                     .split(',')
                     .any(|value| value.parse().ok() == Some(para.para_shape_id))
         });
-        if styles.source_program_projection_slots.is_empty()
+        let legacy_bold = para.line_segs.len() > 1
+            && para.char_shapes.iter().any(|shape| {
+                styles
+                    .char_styles
+                    .get(shape.char_shape_id as usize)
+                    .is_some_and(|cs| cs.legacy_bold_candidate)
+            });
+        if !legacy_bold
+            && styles.source_program_projection_slots.is_empty()
             && !(styles.hangul2024_layout
                 && para.char_shapes.iter().any(|shape| {
                     styles
@@ -409,24 +575,73 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
         if has_scoped_natural_runs(&composed, styles) {
             // 선택한 프로그램의 전진으로 같은 물리 줄 안에서 문자 경계만 갱신한다.
             // 명시적 줄·쪽·단과 저장 줄의 높이·기준선은 원래 소유자에 남긴다.
-            if para.line_segs.len() < 2 || super::stored_row_fragments::crosses_physical_frame(para)
+            // 세로 위치가 되감긴 자동 쪽 나눔에서도 같은 폭의 줄은 글자를
+            // 주고받는다. 쪽·단 시작 표식이 있으면 기존 경계를 보존한다.
+            if para.line_segs.len() < 2
+                || para
+                    .line_segs
+                    .iter()
+                    .skip(1)
+                    .any(|line| line.is_first_line_of_page() || line.is_first_line_of_column())
             {
                 return None;
             }
             let frame = box_.frame(para.line_segs[0].vertical_pos);
-            let (mut rows, spaces) = crate::storage::optional(
+            let (mut rows, mut spaces) = crate::storage::optional(
                 project_stored_rows_with_storage(para, &frame, styles, dpi, false, true, storage),
                 failure,
             )??;
-            if rows.len() != para.line_segs.len() {
+            if rows.len() != para.line_segs.len()
+                || rows.len() != composed.lines.len()
+                || rows.len() != spaces.len()
+            {
                 return None;
             }
-            for (fresh, stored) in rows.iter_mut().zip(&para.line_segs) {
-                let text_start = fresh.text_start;
-                *fresh = stored.clone();
-                fresh.text_start = text_start;
+            // 새 줄과 저장 줄이 같은 원문 위치에서 다시 시작하면 앞줄의 글꼴
+            // 대체는 그 뒤의 채움에 영향을 주지 않는다. 두 공통 경계 사이에서만
+            // 글자의 이월·회수를 함께 반영하고 나머지는 저장 공백 폭까지 보존한다.
+            let mut start = 0;
+            let mut changed = false;
+            for end in 1..=rows.len() {
+                if end < rows.len() && rows[end].text_start != para.line_seg_text_start(end) {
+                    continue;
+                }
+                let project = end > start + 1
+                    && has_scoped_natural_lines(&composed.lines[start..end], styles);
+                changed |= project;
+                for i in start..end {
+                    let text_start = rows[i].text_start;
+                    rows[i] = para.line_segs[i].clone();
+                    if project {
+                        rows[i].text_start = text_start;
+                    } else {
+                        spaces[i] = (rows[i].text_start, para.line_space_metric(i));
+                    }
+                }
+                start = end;
             }
-            return Some((rows, spaces));
+            return changed.then_some((rows, spaces));
+        }
+        // 문서 이슈 #1185. 현재 글꼴로 더 들어가는 사실만으로 줄을 합치지
+        // 않는다. 이전 굵기 전진이 모든 저장 경계를 재현해야 한다.
+        if legacy_bold && !footnote_host && !super::stored_rows_cross_physical_frame(para) {
+            let frame = box_.frame(para.line_segs[0].vertical_pos);
+            if let Some(current) = crate::storage::optional(
+                project_stored_rows_with_storage(para, &frame, styles, dpi, false, true, storage),
+                failure,
+            )? {
+                let mut previous =
+                    crate::storage::optional(crate::storage::try_clone(styles, storage), failure)?;
+                for cs in &mut previous.char_styles {
+                    cs.replay_hangul_bold = cs.legacy_bold_candidate;
+                }
+                if crate::storage::optional(
+                    reproduces_stored_rows(para, &frame, &previous, dpi, storage),
+                    failure,
+                )? {
+                    return Some(current);
+                }
+            }
         }
         if footnote_host || styles.source_program_projection_slots.is_empty() {
             return None;
@@ -525,7 +740,8 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
                         failure,
                     )?;
                 }
-                SourceProgramRowOwner::ScopedNaturalReplacement => return None,
+                SourceProgramRowOwner::ScopedNaturalReplacement
+                | SourceProgramRowOwner::MissingTrueTypeReplacement => return None,
             }
         }
         if fallbacks.is_empty() && !saw_declared_program {
@@ -548,25 +764,10 @@ pub(crate) fn project_current_source_program_rows_with_storage<S: crate::storage
                     failure,
                 )?;
             }
-            let fallback_rows = crate::storage::optional(
-                line_breaking::layout_paragraph_in_frame_with_storage(
-                    para,
-                    &mut crate::storage::optional(
-                        crate::storage::try_clone(&frame, storage),
-                        failure,
-                    )?,
-                    &fallback_styles,
-                    dpi,
-                    storage,
-                ),
+            if !crate::storage::optional(
+                reproduces_stored_rows(para, &frame, &fallback_styles, dpi, storage),
                 failure,
-            )??;
-            if fallback_rows.len() != para.line_segs.len()
-                || fallback_rows
-                    .iter()
-                    .enumerate()
-                    .any(|(index, row)| row.text_start != para.line_seg_text_start(index))
-            {
+            )? {
                 return None;
             }
         }

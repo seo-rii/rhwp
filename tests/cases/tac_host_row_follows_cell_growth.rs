@@ -1,3 +1,6 @@
+//! 관계형. 주석 갱신 2026-12-20T08:07:08+09:00. 직전 파일 변경 2026-11-19T03:00:33+09:00 (dc5f347ae87f5156247ea14d40ab2b61209b6fc8).
+//! 같은 입력·편집에 대해 첫 화면 우선 조판과 전체 조판의 행·쪽 소속을 대조한다.
+//! 아래 실물 Print 측정은 기존 전체 조판 경로의 근거이며 뷰포트 비교 자체는 상대 검사다.
 //! 관계형 회귀: 셀 내용 증가 전후 표 윗변·뒤 표·다음 쪽 내용과 저장 재열기의 일관성. 비교 문서 간 관계를 검사한다.
 //! 주석 갱신: 2026-11-06T08:25:01+09:00 (Asia/Seoul).
 //! 직전 파일 변경: 5172f2d55c73b2ed33d4d3657d81e769bc9004c2, 작성 2026-11-06T08:13:58+09:00, 커밋 2026-11-06T08:13:58+09:00.
@@ -297,4 +300,47 @@ fn page_that_takes_the_pushed_paragraph_survives_save() {
     assert_same_pages(&doc, &original, limit, "지운 뒤");
     let restored = open(&doc.export_hwp_native().expect("지운 뒤 저장"));
     assert_same_pages(&restored, &original, limit, "지운 뒤 다시 열기");
+}
+
+#[test]
+fn viewport_cell_growth_and_deletion_restore_the_same_host_rows() {
+    let bytes = std::fs::read(SAMPLE).expect("견본");
+    let mut full = open(&bytes);
+    let mut viewport = DocumentCore::from_bytes_for_viewport(&bytes, None).unwrap();
+    viewport.finish_viewport_layout();
+    let control = title_control(&full);
+    let before = tables(&full);
+    let pages = page_paragraphs(&full);
+    let limit = first_page_break(&full);
+    for inserting in [true, false] {
+        for doc in [&mut full, &mut viewport] {
+            if inserting {
+                doc.insert_text_in_cell_native(0, 0, control, 0, 1, 0, TYPED)
+                    .unwrap();
+            } else {
+                doc.delete_text_in_cell_native(0, 0, control, 0, 1, 0, TYPED.chars().count())
+                    .unwrap();
+            }
+        }
+        // 배경 조판이나 저장을 요청하기 전부터 첫 쪽의 표와 뒤 문단이 일치해야 한다.
+        assert_same(tables(&viewport), tables(&full), "첫 화면");
+        while !viewport.viewport_progress().complete {
+            viewport.advance_viewport_layout(u32::MAX, 1);
+        }
+        assert_eq!(page_paragraphs(&viewport), page_paragraphs(&full));
+        assert_same(tables(&viewport), tables(&full), "조판 완료");
+        let saved = open(&viewport.export_hwp_native().expect("뷰포트 HWP 저장"));
+        assert_same(tables(&saved), tables(&full), "뷰포트 저장 후 다시 열기");
+        assert_same_pages(
+            &saved,
+            &page_paragraphs(&full),
+            limit,
+            "뷰포트 저장 후 다시 열기",
+        );
+        if !inserting {
+            assert_same(tables(&viewport), before, "삭제 후 복원");
+            // 명시적 쪽 나눔까지가 제목 표의 흐름이다. 편집 세션끼리는 위에서 전쪽을 비교한다.
+            assert_same_pages(&viewport, &pages, limit, "삭제 후 복원");
+        }
+    }
 }

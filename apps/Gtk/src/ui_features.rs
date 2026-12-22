@@ -8,17 +8,17 @@ use gtk::{gio, prelude::*};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub enum Feature {
     Find {
         query: String,
         case_sensitive: bool,
-    },
-    Select {
-        result: SearchResult,
-        index: usize,
+        cancelled: Arc<AtomicBool>,
+        previous: Option<SearchResult>,
+        backwards: bool,
     },
     Replace {
         result: SearchResult,
@@ -55,9 +55,9 @@ pub enum FeatureReply {
     OriginalPicture(crate::native::OriginalPicture),
     Find {
         result: SearchResult,
-        current: Option<usize>,
         edit: Option<EditReceipt>,
     },
+    SearchCancelled,
     Replaced {
         edit: EditReceipt,
         message: String,
@@ -83,25 +83,33 @@ pub fn execute(
         Feature::Find {
             query,
             case_sensitive,
+            cancelled,
+            previous,
+            backwards,
         } => {
-            let result = worker.search(page, &query, case_sensitive, stop)?;
-            let current = result.matches.iter().position(|hit| hit.editable);
-            let edit = current
+            let result = if let Some(mut previous) = previous {
+                worker
+                    .advance_search(page, &mut previous, backwards, stop)
+                    .map(|()| previous)
+            } else {
+                worker.search(
+                    page,
+                    &query,
+                    case_sensitive,
+                    cancelled.clone(),
+                    backwards,
+                    stop,
+                )
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(FeatureReply::SearchCancelled);
+            }
+            let result = result?;
+            let edit = result
+                .current
                 .map(|index| worker.select_match(page, &result, index, stop))
                 .transpose()?;
-            Ok(FeatureReply::Find {
-                result,
-                current,
-                edit,
-            })
-        }
-        Feature::Select { result, index } => {
-            let edit = worker.select_match(page, &result, index, stop)?;
-            Ok(FeatureReply::Find {
-                result,
-                current: Some(index),
-                edit: Some(edit),
-            })
+            Ok(FeatureReply::Find { result, edit })
         }
         Feature::Replace {
             result,
@@ -182,18 +190,14 @@ pub fn execute(
     }
 }
 
-struct FindCache {
-    result: SearchResult,
-    current: Option<usize>,
-}
-
 pub struct FindPanel {
     panel: gtk::Revealer,
     query: gtk::Entry,
     replacement: gtk::Entry,
     case_sensitive: gtk::CheckButton,
     count: gtk::Label,
-    cache: RefCell<Option<FindCache>>,
+    cache: RefCell<Option<SearchResult>>,
+    cancelled: RefCell<Arc<AtomicBool>>,
 }
 
 impl FindPanel {
@@ -213,6 +217,7 @@ impl FindPanel {
             case_sensitive: gtk::CheckButton::with_label("대소문자 구분"),
             count,
             cache: RefCell::new(None),
+            cancelled: RefCell::default(),
         }
     }
 
@@ -221,8 +226,20 @@ impl FindPanel {
     }
 
     pub fn clear(&self) {
+        // Invalidate queued work even if the user re-enters the same query.
+        self.cancelled.take().store(true, Ordering::Release);
         self.cache.take();
         self.count.set_text("");
+    }
+
+    fn accepts(&self, page: Option<Page>, result: &SearchResult) -> bool {
+        page.is_some_and(|page| {
+            result.matches_query(
+                page,
+                self.query.text().as_str(),
+                self.case_sensitive.is_active(),
+            )
+        })
     }
 
     fn button(text: &str, action: &str) -> gtk::Button {
@@ -260,7 +277,7 @@ impl Viewer {
         let weak = Rc::downgrade(self);
         pane.query.connect_activate(move |_| {
             if let Some(viewer) = weak.upgrade() {
-                viewer.start_search();
+                viewer.step_search(0);
             }
         });
         let weak = Rc::downgrade(self);
@@ -278,10 +295,11 @@ impl Viewer {
 
         self.action(app, "find", &["<Primary>f"], |ui| ui.show_find(false));
         self.action(app, "replace", &["<Primary>h"], |ui| ui.show_find(true));
-        self.action(app, "find-start", &[], Self::start_search);
+        self.action(app, "find-start", &[], |ui| ui.step_search(0));
         self.action(app, "find-previous", &[], |ui| ui.step_search(-1));
         self.action(app, "find-next", &[], |ui| ui.step_search(1));
         self.action(app, "find-close", &[], |ui| {
+            ui.find_panel.clear();
             ui.find_panel.panel.set_reveal_child(false);
             ui.canvas.grab_focus();
         });
@@ -344,35 +362,30 @@ impl Viewer {
         }
     }
 
-    fn start_search(self: &Rc<Self>) {
-        let query = self.find_panel.query.text().to_string();
-        if !query.is_empty() {
-            self.queue_feature(Feature::Find {
-                query,
-                case_sensitive: self.find_panel.case_sensitive.is_active(),
-            });
-        }
-    }
-
     fn step_search(self: &Rc<Self>, direction: i32) {
-        let cache = self.find_panel.cache.borrow();
-        let Some(cache) = cache.as_ref() else {
-            self.start_search();
+        let query = self.find_panel.query.text().to_string();
+        if query.is_empty() {
             return;
-        };
-        let count = cache.result.matches.len();
-        let Some(current) = cache.current else { return };
-        let index = (1..=count)
-            .map(|step| {
-                (current as i32 + direction * step as i32).rem_euclid(count as i32) as usize
-            })
-            .find(|&index| cache.result.matches[index].editable);
-        if let Some(index) = index {
-            self.queue_feature(Feature::Select {
-                result: cache.result.clone(),
-                index,
-            });
         }
+        let previous = if direction == 0 {
+            None
+        } else {
+            self.find_panel.cache.borrow().clone()
+        };
+        if previous
+            .as_ref()
+            .is_some_and(|result| !self.find_panel.accepts(self.state.borrow().page, result))
+        {
+            self.show_status("문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요.");
+            return;
+        }
+        self.queue_feature(Feature::Find {
+            query,
+            case_sensitive: self.find_panel.case_sensitive.is_active(),
+            cancelled: self.find_panel.cancelled.borrow().clone(),
+            previous,
+            backwards: direction < 0,
+        });
     }
 
     fn replace_search(self: &Rc<Self>, all: bool) {
@@ -381,19 +394,23 @@ impl Viewer {
             self.show_status("바꿀 내용을 먼저 찾아 주세요.");
             return;
         };
+        if !self.find_panel.accepts(self.state.borrow().page, cache) {
+            self.show_status("문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요.");
+            return;
+        }
         let text = self.find_panel.replacement.text().to_string();
         if all {
             self.queue_feature(Feature::ReplaceAll {
-                result: cache.result.clone(),
+                result: cache.clone(),
                 text,
             });
         } else if let Some(index) = cache.current {
             self.queue_feature(Feature::Replace {
-                result: cache.result.clone(),
+                result: cache.clone(),
                 index,
                 text,
             });
-        } else if cache.result.matches.is_empty() {
+        } else if cache.is_empty() {
             self.show_status("바꿀 내용을 찾지 못했습니다.");
         } else {
             // Positioned PDF text, object captions and protected cells are found but not edited.
@@ -438,7 +455,7 @@ impl Viewer {
     }
 
     fn choose_pdf(self: &Rc<Self>, whole_document: bool) {
-        if self.chooser.borrow().is_some() || self.state.borrow().file_busy() {
+        if self.chooser.borrow().is_some() || !self.can_queue_feature() {
             return;
         }
         let Some(source) = self.state.borrow().source.clone() else {
@@ -494,6 +511,7 @@ impl Viewer {
     pub(super) fn can_queue_feature(&self) -> bool {
         let state = self.state.borrow();
         !state.file_busy()
+            && self.require_complete_layout()
             && state.feature.is_none()
             && state.page.is_some()
             && !matches!(state.pending, Some(Work::Feature { .. }))
@@ -523,25 +541,20 @@ impl Viewer {
                 self.find_panel.clear();
                 self.apply_edit_receipt(edit);
             }
-            FeatureReply::Find {
-                result,
-                current,
-                edit,
-            } => {
+            FeatureReply::SearchCancelled => {}
+            FeatureReply::Find { result, edit } => {
+                if !self.find_panel.accepts(self.state.borrow().page, &result) {
+                    // Selection may have committed before the query changed.
+                    // Keep editor state in sync without scrolling or enabling replacement.
+                    if let Some(edit) = edit {
+                        self.update_edit_receipt(edit, false, false);
+                    }
+                    return;
+                }
                 if let Some(edit) = edit {
                     self.apply_edit_receipt(edit);
                 }
-                let mut message = format!("{}개 찾음", result.matches.len());
-                if let Some(index) = current {
-                    message.push_str(&format!(" · 현재 {}", index + 1));
-                }
-                if result.truncated {
-                    message.push_str(" · 결과 일부");
-                }
-                let read_only = result.matches.iter().filter(|hit| !hit.editable).count();
-                if read_only != 0 {
-                    message.push_str(&format!(" · 읽기 전용 {read_only}개"));
-                }
+                let mut message = result.summary();
                 if result.omitted_content {
                     // A PDF opened with its page layout keeps the body in
                     // positioned text boxes, which the search does not reach.
@@ -554,9 +567,7 @@ impl Viewer {
                     });
                 }
                 self.find_panel.count.set_text(&message);
-                self.find_panel
-                    .cache
-                    .replace(Some(FindCache { result, current }));
+                self.find_panel.cache.replace(Some(result));
             }
             FeatureReply::Replaced { edit, message } => {
                 self.find_panel.clear();

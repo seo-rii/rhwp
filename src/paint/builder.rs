@@ -14,7 +14,7 @@ use crate::renderer::render_tree::{
     RenderNodeType, TextRunNode,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod body_clip;
 mod page_square_order;
@@ -55,6 +55,7 @@ pub struct LayerBuilder {
     print_bmp_full_color: bool,
     metafile_fonts: super::metafile_fonts::MetafileFonts,
     prior_print_solid_fill: bool,
+    print_rectangles: HashSet<NodeId>,
     hangul2024_print: bool,
     print_2024_raster: Option<bool>,
     metafile_catalogue: Option<std::sync::Arc<super::metafile_print::Catalogue>>,
@@ -81,6 +82,7 @@ impl LayerBuilder {
             print_bmp_full_color: false,
             metafile_fonts: Default::default(),
             prior_print_solid_fill: false,
+            print_rectangles: HashSet::new(),
             hangul2024_print: false,
             print_2024_raster: None,
             metafile_catalogue: None,
@@ -252,6 +254,7 @@ impl LayerBuilder {
         self.page_context = Some(context);
         self.print_alpha_order = self.prior_print_alpha_order;
         self.image_frames.clear();
+        self.print_rectangles.clear();
 
         let mut children = self.build_children(&tree.root, &tree.root);
         page_square_order::merge_square_page_order(&mut children, || {
@@ -337,6 +340,7 @@ impl LayerBuilder {
             &mut layer_tree.root,
             self.prior_print_solid_fill,
             self.hangul2024_print,
+            &self.print_rectangles,
         );
         crate::diagnostics::perf_counters::record_layer_tree_build();
         layer_tree
@@ -415,6 +419,16 @@ impl LayerBuilder {
             return None;
         }
 
+        // 테두리·그림자·회전을 따로 내리면 원본이 무테 사각형처럼 보일 수 있다.
+        // 앞 쪽 검사와 동일하게 분리 전 도형만 판정한다.
+        if self.profile == RenderProfile::Print
+            && self.hangul2024_print
+            && !self.prior_print_solid_fill
+            && self.shape_group_depth == 0
+            && PagePaintContext::is_plain_print_rectangle(node)
+        {
+            self.print_rectangles.insert(node.id);
+        }
         let child = self.build_unclipped(node, node, previous_text)?;
         let Some(paths) = &node.paint_clip else {
             return Some(child);
@@ -1107,6 +1121,16 @@ impl LayerBuilder {
                             } else {
                                 resolved = soft_edge_payload;
                             }
+                        }
+                        if let Some(transfer) = print_frame.and_then(|device| {
+                            crate::renderer::image_resolver::single_pixel_transfer_frame(
+                                &image,
+                                device,
+                                self.layout_dpi,
+                            )
+                        }) {
+                            image_fill_clip = Some(frame);
+                            frame = transfer;
                         }
                         vec![PaintOp::image(frame, image, resolved)]
                     }

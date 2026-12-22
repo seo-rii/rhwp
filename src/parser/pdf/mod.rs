@@ -562,7 +562,13 @@ pub(crate) fn parse_pdf_with_request_and_progress(
                 error
             })?;
         if options.layout == PdfImportLayout::Editable {
-            let frames = editable::page_frames(section, &report, allocation)?;
+            let frames = editable::page_frames(
+                section,
+                &report,
+                &page.snapshot["tableDetection"],
+                page.media_box.2 - page.media_box.0,
+                allocation,
+            )?;
             allocation.push(&mut body_frames, frames)?;
         }
         character_pool.compact_page(&mut document, first_character_shape, section)?;
@@ -602,27 +608,7 @@ pub(crate) fn parse_pdf_with_request_and_progress(
         })?;
     }
     let editable_layout = if options.layout == PdfImportLayout::Editable {
-        let report = editable::reflow(&mut document, &body_frames, allocation)?;
-        // Page metadata follows the page into its reflowed section.
-        let mut section_of = std::collections::BTreeMap::new();
-        for (index, section) in report["sections"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            for page in section["pages"].as_array().into_iter().flatten() {
-                if let Some(source) = page["sourceSection"].as_u64() {
-                    allocation.insert(&mut section_of, source as usize, index)?;
-                }
-            }
-        }
-        for page in &mut pages {
-            if let Some(&section) = section_of.get(&page.output_section) {
-                page.output_section = section;
-            }
-        }
-        report
+        editable::reflow(&mut document, &body_frames, &mut pages, allocation)?
     } else {
         Value::Null
     };

@@ -19,7 +19,7 @@ pub const MAX_REGION_CACHE_ENTRIES: usize = 4;
 pub const MAX_TILE_CACHE_ENTRIES: usize = 64;
 
 /// Counters accumulate for the session lifetime, including across cache clears.
-/// `replays` counts successful full-page rasterizations for region requests.
+/// `replays` counts successful exact rasterizations for region requests.
 /// Hits count successful requests served by the matching retained snapshot;
 /// `off_page_requests` counts successful clear-only requests on a cold key.
 /// `entries` counts full-page snapshots; tile counters count individual tiles,
@@ -35,6 +35,8 @@ pub struct NativeRegionCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub replays: u64,
+    /// N32 working pixels for exact replays. Excludes output and tile pixels.
+    pub exact_replay_pixels: u64,
     pub evictions: u64,
     pub invalidations: u64,
     pub bypassed_oversized: u64,
@@ -474,23 +476,32 @@ impl NativeDocumentSession {
             false,
             plan.peak_bitmap_bytes(),
         );
-        let (output, prepared) = self
+        let result = self
             .renderer()
             .for_shared_page(&tree)
-            .prepare_page_with_optional_readback(&tree, region, options, &mut should_continue)?;
+            .prepare_region_with_optional_readback(
+                &tree,
+                plan,
+                options,
+                plan.working_bytes() <= cache.max_bytes as u64,
+                &mut should_continue,
+            )?;
         cache.stats.replays = cache.stats.replays.saturating_add(1);
-        if let Some(prepared) = prepared {
+        cache.stats.exact_replay_pixels = cache
+            .stats
+            .exact_replay_pixels
+            .saturating_add(result.working_pixels);
+        if let Some(prepared) = result.snapshot {
             debug_assert_eq!(prepared.retained_bytes() as u64, plan.working_bytes());
-            if prepared.retained_bytes() <= cache.max_bytes {
-                cache.entries.push_back(RegionEntry {
-                    key,
-                    raster: RegionRaster::Page(prepared),
-                });
-            } else {
-                cache.stats.bypassed_oversized = cache.stats.bypassed_oversized.saturating_add(1);
-            }
+            cache.entries.push_back(RegionEntry {
+                key,
+                raster: RegionRaster::Page(prepared),
+            });
+        } else {
+            cache.stats.bypassed_oversized = cache.stats.bypassed_oversized.saturating_add(1);
         }
-        Ok(output
+        Ok(result
+            .output
             .filter(|_| should_continue())
             .map(|output| self.region_frame(output)))
     }
@@ -559,8 +570,27 @@ impl NativeDocumentSession {
         region: RasterRegion,
         requested_scale: f64,
     ) -> Result<Option<(f64, NativeFrame)>, NativeHostError> {
+        self.cached_tiled_preview_cancellable(page, region, requested_scale, |_| true, || true)
+    }
+
+    pub(super) fn cached_tiled_preview_cancellable(
+        &self,
+        page: u32,
+        region: RasterRegion,
+        requested_scale: f64,
+        reserve: impl FnOnce(usize) -> bool,
+        mut should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<(f64, NativeFrame)>, NativeHostError> {
         let size = self.page_size(page)?;
         Self::check_scale(requested_scale)?;
+        region.pixel_window(
+            requested_scale,
+            RasterRenderOptions::default().max_dimension,
+            MAX_FRAME_PIXELS,
+        )?;
+        if !should_continue() {
+            return Ok(None);
+        }
         let requested = RegionKey::new(self, page, requested_scale);
         let mut cache = self.region_cache.borrow_mut();
         let scales = cache
@@ -592,6 +622,13 @@ impl NativeDocumentSession {
             if !plan.covered_by(|origin| cache.tile_index(key, origin).is_some()) {
                 continue;
             }
+            // A lower fractional scale may straddle an extra pixel boundary.
+            // Charge the actual grid before allocating or touching the LRU.
+            if !reserve(plan.output_bytes()) {
+                return Err(NativeHostError::LimitExceeded(
+                    "cached preview exceeds the worker byte budget".into(),
+                ));
+            }
             let output = plan.read_tiles(
                 options,
                 |bounds| {
@@ -599,7 +636,7 @@ impl NativeDocumentSession {
                         crate::HwpError::RenderError("missing cached preview tile".into())
                     })
                 },
-                || true,
+                should_continue,
             )?;
             return Ok(output.map(|pixels| (scale, self.region_frame(pixels))));
         }

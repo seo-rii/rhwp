@@ -3,6 +3,7 @@
 use super::super::font_metrics_data;
 use super::super::kerning::{ExactFontSourceHandle, KerningRunMeasurement, KerningSourceSession};
 use super::super::style_resolver::{ResolvedCharStyle, ResolvedStyleSet};
+use super::super::symbol_slot_supply;
 use super::super::{TabLeaderInfo, TabStop, TextStyle};
 
 mod inline_right_tab;
@@ -306,6 +307,16 @@ pub fn extract_tab_leaders_with_extended(
     let mut tab_idx = 0usize; // tab_extended 인덱스
     for (i, c) in text.chars().enumerate() {
         if c == '\t' && i + 1 < positions.len() {
+            // A stored left tab with an explicit empty fill owns its advance.
+            // Replaying a later TabDef leader here invents ink that the saved
+            // tab never carried (for example, a short terminal tab in a narrow
+            // column). The run-relative inline list has the correct ordinal.
+            if style.inline_tabs.get(tab_idx).is_some_and(|extension| {
+                extension[2] == 0x0100 && (extension[0] != 0 || extension[1] != 0)
+            }) {
+                tab_idx += 1;
+                continue;
+            }
             let before_x = positions[i];
             let after_x = positions[i + 1];
             let has_more_tabs_after = chars.iter().skip(i + 1).any(|ch| *ch == '\t');
@@ -1007,6 +1018,31 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                     cs.strike_color,
                 )
             };
+        // 원본 서식으로 고른 인쇄 전진은 표시용 웹폰트 치환에도 유지한다.
+        // 명시적인 프로그램·개별 글리프 공급과 2024 호환 조판은 원래 표를 쓴다.
+        let metric_face = |slot| {
+            let face = cs.metric_face_for_lang(slot);
+            if face == Some(crate::renderer::legacy_font_advances::POPPY_SLASH_METRIC_FACE)
+                && (styles.hangul2024_layout
+                    || cs.glyph_fallback_advance_explicit_for_lang(1)
+                    || cs
+                        .font_families_preserve_glyph_ink
+                        .get(1)
+                        .copied()
+                        .unwrap_or(false)
+                    || cs.original_glyph_metric_face_for_lang(1) != Some("HCI Poppy")
+                    || [0, 1].into_iter().any(|lang| {
+                        cs.font_families_primary_program
+                            .get(lang)
+                            .is_some_and(Option::is_some)
+                            || styles.has_exact_font_source(char_style_id, lang)
+                    }))
+            {
+                Some("HCI Poppy")
+            } else {
+                face
+            }
+        };
         Ok(TextStyle {
             print_ink_font_size: None,
             script_metrics: styles.script_metrics,
@@ -1038,7 +1074,13 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             underline_line_descent: None,
             fixed_glyph_advances: false,
             source_font_is_hft: cs.source_hft_for_lang(lang_index),
+            hft_symbol_program: cs
+                .font_families_hft_symbol_program
+                .get(lang_index)
+                .copied()
+                .unwrap_or_default(),
             source_font_is_ttf: cs.source_ttf_for_lang(lang_index),
+            replay_hangul_bold: lang_index == 0 && cs.replay_hangul_bold,
             // 원본 굵기 전진의 확인에는 공급 프로그램의 신원만 필요하다.
             // 표시용 치환에 자연 폭을 허용하지 않은 슬롯도 전진 확인은 같은 프로그램을 쓴다.
             h2gtrm_faux_bold_tracking: cs.requests_h2gtrm_bold_tracking(lang_index)
@@ -1060,6 +1102,13 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             source_verified_hft_bold_tracking: cs.verified_hft_bold_tracking_for_lang(lang_index),
             source_hwp3_hft_bold: (styles.hwp3_variant || styles.source_hwp3_native)
                 && cs.source_hft_for_lang(lang_index),
+            hanyang_fallback_ink: cs
+                .hanyang_fallback_ink
+                .get(lang_index)
+                .copied()
+                .unwrap_or(false)
+                && !styles.hangul2024_layout
+                && !styles.has_exact_font_source(char_style_id, lang_index),
             hangul2024_layout: styles.hangul2024_layout,
             legacy_hft_symbol_point: styles.legacy_hft_symbol_point && lang_index == 5,
             preserve_hwp2007_hft_round_marker: styles.preserve_hwp2007_hft_round_marker
@@ -1106,8 +1155,7 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                     "Gulim" | "굴림"
                 ),
             // [#7391] 폭만 선언 face 의 표로 되돌린다. 표시 글꼴(`font_family`)은 그대로다.
-            metric_font_family: cs
-                .metric_face_for_lang(lang_index)
+            metric_font_family: metric_face(lang_index)
                 .map(|face| storage.string(face))
                 .transpose()?,
             original_glyph_metric_family: try_original_metric_family(
@@ -1154,6 +1202,13 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
             hft_hangul_face: styles.hft_ascii_halfwidth && cs.hft_hangul_face_for_lang(lang_index),
             hft_font_face: cs.hft_hangul_face_for_lang(lang_index),
             hft_fullwidth_dot: cs.hft_fullwidth_dot_for_lang(lang_index),
+            malgun_print_symbols: cs.malgun_print_symbols
+                && lang_index == crate::renderer::style_resolver::detect_lang_category('▪'),
+            batang_substitute: cs
+                .batang_substitutes
+                .get(lang_index)
+                .copied()
+                .unwrap_or_default(),
             font_size: cs.font_size_for_lang(lang_index),
             resolved_font_size: true,
             font_position: (cs.font_position_for_lang(lang_index) != 0)
@@ -1219,8 +1274,7 @@ fn try_char_style_to_text_style<S: crate::renderer::style_resolver::storage::Sto
                             )
                         })
                         .flatten(),
-                        metric_font_family: cs
-                            .metric_face_for_lang(1)
+                        metric_font_family: metric_face(1)
                             .map(|face| storage.string(face))
                             .transpose()?,
                         original_glyph_metric_family: try_original_metric_family(
@@ -2127,10 +2181,57 @@ pub(crate) fn char_width_decision<'a>(
     )
 }
 
+/// 한컴 2020 Print가 Segoe UI Emoji로 대체한 일반 TTF의 단일 그림문자.
+/// 원 프로그램 결측을 전체 보충 평면으로 일반화하지 않는다. 실제 공급이
+/// 있거나 결합열이면 소유자를 유지하고, 폭은 기존 대체 체인의 검증된 표로 잰다.
+pub(crate) fn printed_pictograph_fallback(style: &TextStyle, chars: &[char], i: usize) -> bool {
+    let ch = chars[i];
+    if (ch < '\u{1f000}' && ch != '⚽')
+        || !style.source_font_is_ttf
+        || style.source_font_is_hft
+        || style.bold
+        || style.italic
+        || style.natural_program_metrics
+    {
+        return false;
+    }
+    let source = css_primary_face(
+        style
+            .metric_font_family
+            .as_deref()
+            .unwrap_or(&style.font_family),
+    );
+    let observed = match source {
+        "+mn-ea" | "NotoSansKR-Regular" => {
+            // 테마의 한컴바탕 선언은 Noto Sans KR 표시 치환 후에도 남아 있다.
+            matches!(
+                ch,
+                '⚽' | '🏠' | '🌍' | '📋' | '💙' | '📚' | '👩' | '🌆' | '🌱' | '💻'
+            ) && style
+                .font_family
+                .split(',')
+                .skip(1)
+                .any(|name| css_primary_face(name) == "한컴바탕")
+        }
+        "맑은 고딕" | "Malgun Gothic" => matches!(ch, '🏫' | '🧑' | '🚌'),
+        _ => false,
+    };
+    observed
+        && (i == 0 || chars[i - 1] != '\u{200d}')
+        && !matches!(
+            chars.get(i + 1).copied(),
+            Some('\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
+        )
+        && !style
+            .native_otf_metrics
+            .as_ref()
+            .is_some_and(|font| font.has_glyph(ch))
+}
+
 /// Resolve a missing Common Indic Number Form after all ordinary and prepared
 /// advances. A supplied real glyph wins even in a font whose original type
 /// was unspecified. The Hancom fallback applies only to a verified HCR miss.
-fn indic_number_fallback_advance(
+fn visible_missing_glyph_fallback_advance(
     style: &TextStyle,
     ch: char,
     width_source: &str,
@@ -2143,8 +2244,20 @@ fn indic_number_fallback_advance(
         .metric_font_family
         .as_deref()
         .unwrap_or(&style.font_family);
-    let print_em =
-        font_metrics_data::indic_number_print_notdef_em(family, style.bold, style.italic, ch)?;
+    // The original KoPub Dotum Bold program has no counting-rod sign.
+    // Hancom 2020 Print of #7623 uses the Haansoft Batang missing-glyph
+    // cell at a full em. A real supplied glyph still wins below.
+    let print_em = if ch == '\u{1D372}'
+        && style.bold
+        && !style.italic
+        && matches!(
+            css_primary_face(family),
+            "KoPub돋움체 Bold" | "KoPubDotum Bold" | "KoPub Dotum Bold" | "KoPubDotumBold"
+        ) {
+        1.0
+    } else {
+        font_metrics_data::indic_number_print_notdef_em(family, style.bold, style.italic, ch)?
+    };
     if let Some(font) = style
         .native_otf_metrics
         .as_deref()
@@ -2159,7 +2272,7 @@ fn indic_number_fallback_advance(
     // Its visible substitute is fitted inside the resulting line: an isolated
     // Gulim glyph zero gets a full em, while 85 slots fit in a 425.2 pt line
     // at 10 pt. Real character glyphs above keep their own advance throughout.
-    if purpose == AdvancePurpose::LineBreak {
+    if purpose == AdvancePurpose::LineBreak && ch != '\u{1D372}' {
         return None;
     }
     let explicit_em = style
@@ -2213,6 +2326,24 @@ fn measure_scalar_advance<'a>(
         .is_ascii_punctuation()
         .then_some(style.ascii_punct_latin.as_deref())
         .flatten();
+    // 한컴 2020의 HWPX 인쇄에서 숫자와 구두점은 굴림 CID의 윤곽만 굵어진다.
+    // 같은 문단의 한글 Type3 전진과 실제 선택한 원본 프로그램은 보존한다.
+    let hanyang_fallback_ink = style.hanyang_fallback_ink
+        && style.bold
+        && !style.italic
+        && !style.natural_program_metrics
+        && matches!(
+            c,
+            '0'..='9' | '(' | ')' | ',' | '.' | ':' | '‘' | '’' | '∼' | '～' | '□'
+        )
+        && latin.map_or(style.metric_font_family.as_deref(), |slot| {
+            slot.metric_font_family.as_deref()
+        }) == Some(crate::renderer::legacy_font_advances::HANYANG_HFT_METRIC_FACE)
+        && latin
+            .map_or(style.selected_primary_font_program, |slot| {
+                slot.selected_primary_font_program
+            })
+            .is_none();
     let ratio = latin.map_or(ratio, |l| if l.ratio > 0.0 { l.ratio } else { 1.0 });
     let letter_spacing = latin.map_or(style.letter_spacing, |l| l.letter_spacing);
     // 한컴 Print는 휴먼명조·HCI Poppy·한양중고딕 HFT 위첨자의 자간에
@@ -2423,9 +2554,12 @@ fn measure_scalar_advance<'a>(
             metric_family,
             style.bold,
             style.regenerated_font_metrics,
-        ) && !(metric_family == "HCI Poppy"
-            && css_primary_face(display_family) == "Gulim"
-            && !style.italic);
+        ) && !(measured_family == "HCI Poppy"
+            && !style.italic
+            && (css_primary_face(display_family) == "Gulim"
+                || (c == '/'
+                    && metric_family
+                        == crate::renderer::legacy_font_advances::POPPY_SLASH_METRIC_FACE)));
         // 표시할 옛한글 한 음절에 원 프로그램의 가시 호환 글리프가 있으면
         // 다음 글자도 그 글리프의 hmtx 뒤에서 시작한다. 자모 주소는 유지한다.
         let cluster_glyph = (cluster_len[i] > 1)
@@ -2570,7 +2704,30 @@ fn measure_scalar_advance<'a>(
         let hancom2024_glyph_supplier = (latin.is_none() && hancom2024_resupplies_glyph(style, c))
             .then(|| font_metrics_data::find_metric_decision("HCR Batang", measured_bold, false))
             .flatten();
-        let glyph_supplier = hft_bullet_fallback.or(hancom2024_glyph_supplier);
+        // #7623: the original KoPub Dotum Light cmap lacks WHITE CIRCLE.
+        // Independent Hancom 2020 Print uses HCR Batang (970/1000em).
+        // A real glyph from an explicitly selected source program retains
+        // ownership, and other symbol requests keep their usual fallbacks.
+        let kopub_circle_supplier = (c == '\u{26AA}'
+            && !source_hft
+            && !style.bold
+            && !style.italic
+            && !style.glyph_fallback_advance_explicit
+            && matches!(
+                css_primary_face(measured_family),
+                "KoPub돋움체 Light" | "KoPubDotum Light" | "KoPub Dotum Light" | "KoPubDotumLight"
+            )
+            && !style.selected_primary_font_program.is_some_and(|identity| {
+                style
+                    .native_otf_metrics
+                    .as_ref()
+                    .is_some_and(|font| font.glyph_program_matches(c, &identity))
+            }))
+        .then(|| font_metrics_data::find_metric_decision("HCR Batang", false, false))
+        .flatten();
+        let glyph_supplier = hft_bullet_fallback
+            .or(hancom2024_glyph_supplier)
+            .or(kopub_circle_supplier);
         // 기호 슬롯 한양신명조의 반각 사각형 `￭`(U+FFED): 한컴 2024(와 2022) Print 는
         // 한양신명조 HFT 프로그램으로 1em 을 그린다(#9217 표본 2024 Print 10·14쪽,
         // `deferred_takeplace_fill_ahead-2024.pdf` 18쪽 9.47pt @ 9.5pt). 한컴 2020 Print 는
@@ -2666,9 +2823,10 @@ fn measure_scalar_advance<'a>(
                         })
                         .flatten()
                         .or_else(|| {
+                            // 합성 굵기의 작은따옴표도 원본 정체의 폭을 유지한다.
                             font_metrics_data::declared_original_glyph_advance_em(
                                 face,
-                                style.bold,
+                                style.bold && !hanyang_fallback_ink,
                                 style.italic,
                                 original_character,
                             )
@@ -2682,13 +2840,29 @@ fn measure_scalar_advance<'a>(
                             )
                         })
                 })
+            });
+        // 기호 슬롯의 HFT 는 표시용 TTF 가 아니라 원 프로그램의 기호 묶음이 전진을 정한다.
+        let hft_symbol_advance = (original_glyph_em.is_none()
+            && source_hft
+            && latin.is_none()
+            && !style.natural_program_metrics)
+            .then(|| {
+                style
+                    .hft_symbol_program
+                    .advance(chars[i], style.hangul2024_layout)
             })
+            .flatten();
+        let original_glyph_em = original_glyph_em
+            .or(hft_symbol_advance.map(|advance| advance.em))
             .or(verified_non_hft_em);
         let mut embedded = if let Some(em) = original_glyph_em {
             EmbeddedWidthDecision {
                 width_px: Some(quantize_hwp_px(font_size * em)),
                 em_fraction: Some(em),
-                width_source: if implicit_symbol_em.is_some() {
+                // 다른 프로그램이 그린 기호는 HFT 본문의 굵기 전진을 빌리지 않는다.
+                width_source: if implicit_symbol_em.is_some()
+                    || hft_symbol_advance.is_some_and(|advance| !advance.own_bold_tracking)
+                {
                     "implicitSymbolProgram"
                 } else if glyph_supplier.is_some() {
                     "metricGlyphFallback"
@@ -2753,11 +2927,34 @@ fn measure_scalar_advance<'a>(
             && !style.glyph_fallback_advance_explicit
             && font_metrics_data::find_metric(css_primary_face(measured_family), false, false)
                 .is_some_and(|found| found.metric.name == "HYGothic-Medium");
+        // [#8480] 윤명조320이 한컴바탕을 대체 글꼴로 선언한 경우다.
+        // 한컴 2024 Print의 10·20·22·40쪽과 한점 리더 15개에서
+        // HBATANG의 해당 글리프와 전진을 확인했다. 기호 슬롯 선언만으로
+        // 원본을 TTF로 간주하거나 확인하지 않은 기호에 확장하지 않는다.
+        let yoon_symbol = matches!(c, '․' | '※' | '∼' | '‧')
+            && style.batang_substitute
+                == symbol_slot_supply::BatangSubstituteSource::YoonMyeongjo320
+            && embedded.width_px.is_none()
+            && !supplied_primary_hit
+            && latin.is_none()
+            && !source_hft
+            && !style.hft_hangul_face
+            && !style.hft_fullwidth_dot
+            && !style.bold
+            && !style.italic
+            && !style.natural_program_metrics
+            && !style.glyph_fallback_advance_explicit
+            && measured_family
+                .split_once(',')
+                .is_some_and(|(first, rest)| {
+                    css_primary_face(first) == "-윤명조320"
+                        && matches!(css_primary_face(rest), "한컴바탕" | "Haansoft Batang")
+                });
         // 표시용 family로 내려가기 전에 원본 결측 기호의 검증된 공급 계약을
         // 해소한다. 표시 치환이 원본의 독립 Print 전진을 전각 추정으로 바꾸지 않는다.
         // HFT 원본은 대체 메트릭이 가리키는 TTF 프로그램을 쓰지 않으므로 그 cmap 결측이
         // 공급 근거가 아니다(#8619: `#세고딕` 기호 슬롯은 독립 Print 가 HFT 전각 점을 그린다).
-        let fallback_face = if empty_grave {
+        let fallback_face = if empty_grave || yoon_symbol {
             Some("Haansoft Batang")
         } else if embedded.width_px.is_none()
             && !supplied_primary_hit
@@ -2773,12 +2970,30 @@ fn measure_scalar_advance<'a>(
                 && !style.italic
                 && (explicit_glyph_primary.is_none() || style.metric_font_family.is_some());
             embedded.metric.and_then(|primary| {
+                // 지역교육 3쪽과 독립 한컴 2020 Print의 맑은 고딕 U+2027은
+                // 보통·굵게 모두 HCRDotum의 288/1000em이다. 표시용 Pretendard의
+                // 504/2048em보다 이 인쇄 전진을 먼저 쓴다. 원본 cmap 결측은 추정하지 않는다.
+                if c == '‧'
+                    && primary.metric.name == "Malgun Gothic"
+                    && style.uses_malgun_print_symbols()
+                {
+                    return Some("HCR Dotum");
+                }
                 font_metrics_data::verified_missing_glyph_supplier(
                     primary.metric,
                     c,
                     allow_ttf_source_fallback,
                     explicit_glyph_primary,
                 )
+                .or_else(|| {
+                    explicit_glyph_primary.is_none().then(|| {
+                        symbol_slot_supply::missing_supplier(
+                            primary.metric,
+                            c,
+                            style.hangul2024_layout,
+                        )
+                    })?
+                })
             })
         } else {
             None
@@ -2845,9 +3060,12 @@ fn measure_scalar_advance<'a>(
         // 확인된 결측만 다음 선언 face로 보낸다. HFT 명시 규칙은 아래에서 보호한다.
         let verified_primary_missing = !style.source_font_is_hft
             && !supplied_primary_hit
-            && metric_family == display_family
             && embedded.metric.is_some_and(|found| {
-                (found.metric.bold == style.bold || found.bold_fallback)
+                // 맑은 고딕의 ⦁ 결측은 표시용 웹폰트로 치환해도 같다.
+                // 공급자는 아래에서 명시한 순서와 실제 cmap을 따라 고른다.
+                (metric_family == display_family
+                    || (c == '⦁' && found.metric.name == "Malgun Gothic"))
+                    && (found.metric.bold == style.bold || found.bold_fallback)
                     && found.metric.italic == style.italic
                     && font_metrics_data::verified_metric_has_glyph(found.metric, c) == Some(false)
             });
@@ -2901,7 +3119,8 @@ fn measure_scalar_advance<'a>(
         // 해소한 경우만 그 cmap을 소비하며, 다른 weight/style 프로그램의 부재는 추정하지 않는다.
         // 합성 좁은 기호 overlay의 폭 hit는 실제 glyph 공급의 증거가 아니다.
         // cmap 결측이 확인되면 paint와 같은 선언 공급자의 자연 전진을 우선한다.
-        let verified_fallback_can_advance = verified_primary_missing
+        let verified_fallback_can_advance = (verified_primary_missing
+            || (embedded.width_px.is_none() && c == chars[i] && printed_pictograph_fallback(style, chars, i)))
             && !c.is_whitespace()
             && !style.hft_hangul_face
             && !style.hft_fullwidth_dot
@@ -2993,6 +3212,7 @@ fn measure_scalar_advance<'a>(
                 style.metric_font_family.as_deref(),
                 Some(
                     crate::renderer::legacy_font_advances::HUMAN_HFT_METRIC_FACE
+                        | crate::renderer::legacy_font_advances::HUMAN_BOLD_DECORATION_METRIC_FACE
                         | crate::renderer::legacy_font_advances::HANYANG_HFT_METRIC_FACE
                 )
             )
@@ -3083,6 +3303,11 @@ fn measure_scalar_advance<'a>(
             // 에서 원점 간격 16.47px = 17.33 × 0.95, 14pt에서 17.75px = 18.67 × 0.95).
             // 한컴바탕이 없던 인쇄 기기의 PDF도 굴림 glyph 0을 같은 전진으로 찍었다.
             || (style.source_font_is_hft && c == '\u{2981}')
+            // 한양신명조 이름의 괘선 기호는 같은 이름의 CID TrueType 동반 글꼴이 1em(/W 1000)으로
+            // 찍는다. 근거와 굵기 전진 제외는 `is_hanyang_companion_box_drawing`에 둔다.
+            || crate::renderer::legacy_font_advances::is_hanyang_companion_box_drawing(
+                style, latin, c,
+            )
             || (latin.is_none() && embedded.metric.is_some() && c == '\u{2024}')
         {
             (
@@ -3150,7 +3375,7 @@ fn measure_scalar_advance<'a>(
         width_source,
         "measuredOriginalGlyph" | "implicitSymbolProgram" | "verifiedSourcePua"
     ) || (width_source == "metricGlyphFallback"
-        && matches!(c, '\u{2022}' | '`'))
+        && matches!(c, '\u{2022}' | '\u{26AA}' | '`'))
         || (style.source_font_is_hft
             && character_match == "hit"
             && width_source == "embeddedMetric"
@@ -3227,7 +3452,7 @@ fn measure_scalar_advance<'a>(
     let (base_width_raw, width_source) = if let Some(entry) = supplement {
         (entry.natural_advance_px(), entry.width_source())
     } else if let Some((em, source)) =
-        indic_number_fallback_advance(style, c, width_source, purpose)
+        visible_missing_glyph_fallback_advance(style, c, width_source, purpose)
     {
         em_exact = Some(em);
         (font_size * em, source)
@@ -3259,9 +3484,13 @@ fn measure_scalar_advance<'a>(
             });
     let include_hft_bold_tracking = purpose != AdvancePurpose::GlyphFit
         && width_source != "implicitSymbolProgram"
+        && !hanyang_fallback_ink
         && !hanyang_gulim_ascii_ink
         && !browser_hanyang_cff_ascii_ink
         && !crate::renderer::legacy_font_advances::uses_hanyang_bracket_ink_without_tracking(
+            style, latin, c,
+        )
+        && !crate::renderer::legacy_font_advances::is_hanyang_companion_box_drawing(
             style, latin, c,
         );
     // 원본 HFT의 굵기는 intrinsic 글리프 폭을 바꾸지 않고 약0.05em의
@@ -3269,7 +3498,11 @@ fn measure_scalar_advance<'a>(
     // 표시용 TTF의 bold 메트릭이나 배분 자간과 구분하고 원본 자간을 함께 소비한다.
     let font_tracking =
         if include_hft_bold_tracking && style.bold && !c.is_whitespace() && !c.is_control() {
-            if otf_advance.is_some() {
+            // #1185 저장 줄 확인용 사본에서만 옛 굵기 전진을 재생한다.
+            // 공백과 영문은 각 글꼴의 원래 전진을 유지한다.
+            if style.replay_hangul_bold && ('가'..='힣').contains(&c) {
+                font_size * 0.05
+            } else if otf_advance.is_some() {
                 // 합성 굵기는 실제 글꼴 폭을 바꾸지 않는다. 원본에 독립적으로
                 // 확인된 꾸밈 전진 계약이 있는 경우에만 추가 폭을 적용한다.
                 if otf_metrics.is_some_and(|font| font.needs_faux_bold(c)) {
@@ -3627,46 +3860,59 @@ pub(crate) fn compute_kerning_run_measurement(
     )
 }
 
-/// 실제 글자 위치 계산과 같은 경로를 사용해 관측 가능한 폭 결정을 반환한다.
-/// 탭은 문맥 의존 advance이므로 최종 위치 차이를 정답으로 기록한다.
-pub(crate) fn trace_char_width_decisions<'a>(
+/// 탭을 제외한 폭 결정은 최종 글자 위치 계산 없이 구할 수 있다.
+/// 공백을 수집하지 않는 Canvas 메트릭 준비에서 불필요한 전체 run 측정을 없앤다.
+pub(crate) fn char_width_decisions_without_advances<'a>(
     text: &str,
     style: &'a TextStyle,
 ) -> Vec<CharWidthDecision<'a>> {
     let chars: Vec<char> = text.chars().collect();
     let cluster_len = build_cluster_len(&chars);
-    let positions = compute_char_positions(text, style);
     let supplemental = super::super::supplemental_metrics::standalone_scalar_mask(text, style);
-    chars
-        .iter()
-        .enumerate()
-        .map(|(i, &ch)| {
-            let mut decision = char_width_decision(
+    (0..chars.len())
+        .map(|i| {
+            char_width_decision(
                 &chars,
                 &cluster_len,
                 i,
                 style,
                 supplemental.as_ref().is_some_and(|mask| mask[i]),
-            );
-            if ch == '\t' {
-                let advance = positions
-                    .get(i + 1)
-                    .zip(positions.get(i))
-                    .map(|(after, before)| after - before)
-                    .unwrap_or(0.0);
-                decision.width_source = "tabAdvance";
-                decision.base_width_px = advance;
-                decision.final_width_px = advance;
-                decision.bold_tracking_px = 0.0;
-                decision.applied_letter_spacing_px = 0.0;
-                decision.metric = None;
-                decision.character_match = "notApplicable";
-                decision.dash_leader = false;
-                decision.negative_spacing_clamped = false;
-            }
-            decision
+            )
         })
         .collect()
+}
+
+/// 실제 글자 위치 계산과 같은 경로로 폭 결정을 반환한다.
+/// 탭은 문맥 의존 advance이므로 최종 위치 차이를 기록한다.
+pub(crate) fn trace_char_width_decisions<'a>(
+    text: &str,
+    style: &'a TextStyle,
+) -> Vec<CharWidthDecision<'a>> {
+    let mut decisions = char_width_decisions_without_advances(text, style);
+    if text.contains('\t') {
+        let positions = compute_char_positions(text, style);
+        for (i, ch) in text.chars().enumerate() {
+            if ch != '\t' {
+                continue;
+            }
+            let decision = &mut decisions[i];
+            let advance = positions
+                .get(i + 1)
+                .zip(positions.get(i))
+                .map(|(after, before)| after - before)
+                .unwrap_or(0.0);
+            decision.width_source = "tabAdvance";
+            decision.base_width_px = advance;
+            decision.final_width_px = advance;
+            decision.bold_tracking_px = 0.0;
+            decision.applied_letter_spacing_px = 0.0;
+            decision.metric = None;
+            decision.character_match = "notApplicable";
+            decision.dash_leader = false;
+            decision.negative_spacing_clamped = false;
+        }
+    }
+    decisions
 }
 
 // ── 문자 분류 함수 ──────────────────────────────────────────────────

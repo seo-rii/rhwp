@@ -20,6 +20,8 @@ pub(crate) struct ViewportLayout {
     pub(crate) checkpoints: Vec<ViewportSectionCheckpoints>,
     pub(crate) pending_restart: Option<SectionLayoutCheckpoint>,
     pub(crate) text_edit: Option<(usize, usize)>,
+    /// Heights from the previous revision, until the edited host is measured.
+    pub(crate) pending_tac_host_rows: Vec<super::tac_host_rows::TacHostRowCandidate>,
     pub(crate) resumed_at: usize,
 }
 

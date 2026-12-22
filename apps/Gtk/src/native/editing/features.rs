@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+mod search;
 
 const MAX_SEARCH_QUERY_BYTES: usize = 256;
 const MAX_SEARCH_MATCHES: usize = 128;
@@ -14,14 +17,16 @@ const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOCUMENT_PDF_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Deserialize)]
-pub struct SearchMatch {
+struct SearchMatch {
     selection: Selection,
-    pub editable: bool,
+    editable: bool,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchMatches {
+struct SearchPage {
+    #[serde(skip)]
+    offset: usize,
     matches: Vec<SearchMatch>,
     truncated: bool,
     omitted_content: bool,
@@ -31,14 +36,39 @@ struct SearchMatches {
 pub struct SearchResult {
     target: Target,
     request: Value,
-    pub matches: Vec<SearchMatch>,
-    pub truncated: bool,
+    cancelled: Arc<AtomicBool>,
+    // Keep at most three windows of ranges, even when stepping through a large document.
+    first: Arc<SearchPage>,
+    page: Arc<SearchPage>,
+    last: Option<Arc<SearchPage>>,
+    found: usize,
+    pub current: Option<usize>,
     pub omitted_content: bool,
 }
 
 impl SearchResult {
+    fn current_for(&self, target: Target) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.target == target
+    }
+
+    pub fn matches_query(&self, page: Page, query: &str, case_sensitive: bool) -> bool {
+        self.current_for(page.document.target)
+            && self.request["query"] == query
+            && self.request["caseSensitive"] == case_sensitive
+    }
+
+    fn selected_match(&self, index: usize, current: Option<&Selection>) -> Result<&Selection> {
+        let hit = self.editable_match(index)?;
+        ensure!(
+            current == Some(hit),
+            "선택 영역이 바뀌었습니다. 바꿀 검색 결과를 다시 선택해 주세요."
+        );
+        Ok(hit)
+    }
+
     fn editable_match(&self, index: usize) -> Result<&Selection> {
         let matched = self
+            .page
             .matches
             .get(index)
             .context("검색 결과를 선택해 주세요.")?;
@@ -114,47 +144,10 @@ impl Worker {
     ) -> Result<EditorInfo> {
         let info = self.feature_document(page, stop)?;
         ensure!(
-            info.document.target == result.target,
-            "문서가 변경되었습니다. 다시 검색해 주세요."
+            result.current_for(info.document.target),
+            "문서나 검색 조건이 바뀌었습니다. 다시 검색해 주세요."
         );
         Ok(info)
-    }
-
-    pub fn search(
-        &mut self,
-        page: Page,
-        query: &str,
-        case_sensitive: bool,
-        stop: &AtomicBool,
-    ) -> Result<SearchResult> {
-        ensure!(
-            (1..=MAX_SEARCH_QUERY_BYTES).contains(&query.len()),
-            "검색어는 UTF-8 기준 1~256바이트여야 합니다."
-        );
-        let target = self.feature_document(page, stop)?.document.target;
-        let request = json!({"query": query, "caseSensitive": case_sensitive, "maxMatches": MAX_SEARCH_MATCHES});
-        let mut response = self.current(json!({"op": "searchText", "request": request}), stop)?;
-        check_target(&response, "searchText", target)?;
-        let result: SearchMatches = serde_json::from_value(response["result"].take())?;
-        ensure!(
-            result.matches.len() <= MAX_SEARCH_MATCHES
-                && result.matches.iter().all(|matched| {
-                    let Selection { anchor, focus } = &matched.selection;
-                    anchor.section == focus.section
-                        && anchor.paragraph == focus.paragraph
-                        && anchor.cell_path.len() <= MAX_CELL_PATH_DEPTH
-                        && anchor.cell_path == focus.cell_path
-                        && anchor.scalar_offset < focus.scalar_offset
-                }),
-            "Native 검색 결과의 범위가 올바르지 않습니다."
-        );
-        Ok(SearchResult {
-            target,
-            request,
-            matches: result.matches,
-            truncated: result.truncated,
-            omitted_content: result.omitted_content,
-        })
     }
 
     pub fn select_match(
@@ -185,10 +178,7 @@ impl Worker {
         stop: &AtomicBool,
     ) -> Result<EditReceipt> {
         let info = self.feature_search_result(page, result, stop)?;
-        let selection = result.editable_match(index)?;
-        if info.selection.is_none() {
-            self.edit_command(json!({"op": "beginEdit", "selection": selection}), stop)?;
-        }
+        let selection = result.selected_match(index, info.selection.as_ref())?;
         self.edit_command(
             json!({"op": "replaceRange", "selection": selection, "text": text}),
             stop,
@@ -206,15 +196,15 @@ impl Worker {
     ) -> Result<ReplaceAllReceipt> {
         let info = self.feature_search_result(page, result, stop)?;
         ensure!(
-            !result.truncated,
-            "모든 검색 결과를 확인할 수 없어 바꿀 수 없습니다."
+            !result.first.truncated,
+            "검색 결과가 128개를 넘거나 검색 범위가 제한되어 모두 바꿀 수 없습니다."
         );
         if info.selection.is_none() {
-            let Some(first) = result.matches.iter().find(|matched| matched.editable) else {
+            let Some(first) = result.first.matches.iter().find(|matched| matched.editable) else {
                 return Ok(ReplaceAllReceipt {
                     edit: self.editor_receipt(page.index, false, stop)?,
                     replaced_count: 0,
-                    skipped_read_only: result.matches.len(),
+                    skipped_read_only: result.first.matches.len(),
                     omitted_content: result.omitted_content,
                 });
             };
@@ -223,6 +213,10 @@ impl Worker {
                 stop,
             )?;
         }
+        ensure!(
+            result.current_for(info.document.target),
+            "검색 조건이 바뀌었습니다. 다시 검색해 주세요."
+        );
         let mut response = self.current(
             json!({"op": "replaceAllMatches", "request": result.request, "text": text}),
             stop,
@@ -416,4 +410,59 @@ pub(super) fn check_target(response: &Value, kind: &str, target: Target) -> Resu
         "Native 응답의 문서가 일치하지 않습니다."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_for(page: Page) -> SearchResult {
+        let hit = serde_json::from_value(json!({
+            "editable": true,
+            "selection": {
+                "anchor": {"section":0, "paragraph":1, "scalarOffset":2, "cellPath":[]},
+                "focus": {"section":0, "paragraph":1, "scalarOffset":4, "cellPath":[]}
+            }
+        }))
+        .unwrap();
+        SearchResult::new(
+            page.document.target,
+            json!({"query":"Aa","caseSensitive":true}),
+            Arc::default(),
+            SearchPage {
+                offset: 0,
+                matches: vec![hit],
+                truncated: false,
+                omitted_content: false,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn delayed_search_cannot_repopulate_changed_or_reentered_query() {
+        let page = Page::fixture(7, 2, 1, true);
+        let result = result_for(page);
+        assert!(result.matches_query(page, "Aa", true));
+        assert!(!result.matches_query(page, "Bb", true));
+        assert!(!result.matches_query(page, "Aa", false));
+        assert!(!result.matches_query(Page::fixture(8, 2, 1, true), "Aa", true));
+        let mut changed = page;
+        changed.document.target.revision += 1;
+        assert!(!result.matches_query(changed, "Aa", true));
+        let queued = result.clone();
+        result.cancelled.store(true, Ordering::Release);
+        assert!(!queued.matches_query(page, "Aa", true));
+        assert!(result_for(page).matches_query(page, "Aa", true));
+    }
+
+    #[test]
+    fn replacement_requires_the_highlighted_range_even_without_a_revision_change() {
+        let result = result_for(Page::fixture(7, 2, 1, true));
+        let mut selection = result.first.matches[0].selection.clone();
+        assert!(result.selected_match(0, Some(&selection)).is_ok());
+        selection.anchor = selection.focus.clone();
+        assert!(result.selected_match(0, Some(&selection)).is_err());
+        assert!(result.selected_match(0, None).is_err());
+    }
 }

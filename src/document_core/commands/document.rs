@@ -467,6 +467,7 @@ impl DocumentCore {
                     &document,
                     DEFAULT_DPI,
                     None,
+                    document.layout_profile(),
                     storage,
                 )
             },
@@ -596,6 +597,8 @@ impl DocumentCore {
             native_pua_fonts: Default::default(),
             document,
             pagination: Vec::new(),
+            paginated_hwp3_tolerance: false,
+            paginated_session_edited: false,
             reflow_cache: Vec::new(),
             styles,
             canvas_metrics: None,
@@ -1157,12 +1160,17 @@ impl DocumentCore {
                     && current_single_column
                     && !stored_for_other_width
                     && cell_grid.is_none()
-                    && crate::renderer::composer::reflow_overfull_terminal_inline_shape(
+                    && (crate::renderer::composer::reflow_overfull_terminal_inline_shape(
                         para,
                         &paragraph_box,
                         styles,
                         dpi,
-                    )
+                    ) || crate::renderer::composer::reflow_overfull_terminal_inline_table(
+                        para,
+                        &paragraph_box,
+                        styles,
+                        dpi,
+                    ))
                 {
                     changed_body_lines[pi] = true;
                     reflowed_paras.insert(pi);
@@ -2514,10 +2522,19 @@ impl DocumentCore {
                         .any(|control| {
                             matches!(control, Control::Shape(_)) && control_owns_body_band(control)
                         });
-                if host_has_band_shape
+                let host_has_block_picture = !host.text.trim().is_empty()
+                    && host.controls.iter().any(|control| {
+                        matches!(control, Control::Picture(picture)
+                            if crate::renderer::float_placement::is_para_topbottom_float(&picture.common))
+                    });
+                if (host_has_band_shape
                     && band_paragraphs
                         .iter()
-                        .all(|paragraph| paragraph.line_segs.is_empty())
+                        .all(|paragraph| paragraph.line_segs.is_empty()))
+                    || (host_has_block_picture
+                        && band_paragraphs
+                            .iter()
+                            .all(crate::renderer::para_has_no_stored_line_segs))
                 {
                     // 줄이 하나도 없다(HWPX) — 렌더 프레임 대신 밴드 소유자가 줄을 낸다.
                     for (paragraph, (line_segs, space_metrics)) in section.paragraphs[range.clone()]
@@ -2526,7 +2543,19 @@ impl DocumentCore {
                     {
                         paragraph.publish_float_band_rows(line_segs, space_metrics);
                     }
-                    min_projected.get_or_insert(range.start);
+                    if host_has_block_picture {
+                        crate::renderer::composer::recalculate_section_vpos(
+                            &mut section.paragraphs,
+                            range.start,
+                            Some(range.clone()),
+                            None,
+                            styles,
+                            dpi,
+                            hwp3_layout,
+                        );
+                    } else {
+                        min_projected.get_or_insert(range.start);
+                    }
                 } else if band_paragraphs
                     .iter()
                     .all(crate::renderer::para_has_no_stored_line_segs)
@@ -3227,10 +3256,7 @@ impl DocumentCore {
                 .get(index)
                 .and_then(|section| section.raw_stream.as_deref())
                 .is_some_and(|body| {
-                    self.document.extra_streams.iter().any(|(path, marker)| {
-                        path == crate::model::line_seg_tags::HWP_STREAM
-                            && crate::model::line_seg_tags::authenticates_section(marker, body)
-                    })
+                    crate::model::line_seg_tags::owns_managed_cache(&self.document, body)
                 })
     }
 
@@ -3868,6 +3894,7 @@ impl DocumentCore {
         let rebuilt = crate::serializer::doc_info::try_serialize_doc_info(
             &doc.doc_info,
             &doc.doc_properties,
+            Some(&doc.header.version),
             storage,
         )?;
         doc.doc_info.raw_stream = Some(rebuilt);
@@ -4395,6 +4422,8 @@ impl DocumentCore {
     /// [Task #741 후속] 문서의 IR mutable 참조를 반환한다.
     /// WASM 영역 영역 외부 image inject 영역 의 영역 영역 영역.
     pub fn document_mut(&mut self) -> &mut Document {
+        // Mutating the IR directly can bypass all paragraph dirty bits.
+        self.reflow_cache.clear();
         self.flush_cell_format_vpos();
         self.embedded_font_cache = Default::default();
         &mut self.document
@@ -5307,7 +5336,8 @@ mod validate_linesegs_tests {
     fn eager_reflow_uses_table_frame_owner_width_and_padding() {
         let mut document = short_table_frame_document();
         let owner_width = short_table_frame_target_width(&document);
-        let styles = resolve_styles_for_document(&document, DEFAULT_DPI, None);
+        let styles =
+            resolve_styles_for_document(&document, DEFAULT_DPI, None, document.layout_profile());
 
         DocumentCore::reflow_zero_height_paragraphs(
             &mut document,

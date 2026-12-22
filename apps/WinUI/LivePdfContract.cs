@@ -1,13 +1,16 @@
 using System.Buffers.Text;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record LivePdfLimits(int MaxOutputBytes, int? MaxDocumentOutputBytes, bool DocumentProgress = false);
+internal sealed record LivePdfLimits(int MaxOutputBytes, int? MaxDocumentOutputBytes, bool DocumentProgress = false,
+    bool Background = false);
 
 internal sealed class PdfPageProgress(uint expectedPages, Action<uint, uint> report)
 {
     private uint? lastReported;
+    internal ExceptionDispatchInfo? Failure { get; private set; }
 
     public void Read(JsonElement envelope, ulong requestId)
     {
@@ -21,7 +24,13 @@ internal sealed class PdfPageProgress(uint expectedPages, Action<uint, uint> rep
             return;
 
         lastReported = done;
-        report(done, pages);
+        // A callback must not unwind a workerPoll that may also carry a tile
+        // or a transferred PDF buffer. Rethrow on the PDF task after draining.
+        if (Failure is null)
+        {
+            try { report(done, pages); }
+            catch (Exception error) { Failure = ExceptionDispatchInfo.Capture(error); }
+        }
     }
 }
 
@@ -52,8 +61,14 @@ internal static class LivePdfContract
 
         bool progress = documentBytes.HasValue && capabilities.TryGetProperty("documentPdfProgress", out var value)
             && value.ValueKind == JsonValueKind.True;
-        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes, progress);
+        bool background = capabilities.TryGetProperty("workerBackgroundPdf", out var worker)
+            && worker.ValueKind == JsonValueKind.True;
+        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), documentBytes, progress, background);
     }
+
+    internal static bool IsCurrent(PageInfo expected, PageInfo? active) =>
+        active is not null && active.Target == expected.Target &&
+        active.FontGeneration == expected.FontGeneration && active.PageCount == expected.PageCount;
 
     public static int ValidateReceipt(JsonElement receipt, PageInfo expected, uint firstPage, uint pageCount,
         int maxOutputBytes)

@@ -41,19 +41,20 @@ public sealed partial class DocumentEditor
         if (!exportingDocumentPdf && CancelPdfOperation())
             return;
 
+        await SettleDirectInputAsync();
         if (!DocumentActionsAvailable || page is not PageInfo current ||
             pdfLimits is not LivePdfLimits limits)
             return;
 
         using var operation = new CancellationTokenSource();
         pdfCancellation = operation;
-        editorBusy = true;
-        RefreshButtons();
         try
         {
             CancellationToken token = operation.Token;
             StatusText.Text = "PDF 미리보기를 만드는 중…";
+            BeginPdfRendering();
             byte[] pdf = await worker.ExportPagePdfAsync(current, limits.MaxOutputBytes, token);
+            await PreparePdfPublicationAsync(current, token);
             ReadOnlyMemory<byte> prepared = pdf;
             ImageSource image = await RenderPdfPreviewAsync(CryptographicBuffer.CreateFromByteArray(pdf),
                 Root.XamlRoot.RasterizationScale, token);
@@ -104,10 +105,40 @@ public sealed partial class DocumentEditor
         }
         finally
         {
-            pdfCancellation = null;
-            editorBusy = false;
-            RefreshButtons();
+            EndPdfOperation();
         }
+    }
+
+    private void BeginPdfRendering()
+    {
+        // Keep document replacement and other exports gated by pdfCancellation.
+        // Only the native snapshot path leaves the direct input queue available.
+        editorBusy = pdfLimits?.Background != true;
+        RefreshButtons();
+        if (!editorBusy) RestorePageEditFocus();
+    }
+
+    private async Task PreparePdfPublicationAsync(PageInfo expected, CancellationToken token)
+    {
+        // A queued input may have reached the worker before its new target
+        // reached the UI. Do not overwrite a file with that previous revision.
+        await pendingDirectEdits.WaitAsync(token);
+        token.ThrowIfCancellationRequested();
+        if (closing || directQueueRunning || HasActiveComposition || !LivePdfContract.IsCurrent(expected, page))
+            throw new InvalidOperationException("PDF로 저장할 문서가 바뀌었습니다. 다시 내보내세요.");
+
+        editorBusy = true;
+        RefreshButtons();
+    }
+
+    private void EndPdfOperation()
+    {
+        pdfCancellation = null;
+        exportingDocumentPdf = false;
+        if (!directQueueRunning) editorBusy = false;
+        if (closing) return;
+        RefreshButtons();
+        if (!directQueueRunning && !HasActiveComposition) RestorePageEditFocus();
     }
 
     private sealed record ExportDestination(string Path, DocumentFileFingerprint? ApprovedVersion);

@@ -2340,18 +2340,24 @@ fn task290_inline_left_returns_none() {
                 Some(carried),
                 "공백의 런 분리와 무관하게 전진 유지"
             );
-            for aligned in [
-                PendingTab::Right {
-                    position: 300.0,
-                    fill_type: fill,
-                },
+            let right = PendingTab::Right {
+                position: 300.0,
+                fill_type: fill,
+            };
+            assert_eq!(right.carry_over_blank("\u{2007}", &style), right);
+            let centered = PendingTab::Center {
+                position: 300.0,
+                fill_type: fill,
+                leading_width: 0.0,
+            };
+            assert_eq!(
+                centered.carry_over_blank("\u{2007}", &style),
                 PendingTab::Center {
                     position: 300.0,
                     fill_type: fill,
-                },
-            ] {
-                assert_eq!(aligned.carry_over_blank("\u{2007}", &style), aligned);
-            }
+                    leading_width: 4.0,
+                }
+            );
         }
     }
 }
@@ -2422,7 +2428,8 @@ fn task290_inline_center_uses_tabdef() {
         result,
         Some(super::paragraph_layout::PendingTab::Center {
             position: 200.0,
-            fill_type: 0
+            fill_type: 0,
+            leading_width: 0.0,
         }),
         "CENTER inline → TabDef 기반 위치, fill 없음"
     );

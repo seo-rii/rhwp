@@ -46,6 +46,7 @@ issue6764/1613000-202200037-air-traffic-controller-cbta.hwp	0
 issue6778/156757920-animal-welfare-husbandry-guidelines.hwp	2
 issue6787/16774617-electronic-ballot-form.hwp	2
 issue6795/1341000-201100013-cyber-university-application.hwp	1
+issue6805/repro_floating_pic.hwpx	1
 issue6896/156564340-ip-dispute-mediation.hwpx	1
 issue7062/tac_object_host_line_height.hwp	1
 issue7235/156086935_none_image_fill.hwp	2
@@ -86,7 +87,10 @@ issue9272/trade-remedy-decree-table-tail-empty-lines.hwpx	0
 issue8573/text-host-topbottom-line-below.hwp	1
 issue8573/whitespace-host-topbottom-line-below.hwp	1
 # #9239 신규 공개 샘플(고령자 취업지원 제도개선 30023, 한/글 Print 62쪽): 43쪽 문단 519 의 글자처럼 취급 표는 위 캡션이 285문단(5408px)이라 캡션 뒤쪽과 바깥 표(21×7)가 쪽 아래로 넘는다. 한 줄이라 나뉘지 않으며 한/글 Print 도 같다 — 기준 PDF 전체에 바깥 표의 글자(「이탈리아」)가 없고 43쪽에는 캡션 첫 문단의 표만 보인다. 수정 전(devel 411a9f944c)과 수정 후의 값이 같다.
-issue9239/senior-employment-policy-caption-float-table.hwp	223
+# #10087: 43쪽 문단 519 의 높이 453399HU 자리차지 표 줄 뒤 글줄은 한/글 2020 Print(pdf/issue9239/
+# senior-employment-policy-caption-float-table-2020.pdf) 에서도 용지 아래(마지막 「(단위:%)」 y 5500px)에 그려진다.
+# 수정 전(devel 13aec302fc) rhwp 마지막 줄 y 4659.3px, 수정 후 5503.7px — 한컴 출력 쪽으로 이동해 용지 밖 요소가 늘었다.
+issue9239/senior-employment-policy-caption-float-table.hwp	276
 # #9323 열 삽입 공개 대조군. 한컴 PDF의 오른쪽 괘선은 595pt 용지에서 645.37pt까지 그려진다.
 # 같은 파일을 연 devel과 후보가 각각 표 1개(오른쪽 67.08px)를 검출했다. 글 다섯 항목은 모두 용지 안에 있다.
 semanticist21-20261123/merged-grid-column.hwp	1
@@ -95,3 +99,11 @@ semanticist21-20261123/merged-grid-column.hwpx	1
 # #9384 용지 끝 사진 대조. 한컴 2020 인쇄에서 같은 위치에서 잘리는 의도적 입력이다.
 pr9349-cell-floats/photo-a5-height.hwp	1
 pr9349-cell-floats/photo-short-page.hwp	1
+docs1095/1057198.hwp	1
+# #9817 신규 공개 샘플(운문산 5장 원본, 한컴 2020 Print 21쪽): 12쪽 글줄 2개의 줄 상자 너비가 용지 오른쪽을 4.5px 넘는다. 보이는 글자의
+# 오른쪽 끝은 한컴·Native 모두 779px(용지 816px)이고 raw 99.92% 다. 수정 전(devel 24b460ac68)과 같은 2건.
+issue9817/unmunsan_ch5.hwp	2
+# #8733: Hancom Print 자체의 종이 오른쪽 밖 물리 표 경계 복원. 독립 PDF와 전쪽 비교 근거는 batch08 corpus-registration.json.
+issue8733/original.hwp	7
+issue8733/original.hwpx	13
+issue8733/relative-width.hwpx	2

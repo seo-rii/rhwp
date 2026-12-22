@@ -167,6 +167,51 @@ pub(crate) fn project_first_rowspan_frame(
     true
 }
 
+/// [#7418] 합성 줄의 중첩 표가 실제 행마다 칸 선언과 일치하는지 본다.
+/// 세로 병합 칸도 같은 경계에서 끝나야 한다. 내용이 자란 행을 다른 행의 여유로
+/// 상쇄하거나, 이미 끝난 마지막 행에 개체 높이의 잔여분을 몰아넣지 않는다.
+pub(crate) fn inline_cells_close_at_rows(
+    table: &Table,
+    rows: &[f64],
+    declared: &[u32],
+    dpi: f64,
+) -> bool {
+    if table.common.size_protect
+        || table.common.height_criterion != SizeCriterion::Absolute
+        || table.cell_spacing != 0
+        || table.caption.is_some()
+        || rows.len() < 2
+        || rows.len() != declared.len()
+        || !dpi.is_finite()
+        || dpi <= 0.0
+    {
+        return false;
+    }
+    let mut edges = Vec::with_capacity(rows.len() + 1);
+    edges.push(0_u64);
+    for (&row, &height) in rows.iter().zip(declared) {
+        if !(1..=i32::MAX as u32).contains(&height)
+            || !row.is_finite()
+            || (row - hwpunit_to_px(height as i32, dpi)).abs() > dpi / 14400.0
+        {
+            return false;
+        }
+        edges.push(edges[edges.len() - 1] + u64::from(height));
+    }
+    table.cells.iter().all(|cell| {
+        let start = usize::from(cell.row);
+        let end = start + usize::from(cell.row_span);
+        cell.row_span > 0
+            && end < edges.len()
+            && !cell.dirty_flag
+            && edges[end] - edges[start] == u64::from(cell.height)
+            && cell
+                .paragraphs
+                .iter()
+                .all(|p| !p.stored_text_partition_is_dirty() && !p.cell_format_vpos_dirty)
+    })
+}
+
 /// 모든 저장 행이 실제 측정 결과와 같으면 더 큰 개체 캐시로 다시 늘리지 않는다.
 /// 보호 크기, 병합 행, 실제 행 성장과 편집으로 무효가 된 칸은 기존 계약을 유지한다.
 ///
@@ -251,7 +296,6 @@ pub(crate) fn normalized_empty_control_frame(
         0.0,
         source_origin,
         dpi,
-        hwpx_object_frame,
     )?;
     let change = body - declared;
     frame.anchor_y += flow_origin;
@@ -461,6 +505,35 @@ pub(crate) fn declared_tail_row_height(
         return None;
     }
     let last_row = row_count - 1;
+
+    // A verified side-by-side picture band can grow an earlier row beyond
+    // its declared minimum. That physical growth belongs to the table, not
+    // to a reduction of the unrelated final row's blank space.
+    if table.cells.iter().any(|cell| {
+        let row = usize::from(cell.row);
+        row < last_row
+            && cell.row_span == 1
+            && cell.height > 0
+            && cell.height <= i32::MAX as u32
+            && row_heights[row] > hwpunit_to_px(cell.height as i32, dpi) + 0.5
+            && cell.paragraphs.iter().any(|paragraph| {
+                !paragraph.text.trim().is_empty()
+                    && !paragraph.text.contains(['\r', '\n'])
+                    && paragraph.line_segs.len() <= 1
+                    && crate::renderer::float_placement::parallel_text_cell_float_band_height(
+                        &paragraph.controls,
+                        dpi,
+                    )
+                    .is_some_and(|band| {
+                        band + hwpunit_to_px(
+                            cell.effective_vertical_padding_hu(&table.padding),
+                            dpi,
+                        ) > hwpunit_to_px(cell.height as i32, dpi) + 0.5
+                    })
+            })
+    }) {
+        return None;
+    }
 
     // 셀 저장 줄 사다리가 되감기면(다음 줄 vpos 가 앞 줄보다 작다) 한/글이 그 표를 쪽에서
     // 갈랐다는 저장 사실이다. 그 표의 선언 높이는 첫 조각 프레임일 뿐 표 전체가 아니고,

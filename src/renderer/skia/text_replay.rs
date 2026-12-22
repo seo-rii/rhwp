@@ -25,6 +25,32 @@ mod marks;
 mod monochrome;
 mod overlap;
 
+// A projected field can replace one placeholder with several digits.
+// Match dots in reading order, including literal dots and PUA expansions,
+// and decline ambiguous projections that add or remove a dot.
+fn pdf_tone_marks(source: &str, display: &str, style: &TextStyle) -> Vec<usize> {
+    let mut indices = Vec::new();
+    if !source.contains('\u{302e}') {
+        return indices;
+    }
+    let mut dots = display.chars().enumerate().filter(|(_, ch)| *ch == '·');
+    for part in source.split_inclusive('\u{302e}') {
+        let expanded = expand_pua_render_text_in_style(part, style);
+        for (offset, _) in expanded.match_indices('·') {
+            let Some((index, _)) = dots.next() else {
+                return Vec::new();
+            };
+            if part.ends_with('\u{302e}') && offset + '·'.len_utf8() == expanded.len() {
+                indices.push(index);
+            }
+        }
+    }
+    if dots.next().is_some() {
+        indices.clear();
+    }
+    indices
+}
+
 pub(super) struct PdfWordCapture {
     page: Vec<String>,
     remaining_bytes: usize,
@@ -83,6 +109,7 @@ impl SkiaTextReplay<'_> {
     pub(super) fn draw_text(
         &self,
         text: &str,
+        source_text: Option<&str>,
         bbox: BoundingBox,
         style: &TextStyle,
         baseline: f64,
@@ -392,6 +419,18 @@ impl SkiaTextReplay<'_> {
                 let metric_source = text;
                 let text = expand_pua_render_text_in_style(text, style);
                 let text = text.as_str();
+                let tone_marks = if self.pdf_fonts.is_some() {
+                    // A filename field can generate its own tone marks.
+                    // Its source marker has no displayed characters.
+                    let source = if metric_source.contains('\u{302e}') {
+                        metric_source
+                    } else {
+                        source_text.unwrap_or(metric_source)
+                    };
+                    pdf_tone_marks(source, text, style)
+                } else {
+                    Vec::new()
+                };
                 let symbol_sources =
                     crate::renderer::implicit_symbol::sources(metric_source, text, style);
                 let metric_text = crate::renderer::composer::display_projection_metric_text(
@@ -436,6 +475,38 @@ impl SkiaTextReplay<'_> {
                     (fs as f32, r as f32)
                 };
                 let pdf_bullet_font = std::cell::OnceCell::new();
+                let pdf_dot_font = std::cell::OnceCell::new();
+                let pdf_leader_font = std::cell::OnceCell::new();
+                let pdf_half_dot_font = std::cell::OnceCell::new();
+                let pdf_tone_font = std::cell::OnceCell::new();
+                let draw_pdf_symbol = |slot: &std::cell::OnceCell<Option<Font>>,
+                                       symbol: char,
+                                       origin: (f32, f32),
+                                       advance: f32| {
+                    let Some(font) = slot.get_or_init(|| {
+                        super::pdf_fonts::semantic_symbol_font(
+                            self.pdf_fonts?,
+                            self.font_mgr,
+                            self.bundled_typefaces,
+                            self.custom_typefaces,
+                            &typeface_chain,
+                            font_size,
+                            symbol,
+                        )
+                    }) else {
+                        return;
+                    };
+                    let mut paint = Paint::default();
+                    paint.set_alpha(0);
+                    let mut font = font.clone();
+                    let mut bytes = [0u8; 4];
+                    let text: &str = symbol.encode_utf8(&mut bytes);
+                    let width = font.measure_str(text, None).0;
+                    if width > 0.0 && advance > 0.0 {
+                        font.set_scale_x(advance / width);
+                    }
+                    canvas.draw_str(text, origin, &font, &paint);
+                };
                 let has_ratio = style.has_horizontal_ratio();
                 let shaped_spans = if suppress_glyphs {
                     Vec::new()
@@ -515,8 +586,14 @@ impl SkiaTextReplay<'_> {
                     let [dx, dy]: [f32; 2] = effect.unwrap_or_default();
                     // Even a zero-offset shadow is a separate decorative pass.
                     // Explicit stroke already draws the glyph as text in PDF.
-                    let semantic_fill =
-                        self.pdf_fonts.is_some() && effect.is_none() && style.text_paint.is_none();
+                    let pdf_pass = self.pdf_fonts.is_some() && effect.is_none();
+                    let semantic_fill = pdf_pass && style.text_paint.is_none();
+                    // Vector symbols have no glyph in either paint pass.
+                    // Publish text once, on the fill or the sole stroke.
+                    let symbol_pass = pdf_pass
+                        && style
+                            .text_paint
+                            .is_none_or(|explicit| explicit.paint.fill == stroke_width.is_none());
                     let mut text_paint = Paint::default();
                     text_paint.set_anti_alias(true);
                     text_paint.set_color(color);
@@ -578,7 +655,25 @@ impl SkiaTextReplay<'_> {
                                 // 공백·원문 전진은 유지하고 blob은 방향 구간의 실제 표시 원점에 그린다.
                                 let (end_start, end_text) = &clusters[span.end - 1];
                                 let end = end_start + end_text.chars().count();
-                                let char_x = bbox.x as f32 + span_x(*char_idx, end) as f32 + dx;
+                                // 보충 평면 그림문자는 한 글자여도 Shaper를 거친다.
+                                // 결합과 기준선은 그대로 두고 일반 낱글자와 같은 중심만 쓴다.
+                                let fit_dx = span
+                                    .single_glyph_advance
+                                    .and_then(|width| {
+                                        let advance = fit_positions.get(end)?
+                                            - fit_positions.get(*char_idx)?;
+                                        crate::renderer::glyph_fit::printed_pictograph_offset(
+                                            style,
+                                            cluster,
+                                            advance,
+                                            f64::from(width * ratio),
+                                        )
+                                    })
+                                    .unwrap_or(0.0);
+                                let char_x = bbox.x as f32
+                                    + span_x(*char_idx, end) as f32
+                                    + dx
+                                    + fit_dx as f32;
                                 canvas.save();
                                 canvas.translate((char_x, y as f32 + dy + span.baseline_offset));
                                 if has_ratio {
@@ -656,6 +751,20 @@ impl SkiaTextReplay<'_> {
                                 crate::renderer::implicit_symbol::InkShape::Rectangle => {
                                     canvas.draw_rect(bounds, &text_paint);
                                 }
+                                crate::renderer::implicit_symbol::InkShape::CircledRightArrow => {
+                                    let (angle, points) =
+                                        crate::renderer::implicit_symbol::circled_right_arrow(
+                                            cx, cy, rx, ry,
+                                        );
+                                    let degrees = angle.to_degrees() as f32;
+                                    let mut outline = skia_safe::PathBuilder::new();
+                                    outline.arc_to(bounds, -degrees, 2.0 * degrees, true);
+                                    for (x, y) in points {
+                                        outline.line_to((x as f32, y as f32));
+                                    }
+                                    outline.close();
+                                    canvas.draw_path(&outline.detach(), &text_paint);
+                                }
                                 crate::renderer::implicit_symbol::InkShape::Diamond => {
                                     let points =
                                         crate::renderer::implicit_symbol::diamond_vertices(
@@ -692,34 +801,18 @@ impl SkiaTextReplay<'_> {
                                     canvas.draw_path(&outline.detach(), &text_paint);
                                 }
                             }
-                            if self.pdf_fonts.is_some()
+                            if symbol_pass
                                 && symbol_sources
                                     .as_deref()
                                     .and_then(|source| source.get(*char_idx))
                                     == Some(&'\u{f09f}')
                             {
-                                if let Some(font) = pdf_bullet_font.get_or_init(|| {
-                                    super::pdf_fonts::semantic_bullet_font(
-                                        self.font_mgr,
-                                        self.bundled_typefaces,
-                                        font_size,
-                                    )
-                                }) {
-                                    let mut semantic_paint = Paint::default();
-                                    semantic_paint.set_alpha(0);
-                                    let mut font = font.clone();
-                                    let width = font.measure_str("•", None).0;
-                                    let advance = cluster_advance(*char_idx, cluster);
-                                    if width > 0.0 && advance > 0.0 {
-                                        font.set_scale_x(advance / width);
-                                    }
-                                    canvas.draw_str(
-                                        "•",
-                                        (char_x, y as f32 + dy),
-                                        &font,
-                                        &semantic_paint,
-                                    );
-                                }
+                                draw_pdf_symbol(
+                                    &pdf_bullet_font,
+                                    '•',
+                                    (char_x, y as f32 + dy),
+                                    cluster_advance(*char_idx, cluster),
+                                );
                             }
                             continue;
                         }
@@ -739,27 +832,37 @@ impl SkiaTextReplay<'_> {
                             );
                             continue;
                         }
-                        if cluster == "․" {
-                            if let Some(ink) = crate::renderer::render_tree::fullwidth_onepoint_ink(
-                                style,
-                                font_size as f64,
-                            ) {
-                                let cx = bbox.x
-                                    + char_positions.get(*char_idx).copied().unwrap_or(0.0)
-                                    + ink.center_x
-                                    + dx as f64;
-                                let cy = y + dy as f64 - ink.above_baseline;
-                                canvas.draw_oval(
-                                    Rect::from_xywh(
-                                        (cx - ink.radius_x) as f32,
-                                        (cy - ink.radius_y) as f32,
-                                        (2.0 * ink.radius_x) as f32,
-                                        (2.0 * ink.radius_y) as f32,
-                                    ),
-                                    &text_paint,
+                        if let Some(ink) = crate::renderer::render_tree::fallback_point_ink(
+                            cluster,
+                            style,
+                            f64::from(font_size),
+                        ) {
+                            let origin_x = bbox.x + cluster_offset + f64::from(dx);
+                            let cx = origin_x + ink.center_x;
+                            let cy = y + f64::from(dy) - ink.above_baseline;
+                            canvas.draw_oval(
+                                Rect::from_xywh(
+                                    (cx - ink.radius_x) as f32,
+                                    (cy - ink.radius_y) as f32,
+                                    (2.0 * ink.radius_x) as f32,
+                                    (2.0 * ink.radius_y) as f32,
+                                ),
+                                &text_paint,
+                            );
+                            if symbol_pass {
+                                let (font, source) = if cluster == "･" {
+                                    (&pdf_half_dot_font, '･')
+                                } else {
+                                    (&pdf_leader_font, '․')
+                                };
+                                draw_pdf_symbol(
+                                    font,
+                                    source,
+                                    (origin_x as f32, y as f32 + dy),
+                                    cluster_advance(*char_idx, cluster),
                                 );
-                                continue;
                             }
+                            continue;
                         }
                         if is_middle_dot(cluster) {
                             let advance = cluster_advance(*char_idx, cluster);
@@ -778,6 +881,16 @@ impl SkiaTextReplay<'_> {
                                     * crate::renderer::render_tree::MIDDLE_DOT_RADIUS_EM as f32,
                                 &dot_paint,
                             );
+                            // #8480: keep the circle as the only visible ink. Publish the
+                            // source dot once, excluding shadows and relief passes.
+                            if symbol_pass {
+                                let (font, source) = if tone_marks.binary_search(char_idx).is_ok() {
+                                    (&pdf_tone_font, '\u{302e}')
+                                } else {
+                                    (&pdf_dot_font, '·')
+                                };
+                                draw_pdf_symbol(font, source, (char_x, y as f32), advance);
+                            }
                             continue;
                         }
                         // [#6127] 한컴 합성 PUA 기호(사각 안 숫자 등) 평문 폴백 —

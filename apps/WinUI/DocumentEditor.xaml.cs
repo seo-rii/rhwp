@@ -36,9 +36,13 @@ public sealed partial class DocumentEditor : UserControl
     private bool capabilitiesStarted;
     private MainWindow OwnerWindow => owner ?? throw new InvalidOperationException("The document editor has no window.");
     private AppWindow AppWindow => OwnerWindow.AppWindow;
-    private bool DocumentActionsAvailable => backgroundAutoSave is null &&
-        !closing && !editorBusy && !directQueueRunning && !picking &&
-        documentRequest is null && !HasActiveComposition && pageAreaEdit is null;
+    private DocumentViewAccess ViewAccess => new(page,
+        Busy: closing || editorBusy || directQueueRunning || picking || documentRequest is not null ||
+            HasActiveComposition || pageAreaEdit is not null,
+        Saving: backgroundAutoSave is not null, Exporting: pdfCancellation is not null);
+    private bool DocumentActionsAvailable => ViewAccess.CanUseDocument;
+    private bool ViewActionsAvailable => ViewAccess.CanView;
+    private bool CanUsePartialFile => ViewAccess.CanUsePartialFile(saveLocation?.DocumentId, editorInfo?.IsDirty == true);
 
     public DocumentEditor()
     {
@@ -90,10 +94,9 @@ public sealed partial class DocumentEditor : UserControl
     internal string DocumentTitle => (fileName ?? pendingWorkspaceTab?.Title ?? UntitledDocumentName) +
         (PdfSource is { } layout ? $" [{PdfOpenContract.Label(layout)}]" : "") +
         (editorInfo?.IsDirty == true || PendingWorkspaceDirty ? " *" : "");
-    internal bool CanSwitchAway => !closing && !confirmingClose && !picking &&
+    internal bool CanSwitchAway => !closing && !confirmingClose && !picking && pdfCancellation is null &&
         documentRequest is null && pageAreaEdit is null && (!editorBusy || directQueueRunning);
-    internal bool CanTransferView => CanSwitchAway && DocumentActionsAvailable &&
-        dragPointer is null && !PinchOwnsViewport;
+    internal bool CanTransferView => ViewAccess.CanTransferView(CanSwitchAway, dragPointer is not null || PinchOwnsViewport);
 
     internal async Task SettleForTabSwitchAsync()
     {
@@ -114,6 +117,7 @@ public sealed partial class DocumentEditor : UserControl
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = false;
         SetWindowActivation(false);
+        pendingSearch?.Cancel();
         renderRequest?.Cancel();
         renderTimer.Stop();
         UpdateAutomationDocument(null);
@@ -139,6 +143,7 @@ public sealed partial class DocumentEditor : UserControl
                 requestedNativeZoom = null;
         }
         suspendedView = null;
+        RefreshSearchActions();
         viewportMoving = false;
         foreach (var accelerator in Root.KeyboardAccelerators)
             accelerator.IsEnabled = true;
@@ -164,7 +169,7 @@ public sealed partial class DocumentEditor : UserControl
     private async Task PickAndOpenAsync(bool pdfEditable)
     {
         await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable)
+        if (!ViewActionsAvailable)
             return;
 
         picking = true;
@@ -199,7 +204,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal async Task OpenFileInEditorAsync(string path, bool pdfEditable = false)
     {
-        if (!DocumentActionsAvailable)
+        if (!ViewActionsAvailable)
             return;
 
         UnsavedDecision decision = await ResolveUnsavedChangesAsync();
@@ -210,7 +215,8 @@ public sealed partial class DocumentEditor : UserControl
         bool committed = await ChangeDocumentAsync(async (token, progress) =>
         {
             opened = await worker.OpenWithLocationAsync(path, token,
-                discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable);
+                discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable,
+                preferViewport: !restoringWorkspaceTab);
             return opened.Page;
         }, Path.GetFileName(path), resetZoom: true, async result =>
         {
@@ -223,7 +229,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private void OnFilesDragOver(object sender, DragEventArgs args)
     {
-        if (DocumentActionsAvailable && args.DataView.Contains(StandardDataFormats.StorageItems))
+        if (ViewActionsAvailable && args.DataView.Contains(StandardDataFormats.StorageItems))
         {
             args.AcceptedOperation = DataPackageOperation.Copy;
             args.Handled = true;
@@ -232,7 +238,7 @@ public sealed partial class DocumentEditor : UserControl
 
     private async void OnFilesDropped(object sender, DragEventArgs args)
     {
-        if (!DocumentActionsAvailable || !args.DataView.Contains(StandardDataFormats.StorageItems))
+        if (!ViewActionsAvailable || !args.DataView.Contains(StandardDataFormats.StorageItems))
             return;
 
         args.Handled = true;
@@ -268,10 +274,12 @@ public sealed partial class DocumentEditor : UserControl
 
     private FileDropAction? PrepareFileDrop(IReadOnlyList<string> paths, Point? dropPoint, DocumentTarget? displayed)
     {
-        if (!DocumentActionsAvailable)
+        if (!ViewActionsAvailable)
             return null;
         if (FileActivation.FirstDocumentPath(paths) is { } document)
             return new FileDropAction(document, null, default);
+        if (!DocumentActionsAvailable)
+            return null;
 
         bool pictureEnabled = pictureLimits is { InputBytes: > 0 };
         string? picture = pictureEnabled ? FileActivation.FirstPicturePath(paths) : null;
@@ -290,7 +298,7 @@ public sealed partial class DocumentEditor : UserControl
 
     internal void OnShellFileDrop(IReadOnlyList<string> paths, Point? clientPoint)
     {
-        if (!DocumentActionsAvailable || Root.XamlRoot is not { } root)
+        if (!ViewActionsAvailable || Root.XamlRoot is not { } root)
             return;
 
         Point? point = null;
@@ -329,13 +337,13 @@ public sealed partial class DocumentEditor : UserControl
 
     private async void OnPreviousClicked(object sender, RoutedEventArgs args)
     {
-        if (page is { Page: > 0 } current && DocumentActionsAvailable)
+        if (page is { Page: > 0 } current && ViewActionsAvailable)
             await GoToPageAsync(current, current.Page - 1);
     }
 
     private async void OnNextClicked(object sender, RoutedEventArgs args)
     {
-        if (page is PageInfo current && current.Page + 1 < current.PageCount && DocumentActionsAvailable)
+        if (page is PageInfo current && current.Page + 1 < current.PageCount && ViewActionsAvailable)
             await GoToPageAsync(current, current.Page + 1);
     }
 
@@ -344,7 +352,7 @@ public sealed partial class DocumentEditor : UserControl
     {
         // Keep an accepted document action in flight until its UI and worker
         // state have both settled. Later open or drop gestures can then retry.
-        if (!DocumentActionsAvailable)
+        if (!ViewActionsAvailable)
             return false;
 
         var progress = workLabel is null ? null : BeginStatusProgress(workLabel, showImmediately: true);
@@ -530,7 +538,7 @@ public sealed partial class DocumentEditor : UserControl
     private void RefreshButtons()
     {
         owner?.UpdateTabDragAvailability();
-        DirectInput.IsReadOnly = closing || picking || documentRequest is not null ||
+        DirectInput.IsReadOnly = page is { PageCountComplete: false } || closing || picking || documentRequest is not null ||
             (editorBusy && !directQueueRunning);
         // Keep the command surface steady as a sequence of edits or preedits
         // moves through the worker. Event handlers still use the live guards.
@@ -538,9 +546,9 @@ public sealed partial class DocumentEditor : UserControl
             return;
 
         bool available = DocumentActionsAvailable;
-        NewButton.IsEnabled = available;
-        OpenButton.IsEnabled = available;
-        RecentDocumentsMenu.IsEnabled = available && recentDocumentPaths.Length > 0;
+        NewButton.IsEnabled = ViewActionsAvailable;
+        OpenButton.IsEnabled = ViewActionsAvailable;
+        RecentDocumentsMenu.IsEnabled = ViewActionsAvailable && recentDocumentPaths.Length > 0;
         SaveButton.IsEnabled = available && SaveTarget is not null;
         DocumentHistoryMenu.IsEnabled = available && page is not null;
         SaveCopyButton.IsEnabled = SaveButton.IsEnabled;
@@ -549,13 +557,15 @@ public sealed partial class DocumentEditor : UserControl
         FileExportMenu.IsEnabled = ExportPdfButton.IsEnabled || ExportDocumentPdfMenuItem.IsEnabled ||
             ExportDocxDocumentMenuItem.IsEnabled || ExportWordDocumentMenuItem.IsEnabled || ExportHtmlDocumentMenuItem.IsEnabled;
         RefreshPrintAction(available);
-        CloseButton.IsEnabled = available && fileName is not null;
-        PreviousPageMenuItem.IsEnabled = available && page is { Page: > 0 };
-        NextPageMenuItem.IsEnabled = available && page is PageInfo current && current.Page + 1 < current.PageCount;
+        CloseButton.IsEnabled = ViewActionsAvailable && fileName is not null;
+        PreviousPageMenuItem.IsEnabled = ViewActionsAvailable && page is { Page: > 0 };
+        NextPageMenuItem.IsEnabled = ViewActionsAvailable && page is PageInfo current && current.Page + 1 < current.PageCount;
         ViewPageNavigationMenu.IsEnabled = PreviousPageMenuItem.IsEnabled || NextPageMenuItem.IsEnabled;
-        ZoomOutButton.IsEnabled = available && page is not null && ViewZoom > MinZoom;
-        ZoomInButton.IsEnabled = available && page is not null && ViewZoom < MaxZoom;
-        RefreshFitZoomActions(available && page is not null);
+        PagePositionButton.IsEnabled = DocumentSectionButton.IsEnabled = ViewAccess.CanJumpByNumber;
+        ZoomValueButton.IsEnabled = ViewAccess.CanZoom;
+        ZoomOutButton.IsEnabled = ViewAccess.CanZoom && ViewZoom > MinZoom;
+        ZoomInButton.IsEnabled = ViewAccess.CanZoom && ViewZoom < MaxZoom;
+        RefreshFitZoomActions(ViewAccess.CanZoom);
         UndoButton.IsEnabled = available && page is not null && editorInfo?.CanUndo == true;
         RedoButton.IsEnabled = available && page is not null && editorInfo?.CanRedo == true;
         RefreshDocumentStatusBar(page);
@@ -575,7 +585,7 @@ public sealed partial class DocumentEditor : UserControl
         if (shown is { } current)
             shown = continuousPages?.Measured(current, current.Page) ?? current;
 
-        string pages = shown is { } count ? $"{count.Page + 1} / {count.PageCount}쪽" : "";
+        string pages = shown?.PageLabel ?? "";
         string section = shown is { Section: uint index, SectionCount: uint total }
             ? $"구역 {index + 1} / {total}" : "";
         string mode = shown is null ? "" :
@@ -650,6 +660,7 @@ public sealed partial class DocumentEditor : UserControl
         updateRequest?.Cancel();
         ForgetDownloadedUpdate();
         closing = true;
+        viewportLayoutRequest?.Cancel();
         if (backgroundAutoSave is { } saving) await saving.Task;
         await PersistAgentConversationAsync();
         ResetPresentationMetrics();

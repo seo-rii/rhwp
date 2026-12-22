@@ -26,6 +26,11 @@ pub enum SourceFormat {
 
 /// Decode a paragraph-text unit using the source document's symbol encoding.
 /// The extra body codes are attested in Hancom's 5.0.1.5/5.0.1.6 save pairs.
+/// [#10524] A812·A814·A815·A816·A818·A819·A81B (the rest of the A811~A81B line
+/// set) are attested by Hancom 2020 SaveAs HWPX of the 5.0.0.4 body in
+/// `samples/issue10506/teacher-eval-survey-table-p19.hwp` (every unit became
+/// U+F08xx with the same count) and by its Print, whose Haansoft Batang glyphs
+/// are HBATANG `uF0812`~`uF081B`.
 /// ComposeText has a separate lookup. Other BMP characters remain Unicode.
 pub(crate) fn body_symbol(c: char, legacy: bool) -> char {
     if !legacy || !('\u{a000}'..='\u{afff}').contains(&c) {
@@ -41,8 +46,15 @@ pub(crate) fn body_symbol(c: char, legacy: bool) -> char {
                 | 0xA809
                 | 0xA80C
                 | 0xA811
+                | 0xA812
                 | 0xA813
+                | 0xA814
+                | 0xA815
+                | 0xA816
                 | 0xA817
+                | 0xA818
+                | 0xA819
+                | 0xA81B
                 | 0xA81C
                 | 0xA827
                 | 0xA847
@@ -133,6 +145,8 @@ pub struct LayoutCompatibilityProfile {
     /// 저장 시점 형상 전용 보정(선언 높이 fit-down 등)은 편집 문서에서 꺼야 한다 —
     /// 한글 편집기도 편집 중에는 측정 기반으로 재조판한다.
     session_edited: bool,
+    /// 현재 조판하는 구역에 봉인된 원본 본문이 남아 있는지 여부.
+    original_body_section: bool,
 }
 
 impl LayoutCompatibilityProfile {
@@ -157,6 +171,7 @@ impl LayoutCompatibilityProfile {
             hangul2024_layout: false,
             stored_rows_before_hancom_2020: false,
             session_edited: false,
+            original_body_section: false,
         }
     }
 
@@ -181,6 +196,18 @@ impl LayoutCompatibilityProfile {
     /// 이 세션에서 편집 명령이 문서를 변조했는가.
     pub fn session_edited(&self) -> bool {
         self.session_edited
+    }
+
+    pub(crate) fn for_body_section(mut self, section: &super::document::Section) -> Self {
+        self.original_body_section =
+            self.session_edited && section.raw_provenance.is_some() && section.raw_stream.is_some();
+        self
+    }
+
+    /// 문서 전체 측정 정책이 바뀌어도 원본 본문이 남은 구역은 저장된
+    /// 줄의 소유 관계와 쪽 시작 위치를 그대로 사용한다.
+    pub(crate) fn uses_edited_body_rows(&self) -> bool {
+        self.session_edited && !self.original_body_section
     }
 
     /// HWP3 좌표 호환 경로 적용 여부. 실제 HWP5 컨테이너는 자체 저장 계약을 쓴다.

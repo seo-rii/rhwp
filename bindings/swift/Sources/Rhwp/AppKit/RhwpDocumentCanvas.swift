@@ -14,8 +14,6 @@ import AppKit
     private var sizes: [Int: CGSize] = [:]
     private var sizeRevisions: [Int: UInt64] = [:]
     private let estimatedSize = CGSize(width: 794, height: 1123)
-    private var documentID: UInt64?
-    private var revision: UInt64?
     private var lastViewportWidth: CGFloat = 0
     private struct TileKey: Hashable {
         let page, column, row: Int
@@ -47,18 +45,24 @@ import AppKit
     }
 
     func documentChanged() {
-        guard let state = session?.state else { return }
+        guard !invalidated, let state = session?.state else { return }
+        let previous = displayedState
         displayedState = state
-        if state.documentID != documentID || state.revision != revision {
-            if documentID != state.documentID {
-                tiles.removeAll(); sizes.removeAll(); sizeRevisions.removeAll()
-            }
-            documentID = state.documentID
-            revision = state.revision
+        // A growing prefix preserves its pages. Retraction or the final page
+        // count can change earlier content without changing the edit revision.
+        let newSource = previous?.documentID != state.documentID || previous?.fontGeneration != state.fontGeneration
+        let reset = newSource || previous?.layoutGeneration != state.layoutGeneration
+        if reset {
+            // Keep known mixed sheet dimensions as estimates across pagination.
+            // The next draw still needs fresh measurements for the new generation.
+            sizes = newSource ? [:] : sizes.filter { $0.key < state.pageCount }
+            tiles.removeAll(); sizeRevisions.removeAll()
+        }
+        if !state.matchesLayout(previous) {
             // Page definitions can change without changing the total page count.
             failedSizes.removeAll(); failedTiles.removeAll()
         }
-        if pageRects.count != state.pageCount || pageRects.isEmpty { layoutPages(count: state.pageCount) }
+        if reset || pageRects.count != state.pageCount || pageRects.isEmpty { layoutPages(count: state.pageCount) }
         updateCaret()
         inputContext?.invalidateCharacterCoordinates()
         needsDisplay = true
@@ -144,6 +148,7 @@ import AppKit
 
     override func resetCursorRects() {
         super.resetCursorRects()
+        guard displayedState?.pageCountComplete == true else { return }
         for index in intersectingPages(visibleRect) {
             addCursorRect(pageRects[index].intersection(visibleRect), cursor: .iBeam)
         }
@@ -191,33 +196,37 @@ import AppKit
             defer { drawing = nil }
             while !Task.isCancelled, !invalidated, let session, let current = session.state {
                 let viewport = visibleRect
-                guard !viewport.isEmpty else { return }
+                guard !viewport.isEmpty, current.matchesLayout(displayedState) else { return }
                 let overscan = viewport.insetBy(dx: -48, dy: -96)
                 let pages = intersectingPages(overscan)
                 if let index = pages.first(where: { sizeRevisions[$0] != current.revision && !failedSizes.contains($0) }) {
                     do {
-                        let response = try await session.query("pageSize", ["page": index])
-                        guard !invalidated, current.revision == session.state?.revision else { continue }
-                        guard let size = response["size"] as? [String: Any], let width = size["width"] as? Double,
-                              let height = size["height"] as? Double, width.isFinite, height.isFinite,
-                              width > 0, height > 0 else { throw RhwpNativeHostError.invalidResponse }
-                        sizeRevisions[index] = current.revision
-                        let measured = CGSize(width: width, height: height)
-                        if sizes[index] != measured {
-                            sizes[index] = measured
-                            layoutPages(count: current.pageCount)
+                        let batch = try await session.pageSizes(from: index, count: pages.upperBound - index, expected: current)
+                        guard !invalidated, let latest = session.state, current.matchesLayout(latest) else { continue }
+                        var changed = false
+                        for (offset, size) in batch.enumerated() {
+                            let page = index + offset
+                            sizeRevisions[page] = latest.revision
+                            if sizes[page] != size { sizes[page] = size; changed = true }
                         }
+                        if changed { layoutPages(count: latest.pageCount) }
                         needsDisplay = true
+                    } catch is CancellationError {
+                        if current.matchesLayout(session.state) { return }
                     } catch {
-                        if current.revision == session.state?.revision {
-                            failedSizes.insert(index); editor?.report(error)
+                        if !invalidated, current.matchesLayout(session.state) {
+                            failedSizes.insert(index)
+                            tiles = tiles.filter { $0.key.page != index }
+                            needsDisplay = true
+                            editor?.report(error)
                         }
                     }
                     continue
                 }
                 let visible = keys(in: viewport), nearby = keys(in: overscan)
                 guard let key = (visible + nearby).first(where: {
-                    self.tiles[$0]?.revision != current.revision && !self.failedTiles.contains($0) && self.sizes[$0.page] != nil
+                    self.tiles[$0]?.revision != current.revision && !self.failedTiles.contains($0)
+                        && self.sizeRevisions[$0.page] == current.revision
                 }) else { return }
                 let source = sourceRegion(key)
                 do {
@@ -235,7 +244,8 @@ import AppKit
                     }
                     let frame = try await session.raster(page: key.page, x: request.minX, y: request.minY,
                         width: request.width, height: request.height, scale: key.scale, displayTile: true)
-                    guard !invalidated, current.revision == session.state?.revision, frame.revision == current.revision,
+                    guard !invalidated, current.matchesLayout(session.state), frame.revision == current.revision,
+                          frame.layoutGeneration == current.layoutGeneration,
                           key.scale == deviceScale else { continue }
                     guard let provider = CGDataProvider(data: frame.pixels as CFData),
                           let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -253,9 +263,16 @@ import AppKit
                         tiles = tiles.filter { needed.contains($0.key) }
                     }
                     if let rect = convertFromPage(source, key.page) { setNeedsDisplay(rect.insetBy(dx: -1, dy: -1)) }
+                } catch is CancellationError {
+                    // A staleFrame can arrive before the next layout status.
+                    // Wait for that update instead of retrying an old tile.
+                    if current.matchesLayout(session.state) { return }
                 } catch {
-                    if current.revision == session.state?.revision, !invalidated {
-                        failedTiles.insert(key); editor?.report(error)
+                    if current.matchesLayout(session.state), !invalidated {
+                        failedTiles.insert(key)
+                        // Never leave earlier text visible after the replacement failed.
+                        if tiles.removeValue(forKey: key) != nil { needsDisplay = true }
+                        editor?.report(error)
                     }
                 }
             }
@@ -306,6 +323,7 @@ import AppKit
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard displayedState?.pageCountComplete == true else { return }
         if let mode = editor?.pageContent {
             window?.makeFirstResponder(mode.text)
             return
@@ -324,7 +342,7 @@ import AppKit
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard editor?.isSelectingPageContent != true else { return }
+        guard displayedState?.pageCountComplete == true, editor?.isSelectingPageContent != true else { return }
         autoscroll(with: event)
         dragPoint = convert(event.locationInWindow, from: nil)
         guard dragTask == nil, let session else { return }

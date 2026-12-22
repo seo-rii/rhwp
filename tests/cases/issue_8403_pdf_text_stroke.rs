@@ -166,6 +166,71 @@ fn pdf_text_stroke_remains_editable_paint_through_both_save_formats() {
     }
 }
 #[test]
+fn printer_strokes_straddling_millipoint_rounding_keep_text_in_both_layouts() {
+    use rhwp::parser::pdf::{PdfImportLayout, PdfImportOptions};
+    use std::io::{Cursor, Read};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("pdf/hwpx/korean-public-institutions/gumi-public-work-notice-2026-hwpx-2020.pdf");
+    let bytes = std::fs::read(path).unwrap();
+    // 한컴 2020 인쇄본 1쪽의 Tr=2, w=2.34와 3.34. 직교 배율은 0.119935와
+    // 0.119869다. 두 축의 중앙 폭 0.28057068pt, 0.40047268pt는 서로 다른
+    // 방향으로 반올림된다. 어느 한 축의 값을 고르면 둘 중 한 검사가 실패한다.
+    for layout in [PdfImportLayout::Fidelity, PdfImportLayout::Editable] {
+        let options = PdfImportOptions {
+            layout,
+            ..Default::default()
+        };
+        let core = DocumentCore::from_pdf_bytes(&bytes, &options).unwrap();
+        assert_eq!(core.page_count(), 10, "{layout:?}");
+        for width in [281, 400] {
+            assert!(
+                core.document().doc_info.char_shapes.iter().any(|shape| {
+                    shape
+                        .text_paint
+                        .is_some_and(|p| p.fill && p.stroke_color == 0 && p.width_mpt == width)
+                }),
+                "{layout:?}: {width} mpt"
+            );
+        }
+
+        // 독립 근거는 원본 PDF의 pdftotext -raw 출력이다. 편집 모드는 같은 용지의
+        // 연속 쪽을 한 구역에 모으므로 구역 수와 XML 순서를 쪽 수와 동일시하지 않는다.
+        let saved = core.export_hwpx_native().unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+        let mut text = String::new();
+        for section in 0..core.document().sections.len() {
+            let mut xml = String::new();
+            archive
+                .by_name(&format!("Contents/section{section}.xml"))
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            for run in doc.descendants().filter(|n| n.has_tag_name("t")) {
+                text.push_str(run.text().unwrap_or_default());
+            }
+        }
+        text.retain(|c| !c.is_whitespace());
+        assert_eq!(text.chars().count(), 5618, "{layout:?}");
+        for marker in [
+            "구미시공고제2026-2077호",
+            "소득·자산기준초과자",
+            "신청서접수",
+            "취업취약계층의범주",
+            "최종합격자발표:2026.8.24.",
+            "금오산도립공원관리사무소",
+            "한국폴리텍대학",
+            "공공근로사업<청년>",
+            "천생산성산림욕장",
+            "찾아가는자전거수리센터",
+        ] {
+            assert_eq!(text.matches(marker).count(), 1, "{layout:?}: {marker}");
+        }
+    }
+}
+
+#[test]
 fn unsupported_text_paint_is_an_explicit_error_and_next_request_recovers() {
     for bytes in [
         include_bytes!("../../pdf/issue8403/dashed-text.pdf").as_slice(),

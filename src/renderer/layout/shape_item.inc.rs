@@ -452,6 +452,17 @@ impl LayoutEngine {
                                         pic_y + para_style.map_or(0.0, |s| s.spacing_before)
                                     })
                             });
+                            // 함께 앵커된 더 큰 띠가 gap 을 열었으면 이 그림의 상자 바닥은 저장 줄
+                            // 윗변이 아니라 `문단 원점 + 자기 띠` 다. 뒤 흐름은 그대로 저장 줄부터다.
+                            let coanchored_excess = hwpunit_to_px(
+                                crate::renderer::coanchored_topbottom_band_excess_hu(
+                                    paragraphs,
+                                    para_index,
+                                    control_index,
+                                    self.dpi,
+                                ),
+                                self.dpi,
+                            );
                             // 조판이 확정한 저장 그림 프레임은 실제 배치에서도 같은 앵커를 쓴다.
                             // 뒤 호스트 줄의 원점이나 그림 높이로 이 앵커를 다시 추정하지 않는다.
                             let stored_picture = ctx.paragraph_float_placements
@@ -510,9 +521,16 @@ impl LayoutEngine {
                                 page_content.section_index,
                                 para_index,
                                 control_index,
-                                stored_gap_line_y.filter(|_| vpos_accounts_for_height),
+                                stored_gap_line_y
+                                    .filter(|_| vpos_accounts_for_height)
+                                    .map(|line_y| line_y - coanchored_excess),
                             );
                             result_y = picture_placement.flow_end;
+                            if let Some(line_y) =
+                                stored_gap_line_y.filter(|_| vpos_accounts_for_height)
+                            {
+                                result_y = result_y.max(line_y);
+                            }
                             // 표 뒤 그림 띠는 host 저장 줄 윗변에서 끝난다. 뒤 흐름은 그 줄부터다.
                             if let Some(line_y) =
                                 sibling_table_gap_line_y.filter(|_| vpos_accounts_for_height)
@@ -755,7 +773,18 @@ impl LayoutEngine {
                                 });
                             let para_start =
                                 para_start_y.get(&para_index).copied().unwrap_or(y_offset);
-                            let shape_y = if let Some((_, registered_y)) = registered_inline_pos {
+                            let saved_line = stored_mixed_control_line(
+                                para,
+                                control_index,
+                                self.profile.get(),
+                            )
+                            .and_then(|index| para.line_segs.get(index).map(|line| (index, line)));
+                            let shape_y = if let Some((_, line)) = saved_line {
+                                col_area.y + hwpunit_to_px(
+                                    line.vertical_pos.saturating_add(i32::from(common.margin.top)),
+                                    self.dpi,
+                                )
+                            } else if let Some((_, registered_y)) = registered_inline_pos {
                                 registered_y
                             } else if has_full_para_item {
                                 para_start
@@ -763,7 +792,50 @@ impl LayoutEngine {
                                 y_offset
                             };
 
-                            if !already_registered {
+                            if let Some((owner, line)) = saved_line {
+                                // A row owns the outer widths of all its object slots.
+                                // The next object starts after the preceding outer boxes.
+                                let mut preceding_width = 0i64;
+                                let mut row_width = 0i64;
+                                for (index, control) in para.controls.iter().enumerate() {
+                                    if control_line_seg_index(para, index) != Some(owner) {
+                                        continue;
+                                    }
+                                    let width = match control {
+                                        Control::Table(table) => i64::from(table.common.width)
+                                            + i64::from(table.outer_margin_left)
+                                            + i64::from(table.outer_margin_right),
+                                        Control::Shape(shape) => i64::from(shape.common().width)
+                                            + i64::from(shape.common().margin.left)
+                                            + i64::from(shape.common().margin.right),
+                                        _ => 0,
+                                    };
+                                    row_width += width;
+                                    if index < control_index {
+                                        preceding_width += width;
+                                    }
+                                }
+                                let alignment = styles.para_styles.get(para.para_shape_id as usize)
+                                    .map(|style| style.alignment)
+                                    .unwrap_or(Alignment::Left);
+                                let remaining = (i64::from(line.segment_width) - row_width).max(0);
+                                let alignment_offset = match alignment {
+                                    Alignment::Center | Alignment::Distribute => remaining / 2,
+                                    Alignment::Right => remaining,
+                                    _ => 0,
+                                };
+                                let x = col_area.x + (i64::from(line.column_start)
+                                    + preceding_width + alignment_offset + i64::from(common.margin.left))
+                                    as f64 * self.dpi / 7200.0;
+                                tree.set_inline_shape_position(
+                                    page_content.section_index,
+                                    para_index,
+                                    control_index,
+                                    None,
+                                    x,
+                                    shape_y,
+                                );
+                            } else if !already_registered {
                                 let comp = composed.get(para_index);
                                 let para_style_id = comp
                                     .map(|c| c.para_style_id as usize)

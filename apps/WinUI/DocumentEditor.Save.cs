@@ -233,7 +233,8 @@ public sealed partial class DocumentEditor
     {
         if (backgroundAutoSave is { } saving) await saving.Task;
         await SettleDirectInputAsync();
-        if (!DocumentActionsAvailable)
+        bool partialFile = CanUsePartialFile;
+        if (!DocumentActionsAvailable && !partialFile)
             return UnsavedDecision.Cancel;
 
         if (SaveTarget is not DocumentTarget current)
@@ -244,6 +245,15 @@ public sealed partial class DocumentEditor
         RefreshButtons();
         try
         {
+            if (partialFile)
+            {
+                if (await worker.CanLeaveCleanViewportAsync(current, CancellationToken.None))
+                    return UnsavedDecision.Proceed;
+
+                StatusText.Text = "문서 변경 또는 저장 상태를 확인한 뒤 다시 시도하세요.";
+                return UnsavedDecision.Cancel;
+            }
+
             // The last queued edit may have completed before its status reached the tab.
             NativeDocumentInfo info = await worker.GetDocumentInfoAsync(current, CancellationToken.None);
             editorInfo = info;

@@ -157,9 +157,38 @@ pub(crate) fn flow_metrics_hwp(equation: &crate::model::control::Equation) -> (u
     cache::flow_metrics(equation, compute_flow_metrics_hwp)
 }
 
+// 한글 2024는 선택 문자열이 생략된 여러 줄 수식의 저장 상자를 글줄에 배치한다.
+// 2020·2022의 자연 폭으로 다시 나누면 앞 공백만 별도 줄에 남아 셀 높이까지 바뀐다.
+fn retains_implicit_multiline_frame(
+    equation: &crate::model::control::Equation,
+    node: &ast::EqNode,
+) -> bool {
+    equation
+        .implicit_source_frame
+        .as_ref()
+        .is_some_and(|source| {
+            !source.legacy_layout
+                && source.signature == equation.declared_frame_signature()
+                && matches!(node.ungrouped(), ast::EqNode::Row(items)
+                if items.iter().any(|item| matches!(item, ast::EqNode::Newline)))
+                && layout::supports_implicit_legacy(node)
+        })
+}
+
+fn declared_flow_metrics(equation: &crate::model::control::Equation) -> (u32, u32, i32) {
+    (
+        equation.common.width,
+        equation.common.height,
+        (equation.common.height as i32).saturating_mul(i32::from(equation.baseline)) / 100,
+    )
+}
+
 fn compute_flow_metrics_hwp(equation: &crate::model::control::Equation) -> (u32, u32, i32) {
     if !equation.common.size_protect && equation.uses_implicit_legacy_font() {
         let ast = document_script::parse(equation);
+        if retains_implicit_multiline_frame(equation, &ast) {
+            return declared_flow_metrics(equation);
+        }
         if layout::supports_implicit_legacy(&ast) {
             let frame = layout::EqLayout::for_equation(equation, super::DEFAULT_DPI).layout(&ast);
             return (
@@ -172,11 +201,7 @@ fn compute_flow_metrics_hwp(equation: &crate::model::control::Equation) -> (u32,
     if declared_frame::retains_unpositioned_host_frame(equation)
         || equation.retains_legacy_source_frame()
     {
-        return (
-            equation.common.width,
-            equation.common.height,
-            (equation.common.height as i32).saturating_mul(i32::from(equation.baseline)) / 100,
-        );
+        return declared_flow_metrics(equation);
     }
     if let Some(intrinsic) = layout::EqLayout::legacy_flow_layout(equation, super::DEFAULT_DPI) {
         return (
@@ -326,6 +351,13 @@ fn compute_simple_math_frame_metrics(
     let (height, baseline) = font_frame.unwrap_or((intrinsic.height, intrinsic.baseline));
     let height = super::px_to_hwpunit(height, super::DEFAULT_DPI).max(1) as u32;
     if equation.common.height < height || (!include_current && equation.common.height == height) {
+        return None;
+    }
+    // 원본의 선언 높이가 논리 글꼴 프레임과 한 격자 이내로만 차이나면
+    // 이미 성립하는 호스트 줄 예약을 줄이지 않는다. 큰 낡은 상자는 종전처럼 재계산한다.
+    if declared_frame::has_unpositioned_source_frame(equation)
+        && equation.common.height.saturating_sub(height) <= 75
+    {
         return None;
     }
     // 높이가 무효여도 미지원 구조의 폭까지 무효라고 추정하지 않는다.
@@ -529,9 +561,29 @@ pub(crate) fn layout_for_paint(
     dpi: f64,
 ) -> layout::LayoutBox {
     let mut result = layout::EqLayout::for_equation(equation, dpi).layout(ast);
-    if declared_frame::retains_unpositioned_host_frame(equation) {
-        // 호스트의 기준선은 선언 상자를 배치한다. 상자 안의 자연 표시 원점을
-        // 같은 기준선에 다시 맞추면 예약 높이가 큰 수식의 글리프가 내려간다.
+    if retains_implicit_multiline_frame(equation, ast) {
+        legacy_coordinate_plane::project_implicit_rows(
+            &mut result,
+            super::hwpunit_to_px(equation.common.width as i32, dpi),
+        );
+        return result;
+    }
+    if (declared_frame::retains_unpositioned_host_frame(equation)
+        || ((declared_frame::has_unpositioned_source_frame(equation)
+            // 독립 한컴 재저장·Print의 작은 4·6px 글줄도 선언 상자 안에서
+            // 자연 원점부터 표시한다. 원본 줄이 이미 계산된 경우에도 동일하다.
+            || matches!(font_frame_metrics::logical_size_at_dpi(result.font_size, dpi), Some(4 | 6)))
+            && equation.uses_hyhwpeq_font()
+            && equation.common.treat_as_char
+            && is_simple_box_expression(&result)
+            && equation.common.height > equation.font_size
+            && flow_metrics_hwp(equation) == declared_flow_metrics(equation)))
+        && (equation.common.size_protect
+            || result.width <= super::hwpunit_to_px(equation.common.width as i32, dpi))
+    {
+        // 표시를 담는 선언 상자는 자연 원점을 보존한다. 반대로 현재 수식
+        // 전진도 수용하지 못하는 저장 상자는 표시 기준선의 근거가 아니다.
+        // 호스트 예약은 그대로 두고 일반 기준선 투영으로 표시만 정렬한다.
         return result;
     }
     let fs = super::hwpunit_to_px(equation.font_size as i32, dpi);

@@ -111,9 +111,10 @@ import AppKit
             status.stringValue = "\(mode.original.kind.title) 편집 · \(mode.original.scope)"
             return
         }
-        guard let count = file?.session?.state?.pageCount else { return }
+        guard let state = file?.session?.state else { return }
         let y = canvas.visibleRect.midY
-        let page = canvas.pageRects.firstIndex(where: { $0.maxY >= y }).map { $0 + 1 } ?? max(1, count)
+        let page = canvas.pageRects.firstIndex(where: { $0.maxY >= y }).map { $0 + 1 } ?? max(1, state.pageCount)
+        let count = state.pageCountComplete ? String(state.pageCount) : "?"
         status.stringValue = "\(page) / \(count)쪽     \(Int((scroll.magnification * 100).rounded()))%"
     }
 
@@ -269,7 +270,9 @@ import AppKit
         return item
     }
 
-    @objc private func saveFromToolbar(_ sender: Any?) { file?.save(sender) }
+    @objc private func saveFromToolbar(_ sender: Any?) {
+        if file?.session?.state?.pageCountComplete == true { file?.save(sender) }
+    }
     @objc func undoEdit(_ sender: Any?) {
         if let pageContent { pageContent.draftUndo.undo() } else { perform("undo") }
     }
@@ -293,6 +296,7 @@ import AppKit
         if let pageContent { pageContent.text.copy(sender) } else { copy(cut: false) }
     }
     @objc func pasteText(_ sender: Any?) {
+        guard file?.session?.state?.pageCountComplete == true else { return }
         if let pageContent { pageContent.text.pasteAsPlainText(sender); return }
         let pasteboard = NSPasteboard.general
         if let session = file?.session, session.clipboardFragmentLimit > 0, let data = pasteboard.data(forType: Self.fragmentType) {
@@ -302,7 +306,7 @@ import AppKit
     }
 
     private func copy(cut: Bool) {
-        guard let session = file?.session else { return }
+        guard let session = file?.session, session.state?.pageCountComplete == true else { return }
         canvas.observe(session.submitCopy(cut: cut) { payload in
             let item = NSPasteboardItem()
             if let fragment = payload["fragment"] as? Data { item.setData(fragment, forType: Self.fragmentType) }
@@ -318,13 +322,13 @@ import AppKit
     }
 
     private func perform(_ operation: String, _ arguments: [String: Any] = [:]) {
-        guard !isSelectingPageContent, let session = file?.session else { return }
+        guard !isSelectingPageContent, let session = file?.session, session.state?.pageCountComplete == true else { return }
         if canvas.hasMarkedText() { canvas.unmarkText() }
         canvas.observe(session.submitEdit(operation, arguments), reveal: true)
     }
 
     private func toggle(_ property: String) {
-        guard !isSelectingPageContent, let session = file?.session else { return }
+        guard !isSelectingPageContent, let session = file?.session, session.state?.pageCountComplete == true else { return }
         canvas.observe(session.submitToggle(property))
     }
 
@@ -334,6 +338,12 @@ import AppKit
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard file?.session?.state?.pageCountComplete == true else {
+            switch item.action {
+            case #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(resetZoom(_:)): return true
+            default: return false
+            }
+        }
         if let mode = pageContent {
             switch item.action {
             case #selector(undoEdit(_:)): return !mode.isApplying && mode.draftUndo.canUndo

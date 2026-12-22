@@ -32,7 +32,9 @@ impl EqParser {
                     || super::super::symbols::is_logical_symbol(&val)
                     || (!val.is_ascii() && super::super::symbols::is_binary_symbol(&val));
                 // 한컴의 붙은 ASCII 화살표 축약을 의미 기호로 보존한다.
-                let node = if matches!(val.as_str(), "->" | "<-") {
+                let node = if val == "!=" {
+                    EqNode::MathSymbol("≠".to_owned())
+                } else if matches!(val.as_str(), "->" | "<-") {
                     EqNode::MathSymbol(if val == "->" { "→" } else { "←" }.to_string())
                 } else if !val.is_ascii() && super::super::symbols::is_binary_symbol(&val) {
                     // 새 기호 토큰도 기존 Text/명령 경로의 첨자 결합을 유지한다.
@@ -56,7 +58,11 @@ impl EqParser {
             }
             TokenType::Text => {
                 self.pos += 1;
-                let node = if super::super::symbols::is_relation_symbol(&val) {
+                // 현대 문서의 직접 입력 U+2032도 prime 명령과 같은 한컴바탕 기호다.
+                // 일반 글자로 남기면 글꼴 전진을 잃어 저장된 옛 개체 폭을 재사용한다.
+                let prime =
+                    self.document_terms && !self.legacy_display && !roman_literal && val == "′";
+                let node = if super::super::symbols::is_relation_symbol(&val) || prime {
                     EqNode::MathSymbol(val)
                 } else {
                     self.styled_literal(EqNode::Text(val), roman_literal)
@@ -179,6 +185,7 @@ impl EqParser {
             TokenType::Number => EqNode::Number(val),
             TokenType::Text => self.styled_literal(EqNode::Text(val), roman_literal),
             TokenType::Quoted => literal_font(EqNode::Quoted(val), roman_literal),
+            TokenType::Symbol if val == "!=" => EqNode::MathSymbol("≠".to_owned()),
             TokenType::Symbol => EqNode::Symbol(val),
             TokenType::LParen | TokenType::RParen if self.legacy_display => EqNode::Symbol(val),
             // [#7873] 공백 명령이 단일 인자 자리에 오면 글자가 아니라 간격이다.

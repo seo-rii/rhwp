@@ -15,6 +15,8 @@ internal sealed record NativeDocumentInfo(ulong DocumentId, ulong Revision, ulon
     uint PageCount, bool IsDirty, bool Editing, TextSelection? Selection, ulong? CompositionId,
     bool CanUndo, bool CanRedo)
 {
+    public bool PageCountComplete { get; init; } = true;
+    public ulong? LayoutGeneration { get; init; }
     public DocumentTarget Target => new(DocumentId, Revision);
 }
 
@@ -98,7 +100,7 @@ internal sealed partial class NativeWorkerDispatcher
         NativeDocumentInfo info = AdoptInfo(Submit(handle, new { op = "info" }, token, interactive: true), edited);
         PageInfo? updated = info.PageCount > 0 && previous.Target != edited
             ? ReadPage(handle, info.Target, info.FontGeneration, Math.Min(previous.Page, info.PageCount - 1),
-                info.PageCount, token)
+                info.PageCount, token, info.PageCountComplete, info.LayoutGeneration)
             : null;
         return (info, updated);
     }, cancellation);

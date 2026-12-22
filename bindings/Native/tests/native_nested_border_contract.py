@@ -98,6 +98,22 @@ def cell_right_edge(worker, target, position):
     return box["x"] + box["width"], box["y"] + box["height"] / 2
 
 
+def assert_first_edge(worker, target, expected):
+    edge = cell_right_edge(worker, target, landmarks(worker, target)["cell A"])
+    assert all(abs(a - b) <= CENTER_TOLERANCE for a, b in zip(expected, edge)), (expected, edge)
+
+
+def check_followup_rows(worker, target, expected):
+    # No source paint records remain after the first edit. The inline table
+    # still shares a saved text line with "before", including after reopening.
+    for kind, cell in (("insertRowBelow", "cell A"), ("deleteRow", "cell C")):
+        pos = landmarks(worker, target)[cell]
+        result = edit(worker, target, pos, pos, kind)
+        assert result["ok"], (kind, result)
+        target["revision"] = result["outcome"]["revision"]
+        assert_first_edge(worker, target, expected)
+
+
 def paint_sample(library, data, expected_width=0.64):
     """Measure on an unoccupied scanline across the selected cell's right edge."""
     with NativeWorker(library) as w:
@@ -207,15 +223,16 @@ def verify(library, renderer=None):
                 t["revision"] = changed["outcome"]["revision"]
                 if kind == "insertRowBelow":
                     # The untouched first row stays on its original text line, even before saving.
-                    edited_edge = cell_right_edge(w, t, landmarks(w, t)["cell A"])
-                    assert all(abs(a - b) <= CENTER_TOLERANCE for a, b in zip(original_edge, edited_edge)), (
-                        original_edge, edited_edge
-                    )
+                    assert_first_edge(w, t, original_edge)
                 for fmt in ("hwp", "hwpx"):
                     out = save(w, t, fmt)
                     with NativeWorker(library) as reopened:
                         other = open_target(reopened, out)
                         captured = save(reopened, other, "hwpx")
+                        if kind == "insertRowBelow":
+                            a = landmarks(reopened, other)["cell A"]
+                            call(reopened, {"op": "beginEdit", "target": other, "selection": {"anchor": a, "focus": a}})
+                            check_followup_rows(reopened, other, original_edge)
                     parts = snapshot(captured)
                     outer, inner, styles = cells(captured)
                     assert METADATA not in parts and not inner.findall(".//{*}pic")
@@ -244,6 +261,18 @@ def verify(library, renderer=None):
                 }
                 t["revision"] = call(w, {"op": "redo", "target": t})["outcome"]["revision"]
                 assert METADATA not in snapshot(save(w, t, "hwpx"))
+                if kind == "insertRowBelow":
+                    check_followup_rows(w, t, original_edge)
+                    for op in ("undo", "undo", "redo", "redo"):
+                        t["revision"] = call(w, {"op": op, "target": t})["outcome"]["revision"]
+                        assert_first_edge(w, t, original_edge)
+                    for fmt in ("hwp", "hwpx"):
+                        after = save(w, t, fmt)
+                        with NativeWorker(library) as reopened:
+                            assert_first_edge(reopened, open_target(reopened, after), original_edge)
+                        if original_ink is not None:
+                            _, center = paint_sample(renderer, after)
+                            assert abs(center - original_ink[1]) <= CENTER_TOLERANCE
     for variant in ("incomplete", "scaled", "mixed-perimeter", "off-grid-pen"):
         variant_data = off_grid if variant == "off-grid-pen" else negative_fixture(source, variant)
         for seed in both_formats(library, variant_data):
