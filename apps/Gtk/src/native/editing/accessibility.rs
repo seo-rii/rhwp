@@ -9,6 +9,9 @@ struct PageSnapshot {
     page: Option<u32>,
     complete: bool,
     nodes: Vec<TextNode>,
+    #[serde(default)]
+    limitations: Vec<String>,
+    next_node_offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -17,8 +20,14 @@ struct TextNode {
     start: Position,
     end: Position,
     text: String,
+    #[serde(default = "complete")]
+    text_complete: bool,
     cell_layout: Option<CellLayout>,
     geometry: Option<NodeGeometry>,
+}
+
+fn complete() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -143,8 +152,15 @@ impl PageText {
     pub fn offsets(&self, index: usize, selection: &Selection) -> Option<(i32, i32)> {
         let node = self.nodes.get(index)?;
         let local = |pos: &Position| {
-            if node.contains(pos) {
-                return i32::try_from(pos.scalar_offset - node.start.scalar_offset).ok();
+            if node.same_paragraph(pos) {
+                // A paragraph split between pages has one node per page. Keep
+                // the part of the selection that this page shows.
+                return i32::try_from(
+                    pos.scalar_offset
+                        .clamp(node.start.scalar_offset, node.end.scalar_offset)
+                        - node.start.scalar_offset,
+                )
+                .ok();
             }
             // A selection extending across body paragraphs covers the portion
             // of this paragraph between its two endpoints.
@@ -159,14 +175,19 @@ impl PageText {
                 std::cmp::Ordering::Equal => None,
             }
         };
-        Some((local(&selection.anchor)?, local(&selection.focus)?))
+        let offsets = (local(&selection.anchor)?, local(&selection.focus)?);
+        // A selection elsewhere in the paragraph is not at this node's edge.
+        (offsets.0 != offsets.1 || node.contains(&selection.focus)).then_some(offsets)
     }
 }
 
 impl Worker {
     pub fn accessibility_page(&mut self, page: Page, stop: &AtomicBool) -> Result<PageText> {
+        // Requests stay bounded so that input is not held up; a page continues
+        // from `nextNodeOffset` until its text ends or the total is reached.
         const MAX_NODES: usize = 128;
-        const MAX_TEXT_BYTES: usize = 32 * 1024;
+        const MAX_TEXT_BYTES: usize = 256 * 1024;
+        const MAX_BATCHES: usize = 16;
         let document = self.feature_document(page, stop)?.document;
         let mut request =
             json!({"maxNodes": MAX_NODES,"maxTextBytes": MAX_TEXT_BYTES,"maxDepth":8});
@@ -200,36 +221,60 @@ impl Worker {
                 request["geometry"] = json!(true);
             }
         }
-        let mut response = self.current(json!({"op":"accessibility","request":request}), stop)?;
-        ensure!(
-            response["kind"] == "accessibility"
-                && serde_json::from_value::<Target>(response["target"].take())? == document.target,
-            "화면 읽기 응답이 문서 버전과 일치하지 않습니다."
-        );
-        let mut snapshot: PageSnapshot = serde_json::from_value(response["snapshot"].take())?;
-        ensure!(
-            snapshot.page == if structural { None } else { Some(page.index) }
-                && snapshot.revision == document.target.revision
-                && snapshot.font_generation == document.font_generation
-                && snapshot.nodes.len() <= MAX_NODES
-                && snapshot
-                    .nodes
-                    .iter()
-                    .map(|node| node.text.len())
-                    .sum::<usize>()
-                    <= MAX_TEXT_BYTES,
-            "화면 읽기 응답의 범위가 올바르지 않습니다."
-        );
-        for node in &snapshot.nodes {
+        let mut nodes = Vec::new();
+        let mut complete = true;
+        for batch in 1.. {
+            let mut response = self.current(
+                json!({"op":"accessibility","request":request.clone()}),
+                stop,
+            )?;
             ensure!(
-                node.same_paragraph(&node.end)
-                    && node.end.scalar_offset.checked_sub(node.start.scalar_offset)
-                        == Some(node.text.chars().count() as u32),
-                "화면 읽기 문단의 문자 범위가 올바르지 않습니다."
+                response["kind"] == "accessibility"
+                    && serde_json::from_value::<Target>(response["target"].take())?
+                        == document.target,
+                "화면 읽기 응답이 문서 버전과 일치하지 않습니다."
             );
+            let snapshot: PageSnapshot = serde_json::from_value(response["snapshot"].take())?;
+            ensure!(
+                snapshot.page == if structural { None } else { Some(page.index) }
+                    && snapshot.revision == document.target.revision
+                    && snapshot.font_generation == document.font_generation
+                    && snapshot.nodes.len() <= MAX_NODES
+                    && snapshot
+                        .nodes
+                        .iter()
+                        .map(|node| node.text.len())
+                        .sum::<usize>()
+                        <= MAX_TEXT_BYTES,
+                "화면 읽기 응답의 범위가 올바르지 않습니다."
+            );
+            for node in &snapshot.nodes {
+                ensure!(
+                    node.same_paragraph(&node.end)
+                        && node.end.scalar_offset.checked_sub(node.start.scalar_offset)
+                            == Some(node.text.chars().count() as u32),
+                    "화면 읽기 문단의 문자 범위가 올바르지 않습니다."
+                );
+            }
+            let next = snapshot.next_node_offset;
+            // Reaching the batch limit is not an omission when the rest follows.
+            complete &= snapshot.complete
+                || (next.is_some()
+                    && snapshot
+                        .limitations
+                        .iter()
+                        .all(|value| matches!(value.as_str(), "nodeLimit" | "textLimit")));
+            complete &= snapshot.nodes.iter().all(|node| node.text_complete);
+            nodes.extend(snapshot.nodes);
+            let Some(next) = next else { break };
+            if batch == MAX_BATCHES || next != nodes.len() {
+                complete = false;
+                break;
+            }
+            request["nodeOffset"] = json!(next);
         }
         if structural {
-            snapshot.nodes.retain(|node| {
+            nodes.retain(|node: &TextNode| {
                 let Some(geometry) = &node.geometry else {
                     return false;
                 };
@@ -239,12 +284,9 @@ impl Worker {
                 (first.page..=last.page).contains(&page.index)
             });
             // Geometry and structural bounds are a partial page description.
-            snapshot.complete = false;
+            complete = false;
         }
-        Ok(PageText {
-            nodes: snapshot.nodes,
-            complete: snapshot.complete,
-        })
+        Ok(PageText { nodes, complete })
     }
 }
 
@@ -278,5 +320,30 @@ mod tests {
         unrelated.focus.cell_path[1].cell = 0;
         assert!(page.focused(&unrelated).is_none());
         assert!(page.offsets(0, &unrelated).is_none());
+    }
+
+    #[test]
+    fn a_selection_across_pages_is_clipped_to_the_visible_fragment() {
+        let position =
+            |offset: u32| json!({"section":0,"paragraph":0,"scalarOffset":offset,"cellPath":[]});
+        let selection = |anchor, focus| Selection {
+            anchor: serde_json::from_value(position(anchor)).unwrap(),
+            focus: serde_json::from_value(position(focus)).unwrap(),
+        };
+        let page = PageText {
+            nodes: vec![
+                serde_json::from_value(
+                    json!({"text":"둘째쪽","start":position(10),"end":position(13)}),
+                )
+                .unwrap(),
+            ],
+            complete: true,
+        };
+        assert_eq!(page.offsets(0, &selection(4, 12)), Some((0, 2)));
+        assert_eq!(page.offsets(0, &selection(20, 11)), Some((3, 1)));
+        assert_eq!(page.offsets(0, &selection(13, 13)), Some((3, 3)));
+        assert_eq!(page.offsets(0, &selection(4, 4)), None);
+        assert_eq!(page.offsets(0, &selection(2, 10)), Some((0, 0)));
+        assert_eq!(page.selection(0, 0, 3).unwrap(), selection(10, 13));
     }
 }
