@@ -17,6 +17,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `ai-panel.test.mjs` | 상시 | active | AI 대화·문서 도구·명령 확인·스트리밍 및 오류 복구 | 합성 문서 | npm e2e:ai-panel | Anthropic 응답 가로채기, 실제 키·외부 API 미사용 |
 | `ai-providers.test.mjs` | 상시 | active | OpenAI·Gemini 연결·모델·전송 동의·도구 왕복·오류·문서 바이트 보존 | 합성 문서 | npm e2e:ai-providers | SSE 응답 가로채기, 실제 키·외부 API 미사용 |
 | `ai-settings.test.mjs` | 상시 | active | AI 모델·키 설정·동의·암호화 저장·잠금·삭제 | 빈 문서 | npm e2e:ai-settings | Anthropic 응답 가로채기, 실제 키·외부 API 미사용 |
+| `page-text-accessibility.test.mjs` | 상시 | active | 캔버스 본문·중첩 표의 접근성 트리, 여러 쪽 문단 이어 읽기, 확대·스크롤·문서 교체, 캐럿·선택·IME·이모지·실행 취소 동기화 (#10643) | issue5599_oracle/3191107_leave_request_form.hwpx, 합성 새 문서 | npm e2e:page-text-accessibility | 기본·CanvasKit software 렌더러; 화면 읽기 프로그램 발화는 별도 |
 | `standard-rapid-korean.test.mjs` | 상시 | active | #10041 일반 편집기에서 열 음절의 연속 조합 중 글자·캐럿 표시, 마지막 문단의 선택·복사 | 2025 행정업무운영 편람(최종).hwpx | 수동 | 383쪽 중 물리 2쪽, Chrome 합성 프레임과 단계별 화면 비교 |
 | `standard-next-page-issue10041.test.mjs` | 상시 | active | #10041 일반 편집기에서 쪽 경계의 입력과 Backspace 뒤 본문과 캐럿 갱신 | agri_vocational_education_report.hwp | 수동 | 물리 22·23쪽을 함께 표시하고 본문·캔버스·캐럿 대조, `--ime`으로 한글 조합 검사 |
 | `viewport-document-edit.test.mjs` | 상시 | active | #10041 뒤쪽 조판 중지 상태의 본문 조합·삭제·자동 저장·실행 취소·HWP와 HWPX 재열기·인쇄 | 2025 행정업무운영 편람(최종).hwpx, hwp3-sample14-hwp5.hwpx | 수동 | 화면 우선 편집기 |
@@ -27,6 +28,7 @@ e2e 스크립트의 **단일 권위 목록**이다. 파일 추가/변경/폐기 
 | `canvaskit-periodic-borders-issue7998.test.mjs` | 상시 | active | #7998 주기 괘선의 CanvasKit dash 소비와 투명 프레임 무출력 | issue7998/periodic-borders/native-dot-widths.hwpx | 수동 | 실제 software CanvasKit·독립 Print 주기 대조 |
 | `control-only-table-selection-issue9866.test.mjs` | 상시 | active | #9866 글자 없는 문단의 여러 표를 논리 위치별로 선택 | `issue2020/passport_application_lawgo.hwp` | 수동 | 선택 범위별 표 영역 확인 |
 | `continuous-highlighter.test.mjs` | 상시 | active | 연속 형광펜 모드: 블록 없이 색 선택 시 진입·드래그마다 칠·undo 단계·Esc/버튼 재클릭 종료·블록 있으면 즉시 적용·같은 색 다시 칠하면 지움(넓은 블록은 전체 칠함, 다른 색은 덮어씀, 본문·셀 안 선택) | 새 문서 | npm e2e:continuous-highlighter | dev server 필요 — run-with-vite.mjs 경유 |
+| `vscode-page-text-accessibility.test.mjs` | 상시 | active | VS Code 읽기 전용 뷰어 본문의 접근성 트리·CSP·확대·스크롤·초점 복귀 (#10643) | issue5599_oracle/3191107_leave_request_form.hwpx, nested_tac_table_wrap.hwp | npm e2e:vscode-page-text | rhwp-vscode를 먼저 compile; VS Code 프로세스는 별도 |
 | `web-font-deadline.test.mjs` | 상시 | active | #8614 정상·실패·무응답 초기화와 문서 열기·늦은 완료·후속 편집 | 합성 문서·번들 테스트 글꼴·네트워크 응답 주입 | npm e2e:web-font-deadline | 자체 Vite·Chrome, output 아래 프로필 |
 | `command-error-contract.test.mjs` | 상시 | active | #8104 오류 복구·호스트 전달 계약 | 빈 문서·실패 주입 | 수동 | 내용·선택·history·dirty·후속 편집·MessagePort·세션 교체 |
 | `cell-target-issue8102.test.mjs` | 상시 | active | #8102 생성·클릭·키보드·undo 진입 선택 삭제, 다중 문단·중첩·인접 셀·invalid target | 편집 API 합성 | npm e2e:issue-8102 | fresh WASM·Studio 실제 입력 |
