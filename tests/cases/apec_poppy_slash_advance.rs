@@ -1,4 +1,6 @@
 //! 관계형·고정형 검사. 원본과 대체 글꼴의 슬래시 전진폭 및 슬래시 네 개의 굵기·자간 순서.
+//! 주석 갱신 2026-12-23T01:23:00+09:00. 직전 파일 커밋 2026-12-23T00:35:12+09:00 (24d1009ed935d89b82480f6d02114c800418a9f5).
+//! 한양신명조로 바꾼 대조는 합성 입력이라 시각 측정이 없으며, 슬래시의 상대 전진만 비교한다.
 //! 주석 갱신 2026-12-19T22:21:09+09:00. 직전 파일 커밋 2026-12-13T10:11:26+09:00 (c824e787283aa91606bedfdb9a1e6ceb9df18775).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-13, fresh WASM 2026-12-13.
 //! PDFium 96 DPI 인쇄 비교. 색상 경계 보정 전 2px 실루엣 raw (`silhouette_raw_match_percent`).
@@ -11,7 +13,14 @@
 //! 두 굵은 슬래시에서 뒤 한글 원점까지의 전진은 125칸 중 73칸(자간 -3%)과 76칸이다.
 #![cfg(not(target_arch = "wasm32"))]
 
-use rhwp::{renderer::font_environment::FontEnvironment, DocumentCore};
+use rhwp::{
+    renderer::{
+        font_environment::FontEnvironment,
+        layout::{EmbeddedTextMeasurer, TextMeasurer},
+        render_tree::{RenderNode, RenderNodeType},
+    },
+    DocumentCore,
+};
 
 fn check_slashes(core: &DocumentCore, source_bold: bool) {
     let page: serde_json::Value =
@@ -101,4 +110,47 @@ fn substitute_print_uses_the_regular_poppy_slash_with_substituted_human_myeongjo
     }
     core.set_document(original);
     check_display_substitution(&mut core, true);
+}
+
+/// 줄 배분을 빼고 굵은 슬래시의 글자 모양과 자체 전진만 읽는다.
+fn bold_slash_advances(core: &DocumentCore) -> Vec<(Option<u32>, f64)> {
+    let tree = core.build_page_render_tree(0).unwrap();
+    let mut stack: Vec<&RenderNode> = vec![&tree.root];
+    let mut advances = Vec::new();
+    while let Some(node) = stack.pop() {
+        stack.extend(node.children.iter().rev());
+        let RenderNodeType::TextRun(run) = &node.node_type else {
+            continue;
+        };
+        if !run.style.bold || !run.text.contains('/') {
+            continue;
+        }
+        let mut style = run.style.clone();
+        style.extra_char_spacing = 0.0;
+        let advance = EmbeddedTextMeasurer.compute_char_positions("/", &style)[1];
+        advances.push((run.char_shape_id, advance));
+    }
+    advances
+}
+
+/// 한양신명조 HFT는 원본 프로그램을 지정하지 않아도 HFT 메트릭 이름을 가진다.
+/// 그 선언만으로 대체 인쇄의 슬래시 전진이 원본 HCI Poppy 폭으로 바뀌지 않는다.
+#[test]
+fn declared_hanyang_myeongjo_keeps_the_substitute_poppy_slash() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/institution-rendering/apec-summary.hwpx");
+    let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    core.set_hangul2024_compat(false);
+    let substitute = bold_slash_advances(&core);
+    assert!(!substitute.is_empty(), "굵은 HCI Poppy 슬래시");
+
+    let mut source = core.document().clone();
+    for face in &mut source.doc_info.font_faces[0] {
+        if face.name == "휴먼명조" {
+            face.name = "한양신명조".into();
+            face.alt_type = 2;
+        }
+    }
+    core.set_document(source);
+    assert_eq!(bold_slash_advances(&core), substitute);
 }
