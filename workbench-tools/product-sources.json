@@ -1,8 +1,8 @@
 {
-  "core": "01b8542e87bd37480c59e253dd0211cc3e065754",
-  "app": "01b8542e87bd37480c59e253dd0211cc3e065754",
-  "appTree": "af185d90711c5e8a63abedee8949a3d9a7bc783a",
-  "coreTree": "af185d90711c5e8a63abedee8949a3d9a7bc783a",
+  "core": "f21c2c75441fd65563e54489ef8be28cb2220118",
+  "app": "f21c2c75441fd65563e54489ef8be28cb2220118",
+  "appTree": "678f9bc2fa1568c86e886b23cbc70e819e74ac3a",
+  "coreTree": "678f9bc2fa1568c86e886b23cbc70e819e74ac3a",
   "inputs": {
     "apps/AppKit": "238df4983bd97ec0d6d8ab50b2f53509bc0a9c9d",
     "apps/Gtk": "cba39f8f664f6309317b05357db9a1fbbf6ff19e",
@@ -18,7 +18,7 @@
     "src": "9811791b6a61f943c0d51e5480f1994d658fd150",
     "template": "00f489a300c2347f81c02b5038d8f744d2a38039",
     "ttfs": "790e77203ea8f9950c4a24c04c870c3c0234880b",
-    "vendor": "e4d530bf15c5ba159e7dc16f35c531566d7f26e7",
+    "vendor": "3513d5d9a9ffe3dc8544bcaaf9ca643fd4a1f6e9",
     "Cargo.lock": "a1dc798a370131aaefd17baab426c58f660aa5e6",
     "assets/font-rules": "c281b3ed91e76940d319703df2d2204692b08127",
     "assets/fonts": "fd5296bd952610127591e1dd524b22eb62bf2b23",
