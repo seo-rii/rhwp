@@ -7394,23 +7394,22 @@ impl LayoutEngine {
             // 합성 줄 구성(`for_each_tac_object_stack_slot`)으로 센다. 같은 줄의 그림은
             // 한 줄 높이, 가용 폭을 넘친 그림은 다음 줄이며 줄 사이 간격은 없다.
             // 400HU 자리 줄로 세거나 그림마다 더하면 세로 정렬이 그 차이만큼 어긋난다.
-            let avail = available_width_px.map(|width| {
-                let margin_l = para_style.map_or(0.0, |s| s.margin_left);
-                let margin_r = para_style.map_or(0.0, |s| s.margin_right);
-                (width - margin_l - margin_r).max(0.0)
-            });
-            let tac_picture_h: f64 = crate::renderer::tac_object_stack_line_metrics(
-                para, self.dpi, avail, styles, para_style,
-            )
-            .map_or(0.0, |rows| rows.iter().map(|(h, _)| h).sum());
-            // [#2169] NO_LS 순수 빈 문단 = em 줄박스 (한글 공식).
-            let h = if crate::renderer::para_has_no_stored_line_segs(para)
+            // 행 측정(`HeightMeasurer`)도 같은 함수로 그림 문단을 센다.
+            let h = if let Some(height) =
+                crate::renderer::height_measurer::unstored_tac_object_flow_height_px(
+                    para,
+                    styles,
+                    self.dpi,
+                    available_width_px,
+                    is_last_para,
+                ) {
+                height
+            } else if crate::renderer::para_has_no_stored_line_segs(para)
                 && para.controls.is_empty()
             {
+                // [#2169] NO_LS 순수 빈 문단 = em 줄박스 (한글 공식).
                 self.reflow_empty_cell_line_metrics(para, styles, para_style, is_last_para)
                     .0
-            } else if tac_picture_h > 0.0 {
-                tac_picture_h + self.cell_object_trailing_spacing(para, styles, is_last_para)
             } else {
                 hwpunit_to_px(400, self.dpi)
             };
