@@ -1,4 +1,6 @@
 //! 관계형·고정형 검사. 글머리표의 글자 크기 대비 전진폭 및 보통 6개와 굵게 4개.
+//! 주석 갱신 2026-12-23T01:28:00+09:00. 직전 파일 커밋 2026-12-23T00:37:43+09:00 (601ef97cf9bf57c3ccb9e17e14af6a32b5152525).
+//! 저장 줄과 새로 나눈 줄의 대조는 같은 글자 모양의 전진 비교이며 별도 시각 측정은 없다.
 //! 주석 갱신 2026-12-19T22:21:09+09:00. 직전 파일 커밋 2026-12-13T09:03:20+09:00 (68e9ec43275f8d611ccb1562eac3f410e5abc5b0).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-12, fresh WASM 2026-12-13.
 //! PDFium 96 DPI 인쇄 비교. 색상 경계 보정 전 2px 실루엣 raw (`silhouette_raw_match_percent`).
@@ -14,14 +16,14 @@ use rhwp::{
     renderer::{
         font_environment::FontEnvironment,
         layout::{EmbeddedTextMeasurer, TextMeasurer},
+        render_tree::{RenderNode, RenderNodeType},
         TextStyle,
     },
     DocumentCore,
 };
 use serde_json::Value;
 
-#[test]
-fn substituted_malgun_spots_keep_the_suppliers_width_in_both_weights() {
+fn substituted_report() -> DocumentCore {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/institution-rendering/regional-bullets-source-host.hwpx");
     let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
@@ -29,6 +31,12 @@ fn substituted_malgun_spots_keep_the_suppliers_width_in_both_weights() {
     core.set_font_environment(Some(FontEnvironment::from_json(
         r#"{"id":"spot-display-only","preserveSourceMetrics":true,"substitutions":{"맑은 고딕":"Pretendard-Regular"}}"#,
     ).unwrap())).unwrap();
+    core
+}
+
+#[test]
+fn substituted_malgun_spots_keep_the_suppliers_width_in_both_weights() {
+    let core = substituted_report();
     let trace: Value = serde_json::from_str(
         &core
             .get_font_decision_trace_native(0, r#"{"maxCharacters":4096}"#)
@@ -61,6 +69,33 @@ fn substituted_malgun_spots_keep_the_suppliers_width_in_both_weights() {
         [6, 4],
         "표의 보통·굵은 글머리표가 각각 한 번씩 출력돼야 한다"
     );
+}
+
+/// 편집으로 줄을 다시 나누면 굵은 맑은 고딕은 보통 굵기 표로 측정한다. 그 표에도 없는
+/// 글머리표는 저장 줄과 같은 공급자의 전진을 유지해야 뒤 본문이 움직이지 않는다.
+#[test]
+fn regenerated_bold_lines_keep_the_stored_spot_advance() {
+    let core = substituted_report();
+    let tree = core.build_page_render_tree(0).unwrap();
+    let width = |s: &TextStyle| EmbeddedTextMeasurer.compute_char_positions("⦁", s)[1];
+    let mut stack: Vec<&RenderNode> = vec![&tree.root];
+    let mut checked = 0;
+    while let Some(node) = stack.pop() {
+        stack.extend(node.children.iter());
+        let RenderNodeType::TextRun(run) = &node.node_type else {
+            continue;
+        };
+        if !run.style.bold || !run.text.contains('⦁') {
+            continue;
+        }
+        let mut style = run.style.clone();
+        style.regenerated_font_metrics = false;
+        let stored = width(&style);
+        style.regenerated_font_metrics = true;
+        assert_eq!(width(&style), stored, "{}", run.text);
+        checked += 1;
+    }
+    assert!(checked > 0, "굵은 맑은 고딕 글머리표");
 }
 
 #[test]
