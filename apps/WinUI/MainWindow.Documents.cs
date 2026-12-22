@@ -32,7 +32,7 @@ public sealed partial class MainWindow
 
     // A busy window can decline before opening. A handled request includes a
     // user cancellation or a file error already shown in this window.
-    internal async Task<bool> OpenDocumentAsync(string? path)
+    internal async Task<bool> OpenDocumentAsync(string? path, bool pdfEditable = false)
     {
         if (managingDocuments || closingWindow || ActiveEditor is not { CanSwitchAway: true } editor)
             return false;
@@ -53,7 +53,7 @@ public sealed partial class MainWindow
             if (path is not null)
             {
                 handled = target.CanTransferView;
-                if (handled) await target.OpenFileInEditorAsync(path);
+                if (handled) await target.OpenFileInEditorAsync(path, pdfEditable);
             }
             else if (inNewTab)
                 await target.OpenNewDocumentAtStartupAsync();

@@ -1,5 +1,6 @@
 #if canImport(AppKit)
 import AppKit
+import UniformTypeIdentifiers
 import Foundation
 
 /// NSDocument owns URL coordination, save panels and the unsaved-change prompt.
@@ -9,6 +10,9 @@ import Foundation
 public final class RhwpDocument: NSDocument {
     public static let hwpxType = "org.rhwp.hwpx"
     public static let hwpType = "org.rhwp.hwp"
+    public static let pdfType = "com.adobe.pdf"
+    fileprivate var requestedLayout: NativePDFLayout?
+    private var pdfSource: URL?
     public private(set) var session: NativeDocumentSession?
     private nonisolated let pendingRead = DocumentDataBuffer()
     private var loading: Task<Void, Error>?
@@ -21,7 +25,7 @@ public final class RhwpDocument: NSDocument {
         hasUndoManager = false // Native history owns text, objects and composition together.
     }
     public override class var autosavesInPlace: Bool { false }
-    public override class var readableTypes: [String] { [hwpxType, hwpType] }
+    public override class var readableTypes: [String] { [hwpxType, hwpType, pdfType] }
     public override class var writableTypes: [String] { [hwpxType, hwpType] }
     public override var isDocumentEdited: Bool {
         session?.isDirty == true || windowControllers.contains {
@@ -58,7 +62,20 @@ public final class RhwpDocument: NSDocument {
             let session = try NativeDocumentSession()
             self.session = session
             session.didChange = { [weak self] in self?.documentChanged() }
-            try await session.open(pendingRead.take())
+            let data = pendingRead.take()
+            let layout = try NativePDFLayout.detect(data, requested: requestedLayout ?? (fileType == Self.pdfType ? .fidelity : nil))
+            if let layout {
+                // Detach the import even for a PDF disguised as HWP/HWPX. Save and
+                // the close prompt must both enter the untitled-document path.
+                pdfSource = fileURL
+                fileURL = nil
+                fileType = Self.hwpxType
+                let mode = layout == .editable ? "PDF 편집용" : "PDF 원래 배치"
+                for controller in windowControllers {
+                    controller.window?.subtitle = "\(pdfSource?.lastPathComponent ?? "PDF") [\(mode)]"
+                }
+            }
+            try await session.open(data, pdfLayout: layout)
             if !closed { documentChanged() }
         }
         loading = task
@@ -93,9 +110,11 @@ public final class RhwpDocument: NSDocument {
             do {
                 try await load()
                 guard let session else { throw RhwpNativeHostError.invalidResponse }
-                for controller in windowControllers {
-                    try await (controller as? RhwpDocumentWindowController)?.commitPageContent()
+                guard Self.writableTypes.contains(typeName) else {
+                    throw RhwpNativeHostError.failed(code: "unsupported", message: "HWP 또는 HWPX로 저장해 주세요.")
                 }
+                try validateDestination(url)
+                try await commitPageContent()
                 try await session.save(format: typeName == Self.hwpType ? "hwp" : "hwpx", confirmLoss: { [weak self] count in
                     guard let window = self?.windowForSheet else { return false }
                     let alert = NSAlert()
@@ -112,8 +131,46 @@ public final class RhwpDocument: NSDocument {
         }
     }
 
+    private func commitPageContent() async throws {
+        for controller in windowControllers {
+            try await (controller as? RhwpDocumentWindowController)?.commitPageContent()
+        }
+    }
+
+    private func validateDestination(_ url: URL) throws {
+        guard let pdfSource else { return }
+        let destination = url.standardizedFileURL.resolvingSymlinksInPath()
+        let current = fileURL?.standardizedFileURL.resolvingSymlinksInPath()
+        guard destination != pdfSource.standardizedFileURL.resolvingSymlinksInPath(),
+              destination == current || !FileManager.default.fileExists(atPath: url.path) else {
+            throw RhwpNativeHostError.failed(code: "invalidArgument", message: "원본을 보호하려면 새 파일 이름을 선택해 주세요.")
+        }
+    }
+
+    @objc func exportPDFCopy(_ sender: Any?) {
+        guard let window = windowForSheet, let session, session.state != nil else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        let name = (fileURL ?? pdfSource)?.deletingPathExtension().lastPathComponent ?? "문서"
+        panel.nameFieldStringValue = name + (pdfSource == nil ? ".pdf" : " 수정본.pdf")
+        panel.message = "현재 문서 전체를 새 PDF 파일로 내보냅니다."
+        Task { @MainActor [self] in
+            guard await panel.beginSheetModal(for: window) == .OK, !closed, let url = panel.url else { return }
+            do {
+                try validateDestination(url)
+                try await commitPageContent()
+                let data = try await session.exportDocumentPDF()
+                guard !closed else { return }
+                try await Task.detached { try data.write(to: url, options: .withoutOverwriting) }.value
+            } catch {
+                if !closed { presentError(error) }
+            }
+        }
+    }
+
     private func writePrepared(_ data: Data, to url: URL, type: String,
                                operation: NSDocument.SaveOperationType) async throws {
+        try validateDestination(url)
         saveBuffer.store(data)
         defer { saveBuffer.store(nil) }
         try await withCheckedThrowingContinuation { (finished: CheckedContinuation<Void, Error>) in
@@ -168,6 +225,21 @@ private final class DocumentDataBuffer: @unchecked Sendable {
 @MainActor
 @objc(RhwpDocumentController)
 public final class RhwpDocumentController: NSDocumentController {
+    @objc func openEditablePDF(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.message = "인식한 본문을 문단으로 가져옵니다. 글꼴과 쪽 배치가 달라질 수 있습니다."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            guard let document = try makeDocument(withContentsOf: url, ofType: RhwpDocument.pdfType) as? RhwpDocument
+            else { throw RhwpNativeHostError.invalidResponse }
+            document.requestedLayout = .editable
+            addDocument(document)
+            document.makeWindowControllers()
+            document.showWindows()
+        } catch { NSApp.presentError(error) }
+    }
+
     public override var defaultType: String? { RhwpDocument.hwpxType }
     public override func documentClass(forType typeName: String) -> AnyClass? {
         RhwpDocument.readableTypes.contains(typeName) ? RhwpDocument.self : super.documentClass(forType: typeName)
@@ -176,7 +248,8 @@ public final class RhwpDocumentController: NSDocumentController {
         switch url.pathExtension.lowercased() {
         case "hwp": return RhwpDocument.hwpType
         case "hwpx": return RhwpDocument.hwpxType
-        default: throw RhwpNativeHostError.failed(code: "unsupported", message: "HWP 또는 HWPX 파일을 선택해 주세요.")
+        case "pdf": return RhwpDocument.pdfType
+        default: throw RhwpNativeHostError.failed(code: "unsupported", message: "HWP, HWPX 또는 PDF 파일을 선택해 주세요.")
         }
     }
 }
