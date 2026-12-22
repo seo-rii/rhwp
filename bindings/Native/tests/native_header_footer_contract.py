@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Native header and footer editing, undo, and HWP/HWPX persistence."""
+"""Check Native page-area editing, undo, and HWP/HWPX persistence."""
 
 import argparse
 import re
@@ -102,6 +102,49 @@ def run(library, proof=None):
                 proof.mkdir(parents=True, exist_ok=True)
                 (proof / f"stories-from-{file_format}.docx").write_bytes(data)
 
+        for is_header in (True, False):
+            bounds = read(is_header)["bounds"]
+            assert bounds["y"] >= 0 and bounds["width"] > 0 and bounds["height"] >= 0, bounds
+        assert read(True)["bounds"]["y"] < read(False)["bounds"]["y"]
+
+        def watermark():
+            return accepted(op="watermark", target=target, page=0)["watermark"]
+
+        def set_watermark(text):
+            result = accepted(op="executeCommand", target=target,
+                command={"command": "setWatermark", "section": watermark()["section"], "text": text})
+            target["revision"] = result["outcome"]["revision"]
+            return result["outcome"]["historyChanged"]
+
+        assert worker.host.call("capabilities")["watermarkEdit"]
+        existing = watermark()
+        assert not existing["text"] and existing["startPosition"] and existing["bounds"]["width"] > 0
+        accepted(op="beginEdit", target=target,
+                 selection={"anchor": existing["startPosition"], "focus": existing["startPosition"]})
+        label = "검토용 Draft"
+        assert set_watermark(label)
+        assert not set_watermark(label)
+        assert watermark()["text"] == label
+        stale = worker.wait(worker.submit({"op": "watermark", "page": 0,
+                    "target": {**target, "revision": target["revision"] - 1}}))
+        assert not stale["ok"], stale
+        target["revision"] = accepted(op="undo", target=target)["outcome"]["revision"]
+        assert not watermark()["text"]
+        target["revision"] = accepted(op="redo", target=target)["outcome"]["revision"]
+        assert watermark()["text"] == label
+        for file_format in ("hwp", "hwp", "hwpx", "hwpx"):
+            prepared = accepted(op="prepareSave", target=target, format=file_format)
+            marked = worker.copy_buffer(prepared)
+            accepted(op="acknowledgeSave", documentId=target["documentId"], token=prepared["token"])
+            opened = worker.wait(worker.open_bytes(marked, replace=target))["info"]
+            target = {key: opened[key] for key in ("documentId", "revision")}
+            assert watermark()["text"] == label, file_format
+        start = watermark()["startPosition"]
+        accepted(op="beginEdit", target=target, selection={"anchor": start, "focus": start})
+        assert set_watermark("")
+        assert not watermark()["text"]
+        assert texts(True) == ["머리말 😀"] and texts(False) == ["꼬리말"]
+
         footer_text = "<hp:t>꼬리말</hp:t>".encode()
         page_field = (b'<hp:ctrl><hp:autoNum num="1" numType="PAGE"><hp:autoNumFormat type="DIGIT" '
                       b'userChar="" prefixChar="" suffixChar="" supscript="0"/></hp:autoNum></hp:ctrl>')
@@ -134,4 +177,4 @@ if __name__ == "__main__":
     parser.add_argument("--proof", type=Path)
     args = parser.parse_args()
     run(args.library, args.proof)
-    print("Native header/footer editing, undo, and HWP/HWPX persistence passed")
+    print("Native header/footer and watermark editing, undo, and HWP/HWPX persistence passed")
