@@ -36,6 +36,8 @@ struct AccessibleParagraph: Decodable {
     let textComplete: Bool
     let pageBounds: [PageBounds]?
     let cellLayout: AccessibilityCell?
+    var headingLevel: Int? = nil
+    var marker: String? = nil
 
     func nativeSelection(_ range: NSRange) -> TextSelection? {
         let count = text.utf16.count
@@ -78,6 +80,66 @@ struct AccessibleParagraph: Decodable {
     }
 }
 
+/// Headers, notes, text boxes, captions, pictures and equations. Their text is
+/// what the page shows and has no editing position.
+struct AccessibleRegion: Decodable {
+    struct Item: Decodable {
+        let kind: String
+        let text: String
+        let pageBounds: [PageBounds]
+    }
+
+    struct Entry {
+        let name: String
+        let text: String?
+        let isImage: Bool
+        let bounds: CGRect
+    }
+
+    let kind: String
+    /// Number of page nodes read before this region.
+    let nodeIndex: Int
+    var label: String? = nil
+    let items: [Item]
+    let pageBounds: [PageBounds]
+
+    private static let names = [
+        "masterPage": "바탕쪽",
+        "header": "머리말",
+        "footer": "꼬리말",
+        "footnotes": "각주",
+        "endnotes": "미주",
+        "noteReference": "주석 번호",
+        "textBox": "글상자",
+        "caption": "캡션",
+        "table": "표 설명",
+        "picture": "그림",
+        "equation": "수식",
+        "drawing": "그리기 개체",
+        "object": "개체",
+    ]
+
+    var entries: [Entry] {
+        let name = Self.names[kind] ?? "개체"
+        func union(_ bounds: [PageBounds]) -> CGRect { bounds.reduce(.null) { $0.union($1.rect) } }
+        var result: [Entry] = []
+        if items.isEmpty || label != nil {
+            result.append(Entry(name: name, text: label, isImage: items.isEmpty && kind != "table" && kind != "noteReference",
+                                bounds: union(pageBounds)))
+        }
+        return result + items.map { item in
+            let picture = item.kind == "picture"
+            return Entry(name: picture ? "\(name) 그림" : name, text: item.text.isEmpty ? nil : item.text,
+                         isImage: picture, bounds: union(item.pageBounds))
+        }
+    }
+}
+
+enum AccessiblePageContent {
+    case paragraph(AccessibleParagraph)
+    case region(AccessibleRegion.Entry)
+}
+
 struct PageAccessibilitySnapshot: Decodable {
     let revision: UInt64
     let fontGeneration: UInt64
@@ -88,6 +150,21 @@ struct PageAccessibilitySnapshot: Decodable {
     let truncated: Bool
     var limitations: [String]? = nil
     var nextNodeOffset: Int? = nil
+    var regions: [AccessibleRegion]? = nil
+
+    /// Paragraphs and regions in reading order.
+    var content: [AccessiblePageContent] {
+        var result: [AccessiblePageContent] = []
+        var rest = (regions ?? [])[...]
+        for (index, node) in nodes.enumerated() {
+            while let region = rest.first, region.nodeIndex <= index {
+                result += region.entries.map(AccessiblePageContent.region)
+                rest.removeFirst()
+            }
+            result.append(.paragraph(node))
+        }
+        return result + rest.flatMap(\.entries).map(AccessiblePageContent.region)
+    }
 
     /// Reaching a request limit is not an omission when the page continues.
     var continues: Bool {
@@ -101,11 +178,13 @@ extension NativeViewer {
     func accessibilitySnapshot(for page: ViewerPage, nodeLimit: Int = 512) throws -> PageAccessibilitySnapshot {
         let batchLimit = 8
         var nodes: [AccessibleParagraph] = []
+        var regions: [AccessibleRegion] = []
         var complete = true
         var truncated = false
         for batch in 1... {
             let part = try accessibilitySnapshot(for: page, from: nodes.count, nodeLimit: nodeLimit)
             nodes += part.nodes
+            regions += part.regions ?? []
             complete = complete && (part.complete || part.continues)
             truncated = truncated || (part.truncated && !part.continues)
             guard let next = part.nextNodeOffset else { break }
@@ -118,7 +197,7 @@ extension NativeViewer {
         let identity = AccessibilityPageID(page)
         return PageAccessibilitySnapshot(revision: identity.revision, fontGeneration: identity.fontGeneration,
                                          scope: "bodyAndTableCellText", page: identity.page, nodes: nodes,
-                                         complete: complete, truncated: truncated)
+                                         complete: complete, truncated: truncated, regions: regions)
     }
 
     private func accessibilitySnapshot(for page: ViewerPage, from offset: Int,
@@ -130,7 +209,7 @@ extension NativeViewer {
         guard document?.id == identity.document, document?.revision == identity.revision,
               document?.fontGeneration == identity.fontGeneration else { throw ViewerError.invalidReply }
         var request: [String: Any] = [
-            "page": identity.page, "includeCellLayout": true,
+            "page": identity.page, "includeCellLayout": true, "includeSemantics": true,
             "maxNodes": nodeLimit, "maxTextBytes": textLimit, "maxDepth": depthLimit,
         ]
         if offset > 0 { request["nodeOffset"] = offset }
@@ -161,6 +240,14 @@ extension NativeViewer {
                           (bound.y + bound.height).isFinite
                   }) else { throw ViewerError.invalidReply }
         }
+        let regions = snapshot.regions ?? []
+        guard regions.count <= 1_000, regions.allSatisfy({ $0.nodeIndex >= 0 }),
+              regions.reduce(0, { $0 + $1.items.reduce(0) { $0 + $1.text.utf8.count } }) <= 1024 * 1024,
+              regions.lazy.flatMap(\.entries).allSatisfy({ entry in
+                  let bounds = entry.bounds
+                  return bounds.isNull || (bounds.minX.isFinite && bounds.minY.isFinite &&
+                      bounds.maxX.isFinite && bounds.maxY.isFinite)
+              }) else { throw ViewerError.invalidReply }
         return snapshot
     }
 }
@@ -238,7 +325,7 @@ struct AccessiblePageElement {
 
     init(paragraph: AccessibleParagraph, parent: PageView, identity: AccessibilityPageID) {
         let cell = paragraph.role == "tableCellParagraph"
-        let label = paragraph.cellLayout.map { "표 \($0.row + 1)행 \($0.column + 1)열" } ?? (cell ? "표 셀" : nil)
+        let label = paragraph.cellLayout.map { "표 \($0.row + 1)행 \($0.column + 1)열" } ?? (cell ? "표 셀" : paragraph.headingLevel.map { "제목 \($0)수준" })
         let element = ParagraphAccessibilityText()
         element.pageView = parent
         element.pageIdentity = identity
@@ -249,6 +336,7 @@ struct AccessiblePageElement {
         element.setAccessibilityValue(paragraph.text)
         if paragraph.text.isEmpty { element.setAccessibilityPlaceholderValue(cell ? "빈 셀" : "빈 문단") }
         var metadata: [String] = []
+        if let marker = paragraph.marker { metadata.append(marker) }
         if let layout = paragraph.cellLayout, layout.rowSpan > 1 || layout.columnSpan > 1 {
             metadata.append("\(layout.rowSpan)행 \(layout.columnSpan)열 병합")
         }
@@ -258,6 +346,28 @@ struct AccessiblePageElement {
         if !metadata.isEmpty { element.setAccessibilityHelp(metadata.joined(separator: ", ")) }
         self.element = element
         self.bounds = bounds
+    }
+
+    init(entry: AccessibleRegion.Entry, parent: PageView) {
+        let element = ParagraphAccessibilityText()
+        element.setAccessibilityRole(entry.isImage ? .image : .staticText)
+        element.setAccessibilityParent(parent)
+        if entry.isImage {
+            element.setAccessibilityLabel(entry.text ?? entry.name)
+            if entry.text != nil { element.setAccessibilityHelp(entry.name) }
+        } else {
+            element.setAccessibilityLabel(entry.name)
+            element.setAccessibilityValue(entry.text ?? "")
+        }
+        self.element = element
+        self.bounds = entry.bounds
+    }
+
+    init(content: AccessiblePageContent, parent: PageView, identity: AccessibilityPageID) {
+        switch content {
+        case let .paragraph(paragraph): self.init(paragraph: paragraph, parent: parent, identity: identity)
+        case let .region(entry): self.init(entry: entry, parent: parent)
+        }
     }
 }
 #endif

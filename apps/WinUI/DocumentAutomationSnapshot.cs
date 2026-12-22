@@ -4,7 +4,8 @@ internal sealed record DocumentAutomationSnapshot(
     IReadOnlyList<DocumentAutomationParagraph> Paragraphs,
     bool Truncated,
     uint? Page = null,
-    int? NextNodeOffset = null);
+    int? NextNodeOffset = null,
+    IReadOnlyList<DocumentAutomationRegion>? Regions = null);
 
 /// One laid-out page in the automation tree and its unscaled document origin.
 internal sealed record DocumentAutomationPage(DocumentAutomationSnapshot Snapshot, double Left, double Top);
@@ -14,7 +15,40 @@ internal sealed record DocumentAutomationParagraph(
     string Text,
     bool TextComplete,
     IReadOnlyList<DocumentAutomationCell> CellPath,
-    IReadOnlyList<CaretBounds> PageBounds);
+    IReadOnlyList<CaretBounds> PageBounds,
+    int? HeadingLevel = null,
+    string? Marker = null);
+
+/// Headers, notes, text boxes, captions, pictures and equations. NodeIndex is
+/// the number of paragraphs read before the region.
+internal sealed record DocumentAutomationRegion(
+    string Key,
+    string Kind,
+    int NodeIndex,
+    string? Label,
+    IReadOnlyList<DocumentAutomationCell> CellPath,
+    IReadOnlyList<CaretBounds> PageBounds,
+    IReadOnlyList<DocumentAutomationRegionItem> Items)
+{
+    internal string Name => Kind switch
+    {
+        "masterPage" => "바탕쪽",
+        "header" => "머리말",
+        "footer" => "꼬리말",
+        "footnotes" => "각주",
+        "endnotes" => "미주",
+        "noteReference" => "주석 번호",
+        "textBox" => "글상자",
+        "caption" => "캡션",
+        "table" => "표 설명",
+        "picture" => "그림",
+        "equation" => "수식",
+        "drawing" => "그리기 개체",
+        _ => "개체",
+    };
+}
+
+internal sealed record DocumentAutomationRegionItem(bool Picture, string Text, IReadOnlyList<CaretBounds> PageBounds);
 
 internal sealed record DocumentAutomationCell(
     string TableKey,
@@ -33,6 +67,8 @@ internal enum DocumentAutomationRole
     Table,
     Cell,
     Paragraph,
+    Region,
+    Image,
 }
 
 internal sealed class DocumentAutomationNode(
@@ -40,12 +76,14 @@ internal sealed class DocumentAutomationNode(
     string key,
     string text = "",
     bool textComplete = true,
-    IReadOnlyList<CaretBounds>? pageBounds = null)
+    IReadOnlyList<CaretBounds>? pageBounds = null,
+    int? headingLevel = null)
 {
     internal DocumentAutomationRole Role { get; } = role;
     internal string Key { get; } = key;
     internal string Text { get; } = text;
     internal bool TextComplete { get; } = textComplete;
+    internal int? HeadingLevel { get; } = headingLevel;
     internal DocumentAutomationCell? Layout { get; private set; }
     internal List<DocumentAutomationNode> Children { get; } = [];
     private IReadOnlyList<CaretBounds> PageBounds { get; } = pageBounds ?? [];
@@ -60,10 +98,51 @@ internal sealed class DocumentAutomationNode(
         var groups = new Dictionary<(DocumentAutomationNode Parent, DocumentAutomationRole Role, string Key),
             DocumentAutomationNode>();
 
-        foreach (DocumentAutomationParagraph paragraph in snapshot.Paragraphs)
+        string scope = snapshot.Page is null ? "" : $"{document.Key}/";
+        IReadOnlyList<DocumentAutomationRegion> regions = snapshot.Regions ?? [];
+        int nextRegion = 0;
+        for (int index = 0; index < snapshot.Paragraphs.Count; index++)
+        {
+            for (; nextRegion < regions.Count && regions[nextRegion].NodeIndex <= index; nextRegion++)
+                AddRegion(regions[nextRegion]);
+
+            DocumentAutomationParagraph paragraph = snapshot.Paragraphs[index];
+            string text = paragraph.Marker is { } marker && paragraph.Text.Length != 0
+                ? $"{marker} {paragraph.Text}" : paragraph.Text;
+            FindContainer(paragraph.CellPath).Children.Add(new DocumentAutomationNode(DocumentAutomationRole.Paragraph,
+                $"{scope}paragraph:{paragraph.Key}", text, paragraph.TextComplete, paragraph.PageBounds,
+                paragraph.HeadingLevel));
+        }
+        for (; nextRegion < regions.Count; nextRegion++)
+            AddRegion(regions[nextRegion]);
+
+        return document;
+
+        void AddRegion(DocumentAutomationRegion region)
+        {
+            string key = $"{scope}region:{region.Key}";
+            // A table description and a note number are text; other objects without items are pictures.
+            DocumentAutomationRole role = region.Items.Count != 0 ? DocumentAutomationRole.Region
+                : region.Kind is "table" or "noteReference" ? DocumentAutomationRole.Paragraph
+                : DocumentAutomationRole.Image;
+            string name = region.Label is not { } label ? region.Name
+                : role == DocumentAutomationRole.Image && region.Kind != "equation" ? label
+                : $"{region.Name}: {label}";
+            var node = new DocumentAutomationNode(role, key, name, pageBounds: region.PageBounds);
+            for (int index = 0; index < region.Items.Count; index++)
+            {
+                DocumentAutomationRegionItem item = region.Items[index];
+                node.Children.Add(new DocumentAutomationNode(
+                    item.Picture ? DocumentAutomationRole.Image : DocumentAutomationRole.Paragraph,
+                    $"{key}/{index}", item.Text.Length != 0 ? item.Text : "그림", pageBounds: item.PageBounds));
+            }
+            FindContainer(region.CellPath).Children.Add(node);
+        }
+
+        DocumentAutomationNode FindContainer(IReadOnlyList<DocumentAutomationCell> path)
         {
             DocumentAutomationNode parent = document;
-            foreach (DocumentAutomationCell item in paragraph.CellPath)
+            foreach (DocumentAutomationCell item in path)
             {
                 DocumentAutomationNode table = FindOrAddGroup(parent, DocumentAutomationRole.Table, item.TableKey);
                 if (table.Layout is null && item is { RowCount: not null, ColumnCount: not null })
@@ -73,13 +152,8 @@ internal sealed class DocumentAutomationNode(
                 if (parent.Layout is null && item is { Row: not null, Column: not null })
                     parent.Layout = item;
             }
-
-            string scope = snapshot.Page is null ? "" : $"{document.Key}/";
-            parent.Children.Add(new DocumentAutomationNode(DocumentAutomationRole.Paragraph,
-                $"{scope}paragraph:{paragraph.Key}", paragraph.Text, paragraph.TextComplete, paragraph.PageBounds));
+            return parent;
         }
-
-        return document;
 
         DocumentAutomationNode FindOrAddGroup(DocumentAutomationNode parent, DocumentAutomationRole role, string key)
         {
@@ -96,7 +170,7 @@ internal sealed class DocumentAutomationNode(
 
     internal string Name => Role switch
     {
-        DocumentAutomationRole.Page => Text,
+        DocumentAutomationRole.Page or DocumentAutomationRole.Region or DocumentAutomationRole.Image => Text,
         DocumentAutomationRole.Table when Layout is { RowCount: int rows, ColumnCount: int columns } =>
             $"표, {rows}행 {columns}열",
         DocumentAutomationRole.Table => "표",

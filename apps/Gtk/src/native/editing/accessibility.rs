@@ -12,6 +12,58 @@ struct PageSnapshot {
     #[serde(default)]
     limitations: Vec<String>,
     next_node_offset: Option<usize>,
+    #[serde(default)]
+    regions: Vec<Region>,
+}
+
+/// Headers, notes, text boxes, captions, pictures and equations. They are
+/// read-only text without an editing position.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Region {
+    kind: String,
+    /// Number of page nodes read before this region.
+    node_index: usize,
+    label: Option<String>,
+    #[serde(default)]
+    items: Vec<RegionItem>,
+}
+
+#[derive(Deserialize)]
+struct RegionItem {
+    text: String,
+}
+
+impl Region {
+    fn name(&self) -> &'static str {
+        match self.kind.as_str() {
+            "masterPage" => "바탕쪽",
+            "header" => "머리말",
+            "footer" => "꼬리말",
+            "footnotes" => "각주",
+            "endnotes" => "미주",
+            "noteReference" => "주석 번호",
+            "textBox" => "글상자",
+            "caption" => "캡션",
+            "table" => "표 설명",
+            "picture" => "그림",
+            "equation" => "수식",
+            "drawing" => "그리기 개체",
+            _ => "개체",
+        }
+    }
+
+    fn text(&self) -> String {
+        self.label
+            .as_deref()
+            .into_iter()
+            .chain(self.items.iter().map(|item| match item.text.as_str() {
+                "" => "그림",
+                text => text,
+            }))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 #[derive(Deserialize)]
@@ -23,6 +75,8 @@ struct TextNode {
     #[serde(default = "complete")]
     text_complete: bool,
     cell_layout: Option<CellLayout>,
+    heading_level: Option<u8>,
+    marker: Option<String>,
     geometry: Option<NodeGeometry>,
 }
 
@@ -45,7 +99,7 @@ struct NodeGeometry {
 
 #[derive(Clone, Copy)]
 pub enum Capabilities {
-    Page { cell_layout: bool },
+    Page { cell_layout: bool, semantics: bool },
     Structural,
     Unavailable,
 }
@@ -55,6 +109,7 @@ impl Capabilities {
         if reply["accessibilityPageSnapshots"] == true {
             Self::Page {
                 cell_layout: reply["accessibilityCellLayout"] == true,
+                semantics: reply["accessibilitySemantics"] == true,
             }
         } else if reply["accessibilitySnapshots"] == true {
             Self::Structural
@@ -66,7 +121,13 @@ impl Capabilities {
 
 pub struct PageText {
     nodes: Vec<TextNode>,
+    regions: Vec<Region>,
     complete: bool,
+}
+
+enum Entry<'a> {
+    Node(&'a TextNode),
+    Region(&'a Region),
 }
 
 impl TextNode {
@@ -74,6 +135,25 @@ impl TextNode {
         self.start.section == pos.section
             && self.start.paragraph == pos.paragraph
             && self.start.cell_path == pos.cell_path
+    }
+
+    fn place(&self) -> Option<String> {
+        if let Some(cell) = &self.cell_layout {
+            return Some(format!(
+                "표 {}행 {}열",
+                u32::from(cell.row) + 1,
+                u32::from(cell.column) + 1
+            ));
+        }
+        self.heading_level.map(|level| format!("제목 {level}수준"))
+    }
+
+    fn spoken(&self) -> String {
+        let text = self.text.trim();
+        match self.marker.as_deref() {
+            Some(marker) if !text.is_empty() => format!("{marker} {text}"),
+            _ => text.to_owned(),
+        }
     }
 
     fn contains(&self, pos: &Position) -> bool {
@@ -94,22 +174,40 @@ impl TextNode {
 }
 
 impl PageText {
+    /// Paragraphs and regions in reading order.
+    fn entries(&self) -> Vec<Entry<'_>> {
+        let mut entries = Vec::with_capacity(self.nodes.len() + self.regions.len());
+        let mut regions = self.regions.iter().peekable();
+        for (index, node) in self.nodes.iter().enumerate() {
+            while let Some(region) = regions.next_if(|region| region.node_index <= index) {
+                entries.push(Entry::Region(region));
+            }
+            entries.push(Entry::Node(node));
+        }
+        entries.extend(regions.map(Entry::Region));
+        entries
+    }
+
+    fn node(&self, index: usize) -> Option<&TextNode> {
+        match self.entries().into_iter().nth(index)? {
+            Entry::Node(node) => Some(node),
+            Entry::Region(_) => None,
+        }
+    }
+
     pub fn description(&self) -> String {
         let mut lines = Vec::new();
-        for node in &self.nodes {
-            let text = node.text.trim();
-            if text.is_empty() {
-                continue;
-            }
-            if let Some(cell) = &node.cell_layout {
-                lines.push(format!(
-                    "표 {}행 {}열. {text}",
-                    u32::from(cell.row) + 1,
-                    u32::from(cell.column) + 1
-                ));
-            } else {
-                lines.push(text.to_owned());
-            }
+        for entry in self.entries() {
+            let (place, text) = match entry {
+                Entry::Node(node) if node.text.trim().is_empty() => continue,
+                Entry::Node(node) => (node.place(), node.spoken()),
+                Entry::Region(region) => (Some(region.name().to_owned()), region.text()),
+            };
+            lines.push(match place {
+                Some(place) if text.is_empty() => place,
+                Some(place) => format!("{place}. {text}"),
+                None => text,
+            });
         }
         if !self.complete {
             lines.push("현재 쪽의 일부 내용을 화면 읽기로 제공하지 않습니다.".into());
@@ -118,39 +216,44 @@ impl PageText {
     }
 
     pub fn titles(&self) -> Vec<String> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                let sample: String = node.text.trim().chars().take(28).collect();
-                if let Some(cell) = &node.cell_layout {
-                    format!(
-                        "표 {}행 {}열 · {sample}",
-                        u32::from(cell.row) + 1,
-                        u32::from(cell.column) + 1
-                    )
-                } else {
-                    format!("문단 {} · {sample}", index + 1)
-                }
+        let mut paragraph = 0;
+        self.entries()
+            .into_iter()
+            .map(|entry| {
+                let (place, text) = match entry {
+                    Entry::Node(node) => {
+                        paragraph += 1;
+                        let place = node.place().unwrap_or_else(|| format!("문단 {paragraph}"));
+                        (place, node.spoken())
+                    }
+                    Entry::Region(region) => (region.name().to_owned(), region.text()),
+                };
+                let sample: String = text.chars().take(28).collect();
+                format!("{place} · {sample}")
             })
             .collect()
     }
 
-    pub fn text(&self, index: usize) -> Option<&str> {
-        self.nodes.get(index).map(|n| n.text.as_str())
+    pub fn text(&self, index: usize) -> Option<String> {
+        Some(match self.entries().into_iter().nth(index)? {
+            Entry::Node(node) => node.text.clone(),
+            Entry::Region(region) => region.text(),
+        })
     }
     pub fn focused(&self, selection: &Selection) -> Option<usize> {
-        self.nodes.iter().position(|n| n.contains(&selection.focus))
+        self.entries()
+            .iter()
+            .position(|entry| matches!(entry, Entry::Node(n) if n.contains(&selection.focus)))
     }
     pub fn selection(&self, index: usize, anchor: i32, focus: i32) -> Option<Selection> {
-        let node = self.nodes.get(index)?;
+        let node = self.node(index)?;
         Some(Selection {
             anchor: node.position(anchor)?,
             focus: node.position(focus)?,
         })
     }
     pub fn offsets(&self, index: usize, selection: &Selection) -> Option<(i32, i32)> {
-        let node = self.nodes.get(index)?;
+        let node = self.node(index)?;
         let local = |pos: &Position| {
             if node.same_paragraph(pos) {
                 // A paragraph split between pages has one node per page. Keep
@@ -194,10 +297,16 @@ impl Worker {
         let structural = matches!(self.accessibility, Capabilities::Structural);
         match self.accessibility {
             Capabilities::Unavailable => bail!("이 문서 엔진은 화면 읽기를 지원하지 않습니다."),
-            Capabilities::Page { cell_layout } => {
+            Capabilities::Page {
+                cell_layout,
+                semantics,
+            } => {
                 request["page"] = json!(page.index);
                 if cell_layout {
                     request["includeCellLayout"] = json!(true);
+                }
+                if semantics {
+                    request["includeSemantics"] = json!(true);
                 }
             }
             Capabilities::Structural => {
@@ -222,6 +331,7 @@ impl Worker {
             }
         }
         let mut nodes = Vec::new();
+        let mut regions = Vec::new();
         let mut complete = true;
         for batch in 1.. {
             let mut response = self.current(
@@ -266,6 +376,7 @@ impl Worker {
                         .all(|value| matches!(value.as_str(), "nodeLimit" | "textLimit")));
             complete &= snapshot.nodes.iter().all(|node| node.text_complete);
             nodes.extend(snapshot.nodes);
+            regions.extend(snapshot.regions);
             let Some(next) = next else { break };
             if batch == MAX_BATCHES || next != nodes.len() {
                 complete = false;
@@ -286,7 +397,11 @@ impl Worker {
             // Geometry and structural bounds are a partial page description.
             complete = false;
         }
-        Ok(PageText { nodes, complete })
+        Ok(PageText {
+            nodes,
+            regions,
+            complete,
+        })
     }
 }
 
@@ -306,6 +421,7 @@ mod tests {
         .unwrap();
         let page = PageText {
             nodes: vec![node],
+            regions: vec![],
             complete: true,
         };
         let selection = page.selection(0, 4, 1).unwrap();
@@ -337,6 +453,7 @@ mod tests {
                 )
                 .unwrap(),
             ],
+            regions: vec![],
             complete: true,
         };
         assert_eq!(page.offsets(0, &selection(4, 12)), Some((0, 2)));
@@ -345,5 +462,35 @@ mod tests {
         assert_eq!(page.offsets(0, &selection(4, 4)), None);
         assert_eq!(page.offsets(0, &selection(2, 10)), Some((0, 0)));
         assert_eq!(page.selection(0, 0, 3).unwrap(), selection(10, 13));
+    }
+
+    #[test]
+    fn regions_are_read_between_paragraphs_without_an_editing_position() {
+        let node = |paragraph: u32, text: &str| {
+            let position = |offset: usize| json!({"section":0,"paragraph":paragraph,"scalarOffset":offset,"cellPath":[]});
+            json!({"text":text,"start":position(0),"end":position(text.chars().count()),
+                "headingLevel": (paragraph == 0).then_some(1),"marker": (paragraph == 0).then_some("1.")})
+        };
+        let page = PageText {
+            nodes: serde_json::from_value(json!([node(0, "제목"), node(1, "본문")])).unwrap(),
+            regions: serde_json::from_value(json!([
+                {"kind":"header","nodeIndex":0,"items":[{"text":"머리글"}]},
+                {"kind":"picture","nodeIndex":1,"items":[]},
+                {"kind":"equation","nodeIndex":1,"label":"x over y","items":[]},
+                {"kind":"footer","nodeIndex":2,"items":[{"text":"- 1 -"}]},
+            ]))
+            .unwrap(),
+            complete: true,
+        };
+        assert_eq!(
+            page.description(),
+            "머리말. 머리글\n제목 1수준. 1. 제목\n그림\n수식. x over y\n본문\n꼬리말. - 1 -"
+        );
+        assert_eq!(page.titles()[4], "문단 2 · 본문");
+        assert_eq!(page.text(3).as_deref(), Some("x over y"));
+        assert!(page.selection(3, 0, 0).is_none());
+        let selection = page.selection(4, 0, 2).unwrap();
+        assert_eq!(selection.focus.paragraph, 1);
+        assert_eq!(page.focused(&selection), Some(4));
     }
 }

@@ -129,6 +129,27 @@ final class DocumentViewportTests: XCTestCase {
         XCTAssertNil(range(14, 14))
     }
 
+    func testAccessibilityReadsRegionsBetweenParagraphs() throws {
+        let position = #"{"section":0,"paragraph":0,"scalarOffset":0,"cellPath":[]}"#
+        func node(_ key: String, _ text: String) -> String {
+            #"{"key":"\#(key)","role":"bodyParagraph","text":"\#(text)","start":\#(position),"textComplete":true}"#
+        }
+        let bounds = #"[{"x":1,"y":2,"width":3,"height":4}]"#
+        let json = #"{"revision":1,"fontGeneration":1,"scope":"bodyAndTableCellText","page":0,"complete":true,"#
+            + #""truncated":false,"nodes":[\#(node("a", "앞")),\#(node("b", "뒤"))],"regions":["#
+            + #"{"kind":"header","nodeIndex":0,"items":[{"kind":"paragraph","text":"머리글","pageBounds":\#(bounds)}],"pageBounds":[]},"#
+            + #"{"kind":"picture","nodeIndex":1,"label":"매출","items":[],"pageBounds":\#(bounds)},"#
+            + #"{"kind":"footer","nodeIndex":2,"items":[{"kind":"paragraph","text":"- 1 -","pageBounds":\#(bounds)}],"pageBounds":[]}]}"#
+        let snapshot = try JSONDecoder().decode(PageAccessibilitySnapshot.self, from: Data(json.utf8))
+        let read = snapshot.content.map { content -> String in
+            switch content {
+            case let .paragraph(paragraph): return paragraph.text
+            case let .region(entry): return "\(entry.name)\(entry.isImage ? "*" : ""):\(entry.text ?? "")"
+            }
+        }
+        XCTAssertEqual(read, ["머리말:머리글", "앞", "그림*:매출", "뒤", "꼬리말:- 1 -"])
+    }
+
     func testAccessibilityReadsAParagraphAcrossPagesInSeveralRequests() throws {
         let viewer = NativeViewer()
         defer { try? viewer.shutdown() }
