@@ -25,6 +25,11 @@ function sample() {
     getCursorRect: (_s: number, _p: number, offset: number) =>
       JSON.stringify({ pageIndex: 1, x: 10 * offset }),
     hitTest: () => JSON.stringify({ sectionIndex: 0, paragraphIndex: 3, charOffset: 1 }),
+    getPageTextRanges: (page: number, nodeOffset: number) => JSON.stringify({
+      page, nodes: nodeOffset ? [] : [{ key: 's0:p3', text, textComplete: true }], complete: true,
+      truncated: false, limitations: [], nextNodeOffset: null,
+    }),
+    getCaretParagraphText: () => text,
     getParagraphLength: () => Array.from(text).length,
     logicalToTextOffset: (_s: number, _p: number, offset: number) => offset,
     replaceText(_s: number, _p: number, offset: number, count: number, replacement: string) {
@@ -311,4 +316,15 @@ test('조판은 한 단위씩 진행하고 한 단위가 예산을 넘기면 뒤
   assert.deepEqual(budgets, [1, 1]);
   owner.advanceSlice(19, () => elapsed);
   assert.deepEqual(budgets, [1, 1, 1]);
+});
+
+test('쪽 글과 캐럿 문단은 최신 본문을 전달하고 조판하지 않은 쪽은 읽지 않는다', () => {
+  const { owner } = sample();
+  owner.edit({ kind: 'replace', deleteCount: 0, text: '😀' });
+  owner.step(2);
+  const { cursor } = owner.frame(1, true);
+  assert.equal(cursor?.text, '앞😀뒤');
+  assert.equal(cursor?.position.charOffset, 2);
+  assert.equal(owner.pageText(1).nodes[0].text, '앞😀뒤');
+  assert.throws(() => owner.pageText(3), /해당 쪽/);
 });
