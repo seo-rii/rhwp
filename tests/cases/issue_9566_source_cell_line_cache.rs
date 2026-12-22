@@ -1,4 +1,8 @@
 //! 관계형·고정형: 실제 원본 및 독립 기대값 검증.
+//! 주석 갱신 2026-12-21T21:18:24+09:00. 직전 파일 커밋 2026-12-21T15:08:10+09:00 41144be2d834944a3a36454c9a08139e03ae8b7c.
+//! 위 또는 아래 안 여백만 키운 편집본은 실제 대상 셀의 높이와 다음 표까지의 간격을 비교한다.
+//! 독립 인쇄 결과가 없는 편집본의 절대 위치는 고정하지 않는다.
+//!
 //! 주석 갱신 2026-12-21T14:36:17+09:00. 직전 파일 커밋 2026-12-21T14:36:11+09:00 3b9c80f14f9d55b8131c8fb47707fdba90d3eebd.
 //! 측정일 2026-12-20, 96 DPI Visual Sweep raw 실루엣: 9566, Native 2쪽 최저 99.64%, fresh WASM 2쪽 최저 99.53%.
 //! Native 쪽별 점수: 99.64, 100.00%.
@@ -17,9 +21,17 @@
 //! 셀 속성으로 좁힌 표를 HWP로 다시 연 뒤 원래 너비로 복원한다. 후속 입력, 복원,
 //! 재저장 후 다음 표와의 간격과 마지막 행의 상대 높이를 비교한다.
 //!
+//! 주석 갱신 2026-12-22T12:04:24+09:00. 직전 파일 커밋 2026-12-22T12:03:43+09:00 115d99805717cc15ee51c3f5ed0447b3e5c8c2ae.
+//! 표 높이만 줄인 파생본은 편집 전의 행 위치와 간격을 편집 직후, 새 조판과 두 형식의 재열기에 대조한다.
+//! 파생본의 독립 인쇄 결과가 없어 절대 좌표는 고정하지 않는다.
+//!
+//! 주석 갱신 2026-12-23T01:33:24+09:00. 직전 파일 커밋 2026-12-22T12:05:17+09:00 6e1338ba27784c20a06feb0067bfdb428e7b7dd8.
+//! 칸 여백과 표 기본 여백을 편집한 뒤 다시 짠 칸, 뒤 문단의 위치, 저장한 표 높이를 편집 전 문서와 비교한다.
+//!
 //! #9566: rewriting a Hancom section must not transfer its cell metrics to rhwp.
 use rhwp::{
     diagnostics::render_geom_diff::diff_render_geometry,
+    model::{control::Control, document::Document, table::Table},
     renderer::render_tree::{RenderNode, RenderNodeType},
     DocumentCore,
 };
@@ -186,18 +198,358 @@ fn chart_and_following_table(root: &RenderNode) -> (&RenderNode, &RenderNode) {
     (table_at(19), table_at(20))
 }
 
-fn check_rewrapped_chart(shorter_by: u32) {
-    use rhwp::model::{control::Control, document::Document, table::Table};
-    fn chart_mut(state: &mut Document) -> &mut Table {
-        state.sections[0].paragraphs[19]
-            .controls
-            .iter_mut()
-            .find_map(|c| match c {
-                Control::Table(t) => Some(t.as_mut()),
+/// 안 여백을 바꾸면 칸의 모든 문단을 다시 짠다. 앞 문단의 높이가 달라지면 뒤 문단도 새 줄 끝에
+/// 이어야 하고, 그대로면 떠 있는 개체 등이 벌려 둔 저장 간격을 지켜야 한다.
+#[test]
+fn cell_padding_edits_move_only_the_paragraphs_after_a_resized_one() {
+    use rhwp::model::{paragraph::Paragraph, table::VerticalAlign};
+
+    fn flow_end(paragraph: &Paragraph) -> i32 {
+        let last = paragraph.line_segs.last().unwrap();
+        last.vertical_pos + last.line_height + last.line_spacing
+    }
+    fn paragraphs(doc: &DocumentCore) -> &[Paragraph] {
+        doc.document().sections[0]
+            .paragraphs
+            .iter()
+            .flat_map(|paragraph| &paragraph.controls)
+            .find_map(|control| match control {
+                rhwp::model::control::Control::Table(table) => Some(&table.cells[0].paragraphs[..]),
                 _ => None,
             })
             .unwrap()
     }
+    fn gap(doc: &DocumentCore) -> i32 {
+        let cell = paragraphs(doc);
+        cell[1].line_segs[0].vertical_pos - flow_end(&cell[0])
+    }
+    fn text_lines(node: &RenderNode, lines: &mut Vec<(f64, f64)>) {
+        if matches!(node.node_type, RenderNodeType::TextLine(_)) {
+            lines.push((node.bbox.y, node.bbox.height));
+        }
+        for child in &node.children {
+            text_lines(child, lines);
+        }
+    }
+
+    let first = "가나다라마바사아자차카타파하".repeat(3);
+    let mut doc = DocumentCore::new_empty();
+    doc.create_blank_document_native().unwrap();
+    let created: serde_json::Value =
+        serde_json::from_str(&doc.create_table_native(0, 0, 0, 1, 2).unwrap()).unwrap();
+    let para = created["paraIdx"].as_u64().unwrap() as usize;
+    let control = created["controlIdx"].as_u64().unwrap() as usize;
+    doc.insert_text_in_cell_native(0, para, control, 0, 0, 0, &format!("{first}둘째 문단"))
+        .unwrap();
+    doc.split_paragraph_in_cell_native(0, para, control, 0, 0, first.chars().count(), None)
+        .unwrap();
+    let source = doc.document().clone();
+    // 첫 문단의 저장 줄 수와 두 문단 사이에 더 벌릴 간격만 다른 원본을 연다.
+    let open = |stored_lines: usize, extra_gap: i32| {
+        let mut state = source.clone();
+        state.sections[0].raw_stream = None;
+        let rhwp::model::control::Control::Table(table) =
+            &mut state.sections[0].paragraphs[para].controls[control]
+        else {
+            panic!("표");
+        };
+        let cell = &mut table.cells[0];
+        cell.vertical_align = VerticalAlign::Top;
+        let end = flow_end(&cell.paragraphs[0]);
+        cell.paragraphs[0].line_segs.truncate(stored_lines);
+        let shift = flow_end(&cell.paragraphs[0]) - end + extra_gap;
+        for line in &mut cell.paragraphs[1].line_segs {
+            line.vertical_pos += shift;
+        }
+        for paragraph in &mut cell.paragraphs {
+            paragraph.layout_space_metrics.clear();
+            paragraph.cell_lines_edited = false;
+        }
+        let mut doc = DocumentCore::new_empty();
+        doc.set_document(state);
+        doc
+    };
+
+    // 저장 줄 수가 모자라면 세로 여백만 바꿔도 줄이 늘고, 가로 여백은 칸을 좁혀 줄을 늘린다.
+    for (stored_lines, spec) in [
+        (1, r#"{"applyInnerMargin":true,"paddingTop":2400}"#),
+        (
+            usize::MAX,
+            r#"{"applyInnerMargin":true,"paddingLeft":5000,"paddingRight":5000}"#,
+        ),
+    ] {
+        let mut doc = open(stored_lines, 0);
+        let line_count = paragraphs(&doc)[0].line_segs.len();
+        let expected = gap(&doc);
+        doc.set_cell_properties_native(0, para, control, 0, spec)
+            .unwrap();
+        let reopened = DocumentCore::from_bytes(&doc.export_hwp_native().unwrap()).unwrap();
+        for (step, doc) in [("편집 직후", &doc), ("다시 열기", &reopened)] {
+            assert!(
+                paragraphs(doc)[0].line_segs.len() > line_count,
+                "{step} {spec}: 줄이 늘어나는 대조군"
+            );
+            assert_eq!(gap(doc), expected, "{step} {spec}: 두 문단 사이");
+            let tree = doc.build_page_render_tree(0).unwrap();
+            let mut tables = Vec::new();
+            collect_tables(&tree.root, &mut tables);
+            let cell = tables[0]
+                .children
+                .iter()
+                .find(|node| {
+                    matches!(&node.node_type, RenderNodeType::TableCell(c) if (c.row, c.col) == (0, 0))
+                })
+                .unwrap();
+            let mut lines = Vec::new();
+            text_lines(cell, &mut lines);
+            assert!(lines.len() > line_count);
+            for pair in lines.windows(2) {
+                assert!(
+                    pair[0].0 + pair[0].1 <= pair[1].0 + 0.5,
+                    "{step} {spec}: 글줄이 겹침 {pair:?}"
+                );
+            }
+        }
+    }
+
+    // 줄 수가 그대로인 편집은 저장된 간격을 접지 않는다.
+    let mut doc = open(usize::MAX, 3000);
+    let positions = |doc: &DocumentCore| -> Vec<i32> {
+        paragraphs(doc)
+            .iter()
+            .flat_map(|paragraph| &paragraph.line_segs)
+            .map(|line| line.vertical_pos)
+            .collect()
+    };
+    let before = positions(&doc);
+    doc.set_cell_properties_native(
+        0,
+        para,
+        control,
+        0,
+        r#"{"applyInnerMargin":true,"paddingTop":2400}"#,
+    )
+    .unwrap();
+    assert!(paragraphs(&doc)[0].cell_lines_edited);
+    assert_eq!(positions(&doc), before);
+}
+
+#[test]
+fn vertical_padding_keeps_the_following_table_outside_the_grown_chart() {
+    for (index, row, col) in [(11, 0, 11), (88, 2, 8)] {
+        for spec in [r#"{"paddingTop":2400}"#, r#"{"paddingBottom":2400}"#] {
+            let mut doc =
+                DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp"))
+                    .unwrap();
+            let geometry = |doc: &DocumentCore| {
+                let page = doc.build_page_render_tree(1).unwrap();
+                let (chart, next) = chart_and_following_table(&page.root);
+                let target = chart.children.iter().find(|node| {
+                    matches!(&node.node_type, RenderNodeType::TableCell(c) if c.row == row && c.col == col)
+                }).unwrap();
+                (
+                    target.bbox.height,
+                    next.bbox.y - (chart.bbox.y + chart.bbox.height),
+                )
+            };
+            let (initial, gap) = geometry(&doc);
+            assert!(gap > 0.0);
+            let check = |doc: &DocumentCore, step: &str| {
+                let (height, gap) = geometry(doc);
+                assert!(
+                    height > initial,
+                    "{step} 셀 {index} {spec} 높이 {initial} → {height}"
+                );
+                assert!(gap >= -1e-6, "{step} 셀 {index} {spec} 표 사이 간격 {gap}");
+            };
+
+            doc.set_cell_properties_native(0, 19, 0, index, spec)
+                .unwrap();
+            check(&doc, "편집 직후");
+            let mut fresh = DocumentCore::new_empty();
+            fresh.set_document(doc.document().clone());
+            check(&fresh, "새 조판");
+            for (step, bytes) in [
+                ("HWP", doc.export_hwp_with_adapter_snapshot().unwrap()),
+                ("HWPX", doc.export_hwpx_native().unwrap()),
+            ] {
+                check(&DocumentCore::from_bytes(&bytes).unwrap(), step);
+            }
+        }
+    }
+}
+
+fn chart_mut(state: &mut Document) -> &mut Table {
+    state.sections[0].paragraphs[19]
+        .controls
+        .iter_mut()
+        .find_map(|c| match c {
+            Control::Table(t) => Some(t.as_mut()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn editing_body_preserves_a_fitted_sparse_chart_and_its_following_gap() {
+    check_fitted_chart(|_| {});
+}
+
+/// 저장 글줄과 안 여백의 합이 선언보다 큰 칸은 여백을 편집하지 않은 원본에도 있다.
+/// 그 칸 하나 때문에 본문 편집 뒤 표의 높이 맞춤을 멈추면 안 된다.
+#[test]
+fn a_saved_cell_filled_by_its_padding_keeps_the_chart_fitted_after_a_body_edit() {
+    check_fitted_chart(|chart| {
+        let row_height = |chart: &Table| {
+            chart
+                .cells
+                .iter()
+                .filter(|cell| (cell.row, cell.row_span) == (0, 1))
+                .map(|cell| cell.height)
+                .max()
+        };
+        let before = row_height(chart);
+        let cell = &mut chart.cells[0];
+        let line = &cell.paragraphs[0].line_segs[0];
+        let ink = u32::try_from(line.vertical_pos + line.line_height).unwrap();
+        cell.padding.top = 141;
+        cell.padding.bottom = 141;
+        cell.set_apply_inner_margin(true);
+        cell.height = ink + 141;
+        // 같은 행의 다른 칸이 행 높이를 정하므로 원래 저장 행은 달라지지 않는다.
+        assert_eq!(row_height(chart), before);
+    });
+}
+
+fn check_fitted_chart(adjust: fn(&mut Table)) {
+    fn spacing(doc: &DocumentCore) -> f64 {
+        let page = doc.build_page_render_tree(1).unwrap();
+        let (chart, next) = chart_and_following_table(&page.root);
+        next.bbox.y - (chart.bbox.y + chart.bbox.height)
+    }
+
+    // 너비와 셀의 저장 줄은 그대로 두고 표의 바깥 높이만 1px 줄인 HWP를 연다.
+    let mut source =
+        DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
+    let mut state = source.document().clone();
+    state.sections[0].raw_stream = None;
+    let chart = chart_mut(&mut state);
+    chart.common.height -= 75;
+    adjust(chart);
+    source.set_document(state);
+    let mut doc = DocumentCore::from_bytes(&source.export_hwp_native().unwrap()).unwrap();
+    let (height, last_row) = chart_frame(&doc);
+    let gap = spacing(&doc);
+    assert!(gap > 0.0);
+    let check = |doc: &DocumentCore| {
+        let (h, last) = chart_frame(doc);
+        let after = spacing(doc);
+        assert!((after - gap).abs() < 1e-6, "표 사이 간격 {gap} → {after}");
+        assert!((height - h).abs() < 1e-6);
+        assert!((last_row - last).abs() < 1e-6);
+    };
+
+    doc.insert_text_native(0, 15, 0, "가").unwrap();
+    check(&doc);
+    let mut fresh = DocumentCore::new_empty();
+    fresh.set_document(doc.document().clone());
+    check(&fresh);
+    for bytes in [
+        doc.export_hwp_with_adapter_snapshot().unwrap(),
+        doc.export_hwpx_native().unwrap(),
+    ] {
+        check(&DocumentCore::from_bytes(&bytes).unwrap());
+    }
+}
+
+/// 표 기본 안 여백을 바꾸면 그 값을 쓰는 칸만 다시 짠다. 다시 짠 기록이 없으면 자란 행이
+/// 저장되지 않아, 다시 열 때 표가 예전 높이로 줄고 다음 표가 겹친다.
+#[test]
+fn table_padding_rewraps_only_the_cells_that_inherit_it() {
+    fn chart(doc: &DocumentCore) -> &Table {
+        match &doc.document().sections[0].paragraphs[19].controls[0] {
+            Control::Table(table) => table,
+            other => panic!("조직도가 아님: {other:?}"),
+        }
+    }
+    fn rewrapped(doc: &DocumentCore) -> Vec<usize> {
+        let cells = chart(doc).cells.iter().enumerate();
+        cells
+            .filter(|(_, cell)| cell.paragraphs.iter().any(|p| p.cell_lines_edited))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    // 원본의 칸은 모두 자기 안 여백을 쓴다. 한 칸만 표 기본 여백을 따르게 저장한다.
+    for index in [11, 88] {
+        let mut source =
+            DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();
+        let mut state = source.document().clone();
+        state.sections[0].raw_stream = None;
+        let table = chart_mut(&mut state);
+        assert!(table.cells.iter().all(|cell| cell.apply_inner_margin));
+        table.cells[index].set_apply_inner_margin(false);
+        let address = (table.cells[index].row, table.cells[index].col);
+        source.set_document(state);
+        let source = source.export_hwp_native().unwrap();
+
+        for side in ["paddingTop", "paddingBottom"] {
+            let mut doc = DocumentCore::from_bytes(&source).unwrap();
+            let geometry = |doc: &DocumentCore| {
+                let page = doc.build_page_render_tree(1).unwrap();
+                let (chart, next) = chart_and_following_table(&page.root);
+                let target = chart.children.iter().find(|node| {
+                    matches!(&node.node_type, RenderNodeType::TableCell(c) if (c.row, c.col) == address)
+                }).unwrap();
+                (
+                    target.bbox.height,
+                    next.bbox.y - (chart.bbox.y + chart.bbox.height),
+                )
+            };
+            let (initial, _) = geometry(&doc);
+            let declared = chart(&doc).common.height;
+
+            // 대화상자는 고치지 않은 여백도 함께 보낸다. 같은 값이면 어느 칸도 다시 짜지 않는다.
+            let padding = chart(&doc).padding;
+            let same = serde_json::json!({
+                "paddingLeft": padding.left, "paddingRight": padding.right,
+                "paddingTop": padding.top, "paddingBottom": padding.bottom,
+            });
+            doc.set_table_properties_native(0, 19, 0, &same.to_string())
+                .unwrap();
+            assert_eq!(rewrapped(&doc), Vec::<usize>::new());
+
+            let grown = serde_json::json!({ side: 2400 });
+            doc.set_table_properties_native(0, 19, 0, &grown.to_string())
+                .unwrap();
+            assert_eq!(rewrapped(&doc), [index], "{side}");
+
+            let mut fresh = DocumentCore::new_empty();
+            fresh.set_document(doc.document().clone());
+            let hwp = DocumentCore::from_bytes(&doc.export_hwp_native().unwrap()).unwrap();
+            let hwpx = DocumentCore::from_bytes(&doc.export_hwpx_native().unwrap()).unwrap();
+            assert!(
+                chart(&hwp).common.height > declared,
+                "칸 {index} {side}: 자란 표 높이를 저장한다"
+            );
+            for (step, doc) in [
+                ("편집 직후", &doc),
+                ("새 조판", &fresh),
+                ("HWP", &hwp),
+                ("HWPX", &hwpx),
+            ] {
+                let (height, gap) = geometry(doc);
+                assert!(
+                    height > initial,
+                    "{step} 칸 {index} {side} 높이 {initial} → {height}"
+                );
+                assert!(gap >= -1e-6, "{step} 칸 {index} {side} 표 사이 간격 {gap}");
+            }
+        }
+    }
+}
+
+fn check_rewrapped_chart(shorter_by: u32) {
     fn collect_runs<'a>(node: &'a RenderNode, out: &mut Vec<&'a RenderNode>) {
         if matches!(&node.node_type, RenderNodeType::TextRun(run) if !run.text.is_empty()) {
             out.push(node);
@@ -302,8 +654,6 @@ fn check_rewrapped_chart(shorter_by: u32) {
 
 #[test]
 fn widening_a_reopened_merged_cell_releases_the_old_line_heights() {
-    use rhwp::model::control::Control;
-
     for inner in [2000, 1100] {
         let mut doc =
             DocumentCore::from_bytes(include_bytes!("../../samples/multi-table-001.hwp")).unwrap();

@@ -6524,6 +6524,7 @@ let body_height=match nested_body_heights
 
         // Measurement and paint consume the same independently closed saved
         // row boxes, before any declared-height fitting can redistribute them.
+        let mut retain_stored_fitting = false;
         let stored_rows =
             if self.is_hwp3_variant || self.render_normalization.table_text_reflowed(table) {
                 None
@@ -6531,7 +6532,17 @@ let body_height=match nested_body_heights
                 // 원본 격자의 합을 검증한 뒤에만, 글줄이 늘어난 칸이 덮지 않는
                 // 행의 높이를 보존한다. 높이 0인 행도 격자에 포함한다 (#9566).
                 if self.is_native_hwp5 && (recomposed_rows.is_empty() || merged_text_rewrapped) {
-                    super::float_placement::closed_sparse_text_rows(table)
+                    use super::float_placement::{sparse_text_rows, SparseTextRows};
+                    match sparse_text_rows(table) {
+                        Some(SparseTextRows::Closed(rows)) => Some(rows),
+                        Some(SparseTextRows::Overfull) => {
+                            // 다른 문단의 편집으로 다시 측정해도 이 표의 저장 줄은
+                            // 그대로다. 행 경계를 덮어쓰지 않고 기존 축소 판정에 맡긴다.
+                            retain_stored_fitting = merged_text && recomposed_rows.is_empty();
+                            None
+                        }
+                        None => None,
+                    }
                 } else {
                     None
                 }
@@ -6632,7 +6643,7 @@ let body_height=match nested_body_heights
             // Do not compress that line or take its space from another row.
             raw_table_height
         } else if table.common.treat_as_char
-            && !self.session_edited
+            && (!self.session_edited || retain_stored_fitting)
             && !reflowed_cell_rows
             && common_h > 0.0
             && raw_table_height > common_h + shrink_threshold
