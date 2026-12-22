@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -9,7 +10,7 @@ namespace Rhwp.WinUI;
 
 public sealed partial class DocumentEditor
 {
-    private static readonly TimeSpan FormattingReadDelay = TimeSpan.FromMilliseconds(120);
+    private readonly SelectionFormattingSchedule formattingSchedule = new();
     private bool formattingInspectionAvailable;
     private NativeSelectionFormatting? displayedFormatting;
     private FormattingContext? lastFormattingContext;
@@ -40,30 +41,38 @@ public sealed partial class DocumentEditor
             return;
 
         formattingRead?.Cancel();
-        var context = new FormattingContext(current.Target, current.FontGeneration, selection, selectedTableCells);
-        lastFormattingContext = context;
-        _ = ReadSelectionFormattingAsync(context);
+        lastFormattingContext = new FormattingContext(current.Target, current.FontGeneration, selection, selectedTableCells);
+        if (!formattingSchedule.TryQueue(Environment.TickCount64, PostFormattingRead))
+            lastFormattingContext = null;
     }
 
-    private async Task ReadSelectionFormattingAsync(FormattingContext context)
+    private bool PostFormattingRead() => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+    {
+        var delay = formattingSchedule.TakeDelay(Environment.TickCount64);
+        if (lastFormattingContext is { } context)
+            _ = ReadSelectionFormattingAsync(context, delay);
+    });
+
+    private async Task ReadSelectionFormattingAsync(FormattingContext context, TimeSpan delay)
     {
         using var request = new CancellationTokenSource();
         formattingRead = request;
+        bool StillCurrent() => !request.IsCancellationRequested && DocumentActionsAvailable && dragPointer is null &&
+            ReferenceEquals(lastFormattingContext, context) &&
+            TryGetFormattingSelection(false, out var current, out var selection, allowCharacterRange: true) &&
+            context.Matches(current, selection, selectedTableCells);
+
         bool displayed = false;
         try
         {
-            // Let sustained typing and key repeats use the document worker first.
-            await Task.Delay(FormattingReadDelay, request.Token);
-            if (directQueueRunning || dragPointer is not null ||
-                !TryGetFormattingSelection(false, out PageInfo? current, out TextSelection? selection, allowCharacterRange: true) ||
-                !context.Matches(current, selection, selectedTableCells))
-                return;
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, request.Token);
+            if (!StillCurrent()) return;
 
+            formattingSchedule.Submitted(Environment.TickCount64);
             NativeSelectionFormatting? value = await worker.GetSelectionFormattingAsync(context.Target,
                 context.FontGeneration, context.Selection, request.Token, CurrentCellFormatTarget);
-            if (!request.IsCancellationRequested && !directQueueRunning && dragPointer is null &&
-                ReferenceEquals(lastFormattingContext, context) &&
-                TryGetFormattingSelection(false, out current, out selection, allowCharacterRange: true) && context.Matches(current, selection, selectedTableCells))
+            if (StillCurrent())
             {
                 DisplaySelectionFormatting(value);
                 displayed = true;

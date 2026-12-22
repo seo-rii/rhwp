@@ -53,6 +53,9 @@ public sealed partial class DocumentEditor
             ResetPresentationMetrics();
             viewportPixelScratch = null;
             worker.SetViewportCacheExpanded(false);
+#if RHWP_D3D_TILES
+            StopTileProducer(repaint: true);
+#endif
         }
         CancelKeyboardNavigation();
         if (!active)
