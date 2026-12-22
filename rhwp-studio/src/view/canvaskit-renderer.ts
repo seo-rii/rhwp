@@ -2388,6 +2388,30 @@ export class CanvasKitLayerRenderer {
     path.delete?.();
   }
 
+  // implicit_symbol.rs의 Wingdings circleright와 같은 투명 화살표 윤곽.
+  private createCircledRightArrow(x: number, y: number, sx: number, sy: number): Path {
+    const cx = x + 913 * sx;
+    const cy = y - 740 * sy;
+    const rx = 740 * sx;
+    const ry = 740 * sy;
+    const left = cx - Math.sqrt(8) * rx / 3;
+    const neck = cx + 4 * rx / 15;
+    const half = ry / 3;
+    const builder = new this.canvasKit.PathBuilder();
+    try {
+      builder.moveTo(left, cy - half);
+      // CanvasKit의 두 플래그는 useSmallArc와 isCCW다.
+      builder.arcToRotated(rx, ry, 0, false, false, left, cy + half);
+      builder.lineTo(neck, cy + half);
+      builder.lineTo(neck, cy + 2 * half);
+      builder.lineTo(cx + 14 * rx / 15, cy);
+      builder.lineTo(neck, cy - 2 * half);
+      builder.lineTo(neck, cy - half);
+      builder.close();
+      return builder.detach();
+    } finally { builder.delete(); }
+  }
+
   private createCommandPath(commands: readonly LayerPathCommand[], x = 0, y = 0): Path {
     const builder = new this.canvasKit.PathBuilder();
     try {
@@ -3472,6 +3496,7 @@ export class CanvasKitLayerRenderer {
         const fallbackSpans: Array<{ start: number; end: number; fontIndex: number }> = [];
         const measuredSupplierIndices = new Map<number, number>();
         const wingdingsDiamond = -4;
+        const wingdingsCircleRight = -5;
         let oldHangulTypeface: CanvasKitLocalTypeface | null = null;
         if (hasLayoutPositions) {
           const primaryGlyphIds = font.getGlyphIDs(glyphReplayText, codePoints.length);
@@ -3580,12 +3605,14 @@ export class CanvasKitLayerRenderer {
             candidateGlyphIds.push(signFont.getGlyphIDs(glyphReplayText, codePoints.length)
               .map((id, i) => isPrintableSign(codePoints[i]) ? id : 0));
           }
-          const sourcePoints = op.text.includes('\uf077') ? Array.from(op.text) : null;
+          const sourcePoints = /[\uf077\uf0dc]/u.test(op.text) ? Array.from(op.text) : null;
           const selectedFontIndices = codePoints.map((codePoint, index) => {
             // 위치/전진은 공통 positions가 소유한다. TAB·공백은 font가 visible gid를 갖고 있어도 글리프 잉크가 아니다.
             if (/^\s$/u.test(codePoint)) return -3;
             if (sourcePoints?.length === codePoints.length && sourcePoints[index] === '\uf077'
               && (codePoint === '⬥' || codePoint === '\uf077')) return wingdingsDiamond;
+            if (sourcePoints?.length === codePoints.length && sourcePoints[index] === '\uf0dc'
+              && (codePoint === '⮊' || codePoint === '\uf0dc')) return wingdingsCircleRight;
             const code = codePoint.codePointAt(0) ?? 0;
             if (!sourceGlyphIndices.has(index) && ((code >= 0x1100 && code <= 0x11ff)
               || (code >= 0xa960 && code <= 0xa97f)
@@ -3631,7 +3658,7 @@ export class CanvasKitLayerRenderer {
           while (spanStart < codePoints.length) {
             const fontIndex = selectedFontIndices[spanStart];
             let spanEnd = spanStart + 1;
-            if (fontIndex !== -1 && fontIndex !== wingdingsDiamond) {
+            if (fontIndex !== -1 && fontIndex !== wingdingsDiamond && fontIndex !== wingdingsCircleRight) {
               while (spanEnd < codePoints.length && selectedFontIndices[spanEnd] === fontIndex) {
                 spanEnd += 1;
               }
@@ -3778,19 +3805,21 @@ export class CanvasKitLayerRenderer {
           let hasMissingGlyph = false;
           for (const { start: runStart, end: runEnd, fontIndex } of fallbackSpans) {
             if (fontIndex === -3) continue;
-            if (fontIndex === wingdingsDiamond) {
+            if (fontIndex === wingdingsDiamond || fontIndex === wingdingsCircleRight) {
               // implicit_symbol.rs의 원 글꼴 좌표. 가로 장평과 paint pass의 이동만 적용한다.
               const x = originX + replayPositions![runStart] + offsetX;
               const y = originY + baselineShift + offsetY;
               const sy = fontSize / 2048;
               const sx = sy * ratio;
-              const path = this.createCommandPath([
-                { type: 'moveTo', x: x + 173 * sx, y: y - 740 * sy },
-                { type: 'lineTo', x: x + 592 * sx, y: y - 1159 * sy },
-                { type: 'lineTo', x: x + 1010 * sx, y: y - 740 * sy },
-                { type: 'lineTo', x: x + 592 * sx, y: y - 321 * sy },
-                { type: 'closePath' },
-              ]);
+              const path = fontIndex === wingdingsCircleRight
+                ? this.createCircledRightArrow(x, y, sx, sy)
+                : this.createCommandPath([
+                  { type: 'moveTo', x: x + 173 * sx, y: y - 740 * sy },
+                  { type: 'lineTo', x: x + 592 * sx, y: y - 1159 * sy },
+                  { type: 'lineTo', x: x + 1010 * sx, y: y - 740 * sy },
+                  { type: 'lineTo', x: x + 592 * sx, y: y - 321 * sy },
+                  { type: 'closePath' },
+                ]);
               try {
                 canvas.drawPath(path, fillPaint);
                 if (strokePaint) canvas.drawPath(path, strokePaint);

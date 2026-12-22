@@ -220,6 +220,11 @@
       "path": "mydocs/report/assets/issue10605/hwp-print.json",
       "sha256": "c9f4842f130cabe416d054439cc1b1164c1c1fee6e26b0f995d6ad1e2e82f4ff",
       "format": "mcp-print-terminal-pairs-v1"
+    },
+    {
+      "path": "mydocs/pr/assets/institution-087/print-receipts.json",
+      "sha256": "8e090609e1509a1133d10de4a69217b7faf818053adb5c0d76b63fdc195f89a4",
+      "format": "cases-v1"
     }
   ]
 }
