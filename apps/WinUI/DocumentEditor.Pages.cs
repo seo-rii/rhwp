@@ -37,6 +37,7 @@ public sealed partial class DocumentEditor
 
     private void ResetContinuousPages()
     {
+        ResetPresentationMetrics();
         ClearPageHover();
         ClearChatPreview();
         continuousPages = null;
@@ -210,8 +211,12 @@ public sealed partial class DocumentEditor
     {
         pendingPageHover = null;
         if (suspendedView is not null || HandleGestureZoom(args.IsIntermediate))
+        {
+            TrackScrollFrames(false);
             return;
+        }
         viewportMoving = args.IsIntermediate;
+        TrackScrollFrames(viewportMoving);
         if (!args.IsIntermediate && pendingKeyboardOffset is { } pending && CurrentViewportOffset.IsNear(pending))
             pendingKeyboardOffset = null;
         double top = PageScroll.VerticalOffset;
@@ -380,6 +385,7 @@ public sealed partial class DocumentEditor
 
             more = true;
             urgent = visible;
+            long inputToken = presentationMetrics?.BoundToken ?? 0;
             paintingTile = missing;
             // A viewport with several tiles needs room for neighboring views as well.
             // Keep the larger budget until this tab loses activation, as resizing
@@ -420,6 +426,8 @@ public sealed partial class DocumentEditor
             PageSurface painted = GetPageSurface(placement);
             painted.Arrange(placement, zoom);
             painted.Commit(measured, tile, viewport, renderZoom, frame);
+            if (inputToken != 0)
+                ObserveTile(inputToken, measured, missing);
             if (version == viewVersion)
                 ReleaseCoveredFallback(painted, plan.ByPage[placement.Index], current, scale);
             if (pendingEditPaint is { } paintedEdit && paintedEdit.Target == measured.Target && missing.ContainsCaret(paintedEdit.Caret))

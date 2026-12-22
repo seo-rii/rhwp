@@ -230,6 +230,65 @@ Native 또는 Windows 렌더러가 이미 실행 중이라면 작업이 끝난 �
 
 ## 검증
 
+### 입력과 스크롤 시간 기록
+
+성능 비교 전에는 문서, 앱 버전, 화면 재생률, 배율과 입력기를 기록한다. 같은
+설정으로 두 빌드를 번갈아 실행한다. 스크롤은 같은 구간을 같은 방향과 속도로
+반복한다. 첫 실행과 이미 타일이 있는 상태는 따로 집계한다.
+
+Windows에서 앱을 모두 닫고 아래처럼 계측을 켠 새 프로세스를 시작한다.
+`dotnet-trace`로 연결한 뒤 입력을 시작하고 측정이 끝나면 수집을 종료한다.
+
+```powershell
+$env:RHWP_WINUI_PRESENTATION_METRICS = '1'
+try {
+    $editor = Start-Process -FilePath .\Rhwp.WinUI.exe -PassThru
+} finally {
+    Remove-Item Env:\RHWP_WINUI_PRESENTATION_METRICS
+}
+dotnet-trace collect --process-id $editor.Id --providers 'Rhwp-WinUI-Presentation:0xFFFFFFFF:4' --output .\presentation.nettrace
+```
+
+수집한 이벤트에서 한 종류씩 `microseconds`를 정렬한다. 표본 수와 함께
+50%, 95% 지점의 순위를 올림해 기록한다. 밀리초로 표시할 때는 1,000으로 나눈다.
+
+| 이벤트 | 측정 구간 |
+| --- | --- |
+| `PreeditTile` | 조합 변경을 편집 대기열에 넣은 시점부터 해당 캐럿 타일을 게시할 때까지 |
+| `CommitTile` | 조합 종료를 편집 대기열에 넣은 시점부터 확정 내용이 있는 캐럿 타일을 게시할 때까지 |
+| `ScrollFrame` | 스크롤 중 연속된 `CompositionTarget.Rendering` 콜백 사이 |
+
+새 입력으로 대체된 요청, 문서 교체, 이미 화면에 게시된 조합을 바꾸지 않는 확정, 일반 `TextChanging`
+입력은 지연 표본에 들어가지 않는다. 조합 타일이 아직 대기 중이면 같은 revision으로
+확정할 때도 게시 시각을 기록한다. 스크롤은 `IsIntermediate` 구간에만 기록하고
+마지막 이동에서 250ms가 지나면 중단한다. 스크롤 중에는
+모니터의 실제 한 프레임 시간과 긴 간격의 빈도를 함께 비교한다. 이 이벤트만으로
+모니터에 픽셀이 나타난 시점이나 GPU 시간을 알 수 없다.
+
+내부 계측의 순서와 이벤트 필드는 .NET 10에서 다음 명령으로 확인한다.
+
+```sh
+dotnet run --project apps/WinUI.Smoke -c Release -- --presentation-metrics-contract-only
+```
+
+실제 픽셀 지연은 별도 실행에서 기존 화면 검사로 비교한다. 60Hz 대화형 Windows
+세션에서 한국어 두벌식 한글 모드를 켜고, 입력 프로필은 하나만 사용한다.
+`windows-probes`에는 배포판과 같은 버전의 측정 도구를 준비한다.
+
+```powershell
+foreach ($context in 'Body', 'NestedCell') {
+    .\apps\WinUI.Smoke\Measure-KoreanImePaint.ps1 -AppPath .\Rhwp.WinUI.exe -ProbeTools .\windows-probes -Fixture .\samples\issue5599_oracle\3191107_leave_request_form.hwpx -Context $context -Trials 20 -Evidence ".\paint-$context.json"
+}
+```
+
+100%와 150% 배율 각각에서 Microsoft 한국어 IME와 한컴 입력기를 나누어 기록한다.
+내레이터의 선택·셀 이동 안내, WebView2가 없는 PC에서 편집과 저장·다시 열기,
+실제 프린터에서 혼합 쪽 크기·그림·글꼴 출력도 별도로 확인한다. GPUView의
+프레임 간격과 전용 GPU 메모리 최고값에 디스플레이·드라이버 정보를 붙인다.
+앱에 사용한 EXE 크기와 압축 패키지 크기는 바이트 단위로 따로 기록한다.
+
+### 디스패처와 기능 확인
+
 기존 Skia 공유 라이브러리 경로를 지정해 관리 디스패처를 검사할 수 있습니다. 예시는 Linux입니다.
 
 ```sh
