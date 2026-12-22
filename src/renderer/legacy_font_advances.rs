@@ -33,6 +33,11 @@ pub(crate) fn select_native_programs(document: &Document, styles: &mut ResolvedS
     ) {
         return;
     }
+    let modern_hwpx = document.layout_profile().hwpx_stored_layout()
+        && document
+            .provenance
+            .hancom_save_major
+            .is_some_and(|major| major >= 11);
     for (shape, style) in document
         .doc_info
         .char_shapes
