@@ -2880,12 +2880,9 @@ fn measure_scalar_advance<'a>(
             && !style.italic
             && !style.natural_program_metrics
             && !style.glyph_fallback_advance_explicit
-            && measured_family
-                .split_once(',')
-                .is_some_and(|(first, rest)| {
-                    css_primary_face(first) == "-윤명조320"
-                        && matches!(css_primary_face(rest), "한컴바탕" | "Haansoft Batang")
-                });
+            // 대체 글꼴은 원본 선언에서 확인했다. 표시용 치환은 측정 이름에
+            // 첫 글꼴만 남기므로 뒤 목록을 다시 요구하지 않는다.
+            && css_primary_face(measured_family) == "-윤명조320";
         // 표시용 family로 내려가기 전에 원본 결측 기호의 검증된 공급 계약을
         // 해소한다. 표시 치환이 원본의 독립 Print 전진을 전각 추정으로 바꾸지 않는다.
         // HFT 원본은 대체 메트릭이 가리키는 TTF 프로그램을 쓰지 않으므로 그 cmap 결측이

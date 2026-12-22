@@ -1,3 +1,5 @@
+//! 관계형. 갱신 2026-12-23T01:28:00+09:00. 직전 변경 21fbc6b2c30d3a1ad0f0fbc782ea2ed2650f2f06 (2026-12-23T00:36:40+09:00).
+//! 윤명조320을 표시용으로만 치환한 합성 문서에서도 선언한 한컴바탕의 기호 전진이 유지되는지 대조한다.
 //! 관계형. 갱신 2026-12-20T13:42:31+09:00. 직전 변경 00625741c377ab5e4868f952576c269fa3e41ff9 (2026-12-20T10:32:28+09:00).
 //! 합성한 문서 슬롯에서 조회 이름 유무에 따라 선택한 프로그램의 폭이 달라지지 않는지 확인한다.
 //! 관계형. 갱신 2026-12-20T10:25:01+09:00. 직전 변경 ee8131da9e183e8c9141e301f54f5ae50f5d3bdd (2026-12-20T09:59:09+09:00).
@@ -108,18 +110,28 @@ fn declared_hancom_batang_owns_verified_regular_symbols() {
             assert_ne!(other["widthSource"], "metricGlyphFallback", "{ch}: {other}");
         }
     }
-    for ch in symbols {
-        let actual = glyph(&trace, ch);
-        assert_eq!(
-            actual["widthSource"], "metricGlyphFallback",
-            "{ch}: {actual}"
-        );
-        assert_eq!(actual["aliasResolvedFace"], "Haansoft Batang", "{ch}");
-        assert_eq!(
-            actual["baseAdvanceHwpunit"],
-            glyph(&reference, ch)["baseAdvanceHwpunit"],
-            "{ch}"
-        );
+    // 원본 폭을 보존하는 표시용 치환은 선언한 대체 프로그램의 전진을 바꾸지 않는다.
+    let displayed = {
+        let mut core = styled_document(original, verified, false, false, 1, 1);
+        core.set_font_environment(Some(FontEnvironment::from_json(
+            r#"{"id":"display","preserveSourceMetrics":true,"substitutions":{"-윤명조320":"NotoSerifKR-Regular"}}"#,
+        ).unwrap())).unwrap();
+        self::trace(&mut core, "․※∼‧ 1종")
+    };
+    for trace in [&trace, &displayed] {
+        for ch in symbols {
+            let actual = glyph(trace, ch);
+            assert_eq!(
+                actual["widthSource"], "metricGlyphFallback",
+                "{ch}: {actual}"
+            );
+            assert_eq!(actual["aliasResolvedFace"], "Haansoft Batang", "{ch}");
+            assert_eq!(
+                actual["baseAdvanceHwpunit"],
+                glyph(&reference, ch)["baseAdvanceHwpunit"],
+                "{ch}"
+            );
+        }
     }
 }
 
