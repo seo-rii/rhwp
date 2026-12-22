@@ -2224,7 +2224,7 @@ impl DocumentCore {
             .map(|_| self.measured_top_level_row_heights(section_idx, parent_para_idx, control_idx))
             .unwrap_or_default();
 
-        let (needs_reflow, wrap_changed, reflow_para_count, inline_height_changed) = {
+        let (needs_reflow, wrap_changed, stored_flow, inline_height_changed) = {
             let mut needs_reflow = false;
             let mut width_changed = false;
             let table = self.resolve_table_mut_by_cell_path(section_idx, parent_para_idx, path)?;
@@ -2335,7 +2335,7 @@ impl DocumentCore {
             (
                 needs_reflow || wrap_changed,
                 wrap_changed,
-                table.cells[cell_idx].paragraphs.len(),
+                super::text_editing::stored_cell_flow(&table.cells[cell_idx].paragraphs),
                 height_changed
                     && table.common.treat_as_char
                     && table.common.height != original_height,
@@ -2348,7 +2348,7 @@ impl DocumentCore {
         if needs_reflow || wrap_changed {
             let mut cell_path = path.to_vec();
             let depth = cell_path.len() - 1;
-            for cell_para_idx in 0..reflow_para_count {
+            for cell_para_idx in 0..stored_flow.len() {
                 cell_path[depth] = (control_idx, cell_idx, cell_para_idx);
                 self.reflow_cell_paragraph_by_path(
                     section_idx,
@@ -2357,8 +2357,8 @@ impl DocumentCore {
                     cell_para_idx,
                 );
             }
+            cell_path[depth] = (control_idx, cell_idx, 0);
             if wrap_changed {
-                cell_path[depth] = (control_idx, cell_idx, 0);
                 self.recalculate_cell_paragraph_vpos_by_path(
                     section_idx,
                     parent_para_idx,
@@ -2366,6 +2366,21 @@ impl DocumentCore {
                     0,
                     None,
                 );
+            } else {
+                let styles = self.resolve_render_styles();
+                let dpi = self.dpi;
+                let is_hwp3_variant = self.document.layout_profile().hwp3_layout();
+                if let Ok(paragraphs) =
+                    self.get_cell_paragraphs_mut_by_path(section_idx, parent_para_idx, &cell_path)
+                {
+                    super::text_editing::relink_reflowed_cell(
+                        paragraphs,
+                        &stored_flow,
+                        &styles,
+                        dpi,
+                        is_hwp3_variant,
+                    );
+                }
             }
         }
 
@@ -4406,6 +4421,19 @@ impl DocumentCore {
         if let Some(v) = json_i16(json, "cellSpacing") {
             table.cell_spacing = v;
         }
+        // 자기 안 여백을 쓰는 칸은 표 기본 여백이 바뀌어도 글 상자가 그대로다.
+        let text_insets = |table: &crate::model::table::Table| -> Vec<(i16, i16, i32)> {
+            table
+                .cells
+                .iter()
+                .map(|cell| {
+                    let padding = cell.effective_padding(&table.padding);
+                    let vertical = cell.effective_vertical_padding_hu(&table.padding);
+                    (padding.left, padding.right, vertical)
+                })
+                .collect()
+        };
+        let insets_before = text_insets(table);
         if let Some(v) = json_i16(json, "paddingLeft") {
             table.padding.left = v;
         }
@@ -4418,6 +4446,16 @@ impl DocumentCore {
         if let Some(v) = json_i16(json, "paddingBottom") {
             table.padding.bottom = v;
         }
+        let repadded_cells: Vec<_> = text_insets(table)
+            .into_iter()
+            .zip(insets_before)
+            .enumerate()
+            .filter(|(_, (after, before))| after != before)
+            .map(|(cell_idx, _)| {
+                let paragraphs = &table.cells[cell_idx].paragraphs;
+                (cell_idx, super::text_editing::stored_cell_flow(paragraphs))
+            })
+            .collect();
         if let Some(v) = json_u8(json, "pageBreak") {
             table.page_break = match v {
                 1 => crate::model::table::TablePageBreak::CellBreak,
@@ -4727,6 +4765,28 @@ impl DocumentCore {
                     _ => crate::model::shape::CaptionVertAlign::Top,
                 };
                 caption_changed = true;
+            }
+        }
+        // 칸 여백을 직접 바꿀 때처럼 글 상자가 달라진 칸만 다시 짠다. 저장 줄을 그대로 두면
+        // 늘어난 행이 이 편집의 결과로 기록되지 않아 표 높이가 옛값으로 저장된다.
+        if !repadded_cells.is_empty() {
+            let cells: Vec<_> = repadded_cells
+                .iter()
+                .map(|(cell_idx, flow)| (*cell_idx, flow.len()))
+                .collect();
+            self.reflow_table_cell_paragraphs(section_idx, parent_para_idx, control_idx, &cells);
+            let styles = self.resolve_render_styles();
+            let dpi = self.dpi;
+            let is_hwp3_variant = self.document.layout_profile().hwp3_layout();
+            let table = self.get_table_mut(section_idx, parent_para_idx, control_idx)?;
+            for (cell_idx, flow) in &repadded_cells {
+                super::text_editing::relink_reflowed_cell(
+                    &mut table.cells[*cell_idx].paragraphs,
+                    flow,
+                    &styles,
+                    dpi,
+                    is_hwp3_variant,
+                );
             }
         }
         // BorderFill 변경 — 표 테두리/배경/대각선 변경 시 모든 셀에도 동일 적용
