@@ -8,6 +8,7 @@
 //! 당시 근거 `bef3a435d52:mydocs/pr/assets/institution-087/metrics.json` 및 같은 폴더의 `native.tsv`, `wasm.tsv`, `images/nas-apiary-recovery-2025/`.
 //! 시각 수치는 원본의 결과다. 장평별 윤곽과 검색 문자는 별도 합성 문자열로도 검사한다.
 //! 관계형 검사. 원문 기호의 개수와 검색용 문자, 별도 기호 프로그램의 전진폭을 대조한다.
+//! 같은 원문 기호의 검색 문자가 Direct PDF에도 한 번씩 남는지 추출해 대조한다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::{
@@ -65,5 +66,112 @@ fn wingdings_advance_scales_with_width_without_claiming_literal_unicode() {
             svg.output().matches("fill-opacity=\"0\">⮊</text>").count(),
             2
         );
+    }
+}
+
+/// Direct PDF의 첫 쪽에서 추출한 문자열. 공백은 추출기가 정한 줄·낱말 구분이라 제외한다.
+#[cfg(all(feature = "native-skia", feature = "pdf-import"))]
+fn searchable_text(pdf: Vec<u8>) -> String {
+    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(pdf, Default::default()).unwrap();
+    pdf.extract_text(0).unwrap().split_whitespace().collect()
+}
+
+#[cfg(all(feature = "native-skia", feature = "pdf-import"))]
+#[test]
+fn direct_pdf_table_keeps_one_searchable_arrow_per_source_marker() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/institution-rendering/nas-apiary-recovery-2025.hwpx");
+    let mut core = DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    core.set_hangul2024_compat(false);
+    let svg = core.render_page_svg_native(3).unwrap();
+    let text = searchable_text(core.render_page_pdf_direct_native(3).unwrap());
+    // 같은 쪽의 SVG와 PDF는 검색 문자 수가 같다.
+    assert_eq!(
+        text.matches('⮊').count(),
+        svg.matches("fill-opacity=\"0\">⮊</text>").count(),
+        "{text}"
+    );
+}
+
+#[cfg(all(feature = "native-skia", feature = "pdf-import"))]
+#[test]
+fn direct_pdf_publishes_the_arrow_once_between_adjacent_text() {
+    use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
+    use rhwp::renderer::pdf::{layer_trees_to_pdf_with_options, DirectPdfExportOptions};
+    use rhwp::renderer::render_tree::{BoundingBox, TextRunNode};
+
+    let base = TextStyle {
+        font_family: "Noto Sans KR".into(),
+        font_size: 20.0,
+        ..Default::default()
+    };
+    let styles = [
+        ("plain", base.clone()),
+        (
+            "bold",
+            TextStyle {
+                bold: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "outline",
+            TextStyle {
+                outline_type: 1,
+                ..base.clone()
+            },
+        ),
+        (
+            "emboss",
+            TextStyle {
+                emboss: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "shadow",
+            TextStyle {
+                shadow_type: 1,
+                shadow_offset_x: 2.0,
+                shadow_offset_y: 2.0,
+                ..base
+            },
+        ),
+    ];
+    for (paint, style) in styles {
+        let run = TextRunNode {
+            text: "A\u{f0dc}한".into(),
+            style,
+            baseline: 24.0,
+            char_shape_id: None,
+            para_shape_id: None,
+            section_index: None,
+            para_index: None,
+            char_start: None,
+            cell_context: None,
+            is_para_end: true,
+            is_line_break_end: false,
+            rotation: 0.0,
+            is_vertical: false,
+            char_overlap: None,
+            border_fill_id: 0,
+            field_marker: Default::default(),
+            layout_positions: None,
+            display_text: None,
+        };
+        let bounds = BoundingBox::new(0.0, 0.0, 180.0, 48.0);
+        let tree = PageLayerTree::with_profile(
+            bounds.width,
+            bounds.height,
+            LayerNode::leaf(bounds, None, vec![PaintOp::text_run(bounds, run)]),
+            RenderProfile::Print,
+        );
+        let options = DirectPdfExportOptions::default();
+        let text = searchable_text(layer_trees_to_pdf_with_options(&[tree], &options).unwrap());
+        if paint == "plain" {
+            assert_eq!(text, "A⮊한");
+        }
+        // 장식 패스는 같은 윤곽을 다시 그리지만 원문은 한 번만 남긴다.
+        assert_eq!(text.matches('⮊').count(), 1, "{paint} {text}");
     }
 }
