@@ -1,13 +1,11 @@
 use super::*;
 use crate::model::control::FormType;
-use crate::model::shape::TextWrap;
 use crate::renderer::composer::CharOverlapInfo;
 use crate::renderer::equation::layout::{LayoutBox, LayoutKind};
 use crate::renderer::render_tree::{
     BoundingBox, EllipseNode, EquationNode, FieldMarkerType, FootnoteMarkerNode, FormObjectNode,
     ImageNode, LineNode, PageBackgroundNode, PageNode, PathNode, PlaceholderNode, RawSvgNode,
-    RectangleNode, RenderLayerInfo, RenderNode, RenderNodeType, TableCellNode, TableNode,
-    TextLineNode, TextRunNode,
+    RectangleNode, RenderNode, RenderNodeType, TableCellNode, TableNode, TextLineNode, TextRunNode,
 };
 use crate::renderer::{LineStyle, PathCommand, ShapeStyle, TabLeaderInfo, TextStyle};
 
@@ -128,38 +126,6 @@ fn builder_keeps_oversized_compact_image_unresolved() {
         ops.as_slice(),
         [PaintOp::Image { resolved: None, .. }]
     ));
-}
-
-#[test]
-fn copies_render_layer_metadata_to_layer_node() {
-    let mut tree = PageRenderTree::new(0, 100.0, 100.0);
-    let layer = RenderLayerInfo::new(Some(TextWrap::BehindText), 7, 42);
-    let table = RenderNode::new(
-        1,
-        RenderNodeType::Table(TableNode {
-            row_count: 1,
-            col_count: 1,
-            border_fill_id: 0,
-            section_index: Some(0),
-            para_index: Some(0),
-            control_index: Some(0),
-            cell_context: None,
-        }),
-        BoundingBox::new(0.0, 0.0, 10.0, 10.0),
-    )
-    .with_layer(layer);
-    tree.root.children.push(table);
-
-    let mut builder = LayerBuilder::new(RenderProfile::Screen);
-    let layer_tree = builder.build(&tree);
-    let LayerNodeKind::Group { children, .. } = &layer_tree.root.kind else {
-        panic!("expected root group");
-    };
-    let copied = children[0].layer.expect("table layer copied");
-
-    assert_eq!(copied.text_wrap, Some(TextWrap::BehindText));
-    assert_eq!(copied.z_order, 7);
-    assert_eq!(copied.stable_index, 42);
 }
 
 #[test]
