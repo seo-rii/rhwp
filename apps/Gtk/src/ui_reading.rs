@@ -19,6 +19,7 @@ pub(super) struct ReadingPanel {
     reload: Cell<bool>,
     change: Cell<u64>,
     awaiting: RefCell<Option<Selection>>,
+    refocus: Cell<bool>,
 }
 
 impl ReadingPanel {
@@ -52,9 +53,17 @@ impl ReadingPanel {
         content.append(&paragraphs);
         content.append(&text);
         let close = gtk::Button::with_label("닫기");
+        close.set_hexpand(true);
         close.set_halign(gtk::Align::End);
         close.set_action_name(Some("win.close-reading"));
-        content.append(&close);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for (label, action) in [("이전 쪽", "win.previous"), ("다음 쪽", "win.next")] {
+            let button = gtk::Button::with_label(label);
+            button.set_action_name(Some(action));
+            buttons.append(&button);
+        }
+        buttons.append(&close);
+        content.append(&buttons);
         frame.set_child(Some(&content));
         Self {
             frame,
@@ -66,6 +75,7 @@ impl ReadingPanel {
             reload: Cell::new(false),
             change: Cell::new(0),
             awaiting: RefCell::default(),
+            refocus: Cell::new(false),
         }
     }
 
@@ -76,6 +86,10 @@ impl ReadingPanel {
         self.change.set(self.change.get().wrapping_add(1));
         self.text.set_text("");
         self.text.set_placeholder_text(Some("현재 쪽을 읽는 중…"));
+        // An insensitive entry drops the focus; give it back with the next page.
+        if self.frame.is_visible() && self.text.focus_child().is_some() && self.has_focus() {
+            self.refocus.set(true);
+        }
         self.text.set_sensitive(false);
         self.paragraphs.set_model(None::<&gtk::StringList>);
         self.updating.set(false);
@@ -158,6 +172,9 @@ impl ReadingPanel {
             .unwrap_or((0, 0));
         if self.marks() != offsets {
             self.text.select_region(offsets.0, offsets.1);
+        }
+        if text.is_some() && self.refocus.replace(false) {
+            self.text.grab_focus_without_selecting();
         }
         self.updating.set(false);
     }

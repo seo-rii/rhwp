@@ -59,10 +59,15 @@ struct AccessibleParagraph: Decodable {
     func selectedRange(_ selection: TextSelection?) -> NSRange? {
         guard let selection, start.sharesParagraph(with: selection.anchor),
               start.sharesParagraph(with: selection.focus) else { return nil }
-        let low = min(selection.anchor.scalarOffset, selection.focus.scalarOffset)
-        let high = max(selection.anchor.scalarOffset, selection.focus.scalarOffset)
-        guard low >= start.scalarOffset, high - start.scalarOffset <= text.unicodeScalars.count else { return nil }
+        // A paragraph split between pages has one element per page. Report the
+        // part of the selection that this page shows.
         let scalars = text.unicodeScalars
+        let end = start.scalarOffset + UInt32(scalars.count)
+        let selectedLow = min(selection.anchor.scalarOffset, selection.focus.scalarOffset)
+        let selectedHigh = max(selection.anchor.scalarOffset, selection.focus.scalarOffset)
+        let low = max(selectedLow, start.scalarOffset)
+        let high = min(selectedHigh, end)
+        guard low < high || (low == high && selectedLow == selectedHigh) else { return nil }
         let first = scalars.index(scalars.startIndex, offsetBy: Int(low - start.scalarOffset))
         let last = scalars.index(first, offsetBy: Int(high - low))
         return NSRange(first..<last, in: text)
@@ -81,21 +86,55 @@ struct PageAccessibilitySnapshot: Decodable {
     let nodes: [AccessibleParagraph]
     let complete: Bool
     let truncated: Bool
+    var limitations: [String]? = nil
+    var nextNodeOffset: Int? = nil
+
+    /// Reaching a request limit is not an omission when the page continues.
+    var continues: Bool {
+        nextNodeOffset != nil && nodes.allSatisfy(\.textComplete) &&
+            limitations?.allSatisfy { $0 == "nodeLimit" || $0 == "textLimit" } == true
+    }
 }
 
 extension NativeViewer {
-    func accessibilitySnapshot(for page: ViewerPage) throws -> PageAccessibilitySnapshot {
+    /// Read the page in bounded requests until its text ends.
+    func accessibilitySnapshot(for page: ViewerPage, nodeLimit: Int = 512) throws -> PageAccessibilitySnapshot {
+        let batchLimit = 8
+        var nodes: [AccessibleParagraph] = []
+        var complete = true
+        var truncated = false
+        for batch in 1... {
+            let part = try accessibilitySnapshot(for: page, from: nodes.count, nodeLimit: nodeLimit)
+            nodes += part.nodes
+            complete = complete && (part.complete || part.continues)
+            truncated = truncated || (part.truncated && !part.continues)
+            guard let next = part.nextNodeOffset else { break }
+            if batch == batchLimit || next != nodes.count {
+                complete = false
+                truncated = true
+                break
+            }
+        }
         let identity = AccessibilityPageID(page)
-        let nodeLimit = 512
+        return PageAccessibilitySnapshot(revision: identity.revision, fontGeneration: identity.fontGeneration,
+                                         scope: "bodyAndTableCellText", page: identity.page, nodes: nodes,
+                                         complete: complete, truncated: truncated)
+    }
+
+    private func accessibilitySnapshot(for page: ViewerPage, from offset: Int,
+                                       nodeLimit: Int) throws -> PageAccessibilitySnapshot {
+        let identity = AccessibilityPageID(page)
         let textLimit = 512 * 1024
         let depthLimit = 8
         let boundsLimit = 10_000
         guard document?.id == identity.document, document?.revision == identity.revision,
               document?.fontGeneration == identity.fontGeneration else { throw ViewerError.invalidReply }
-        let reply = try editorRequest("accessibility", ["request": [
+        var request: [String: Any] = [
             "page": identity.page, "includeCellLayout": true,
             "maxNodes": nodeLimit, "maxTextBytes": textLimit, "maxDepth": depthLimit,
-        ]])
+        ]
+        if offset > 0 { request["nodeOffset"] = offset }
+        let reply = try editorRequest("accessibility", ["request": request])
         guard reply["kind"] as? String == "accessibility",
               let target = reply["target"] as? [String: Any],
               target["documentId"] as? UInt64 == identity.document,
