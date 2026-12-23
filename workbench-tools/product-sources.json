@@ -1,11 +1,11 @@
 {
-  "core": "4bdd92d71b4fe0c3c29bdf2597219af93e9c4873",
-  "app": "4bdd92d71b4fe0c3c29bdf2597219af93e9c4873",
-  "appTree": "72d07222545b12265c4c35f3aefc12de6d506e02",
-  "coreTree": "72d07222545b12265c4c35f3aefc12de6d506e02",
+  "core": "3c5a19b87236feb11a96209ddd33eed9252894ab",
+  "app": "3c5a19b87236feb11a96209ddd33eed9252894ab",
+  "appTree": "fe3f4e0021169a22282d34c6152647cf26b8f05b",
+  "coreTree": "fe3f4e0021169a22282d34c6152647cf26b8f05b",
   "inputs": {
     "apps/AppKit": "fbae9b482e82d7996930f780a49b24572115e98c",
-    "apps/Gtk": "3f2fa5fbb4786dff2e52b6df99dce4198d3d8f96",
+    "apps/Gtk": "c071ec938f4f6e7fe44768eccec22beaab01b8a6",
     "apps/Shared": "16bf97c7998861bcf84956378e87be5ccec22dc6",
     "apps/WinUI": "68e8f981fe3ef06caf21e61f7a7ea497a2c707ef",
     "apps/WinUI.Smoke": "0af6cc781bebf5c1c56ac6dfe8476752f48f227f",
