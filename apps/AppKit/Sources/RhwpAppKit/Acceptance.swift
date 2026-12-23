@@ -185,6 +185,7 @@ private func require(_ value: Bool, _ reason: String) throws {
     let rect = input.firstRect(forCharacterRange: NSRange(location: 3, length: 0), actualRange: &located)
     try require(rect.height > 0 && located.location == 3, "AppKit candidate screen coordinates")
     guard let windowController = window.windowController else { throw AcceptanceFailure("AppKit document controller") }
+    try await exerciseEditingMenu(controller, window: window, session: session)
     try await exercisePageContent(in: view, controller: windowController, session: session)
     let destination = directory.appendingPathComponent("appkit-save.hwpx")
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -201,8 +202,8 @@ private func require(_ value: Bool, _ reason: String) throws {
         let footer = try await reopenedSession.query("headerFooter", ["page": 0, "isHeader": false])
         let watermark = try await reopenedSession.query("watermark", ["page": 0])
         try require(pageStoryText(header) == "머리말 😀", "AppKit header persisted")
-        try require(pageStoryText(footer) == "꼬리말", "NSDocument saves inline footer draft")
-        try require((watermark["watermark"] as? [String: Any])?["text"] as? String == "검토용", "AppKit watermark persisted")
+        try require(pageStoryText(footer) == "꼬리말", "AppKit footer persisted")
+        try require((watermark["watermark"] as? [String: Any])?["text"] as? String == "검토용", "NSDocument saves inline watermark draft")
     }
     reopened?.close()
 
@@ -221,6 +222,48 @@ private func pageStoryText(_ reply: [String: Any]) -> String? {
     let story = reply["headerFooter"] as? [String: Any]
     let paragraphs = story?["paragraphs"] as? [[String: Any]]
     return paragraphs?.first?["text"] as? String
+}
+
+/// Makes a table from the menu bar and its dialog, then takes it back.
+@MainActor private func exerciseEditingMenu(_ documents: RhwpDocumentController, window: NSWindow,
+                                           session: NativeDocumentSession) async throws {
+    RhwpAppKitApplication.installMenus(for: NSApplication.shared, documents: documents)
+    func item(_ title: String) throws -> NSMenuItem {
+        let items = NSApplication.shared.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []
+        guard let item = items.first(where: { $0.title == title }) else { throw AcceptanceFailure("menu item \(title)") }
+        return item
+    }
+    func views(in view: NSView) -> [NSView] { [view] + view.subviews.flatMap { views(in: $0) } }
+    func waitFor(_ condition: () -> Bool, _ reason: String) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        throw AcceptanceFailure(reason)
+    }
+    guard let controller = window.windowController as? NSMenuItemValidation else {
+        throw AcceptanceFailure("menu validation")
+    }
+    let table = try item("표 만들기…"), merge = try item("셀 합치기")
+    try require(controller.validateMenuItem(table) && !controller.validateMenuItem(merge),
+                "menu items follow the caret")
+    guard let action = table.action else { throw AcceptanceFailure("table action") }
+    _ = window.windowController?.perform(action, with: table)
+    try await waitFor({ window.attachedSheet != nil }, "the table dialog did not open")
+    let controls = window.attachedSheet?.contentView.map { views(in: $0) } ?? []
+    guard let rows = controls.compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityLabel() == "줄 수" }),
+          let apply = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "확인" }) else {
+        throw AcceptanceFailure("table dialog controls")
+    }
+    rows.stringValue = "줄"
+    apply.performClick(nil)
+    try require(window.attachedSheet != nil, "a wrong value keeps the dialog open")
+    rows.stringValue = "3"
+    apply.performClick(nil)
+    try await waitFor({ window.attachedSheet == nil }, "the table dialog did not close")
+    try require(controller.validateMenuItem(merge), "the caret is in the new table")
+    try await session.edit("undo")
+    try require(!controller.validateMenuItem(merge) && session.ime?.text == "😀한", "undo removes the table")
 }
 
 @MainActor private func exercisePageContent(in canvas: NSView, controller: NSWindowController,
@@ -248,15 +291,25 @@ private func pageStoryText(_ reply: [String: Any]) -> String? {
         try await waitFor({ pageEditor() == nil }, "inline AppKit page editor did not close")
     }
 
-    try await edit("editPageHeader:", text: "머리말 😀")
-    try await finish("applyPageContent:")
+    // A header and footer are typed on the page itself, and Escape returns to the body.
+    guard let input = canvas as? NSTextInputClient else { throw AcceptanceFailure("AppKit text input client") }
+    for (action, title, text) in [("editPageHeader:", "머리말", "머리말 😀"), ("editPageFooter:", "꼬리말", "꼬리말")] {
+        _ = controller.perform(NSSelectorFromString(action), with: nil)
+        try await waitFor({ session.story?.title == title }, "\(title) did not open in the document")
+        try require(pageEditor() == nil && controller.window?.firstResponder === canvas, "\(title) is edited on the canvas")
+        input.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        await session.drainInput()
+        try require(session.ime?.text == text, "\(title) takes typed text")
+        input.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        try await waitFor({ session.story == nil }, "Escape did not leave the \(title)")
+    }
+
     try await edit("editPageWatermark:", text: "취소된 워터마크")
     try await finish("cancelPageContent:")
     let unchanged = try await session.query("watermark", ["page": 0])
     try require((unchanged["watermark"] as? [String: Any])?["text"] as? String == "", "AppKit cancels the watermark draft")
+    // Saving takes the text of an editor that is still open.
     try await edit("editPageWatermark:", text: "검토용")
-    try await finish("applyPageContent:")
-    try await edit("editPageFooter:", text: "꼬리말")
 }
 
 // The file coordinator can call this one nonisolated NSDocument method on a

@@ -14,8 +14,12 @@ import AppKit
     private var pageContentApply: Task<Void, Error>?
     var isSelectingPageContent: Bool { pageContentRequest != nil || pageContent != nil }
     var hasPageContentDraft: Bool { pageContent?.hasChanges == true }
-    private var errorText: String?
-    private static let fragmentType = NSPasteboard.PasteboardType("org.rhwp.clipboard.fragment.v1")
+    /// Shown in place of the page number until the document changes.
+    private var notice: String?
+    /// Objects picked one by one for a group.
+    var groupedObjects: [EditingObject] = []
+    var editingDialog: RhwpEditingDialog?
+    static let fragmentType = NSPasteboard.PasteboardType("org.rhwp.clipboard.fragment.v1")
 
     init(document: RhwpDocument) {
         file = document
@@ -88,7 +92,7 @@ import AppKit
     }
 
     func documentChanged() {
-        errorText = nil
+        notice = nil
         canvas.documentChanged()
         canvas.setAccessibilityValue(file?.session?.ime?.text ?? "")
         updateStatus()
@@ -100,26 +104,43 @@ import AppKit
     }
 
     func report(_ error: Error) {
-        errorText = error.localizedDescription
+        show(error.localizedDescription)
+    }
+
+    func show(_ text: String) {
+        notice = text
         updateStatus()
         NSAccessibility.post(element: status, notification: .valueChanged)
     }
 
+    /// The page in the middle of the window.
+    var visiblePage: Int {
+        let y = canvas.visibleRect.midY
+        return canvas.pageRects.firstIndex(where: { $0.maxY >= y }) ?? max(0, canvas.pageRects.count - 1)
+    }
+
     private func updateStatus() {
-        if let errorText { status.stringValue = errorText; return }
+        if let notice { status.stringValue = notice; return }
         if let mode = pageContent {
             status.stringValue = "\(mode.original.kind.title) 편집 · \(mode.original.scope)"
             return
         }
-        guard let state = file?.session?.state else { return }
-        let y = canvas.visibleRect.midY
-        let page = canvas.pageRects.firstIndex(where: { $0.maxY >= y }).map { $0 + 1 } ?? max(1, state.pageCount)
+        guard let session = file?.session, let state = session.state else { return }
         let count = state.pageCountComplete ? String(state.pageCount) : "?"
-        status.stringValue = "\(page) / \(count)쪽     \(Int((scroll.magnification * 100).rounded()))%"
+        var parts = ["\(visiblePage + 1) / \(count)쪽", "\(Int((scroll.magnification * 100).rounded()))%"]
+        if let story = session.story { parts.append("\(story.title) 편집 중 (Esc로 본문)") }
+        if let cells = session.cells { parts.append("셀 \(cells.count)개 선택") }
+        status.stringValue = parts.joined(separator: "     ")
     }
 
-    @objc func editPageHeader(_ sender: Any?) { openPageContent(.header) }
-    @objc func editPageFooter(_ sender: Any?) { openPageContent(.footer) }
+    // An engine without in-place editing gets a text box over the page instead.
+    @objc func editPageHeader(_ sender: Any?) {
+        if editsStoriesInPlace { start(EditingRequest(name: "header")) } else { openPageContent(.header) }
+    }
+    @objc func editPageFooter(_ sender: Any?) {
+        if editsStoriesInPlace { start(EditingRequest(name: "footer")) } else { openPageContent(.footer) }
+    }
+    private var editsStoriesInPlace: Bool { file?.session?.features.contains("storyTextEditing") == true }
     @objc func editPageWatermark(_ sender: Any?) { openPageContent(.watermark) }
 
     private func openPageContent(_ kind: NativePageContentKind) {
@@ -132,17 +153,25 @@ import AppKit
             do {
                 try await session.finishComposition()
                 guard !Task.isCancelled, let displayed = canvas.displayedState, !canvas.pageRects.isEmpty else { return }
-                let y = canvas.visibleRect.midY
-                let page = canvas.pageRects.firstIndex(where: { $0.maxY >= y }) ?? canvas.pageRects.count - 1
-                let content = try await session.pageContent(kind, page: page, expected: displayed)
+                let content = try await session.pageContent(kind, page: visiblePage, expected: displayed)
                 if !Task.isCancelled { showPageContent(content) }
             } catch { if !Task.isCancelled { report(error) } }
         }
     }
 
     func editPageContentAtPoint(_ point: CGPoint, on page: Int) -> Bool {
-        guard let session = file?.session, session.supportsPageContent(.header), !isSelectingPageContent,
-              window?.attachedSheet == nil else { return false }
+        guard let session = file?.session, !isSelectingPageContent, window?.attachedSheet == nil else { return false }
+        if editsStoriesInPlace {
+            guard session.story == nil else { return false }
+            if canvas.hasMarkedText() { canvas.unmarkText() }
+            let entry = session.submitStoryEntry(page: page, x: point.x, y: point.y)
+            canvas.observe(Task { @MainActor in
+                guard try await !entry.value else { return }
+                try await session.submitSelection(page: page, x: point.x, y: point.y, extend: false, unit: "word").value
+            })
+            return true
+        }
+        guard session.supportsPageContent(.header) else { return false }
         guard let displayed = canvas.displayedState else { return true }
         if canvas.hasMarkedText() { canvas.unmarkText() }
         pageContentRequest = Task { @MainActor [weak self] in
@@ -187,7 +216,7 @@ import AppKit
 
     private func pageContentChanged() {
         file?.refreshEditedStatus()
-        errorText = nil
+        notice = nil
         modeApply.isEnabled = hasPageContentDraft && pageContent?.isApplying == false
         modeCancel.isEnabled = pageContent?.isApplying == false
         updateStatus()
@@ -301,8 +330,25 @@ import AppKit
         let pasteboard = NSPasteboard.general
         if let session = file?.session, session.clipboardFragmentLimit > 0, let data = pasteboard.data(forType: Self.fragmentType) {
             canvas.observe(session.submitPasteFragment(data), reveal: true)
-        } else if let html = pasteboard.string(forType: .html) { perform("pasteHtml", ["html": html]) }
-        else if let text = pasteboard.string(forType: .string) { perform("pasteText", ["text": text]) }
+        } else if let session = file?.session, let html = pasteboard.string(forType: .html) {
+            canvas.observe(session.submitPasteHTML(html), reveal: true)
+        } else if let text = pasteboard.string(forType: .string) { perform("pasteText", ["text": text]) }
+        else if let session = file?.session, let picture = Self.picture(in: pasteboard) {
+            canvas.observe(session.submitPastePicture(picture), reveal: true)
+        }
+    }
+
+    @objc func pastePlainText(_ sender: Any?) {
+        guard file?.session?.state?.pageCountComplete == true, pageContent == nil,
+              let text = NSPasteboard.general.string(forType: .string) else { return }
+        perform("pasteText", ["text": text])
+    }
+
+    /// A screenshot is often TIFF only, which documents cannot hold.
+    private static func picture(in pasteboard: NSPasteboard) -> Data? {
+        if let png = pasteboard.data(forType: .png) { return png }
+        guard let tiff = pasteboard.data(forType: .tiff) else { return nil }
+        return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
     }
 
     private func copy(cut: Bool) {
@@ -362,8 +408,15 @@ import AppKit
             return !isSelectingPageContent && file?.session?.supportsPageContent(.watermark) == true
         case #selector(undoEdit(_:)): return file?.session?.state?.canUndo == true
         case #selector(redoEdit(_:)): return file?.session?.state?.canRedo == true
-        case #selector(copyText(_:)), #selector(cutText(_:)): return file?.session?.selectionRects.isEmpty == false
-        case #selector(pasteText(_:)): return file?.session?.state?.selection != nil && NSPasteboard.general.availableType(from: [Self.fragmentType, .string, .html]) != nil
+        case #selector(startEditingAction(_:)): return canStart(item)
+        case #selector(copyText(_:)), #selector(cutText(_:)): return file?.session?.hasTextSelection == true
+        case #selector(copyTable(_:)): return file?.session?.isInCell == true && (file?.session?.clipboardFragmentLimit ?? 0) > 0
+        case #selector(pasteText(_:)):
+            return file?.session?.state?.selection != nil
+                && NSPasteboard.general.availableType(from: [Self.fragmentType, .string, .html, .png, .tiff]) != nil
+        case #selector(pastePlainText(_:)):
+            return !isSelectingPageContent && file?.session?.state?.selection != nil
+                && NSPasteboard.general.string(forType: .string) != nil
         case #selector(boldEdit(_:)), #selector(italicEdit(_:)), #selector(underlineEdit(_:)), #selector(selectAllText(_:)):
             return !isSelectingPageContent && file?.session?.state?.selection != nil
         default: return true

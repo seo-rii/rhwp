@@ -1,3 +1,4 @@
+pub mod actions;
 mod editing;
 pub mod graphics;
 mod paging;
@@ -7,7 +8,10 @@ use crate::viewport::{MAX_FRAME_DIMENSION, Viewport};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use editing::SelectionRect;
 pub use editing::accessibility::PageText;
-pub use editing::features::{FormattingValue, ParagraphAlignment, SearchResult};
+pub use editing::actions::{ActionForm, ActionRequest, ActionStart, ObjectTarget};
+pub use editing::clipboard::MAX_FRAGMENT_BYTES;
+pub use editing::features::{FormattingValue, ParagraphAlignment, SearchOptions, SearchResult};
+pub use editing::history::{Difference, History, MAX_LABEL_CHARS, Version};
 pub use editing::objects::cell_block::{
     BorderChange, BorderScope, CellAppearance, CellBlockContext, CellChange, FillChange, GridRange,
 };
@@ -15,11 +19,12 @@ pub use editing::objects::editable::{
     BodyObject, BodyObjectChange, BodyObjectContext, ObjectContext,
 };
 pub use editing::objects::{
-    CharacterAppearance, ObjectCapabilities, OriginalPicture, PictureContext, TableChange,
-    TableGridAction, TableLayout, TablePropertyContext,
+    CharacterAppearance, ObjectCapabilities, OriginalPicture, PictureContext, TableGridAction,
 };
 pub use editing::recovery::RecoveryFile;
-pub use editing::{Edit, EditReceipt, EditorView, Overlay, PointSelection, Selection};
+pub use editing::{
+    Copied, Edit, EditReceipt, EditorView, Overlay, Pasted, PointSelection, Selection,
+};
 use libloading::Library;
 use paging::Paging;
 use serde::{Deserialize, Serialize};
@@ -295,6 +300,9 @@ pub struct Worker {
     pdf_layouts: PdfLayouts,
     paging: Paging,
     preferred_x: Option<f64>,
+    story: Option<editing::Story>,
+    cells: Option<editing::actions::Cells>,
+    overwrite: bool,
     supports_patch: bool,
     supports_wait: bool,
     accessibility: editing::accessibility::Capabilities,
@@ -370,6 +378,9 @@ impl Worker {
             pdf_layouts,
             paging,
             preferred_x: None,
+            story: None,
+            cells: None,
+            overwrite: false,
             supports_patch,
             supports_wait,
             accessibility,
@@ -413,6 +424,18 @@ impl Worker {
             self.api.send(
                 json!({"op": "workerSubmit", "worker": self.handle, "command": command}),
                 &[],
+            )?,
+            stop,
+        )
+    }
+
+    /// Sends bytes beside the request, for pictures and copied document fragments.
+    fn submit_data(&self, op: &str, data: &[u8], stop: &AtomicBool) -> Result<Value> {
+        let target = self.active.context("열린 문서가 없습니다.")?.target;
+        self.wait(
+            self.api.send(
+                json!({"op": op, "worker": self.handle, "target": target}),
+                data,
             )?,
             stop,
         )

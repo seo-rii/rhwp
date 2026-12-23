@@ -1,5 +1,5 @@
 //! 관계형. 머리말·꼬리말과 각주·미주 글을 셀 경로로 고치는 명령의 소속·순서·보존을 검사한다.
-//! 주석 갱신 2026-12-24T01:33:16+09:00.
+//! 주석 갱신 2026-12-24T02:40:00+09:00.
 //! 합성 문서의 문단 소속과 커서 관계만 본다. 절대 좌표·쪽수를 고정하지 않으므로
 //! 한컴 PDF 대비 Native·fresh WASM raw 시각 측정은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -8,6 +8,7 @@ use rhwp::document_core::native_interaction::{
     NativeCellPathEntry, NativeStoryKind, NativeTextPosition, NativeTextSelection,
 };
 use rhwp::model::control::Control;
+use rhwp::native_host::accessibility::NativeAccessibilityRequest;
 use rhwp::native_host::commands::NativeEditCommand as Command;
 use rhwp::native_host::editor::NativeEditor;
 use rhwp::native_host::story_edit::{NativePageHide, NativeStoryAction as Action};
@@ -327,4 +328,55 @@ fn story_paths_reject_other_controls() {
     };
     let revision = editor.session().revision();
     assert!(editor.set_selection(revision, caret(bogus)).is_err());
+}
+
+/// 화면 읽기 조회는 커서가 어디 있든 본문과 선택을 함께 돌려준다.
+#[test]
+fn accessibility_reads_the_selection_of_a_story() {
+    let mut editor = editor("본문");
+    for (action, title) in [
+        (
+            Action::OpenHeaderFooter {
+                page: 0,
+                is_header: true,
+                apply_to: None,
+            },
+            "머리말",
+        ),
+        (Action::Leave {}, "본문"),
+        (Action::InsertNote { endnote: false }, "각주"),
+    ] {
+        story(&mut editor, action);
+        type_text(&mut editor, "가나");
+        run(&mut editor, Command::SplitParagraph {});
+        type_text(&mut editor, "다");
+        for extend_selection in [false, true] {
+            let selection = if extend_selection {
+                let mut selection = editor.selection().clone();
+                let focus = &mut selection.focus;
+                focus.scalar_offset = 1;
+                match focus.cell_path.last_mut() {
+                    Some(leaf) => leaf.paragraph -= 1,
+                    None => focus.paragraph -= 1,
+                }
+                selection
+            } else {
+                editor.selection().clone()
+            };
+            let snapshot = editor
+                .session()
+                .accessibility_snapshot(
+                    &NativeAccessibilityRequest {
+                        geometry: true,
+                        ..Default::default()
+                    },
+                    Some(&selection),
+                )
+                .unwrap();
+            assert_eq!(snapshot.selection.as_ref(), Some(&selection), "{title}");
+            let geometry = snapshot.selection_geometry.unwrap();
+            assert!(geometry.focus_caret.is_some(), "{title}");
+            assert_eq!(geometry.rectangles.is_empty(), !extend_selection, "{title}");
+        }
+    }
 }

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'native_document.dart';
+import 'native_editing.dart';
 import 'native_ffi.dart';
 import 'native_ime.dart';
 
@@ -34,6 +35,31 @@ class NativeEditorController extends ChangeNotifier {
   List<Map<String, Object?>> rectangles = const [];
   Map<String, Object?>? semantics;
   double? preferredX;
+
+  /// The header, footer or note that holds the caret.
+  NativeEditingStory? story;
+
+  /// A block of table cells. The text selection stays on one place in its first cell.
+  NativeEditingCells? cells;
+
+  /// What this app copied last. Flutter's clipboard carries plain text only.
+  static ({String text, Uint8List fragment})? _copied;
+
+  /// Stands for a copied picture, which has no text. An empty clipboard would look
+  /// the same after another app copies a picture of its own.
+  static const _objectText = '[개체]';
+
+  static Future<void> _putOnClipboard(String plain, Uint8List fragment) async {
+    final text = plain.isEmpty ? _objectText : plain;
+    await Clipboard.setData(ClipboardData(text: text));
+    _copied = (text: text, fragment: fragment);
+  }
+
+  bool supports(String capability) {
+    final value = document.transport.capabilities[capability];
+    return value == true || value is num && value > 0;
+  }
+
   int get pending => _pending;
   bool get ready =>
       !_disposed && _ime != null && document.info?.documentId == documentId;
@@ -102,6 +128,26 @@ class NativeEditorController extends ChangeNotifier {
     return done.future;
   }
 
+  /// Runs several requests as one input. A refused request changes nothing, so
+  /// its error goes to the caller and later input stays valid.
+  Future<T> run<T>(Future<T> Function() action) async {
+    T? result;
+    (Object, StackTrace)? failed;
+    await _run(() async {
+      await _settleComposition();
+      try {
+        result = await action();
+      } catch (error, stack) {
+        failed = (error, stack);
+      }
+      await _synchronize();
+    });
+    if (failed case (final error, final stack)) {
+      Error.throwWithStackTrace(error, stack);
+    }
+    return result as T;
+  }
+
   Future<void> initialize() => _run(() async {
     if (document.transport.capabilities['atomicImeEdits'] != true) {
       throw const NativeCallException(
@@ -159,13 +205,22 @@ class NativeEditorController extends ChangeNotifier {
     final selection = info.selection;
     caret = null;
     rectangles = const [];
-    if (selection != null) {
+    if (selection == null) {
+      story = null;
+      cells = null;
+    } else {
       try {
-        final c = await document.request('caretRect', {
-          'position': selection['focus'],
-        });
+        final focus = Map<String, Object?>.from(selection['focus']! as Map);
+        final c = await _readCaret(focus);
+        story = c['caret'] == null
+            // A new header may not be drawn on any page yet.
+            ? ((focus['cellPath'] as List?) ?? const []).isEmpty
+                  ? null
+                  : story
+            : NativeEditingStory.of(c['caret']! as Map);
         final r = await document.request('selectionRects', {
           'selection': selection,
+          if (story != null) 'page': story!.page,
         });
         if (document.info!.revision == info.revision &&
             document.info!.fontGeneration == info.fontGeneration) {
@@ -181,6 +236,9 @@ class NativeEditorController extends ChangeNotifier {
       } on NativeCallException {
         /* Native geometry may be unavailable for controls. */
       }
+      // An edit ends the choice of cells, since rows or columns may have moved.
+      if (cells?.revision != info.revision || hasTextSelection) cells = null;
+      if (cells != null) rectangles = cells!.rectangles;
     }
     final a = await document.request('accessibility', {
       'request': {
@@ -198,6 +256,38 @@ class NativeEditorController extends ChangeNotifier {
         snapshot['fontGeneration'] == document.info!.fontGeneration) {
       semantics = Map.unmodifiable(snapshot);
     }
+  }
+
+  bool get hasTextSelection {
+    final selection = document.info?.selection;
+    return selection != null &&
+        jsonEncode(selection['anchor']) != jsonEncode(selection['focus']);
+  }
+
+  bool get isInCell {
+    final focus = document.info?.selection?['focus'] as Map?;
+    if (focus == null) return false;
+    final story = this.story;
+    return story == null
+        ? ((focus['cellPath'] as List?) ?? const []).isNotEmpty
+        : story.depth(focus) > 0;
+  }
+
+  /// A header is drawn on many pages. Keep the caret on the one being edited.
+  Future<Map<String, Object?>> _readCaret(Map<String, Object?> focus) async {
+    final story = this.story;
+    if (story != null && story.depth(focus) >= 0) {
+      final last = document.info!.pageCount - 1;
+      try {
+        return await document.request('caretRect', {
+          'position': focus,
+          'page': story.page.clamp(0, last < 0 ? 0 : last),
+        });
+      } on NativeCallException {
+        /* The header left this page. */
+      }
+    }
+    return document.request('caretRect', {'position': focus});
   }
 
   Future<void> applyDeltas(List<TextEditingDelta> deltas) {
@@ -254,7 +344,12 @@ class NativeEditorController extends ChangeNotifier {
     ]);
   }
 
-  Future<void> command(String command, {bool extend = false}) => _run(() async {
+  /// One editing command. [extend] keeps the anchor of a caret movement.
+  Future<void> command(
+    String command, {
+    bool extend = false,
+    Map<String, Object?> arguments = const {},
+  }) => _run(() async {
     if ((command == 'undo' || command == 'redo') &&
         document.info?.compositionId != null) {
       await _settleComposition(cancel: true);
@@ -265,12 +360,16 @@ class NativeEditorController extends ChangeNotifier {
     if (command == 'undo' || command == 'redo') {
       await document.request(command);
     } else {
-      final args = <String, Object?>{'command': command};
+      final args = <String, Object?>{'command': command, ...arguments};
       if ([
         'moveLeft',
         'moveRight',
         'moveUp',
         'moveDown',
+        'moveWordLeft',
+        'moveWordRight',
+        'moveDocumentStart',
+        'moveDocumentEnd',
         'home',
         'end',
       ].contains(command)) {
@@ -282,8 +381,7 @@ class NativeEditorController extends ChangeNotifier {
       final result = await document.request('executeCommand', {
         'command': args,
       });
-      final outcome = result['outcome']! as Map;
-      preferredX = (outcome['preferredX'] as num?)?.toDouble();
+      preferredX = (result['preferredX'] as num?)?.toDouble();
     }
     await _synchronize();
   });
@@ -321,26 +419,79 @@ class NativeEditorController extends ChangeNotifier {
     return done;
   }
 
-  Future<void> point(int page, double x, double y, {bool extend = false}) =>
-      _run(() async {
-        await _settleComposition();
-        final hit = await document.request('hitTest', {
-          'page': page,
-          'x': x,
-          'y': y,
-        });
-        final position = hit['hit']! as Map;
-        final focus = Map<String, Object?>.from(position['position']! as Map);
-        final currentSelection = document.info!.selection;
-        final anchor = extend && currentSelection != null
-            ? (currentSelection['anchor'] ?? focus)
-            : focus;
-        await document.request('setSelection', {
-          'selection': {'anchor': anchor, 'focus': focus},
-        });
-        preferredX = null;
-        await _synchronize();
+  /// Puts the caret at a point. [extend] selects from the anchor, or a block of
+  /// cells when the point is in another cell of its table. [unit] selects the
+  /// `word` or `sentence` there.
+  Future<void> point(
+    int page,
+    double x,
+    double y, {
+    bool extend = false,
+    String? unit,
+  }) => _run(() async {
+    await _settleComposition();
+    final story = this.story;
+    final dragged = extend
+        ? (document.info!.selection?['anchor'] as Map?)
+        : null;
+    final hit = await document.request('hitTest', {
+      'page': page,
+      'x': x,
+      'y': y,
+      if (story != null) 'headerFooter': story.isHeaderFooter,
+      // A drag that began in a header or note stays inside it.
+      if (dragged != null && story?.depth(dragged) == 0) 'within': dragged,
+    });
+    final position = hit['hit']! as Map;
+    final focus = Map<String, Object?>.from(position['position']! as Map);
+    preferredX = null;
+    if (dragged != null &&
+        supports('tableCellSelection') &&
+        NativeEditingCells.areInOneTable(dragged, focus)) {
+      await _selectCells(page, dragged, focus);
+    } else {
+      cells = null;
+      await document.request('setSelection', {
+        'selection': {'anchor': dragged ?? focus, 'focus': focus},
       });
+      if (unit != null) {
+        await document.request('executeCommand', {
+          'command': {
+            'command': 'selectTextUnit',
+            'unit': unit,
+            'position': focus,
+          },
+        });
+      }
+    }
+    await _synchronize();
+  });
+
+  Future<void> _selectCells(int page, Map anchor, Map focus) async {
+    final info = document.info!;
+    final reply = await document.request('tableCellSelection', {
+      'page': page,
+      'fontGeneration': info.fontGeneration,
+      'anchor': anchor,
+      'focus': focus,
+    });
+    final block = reply['selection']! as Map;
+    final count = block['selectedCellCount']! as int;
+    if (count < 2) return;
+    // The text selection stays in the first cell, where typing goes.
+    await document.request('setSelection', {
+      'selection': {'anchor': anchor, 'focus': anchor},
+    });
+    cells = NativeEditingCells(
+      revision: document.info!.revision,
+      endpoints: {'anchor': block['anchor'], 'focus': block['focus']},
+      count: count,
+      rectangles: List.unmodifiable([
+        for (final bounds in block['bounds']! as List)
+          {'page': page, 'bounds': Map<String, Object?>.from(bounds as Map)},
+      ]),
+    );
+  }
 
   Future<void> setLocalSelection(TextSelection selection) {
     final snapshot = _ime;
@@ -374,8 +525,20 @@ class NativeEditorController extends ChangeNotifier {
     });
   }
 
+  /// Copies the selection. Another document of this app gets it with its look
+  /// and objects; other apps get plain text.
   Future<void> copy({bool cut = false}) => _run(() async {
     await _settleComposition();
+    final selection = document.info?.selection;
+    if (selection != null && supports('maxClipboardFragmentBytes')) {
+      final source = {'kind': 'text', 'selection': selection};
+      final result = await document.request('copyFragment', {'source': source});
+      final text = (result['payload']! as Map)['plainText']! as String;
+      await _putOnClipboard(text, result['data']! as Uint8List);
+      if (cut) await document.request('removeFragment', {'source': source});
+      await _synchronize();
+      return;
+    }
     final result = await document.request('copySelection');
     final payload = result['payload']! as Map;
     await Clipboard.setData(
@@ -387,12 +550,50 @@ class NativeEditorController extends ChangeNotifier {
     await _synchronize();
   });
 
-  Future<void> paste() => _run(() async {
+  /// Copies one picture or table with its look, for other documents of this app.
+  Future<void> copyObject(Map<String, Object?> source) => run(() async {
+    final result = await document.request('copyFragment', {'source': source});
+    final text = ((result['payload'] as Map?)?['plainText'] as String?) ?? '';
+    await _putOnClipboard(text, result['data']! as Uint8List);
+  });
+
+  Future<void> paste({bool textOnly = false}) => _run(() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (data?.text == null) return;
+    final text = data?.text ?? '', copied = _copied;
     await _settleComposition();
-    await document.request('pasteText', {'text': data!.text!});
+    // Text from another app replaces what this one copied before.
+    final ours = copied != null && copied.text == text;
+    if (ours && !textOnly) {
+      await document.insertBytes('workerPasteFragment', copied.fragment);
+    } else if (text.isNotEmpty && !(ours && text == _objectText)) {
+      await document.request('pasteText', {'text': text});
+    } else {
+      return;
+    }
     await _synchronize();
+  });
+
+  /// Pastes HTML that the host read from its clipboard, with tables and `data:` pictures.
+  Future<void> pasteHtml(String html) => run(() async {
+    supports('htmlObjectPaste')
+        ? await document.insertBytes('workerPasteHtml', utf8.encode(html))
+        : await document.request('pasteHtml', {'html': html});
+  });
+
+  /// Puts a PNG or JPEG picture at the caret.
+  Future<void> insertPicture(Uint8List picture) =>
+      run(() => document.insertBytes('workerInsertPicture', picture));
+
+  /// The document in a format other programs read: `html`, `wordHtml` or `docx`.
+  Future<Uint8List> exportMarkup(String format) => run(() async {
+    final limit = document.transport.capabilities['maxDocumentMarkupBytes'];
+    final result = await document.request('exportDocumentMarkup', {
+      'format': format,
+      'maxOutputBytes': limit is int && limit < maxReferenceBytes
+          ? limit
+          : maxReferenceBytes,
+    });
+    return result['data']! as Uint8List;
   });
 
   @override

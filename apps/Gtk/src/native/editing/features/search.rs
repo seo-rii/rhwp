@@ -1,6 +1,6 @@
 use super::{
-    MAX_CELL_PATH_DEPTH, MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, Page, SearchPage,
-    SearchResult, Selection, Target, Worker, check_target,
+    MAX_CELL_PATH_DEPTH, MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_BYTES, Page, SearchOptions,
+    SearchPage, SearchResult, Selection, Target, Worker, check_target,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -234,7 +234,7 @@ impl Worker {
         &mut self,
         page: Page,
         query: &str,
-        case_sensitive: bool,
+        options: SearchOptions,
         cancelled: Arc<AtomicBool>,
         backwards: bool,
         stop: &AtomicBool,
@@ -244,7 +244,11 @@ impl Worker {
             "검색어는 UTF-8 기준 1~256바이트여야 합니다."
         );
         let target = self.feature_document(page, stop)?.document.target;
-        let request = json!({"query": query, "caseSensitive": case_sensitive, "maxMatches": MAX_SEARCH_MATCHES});
+        let mut request = json!({"query": query, "caseSensitive": options.case_sensitive,
+            "maxMatches": MAX_SEARCH_MATCHES});
+        if options.stories {
+            request["includeStories"] = true.into();
+        }
         ensure!(
             !cancelled.load(Ordering::Acquire),
             "검색 조건이 바뀌었습니다."

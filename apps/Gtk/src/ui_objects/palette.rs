@@ -1,5 +1,5 @@
 use super::Viewer;
-use crate::native::{Edit, Page, Selection};
+use crate::native::{Edit, Page, Pasted, Selection};
 use gtk::glib::{Unichar, UnicodeType};
 use gtk::prelude::*;
 use serde::Deserialize;
@@ -277,7 +277,7 @@ impl Viewer {
             {
                 ui.queue_edit(Edit::Paste {
                     target: target.clone(),
-                    text: text.into(),
+                    content: Pasted::Text(text.into()),
                 });
             }
         });

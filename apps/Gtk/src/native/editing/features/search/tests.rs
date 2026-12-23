@@ -3,6 +3,11 @@ use super::*;
 use crate::native::Edit;
 use std::path::Path;
 
+const EXACT: SearchOptions = SearchOptions {
+    case_sensitive: true,
+    stories: false,
+};
+
 fn span(start: usize, end: usize) -> Selection {
     serde_json::from_value(json!({
         "anchor": {"section":0, "paragraph":0, "scalarOffset":start, "cellPath":[]},
@@ -166,7 +171,7 @@ fn search_worker_reopens_and_edits_only_the_129th_match() -> Result<()> {
     }
     let mut worker = Worker::create()?;
     let page = worker.open(&path, &stop)?;
-    let mut hits = worker.search(page, "x", true, Arc::default(), false, &stop)?;
+    let mut hits = worker.search(page, "x", EXACT, Arc::default(), false, &stop)?;
     assert_eq!(hits.first.matches.len(), 128);
     assert!(hits.last.is_none());
     for _ in 0..128 {
@@ -190,14 +195,14 @@ fn search_worker_reopens_and_edits_only_the_129th_match() -> Result<()> {
             .advance_search(changed.page, &mut hits, true, &stop)
             .is_err()
     );
-    let changed_hit = worker.search(changed.page, "y", true, Arc::default(), false, &stop)?;
+    let changed_hit = worker.search(changed.page, "y", EXACT, Arc::default(), false, &stop)?;
     assert_eq!(changed_hit.found, 1);
     assert_eq!(changed_hit.editable_match(0)?, &span(128, 129));
-    let remaining = worker.search(changed.page, "x", true, Arc::default(), true, &stop)?;
+    let remaining = worker.search(changed.page, "x", EXACT, Arc::default(), true, &stop)?;
     assert_eq!(remaining.found, 238);
     assert_eq!(remaining.current, Some(109));
 
-    let exact = worker.search(changed.page, "a", true, Arc::default(), false, &stop)?;
+    let exact = worker.search(changed.page, "a", EXACT, Arc::default(), false, &stop)?;
     assert_eq!(exact.found, 128);
     assert!(!exact.first.truncated);
     let all = worker.replace_all(changed.page, &exact, "b", &stop)?;
@@ -214,7 +219,14 @@ fn search_worker_paginates_issue5714() -> Result<()> {
         .join("../../samples/issue5714/1490000-200800034_vietnam_labor_report.hwp");
     let mut worker = Worker::create()?;
     let page = worker.open(&path, &stop)?;
-    let result = worker.search(page, "이", false, Arc::default(), true, &stop)?;
+    let result = worker.search(
+        page,
+        "이",
+        SearchOptions::default(),
+        Arc::default(),
+        true,
+        &stop,
+    )?;
     assert_eq!(result.first.matches.len(), 128);
     let tail = result
         .last

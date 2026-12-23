@@ -1,11 +1,12 @@
 use super::{Viewer, Work};
 use crate::native::{
-    Edit, EditReceipt, FormattingValue, ObjectCapabilities, Page, ParagraphAlignment, SearchResult,
-    Worker,
+    Edit, EditReceipt, FormattingValue, ObjectCapabilities, Page, ParagraphAlignment,
+    SearchOptions, SearchResult, Worker,
 };
 use anyhow::Result;
 use gtk::{gio, prelude::*};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Feature {
     Find {
         query: String,
-        case_sensitive: bool,
+        options: SearchOptions,
         cancelled: Arc<AtomicBool>,
         previous: Option<SearchResult>,
         backwards: bool,
@@ -34,6 +35,12 @@ pub enum Feature {
     Alignment(ParagraphAlignment),
     InspectStyle,
     Object(crate::ui_objects::ObjectFeature),
+    Shared(crate::ui_actions::SharedAction),
+    History(crate::ui_history::HistoryAction),
+    ExportMarkup {
+        path: PathBuf,
+        format: &'static str,
+    },
     Print {
         path: PathBuf,
         whole_document: bool,
@@ -63,13 +70,16 @@ pub enum FeatureReply {
         message: String,
     },
     Status(String),
-    TableProperties(crate::native::TablePropertyContext),
-    TableSize(crate::native::TablePropertyContext),
+    ActionForm(Box<crate::native::ActionForm>),
+    ActionDone(EditReceipt, Option<&'static str>),
+    Copied(crate::native::Copied),
+    History(crate::ui_history::HistoryReply),
     ObjectMenu(
         crate::ui_editing::ContextPoint,
         Option<crate::native::ObjectContext>,
+        Option<crate::native::ObjectTarget>,
     ),
-    Capabilities(ObjectCapabilities),
+    Capabilities(ObjectCapabilities, HashSet<String>),
     PrintPrepared(PathBuf),
 }
 
@@ -82,7 +92,7 @@ pub fn execute(
     match feature {
         Feature::Find {
             query,
-            case_sensitive,
+            options,
             cancelled,
             previous,
             backwards,
@@ -92,14 +102,7 @@ pub fn execute(
                     .advance_search(page, &mut previous, backwards, stop)
                     .map(|()| previous)
             } else {
-                worker.search(
-                    page,
-                    &query,
-                    case_sensitive,
-                    cancelled.clone(),
-                    backwards,
-                    stop,
-                )
+                worker.search(page, &query, options, cancelled.clone(), backwards, stop)
             };
             if cancelled.load(Ordering::Acquire) {
                 return Ok(FeatureReply::SearchCancelled);
@@ -180,6 +183,15 @@ pub fn execute(
             worker.export_pdf(page, whole_document, &path, stop)?;
             Ok(FeatureReply::PrintPrepared(path))
         }
+        Feature::Shared(action) => crate::ui_actions::run(worker, page, action, stop),
+        Feature::History(action) => crate::ui_history::run(worker, page, action, stop),
+        Feature::ExportMarkup { path, format } => {
+            worker.export_markup(page, format, &path, stop)?;
+            Ok(FeatureReply::Status(format!(
+                "문서를 내보냈습니다: {}",
+                path.display()
+            )))
+        }
         Feature::Export {
             path,
             whole_document,
@@ -195,6 +207,8 @@ pub struct FindPanel {
     query: gtk::Entry,
     replacement: gtk::Entry,
     case_sensitive: gtk::CheckButton,
+    /// Shown only when the library can search headers, footers and notes.
+    stories: gtk::CheckButton,
     count: gtk::Label,
     cache: RefCell<Option<SearchResult>>,
     cancelled: RefCell<Arc<AtomicBool>>,
@@ -215,6 +229,11 @@ impl FindPanel {
                 .hexpand(true)
                 .build(),
             case_sensitive: gtk::CheckButton::with_label("대소문자 구분"),
+            stories: gtk::CheckButton::builder()
+                .label("머리말·주석 포함")
+                .active(true)
+                .visible(false)
+                .build(),
             count,
             cache: RefCell::new(None),
             cancelled: RefCell::default(),
@@ -234,12 +253,15 @@ impl FindPanel {
 
     fn accepts(&self, page: Option<Page>, result: &SearchResult) -> bool {
         page.is_some_and(|page| {
-            result.matches_query(
-                page,
-                self.query.text().as_str(),
-                self.case_sensitive.is_active(),
-            )
+            result.matches_query(page, self.query.text().as_str(), self.options())
         })
+    }
+
+    fn options(&self) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: self.case_sensitive.is_active(),
+            stories: self.stories.is_visible() && self.stories.is_active(),
+        }
     }
 
     fn button(text: &str, action: &str) -> gtk::Button {
@@ -261,6 +283,7 @@ impl Viewer {
         let search = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         search.append(&pane.query);
         search.append(&pane.case_sensitive);
+        search.append(&pane.stories);
         search.append(&FindPanel::button("찾기", "win.find-start"));
         search.append(&FindPanel::button("이전", "win.find-previous"));
         search.append(&FindPanel::button("다음", "win.find-next"));
@@ -286,12 +309,14 @@ impl Viewer {
                 viewer.find_panel.clear();
             }
         });
-        let weak = Rc::downgrade(self);
-        pane.case_sensitive.connect_toggled(move |_| {
-            if let Some(viewer) = weak.upgrade() {
-                viewer.find_panel.clear();
-            }
-        });
+        for option in [&pane.case_sensitive, &pane.stories] {
+            let weak = Rc::downgrade(self);
+            option.connect_toggled(move |_| {
+                if let Some(viewer) = weak.upgrade() {
+                    viewer.find_panel.clear();
+                }
+            });
+        }
 
         self.action(app, "find", &["<Primary>f"], |ui| ui.show_find(false));
         self.action(app, "replace", &["<Primary>h"], |ui| ui.show_find(true));
@@ -341,14 +366,26 @@ impl Viewer {
         ] {
             style_menu.append(Some(title), Some(&format!("win.{action}")));
         }
+        self.append_shared_menu("format", &style_menu);
         menu.append_submenu(Some("서식"), &style_menu);
+        let page_menu = gio::Menu::new();
+        self.append_shared_menu("page", &page_menu);
+        menu.append_submenu(Some("쪽"), &page_menu);
 
         self.action(app, "pdf-page", &[], |ui| ui.choose_pdf(false));
         self.action(app, "pdf-document", &[], |ui| ui.choose_pdf(true));
-        let pdf_menu = gio::Menu::new();
-        pdf_menu.append(Some("현재 쪽 PDF…"), Some("win.pdf-page"));
-        pdf_menu.append(Some("문서 전체 PDF…"), Some("win.pdf-document"));
-        menu.append_submenu(Some("PDF 내보내기"), &pdf_menu);
+        self.action(app, "export-html", &[], |ui| {
+            ui.choose_markup("HTML", "html");
+        });
+        self.action(app, "export-docx", &[], |ui| {
+            ui.choose_markup("Word", "docx");
+        });
+        let export_menu = gio::Menu::new();
+        export_menu.append(Some("현재 쪽 PDF…"), Some("win.pdf-page"));
+        export_menu.append(Some("문서 전체 PDF…"), Some("win.pdf-document"));
+        export_menu.append(Some("HTML…"), Some("win.export-html"));
+        export_menu.append(Some("Word(.docx)…"), Some("win.export-docx"));
+        menu.append_submenu(Some("내보내기"), &export_menu);
     }
 
     fn show_find(&self, replacement: bool) {
@@ -381,7 +418,7 @@ impl Viewer {
         }
         self.queue_feature(Feature::Find {
             query,
-            case_sensitive: self.find_panel.case_sensitive.is_active(),
+            options: self.find_panel.options(),
             cancelled: self.find_panel.cancelled.borrow().clone(),
             previous,
             backwards: direction < 0,
@@ -455,6 +492,25 @@ impl Viewer {
     }
 
     fn choose_pdf(self: &Rc<Self>, whole_document: bool) {
+        self.choose_export("PDF", "pdf", move |path| Feature::Export {
+            path,
+            whole_document,
+        });
+    }
+
+    fn choose_markup(self: &Rc<Self>, name: &'static str, extension: &'static str) {
+        self.choose_export(name, extension, move |path| Feature::ExportMarkup {
+            path,
+            format: extension,
+        });
+    }
+
+    fn choose_export(
+        self: &Rc<Self>,
+        name: &'static str,
+        extension: &'static str,
+        feature: impl Fn(PathBuf) -> Feature + 'static,
+    ) {
         if self.chooser.borrow().is_some() || !self.can_queue_feature() {
             return;
         }
@@ -462,7 +518,7 @@ impl Viewer {
             return;
         };
         let chooser = gtk::FileChooserNative::builder()
-            .title("PDF 내보내기")
+            .title(format!("{name} 내보내기"))
             .transient_for(&self.window)
             .modal(true)
             .action(gtk::FileChooserAction::Save)
@@ -474,12 +530,9 @@ impl Viewer {
             .and_then(|stem| stem.to_str())
             .unwrap_or("문서");
         // The export is always a new file; an imported PDF keeps its own name.
-        let imported = self.state.borrow().pdf.is_some();
-        chooser.set_current_name(&if imported {
-            format!("{stem} 수정본.pdf")
-        } else {
-            format!("{stem}.pdf")
-        });
+        let imported = extension == "pdf" && self.state.borrow().pdf.is_some();
+        let suffix = if imported { " 수정본" } else { "" };
+        chooser.set_current_name(&format!("{stem}{suffix}.{extension}"));
         if let Some(parent) = source.parent().filter(|path| !path.as_os_str().is_empty()) {
             let _ = chooser.set_current_folder(Some(&gio::File::for_path(parent)));
         }
@@ -493,14 +546,12 @@ impl Viewer {
                 if path
                     .extension()
                     .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
                 {
-                    viewer.queue_feature(Feature::Export {
-                        path,
-                        whole_document,
-                    });
+                    viewer.queue_feature(feature(path));
                 } else {
-                    viewer.show_status("PDF 파일 이름은 .pdf로 끝나야 합니다.");
+                    viewer
+                        .show_status(&format!("{name} 파일 이름은 .{extension}로 끝나야 합니다."));
                 }
             }
         });
@@ -574,17 +625,32 @@ impl Viewer {
                 self.apply_edit_receipt(edit);
                 self.find_panel.count.set_text(&message);
             }
-            FeatureReply::ObjectMenu(point, object) => self.show_context_menu(point, object),
-            FeatureReply::TableProperties(context) => self.show_table_properties(context),
+            FeatureReply::ObjectMenu(point, object, target) => {
+                self.show_context_menu(point, object, target)
+            }
+            FeatureReply::ActionForm(form) => self.show_action_form(*form),
+            FeatureReply::ActionDone(edit, message) => {
+                self.find_panel.clear();
+                self.apply_edit_receipt(edit);
+                if let Some(message) = message {
+                    self.show_status(message);
+                }
+            }
+            FeatureReply::Copied(copied) => self.publish_copy(copied),
+            FeatureReply::History(reply) => self.apply_history_reply(reply),
             FeatureReply::CellRange(context) => self.choose_cell_range(context),
             FeatureReply::CellAppearance(context, appearance) => {
                 self.show_cell_appearance(context, appearance)
             }
-            FeatureReply::TableSize(context) => self.show_table_size(context),
             FeatureReply::Status(message) => self.show_status(&message),
             FeatureReply::PrintPrepared(path) => self.send_print(path),
-            FeatureReply::Capabilities(capabilities) => {
-                self.state.borrow_mut().object_capabilities = capabilities;
+            FeatureReply::Capabilities(capabilities, features) => {
+                let mut state = self.state.borrow_mut();
+                state.object_capabilities = capabilities;
+                state.features = Rc::new(features);
+                self.find_panel
+                    .stories
+                    .set_visible(state.features.contains("storySearch"));
             }
         }
     }

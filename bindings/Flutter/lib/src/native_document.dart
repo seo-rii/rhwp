@@ -112,8 +112,8 @@ class NativePreparedSave {
 class _Operation {
   _Operation(
     this.build, {
-    this.openBytes,
-    this.recoveryOpen = false,
+    this.bytes,
+    this.bytesOperation = 'workerOpen',
     this.prepareSave = false,
     this.render = false,
     this.viewGeneration = 0,
@@ -123,8 +123,10 @@ class _Operation {
     this.releaseSnapshot,
   });
   final Map<String, Object?>? Function() build;
-  final Uint8List? openBytes;
-  final bool recoveryOpen;
+  final Uint8List? bytes;
+
+  /// The host request that carries [bytes] in place of a worker command.
+  final String bytesOperation;
   final bool prepareSave;
   NativeDocumentInfo? preparedInfo;
   final bool render;
@@ -136,7 +138,7 @@ class _Operation {
   Map<String, Object?>? presentationStamp;
   bool refreshing = false;
   Map<String, Object?>? result;
-  int get retainedBytes => (openBytes?.length ?? 0) + inputBytes;
+  int get retainedBytes => (bytes?.length ?? 0) + inputBytes;
   final done = Completer<Object?>();
   int? requestId;
   bool cancelRequested = false;
@@ -318,8 +320,8 @@ class NativeDocument {
           _checkReplacement(replacing);
           return {'op': 'open', 'replace': replacing?.target ?? _info?.target};
         },
-        openBytes: owned,
-        recoveryOpen: recovery,
+        bytes: owned,
+        bytesOperation: recovery ? 'workerOpenRecovery' : 'workerOpen',
       ),
       invalidate: true,
     ).then((value) => value! as NativeDocumentInfo);
@@ -522,6 +524,20 @@ class NativeDocument {
       'caretRect',
       'hitTest',
       'selectionRects',
+      'documentQuery',
+      'textShape',
+      'paragraphStyles',
+      'pageSetup',
+      'pageBorderFill',
+      'watermark',
+      'headerFooter',
+      'tableObject',
+      'tableCellAppearance',
+      'tableCellSelection',
+      'pictureObjectAt',
+      'shapeObject',
+      'copyFragment',
+      'exportDocumentMarkup',
     };
     const mutations = {
       'beginEdit',
@@ -529,6 +545,7 @@ class NativeDocument {
       'executeCommand',
       'applyImeEdit',
       'cutSelection',
+      'removeFragment',
       'pasteText',
       'pasteHtml',
       'replace',
@@ -563,11 +580,20 @@ class NativeDocument {
         operation != 'beginEdit' &&
         operation != 'setSelection' &&
         (operation != 'executeCommand' ||
-            const {
-              'deleteBackward',
-              'deleteForward',
-              'splitParagraph',
-              'joinPreviousParagraph',
+            !const {
+              'moveLeft',
+              'moveRight',
+              'moveUp',
+              'moveDown',
+              'moveWordLeft',
+              'moveWordRight',
+              'moveDocumentStart',
+              'moveDocumentEnd',
+              'home',
+              'end',
+              'selectAll',
+              'selectTextUnit',
+              'navigateTableCell',
             }.contains(
               (owned['command'] is Map
                   ? (owned['command']! as Map)['command']
@@ -589,6 +615,46 @@ class NativeDocument {
         refreshAfter: mutation,
       ),
       invalidate: raster,
+    ).then((result) => Map<String, Object?>.from(result! as Map));
+  }
+
+  /// Adds bytes at the selection: a copied fragment (`workerPasteFragment`),
+  /// HTML with tables and pictures (`workerPasteHtml`) or one picture
+  /// (`workerInsertPicture`).
+  Future<Map<String, Object?>> insertBytes(String operation, Uint8List bytes) {
+    if (!const {
+      'workerPasteFragment',
+      'workerPasteHtml',
+      'workerInsertPicture',
+    }.contains(operation)) {
+      throw ArgumentError('Unsupported byte operation: $operation');
+    }
+    if (bytes.isEmpty || bytes.length > maxReferenceBytes) {
+      throw const NativeCallException(
+        'requestLimit',
+        'Inserted bytes are limited to 16 MiB.',
+      );
+    }
+    final acceptedDocument = _requireInfo().documentId;
+    _checkAdmission(bytes.length);
+    _cancelRender();
+    return _enqueueRasterIntent(
+      _Operation(
+        () {
+          final info = _requireInfo();
+          if (info.documentId != acceptedDocument) {
+            throw const NativeCallException(
+              'staleDocument',
+              'Document changed before editor input executed.',
+            );
+          }
+          return {'target': info.target};
+        },
+        bytes: Uint8List.fromList(bytes),
+        bytesOperation: operation,
+        refreshAfter: true,
+      ),
+      invalidate: true,
     ).then((result) => Map<String, Object?>.from(result! as Map));
   }
 
@@ -753,14 +819,12 @@ class NativeDocument {
             _finish(operation, null, const NativeDisposedException());
             continue;
           }
-          final accepted = operation.openBytes != null
+          final accepted = operation.bytes != null
               ? await transport.hostRequest({
-                  'op': operation.recoveryOpen
-                      ? 'workerOpenRecovery'
-                      : 'workerOpen',
+                  ...command,
+                  'op': operation.bytesOperation,
                   'worker': worker,
-                  'replace': command['replace'],
-                }, data: operation.openBytes)
+                }, data: operation.bytes)
               : await transport.hostRequest({
                   'op': 'workerSubmit',
                   'worker': worker,
@@ -1080,6 +1144,27 @@ class NativeDocument {
         );
       } else {
         _finish(operation, NativePageSize(width, height));
+      }
+    } else if (buffer is int) {
+      // Exported or copied bytes come back beside the JSON reply.
+      final length = result['byteLength'];
+      if (length is! int || length < 0 || length > maxReferenceBytes) {
+        await transport.releaseBuffer(buffer);
+        _finish(
+          operation,
+          null,
+          const NativeCallException(
+            'requestLimit',
+            'Native bytes are limited to 16 MiB.',
+          ),
+        );
+        return;
+      }
+      try {
+        final bytes = await transport.copyAndReleaseBuffer(buffer, length);
+        _finish(operation, {...result, 'data': bytes});
+      } catch (error, stack) {
+        _finish(operation, null, error, stack);
       }
     } else {
       _finish(operation, result);
