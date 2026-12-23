@@ -5,9 +5,9 @@ namespace Rhwp.WinUI;
 internal sealed record NativePictureLimits(int InputBytes, int MaxDimension);
 internal sealed record NativePictureAddress(uint Section, uint Paragraph, uint Control);
 internal sealed record NativePictureProperties(uint Width, uint Height, uint OriginalWidth, uint OriginalHeight,
-    bool TreatAsChar, bool SizeProtect, bool Locked);
+    bool TreatAsChar, bool SizeProtect, bool Locked, string? Description = null);
 internal sealed record NativePictureObject(NativePictureAddress Address, CaretBounds Bounds,
-    NativePictureProperties Properties, bool CanResize);
+    NativePictureProperties Properties, bool CanResize, bool CanDescribe = false);
 
 internal sealed partial class NativeWorkerDispatcher
 {
@@ -61,8 +61,9 @@ internal sealed partial class NativeWorkerDispatcher
             return picture;
         }, cancellation);
 
-    public Task<EditResult> ResizePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
-        uint width, uint height, CancellationToken cancellation) =>
+    /// <summary>null인 값은 그대로 둔다. 크기와 설명은 한 번에 되돌린다.</summary>
+    public Task<EditResult> ChangePictureObjectAsync(DocumentTarget expected, NativePictureAddress picture,
+        uint? width, uint? height, string? description, CancellationToken cancellation) =>
         Dispatch(token => AdoptEditOutcome(expected,
-            SubmitEditCommand(expected, new { command = "resizePictureObject", picture, width, height }, token)), cancellation);
+            SubmitEditCommand(expected, new { command = "resizePictureObject", picture, width, height, description }, token)), cancellation);
 }

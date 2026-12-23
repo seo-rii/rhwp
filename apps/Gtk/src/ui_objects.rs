@@ -33,10 +33,10 @@ pub enum ObjectFeature {
         context: crate::native::BodyObjectContext,
         change: crate::native::BodyObjectChange,
     },
-    ResizePicture {
+    ChangePicture {
         context: PictureContext,
-        width: u32,
-        height: u32,
+        size: Option<(u32, u32)>,
+        description: Option<String>,
     },
     ExportOriginal(PictureContext),
     SaveOriginal(crate::native::OriginalPicture, PathBuf),
@@ -77,11 +77,11 @@ impl ObjectFeature {
             Self::ChangeBodyObject { context, change } => {
                 worker.change_body_object(page, &context, change, stop)
             }
-            Self::ResizePicture {
+            Self::ChangePicture {
                 context,
-                width,
-                height,
-            } => worker.resize_picture(page, &context, width, height, stop),
+                size,
+                description,
+            } => worker.change_picture(page, &context, size, description.as_deref(), stop),
             Self::ExportOriginal(context) => {
                 return worker
                     .original_picture(page, &context, stop)
@@ -388,7 +388,15 @@ impl Viewer {
         let props = &picture.properties;
         const MM: f64 = 25.4 / 7200.0;
         let editable = picture.can_resize && context.maximum > 0;
-        let dialog = self.input_dialog("그림 속성", if editable { "적용" } else { "닫기" });
+        let describable = picture.can_describe;
+        let dialog = self.input_dialog(
+            "그림 속성",
+            if editable || describable {
+                "적용"
+            } else {
+                "닫기"
+            },
+        );
         let area = dialog.content_area();
         let mut detail = format!(
             "원본 {:.2} × {:.2} mm",
@@ -402,7 +410,7 @@ impl Viewer {
             detail.push_str(" · 개체 잠금");
         }
         if !editable {
-            detail.push_str(" · 읽기 전용");
+            detail.push_str(" · 크기 읽기 전용");
         }
         area.append(&gtk::Label::new(Some(&detail)));
         let dimension = |label: &str, value: u32| {
@@ -479,10 +487,22 @@ impl Viewer {
             });
             area.append(&restore);
         }
+        let description = gtk::Entry::builder()
+            .text(props.description.as_deref().unwrap_or_default())
+            .placeholder_text("화면 낭독기가 읽을 그림의 내용")
+            .max_length(4000)
+            .width_chars(36)
+            .activates_default(true)
+            .sensitive(describable)
+            .build();
+        let label = gtk::Label::builder().label("설명").xalign(0.0).build();
+        label.set_mnemonic_widget(Some(&description));
+        area.append(&label);
+        area.append(&description);
         let weak = Rc::downgrade(self);
         dialog.connect_response(move |dialog, response| {
             if response == gtk::ResponseType::Accept
-                && editable
+                && (editable || describable)
                 && let Some(ui) = weak.upgrade()
             {
                 width.update();
@@ -491,14 +511,14 @@ impl Viewer {
                     (width.value() / MM).round() as u32,
                     (height.value() / MM).round() as u32,
                 );
-                if w == 0 || h == 0 || w > context.maximum || h > context.maximum {
+                if editable && (w == 0 || h == 0 || w > context.maximum || h > context.maximum) {
                     ui.show_status("지원되는 범위의 너비와 높이를 입력해 주세요.");
                     return;
                 }
-                ui.queue_feature(Feature::Object(ObjectFeature::ResizePicture {
+                ui.queue_feature(Feature::Object(ObjectFeature::ChangePicture {
                     context: context.clone(),
-                    width: w,
-                    height: h,
+                    size: editable.then_some((w, h)),
+                    description: describable.then(|| description.text().into()),
                 }));
             }
             dialog.close();
