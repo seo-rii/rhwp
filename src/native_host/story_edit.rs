@@ -156,7 +156,13 @@ impl NativeEditor {
     ) -> Result<NativeEditOutcome, NativeHostError> {
         use NativeStoryAction as Action;
         self.check_edit_ready(revision)?;
-        match action {
+        let body = matches!(
+            action,
+            Action::OpenHeaderFooter { .. } | Action::ApplyHeaderFooterTemplate { .. }
+        )
+        .then(|| self.selection().clone())
+        .filter(|body| (self.session().document().native_story(&body.focus)).is_none());
+        let outcome = match action {
             Action::OpenHeaderFooter {
                 page,
                 is_header,
@@ -181,7 +187,11 @@ impl NativeEditor {
             Action::DeleteNote {} => self.delete_note(revision),
             Action::Leave {} => self.leave_story(revision),
             Action::SetPageHide { page, hide } => self.set_page_hide(revision, page, hide),
+        }?;
+        if body.is_some() {
+            self.story_return = body;
         }
+        Ok(outcome)
     }
 
     fn open_header_footer(
@@ -217,13 +227,19 @@ impl NativeEditor {
         })
     }
 
-    /// 머리말·꼬리말이나 주석 글에서 나온다. 주석은 본문의 번호 뒤로, 머리말은 그 구역 앞으로 간다.
+    /// 머리말·꼬리말이나 주석 글에서 나온다. 주석은 본문의 번호 뒤로, 머리말은 들어오기 전 본문
+    /// 자리로 간다. 그 자리를 모르거나 없어졌으면 그 구역 앞으로 간다.
     fn leave_story(&mut self, revision: u64) -> Result<NativeEditOutcome, NativeHostError> {
         match self.story_marker()? {
             Some(StoryMarker::Note(marker)) => {
                 self.set_selection(revision, collapsed(marker.focus))
             }
             Some(StoryMarker::HeaderFooter(position)) => {
+                if let Some(body) = self.story_return.take() {
+                    if let Ok(outcome) = self.set_selection(revision, body) {
+                        return Ok(outcome);
+                    }
+                }
                 self.set_selection(revision, collapsed(position))
             }
             None => self.set_selection(revision, self.selection().clone()),
@@ -675,6 +691,7 @@ fn holds_text(control: &Control) -> bool {
         control,
         Control::Table(_)
             | Control::Shape(_)
+            | Control::Picture(_)
             | Control::Header(_)
             | Control::Footer(_)
             | Control::Footnote(_)

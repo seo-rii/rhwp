@@ -1,5 +1,5 @@
 //! 관계형. 머리말·꼬리말과 각주·미주 글을 셀 경로로 고치는 명령의 소속·순서·보존을 검사한다.
-//! 주석 갱신 2026-12-23T22:10:00+09:00.
+//! 주석 갱신 2026-12-24T01:33:16+09:00.
 //! 합성 문서의 문단 소속과 커서 관계만 본다. 절대 좌표·쪽수를 고정하지 않으므로
 //! 한컴 PDF 대비 Native·fresh WASM raw 시각 측정은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -146,6 +146,43 @@ fn header_text_is_edited_like_body_text_and_undone_as_one_history() {
     let left = story(&mut editor, Action::Leave {});
     assert!(left.cell_path.is_empty());
     assert_eq!(story_texts(&editor, header), ["앞뒤"]);
+}
+
+#[test]
+fn leaving_a_header_returns_to_the_body_selection() {
+    let mut editor = editor("본문 글자");
+    let open = |is_header| Action::OpenHeaderFooter {
+        page: 0,
+        is_header,
+        apply_to: None,
+    };
+    let selected = NativeTextSelection {
+        anchor: position(0, 1),
+        focus: position(0, 3),
+    };
+    let revision = editor.session().revision();
+    editor.set_selection(revision, selected.clone()).unwrap();
+
+    // 머리말에서 꼬리말로 옮겨 가도 처음 떠난 본문 자리로 돌아온다.
+    let header = story(&mut editor, open(true));
+    type_text(&mut editor, "머리");
+    story(&mut editor, open(false));
+    story(&mut editor, Action::Leave {});
+    assert_eq!(editor.selection(), &selected);
+
+    // 떠난 자리가 되돌리기로 없어졌으면 그 구역 앞으로 간다.
+    let revision = editor.session().revision();
+    editor
+        .set_selection(revision, caret(position(0, 5)))
+        .unwrap();
+    run(&mut editor, Command::SplitParagraph {});
+    assert_eq!(editor.selection().focus, position(1, 0));
+    story(&mut editor, open(true));
+    let revision = editor.session().revision();
+    editor.undo(revision).unwrap();
+    let revision = editor.session().revision();
+    editor.set_selection(revision, caret(header)).unwrap();
+    assert_eq!(story(&mut editor, Action::Leave {}), position(0, 0));
 }
 
 #[test]

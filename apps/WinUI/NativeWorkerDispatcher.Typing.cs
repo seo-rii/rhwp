@@ -9,15 +9,16 @@ namespace Rhwp.WinUI;
 internal enum NativeTextControl { Tab, LineBreak, NonBreakingSpace, FixedWidthSpace }
 
 internal sealed record NativeTypingFeatures(bool TextControls, bool Words, bool Overwrite, bool TabKey,
-    int HtmlObjectBytes)
+    bool DocumentEdges, int HtmlObjectBytes)
 {
-    public static NativeTypingFeatures None { get; } = new(false, false, false, false, 0);
+    public static NativeTypingFeatures None { get; } = new(false, false, false, false, false, 0);
 
     public static NativeTypingFeatures Read(JsonElement capabilities) => new(
         NativeWorkerDispatcher.HasCapability(capabilities, "insertTextControls"),
         NativeWorkerDispatcher.HasCapability(capabilities, "wordEditing"),
         NativeWorkerDispatcher.HasCapability(capabilities, "overwriteTyping"),
         NativeWorkerDispatcher.HasCapability(capabilities, "tabKeyCommands"),
+        NativeWorkerDispatcher.HasCapability(capabilities, "documentEdgeMovement"),
         NativeWorkerDispatcher.HasCapability(capabilities, "htmlObjectPaste")
             ? capabilities.GetProperty("maxHtmlObjectBytes").GetInt32() : 0);
 }

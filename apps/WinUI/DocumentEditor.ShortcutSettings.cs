@@ -67,6 +67,13 @@ public sealed partial class DocumentEditor
             return;
         }
         ShortcutGesture gesture = CurrentShortcut(args.Key);
+        // 셀 블록에서는 Ctrl+Shift+S가 다른 이름으로 저장이 아니라 블록 합계다.
+        if (gesture.Modifiers == (ShortcutModifiers.Control | ShortcutModifiers.Shift) && !EditingUtilityText &&
+            TryHandleTableToolKey(args.Key, control: true, shift: true))
+        {
+            args.Handled = true;
+            return;
+        }
         if (userShortcuts.TryGetValue(gesture, out string? command))
         {
             if (IsWordMovementKey(args.Key) && command.StartsWith("view.zoom", StringComparison.Ordinal))
@@ -106,6 +113,8 @@ public sealed partial class DocumentEditor
                 if (command != "edit.copy") EmptyInputControl();
                 EnqueueClipboardAction(command == "edit.cut" ? VirtualKey.X : command == "edit.copy" ? VirtualKey.C : VirtualKey.V);
                 return true;
+            case "edit.formatCopy" when copyFormatItem is { IsEnabled: true }:
+                _ = CopyOrPasteFormatAsync(); return true;
             case "edit.selectAll" when CanQueueDirectEdit && directEditing:
                 EmptyInputControl();
                 ulong? viewport = CaptureCaretViewport();

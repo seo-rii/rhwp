@@ -111,6 +111,8 @@ public sealed partial class DocumentEditor
         VirtualKey.Right when typing.Words => NativeEditKey.MoveWordRight,
         VirtualKey.Back when typing.Words => NativeEditKey.DeleteWordBackward,
         VirtualKey.Delete when typing.Words => NativeEditKey.DeleteWordForward,
+        VirtualKey.Home when typing.DocumentEdges => NativeEditKey.MoveDocumentStart,
+        VirtualKey.End when typing.DocumentEdges => NativeEditKey.MoveDocumentEnd,
         _ => null,
     };
 

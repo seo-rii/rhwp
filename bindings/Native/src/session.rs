@@ -1396,6 +1396,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["inlineEquation"] = true.into();
         capabilities["insertTextControls"] = true.into();
         capabilities["wordEditing"] = true.into();
+        capabilities["documentEdgeMovement"] = true.into();
         capabilities["tabKeyCommands"] = true.into();
         capabilities["overwriteTyping"] = true.into();
         capabilities["htmlObjectPaste"] = true.into();
@@ -1434,6 +1435,11 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["insertPicture"] = true.into();
         capabilities["insertPictureAt"] = true.into();
         capabilities["insertPictureAtCell"] = true.into();
+        capabilities["tableTools"] = true.into();
+        capabilities["objectArrange"] = true.into();
+        capabilities["styleEditing"] = true.into();
+        capabilities["memoEditing"] = true.into();
+        capabilities["sectionEditing"] = true.into();
         capabilities["insertPictureInCell"] = true.into();
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();

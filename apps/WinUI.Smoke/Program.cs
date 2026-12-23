@@ -248,6 +248,13 @@ if (args is ["--reference-contract-only"])
     return;
 }
 
+if (args is ["--editing-tools-contract-only"])
+{
+    await EditingToolsSmoke.RunAsync();
+    Console.WriteLine("Editing tools: ok");
+    return;
+}
+
 if (args is ["--typing-contract-only", .. var sampleFolder])
 {
     await TypingSmoke.RunAsync();
@@ -402,6 +409,7 @@ await DirectEditSmoke.RunAsync();
 await StorySmoke.RunAsync();
 await TypingSmoke.RunAsync();
 await ReferenceSmoke.RunAsync();
+await EditingToolsSmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();

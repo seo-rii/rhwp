@@ -18,6 +18,8 @@ public sealed partial class DocumentEditor
     {
         get
         {
+            if (SelectedDrawing is { } drawing)
+                return arrangeChoice?.Same(drawing) == true && arrangeState is { CanDelete: true };
             if (!worker.ObjectDeletionAvailable) return false;
             if (selectedPicture is { } picture) return IsCurrentPicture(picture) && picture.Picture.DeletionAllowed;
             if (selectedTable is { } table) return IsCurrentTablePage(table.Context.Page) && table.CanDelete;
@@ -26,8 +28,19 @@ public sealed partial class DocumentEditor
         }
     }
 
+    /// <summary>고른 도형·차트나 수식. 그림과 표는 제 명령으로 지운다.</summary>
+    private ObjectChoice? SelectedDrawing => editingTools.Objects && ChosenObject() is
+        { Source: ShapeContext or EquationContext } choice ? choice : null;
+
     private bool QueueSelectedObjectDeletion()
     {
+        if (SelectedDrawing is { } drawing)
+        {
+            _ = EnqueueDirectEdit(() => ChosenObject()?.Same(drawing) == true
+                ? ArrangeObjectNowAsync(drawing, new { kind = "delete", @object = drawing.Address }, ObjectResult.Removed)
+                : Task.CompletedTask);
+            return true;
+        }
         if (!SelectionAllowsObjectDeletion)
         {
             // Consume the key over a selected object so it cannot delete the previous text selection.

@@ -19,9 +19,10 @@ use crate::model::{
     shape::{ShapeObject, SizeCriterion},
 };
 use crate::renderer::{
+    layout::CellContext,
     page_layout::PageLayoutInfo,
     px_to_hwpunit,
-    render_tree::{BoundingBox, RenderNode, RenderNodeType, ShapeTransform},
+    render_tree::{BoundingBox, GroupNode, RenderNode, RenderNodeType, ShapeTransform},
 };
 use crate::{DocumentCore, HwpError};
 
@@ -407,22 +408,27 @@ impl NativeDocumentSession {
         let core = self.document();
         let point = BoundingBox::new(x, y, 0.0, 0.0);
         Ok(core.with_page_tree_cached(page, |tree| {
-            Ok(find_drawn_object(&tree.root, None, &|node, enclosing| {
-                if include_equations && enclosing.is_none() {
-                    if let Some(equation) =
-                        super::equation_object::equation_from_node(core, node, &point)
-                    {
-                        return Some(DrawingObjectHit::Equation(equation));
+            Ok(find_drawn_object(
+                &tree.root,
+                None,
+                false,
+                &|node, enclosing| {
+                    if include_equations && enclosing.is_none() {
+                        if let Some(equation) =
+                            super::equation_object::equation_from_node(core, node, &point)
+                        {
+                            return Some(DrawingObjectHit::Equation(equation));
+                        }
                     }
-                }
-                if include_shapes {
-                    if let Some(shape) = drawing_shape(core, node, enclosing, x, y) {
-                        return Some(DrawingObjectHit::Shape(shape));
+                    if include_shapes {
+                        if let Some(shape) = drawing_shape(core, node, enclosing, x, y) {
+                            return Some(DrawingObjectHit::Shape(shape));
+                        }
                     }
-                }
-                picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
-                    .map(|picture| DrawingObjectHit::Picture(Box::new(picture)))
-            }))
+                    picture_from_node(core, node, &|_, bounds| bounds.contains(&point))
+                        .map(|picture| DrawingObjectHit::Picture(Box::new(picture)))
+                },
+            ))
         })?)
     }
     pub fn picture_object_at(
@@ -495,6 +501,16 @@ fn picture_address(node: &RenderNode) -> Option<NativePictureObjectAddress> {
         }
         _ => return None,
     };
+    object_address(section, paragraph, control, cell)
+}
+
+/// 그려진 개체가 적어 둔 자리를 네이티브 개체 주소로 옮긴다. 글상자 안이면 없다.
+fn object_address(
+    section: usize,
+    paragraph: usize,
+    control: usize,
+    cell: Option<&CellContext>,
+) -> Option<NativePictureObjectAddress> {
     let (paragraph, cell_path) = match cell {
         Some(cell) => {
             if cell.in_textbox
@@ -531,7 +547,7 @@ fn find_picture(
     node: &RenderNode,
     matches: &impl Fn(&NativePictureObjectAddress, BoundingBox) -> bool,
 ) -> Option<NativePictureObject> {
-    find_drawn_object(node, None, &|node, _| {
+    find_drawn_object(node, None, false, &|node, _| {
         picture_from_node(core, node, matches)
     })
 }
@@ -539,6 +555,7 @@ fn find_picture(
 fn find_drawn_object<'a, T>(
     node: &'a RenderNode,
     table: Option<&'a RenderNode>,
+    in_group: bool,
     hit: &impl Fn(&RenderNode, Option<&RenderNode>) -> Option<T>,
 ) -> Option<T> {
     if node.node_type.is_page_area() || matches!(node.node_type, RenderNodeType::FootnoteArea) {
@@ -549,11 +566,13 @@ fn find_drawn_object<'a, T>(
     } else {
         table
     };
+    let group = matches!(node.node_type, RenderNodeType::Group(_));
     node.children
         .iter()
         .rev()
-        .find_map(|child| find_drawn_object(child, containing_table, hit))
-        .or_else(|| hit(node, table))
+        .find_map(|child| find_drawn_object(child, containing_table, in_group || group, hit))
+        // 묶음 안의 묶음은 바깥 묶음과 주소가 같다. 고르는 개체는 바깥 묶음 하나다.
+        .or_else(|| hit(node, table).filter(|_| !(in_group && group)))
 }
 
 fn picture_from_node(
@@ -627,6 +646,47 @@ fn picture_from_node(
     })
 }
 
+/// 묶은 개체는 자식이 아니라 묶음 상자 전체를 한 개체로 고른다.
+fn drawing_group(
+    core: &DocumentCore,
+    node: &RenderNode,
+    group: &GroupNode,
+    x: f64,
+    y: f64,
+) -> Option<NativeDrawingObject> {
+    let bbox = node.bbox;
+    if !bbox.contains(&BoundingBox::new(x, y, 0.0, 0.0)) {
+        return None;
+    }
+    let address = object_address(
+        group.section_index?,
+        group.para_index?,
+        group.control_index?,
+        group.cell_context.as_ref(),
+    )?;
+    let position = NativeTextPosition {
+        section: address.section,
+        paragraph: address.paragraph,
+        scalar_offset: 0,
+        cell_path: address.cell_path.clone(),
+        inline_affinity: 0,
+    };
+    let owner = core.native_text_paragraph(&position).ok()?;
+    let Control::Shape(shape) = owner.controls.get(address.control as usize)? else {
+        return None;
+    };
+    matches!(**shape, ShapeObject::Group(_)).then(|| NativeDrawingObject {
+        address,
+        bounds: NativeInteractionBounds {
+            x: bbox.x,
+            y: bbox.y,
+            width: bbox.width.max(1.0),
+            height: bbox.height.max(1.0),
+        },
+        shape_type: "group",
+    })
+}
+
 fn drawing_shape(
     core: &DocumentCore,
     node: &RenderNode,
@@ -634,6 +694,9 @@ fn drawing_shape(
     x: f64,
     y: f64,
 ) -> Option<NativeDrawingObject> {
+    if let RenderNodeType::Group(group) = &node.node_type {
+        return drawing_group(core, node, group, x, y);
+    }
     macro_rules! address {
         ($shape:expr) => {{
             let shape = $shape;
@@ -1045,7 +1108,7 @@ impl NativeEditor {
             // a paragraph. A new caret, when required, belongs inside the approved destination.
             let mut parent = position.clone();
             while !parent.cell_path.is_empty() {
-                if let Ok(table) = super::table_cell_selection::resolve_table(core, &parent) {
+                if let Ok(table) = super::table_cell_selection::table_of(core, &parent) {
                     for index in 0..table.cells.len() {
                         if let Some(point) = super::table_cell_selection::position_in_cell(
                             core, &parent, table, index,

@@ -18,7 +18,8 @@ internal static class TypingSmoke
         try
         {
             NativeTypingFeatures features = await worker.ReadTypingFeaturesAsync(Token);
-            Assert(features is { TextControls: true, Words: true, Overwrite: true, TabKey: true, HtmlObjectBytes: > 0 },
+            Assert(features is { TextControls: true, Words: true, Overwrite: true, TabKey: true, DocumentEdges: true,
+                HtmlObjectBytes: > 0 },
                 "the engine reports direct typing commands");
             PageInfo page = await worker.NewAsync(Token);
             var start = new TextPosition(0, 0, 0, []);
@@ -35,6 +36,9 @@ internal static class TypingSmoke
             Assert((await Key(NativeEditKey.MoveWordLeft)).ScalarOffset == 5, "a word step lands at the word start");
             Assert((await Key(NativeEditKey.MoveWordLeft, extend: true)).ScalarOffset == 3, "a word step can extend the selection");
             Assert((await Key(NativeEditKey.MoveWordRight)).ScalarOffset == 5, "a word step passes the trailing space");
+            Assert((await Key(NativeEditKey.MoveDocumentStart)).ScalarOffset == 0, "the first position of the document");
+            Assert((await Key(NativeEditKey.MoveDocumentEnd)).ScalarOffset == 6, "the last position of the document");
+            await Key(NativeEditKey.MoveWordLeft);
             Assert((await Key(NativeEditKey.DeleteWordForward)).ScalarOffset == 5, "deleting a word keeps the caret");
             Assert((await Key(NativeEditKey.DeleteWordBackward)).ScalarOffset == 3, "deleting back removes the previous word");
 

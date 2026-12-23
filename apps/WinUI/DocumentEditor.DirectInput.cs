@@ -95,6 +95,15 @@ public sealed partial class DocumentEditor
             _ = EnqueueDirectEdit(() => FollowLinkOrToggleCellAsync(cellPage, cellPoint));
             return;
         }
+        if (IsKeyPressed(VirtualKey.Shift) && !HasActiveComposition &&
+            AcceptPageInput(point.Position, out PageInfo objectPage, out Point objectPoint) &&
+            TryAddGroupedObject(objectPage, objectPoint))
+        {
+            args.Handled = true;
+            lastPageClick = null;
+            CancelKeyboardNavigation();
+            return;
+        }
 
         CancelKeyboardNavigation();
         ClearTableObjectSelection();
@@ -261,7 +270,8 @@ public sealed partial class DocumentEditor
         }
 
         bool exitObject = args.Key == VirtualKey.Escape &&
-            (selectedTable is not null || selectedPicture is not null || selectedShape is not null || selectedEquation is not null);
+            (selectedTable is not null || selectedPicture is not null || selectedShape is not null || selectedEquation is not null ||
+                groupedObjects.Count > 0);
         if ((!exitObject && (args.Key != VirtualKey.F2 || IsKeyPressed(VirtualKey.Control))) ||
             !DocumentActionsAvailable || page is not PageInfo current)
             return;
@@ -1094,7 +1104,7 @@ public sealed partial class DocumentEditor
         }
         bool movement = key is NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.MoveUp or
             NativeEditKey.MoveDown or NativeEditKey.Home or NativeEditKey.End or NativeEditKey.MoveWordLeft or
-            NativeEditKey.MoveWordRight;
+            NativeEditKey.MoveWordRight or NativeEditKey.MoveDocumentStart or NativeEditKey.MoveDocumentEnd;
         await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion, keyboard: movement);
     }
 

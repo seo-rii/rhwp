@@ -318,7 +318,8 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 저장 상태, 실행 취소와 다시 실행 기록을 그대로 유지한다.
 
 글자판 명령은 capability로 나뉜다. `wordEditing`은 `moveWordLeft`·`moveWordRight`(`extendSelection`)와
-`deleteWordBackward`·`deleteWordForward`, `insertTextControls`는 `{command:"insertTextControl",control}`에
+`deleteWordBackward`·`deleteWordForward`, `documentEdgeMovement`는 문서의 처음과 끝으로 가는
+`moveDocumentStart`·`moveDocumentEnd`(`extendSelection`), `insertTextControls`는 `{command:"insertTextControl",control}`에
 `tab`·`lineBreak`·`nonBreakingSpace`·`fixedWidthSpace`를 받는다. `tabKeyCommands`는 커서 자리에
 내어쓰기를 맞추는 `setHangingIndent`와, 다음 칸으로 가되 마지막 칸이면 줄을 더하는
 `advanceTableCell`을 뜻한다. `overwriteTyping`이면 `{command:"overwriteText",text}`로 다음 글자들을
@@ -326,8 +327,9 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 취소하면 덮으려던 글자가 그대로 남는다.
 
 `storyTextEditing`이 있으면 `editStory` 명령으로 머리말·꼬리말·각주·미주를 열어 본문과 같은 편집
-명령으로 고친다. 이 글의 위치도 `cellPath`로 가리킨다. `documentQuery {target,query}`는 문서를 바꾸지
-않고 화면에 필요한 정보를 하나씩 읽는다.
+명령으로 고친다. 이 글의 위치도 `cellPath`로 가리킨다. `leave`는 주석에서는 그 번호 뒤로, 머리말·
+꼬리말에서는 들어오기 전 본문 선택으로 돌아간다. `documentQuery {target,query}`는 문서를 바꾸지 않고
+화면에 필요한 정보를 하나씩 읽는다.
 
 `referenceEditing`이 있으면 `editReference` 명령의 `action.kind`로 링크·책갈피·누름틀을 다룬다.
 
@@ -345,6 +347,31 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 찾고 바꾼다. `shapeKinds`가 있으면 `insertShape`가 다각형, 호와 연결선도 받는다. `inlineEquation`이
 있으면 `insertEquation`의 `inline:true`로 수식을 커서가 있는 문장 안에 넣는다. 생략하면 전처럼
 수식만 든 문단을 만든다. 글상자를 넣은 뒤의 선택은 그 글상자 안이다.
+
+아래 명령은 `action.kind`로 할 일을 고른다. 모두 실행 취소 한 건이며, 달라지는 것이 없으면 문서와 실행
+취소 기록을 그대로 둔다.
+
+| 기능 표시 | 명령과 `action.kind` | 읽기(`documentQuery`) |
+| --- | --- | --- |
+| `tableTools` | `editTableTools`: `split`, `joinNext`, `equalizeWidths`, `equalizeHeights`, `copyTransposed`, `pasteTransposed`, `transpose`, `setFormula`, `removeFormula`, `blockFormula`, `recalculate`, `numberFormat` | `cellFormula`, `formulaPreview` |
+| `objectArrange` | `arrangeObjects`: `group`, `ungroup`, `order`, `setCaption`, `removeCaption`, `setChartData` | `objectState`, `chartData` |
+| `styleEditing` | `editStyle`: `create`, `update`, `delete`, `defineNumbering`, `defineBullet`, `applyList`, `restartNumbering`, `changeLevel`, `copyFormat`, `pasteFormat` | `styles`, `styleShape`, `listDefinitions` |
+| `memoEditing` | `editMemo`: `insert`, `setText`, `reply`, `remove`, `setShape` | `memos`, `memoShape` |
+| `sectionEditing` | `editSection`: `setSection`, `setNoteShape` | `sectionSettings`, `noteShape` |
+
+- `editTableTools`는 `selection`과 `all`, `cells`로 셀을 고른다. `copyTransposed`는 문서를 바꾸지 않는다.
+- `arrangeObjects`의 개체 주소는 `{section,paragraph,control,cellPath?}`다. `group`은 새 묶음의 주소를
+  응답의 `movedPicture`로 준다. `objectState`는 그 개체에 쓸 수 있는 명령과 캡션의 글자 위치를 알려 준다.
+- `pictureObjectAt`의 `includeShapes:true`는 묶은 개체를 `shapeType:"group"`인 개체 하나로 돌려준다. 자식이 아니라
+  묶음 상자 전체가 대상이며, 자식 사이의 빈 자리에서도 잡힌다.
+- `delete`는 본문이나 셀 안의 그림·도형·수식·차트를 지운다. 잠근 개체가 들어 있으면 지우지 않는다. 표는
+  `deleteTableObject`로 지운다.
+- `setChartData`는 표 전체를 받는다. 항목을 고칠 수 없는 차트는 `labels`를 빼고 값만 보낸다.
+- `copyFormat {position}`은 모양을 편집 세션에 기억하고 문서를 바꾸지 않는다. `pasteFormat`은
+  `cellBlock:true`이고 셀에서 복사했으면 셀의 여백·선·배경만, 그 밖에는 글자·문단 모양을 입힌다. 셀 이름과
+  보호, 제목 셀 표시는 옮기지 않는다.
+- `memos`의 `parent`는 댓글이 달린 메모다. `anchor`와 `anchorEnd`는 메모를 단 글의 처음과 끝이다.
+- `setSection`과 `setNoteShape`는 바꿀 값만 받고, `section`을 빼면 문서 전체에 적용한다.
 
 `imeContext`는 조합 중에도 읽을 수 있는 최대4096 scalar 주변 문맥과 scalar cursor/anchor,
 선택 텍스트 및 truncation 정보를 반환한다. worker는 target, 동기 세션은 expectedRevision을

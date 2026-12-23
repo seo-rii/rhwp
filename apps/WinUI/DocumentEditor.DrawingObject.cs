@@ -80,6 +80,11 @@ public sealed partial class DocumentEditor
 
     private void DrawShapeObjectSelection()
     {
+        if (groupedObjects.Count > 0)
+        {
+            DrawGroupedObjects();
+            return;
+        }
         PageInfo? selectedPage = selectedShape?.Page ?? selectedEquation?.Page;
         if (selectedPage is null)
             return;
@@ -112,6 +117,7 @@ public sealed partial class DocumentEditor
 
     private void ClearShapeObjectSelection()
     {
+        ClearGroupedObjects();
         if (selectedShape is null && selectedEquation is null)
             return;
         selectedShape = null;

@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::document_core::native_interaction::NativeTextPosition;
 
+use super::picture_object::NativePictureObjectAddress;
 use super::{NativeDocumentSession, NativeHostError};
 
 /// 한 번에 돌려주는 결과의 한도.
@@ -21,7 +22,9 @@ pub const MAX_DOCUMENT_QUERY_BYTES: usize = 2 * 1024 * 1024;
 )]
 pub enum NativeDocumentQuery {
     /// 그 쪽에서 감추는 것.
-    PageHide { page: u32 },
+    PageHide {
+        page: u32,
+    },
     /// 앞이나 뒤에서 머리말(꼬리말)을 그린 가장 가까운 쪽.
     HeaderFooterNeighbor {
         page: u32,
@@ -29,15 +32,59 @@ pub enum NativeDocumentQuery {
         forward: bool,
     },
     /// 그 자리에 붙은 주석 번호.
-    NoteAt { position: NativeTextPosition },
+    NoteAt {
+        position: NativeTextPosition,
+    },
     /// 그 자리의 링크.
-    LinkAt { position: NativeTextPosition },
+    LinkAt {
+        position: NativeTextPosition,
+    },
     /// 문서의 모든 책갈피.
     Bookmarks {},
     /// 그 자리의 누름틀.
-    FieldAt { position: NativeTextPosition },
+    FieldAt {
+        position: NativeTextPosition,
+    },
     /// 문서의 모든 누름틀과 채운 값.
     Fields {},
+    /// 그 칸에 든 계산식.
+    CellFormula {
+        position: NativeTextPosition,
+    },
+    /// 그 칸에 계산식을 넣었을 때의 결과.
+    FormulaPreview {
+        position: NativeTextPosition,
+        formula: String,
+        format: String,
+    },
+    /// 개체에 쓸 수 있는 명령과 캡션.
+    ObjectState {
+        object: NativePictureObjectAddress,
+    },
+    /// 차트의 항목·계열과 값.
+    ChartData {
+        chart: usize,
+    },
+    /// 문서의 모든 스타일.
+    Styles {},
+    /// 스타일의 글자 모양과 문단 모양.
+    StyleShape {
+        id: u8,
+    },
+    /// 문서에 정의된 번호 모양과 글머리표 모양.
+    ListDefinitions {},
+    /// 문서의 모든 메모.
+    Memos {},
+    MemoShape {
+        section: u32,
+    },
+    SectionSettings {
+        section: u32,
+    },
+    NoteShape {
+        section: u32,
+        endnote: bool,
+    },
 }
 
 impl NativeDocumentSession {
@@ -61,6 +108,30 @@ impl NativeDocumentSession {
             Query::Bookmarks {} => json!({ "bookmarks": self.bookmarks(revision)? }),
             Query::FieldAt { position } => json!({ "field": self.field_at(revision, &position)? }),
             Query::Fields {} => json!({ "fields": self.fields(revision)? }),
+            Query::CellFormula { position } => {
+                json!({ "formula": self.cell_formula(revision, &position)? })
+            }
+            Query::FormulaPreview {
+                position,
+                formula,
+                format,
+            } => encode(&self.formula_preview(revision, &position, &formula, &format)?)?,
+            Query::ObjectState { object } => encode(&self.object_state(revision, &object)?)?,
+            Query::ChartData { chart } => self.chart_data(revision, chart)?,
+            Query::Styles {} => json!({ "styles": self.styles(revision)? }),
+            Query::StyleShape { id } => encode(&self.style_shape(revision, id)?)?,
+            Query::ListDefinitions {} => json!({
+                "numberings": self.numberings(revision)?,
+                "bullets": self.bullets(revision)?,
+            }),
+            Query::Memos {} => json!({ "memos": self.memos(revision)? }),
+            Query::MemoShape { section } => encode(&self.memo_shape(revision, section)?)?,
+            Query::SectionSettings { section } => {
+                Value::Object(self.section_settings(revision, section)?)
+            }
+            Query::NoteShape { section, endnote } => {
+                Value::Object(self.note_shape(revision, section, endnote)?)
+            }
         };
         let result = value.to_string();
         if result.len() > MAX_DOCUMENT_QUERY_BYTES {

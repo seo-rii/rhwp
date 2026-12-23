@@ -96,6 +96,9 @@ public sealed partial class DocumentEditor
             return true;
         }
 
+        if (TryHandleTableToolKey(args.Key, control: false, IsKeyPressed(VirtualKey.Shift)))
+            return true;
+
         if (args.Key is VirtualKey.Escape or VirtualKey.Enter)
         {
             EnqueueDirectEdit(LeaveTableCellBlockAsync);

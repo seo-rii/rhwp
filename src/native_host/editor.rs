@@ -85,6 +85,10 @@ pub struct NativeEditor {
     session: NativeDocumentSession,
     selection: NativeTextSelection,
     pub(super) typing_format: NativeTypingFormat,
+    /// 모양 복사가 기억해 둔 모양. 문서가 아니라 편집기의 상태라서 되돌리지 않는다.
+    pub(super) copied_format: Option<super::style_edit::CopiedFormat>,
+    /// 머리말·꼬리말로 들어오기 전의 본문 선택. 본문으로 나올 때 돌아간다.
+    pub(super) story_return: Option<NativeTextSelection>,
     undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     history_capacity: usize,
@@ -158,6 +162,8 @@ impl NativeEditor {
             session,
             selection,
             typing_format: NativeTypingFormat::default(),
+            copied_format: None,
+            story_return: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             history_capacity,
@@ -282,6 +288,13 @@ impl NativeEditor {
         self.require_no_composition()?;
         Self::validate_selection(&self.session.core, &selection)?;
         self.adopt_non_typing_selection(self.after_note_number(selection));
+        if self.story_return.is_some()
+            && (self.session.core)
+                .native_story(&self.selection.focus)
+                .is_none()
+        {
+            self.story_return = None;
+        }
         Ok(self.outcome(false, false))
     }
 
@@ -355,18 +368,26 @@ impl NativeEditor {
         };
         // Formatting changes the shared style table. Keep the whole model as
         // the undo baseline in that case, even for a single paragraph.
-        let range = (formatting.is_empty() && !has_inline).then_some(selection);
-        let cached = self.session.take_search_for_replacement(start, end);
+        // Formulas in the same table change other cells, so they need it too.
+        let formulas = Self::formula_table(&self.session.core, start).is_some();
+        let range = (formatting.is_empty() && !has_inline && !formulas).then_some(selection);
+        let cached = if formulas {
+            None
+        } else {
+            self.session.take_search_for_replacement(start, end)
+        };
         let outcome = if joins_cell_paragraphs {
             self.edit_explicit_ranges_transaction(expected_revision, |core| {
                 Self::apply_replacement_with_format(core, selection, text, &formatting)?;
+                Self::recalculate_formulas(core, &selection_after.focus)?;
                 Ok(selection_after)
             })
         } else {
             Self::check_editable_text_span(&self.session.core, &self.selection)?;
             self.commit_edit_transaction(range, |core| {
                 let page = Self::apply_replacement_with_format(core, selection, text, &formatting)?;
-                Ok((selection_after, page))
+                let changed = Self::recalculate_formulas(core, &selection_after.focus)?;
+                Ok((selection_after, page.filter(|_| !changed)))
             })
         }?;
         if let Some(index) = cached {
@@ -504,7 +525,9 @@ impl NativeEditor {
         let original_text = self.selected_text(&range);
         let original_contains_inline = Self::selection_has_objects(&self.session.core, &range)?;
         ime_edit::check_text_bound(&original_text)?;
-        let plain = self.typing_format.is_empty() && !original_contains_inline;
+        let plain = self.typing_format.is_empty()
+            && !original_contains_inline
+            && Self::formula_table(&self.session.core, range.ordered().0).is_none();
         let before = self.checkpoint(plain.then_some(&range));
         self.composition = Some(Composition {
             id: self.next_composition_id,
@@ -563,6 +586,11 @@ impl NativeEditor {
                 changed.then_some(text),
                 &formatting,
             )?;
+            if changed
+                && Self::recalculate_formulas(&mut self.session.core, &selection_after.focus)?
+            {
+                self.session.did_mutate()?;
+            }
         }
         self.selection = selection_after;
         let composition = self.composition.as_mut().expect("validated composition");
@@ -599,6 +627,11 @@ impl NativeEditor {
                 after_revision: self.session.revision(),
                 text_section: if composition.typing_format.is_empty()
                     && !composition.original_contains_inline
+                    && Self::formula_table(
+                        &self.session.core,
+                        composition.replacement_range.ordered().0,
+                    )
+                    .is_none()
                 {
                     Self::body_text_section(&composition.replacement_range)
                 } else {

@@ -317,6 +317,8 @@ pub struct DocumentCore {
     /// Whole-paragraph/page fit checkpoints; invalidated with derived layout.
     pub(crate) reflow_cache: Vec<crate::renderer::typeset::reflow::Cache>,
     pub(crate) viewport_layout: Option<ViewportLayout>,
+    /// 고치는 중인 글자처럼 취급 그림·도형이 글줄에서 차지하던 크기.
+    pub(crate) inline_object: Option<tac_host_rows::InlineObject>,
     /// 해소된 스타일 세트
     pub(crate) styles: ResolvedStyleSet,
     native_pua_fonts: std::sync::Arc<crate::renderer::native_pua_fonts::NativePuaFonts>,
@@ -878,6 +880,7 @@ impl DocumentCore {
             deferred_pagination_descriptor: None,
             pending_pagination_job: None,
             viewport_layout: None,
+            inline_object: None,
             page_generations: Default::default(),
             page_tree_cache: RefCell::new(PageCache::new(PAGE_TREE_BUDGET)),
             print_page_tree_cache: RefCell::new(None),

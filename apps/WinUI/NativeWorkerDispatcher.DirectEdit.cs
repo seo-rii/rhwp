@@ -20,6 +20,8 @@ internal enum NativeEditKey
     MoveWordRight,
     DeleteWordBackward,
     DeleteWordForward,
+    MoveDocumentStart,
+    MoveDocumentEnd,
 }
 
 internal enum NativeTextUnit { Word, Sentence }
@@ -109,7 +111,8 @@ internal sealed partial class NativeWorkerDispatcher
         {
             NativeEditKey.MoveUp or NativeEditKey.MoveDown => new { command, extendSelection, preferredX },
             NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.Home or NativeEditKey.End or
-                NativeEditKey.MoveWordLeft or NativeEditKey.MoveWordRight => new { command, extendSelection },
+                NativeEditKey.MoveWordLeft or NativeEditKey.MoveWordRight or
+                NativeEditKey.MoveDocumentStart or NativeEditKey.MoveDocumentEnd => new { command, extendSelection },
             NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward or NativeEditKey.SplitParagraph or
                 NativeEditKey.JoinPreviousParagraph or NativeEditKey.SelectAll or
                 NativeEditKey.DeleteWordBackward or NativeEditKey.DeleteWordForward => new { command },

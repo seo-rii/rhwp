@@ -40,6 +40,10 @@ def keyboard(editor):
     assert stops == [5, 3, 0, 0], stops
     moved = editor.command(command="moveWordRight", extendSelection=True)["selection"]
     assert (moved["anchor"]["scalarOffset"], moved["focus"]["scalarOffset"]) == (0, 3), moved
+    edges = [editor.command(command=command)["selection"]["focus"]["scalarOffset"]
+             for command in ("moveDocumentEnd", "moveDocumentStart")]
+    assert edges == [6, 0], edges
+    editor.command(command="moveWordRight", extendSelection=True)
     editor.command(command="deleteWordForward")
     assert editor.text(3) == "둘 셋"
     tab = editor.command(command="insertTextControl", control="tab")

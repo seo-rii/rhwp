@@ -6,6 +6,26 @@ namespace Rhwp.WinUI;
 // sparse slots. Keep the working baseline in the read schema between live edits.
 internal static class TextShapePatch
 {
+    /// <summary>나중 변경을 앞 변경에 더한다. 배열의 null은 그 칸을 바꾸지 않는다는 뜻이고 탭 목록만 통째로 바꾼다.</summary>
+    public static void Merge(JsonObject target, JsonObject patch)
+    {
+        foreach (var (key, value) in patch)
+        {
+            if (value is JsonObject fields && target[key] is JsonObject existing)
+                Merge(existing, fields);
+            else if (value is JsonArray slots && key != "tabStops" && target[key] is JsonArray kept)
+            {
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    if (i >= kept.Count) kept.Add(slots[i]?.DeepClone());
+                    else if (slots[i] is JsonObject slot && kept[i] is JsonObject before) Merge(before, slot);
+                    else if (slots[i] is { } item) kept[i] = item.DeepClone();
+                }
+            }
+            else target[key] = value?.DeepClone();
+        }
+    }
+
     private static readonly (string Key, string Array)[] Metrics =
         [("ratio", "ratios"), ("spacing", "spacings"), ("relativeSize", "relativeSizes"), ("offset", "charOffsets")];
 

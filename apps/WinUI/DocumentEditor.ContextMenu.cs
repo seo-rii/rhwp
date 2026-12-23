@@ -52,6 +52,8 @@ public sealed partial class DocumentEditor
         await EnqueueDirectEdit(async () =>
         {
             var token = CancellationToken.None;
+            if (groupedObjects.Count > 1 && (pointer is null || IsGroupedObjectAt(current, location)))
+                return;
             if (pointer is null)
             {
                 // The keyboard context key targets the active selection even when the
@@ -164,6 +166,13 @@ public sealed partial class DocumentEditor
 
         NativeStoryKind? noteMarker = textContext ? await FindContextNoteAsync(current) : null;
         ContextReferences? references = textContext ? await FindContextReferencesAsync() : null;
+        ObjectChoice? arranged = textContext ? null
+            : shapeContext is not null ? Choice(shapeContext)
+            : pictureContext is not null ? Choice(pictureContext)
+            : equationContext is not null ? Choice(equationContext)
+            : tableContext is not null ? Choice(tableContext) : null;
+        NativeObjectState? arrangedState = arranged is null || !editingTools.Objects ? null
+            : await TryReadAsync(async () => await worker.GetObjectStateAsync(current.Target, arranged.Address, CancellationToken.None));
         if (!DocumentActionsAvailable || page?.Target != current.Target)
             return;
 
@@ -239,6 +248,7 @@ public sealed partial class DocumentEditor
             menu.Items.Add(new MenuFlyoutSeparator());
         }
 
+        AddObjectContextActions(menu, arranged, arrangedState);
         menu.Items.Add(ContextAction("찾기", "ContextFind", OnFindClicked, true, "Ctrl+F"));
         menu.Items.Add(ContextAction("바꾸기", "ContextReplace", OnFindReplaceClicked, true, "Ctrl+H"));
         // Standard menus take keyboard focus, so Escape and arrow navigation

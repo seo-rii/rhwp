@@ -74,7 +74,15 @@ impl NativeEditor {
             ));
         }
 
-        let source = &table.cells[leaf.cell as usize];
+        let Some(source) = table
+            .cells
+            .get(leaf.cell as usize)
+            .filter(|_| leaf.cell as usize != TABLE_CAPTION_CELL_SENTINEL)
+        else {
+            return Err(NativeHostError::Unsupported(
+                "table cell navigation starts in a table cell".into(),
+            ));
+        };
         let source_anchor = (source.row, source.col);
         let step = match direction {
             NativeTableCellDirection::Next => Ordering::Greater,

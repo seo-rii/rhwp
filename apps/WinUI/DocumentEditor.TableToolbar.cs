@@ -168,6 +168,7 @@ public sealed partial class DocumentEditor
             tableToolbarContext = null;
             tableToolbarCells = null;
             Show(TableContextToolbar, false);
+            RefreshTableTools(cellContext: false, editable: false);
             RefreshStoryToolbar();
             return;
         }
@@ -206,6 +207,7 @@ public sealed partial class DocumentEditor
         bool properties = enabled && context.Selection.Focus.CellPath.Length == 1;
         Enable(buttons.Properties, properties);
         Enable(buttons.Size, properties && (context.Object is null || context.Object.Context.Table.CanResize));
+        RefreshTableTools(cellContext, editable);
 
         static void Show(UIElement control, bool visible)
         {

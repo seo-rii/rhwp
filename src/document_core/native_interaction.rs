@@ -640,9 +640,14 @@ impl DocumentCore {
                     // Legacy caret and edit paths interpret this index as a caption,
                     // even when the cells array is large enough to contain that index.
                     if cell_index == TABLE_CAPTION_CELL_SENTINEL {
-                        return Err(NativeInteractionError::Unsupported(
-                            "table-caption paths are not supported by native text positions",
-                        ));
+                        if for_edit && table.common.locked {
+                            return Err(NativeInteractionError::Unsupported(
+                                "a locked table's caption cannot be edited",
+                            ));
+                        }
+                        paragraphs = caption_paragraphs(table.caption.as_ref())?;
+                        paragraph_index = entry.paragraph;
+                        continue;
                     }
                     let cell = table.cells.get(cell_index).ok_or_else(invalid_position)?;
                     if for_edit && (table.common.locked || cell.cell_protect()) {
@@ -651,6 +656,22 @@ impl DocumentCore {
                         ));
                     }
                     &cell.paragraphs
+                }
+                Control::Picture(picture) if entry.cell == 0 => {
+                    if for_edit && picture.common.locked {
+                        return Err(NativeInteractionError::Unsupported(
+                            "a locked picture's caption cannot be edited",
+                        ));
+                    }
+                    caption_paragraphs(picture.caption.as_ref())?
+                }
+                Control::Shape(shape) if entry.cell as usize == TABLE_CAPTION_CELL_SENTINEL => {
+                    if for_edit && shape.common().locked {
+                        return Err(NativeInteractionError::Unsupported(
+                            "a locked shape's caption cannot be edited",
+                        ));
+                    }
+                    caption_paragraphs(DocumentCore::shape_caption_ref(shape))?
                 }
                 Control::Shape(shape) => {
                     let child = shape
@@ -674,7 +695,7 @@ impl DocumentCore {
                 Control::Endnote(note) if entry.cell == 0 => &note.paragraphs,
                 _ => {
                     return Err(NativeInteractionError::Unsupported(
-                        "the text container is not a table cell, shape text box, header, footer or note",
+                        "the text container is not a table cell, text box, caption, header, footer or note",
                     ))
                 }
             };
@@ -707,7 +728,36 @@ impl DocumentCore {
         }
         let logical = hit.position.char_offset as usize;
         let position = self.decode_position_with_affinity(hit.position, true)?;
+        if self.is_in_caption(&position)? {
+            return Err(NativeInteractionError::Unsupported(
+                "a caption cannot hold a picture",
+            ));
+        }
         Ok((position, logical))
+    }
+
+    /// 표·도형·그림의 캡션 안인지 본다. 캡션 안 표의 칸도 캡션 안이다.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_in_caption(&self, position: &NativeTextPosition) -> Result<bool, NativeInteractionError> {
+        for (depth, step) in position.cell_path.iter().enumerate() {
+            if step.cell as usize == TABLE_CAPTION_CELL_SENTINEL {
+                return Ok(true);
+            }
+            let host = NativeTextPosition {
+                scalar_offset: 0,
+                inline_affinity: 0,
+                cell_path: position.cell_path[..depth].to_vec(),
+                ..position.clone()
+            };
+            let host = self.native_text_paragraph(&host)?;
+            if matches!(
+                host.controls.get(step.control as usize),
+                Some(Control::Picture(_))
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn native_decode_position(
@@ -891,6 +941,16 @@ const STORY_NOT_SHOWN: NativeInteractionError = NativeInteractionError::Unsuppor
 
 fn invalid_position() -> NativeInteractionError {
     NativeInteractionError::InvalidPosition("text position is outside the document".into())
+}
+
+fn caption_paragraphs(
+    caption: Option<&crate::model::shape::Caption>,
+) -> Result<&Vec<Paragraph>, NativeInteractionError> {
+    caption
+        .map(|caption| &caption.paragraphs)
+        .ok_or(NativeInteractionError::Unsupported(
+            "the object has no caption",
+        ))
 }
 
 fn inline_slots(paragraph: &Paragraph, scalar: usize) -> usize {

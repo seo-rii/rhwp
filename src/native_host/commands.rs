@@ -435,6 +435,16 @@ pub enum NativeEditCommand {
         #[serde(default)]
         extend_selection: bool,
     },
+    /// Move to the start or end of the document. A header, footer or note is a text
+    /// of its own. Extending stays inside the section or cell of the selection.
+    MoveDocumentStart {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    MoveDocumentEnd {
+        #[serde(default)]
+        extend_selection: bool,
+    },
     /// Delete the selection, or up to the previous or next word boundary.
     DeleteWordBackward {},
     DeleteWordForward {},
@@ -624,6 +634,32 @@ pub enum NativeEditCommand {
     EditReference {
         action: super::reference_edit::NativeReferenceAction,
     },
+    /// Split, join, equalize, transpose and calculate tables. The addressed
+    /// cells work like `EditTableGrid`: a rectangle, all cells or a list.
+    EditTableTools {
+        selection: NativeTextSelection,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        cells: Vec<u32>,
+        action: super::table_tools::NativeTableToolAction,
+    },
+    /// Group, order, caption and chart data. Grouping returns the new object
+    /// address as the moved picture.
+    ArrangeObjects {
+        action: super::object_arrange::NativeObjectArrangeAction,
+    },
+    /// Styles, numbering and bullet definitions.
+    EditStyle {
+        action: super::style_edit::NativeStyleAction,
+    },
+    EditMemo {
+        action: super::memo_edit::NativeMemoAction,
+    },
+    /// Section settings and footnote or endnote shapes.
+    EditSection {
+        action: super::section_edit::NativeSectionAction,
+    },
     SetWatermark {
         section: u32,
         text: String,
@@ -757,6 +793,14 @@ impl NativeEditor {
             }
             NativeEditCommand::MoveWordRight { extend_selection } => {
                 let target = self.word_target(false, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::MoveDocumentStart { extend_selection } => {
+                let target = self.document_edge(false, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::MoveDocumentEnd { extend_selection } => {
+                let target = self.document_edge(true, extend_selection)?;
                 self.move_focus(expected_revision, target, extend_selection)?
             }
             NativeEditCommand::DeleteWordBackward {} => {
@@ -995,6 +1039,24 @@ impl NativeEditor {
             }
             NativeEditCommand::EditReference { action } => {
                 self.edit_reference(expected_revision, action)?
+            }
+            NativeEditCommand::EditTableTools {
+                selection,
+                all,
+                cells,
+                action,
+            } => self.edit_table_tools(expected_revision, selection, all, &cells, action)?,
+            NativeEditCommand::ArrangeObjects { action } => {
+                let (outcome, moved) = self.arrange_objects(expected_revision, action)?;
+                moved_picture = moved;
+                outcome
+            }
+            NativeEditCommand::EditStyle { action } => {
+                self.edit_style(expected_revision, action)?
+            }
+            NativeEditCommand::EditMemo { action } => self.edit_memo(expected_revision, action)?,
+            NativeEditCommand::EditSection { action } => {
+                self.edit_section(expected_revision, action)?
             }
             NativeEditCommand::SetWatermark { section, text } => {
                 self.set_watermark(expected_revision, section, &text)?

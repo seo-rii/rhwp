@@ -49,6 +49,7 @@ mod table_formula;
 mod section_ops;
 #[cfg(feature = "wasm-api")]
 mod studio_table_grid;
+mod style_ops;
 mod table_ops;
 // 표 안의 표·글상자 안의 표를 셀 경로로 고치는 호출(…ByPath).
 mod table_path_ops;

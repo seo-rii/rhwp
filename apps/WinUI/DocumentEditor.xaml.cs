@@ -516,7 +516,7 @@ public sealed partial class DocumentEditor : UserControl
             _ = LoadTitleBarLogoAsync();
             _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
                 LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync,
-                LoadStoryCapabilitiesAsync, LoadTypingFeaturesAsync, LoadReferenceFeaturesAsync);
+                LoadStoryCapabilitiesAsync, LoadTypingFeaturesAsync, LoadReferenceFeaturesAsync, LoadEditingToolsAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();
@@ -593,6 +593,7 @@ public sealed partial class DocumentEditor : UserControl
         string section = shown is { Section: uint index, SectionCount: uint total }
             ? $"구역 {index + 1} / {total}" : "";
         string mode = shown is null ? "" :
+            groupedObjects.Count > 0 ? "개체 여러 개 선택" :
             selectedPicture is not null ? "그림 선택" :
             selectedEquation is not null ? "수식 선택" :
             selectedShape is not null ? "도형 선택" :

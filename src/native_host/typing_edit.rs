@@ -101,6 +101,47 @@ impl NativeEditor {
         self.replace_range_with_controls(revision, &selection, control.text())
     }
 
+    /// 문서의 처음이나 끝. 머리말·꼬리말과 주석은 그 글의 처음이나 끝이다. 선택을 늘릴 때는
+    /// 선택할 수 있는 범위인 지금 구역이나 칸을 벗어나지 않는다.
+    pub(super) fn document_edge(
+        &self,
+        end: bool,
+        extend: bool,
+    ) -> Result<NativeTextPosition, NativeHostError> {
+        let core = self.session().document();
+        let mut target = self.selection().focus.clone();
+        target.inline_affinity = 0;
+        if !target.cell_path.is_empty() && !extend && !core.native_is_story_text(&target) {
+            target.cell_path.clear();
+        }
+        let last = |count: usize| {
+            u32::try_from(count.saturating_sub(1)).map_err(|_| {
+                NativeHostError::LimitExceeded("paragraph address range exhausted".into())
+            })
+        };
+        if target.cell_path.is_empty() {
+            let sections = &core.document().sections;
+            if !extend {
+                target.section = if end { last(sections.len())? } else { 0 };
+            }
+            target.paragraph = if end {
+                last(sections[target.section as usize].paragraphs.len())?
+            } else {
+                0
+            };
+        } else {
+            let paragraphs = core.native_text_container(&target)?.len();
+            target.set_leaf_paragraph(if end { last(paragraphs)? } else { 0 });
+        }
+        if end {
+            target.scalar_offset = scalar_len(&core.native_text_paragraph(&target)?.text)?;
+            target.inline_affinity = core.native_inline_slots(&target)?;
+        } else {
+            target.scalar_offset = core.native_story_text_start(&target);
+        }
+        Ok(target)
+    }
+
     /// 낱말 하나를 건너뛴 자리. 문단 끝에서는 이웃 문단으로 넘어간다. 글자처럼 다루는 개체는
     /// 낱말 하나로 친다.
     pub(super) fn word_target(

@@ -1,6 +1,6 @@
 //! 관계형. 탭·줄 바꿈·낱말 이동·덮어쓰기와 표·그림이 든 붙여넣기, 개체가 낀 삭제의 글 순서와
 //! 소속을 검사한다.
-//! 주석 갱신 2026-12-23T23:20:00+09:00.
+//! 주석 갱신 2026-12-24T01:40:16+09:00.
 //! 합성 문서의 글과 컨트롤 소속만 본다. 절대 좌표·쪽수를 고정하지 않으므로 한컴 PDF 대비
 //! Native·fresh WASM raw 시각 측정은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -208,6 +208,41 @@ fn word_moves_stop_at_word_starts_and_cross_paragraphs() {
         );
     }
     assert_eq!(*editor.selection(), range(at(1, 5), at(1, 0)));
+}
+
+#[test]
+fn document_edges_leave_a_cell_but_not_a_selection() {
+    let mut editor = editor("첫 줄\n둘째 줄");
+    select(&mut editor, caret(at(0, 2)));
+    let end = Command::MoveDocumentEnd {
+        extend_selection: false,
+    };
+    let extend = Command::MoveDocumentStart {
+        extend_selection: true,
+    };
+    run(&mut editor, end.clone());
+    assert_eq!(*editor.selection(), caret(at(1, 4)));
+    run(&mut editor, extend.clone());
+    assert_eq!(*editor.selection(), range(at(1, 4), at(0, 0)));
+
+    select(&mut editor, caret(at(1, 4)));
+    paste_objects(&mut editor, TABLE);
+    let inside = in_cell(&editor, 0, 3);
+    select(&mut editor, caret(inside.clone()));
+    run(&mut editor, extend);
+    let start = in_cell(&editor, 0, 0);
+    assert_eq!(*editor.selection(), range(inside, start));
+    run(
+        &mut editor,
+        Command::MoveDocumentStart {
+            extend_selection: false,
+        },
+    );
+    assert_eq!(*editor.selection(), caret(at(0, 0)));
+    run(&mut editor, end);
+    let focus = editor.selection().focus.clone();
+    let last = paragraphs(&editor).len() as u32 - 1;
+    assert_eq!((focus.cell_path.len(), focus.paragraph), (0, last));
 }
 
 #[test]
