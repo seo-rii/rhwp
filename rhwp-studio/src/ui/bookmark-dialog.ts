@@ -275,7 +275,7 @@ export class BookmarkDialog {
     if (!ih) return;
     // 기존 선택 텍스트나 커서 주변 텍스트를 기본 이름으로 제안
     const count = this.bookmarks.length + 1;
-    this.nameInput.value = `책갈피${count}`;
+    this.nameInput.value = t('dialog.bookmark.defaultName', { count });
   }
 
   // ── 동작 ──
@@ -366,7 +366,7 @@ export class BookmarkDialog {
   private doRename(): void {
     if (this.selectedIdx < 0 || this.selectedIdx >= this.bookmarks.length) return;
     const bm = this.bookmarks[this.selectedIdx];
-    const newName = prompt('새 책갈피 이름:', bm.name);
+    const newName = prompt(t('ui.bookmark.dialog.xdd6c7da59'), bm.name);
     if (!newName || newName.trim() === '' || newName === bm.name) return;
     if (newName.trim().length > MAX_BOOKMARK_NAME_LEN) {
       alert(t('dialog.bookmark.doRename.message', { p1: MAX_BOOKMARK_NAME_LEN }));
