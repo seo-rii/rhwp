@@ -88,7 +88,7 @@ public sealed partial class MainWindow
         RefreshButtons();
         try
         {
-            if (await ReadPictureSizeAsync(context.Picture, (uint)limits.MaxDimension) is not { } size ||
+            if (await ReadPicturePropertiesAsync(context.Picture, (uint)limits.MaxDimension) is not { } change ||
                 !ReferenceEquals(selectedPicture, context) || !IsCurrentPicture(context) || page is not { } current)
                 return;
 
@@ -104,8 +104,8 @@ public sealed partial class MainWindow
                 editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(start, start), token);
             }
 
-            EditResult edit = await worker.ResizePictureObjectAsync(current.Target, context.Picture.Address,
-                size.Width, size.Height, token);
+            EditResult edit = await worker.ChangePictureObjectAsync(current.Target, context.Picture.Address,
+                change.Width, change.Height, change.Description, token);
             await RefreshEditedPageAsync(current, edit);
             if (edit.Outcome.DocumentChanged && page is { PageCount: > 0 } updated && updated.Target == edit.Target)
             {
@@ -113,7 +113,7 @@ public sealed partial class MainWindow
                 if (await worker.GetPictureObjectAsync(sheet, context.Picture.Address, token) is { } resized)
                     SelectPictureObject(new PictureContext(sheet, resized));
             }
-            StatusText.Text = edit.Outcome.DocumentChanged ? "그림 크기를 변경했습니다." : "그림 크기가 변경되지 않았습니다.";
+            StatusText.Text = edit.Outcome.DocumentChanged ? "그림 속성을 변경했습니다." : "그림 속성이 변경되지 않았습니다.";
         }
         catch (Exception error)
         {
@@ -127,7 +127,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task<(uint Width, uint Height)?> ReadPictureSizeAsync(NativePictureObject picture, uint limit)
+    private async Task<(uint? Width, uint? Height, string? Description)?> ReadPicturePropertiesAsync(NativePictureObject picture, uint limit)
     {
         NativePictureProperties properties = picture.Properties;
         double maximum = limit / PictureUnitsPerMillimeter;
@@ -154,9 +154,15 @@ public sealed partial class MainWindow
             height.ValueChanged += (_, _) => MatchDimension(width, height.Value * aspect);
         }
 
+        var description = new TextBox
+        {
+            Header = "설명", Text = properties.Description ?? "", PlaceholderText = "화면 낭독기가 읽을 그림의 내용",
+            MaxLength = 4000, TextWrapping = TextWrapping.Wrap, MaxHeight = 96, IsEnabled = picture.CanDescribe,
+        };
+        AutomationProperties.SetAutomationId(description, "PictureDescription");
         var validation = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         AutomationProperties.SetLiveSetting(validation, AutomationLiveSetting.Polite);
-        var fields = new StackPanel { Spacing = 12, Children = { dimensions, keepAspect, validation } };
+        var fields = new StackPanel { Spacing = 12, Children = { dimensions, keepAspect, description, validation } };
         AutomationProperties.SetAutomationId(fields, "PictureProperties");
         if (!picture.CanResize)
         {
@@ -164,18 +170,25 @@ public sealed partial class MainWindow
             validation.Visibility = Visibility.Visible;
         }
 
-        (uint Width, uint Height)? result = null;
-        if (!await PropertyWindow.ShowAsync(this, "그림 속성", fields, picture.CanResize ? Apply : null, height: 210))
+        (uint? Width, uint? Height, string? Description)? result = null;
+        if (!await PropertyWindow.ShowAsync(this, "그림 속성", fields,
+                picture.CanResize || picture.CanDescribe ? Apply : null, height: 290))
             return null;
         return result;
 
         bool Apply()
         {
+            string? text = picture.CanDescribe ? description.Text.Trim() : null;
+            if (!picture.CanResize)
+            {
+                result = (null, null, text);
+                return true;
+            }
             double w = ReadUnits(width, properties.Width);
             double h = ReadUnits(height, properties.Height);
             if (w >= 1 && w <= limit && h >= 1 && h <= limit)
             {
-                result = ((uint)w, (uint)h);
+                result = ((uint)w, (uint)h, text);
                 return true;
             }
             validation.Text = "너비와 높이를 0보다 큰 값으로 입력하세요.";

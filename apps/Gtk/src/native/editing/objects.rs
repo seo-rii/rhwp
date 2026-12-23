@@ -199,6 +199,8 @@ pub struct PictureDimensions {
     pub original_height: u32,
     pub size_protect: bool,
     pub locked: bool,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -209,6 +211,9 @@ pub struct PictureObject {
     pub can_delete: bool,
     pub properties: PictureDimensions,
     pub can_resize: bool,
+    /// 설명을 모르는 엔진에서는 편집하지 않는다.
+    #[serde(default)]
+    pub can_describe: bool,
 }
 
 #[derive(Clone)]
@@ -372,12 +377,13 @@ impl Worker {
         self.editor_receipt(page.index, false, stop)
     }
 
-    pub fn resize_picture(
+    /// 주지 않은 값은 그대로 둔다. 크기와 설명은 한 번에 되돌린다.
+    pub fn change_picture(
         &mut self,
         displayed: Page,
         context: &PictureContext,
-        width: u32,
-        height: u32,
+        size: Option<(u32, u32)>,
+        description: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<EditReceipt> {
         ensure!(
@@ -385,18 +391,36 @@ impl Worker {
             "문서가 바뀌었습니다. 그림 속성을 다시 열어 주세요."
         );
         let info = self.feature_document(displayed, stop)?;
+        let old = &context.picture.properties;
+        let size = size.filter(|size| *size != (old.width, old.height));
+        let description = description
+            .filter(|text| text.trim() != old.description.as_deref().unwrap_or_default());
         ensure!(
-            context.picture.can_resize
-                && (1..=context.maximum).contains(&width)
-                && (1..=context.maximum).contains(&height),
+            size.is_none_or(|(width, height)| {
+                context.picture.can_resize
+                    && (1..=context.maximum).contains(&width)
+                    && (1..=context.maximum).contains(&height)
+            }),
             "그림 크기를 변경할 수 없습니다."
         );
-        let old = &context.picture.properties;
-        if width == old.width && height == old.height {
+        ensure!(
+            description.is_none() || context.picture.can_describe,
+            "그림 설명을 변경할 수 없습니다."
+        );
+        if size.is_none() && description.is_none() {
             return self.editor_receipt(displayed.index, false, stop);
         }
         self.begin_object_edit_at(&info, context.edit_start.as_ref(), stop)?;
-        self.edit_object_command(displayed, json!({"command":"resizePictureObject","picture":context.picture.address,"width":width,"height":height}), stop)
+        let mut command =
+            json!({"command":"resizePictureObject","picture":context.picture.address});
+        if let Some((width, height)) = size {
+            command["width"] = width.into();
+            command["height"] = height.into();
+        }
+        if let Some(description) = description {
+            command["description"] = description.into();
+        }
+        self.edit_object_command(displayed, command, stop)
     }
 
     fn begin_object_edit(
