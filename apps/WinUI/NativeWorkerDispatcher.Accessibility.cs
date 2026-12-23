@@ -9,6 +9,7 @@ internal sealed partial class NativeWorkerDispatcher
     private const int MaxAutomationTextBytes = 512 * 1024;
     private const int MaxAutomationDepth = 8;
     private const int MaxPageBounds = 10_000;
+    private const int MaxAutomationBatches = 8;
     private bool? accessibilitySnapshots;
     private bool accessibilityCellLayout;
     private bool accessibilityPageSnapshots;
@@ -43,12 +44,30 @@ internal sealed partial class NativeWorkerDispatcher
         if (pageScoped)
             request["page"] = page.Page;
 
-        JsonElement reply = Submit(EnsureWorker(), new
+        var paragraphs = new List<DocumentAutomationParagraph>();
+        bool truncated = false;
+        for (int batch = 1; ; batch++)
         {
-            op = "accessibility", target = page.Target, request,
-        }, token);
+            token.ThrowIfCancellationRequested();
+            JsonElement reply = Submit(EnsureWorker(), new
+            {
+                op = "accessibility", target = page.Target, request,
+            }, token);
 
-        return ReadAutomationDocument(reply, page, pageScoped ? page.Page : null);
+            DocumentAutomationSnapshot part = ReadAutomationDocument(reply, page, pageScoped ? page.Page : null);
+            paragraphs.AddRange(part.Paragraphs);
+            truncated |= part.Truncated;
+            if (part.NextNodeOffset is not { } next)
+                break;
+            if (batch == MaxAutomationBatches || next != paragraphs.Count)
+            {
+                truncated = true;
+                break;
+            }
+            request["nodeOffset"] = next;
+        }
+
+        return new DocumentAutomationSnapshot(paragraphs, truncated, pageScoped ? page.Page : null);
     }, cancellation);
 
     private static bool HasCapability(JsonElement report, string name) =>
@@ -106,11 +125,16 @@ internal sealed partial class NativeWorkerDispatcher
             paragraphs.Add(new DocumentAutomationParagraph(node.Key, node.Text, node.TextComplete, cells, bounds));
         }
 
-        return new DocumentAutomationSnapshot(paragraphs, snapshot.Truncated || !snapshot.Complete);
+        // Reaching a request limit is not an omission when the page continues.
+        bool continues = snapshot.NextNodeOffset is not null && snapshot.Nodes.All(node => node.TextComplete) &&
+            snapshot.Limitations is { } limitations && limitations.All(limit => limit is "nodeLimit" or "textLimit");
+        return new DocumentAutomationSnapshot(paragraphs, !continues && (snapshot.Truncated || !snapshot.Complete),
+            expectedPage, snapshot.NextNodeOffset);
     }
 
     private sealed record AutomationData(ulong Revision, ulong FontGeneration, string Scope, uint? Page,
-        AutomationNode[] Nodes, bool Complete, bool Truncated);
+        AutomationNode[] Nodes, bool Complete, bool Truncated, string[]? Limitations = null,
+        int? NextNodeOffset = null);
 
     private sealed record AutomationNode(string Key, string Role, TextPosition Start, string Text,
         bool TextComplete, GridCellData? CellLayout, CaretBounds[]? PageBounds);
