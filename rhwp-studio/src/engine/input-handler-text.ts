@@ -367,8 +367,18 @@ export function handleDelete(this: any, pos: DocumentPosition, inCell: boolean):
   }
 }
 
+/** 입력 요소에 비춘 문단을 뺀, 사용자가 새로 넣은 글. */
+export function typedText(this: any): string {
+  return this.textMirror ? this.textMirror.typedText() : this.textarea.value;
+}
+
+export function setTypedText(this: any, value: string): void {
+  if (this.textMirror) this.textMirror.setTypedText(value);
+  else this.textarea.value = value;
+}
+
 function clearCellBlockLetterImeFollowup(this: any): void {
-  this.textarea.value = '';
+  setTypedText.call(this, '');
   this.isComposing = false;
   this.compositionAnchor = null;
   this.compositionLength = 0;
@@ -396,12 +406,12 @@ export function onCompositionStart(this: any): void {
     && this.getNonEmptyHeaderFooterSelection()
   ) {
     if (!this.beginHeaderFooterSelectionComposition()) {
-      this.textarea.value = '';
+      setTypedText.call(this, '');
       return;
     }
   } else if (!this.cursor.isInHeaderFooter() && this.cursor.hasSelection()) {
     if (!this.canDeleteSelectionInFormMode?.()) {
-      this.textarea.value = '';
+      setTypedText.call(this, '');
       return;
     }
     this.deleteSelection();
@@ -415,7 +425,7 @@ export function onCompositionStart(this: any): void {
     basePos = this.prepareClickHereInputPosition?.() ?? basePos;
   }
   if (!this.canInsertTextInFormMode?.(basePos)) {
-    this.textarea.value = '';
+    setTypedText.call(this, '');
     this.isComposing = false;
     this.compositionAnchor = null;
     this.compositionLength = 0;
@@ -462,7 +472,7 @@ function stillAtComposition(ih: any, anchor: DocumentPosition, length: number, t
 }
 
 export function onCompositionEnd(this: any, event?: CompositionEvent): void {
-  if (this._cellBlockLetterImeGuard?.consume('compositionend', this.textarea.value)) {
+  if (this._cellBlockLetterImeGuard?.consume('compositionend', typedText.call(this))) {
     clearCellBlockLetterImeFollowup.call(this);
     return;
   }
@@ -494,7 +504,7 @@ export function onCompositionEnd(this: any, event?: CompositionEvent): void {
   this.compositionAnchor = null;
   this.compositionLength = 0;
   this.compositionBodyLogical = false;
-  this.textarea.value = '';
+  setTypedText.call(this, '');
   this.caret.hideComposition();
   this.updateCaret();
   this.resetRawTextMutationEffects();
@@ -632,7 +642,7 @@ export function finishIOSInput(this: any): void {
   this._iosCommittedText = '';
   this._iosBeforePageIndex = undefined;
   this._iosRequiresFullRefresh = false;
-  this.textarea.value = '';
+  setTypedText.call(this, '');
   if (text) this.executeOperation({ kind: 'record', command: iosInsertCommand.call(this, anchor, text, requestedOffset) });
 }
 
@@ -671,13 +681,13 @@ function applyIOSBufferCorrection(this: any, value: string): void {
 export function onInput(this: any, e?: InputEvent, committed?: string): void {
   if (!this.active) return;
 
-  if (this._cellBlockLetterImeGuard?.consume('input', this.textarea.value)) {
+  if (this._cellBlockLetterImeGuard?.consume('input', typedText.call(this))) {
     e?.preventDefault();
     clearCellBlockLetterImeFollowup.call(this);
     return;
   }
 
-  const value = normalizeTextNewlines(this.textarea.value);
+  const value = normalizeTextNewlines(typedText.call(this));
   const text = committed ?? (this.isComposing && this.compositionAnchor && !this._isIOS
     && e?.inputType === 'insertCompositionText' ? hangulCompositionText(value, e.data) : value);
 
@@ -687,7 +697,7 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
     let anchor = this.compositionAnchor;
     const beforePageIndex = this.cursor.getRect()?.pageIndex;
     if (!this.canInsertTextInFormMode?.(anchor)) {
-      this.textarea.value = '';
+      setTypedText.call(this, '');
       return;
     }
     // Chrome은 확정 직전 같은 조합 문자열을 input으로 다시 보낸다. 문서와 캐럿이
@@ -728,7 +738,7 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
       if (this.compositionBodyLogical) {
         // 이 경로는 조각을 복구했으므로 같은 앵커에서 다음 조합 갱신을 받는다.
         console.warn('[InputHandler] 개체 뒤 조합 갱신 실패 — 이전 입력 유지:', err);
-        this.textarea.value = this._lastCompositionText || '';
+        setTypedText.call(this, this._lastCompositionText || '');
         this.prepareTextMutationBeforeCursor(IMMEDIATE_TEXT_MUTATION_EFFECTS);
         this.afterEdit();
         return;
@@ -759,7 +769,7 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
         this.replaceTextAtRaw(anchor, 0, text);
       } catch (err2) {
         console.warn('[InputHandler] 조합 재정박 삽입 실패 — 이번 업데이트 무시:', err2);
-        this.textarea.value = '';
+        setTypedText.call(this, '');
         return;
       }
     }
@@ -797,7 +807,7 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
   // 두 문자소로 바꾼다. 확정 앞부분과 마지막 조합만 분리해 역연산으로 기록한다.
   if (this._isIOS && !this.isComposing) {
     // contentEditable의 줄 끝 공백은 다음 입력까지 NBSP로 표현된다.
-    const value = normalizeTextNewlines(this.textarea.value).replace(/\u00a0/g, ' ');
+    const value = normalizeTextNewlines(typedText.call(this)).replace(/\u00a0/g, ' ');
     if (!this._iosAnchor) {
       if (!value) return;
       this._iosRequiresFullRefresh = false;
@@ -878,11 +888,11 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
   // 각주/머리말꼬리말 모드에서 조합 완료 직후 동일 텍스트가 오면 무시
   if (this._lastComposedText && text === this._lastComposedText) {
     this._lastComposedText = '';
-    this.textarea.value = '';
+    setTypedText.call(this, '');
     return;
   }
   this._lastComposedText = '';
-  this.textarea.value = '';
+  setTypedText.call(this, '');
 
   // 머리말/꼬리말 편집 모드
   if (this.cursor.isInHeaderFooter()) {
@@ -920,7 +930,7 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
 
   // 누름틀 정규화는 선택을 해제할 수 있으므로 지원 범위를 먼저 검사한다.
   if (this.cursor.hasSelection() && !this.canDeleteSelectionInFormMode?.()) {
-    this.textarea.value = '';
+    setTypedText.call(this, '');
     return;
   }
 
@@ -935,7 +945,7 @@ export function onInput(this: any, e?: InputEvent, committed?: string): void {
     refreshClickHereGuide = this.isClickHereGuidePosition?.(insertPos) === true;
   }
   if (!this.canInsertTextInFormMode?.(insertPos)) {
-    this.textarea.value = '';
+    setTypedText.call(this, '');
     return;
   }
   // [#4162] 선택 없이 지정한 서식은 예약(pending)돼 있다 — 있으면 삽입 커맨드에 실어 보낸다.
