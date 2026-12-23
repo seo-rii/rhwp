@@ -227,6 +227,11 @@
       "format": "cases-v1"
     },
     {
+      "path": "mydocs/pr/assets/institution-086/print-receipts.json",
+      "sha256": "70d6b1c4484bcde5a31abc53c8dca6a214054902cec42f673bcd580c1df3ea0f",
+      "format": "cases-v1"
+    },
+    {
       "path": "mydocs/pr/assets/issues-oldest-batch20-20261222/10662/print-receipts.json",
       "sha256": "de5f2c0d5783487d61e32664ed7630ddc3ca869109c4d6783f0f49c507c6f02b",
       "format": "cases-v1"
