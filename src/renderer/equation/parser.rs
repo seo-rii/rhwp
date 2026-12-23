@@ -72,6 +72,9 @@ pub struct EqParser {
     document_terms: bool,
     /// 구형 표시 세대의 잘못된 열 인자는 앞 항도 포함해 수식을 무효화한다.
     legacy_display: bool,
+    /// 현대 문서는 직접 입력한 U+2032와 prime 명령을 같은 기호로 읽는다.
+    /// 구형 표시와 선택 문자열이 생략된 구형 글꼴은 일반 글자의 전진을 유지한다.
+    direct_primes: bool,
     term_limit: usize,
     /// 독립 Print의 명령형 첨자 오류는 중첩 그룹/행을 포함한 수식 전체에 적용된다.
     invalid_document_script: bool,
@@ -100,6 +103,7 @@ impl EqParser {
             paren_match,
             document_terms: false,
             legacy_display: false,
+            direct_primes: false,
             term_limit,
             invalid_document_script: false,
             stopped_document_input: false,
@@ -127,6 +131,7 @@ impl EqParser {
     pub(crate) fn for_document(tokens: Vec<Token>) -> Self {
         Self {
             document_terms: true,
+            direct_primes: true,
             ..Self::new(tokens)
         }
     }
@@ -137,6 +142,7 @@ impl EqParser {
     ) -> Self {
         Self {
             legacy_display: equation.uses_legacy_display(),
+            direct_primes: !equation.uses_legacy_display() && !equation.uses_implicit_legacy_font(),
             ..Self::for_document(tokens)
         }
     }
