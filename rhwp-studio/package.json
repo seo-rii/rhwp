@@ -63,6 +63,7 @@
     "e2e:selection-layout": "node e2e/run-with-vite.mjs -- node e2e/selection-layout-issue8103.test.mjs --mode=headless",
     "e2e:home-end-key": "node e2e/home-end-key.test.mjs --mode=headless",
     "e2e:header-footer-tab": "node e2e/run-with-vite.mjs -- node e2e/header-footer-tab-key.test.mjs --mode=headless",
+    "e2e:long-selection": "node e2e/run-with-vite.mjs -- node e2e/long-selection-visible-pages.test.mjs --mode=headless",
     "e2e:paragraph-restructure": "node e2e/run-with-vite.mjs -- node e2e/body-paragraph-restructure-metrics.test.mjs --mode=headless",
     "e2e:issue-10604": "node e2e/run-with-vite.mjs -- node e2e/body-char-format-batch-issue10604.test.mjs --mode=headless",
     "e2e:page-text-accessibility": "node e2e/run-with-vite.mjs -- node e2e/page-text-accessibility.test.mjs --mode=headless",
@@ -107,6 +108,9 @@
     "e2e:manifest-check": "python3 ../scripts/check_e2e_manifest.py",
     "e2e:undo-delete-fragment-bytes": "node e2e/undo-delete-fragment-bytes.test.mjs --mode=headless",
     "e2e:undo-depth": "node e2e/run-with-vite.mjs -- node e2e/undo-depth-issue5769.test.mjs --mode=headless",
+    "e2e:i18n-language": "node e2e/run-with-vite.mjs -- node e2e/i18n-language-issue5852.test.mjs --mode=headless",
+    "e2e:i18n-live-locale-audit": "node e2e/run-with-vite.mjs -- node e2e/i18n-live-locale-audit.test.mjs --mode=headless",
+    "e2e:issue-10689": "node e2e/run-with-vite.mjs -- node e2e/viewport-invalid-font-issue10689.test.mjs --mode=headless",
     "e2e:responsive": "node e2e/run-with-vite.mjs -- node e2e/responsive.test.mjs --mode=headless",
     "e2e:issue-6053": "node e2e/run-with-vite.mjs -- node e2e/chart-data-structure-issue6053.test.mjs --mode=headless",
     "e2e:issue-4117-border-hover": "node e2e/run-with-vite.mjs -- node e2e/table-border-hover-resize-issue4117.test.mjs --mode=headless",
@@ -118,6 +122,8 @@
     "e2e:issue-8102": "node e2e/run-with-vite.mjs -- node e2e/cell-target-issue8102.test.mjs --mode=headless",
     "e2e:issue-8905": "node e2e/run-with-vite.mjs -- node e2e/about-dialog-issue8905.test.mjs --mode=headless",
     "e2e:select-all-cmd-a": "node e2e/run-with-vite.mjs -- node e2e/select-all-cmd-a.test.mjs --mode=headless",
+    "e2e:special-space-shortcuts": "node e2e/run-with-vite.mjs -- node e2e/special-space-shortcuts.test.mjs --mode=headless",
+    "e2e:hangul-2022-shortcuts": "node e2e/run-with-vite.mjs -- node e2e/hangul-2022-shortcuts.test.mjs --mode=headless",
     "e2e:glyph-outline-portable-geometry": "node e2e/run-with-vite.mjs -- node e2e/glyph-outline-portable-geometry.test.mjs"
   },
   "devDependencies": {
