@@ -84,7 +84,8 @@ public sealed partial class DocumentEditor
                 else if (directEditing && editorInfo?.Selection is { } selectedText)
                 {
                     textContext = true;
-                    var caret = await worker.CaretAsync(current.Target, selectedText.Focus, token);
+                    var caret = await worker.CaretAsync(current.Target, selectedText.Focus, token,
+                        StoryPageHint(current, selectedText.Focus));
                     if (caret is not null) PlaceAt(caret.Page, new(caret.X, caret.Y, 0, caret.Height));
                 }
                 return;
@@ -161,6 +162,7 @@ public sealed partial class DocumentEditor
             textContext = await MovePointerSelectionAsync(current, location, extend: false);
         });
 
+        NativeStoryKind? noteMarker = textContext ? await FindContextNoteAsync(current) : null;
         if (!DocumentActionsAvailable || page?.Target != current.Target)
             return;
 
@@ -181,6 +183,7 @@ public sealed partial class DocumentEditor
                 menu.Items.Add(ContextAction("표 삽입…", "ContextInsertTable", OnInsertTableClicked, true));
             if (InsertPictureMenuItem.IsEnabled)
                 menu.Items.Add(ContextAction("그림 삽입…", "ContextInsertPicture", OnInsertPictureClicked, true));
+            AddStoryContextActions(menu, noteMarker);
             menu.Items.Add(new MenuFlyoutSeparator());
         }
 
@@ -266,14 +269,15 @@ public sealed partial class DocumentEditor
         var rectangles = directGeometry is { } drawn && drawn.Target == current.Target &&
             drawn.FontGeneration == current.FontGeneration && SamePosition(drawn.Range.Anchor, range.Anchor) &&
             SamePosition(drawn.Range.Focus, range.Focus) ? drawn.Selection :
-            await worker.GetSelectionRectanglesAsync(current, range, CancellationToken.None);
+            await worker.GetSelectionRectanglesAsync(current, range, CancellationToken.None,
+                StoryPageHint(current, range.Focus));
         if (rectangles.Any(r => r.Page == current.Page && ContainsContextPoint(r.Bounds, location))) return true;
         if (rectangles.Any(r => r.Page == current.Page && r.Bounds.Width > 0 &&
             location.Y >= r.Bounds.Y && location.Y <= r.Bounds.Y + r.Bounds.Height)) return false;
 
         // A number, trailing space, or line break can belong to the selection
         // without producing ink. Use its logical position only on the actual line.
-        var hit = await worker.HitTestAsync(current, location.X, location.Y, CancellationToken.None);
+        var hit = await HitActiveTextAsync(current, location, extend: false, CancellationToken.None);
         if (hit?.Caret is not { Height: > 0 } caret || caret.Page != current.Page ||
             location.Y < caret.Y || location.Y > caret.Y + caret.Height ||
             Math.Abs(location.X - caret.X) > caret.Height || hit.Position.Section != range.Anchor.Section)

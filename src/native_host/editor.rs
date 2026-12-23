@@ -277,8 +277,21 @@ impl NativeEditor {
         self.session.check_revision(expected_revision)?;
         self.require_no_composition()?;
         Self::validate_selection(&self.session.core, &selection)?;
-        self.adopt_non_typing_selection(selection);
+        self.adopt_non_typing_selection(self.after_note_number(selection));
         Ok(self.outcome(false, false))
+    }
+
+    /// A note paragraph starts with its automatic number and placeholder. The
+    /// caret stays behind them, so typing and deletion cannot break the number.
+    fn after_note_number(&self, mut selection: NativeTextSelection) -> NativeTextSelection {
+        for position in [&mut selection.anchor, &mut selection.focus] {
+            let start = self.session.core.native_story_text_start(position);
+            if position.scalar_offset < start {
+                position.scalar_offset = start;
+                position.inline_affinity = 0;
+            }
+        }
+        selection
     }
 
     fn adopt_non_typing_selection(&mut self, selection: NativeTextSelection) {
@@ -735,6 +748,11 @@ impl NativeEditor {
         // Resolve through the editable path to check every ancestor cell's
         // protection before any mutation, including a join through the range.
         core.native_editable_text_paragraph(start)?;
+        if start.scalar_offset < core.native_story_text_start(start) {
+            return Err(NativeHostError::Unsupported(
+                "the automatic note number cannot be edited as text".into(),
+            ));
+        }
         if first == last {
             return Self::check_inline_deletion_protection(core, selection);
         } else {

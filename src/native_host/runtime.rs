@@ -286,6 +286,11 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
     },
+    /// Read-only details for editor menus and dialogs.
+    DocumentQuery {
+        target: NativeRuntimeTarget,
+        query: super::document_query::NativeDocumentQuery,
+    },
     HeaderFooter {
         target: NativeRuntimeTarget,
         page: u32,
@@ -427,19 +432,30 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
     },
+    /// `page` picks the page of a header or footer that is drawn on many pages.
     CaretRect {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
+        #[serde(default)]
+        page: Option<u32>,
     },
     HitTest {
         target: NativeRuntimeTarget,
         page: u32,
         x: f64,
         y: f64,
+        /// Enter header and footer text. The default leaves both areas inert.
+        #[serde(default)]
+        header_footer: bool,
+        /// Keep the hit inside the header, footer or note of this position.
+        #[serde(default)]
+        within: Option<NativeTextPosition>,
     },
     SelectionRects {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+        #[serde(default)]
+        page: Option<u32>,
     },
     CloseDocument {
         target: NativeRuntimeTarget,
@@ -1022,6 +1038,15 @@ impl NativeRuntimeCommand {
                     crate::document_core::native_interaction::NativeCellPathEntry,
                 >())
                 .and_then(|bytes| bytes.checked_add(action.retained_bytes())),
+            Self::DocumentQuery { .. } => Some(super::document_query::MAX_DOCUMENT_QUERY_BYTES),
+            Self::HitTest { within, .. } => within.as_ref().map_or(Some(0), |position| {
+                position
+                    .cell_path
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeCellPathEntry,
+                    >())
+            }),
             Self::AgentInspect {
                 query:
                     super::agent_document::NativeAgentQuery::TableCell { position, .. }
@@ -1267,6 +1292,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         paragraph_styles: NativeParagraphStyles,
     },
+    DocumentQuery {
+        target: NativeRuntimeTarget,
+        data: String,
+    },
     HeaderFooter {
         target: NativeRuntimeTarget,
         header_footer: NativeHeaderFooter,
@@ -1453,6 +1482,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
             Self::PageBorderFill { .. } => "PageBorderFill",
+            Self::DocumentQuery { .. } => "DocumentQuery",
             Self::HeaderFooter { .. } => "HeaderFooter",
             Self::Watermark { .. } => "Watermark",
             Self::TableObject { .. } => "TableObject",

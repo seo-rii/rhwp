@@ -426,7 +426,7 @@ public sealed partial class DocumentEditor
             }
         }
 
-        hit ??= await worker.HitTestAsync(current, location.X, location.Y, token);
+        hit ??= await HitActiveTextAsync(current, location, extend, token);
         if (hit?.Caret?.Page != current.Page)
         {
             if (extend)
@@ -517,6 +517,8 @@ public sealed partial class DocumentEditor
         }
         preferredX = null;
         directEditing = true;
+        if (!extend)
+            AdoptStory(hit.Caret);
         await UpdateDirectGeometryAsync(followCaret: false, focus: !extend);
         return true;
     }
@@ -965,7 +967,7 @@ public sealed partial class DocumentEditor
             return;
         }
 
-        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
+        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args) || TryLeaveStoryKey(args))
         {
             args.Handled = true;
             return;
@@ -995,7 +997,7 @@ public sealed partial class DocumentEditor
         }
 
         if (!control && args.Key == VirtualKey.Tab &&
-            editorInfo?.Selection?.Focus is { CellPath.Length: > 0 } tabFocus && !InShapeParagraph(tabFocus))
+            editorInfo?.Selection?.Focus is { } tabFocus && InTableCell(tabFocus) && !InShapeParagraph(tabFocus))
         {
             args.Handled = true;
             EmptyInputControl();
@@ -1092,11 +1094,13 @@ public sealed partial class DocumentEditor
 
         ulong? caretViewport = CaptureCaretViewport();
         CancellationToken token = CancellationToken.None;
-        PageCaret? caret = await worker.CaretAsync(current.Target, selection.Focus, token);
+        uint? editedPage = StoryPageHint(current, selection.Focus);
+        PageCaret? caret = await worker.CaretAsync(current.Target, selection.Focus, token, editedPage);
         SelectionRectangle[] rectangles = SamePosition(selection.Anchor, selection.Focus) ? [] :
-            await worker.GetSelectionRectanglesAsync(current, selection, token);
+            await worker.GetSelectionRectanglesAsync(current, selection, token, editedPage);
         if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
             return;
+        AdoptStory(caret);
 
         directGeometry = (current.Target, current.FontGeneration, selection, caret, rectangles);
         if (caret is not null && pendingEditPaint?.Target == current.Target)
@@ -1183,6 +1187,7 @@ public sealed partial class DocumentEditor
         presentationMetrics?.CancelInput();
         shapeTextOwner = null;
         directEditing = false;
+        AdoptStory(null, leave: true);
         directCaretUpdatesPending = 0;
         pendingCaretViewport = null;
         compositionCaretViewport = null;

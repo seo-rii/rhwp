@@ -40,8 +40,10 @@ public sealed partial class DocumentEditor
         InsertHyperlinkMenuItem.IsEnabled = DocumentActionsAvailable && ReferenceRange(hyperlink: true) is not null;
         bool bodyCaret = DocumentActionsAvailable && ReferenceRange(hyperlink: false) is not null;
         InsertBookmarkMenuItem.IsEnabled = bodyCaret;
-        InsertFootnoteMenuItem.IsEnabled = bodyCaret;
-        InsertEndnoteMenuItem.IsEnabled = bodyCaret && endnoteTextAvailable;
+        // 새 엔진은 표 칸에도 주석을 넣고 바로 그 글로 들어간다.
+        bool noteCaret = storyTextAvailable ? DocumentActionsAvailable && CanInsertNote : bodyCaret;
+        InsertFootnoteMenuItem.IsEnabled = noteCaret;
+        InsertEndnoteMenuItem.IsEnabled = noteCaret && endnoteTextAvailable;
         InsertFieldMenuItem.IsEnabled = bodyCaret;
         PageRestartNumberMenuItem.IsEnabled = bodyCaret;
     }
@@ -53,6 +55,11 @@ public sealed partial class DocumentEditor
         bool endnote = ReferenceEquals(sender, InsertEndnoteMenuItem);
         if (endnote && !endnoteTextAvailable)
             return;
+        if (storyTextAvailable && !hyperlink && !bookmark)
+        {
+            await InsertNoteAsync(endnote);
+            return;
+        }
 
         await RunReferenceDialogAsync(hyperlink, async root =>
         {

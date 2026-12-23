@@ -39,7 +39,8 @@ public sealed partial class DocumentEditor
             headerFooterEditAvailable ? Visibility.Visible : Visibility.Collapsed;
         bool available = DocumentActionsAvailable && page is not null;
         HeaderEditMenuItem.IsEnabled = FooterEditMenuItem.IsEnabled = headerFooterEditAvailable && available;
-        HeaderFooterFieldsMenu.Visibility = headerFooterFieldsAvailable ? Visibility.Visible : Visibility.Collapsed;
+        HeaderFooterFieldsMenu.Visibility = headerFooterFieldsAvailable && !storyTextAvailable
+            ? Visibility.Visible : Visibility.Collapsed;
         HeaderFooterFieldsMenu.IsEnabled = headerFooterFieldsAvailable && available;
         WatermarkEditMenuItem.Visibility = watermarkEditAvailable ? Visibility.Visible : Visibility.Collapsed;
         WatermarkEditMenuItem.IsEnabled = watermarkEditAvailable && available;
@@ -54,7 +55,10 @@ public sealed partial class DocumentEditor
         bool isHeader = ReferenceEquals(sender, HeaderEditMenuItem) || ReferenceEquals(sender, HeaderFieldMenuItem);
         if (!ReferenceEquals(sender, HeaderFieldMenuItem) && !ReferenceEquals(sender, FooterFieldMenuItem))
         {
-            await BeginPageAreaEditAsync(isHeader ? PageEditArea.Header : PageEditArea.Footer);
+            if (storyTextAvailable)
+                await OpenHeaderFooterStoryAsync(isHeader);
+            else
+                await BeginPageAreaEditAsync(isHeader ? PageEditArea.Header : PageEditArea.Footer);
             return;
         }
 

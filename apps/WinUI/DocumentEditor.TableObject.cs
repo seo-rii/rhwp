@@ -45,7 +45,7 @@ public sealed partial class DocumentEditor
         if (position is null && !borderOnly)
         {
             TextHit? hit = await worker.HitTestAsync(current, location.X, location.Y, token);
-            position = hit is { Caret.Page: var hitPage, Position.CellPath.Length: 1 } && hitPage == current.Page ? hit.Position :
+            position = hit is { Caret: { Page: var hitPage, Story: null }, Position.CellPath.Length: 1 } && hitPage == current.Page ? hit.Position :
                 (await worker.SelectTableCellsAsync(current, token, point: point))?.Focus;
         }
         if (position is not { CellPath.Length: 1 })

@@ -77,8 +77,8 @@ public sealed partial class DocumentEditor
             return false;
 
         if (args.Key == VirtualKey.F5 &&
-            (selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus is { CellPath.Length: > 0 } focus &&
-                !InShapeParagraph(focus))))
+            (selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus is { } focus &&
+                InTableCell(focus) && !InShapeParagraph(focus))))
         {
             EnqueueDirectEdit(AdvanceTableCellBlockAsync);
             return true;

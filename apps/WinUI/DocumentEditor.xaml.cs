@@ -513,7 +513,8 @@ public sealed partial class DocumentEditor : UserControl
             _ = RefreshRecentDocumentsAsync();
             _ = LoadTitleBarLogoAsync();
             _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
-                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync);
+                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync,
+                LoadStoryCapabilitiesAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();
@@ -576,6 +577,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshInsertActions();
         RefreshPageSetupAction();
         RefreshHeaderFooterActions();
+        RefreshStoryActions();
         RefreshEditorViewMarks(available);
         RefreshEditorMenuActions(available);
     }
@@ -593,7 +595,8 @@ public sealed partial class DocumentEditor : UserControl
             selectedEquation is not null ? "수식 선택" :
             selectedShape is not null ? "도형 선택" :
             selectedTable is not null ? "표 선택" :
-            selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :
+            selectedTableCells is not null || (directEditing && InTableCell(editorInfo?.Selection?.Focus)) ? "표 편집" :
+            directEditing && activeStory is { } story ? story.Label + " 편집" :
             directEditing ? "편집" : "보기";
         SetStatusNumber(PagePositionButton, pages);
         SetStatusNumber(DocumentSectionButton, section);

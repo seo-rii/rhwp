@@ -241,6 +241,12 @@ if (args is ["--live-property-contract-only"])
     return;
 }
 
+if (args is ["--story-contract-only"])
+{
+    await StorySmoke.RunAsync();
+    return;
+}
+
 if (args is ["--table-object-contract-only"])
 {
     await TableObjectSmoke.RunAsync();
@@ -378,6 +384,7 @@ catch (OperationCanceledException)
 await EditorSmoke.RunAsync(args[1]);
 await LocalAgentSmoke.CheckPageWorkerAsync(args[1]);
 await DirectEditSmoke.RunAsync();
+await StorySmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();

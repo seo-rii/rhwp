@@ -76,10 +76,11 @@ internal sealed partial class NativeWorkerDispatcher
     }, cancellation);
 
     public Task<SelectionRectangle[]> GetSelectionRectanglesAsync(PageInfo page, TextSelection selection,
-        CancellationToken cancellation) => Dispatch(token =>
+        CancellationToken cancellation, uint? storyPage = null) => Dispatch(token =>
     {
-        JsonElement reply = Submit(EnsureWorker(),
-            new { op = "selectionRects", target = page.Target, selection }, token, interactive: true);
+        JsonElement reply = Submit(EnsureWorker(), storyPage is null
+            ? new { op = "selectionRects", target = page.Target, selection }
+            : new { op = "selectionRects", target = page.Target, selection, page = storyPage }, token, interactive: true);
         if (reply.GetProperty("kind").GetString() != "selectionRects" ||
             Read<DocumentTarget>(reply.GetProperty("target")) != page.Target)
             throw new InvalidDataException("Native 선택 영역 응답의 문서가 바뀌었습니다.");

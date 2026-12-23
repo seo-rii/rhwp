@@ -15,8 +15,9 @@
 
 1. **머리말·꼬리말과 각주·미주 직접 편집**
    - `native_interaction.rs`의 위치 해석, 커서·선택 좌표, 위아래 이동을 넓힌다.
-   - `hitTestStory`, `openHeaderFooter`, `deleteHeaderFooter`, `applyHeaderFooterTemplate`,
-     `insertHeaderFooterField`, `setHeaderFooterHidden`, 각주·미주 열기를 더한다.
+   - 명령 `editStory`에 머리말·꼬리말 열기, 지우기, 꾸밈 틀, 필드 넣기, 각주·미주 넣기, 열기,
+     지우기, 나가기, 감추기 동작을 둔다. 앱이 창과 단추를 채울 정보는 조회 `documentQuery`로 읽는다.
+   - `hitTest`는 `headerFooter`와 `within`을, `caretRect`와 `selectionRects`는 `page`를 받는다.
    - WinUI에서 두 번 눌러 들어가고 본문을 누르거나 Esc로 나온다.
 2. **기본 입력과 붙여넣기**
    - 탭, 줄 바꿈, 단어 단위 이동, 덮어쓰기를 명령으로 더한다.

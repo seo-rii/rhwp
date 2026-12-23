@@ -35,6 +35,7 @@ public sealed partial class DocumentEditor
             return;
 
         bool canInsert = DocumentActionsAvailable && TryGetInsertionCaret(true, out _, out _);
+        // 머리말·꼬리말과 주석 글도 표 칸처럼 본문 밖 문단이다.
         bool inCell = editorInfo?.Selection?.Focus.CellPath.Length > 0;
         bool hasPictureInsertion = pictureLimits is { InputBytes: > 0 };
         InsertTableMenuItem.Visibility = tableLimits is not null ? Visibility.Visible : Visibility.Collapsed;

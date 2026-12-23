@@ -296,6 +296,10 @@
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditHeader" />
                     <MenuFlyoutItem x:Name="FooterEditMenuItem" Text="꼬리말 편집…" Click="OnHeaderFooterClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="EditFooter" />
+                    <MenuFlyoutSubItem x:Name="HeaderFooterManageMenu" Text="머리말·꼬리말 관리" Visibility="Collapsed"
+                                       IsEnabled="False" AutomationProperties.AutomationId="ManageHeaderFooter" />
+                    <MenuFlyoutItem x:Name="PageHideMenuItem" Text="감추기…" Click="OnPageHideClicked"
+                                    Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="PageHide" />
                     <MenuFlyoutSubItem x:Name="HeaderFooterFieldsMenu" Text="머리말·꼬리말 필드" Visibility="Collapsed"
                                        IsEnabled="False" AutomationProperties.AutomationId="HeaderFooterFields">
                         <MenuFlyoutItem x:Name="HeaderFieldMenuItem" Text="머리말에 삽입…" Click="OnHeaderFooterClicked"
@@ -426,6 +430,10 @@
                                 HorizontalAlignment="Left" Margin="4,0,0,0" Background="Transparent"
                                 DefaultLabelPosition="Collapsed" ClosedDisplayMode="Compact" IsDynamicOverflowEnabled="True"
                                 AutomationProperties.Name="표 도구 모음" AutomationProperties.AutomationId="TableContextToolbar" />
+                    <CommandBar x:Name="StoryToolbar" Grid.Column="1" Visibility="Collapsed"
+                                HorizontalAlignment="Left" Margin="4,0,0,0" Background="Transparent"
+                                DefaultLabelPosition="Right" ClosedDisplayMode="Compact" IsDynamicOverflowEnabled="True"
+                                AutomationProperties.Name="머리말·꼬리말과 주석 도구 모음" AutomationProperties.AutomationId="StoryToolbar" />
                 </Grid>
             </Border>
             <Border x:Name="FormattingToolbar" Visibility="Collapsed"

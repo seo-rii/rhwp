@@ -879,6 +879,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             NativeRuntimeOutput::Watermark { target, watermark } => {
                 json!({"ok":true,"kind":"watermark","target":target,"watermark":watermark})
             }
+            NativeRuntimeOutput::DocumentQuery { target, data } => {
+                json!({"ok":true,"kind":"documentQuery","target":target,"data":serde_json::from_str::<Value>(&data).map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?})
+            }
             NativeRuntimeOutput::HeaderFooter {
                 target,
                 header_footer,
@@ -1369,6 +1372,8 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["pageBorderFill"] = true.into();
         capabilities["pageLayoutCommands"] = true.into();
         capabilities["headerFooterEdit"] = true.into();
+        capabilities["storyTextEditing"] = true.into();
+        capabilities["documentQuery"] = true.into();
         capabilities["watermarkEdit"] = true.into();
         capabilities["workerClearCaches"] = true.into();
         capabilities["workerBackgroundPdf"] = cfg!(feature = "native-skia").into();
