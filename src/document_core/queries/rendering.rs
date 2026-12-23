@@ -5994,6 +5994,7 @@ impl DocumentCore {
     }
 
     pub(crate) fn paginate_if_needed(&mut self) {
+        self.sync_inline_object();
         if !self.batch_mode {
             self.paginate();
         }
