@@ -130,7 +130,7 @@ internal sealed partial class NativeWorkerDispatcher
 
             DocumentAutomationCell[] cells = region.Anchor is { } anchor
                 ? ReadCells(anchor.Position, depth => anchor.CellLayouts?.ElementAtOrDefault(depth) is { IsValid: true } grid
-                    ? grid : null)
+                    ? grid : null, anchor.CellLayouts?.Length)
                 : [];
             regions.Add(new DocumentAutomationRegion(region.Key, region.Kind, region.NodeIndex, region.Label, cells,
                 ReadBounds(region.PageBounds),
@@ -173,9 +173,12 @@ internal sealed partial class NativeWorkerDispatcher
         Dispatch(token => AdoptEditOutcome(expected,
             SubmitEditCommand(expected, new { command = "setFormControl", form, change }, token)), cancellation);
 
-    private static DocumentAutomationCell[] ReadCells(TextPosition position, Func<int, GridCellData?> layout)
+    /// A path can end in a text box, header or footer, which is no table: only the
+    /// leading <paramref name="tables"/> steps are cells.
+    private static DocumentAutomationCell[] ReadCells(TextPosition position, Func<int, GridCellData?> layout,
+        int? tables = null)
     {
-        var cells = new DocumentAutomationCell[position.CellPath.Length];
+        var cells = new DocumentAutomationCell[Math.Min(position.CellPath.Length, tables ?? int.MaxValue)];
         string container = FormattableString.Invariant($"s{position.Section}/p{position.Paragraph}");
         for (int depth = 0; depth < cells.Length; depth++)
         {
