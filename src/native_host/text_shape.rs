@@ -637,6 +637,30 @@ impl NativeEditor {
         ))
     }
 
+    /// 첫 줄은 그대로 두고 둘째 줄부터 캐럿 자리에서 시작하게 한다.
+    pub(super) fn set_hanging_indent(
+        &mut self,
+        revision: u64,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let selection = self.selection().clone();
+        let core = self.session().document();
+        let mut start = selection.focus.clone();
+        start.scalar_offset = core.native_story_text_start(&start);
+        start.inline_affinity = 0;
+        let caret = core.native_caret_rect(&selection.focus)?;
+        let first = core.native_caret_rect(&start)?;
+        // 문단 길이는 맨 아래 비트가 단위 표지라서 HWPUNIT의 두 배로 적는다.
+        let units = ((caret.x - first.x).max(0.0) * 75.0).round() as i64 * 2;
+        self.format_text_shape(
+            revision,
+            selection,
+            false,
+            Props::from_iter([("indent".into(), (-units).into())]),
+            Props::new(),
+            &[],
+        )
+    }
+
     pub(super) fn format_text_shape(
         &mut self,
         revision: u64,

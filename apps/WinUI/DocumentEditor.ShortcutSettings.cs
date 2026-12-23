@@ -69,6 +69,8 @@ public sealed partial class DocumentEditor
         ShortcutGesture gesture = CurrentShortcut(args.Key);
         if (userShortcuts.TryGetValue(gesture, out string? command))
         {
+            if (IsWordMovementKey(args.Key) && command.StartsWith("view.zoom", StringComparison.Ordinal))
+                return;
             args.Handled = TryInvokeUserShortcut(command);
             return;
         }

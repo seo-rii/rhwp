@@ -241,6 +241,14 @@ if (args is ["--live-property-contract-only"])
     return;
 }
 
+if (args is ["--typing-contract-only", .. var sampleFolder])
+{
+    await TypingSmoke.RunAsync();
+    if (sampleFolder is [var samples])
+        await TypingSmoke.RunPasswordFilesAsync(samples);
+    return;
+}
+
 if (args is ["--story-contract-only"])
 {
     await StorySmoke.RunAsync();
@@ -385,6 +393,7 @@ await EditorSmoke.RunAsync(args[1]);
 await LocalAgentSmoke.CheckPageWorkerAsync(args[1]);
 await DirectEditSmoke.RunAsync();
 await StorySmoke.RunAsync();
+await TypingSmoke.RunAsync();
 await SearchSmoke.RunAsync(args[1]);
 await SaveCopySmoke.RunAsync(args[1]);
 await RecoverySmoke.RunAsync();

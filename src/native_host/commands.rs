@@ -39,6 +39,7 @@ use super::picture_object::{
     NativePictureObjectAddress, NativePicturePlacement, NativePictureTransform,
 };
 use super::table_object::{NativeTableObjectAddress, NativeTableObjectPropertyChanges};
+use super::typing_edit::NativeTextControl;
 use super::NativeHostError;
 
 #[path = "authored_page.rs"]
@@ -373,6 +374,31 @@ pub enum NativeEditCommand {
         extend_selection: bool,
         preferred_x: Option<f64>,
     },
+    /// Move to the previous or next word boundary, crossing paragraph edges.
+    MoveWordLeft {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    MoveWordRight {
+        #[serde(default)]
+        extend_selection: bool,
+    },
+    /// Delete the selection, or up to the previous or next word boundary.
+    DeleteWordBackward {},
+    DeleteWordForward {},
+    /// Insert a tab, a line break inside the paragraph, or a special space.
+    InsertTextControl {
+        control: NativeTextControl,
+    },
+    /// Replace as many characters after the caret as the text holds. Stops at
+    /// the paragraph end, tabs, objects and field edges, then inserts the rest.
+    OverwriteText {
+        text: String,
+    },
+    /// Hang the caret's paragraph so later lines start at the caret column.
+    SetHangingIndent {},
+    /// Move to the next cell. In the last cell, add a row below and enter it.
+    AdvanceTableCell {},
     /// Move within the innermost table without changing the document.
     NavigateTableCell {
         direction: NativeTableCellDirection,
@@ -665,6 +691,28 @@ impl NativeEditor {
                 preferred_x = Some(movement.preferred_x);
                 self.move_focus(expected_revision, movement.position, extend_selection)?
             }
+            NativeEditCommand::MoveWordLeft { extend_selection } => {
+                let target = self.word_target(true, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::MoveWordRight { extend_selection } => {
+                let target = self.word_target(false, extend_selection)?;
+                self.move_focus(expected_revision, target, extend_selection)?
+            }
+            NativeEditCommand::DeleteWordBackward {} => {
+                self.delete_word(expected_revision, true)?
+            }
+            NativeEditCommand::DeleteWordForward {} => {
+                self.delete_word(expected_revision, false)?
+            }
+            NativeEditCommand::InsertTextControl { control } => {
+                self.insert_text_control(expected_revision, control)?
+            }
+            NativeEditCommand::OverwriteText { text } => {
+                self.overwrite_text(expected_revision, &text)?
+            }
+            NativeEditCommand::SetHangingIndent {} => self.set_hanging_indent(expected_revision)?,
+            NativeEditCommand::AdvanceTableCell {} => self.advance_table_cell(expected_revision)?,
             NativeEditCommand::NavigateTableCell { direction } => {
                 let selection = self.table_cell_selection(direction)?;
                 self.set_selection(expected_revision, selection)?
@@ -1295,7 +1343,7 @@ impl NativeEditor {
         self.set_selection(revision, NativeTextSelection { anchor, focus })
     }
 
-    fn horizontal_target(
+    pub(super) fn horizontal_target(
         &self,
         backward: bool,
         extend: bool,
@@ -1349,7 +1397,7 @@ impl NativeEditor {
         Ok(target)
     }
 
-    fn delete_grapheme(
+    pub(super) fn delete_grapheme(
         &mut self,
         revision: u64,
         backward: bool,
@@ -1644,9 +1692,6 @@ impl NativeEditor {
             focus: next.clone(),
         };
         Self::validate_selection(self.session().document(), &span)?;
-        // The current caret alone does not cover the adjacent paragraph whose
-        // text and controls this join would move.
-        Self::check_body_text_span(self.session().document(), &span)?;
         self.edit_transaction(revision, |core| {
             core.merge_paragraph_native(next.section as usize, paragraph as usize)?;
             Ok(NativeTextSelection {
@@ -2005,7 +2050,7 @@ pub(super) fn format_inserted_text(
     Ok(())
 }
 
-fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
+pub(super) fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
     u32::try_from(text.chars().count()).map_err(|_| {
         NativeHostError::LimitExceeded("paragraph exceeds the scalar address range".into())
     })

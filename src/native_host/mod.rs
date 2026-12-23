@@ -46,6 +46,7 @@ pub mod story_edit;
 pub mod table_cell_selection;
 pub mod table_object;
 pub mod table_resize;
+pub mod typing_edit;
 pub mod view;
 mod viewport;
 pub mod watermark_edit;

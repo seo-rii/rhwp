@@ -317,6 +317,18 @@ vertical 입력에 전달하고 다른 명령 뒤에는 초기화한다.
 문장 사이의 공백은 바로 앞 문장에 속한다. 결과는 앞에서 뒤로 향하는 선택이며 문서 revision,
 저장 상태, 실행 취소와 다시 실행 기록을 그대로 유지한다.
 
+글자판 명령은 capability로 나뉜다. `wordEditing`은 `moveWordLeft`·`moveWordRight`(`extendSelection`)와
+`deleteWordBackward`·`deleteWordForward`, `insertTextControls`는 `{command:"insertTextControl",control}`에
+`tab`·`lineBreak`·`nonBreakingSpace`·`fixedWidthSpace`를 받는다. `tabKeyCommands`는 커서 자리에
+내어쓰기를 맞추는 `setHangingIndent`와, 다음 칸으로 가되 마지막 칸이면 줄을 더하는
+`advanceTableCell`을 뜻한다. `overwriteTyping`이면 `{command:"overwriteText",text}`로 다음 글자들을
+덮어쓰고, 조합 입력은 `beginComposition` 대신 `beginOverwriteComposition`으로 시작한다. 조합을
+취소하면 덮으려던 글자가 그대로 남는다.
+
+`storyTextEditing`이 있으면 `editStory` 명령으로 머리말·꼬리말·각주·미주를 열어 본문과 같은 편집
+명령으로 고친다. 이 글의 위치도 `cellPath`로 가리킨다. `documentQuery {target,query}`는 문서를 바꾸지
+않고 화면에 필요한 정보를 하나씩 읽는다.
+
 `imeContext`는 조합 중에도 읽을 수 있는 최대4096 scalar 주변 문맥과 scalar cursor/anchor,
 선택 텍스트 및 truncation 정보를 반환한다. worker는 target, 동기 세션은 expectedRevision을
 받는다. OS API가 UTF-16을 쓰면 adapter에서 변환하고 surrogate 중간으로 커서를 만들지 않는다.
@@ -396,15 +408,19 @@ worker 조회는 `target`, 동기 세션 조회는 `expectedRevision`을 받으�
    `workerPasteFragment {worker,target}`에 별도 바이너리 입력으로 조각을 전달한다.
    한 번의 붙여넣기가 실행 취소 한 건이며, 입력 크기 상한은 `maxClipboardFragmentBytes`다.
 
+`htmlObjectPaste`가 있으면 표와 그림이 든 HTML을 호스트 요청 `workerPasteHtml {worker,target}`의
+바이너리 입력으로 붙여넣는다. 표는 문서의 표가 되고, `data:` 주소로 담긴 그림만 가져온다.
+네트워크나 파일 주소는 읽지 않는다. 상한은 `maxHtmlObjectBytes`다.
+
 ### Native clipboard (P61)
 
 동기 session의 `copySelection`/`cutSelection`/`pasteText`/`pasteHtml`은 `expectedRevision`을 필수로 받습니다. worker에서는 같은 이름에 `target`을 전달합니다. 복사/잘라내기 응답의 `payload`는 `{plainText, html}`이며 `outcome`은 복사 시 null, 잘라내기 시 편집 결과입니다. 붙여넣기는 기존 편집 결과를 반환합니다. OS clipboard 소유권은 host가 관리합니다.
 
 본문은 section 안의 텍스트를 지원하며 출력 payload와 입력은 1 MiB, 한 번의 붙여넣기는 256 문단으로 제한합니다. CRLF/CR을 LF로 정규화하며 하나의 undo로 복원합니다. HTML은 기존 core importer/exporter를 사용하고 object/control/table의 미지원 결과는 rollback합니다. HTML parser의 peak RSS까지 제한하는 계약은 아닙니다. 빈 문단을 HTML exporter가 생략하는 선택은 정확한 plain text와 `html:null`을 반환합니다.
 
-capabilities의 `tableCellTextClipboard`가 `true`면 표 셀은 중첩 경로를 포함해 같은 셀의 한 문단에서 텍스트를 복사하거나 잘라낼 수 있으며 `html:null`을 반환합니다. `pasteText`는 한 줄을 지원합니다. 셀에서 여러 문단이나 HTML을 붙여넣으면 `unsupported`를 반환합니다. 보호된 셀의 텍스트는 읽을 수 있으며 잘라내기와 붙여넣기는 편집 권한을 확인합니다.
+capabilities의 `tableCellTextClipboard`가 `true`면 표 셀은 중첩 경로를 포함해 같은 셀의 한 문단에서 텍스트를 복사하거나 잘라낼 수 있으며 `html:null`을 반환합니다. `pasteText`에 여러 줄을 주면 줄마다 셀 문단이 됩니다. 셀에서 `pasteHtml`은 `unsupported`를 반환하며, 표나 그림이 든 HTML은 `workerPasteHtml`로 붙여넣습니다. 보호된 셀의 텍스트는 읽을 수 있으며 잘라내기와 붙여넣기는 편집 권한을 확인합니다.
 
-P61의 텍스트 편집·clipboard는 전체 대상 문단에 floating object나 필드/책갈피 등 semantic control이 있으면 명시적으로 거절합니다(구조용 SectionDef/ColumnDef는 예외). 문단 합치기와 IME에도 같은 guard를 적용하며 선택 조회와 동일 텍스트 no-op는 보존합니다. HTML은 lexical preflight로 객체 태그를 거절하고 주석을 제거한 뒤 기존 importer에 전달합니다. 일반 HTML sanitizer나 객체/필드 복사 기능은 아닙니다.
+여러 문단에 걸친 범위를 지우거나 바꾸면 그 안의 표·그림·책갈피도 함께 지우고, 실행 취소 한 번으로 되돌립니다. 잠긴 개체가 있거나 필드의 한쪽 끝만 걸친 범위는 `unsupported`입니다. 일반 텍스트 복사와 잘라내기는 개체를 담지 못하므로 그런 범위를 거절합니다. 개체까지 옮기려면 조각 복사를 사용합니다. HTML은 lexical preflight로 객체 태그를 거절하고 주석을 제거한 뒤 기존 importer에 전달합니다. 일반 HTML sanitizer나 객체/필드 복사 기능은 아닙니다.
 
 
 ### Native 파일 저장·복구 예제 (P62)

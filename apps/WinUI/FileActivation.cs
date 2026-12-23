@@ -13,6 +13,7 @@ internal static class FileActivation
         string extension = Path.GetExtension(path);
         return string.Equals(extension, ".hwp", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(extension, ".hwpx", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(extension, ".hml", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(extension, ".pdf", StringComparison.OrdinalIgnoreCase);
     }
 

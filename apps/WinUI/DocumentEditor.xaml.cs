@@ -182,6 +182,7 @@ public sealed partial class DocumentEditor : UserControl
             {
                 picker.FileTypeFilter.Add(".hwp");
                 picker.FileTypeFilter.Add(".hwpx");
+                picker.FileTypeFilter.Add(".hml");
             }
             picker.FileTypeFilter.Add(".pdf");
             path = (await picker.PickSingleFileAsync())?.Path;
@@ -214,9 +215,10 @@ public sealed partial class DocumentEditor : UserControl
         OpenedDocument? opened = null;
         bool committed = await ChangeDocumentAsync(async (token, progress) =>
         {
-            opened = await worker.OpenWithLocationAsync(path, token,
-                discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable,
-                preferViewport: !restoringWorkspaceTab);
+            opened = await OpenAskingPasswordAsync(Path.GetFileName(path), token, password =>
+                worker.OpenWithLocationAsync(path, token,
+                    discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable,
+                    preferViewport: !restoringWorkspaceTab, password: password));
             return opened.Page;
         }, Path.GetFileName(path), resetZoom: true, async result =>
         {
@@ -514,7 +516,7 @@ public sealed partial class DocumentEditor : UserControl
             _ = LoadTitleBarLogoAsync();
             _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
                 LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync,
-                LoadStoryCapabilitiesAsync);
+                LoadStoryCapabilitiesAsync, LoadTypingFeaturesAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();
@@ -598,6 +600,8 @@ public sealed partial class DocumentEditor : UserControl
             selectedTableCells is not null || (directEditing && InTableCell(editorInfo?.Selection?.Focus)) ? "표 편집" :
             directEditing && activeStory is { } story ? story.Label + " 편집" :
             directEditing ? "편집" : "보기";
+        if (directEditing && overwriteTyping && shown is not null)
+            mode += " · 덮어쓰기";
         SetStatusNumber(PagePositionButton, pages);
         SetStatusNumber(DocumentSectionButton, section);
         SetStatusNumber(ZoomValueButton, shown is null ? "" : $"{(int)Math.Round(ViewZoom * 100)}%");

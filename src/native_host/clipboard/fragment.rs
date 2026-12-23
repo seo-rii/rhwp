@@ -203,7 +203,7 @@ fn decode(bytes: &[u8]) -> Result<Document, NativeHostError> {
     Ok(source)
 }
 
-fn check_destination(
+pub(super) fn check_destination(
     core: &DocumentCore,
     selection: &NativeTextSelection,
 ) -> Result<(), NativeHostError> {
@@ -215,21 +215,17 @@ fn check_destination(
     let last = end.leaf_paragraph() as usize;
     let paragraphs = &core.native_text_container(start)?[first..=last];
     DocumentCore::check_fragment_clone_size(paragraphs)?;
-    for (index, paragraph) in paragraphs.iter().enumerate() {
-        if !paragraph.field_ranges.is_empty()
-            || !paragraph.orphan_field_ends.is_empty()
-            || paragraph.controls.iter().any(|c| {
-                !matches!(
-                    c,
-                    Control::Picture(_) | Control::Table(_) | Control::Shape(_)
-                ) && !(index == 0 && matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
-            })
-        {
-            return Err(NativeHostError::Unsupported(
-                "clipboard cannot split this field or section boundary".into(),
-            ));
-        }
+    if paragraphs.iter().skip(1).any(|paragraph| {
+        paragraph
+            .controls
+            .iter()
+            .any(|c| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
+    }) {
+        return Err(NativeHostError::Unsupported(
+            "clipboard cannot remove a section or column boundary".into(),
+        ));
     }
+    NativeEditor::check_spanning_deletion(core, start, end)?;
     if start != end {
         let selected = core.selected_fragment_paragraphs(selection)?;
         let mut locked = false;

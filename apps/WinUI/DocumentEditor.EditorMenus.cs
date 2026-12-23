@@ -17,6 +17,7 @@ public sealed partial class DocumentEditor
             selectedEquation is { } eq && CanEditEquation(eq) ||
             (worker.ShapePropertiesAvailable && selectedShape is { } shape && IsCurrentShape(shape)));
         SymbolMenuItem.IsEnabled = available && directEditing && editorInfo?.Selection is not null;
+        RefreshTextControlActions();
 
         bool canChangeSize = available && formattingInspectionAvailable && ApplyBoldButton.IsEnabled;
         IncreaseFontSizeMenuItem.IsEnabled = DecreaseFontSizeMenuItem.IsEnabled = canChangeSize;

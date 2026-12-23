@@ -35,6 +35,7 @@ pub use crate::diagnostics::open_timings::NativeOpenTimings;
 use super::accessibility::{NativeAccessibilityRequest, NativeAccessibilitySnapshot};
 use super::clipboard::{
     NativeClipboardPayload, NativeClipboardSource, MAX_CLIPBOARD_BYTES, MAX_FRAGMENT_BYTES,
+    MAX_HTML_OBJECT_BYTES,
 };
 use super::commands::MAX_EQUATION_SCRIPT_BYTES;
 use super::commands::{
@@ -386,6 +387,11 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         html: String,
     },
+    /// Paste HTML with its tables and embedded pictures into the current text.
+    PasteHtmlObjects {
+        target: NativeRuntimeTarget,
+        html: String,
+    },
     /// Read-only snapshot of this exact document revision. Selection comes from
     /// the current editor at execution time; a viewer has no selection. No
     /// command changes the editor selection to satisfy an accessibility query.
@@ -567,6 +573,10 @@ pub enum NativeRuntimeCommand {
         text: String,
     },
     BeginComposition {
+        target: NativeRuntimeTarget,
+    },
+    /// Compose over the character after a collapsed caret.
+    BeginOverwriteComposition {
         target: NativeRuntimeTarget,
     },
     UpdateComposition {
@@ -918,6 +928,12 @@ impl NativeRuntimeCommand {
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),
             Self::PasteHtml { html, .. } => Some(html.capacity()),
+            Self::PasteHtmlObjects { html, .. } => {
+                if html.len() > MAX_HTML_OBJECT_BYTES {
+                    return Err(NativeRuntimeError::InvalidArgument);
+                }
+                Some(html.capacity())
+            }
             Self::CopyFragment { source, .. } => source
                 .retained_bytes()
                 .checked_add(MAX_FRAGMENT_BYTES + MAX_CLIPBOARD_BYTES),

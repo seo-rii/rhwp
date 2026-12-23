@@ -153,6 +153,10 @@
                                     KeyboardAcceleratorTextOverride="Ctrl+C" IsEnabled="False" />
                     <MenuFlyoutItem x:Name="PasteMenuItem" Text="붙여넣기" Click="OnPasteClicked"
                                     KeyboardAcceleratorTextOverride="Ctrl+V" IsEnabled="False" />
+                    <MenuFlyoutItem x:Name="PasteTextMenuItem" Text="글자만 붙여넣기" Click="OnPasteTextClicked"
+                                    IsEnabled="{x:Bind PasteMenuItem.IsEnabled, Mode=OneWay}"
+                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+V"
+                                    AutomationProperties.AutomationId="PasteTextOnly" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="찾기" Icon="Find" Click="OnFindClicked"
                                     IsEnabled="{x:Bind FindToolbarButton.IsEnabled, Mode=OneWay}"
@@ -231,7 +235,7 @@
                     <MenuFlyoutItem x:Name="FormatObjectPropertiesMenuItem" Text="개체 속성…" IsEnabled="False"
                                     Click="OnSelectedObjectPropertiesClicked" />
                 </MenuBarItem>
-                <MenuBarItem Title="입력" AccessKey="I"
+                <MenuBarItem x:Name="InsertMenu" Title="입력" AccessKey="I"
                              AutomationProperties.AutomationId="InsertMenu">
                     <MenuFlyoutItem x:Name="InsertTableMenuItem" Text="표 삽입…" Click="OnInsertTableClicked"
                                     Visibility="Collapsed" IsEnabled="False" AutomationProperties.AutomationId="InsertTable" />

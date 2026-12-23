@@ -774,6 +774,13 @@ fn execute(
                 .paste_html(target.revision, &html)
                 .map(O::Edited)
         }
+        C::PasteHtmlObjects { target, html } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_html_objects(target.revision, &html)
+                .map(O::Edited)
+        }
         C::PageSize { target, page } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -1247,6 +1254,13 @@ fn execute(
             doc.check(target)?;
             doc.editor()?
                 .begin_composition(target.revision)
+                .map(O::Edited)
+        }
+        C::BeginOverwriteComposition { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .begin_overwrite_composition(target.revision)
                 .map(O::Edited)
         }
         C::UpdateComposition {

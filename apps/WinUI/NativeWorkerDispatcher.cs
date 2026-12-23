@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Text;
 using System.Text.Json;
 
 namespace Rhwp.WinUI;
@@ -69,8 +70,9 @@ internal sealed partial class NativeWorkerDispatcher
 
     public Task<OpenedDocument> OpenWithLocationAsync(string path, CancellationToken cancellation,
         bool discardChanges = false, DocumentWorkProgress? progress = null, bool pdfEditable = false,
-        bool preferViewport = false) =>
-        Dispatch(token => OpenFile(path, discardChanges, token, progress, pdfEditable, preferViewport), cancellation, cancelAfterSuccess: false);
+        bool preferViewport = false, string? password = null) =>
+        Dispatch(token => OpenFile(path, discardChanges, token, progress, pdfEditable, preferViewport, password),
+            cancellation, cancelAfterSuccess: false);
 
     public Task<PageInfo> GetPageAsync(PageInfo info, uint page, CancellationToken cancellation) =>
         Dispatch(token => ReadPage(EnsureWorker(), info.Target, info.FontGeneration,
@@ -325,7 +327,8 @@ internal sealed partial class NativeWorkerDispatcher
     }
 
     private OpenedDocument OpenFile(string path, bool discardChanges, CancellationToken cancellation,
-        DocumentWorkProgress? progress = null, bool pdfEditable = false, bool preferViewport = false)
+        DocumentWorkProgress? progress = null, bool pdfEditable = false, bool preferViewport = false,
+        string? password = null)
     {
         CheckDirty(discardChanges);
         string fullPath = Path.GetFullPath(path);
@@ -346,11 +349,13 @@ internal sealed partial class NativeWorkerDispatcher
             using var report = ReadSuccess(RhwpNative.SessionCapabilities());
             layout = PdfOpenContract.Select(report.RootElement, pdfEditable);
         }
+        // 암호는 이 요청에만 싣고 어디에도 남기지 않는다.
+        int[]? secret = password is null ? null : [.. Encoding.UTF8.GetBytes(password).Select(value => (int)value)];
         using var submitted = layout is PdfOpenLayout chosen
             ? Send(new { op = "workerOpen", worker = handle, replace = target,
-                pdfLayout = PdfOpenContract.WireName(chosen) }, contents)
+                pdfLayout = PdfOpenContract.WireName(chosen), password = secret }, contents)
             : Send(new { op = preferViewport && viewportOpenAvailable ? "workerOpenViewport" : "workerOpen",
-                worker = handle, replace = target }, contents);
+                worker = handle, replace = target, password = secret }, contents);
         // The accepted worker request already owns its input. Checksum the same
         // file snapshot for conflict detection while Native opens the document.
         DocumentFileLocation location = DocumentFileLocation.FromOpenedBytes(fullPath, contents);

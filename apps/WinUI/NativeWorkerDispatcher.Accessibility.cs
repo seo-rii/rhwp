@@ -115,7 +115,7 @@ internal sealed partial class NativeWorkerDispatcher
         return ReadAutomationDocument(reply, page, pageScoped ? page.Page : null, editRanges);
     }, cancellation);
 
-    private static bool HasCapability(JsonElement report, string name) =>
+    internal static bool HasCapability(JsonElement report, string name) =>
         report.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.True;
 
     internal static DocumentAutomationSnapshot ReadAutomationDocument(JsonElement reply, PageInfo page,
