@@ -132,6 +132,8 @@ internal sealed class DocumentContentAutomationPeer(DocumentCanvas canvas,
         DocumentAutomationRole.Page => "DocumentPage",
         DocumentAutomationRole.Table => "DocumentTable",
         DocumentAutomationRole.Cell => "DocumentCell",
+        DocumentAutomationRole.Region => "DocumentRegion",
+        DocumentAutomationRole.Image => "DocumentImage",
         _ => "DocumentParagraph",
     };
 
@@ -139,7 +141,15 @@ internal sealed class DocumentContentAutomationPeer(DocumentCanvas canvas,
     protected override string GetAutomationIdCore() => node.Key;
     protected override string GetHelpTextCore() => node.HelpText;
     protected override AutomationControlType GetAutomationControlTypeCore() =>
-        node.Role == DocumentAutomationRole.Paragraph ? AutomationControlType.Text : AutomationControlType.Group;
+        node.Role switch
+        {
+            DocumentAutomationRole.Paragraph => AutomationControlType.Text,
+            DocumentAutomationRole.Image => AutomationControlType.Image,
+            _ => AutomationControlType.Group,
+        };
+    protected override AutomationHeadingLevel GetHeadingLevelCore() => node.HeadingLevel is { } level
+        ? AutomationHeadingLevel.None + Math.Clamp(level, 1, 9)
+        : AutomationHeadingLevel.None;
     protected override bool IsControlElementCore() => true;
     protected override bool IsContentElementCore() => true;
     protected override bool IsKeyboardFocusableCore() => false;

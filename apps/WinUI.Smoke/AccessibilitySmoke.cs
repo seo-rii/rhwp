@@ -34,6 +34,36 @@ internal static class AccessibilitySmoke
             root.Bounds != new CaretBounds(30, 20, 40, 30))
             throw new InvalidOperationException("Accessibility text must stay grouped by its laid-out page.");
         CheckContinuation(page);
+        CheckRegions(page);
+    }
+
+    // Regions keep the engine's reading order and their table cell.
+    private static void CheckRegions(PageInfo page)
+    {
+        using var reply = JsonDocument.Parse("""
+            {"kind":"accessibility","target":{"documentId":1,"revision":2},"snapshot":{
+              "revision":2,"fontGeneration":3,"scope":"bodyAndTableCellText","page":520,
+              "complete":true,"truncated":false,"nodes":[
+                {"key":"a","role":"bodyParagraph","text":"제목","textComplete":true,"headingLevel":2,"marker":"1.",
+                 "start":{"section":0,"paragraph":0,"scalarOffset":0,"cellPath":[]}},
+                {"key":"b","role":"tableCellParagraph","text":"셀","textComplete":true,
+                 "start":{"section":0,"paragraph":1,"scalarOffset":0,
+                   "cellPath":[{"control":0,"cell":0,"paragraph":0}]}}],
+              "regions":[
+                {"kind":"header","key":"header","nodeIndex":0,"pageBounds":[],
+                 "items":[{"kind":"paragraph","text":"머리글","pageBounds":[]}]},
+                {"kind":"picture","key":"object:p","nodeIndex":2,"items":[],"label":"매출","pageBounds":[],
+                 "anchor":{"position":{"section":0,"paragraph":1,"scalarOffset":0,
+                   "cellPath":[{"control":0,"cell":0,"paragraph":0}]},"control":0,"inline":true,"cellLayouts":[]}}]
+            }}
+            """);
+        DocumentAutomationNode root = DocumentAutomationNode.Build(
+            NativeWorkerDispatcher.ReadAutomationDocument(reply.RootElement, page, page.Page));
+        DocumentAutomationNode[] cell = [.. root.Children[2].Children.Single().Children];
+        if (root.Children[0].Name != "머리말" || root.Children[0].Children.Single().Name != "머리글" ||
+            root.Children[1] is not { Name: "1. 제목", HeadingLevel: 2 } ||
+            cell is not [{ Name: "셀" }, { Name: "매출", Role: DocumentAutomationRole.Image }])
+            throw new InvalidOperationException("Accessibility regions must stay in reading order inside their cell.");
     }
 
     // One paragraph spans two pages, and the second page needs two responses.

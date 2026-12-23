@@ -164,8 +164,9 @@ impl ReadingPanel {
         let index = self.paragraphs.selected() as usize;
         let text = data.text(index);
         self.text.set_sensitive(text.is_some());
-        if self.text.text().as_str() != text.unwrap_or_default() {
-            self.text.set_text(text.unwrap_or_default());
+        let shown = text.as_deref().unwrap_or_default();
+        if self.text.text().as_str() != shown {
+            self.text.set_text(shown);
         }
         let offsets = selection
             .and_then(|s| data.offsets(index, s))

@@ -87,7 +87,7 @@ final class PageView: NSView, NSTextInputClient {
     func exposeAccessibility(_ snapshot: PageAccessibilitySnapshot?, page: Int?, announce: Bool = true) {
         if let snapshot, let active = controller?.page {
             let identity = AccessibilityPageID(active)
-            accessibleContent = snapshot.nodes.map { AccessiblePageElement(paragraph: $0, parent: self, identity: identity) }
+            accessibleContent = snapshot.content.map { AccessiblePageElement(content: $0, parent: self, identity: identity) }
         } else {
             accessibleContent = []
         }
