@@ -408,7 +408,7 @@ export class PageTextAccessibility {
       return;
     }
     const content = JSON.stringify([prefix, node.start.scalarOffset, node.text,
-      inlines.map(({ key, label, anchor }) => [key, label, anchor!.position.scalarOffset])]);
+      inlines.map(({ key, kind, label, anchor }) => [key, label, this.options.regionName(kind), anchor!.position.scalarOffset])]);
     // 같은 내용이면 읽던 자리를 지키도록 자식도 다시 만들지 않는다.
     if (this.contents.get(element) === content) return;
     this.contents.set(element, content);

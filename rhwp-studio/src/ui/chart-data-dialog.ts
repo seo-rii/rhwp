@@ -46,16 +46,16 @@ import {
   type GridModel,
 } from '@/core/chart-grid-model';
 
-import { t } from '../i18n/index.ts';
-const EMPTY_CELL_NOTE =
-  '원본이 빈 값(결측)이라 이 자리는 고칠 수 없습니다 — 행을 새로 넣으면 값을 쓸 수 있습니다.';
-const ABSENT_CELL_NOTE = '원본에 이 계열의 값이 없던 자리입니다.';
-const NO_NAME_NOTE = '이 계열은 이름 칸(c:tx)이 없어 이름을 넣을 자리가 없습니다.';
-const GRID_NOTE = '셀을 우클릭하면 행·계열을 넣거나 지울 수 있습니다.';
-const PIE_EXTRA_SERIES_NOTE =
-  '원형 차트는 첫 계열만 그리므로, 추가한 계열은 화면에 나타나지 않습니다.';
-const CANDLE_NOTE =
-  '주식형 캔들은 첫·끝 계열을 몸통으로 삼습니다 — 양끝을 바꾸면 그림이 깨집니다.';
+import { t, getLocale } from '../i18n/index.ts';
+const emptyCellNote = () =>
+  t('ui.chart.data.dialog.x0b357c3c0');
+const absentCellNote = () => t('ui.chart.data.dialog.xca83600c4');
+const noNameNote = () => t('ui.chart.data.dialog.x55827dae8');
+const gridNote = () => t('ui.chart.data.dialog.xa80bb176f');
+const pieExtraSeriesNote = () =>
+  t('ui.chart.data.dialog.x1e7686973');
+const candleNote = () =>
+  t('ui.chart.data.dialog.x936979978');
 
 /** 주소 동일성 — 재열거 결과에서 같은 차트를 다시 찾는 기준(순번은 흔들려도 주소는 남는다). */
 function sameChartAddress(a: ChartRefJson, b: ChartRefJson): boolean {
@@ -75,6 +75,7 @@ function sameChartAddress(a: ChartRefJson, b: ChartRefJson): boolean {
 }
 
 export class ChartDataDialog extends ModalDialog {
+  readonly locale = getLocale();
   private wasm: WasmBridge;
   private eventBus: EventBus;
   private services?: CommandServices;
@@ -124,7 +125,7 @@ export class ChartDataDialog extends ModalDialog {
 
     const note = document.createElement('div');
     note.className = 'chart-data-note';
-    note.textContent = GRID_NOTE;
+    note.textContent = gridNote();
     body.appendChild(note);
 
     return body;
@@ -162,7 +163,7 @@ export class ChartDataDialog extends ModalDialog {
         // `계열 N` 은 표시용 대체 문구일 뿐이므로 모델에 들어가지 않는다.
         th.className = 'chart-data-series-locked';
         th.textContent = t('dialog.chartData.th.text', { p1: si + 1 });
-        th.title = NO_NAME_NOTE;
+        th.title = noNameNote();
       } else {
         const input = this.textInput(s.name, t('dialog.chartData.textInput.label'));
         input.addEventListener('input', () => {
@@ -210,7 +211,7 @@ export class ChartDataDialog extends ModalDialog {
           // 코어가 제자리 치환을 거부하는 자리다(valueNotPatchable). 값만 바꾸는 편집으로는
           // 손댈 수 없고, 행을 새로 넣어야 쓸 수 있다.
           input.disabled = true;
-          input.title = cell.origin.kind === 'empty' ? EMPTY_CELL_NOTE : ABSENT_CELL_NOTE;
+          input.title = cell.origin.kind === 'empty' ? emptyCellNote() : absentCellNote();
         } else {
           if (cell.origin.kind === 'new') input.classList.add('chart-data-new');
           input.addEventListener('input', () => {
@@ -279,8 +280,8 @@ export class ChartDataDialog extends ModalDialog {
     const rowsBlocked = model.labelsUsable
       ? undefined
       : data.labelsMultiLevel === true
-        ? '다층 카테고리 차트는 행 구조를 바꿀 수 없습니다.'
-        : '계열마다 라벨이 달라 행 구조를 바꿀 수 없습니다.';
+        ? t('ui.chart.data.dialog.x7d7992694')
+        : t('ui.chart.data.dialog.x7ad0a5eae');
 
     if (row !== null) {
       items.push(
@@ -300,7 +301,7 @@ export class ChartDataDialog extends ModalDialog {
           type: 'command',
           label: t('dialog.chartData.menuItems.label.x928e00'),
           disabledReason:
-            rowsBlocked ?? (model.rowCount <= 1 ? '마지막 행은 지울 수 없습니다.' : undefined),
+            rowsBlocked ?? (model.rowCount <= 1 ? t('ui.chart.data.dialog.xb781ac505') : undefined),
           run: () => this.applyModel(deleteRow(model, row)),
         },
       );
@@ -314,20 +315,20 @@ export class ChartDataDialog extends ModalDialog {
       // 중간 삽입·중간 삭제는 양끝이 그대로라 정상이므로 막지 않는다.
       const candle = data.hasUpDownBars === true;
       // 원형은 첫 계열만 그린다 — 파손이 아니라 무효과라 막지 않고 알려만 준다(#6037).
-      const pieNote = data.plot === 'pie' || data.plot === 'ofPie' ? PIE_EXTRA_SERIES_NOTE : undefined;
+      const pieNote = data.plot === 'pie' || data.plot === 'ofPie' ? pieExtraSeriesNote() : undefined;
 
       items.push(
         {
           type: 'command',
           label: t('dialog.chartData.menuItems.label.x49f4ca'),
-          disabledReason: candle && series === 0 ? CANDLE_NOTE : undefined,
+          disabledReason: candle && series === 0 ? candleNote() : undefined,
           note: pieNote,
           run: () => this.applyModel(insertColumn(model, series)),
         },
         {
           type: 'command',
           label: t('dialog.chartData.menuItems.label.x1e0262'),
-          disabledReason: candle && series === last ? CANDLE_NOTE : undefined,
+          disabledReason: candle && series === last ? candleNote() : undefined,
           note: pieNote,
           run: () => this.applyModel(insertColumn(model, series + 1)),
         },
@@ -336,9 +337,9 @@ export class ChartDataDialog extends ModalDialog {
           label: t('dialog.chartData.menuItems.label.xb8a829'),
           disabledReason:
             model.series.length <= 1
-              ? '마지막 계열은 지울 수 없습니다.'
+              ? t('ui.chart.data.dialog.xb1fe3eabd')
               : candle && (series === 0 || series === last)
-                ? CANDLE_NOTE
+                ? candleNote()
                 : undefined,
           run: () => this.applyModel(deleteColumn(model, series)),
         },

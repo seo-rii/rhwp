@@ -139,7 +139,8 @@ class FakeElement {
   }
 }
 
-function layer(t: { after: (work: () => void) => void }, read: (page: number) => PageText | null | Promise<PageText | null>) {
+function layer(t: { after: (work: () => void) => void }, read: (page: number) => PageText | null | Promise<PageText | null>,
+  regionName = (kind: string) => `<${kind}>`) {
   const previous = globalThis.document;
   (globalThis as { document: unknown }).document = { createElement: (tag: string) => new FakeElement(tag) };
   t.after(() => { (globalThis as { document: unknown }).document = previous; });
@@ -148,7 +149,7 @@ function layer(t: { after: (work: () => void) => void }, read: (page: number) =>
     read,
     place: index => ({ left: '0px', top: `${index * 100}px`, width: 100, height: 90, scale: 2 }),
     pageLabel: index => `${index + 1}쪽`,
-    regionName: kind => `<${kind}>`,
+    regionName,
     limitationNote: () => '누락 있음',
     schedule: work => {
       queue.push(work);
@@ -350,6 +351,20 @@ test('글줄 안의 수식과 각주 번호는 문장 속 제자리에 놓인다
   flush();
   assert.equal(root.children[0].children[0], paragraph);
   assert.deepEqual(outline(paragraph), ['가😀', 'img(z)', '나다', '^1)']);
+});
+
+test('표시 언어가 바뀌면 글줄 안 개체의 이름도 새 언어로 바뀐다', t => {
+  let name = '그림';
+  const { text, root, flush } = layer(t, () => page([node('가나', 0)], { regions: [
+    region('picture', { at: [0, 0, 1], inline: true }),
+  ] }), () => name);
+  text.show([0]);
+  flush();
+  assert.deepEqual(outline(root.children[0].children[0]), ['가', 'img(그림)', '나']);
+  name = 'Picture';
+  text.invalidate();
+  flush();
+  assert.deepEqual(outline(root.children[0].children[0]), ['가', 'img(Picture)', '나']);
 });
 
 test('캡션은 자기 표와 그림의 이름이 되고 글은 한 번만 놓인다', t => {

@@ -67,16 +67,19 @@ export class ViewportDocumentView {
   private lastProgress?: ViewportProgress;
   private readonly observer: IntersectionObserver;
 
+  /** 표시 언어를 바꾸면 쪽 이름과 안내도 새 언어로 다시 붙인다. */
+  private readonly relabelPageText = () => this.pageText.invalidate();
+
   constructor(private readonly options: ViewOptions) {
     this.element.className = 'viewport-document-view';
     this.element.setAttribute('role', 'region');
-    this.element.setAttribute('aria-label', '문서 페이지');
+    this.element.setAttribute('aria-label', t('ui.viewport.document.view.xf9ecc5e7a'));
     this.caret.className = 'viewport-document-caret';
     this.caret.hidden = true;
     this.preedit.className = 'viewport-document-preedit';
     this.preedit.hidden = true;
     this.input.className = 'viewport-document-input';
-    this.input.setAttribute('aria-label', '문서 편집 입력');
+    this.input.setAttribute('aria-label', t('ui.viewport.document.view.x61548ad8a'));
     this.input.spellcheck = false;
     this.sentinel.className = 'viewport-document-sentinel';
     this.pageText = new PageTextAccessibility({
@@ -95,6 +98,7 @@ export class ViewportDocumentView {
     this.element.append(this.pageText.element, this.input, this.sentinel);
     this.resizeObserver = new ResizeObserver(() => this.pageText.reposition());
     this.resizeObserver.observe(this.element);
+    document.addEventListener('rhwp-locale-changed', this.relabelPageText);
     this.session = new ViewportDocumentClient((progress, _revision, layoutRevision) => {
       this.progress(progress);
       const visible = this.pages.get(this.firstVisible)?.frame;
@@ -288,6 +292,7 @@ export class ViewportDocumentView {
     this.closed = true;
     this.observer.disconnect();
     this.resizeObserver.disconnect();
+    document.removeEventListener('rhwp-locale-changed', this.relabelPageText);
     this.pageText.clear();
     if (this.slotTimer) cancelAnimationFrame(this.slotTimer);
     this.session.close();
