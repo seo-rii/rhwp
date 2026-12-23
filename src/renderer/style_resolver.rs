@@ -100,11 +100,14 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
             style.font_families_source_ttf.fill(false);
             style.font_families_print_text_device_frame.fill(false);
         }
-    } else if document.provenance.format == crate::model::provenance::SourceFormat::Hwpx {
+    } else if document.provenance.format == crate::model::provenance::SourceFormat::Hwpx
+        || document.provenance.hwpx_lineage
+    {
         // 한컴 2020 Print의 학습지원 소프트웨어 선정 기준에서 비내장 맑은 고딕의
         // 보통·굵은 글자는 모두 같은 600 dpi 텍스트 좌표를 쓴다. 원본의 인쇄
         // 좌표는 표시용 대체 글꼴의 설치 여부와 분리한다. 다른 TTF와 내장·대체
         // 선언으로 일반화하지 않으며 자연 전진을 명시한 세션은 아래에서 해제한다.
+        // HWPX를 rhwp가 HWP로 저장한 문서도 같은 글꼴 유형을 보관하므로 함께 적용한다.
         for (shape, style) in lookup.char_shapes.iter().zip(&mut styles.char_styles) {
             if style.italic {
                 continue;

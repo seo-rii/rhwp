@@ -1,3 +1,6 @@
+//! 관계형 검사. HWP로 저장해 다시 연 문서의 인쇄 좌표를 원본 HWPX와 비교한다.
+//! 주석 갱신 2026-12-23T10:28:11+09:00. 직전 파일 커밋 2026-12-23T00:35:19+09:00 (6e3f72d9844c71450d2e83e7fc041d61239164a7).
+//! 저장본의 독립 인쇄 결과는 없다. 같은 원본의 저장 전후 관계만 단언한다.
 //! 관계형 검사. 화면과 인쇄의 논리 원점·기준선 및 용지 크기로 계산한 배율 비교.
 //! 주석 갱신 2026-12-19T22:21:10+09:00. 직전 파일 커밋 2026-12-13T12:16:02+09:00 (21e5d05ac58db3ee134387977bbee26140590f64).
 //! 이전 단독 수정본의 측정 완료일(KST) Native 2026-12-13, fresh WASM 2026-12-13.
@@ -89,4 +92,36 @@ fn malgun_hwpx_print_keeps_the_original_paper_frame_with_display_substitution() 
         .build_page_layer_tree_with_profile(0, RenderProfile::Print)
         .unwrap();
     assert!(sample(&print.root, "전자적").unwrap().3.is_none());
+}
+
+/// HWPX를 HWP로 저장해 다시 열어도 맑은 고딕의 인쇄 좌표는 원본과 같아야 한다.
+#[test]
+fn malgun_print_frame_survives_saving_the_hwpx_as_hwp() {
+    let source: &[u8] =
+        include_bytes!("../fixtures/institution-rendering/school-software-law.hwpx");
+    let saved = DocumentCore::from_bytes(source)
+        .unwrap()
+        .export_hwp_with_adapter()
+        .unwrap();
+    let frames = |bytes: &[u8], env: Option<&str>| {
+        let mut core = DocumentCore::from_bytes(bytes).unwrap();
+        core.set_hangul2024_compat(false);
+        core.set_font_environment(env.map(|spec| FontEnvironment::from_json(spec).unwrap()))
+            .unwrap();
+        let print = core
+            .build_page_layer_tree_with_profile(0, RenderProfile::Print)
+            .unwrap();
+        ["교육부장관", "전자적"].map(|needle| {
+            sample(&print.root, needle)
+                .unwrap()
+                .3
+                .map(|m| (m.a, m.b, m.c, m.d, m.e, m.f))
+        })
+    };
+    let display = r#"{"id":"display-only","substitutions":{"맑은 고딕":"HCR Dotum"},"preserveSourceMetrics":true}"#;
+    for env in [None, Some(display)] {
+        let original = frames(source, env);
+        assert!(original.iter().all(Option::is_some));
+        assert_eq!(frames(&saved, env), original);
+    }
 }
