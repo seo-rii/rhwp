@@ -1,6 +1,6 @@
 //! 관계형. 탭·줄 바꿈·낱말 이동·덮어쓰기와 표·그림이 든 붙여넣기, 개체가 낀 삭제의 글 순서와
 //! 소속을 검사한다.
-//! 주석 갱신 2026-12-24T01:40:16+09:00.
+//! 주석 갱신 2026-12-24T03:04:07+09:00.
 //! 합성 문서의 글과 컨트롤 소속만 본다. 절대 좌표·쪽수를 고정하지 않으므로 한컴 PDF 대비
 //! Native·fresh WASM raw 시각 측정은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -211,6 +211,48 @@ fn word_moves_stop_at_word_starts_and_cross_paragraphs() {
 }
 
 #[test]
+fn word_moves_follow_script_changes_and_trailing_spaces() {
+    // 글자 종류가 바뀌는 곳에서 멈추고, 낱말 뒤의 공백과 탭은 앞 낱말에 붙는다.
+    // 마지막 글의 결합 문자는 앞 글자와 함께 움직인다.
+    for (text, expected) in [
+        ("한글 문서v2, end\t끝", &[3, 5, 6, 7, 9, 13, 14][..]),
+        ("e\u{301}a b", &[4, 5]),
+        ("   ", &[3]),
+    ] {
+        let mut editor = editor(text);
+        for forward in [true, false] {
+            let last = text.chars().count() as u32;
+            let mut offset = if forward { 0 } else { last };
+            select(&mut editor, caret(at(0, offset)));
+            let mut stops = Vec::new();
+            while offset != if forward { last } else { 0 } {
+                let extend_selection = false;
+                run(
+                    &mut editor,
+                    if forward {
+                        Command::MoveWordRight { extend_selection }
+                    } else {
+                        Command::MoveWordLeft { extend_selection }
+                    },
+                );
+                let next = editor.selection().focus.scalar_offset;
+                assert_ne!(next, offset, "{text:?}");
+                offset = next;
+                stops.push(offset);
+            }
+            // 거꾸로 가면 같은 곳을 되짚어 0에서 끝난다.
+            let mut expected = expected.to_vec();
+            if !forward {
+                expected.pop();
+                expected.insert(0, 0);
+                expected.reverse();
+            }
+            assert_eq!(stops, expected, "{text:?}");
+        }
+    }
+}
+
+#[test]
 fn document_edges_leave_a_cell_but_not_a_selection() {
     let mut editor = editor("첫 줄\n둘째 줄");
     select(&mut editor, caret(at(0, 2)));
@@ -362,6 +404,23 @@ fn pasted_tables_and_pictures_keep_their_place_and_undo_together() {
         .paste_html_objects(revision, "<style>p{}</style><!-- 없음 -->")
         .unwrap();
     assert!(!empty.document_changed && !empty.history_changed);
+}
+
+#[test]
+fn office_markup_pastes_only_the_visible_fragment() {
+    // Word가 싣는 조건부 주석·스타일·스크립트와 조각 밖의 글은 문서에 들어오지 않는다.
+    let mut editor = editor("");
+    paste_objects(
+        &mut editor,
+        &format!(
+            "<html><style>p{{}}</style><body>앞<!--StartFragment--><!--[if gte mso 9]><xml>\
+             <w:A>1</w:A></xml><![endif]--><p>가<![if !vml]><img src=\"{PIXEL}\"><![endif]>나</p>\
+             <STYLE type='a'>b</STYLE><script/><p>1 &lt; 2 <b>굵게</b></p><!--EndFragment-->뒤\
+             </body></html>"
+        ),
+    );
+    assert_eq!(texts(&editor), ["가나", "1 < 2 굵게"]);
+    assert_eq!(pictures(paragraphs(&editor)), 1);
 }
 
 #[test]

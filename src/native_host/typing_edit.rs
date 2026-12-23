@@ -280,35 +280,3 @@ impl NativeEditor {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::word_boundary;
-
-    #[test]
-    fn word_boundaries_follow_script_changes_and_trailing_spaces() {
-        let text = "한글 문서v2, end\t끝";
-        let stops = |forward| {
-            let mut at = if forward {
-                0
-            } else {
-                text.chars().count() as u32
-            };
-            let mut seen = Vec::new();
-            loop {
-                let next = word_boundary(text, at, forward);
-                if next == at {
-                    return seen;
-                }
-                at = next;
-                seen.push(at);
-            }
-        };
-        assert_eq!(stops(true), [3, 5, 6, 7, 9, 13, 14]);
-        assert_eq!(stops(false), [13, 9, 7, 6, 5, 3, 0]);
-        assert_eq!(word_boundary("", 0, true), 0);
-        assert_eq!(word_boundary("   ", 3, false), 0);
-        // 결합 문자는 앞 글자와 함께 움직인다.
-        assert_eq!(word_boundary("e\u{301}a b", 0, true), 4);
-    }
-}

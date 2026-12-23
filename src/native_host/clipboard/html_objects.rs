@@ -160,18 +160,3 @@ fn hidden_length(tail: &str) -> Option<usize> {
     }
     Some(tail.len())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::visible_markup;
-
-    #[test]
-    fn office_wrappers_leave_only_the_visible_fragment() {
-        let html = "<html><style>p{}</style><body><!--StartFragment--><!--[if gte mso 9]><xml>\
-                    <w:A>1</w:A></xml><![endif]--><p>가<![if !vml]><img src=\"data:x\"><![endif]>\
-                    </p><STYLE type='a'>b</STYLE><script/>끝<!--EndFragment-->뒤</body></html>";
-        assert_eq!(visible_markup(html), "<p>가<img src=\"data:x\"></p>끝");
-        assert_eq!(visible_markup("1 < 2 <b>굵게</b>"), "1 < 2 <b>굵게</b>");
-        assert_eq!(visible_markup("앞<!-- 닫히지 않음"), "앞");
-    }
-}

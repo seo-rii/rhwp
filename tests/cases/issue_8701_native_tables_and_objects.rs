@@ -604,7 +604,7 @@ fn shapes_are_grouped_reordered_and_ungrouped() {
     assert!(attempt(&mut editor, one).is_err());
     let group = arrange(json!({ "kind": "group", "objects": before }));
     let grouped = attempt(&mut editor, group).unwrap().unwrap();
-    assert_eq!(shapes(&editor), [grouped.clone()]);
+    assert_eq!(shapes(&editor), std::slice::from_ref(&grouped));
     let ShapeObject::Group(group) = shape_at(&editor, &grouped) else {
         panic!("묶은 개체가 아니다");
     };
