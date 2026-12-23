@@ -543,18 +543,57 @@ pub(crate) fn resolve_styles_with_environment(
                         .as_deref()
                         .unwrap_or_else(|| primary_font_name(&style.font_families[lang]));
                     let original = lookup_font_name_decision(&lookup, lang, shape.font_ids[lang]);
-                    let preserve_source_metrics = environment.is_some_and(|env| {
-                        original.requested_face.as_deref().map_or_else(
-                            || env.preserves_source_metrics(),
-                            |source| {
-                                env.preserves_source_metrics_for_slot(
-                                    source,
-                                    lang,
-                                    shape.font_ids[lang],
-                                )
-                            },
-                        )
-                    });
+                    let source_font = document
+                        .doc_info
+                        .font_faces
+                        .get(lang)
+                        .and_then(|faces| faces.get(shape.font_ids[lang] as usize));
+                    // #10522의 한글 2010 저장본에서 한컴 2020 Print는 문서가 지정한
+                    // 한컴바탕으로 글자를 출력하면서 원본에 저장된 줄 경계를 유지한다.
+                    // 명시적인 슬롯별 자연 전진 선택은 기존 계약을 그대로 따른다.
+                    let legacy_declared_batang = !profile.hangul2024_layout()
+                        && document.provenance.format
+                            == crate::model::provenance::SourceFormat::Hwp5
+                        && document.provenance.stored_rows_before_hancom_2020
+                        && matches!(target, "한컴바탕" | "Haansoft Batang")
+                        && source_font.is_some_and(|font| {
+                            !font.is_embedded
+                                && font.alt_type == 1
+                                && font.subst_font.as_ref().is_some_and(|substitute| {
+                                    substitute.font_type == 1
+                                        && !substitute.is_embedded
+                                        && matches!(
+                                            substitute.face.as_str(),
+                                            "한컴바탕" | "Haansoft Batang"
+                                        )
+                                })
+                                && environment.is_some_and(|env| {
+                                    env.preserves_source_metrics()
+                                        && env.has_missing_ttf_natural_replacement(
+                                            &font.name,
+                                            lang,
+                                            shape.font_ids[lang],
+                                        )
+                                        && !env.has_scoped_natural_replacement(
+                                            &font.name,
+                                            lang,
+                                            shape.font_ids[lang],
+                                        )
+                                })
+                        });
+                    let preserve_source_metrics = legacy_declared_batang
+                        || environment.is_some_and(|env| {
+                            original.requested_face.as_deref().map_or_else(
+                                || env.preserves_source_metrics(),
+                                |source| {
+                                    env.preserves_source_metrics_for_slot(
+                                        source,
+                                        lang,
+                                        shape.font_ids[lang],
+                                    )
+                                },
+                            )
+                        });
                     // 한컴 2024 Print의 한양신명조→굴림 대체는 실제 굴림 잉크를
                     // 쓰되 숫자는 원본 반각으로 전진한다. 같은 원본에 굴림을
                     // 직접 선언한 대조군의 숫자는 굴림 자체 전진을 사용한다.
@@ -582,11 +621,6 @@ pub(crate) fn resolve_styles_with_environment(
                     // 같은 이름의 실제 주 TrueType 프로그램은 표시용 대체가 아니다.
                     // 검증된 폭과 실제 선택을 확인한 경우 그 프로그램이 전진을 소유한다.
                     // 원 HFT 프로그램 출처가 있거나 치환 경계를 건넌 대체 face는 보존한다.
-                    let source_font = document
-                        .doc_info
-                        .font_faces
-                        .get(lang)
-                        .and_then(|faces| faces.get(shape.font_ids[lang] as usize));
                     // 같은 원본 프로그램의 존재 확인·family 별칭은 HFT 종이 프레임을
                     // 버리는 요청이 아니다. 초기 미설치 fallback에서 잃은 프레임도 복원한다.
                     // 대체 프로그램 조회·내장 face·자연 전진 선택은 이 인증에 포함하지 않는다.
@@ -672,12 +706,37 @@ pub(crate) fn resolve_styles_with_environment(
                             },
                         )
                     });
+                    // 원본의 실제 폭 표가 있는 TTF에서 전진 보존을 선택하면
+                    // 문서가 지정한 별도 표시용 TTF가 원본 조판 폭을 덮지 않는다.
+                    // 같은 이름의 구형 프로그램 전진은 TTF 원본의 근거가 아니다.
+                    let measured_source_ttf = original.alt_type == Some(1)
+                        && source_metric_table.is_some_and(|face| {
+                            !crate::renderer::font_metrics_data::is_legacy_hft_metric_face(face)
+                        })
+                        && source_font.is_some_and(|face| face.native_program.is_none())
+                        && source_font
+                            .and_then(|font| font.subst_font.as_ref())
+                            .is_some_and(|sub| {
+                                sub.font_type == 1
+                                    && !sub.is_embedded
+                                    && source_face.is_some_and(|source| {
+                                        source != sub.face.trim()
+                                            && environment.and_then(|env| {
+                                                env.selected_program_query_for(
+                                                    source,
+                                                    lang,
+                                                    shape.font_ids[lang],
+                                                )
+                                            }) == Some(sub.face.trim())
+                                    })
+                            });
                     // 자동 표시용 선택은 저장된 원본 HFT 메트릭의 변경이 아니다.
                     let keep_source_metrics = !primary_true_type_program
                         && preserve_source_metrics
                         && (original.alt_type == Some(2)
                             || style.font_families_source_hft[lang]
                             || gulim_with_hanyang_metrics
+                            || measured_source_ttf
                             || verified_legacy_widths_with_explicit_fallback)
                         && original.embedded != Some(true)
                         && (source_metric_table.is_some()
@@ -862,11 +921,11 @@ pub(crate) fn resolve_styles_with_environment(
         Ok(()) => (),
         Err(never) => match never {},
     }
-    // 문서 이슈 #1185. 옛 저장 줄의 굵기 전진 여부는 문단 전체를 다시
-    // 끊어 대조한다. FACE_NAME의 유형만으로 저장 줄을 폐기하지 않는다.
+    // #1185·#1180의 한글 2010·2022 저장본도 인쇄 세대가 바뀌면
+    // 굵기 전진이 달라진다. 문단 전체의 저장 경계를 재현해야만 갱신한다.
     if styles.hangul2024_layout
         && document.provenance.format == crate::model::provenance::SourceFormat::Hwp5
-        && document.provenance.stored_rows_before_hancom_2020
+        && styles.stored_rows_before_hancom_2024
         && !styles.word_compat_target
     {
         for (cs, shape) in styles
@@ -1065,8 +1124,12 @@ fn has_own_metric_table(face: &&str, bold: bool, italic: bool) -> bool {
     }
     crate::renderer::font_metrics_data::find_metric_decision(face, bold, italic).is_some_and(
         |decision| {
-            decision.alias_rule_id.is_none()
-                && decision.metric.bold == bold
+            // #7196·#8575의 이름 연결은 같은 프로그램의 한국어·영어 표기다.
+            // 다른 글꼴의 전진을 빌리는 규칙은 원본 폭 표로 승격하지 않는다.
+            matches!(
+                decision.alias_rule_id,
+                None | Some("rule.rust-metric.ygodic230-name" | "rule.rust-metric.ygodic250-name")
+            ) && decision.metric.bold == bold
                 && decision.metric.italic == italic
         },
     )
@@ -1431,6 +1494,19 @@ pub(crate) fn try_resolve_single_char_style<A: storage::Storage>(
     Ok(ResolvedCharStyle {
         font_family,
         font_families,
+        hangul_declares_batang_substitute: doc_info
+            .font_faces
+            .first()
+            .and_then(|faces| faces.get(cs.font_ids[0] as usize))
+            .is_some_and(|face| {
+                face.alt_type == 1
+                    && !face.is_embedded
+                    && face.subst_font.as_ref().is_some_and(|substitute| {
+                        substitute.font_type == 1
+                            && !substitute.is_embedded
+                            && matches!(substitute.face.trim(), "한컴바탕" | "Haansoft Batang")
+                    })
+            }),
         font_families_metric_trusted,
         font_families_glyph_fallback_advance_explicit,
         font_families_hft_hangul,
