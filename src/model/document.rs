@@ -391,6 +391,115 @@ pub struct Section {
     pub raw_provenance: Option<crate::model::raw_provenance::SectionSeal>,
 }
 
+impl Section {
+    /// 유효 용지는 원본을 열면 마지막, 나눈 직후에는 첫 정의와 일치한다.
+    /// 다시 연 구역을 합치면 앞 구역의 유효값이 중간에 남을 수도 있다.
+    /// 각 문단에서 정의를 하나씩 내보낼 수 있고 유효값이 원본과 일치할 때만
+    /// 문단마다 보관된 용지 설정을 사용한다.
+    pub(crate) fn first_source_page_def(&self) -> Option<&PageDef> {
+        let effective = &self.section_def.page_def;
+        let (first, rest) = self.paragraphs.split_first()?;
+        let mut leading = source_page_defs(first);
+        let page = leading.next()?;
+        if leading.next().is_some()
+            || page.layout_stored_size() != (page.width, page.height)
+            || effective.layout_stored_size() != (effective.width, effective.height)
+        {
+            return None;
+        }
+
+        // 한 문단에 여러 정의가 있으면 HWPX가 첫 secPr만 기록하므로
+        // 마지막 설정이 사라지지 않게 기존 유효값을 우선한다.
+        let mut has_later = false;
+        // 구역 메타만 직접 바꿨다면 변경값을 우선한다.
+        let mut represented = same_source_page(page, effective);
+        for paragraph in rest {
+            let mut pages = source_page_defs(paragraph);
+            if let Some(next) = pages.next() {
+                if pages.next().is_some() {
+                    return None;
+                }
+                has_later = true;
+                represented = represented || same_source_page(next, effective);
+            }
+        }
+
+        (has_later && represented).then_some(page)
+    }
+
+    pub(crate) fn first_page_def_for_export(&self) -> &PageDef {
+        self.first_source_page_def()
+            .unwrap_or(&self.section_def.page_def)
+    }
+
+    /// `removed` 문단을 지워 유효 용지를 주던 정의가 본문에서 모두 사라지면, 저장본을
+    /// 다시 열 때처럼 남은 마지막 정의의 용지를 돌려준다. 남은 정의가 없거나 구역
+    /// 메타만 직접 바꿔 처음부터 맞는 정의가 없던 구역은 지금 용지를 그대로 쓴다.
+    pub(crate) fn page_def_after_removing(
+        &self,
+        removed: std::ops::Range<usize>,
+    ) -> Option<PageDef> {
+        let effective = &self.section_def.page_def;
+        let mut lost = false;
+        let mut last = None;
+        for (index, paragraph) in self.paragraphs.iter().enumerate() {
+            for page in source_page_defs(paragraph) {
+                let represented = same_source_page(page, effective);
+                if removed.contains(&index) {
+                    lost |= represented;
+                } else if represented {
+                    return None;
+                } else {
+                    last = Some(page);
+                }
+            }
+        }
+        // 조판 전용 하단 허용치는 정의가 아니라 문서의 출처가 정한다.
+        last.filter(|_| lost).map(|page| PageDef {
+            pagination_bottom_tolerance: effective.pagination_bottom_tolerance,
+            ..page.clone()
+        })
+    }
+
+    /// `first` 문단부터 다음 구역 정의 앞까지, 앞 정의의 용지를 이어 쓰는 문단들.
+    pub(crate) fn paragraphs_before_next_page_def(&self, first: usize) -> std::ops::Range<usize> {
+        let following = &self.paragraphs[first..];
+        let count = following
+            .iter()
+            .position(|paragraph| source_page_defs(paragraph).next().is_some())
+            .unwrap_or(following.len());
+        first..first + count
+    }
+}
+
+/// 문단의 구역 정의들이 보관한 용지.
+fn source_page_defs(paragraph: &Paragraph) -> impl Iterator<Item = &PageDef> {
+    paragraph
+        .controls
+        .iter()
+        .filter_map(|control| match control {
+            super::control::Control::SectionDef(def) => Some(&def.page_def),
+            _ => None,
+        })
+}
+
+/// 두 용지의 저장 설정이 같은지 본다. 방향은 landscape로 비교하고 조판 전용
+/// 하단 허용치는 비교하지 않는다.
+fn same_source_page(a: &PageDef, b: &PageDef) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && a.margin_left == b.margin_left
+        && a.margin_right == b.margin_right
+        && a.margin_top == b.margin_top
+        && a.margin_bottom == b.margin_bottom
+        && a.margin_header == b.margin_header
+        && a.margin_footer == b.margin_footer
+        && a.margin_gutter == b.margin_gutter
+        && a.landscape == b.landscape
+        && a.binding == b.binding
+        && (a.attr & !1) == (b.attr & !1)
+}
+
 /// HWP5 구역 정의 속성 bit 20-21 값과 쪽 번호 종류(`page_num_type`, 1=홀수·2=짝수)를 서로 바꾼다.
 /// 한컴 12.30은 HWP에 홀수 시작을 2, 짝수 시작을 1로 쓴다(HWPX `ODD`·`EVEN` 저장본을 HWP로 저장해 확인).
 /// 서로 맞바꾸기라 읽기와 쓰기에 함께 쓴다.
