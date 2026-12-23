@@ -219,6 +219,11 @@ pub enum NativeRuntimeCommand {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
     },
+    /// Read-only details for editor menus and dialogs.
+    DocumentQuery {
+        target: NativeRuntimeTarget,
+        query: super::document_query::NativeDocumentQuery,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page: Option<u32>,
@@ -326,19 +331,30 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
     },
+    /// `page` picks the page of a header or footer that is drawn on many pages.
     CaretRect {
         target: NativeRuntimeTarget,
         position: NativeTextPosition,
+        #[serde(default)]
+        page: Option<u32>,
     },
     HitTest {
         target: NativeRuntimeTarget,
         page: u32,
         x: f64,
         y: f64,
+        /// Enter header and footer text. The default leaves both areas inert.
+        #[serde(default)]
+        header_footer: bool,
+        /// Keep the hit inside the header, footer or note of this position.
+        #[serde(default)]
+        within: Option<NativeTextPosition>,
     },
     SelectionRects {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+        #[serde(default)]
+        page: Option<u32>,
     },
     CloseDocument {
         target: NativeRuntimeTarget,
@@ -651,6 +667,15 @@ impl NativeRuntimeCommand {
             Self::SelectionRects { selection, .. } => {
                 selection_bytes(selection).map(|input| input.max(1024 * 1024))
             }
+            Self::DocumentQuery { .. } => Some(super::document_query::MAX_DOCUMENT_QUERY_BYTES),
+            Self::HitTest { within, .. } => within.as_ref().map_or(Some(0), |position| {
+                position
+                    .cell_path
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeCellPathEntry,
+                    >())
+            }),
             Self::EditableObjectAt { .. } => Some(MAX_EQUATION_SCRIPT_BYTES),
             Self::PrepareSave { .. } | Self::ExportRecoverySnapshot { .. } => {
                 Some(MAX_DOCUMENT_BYTES)
@@ -843,6 +868,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         paragraph_styles: NativeParagraphStyles,
     },
+    DocumentQuery {
+        target: NativeRuntimeTarget,
+        data: String,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
@@ -981,6 +1010,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
             Self::PageSetup { .. } => "PageSetup",
+            Self::DocumentQuery { .. } => "DocumentQuery",
             Self::TableObject { .. } => "TableObject",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
             Self::TableCellSelection { .. } => "TableCellSelection",
