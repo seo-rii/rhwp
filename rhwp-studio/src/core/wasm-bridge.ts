@@ -149,6 +149,8 @@ export interface DeferredFocusedCellCursorGeometry {
   sourceCharOffset: number;
   targetCharOffset: number;
   deltaX: number;
+  /** 패치한 줄에서 확인한 삽입 위치. 구형 엔진은 끝점의 이동량만 준다. */
+  startRect?: CursorRect;
 }
 
 export interface DeferredFocusedPagePatch {
@@ -170,6 +172,19 @@ export interface DeferredCellTextMutationResult {
   focusedPagePatch?: DeferredFocusedPagePatch;
 }
 
+function parseFocusedStartRect(rect?: CursorRect): CursorRect | undefined {
+  const bounds = rect?.cellBounds;
+  if (!rect || !bounds || rect.cellOverflowed !== false || rect.rotation !== undefined
+    || !Number.isSafeInteger(rect.pageIndex) || rect.pageIndex < 0
+    || ![rect.x, rect.y, rect.height, bounds.x, bounds.y, bounds.w, bounds.h].every(Number.isFinite)
+    || rect.height <= 0 || bounds.w <= 0 || bounds.h <= 0
+    || rect.x < bounds.x || rect.x > bounds.x + bounds.w
+    || rect.y < bounds.y || rect.y + rect.height > bounds.y + bounds.h) {
+    return undefined;
+  }
+  return rect;
+}
+
 function parseDeferredFocusedCellCursorGeometry(
   value: unknown,
 ): DeferredFocusedCellCursorGeometry | undefined {
@@ -189,12 +204,14 @@ function parseDeferredFocusedCellCursorGeometry(
   ) {
     return undefined;
   }
+  const startRect = parseFocusedStartRect(candidate.startRect);
   return {
     baseRevision: candidate.baseRevision as number,
     revision: candidate.revision as number,
     sourceCharOffset: candidate.sourceCharOffset as number,
     targetCharOffset: candidate.targetCharOffset as number,
     deltaX: candidate.deltaX,
+    ...(startRect ? { startRect } : {}),
   };
 }
 
@@ -460,6 +477,7 @@ export class WasmBridge {
   }
   private initialized = false;
   private _fileName = 'document.hwp';
+  private _isNewDocument = false;
   private _currentFileHandle: FileSystemFileHandleLike | null = null;
   /** 현재 backing copy의 보호 의도만 보관한다. 암호 문자열은 보관하지 않는다. */
   private _recoveryCipher: RecoveryCipher | null = null;
@@ -593,6 +611,7 @@ export class WasmBridge {
     const previousDoc = this.doc;
     this.doc = nextDoc;
     this._fileName = nextFileName;
+    this._isNewDocument = false;
     this._currentFileHandle = null;
     const previousCipher = this._recoveryCipher;
     this._recoveryCipher = null;
@@ -735,7 +754,8 @@ export class WasmBridge {
     }
     const info: DocumentInfo = JSON.parse(this.doc.createBlankDocument());
     this.ensureParagraphStableIds();
-    this._fileName = '새 문서.hwp';
+    this._fileName = t('ui.document.defaultFileName');
+    this._isNewDocument = true;
     this._currentFileHandle = null;
     this.setRecoveryCipher(null);
     this._pdfImport = null;
@@ -756,7 +776,7 @@ export class WasmBridge {
   }
 
   get fileName(): string {
-    return this._fileName;
+    return this._isNewDocument ? t('ui.document.defaultFileName') : this._fileName;
   }
 
   get documentDigest(): string | null {
@@ -785,6 +805,7 @@ export class WasmBridge {
   set fileName(name: string) {
     this.doc?.setFileName(name);
     this._fileName = name;
+    this._isNewDocument = false;
     this.onFileNameChanged?.(name);
   }
 
@@ -817,7 +838,7 @@ export class WasmBridge {
 
 
   get isNewDocument(): boolean {
-    return this._fileName === '새 문서.hwp';
+    return this._isNewDocument;
   }
 
   /**
@@ -1610,7 +1631,7 @@ export class WasmBridge {
       + ':' + digits(Math.abs(offset) % 60);
     // 로드 경로와 편집기의 문서명은 유지하고 인쇄 바닥글에는 파일명만 넘긴다.
     const leaf = this.fileName.split(/[/\\]/).pop()?.replace(/\p{Cc}/gu, '') ?? '';
-    const fileName = leaf.trim() ? Array.from(leaf).slice(0, 255).join('') : '문서.hwp';
+    const fileName = leaf.trim() ? Array.from(leaf).slice(0, 255).join('') : `${t('ui.document.defaultBaseName')}.hwp`;
     doc.setPrintJobContext(JSON.stringify({ fileName, printedAt: local + zone }));
     try {
       return operation();
@@ -3448,7 +3469,7 @@ export class WasmBridge {
     return JSON.parse((this.doc as any).insertTextInFootnote(sec, para, controlIdx, fnParaIdx, charOffset, text));
   }
 
-  deleteTextInFootnote(sec: number, para: number, controlIdx: number, fnParaIdx: number, charOffset: number, count: number): { ok: boolean; charOffset: number; deletedText: string } {
+  deleteTextInFootnote(sec: number, para: number, controlIdx: number, fnParaIdx: number, charOffset: number, count: number): { ok: boolean; charOffset: number; deletedText: string; restoreText?: string } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse((this.doc as any).deleteTextInFootnote(sec, para, controlIdx, fnParaIdx, charOffset, count));
   }
