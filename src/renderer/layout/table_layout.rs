@@ -6384,6 +6384,18 @@ impl LayoutEngine {
                 return frames;
             }
         }
+        // 바깥 칸은 측정기가 잰 중첩 표의 높이만큼 자리를 비운다. 병합 칸의 글줄이 저장보다
+        // 늘었거나 문서를 편집했다면 측정한 행으로 그린다. 저장 행이나 아래의 셀별 풀이를
+        // 쓰면 늘어난 글줄이 칸을 벗어나고 표 아래에 빈 띠가 남는다 (#9566).
+        if measured_table.is_none()
+            && self.profile.get().hwp5_stored_pagination_layout()
+            && crate::renderer::height_measurer::reflowable_merged_text_table(table)
+        {
+            let measured = self.measure_table_for_row_frames(table, styles);
+            if self.profile.get().session_edited() || measured.row_frame_heights.is_some() {
+                return measured.row_heights;
+            }
+        }
         let stored_opening_frame = (!self.profile.get().session_edited()
             && (self.profile.get().hwpx_stored_layout()
                 || self.profile.get().hwp5_stored_pagination_layout())
@@ -12413,6 +12425,8 @@ content_cell_y + pad_top + match cell.vertical_align {
         nested_non_tac_cell_margin_compat: bool,
         cellzone_diagonal_origin_covered: &[Vec<bool>],
     ) {
+        let merged_text = self.profile.get().hwp5_stored_pagination_layout()
+            && crate::renderer::height_measurer::reflowable_merged_text_table(table);
         let mut independent_border_nodes: Vec<RenderNode> = Vec::new();
         for (cell_idx, cell) in table.cells.iter().enumerate() {
             let c = cell.col as usize;
@@ -12709,11 +12723,12 @@ content_cell_y + pad_top + match cell.vertical_align {
 
             // 새 줄을 그리면서 정렬·저장 extent만 원본 줄로 되돌리지 않는다.
             let source_cell = cell;
-            let stale_recomposed_cell = self.profile.get().hwpx_stored_layout()
-                && crate::renderer::height_measurer::undersized_plain_stored_cell(
-                    table,
-                    source_cell,
-                )
+            let stale_recomposed_cell = (merged_text
+                || (self.profile.get().hwpx_stored_layout()
+                    && crate::renderer::height_measurer::undersized_plain_stored_cell(
+                        table,
+                        source_cell,
+                    )))
                 && composed_paras
                     .iter()
                     .zip(&source_cell.paragraphs)
