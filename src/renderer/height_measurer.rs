@@ -911,6 +911,37 @@ pub(crate) fn no_ls_tac_object_host_trailing_spacing_px(
     tac_host_font_trailing_spacing_px(p, styles, dpi)
 }
 
+/// 저장 줄 없는 문단이 글자처럼 취급 그림·도형으로 칸 흐름에서 차지하는 높이(px).
+/// 문단 앞뒤 간격은 호출자가 더한다.
+///
+/// 줄 구성은 칸 그림 배치와 같고([`tac_object_stack_line_metrics`]), 칸에 뒤 문단이 있으면
+/// 마지막 줄 뒤 간격까지 차지한다. 행 측정과 칸 정렬이 이 값을 함께 써야 그림 앞뒤 줄이
+/// 측정한 행 밖으로 밀리지 않는다.
+///
+/// [`tac_object_stack_line_metrics`]: crate::renderer::tac_object_stack_line_metrics
+pub(crate) fn unstored_tac_object_flow_height_px(
+    p: &Paragraph,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    cell_inner_width_px: Option<f64>,
+    is_last_para: bool,
+) -> Option<f64> {
+    let para_style = styles.para_styles.get(p.para_shape_id as usize);
+    let avail = cell_inner_width_px.map(|width| {
+        let margin_l = para_style.map_or(0.0, |s| s.margin_left);
+        let margin_r = para_style.map_or(0.0, |s| s.margin_right);
+        (width - margin_l - margin_r).max(0.0)
+    });
+    let rows = crate::renderer::tac_object_stack_line_metrics(p, dpi, avail, styles, para_style)?;
+    let height: f64 = rows.iter().map(|(h, _)| h).sum();
+    let trailing = if is_last_para {
+        0.0
+    } else {
+        no_ls_tac_object_host_trailing_spacing_px(p, styles, dpi).unwrap_or(0.0)
+    };
+    (height > 0.0).then_some(height + trailing)
+}
+
 /// [#7872] 저장 줄이 있는 TAC 표 host 가 **낡은** 줄인가 — 칸 내용이 자라난 표의 점유
 /// 높이(`occupied_px`: 자란 행 합 + 바깥 위·아래 여백)가 저장 줄 높이를 넘는다.
 ///
@@ -2334,6 +2365,99 @@ impl HeightMeasurer {
 
     pub fn with_default_dpi() -> Self {
         Self::new(DEFAULT_DPI)
+    }
+
+    /// 그림 문단에 저장 줄이 없어도 앞뒤의 같은 모양 빈 줄이 정확히 이어지면
+    /// 그림은 두 줄 사이에서 자기 높이와 줄 간격만큼 전진한다. 이때 그림 바닥만
+    /// 셀 원점에서 재면 중첩 표가 앞뒤 줄을 잃고, 부모의 합성 줄도 짧아진다.
+    fn unstored_picture_advance_px(
+        &self,
+        cell: &crate::model::table::Cell,
+        index: usize,
+        styles: &ResolvedStyleSet,
+    ) -> Option<f64> {
+        if !self.hwpx_stored_layout
+            || self.session_edited
+            || cell.dirty_flag
+            || cell.text_direction != 0
+        {
+            return None;
+        }
+        let host = cell.paragraphs.get(index)?;
+        let [Control::Picture(picture)] = host.controls.as_slice() else {
+            return None;
+        };
+        let before = cell.paragraphs.get(index.checked_sub(1)?)?;
+        let after = cell.paragraphs.get(index + 1)?;
+        let start = crate::renderer::table_row_frame::clean_single_saved_line(before)?;
+        let end = crate::renderer::table_row_frame::clean_single_saved_line(after)?;
+        let shape = styles.para_styles.get(host.para_shape_id as usize)?;
+        if !picture.common.treat_as_char
+            || picture.caption.is_some()
+            || picture.common.margin.top != 0
+            || picture.common.margin.bottom != 0
+            || !crate::renderer::para_has_no_stored_line_segs(host)
+            || host.stored_text_partition_is_dirty()
+            || host.cell_format_vpos_dirty
+            || host.column_type != crate::model::paragraph::ColumnBreakType::None
+            || !host.text.trim().is_empty()
+            || shape.spacing_before != 0.0
+            || shape.spacing_after != 0.0
+            || [before, after].iter().any(|p| {
+                !p.controls.is_empty()
+                    || !p.text.trim().is_empty()
+                    || p.para_shape_id != host.para_shape_id
+            })
+            || start.line_spacing < 0
+            || start.line_spacing != end.line_spacing
+        {
+            return None;
+        }
+        let height = i32::try_from(picture.common.height).ok()?;
+        let advance = height.checked_add(start.line_spacing)?;
+        let picture_top = start
+            .vertical_pos
+            .checked_add(start.line_height)?
+            .checked_add(start.line_spacing)?;
+        (height > 0 && picture_top.checked_add(advance)? == end.vertical_pos)
+            .then(|| hwpunit_to_px(advance, self.dpi))
+    }
+
+    /// 저장 줄 없는 그림 문단이 칸 흐름에서 전진하는 높이(문단 앞뒤 간격 포함).
+    ///
+    /// 앞뒤 빈 줄의 저장 사다리가 전진량을 증언하면 그 값을 쓴다. 증언이 없어도(줄에 글자가
+    /// 있거나 편집한 칸) 칸 배치는 그림을 앞뒤 줄 사이에 쌓으므로 같은 줄 구성으로 잰다.
+    /// 문단이 하나뿐인 칸의 그림은 칸 원점에서 시작해 개체 바닥 회계가 이미 담는다.
+    fn unstored_picture_flow_height_px(
+        &self,
+        cell: &crate::model::table::Cell,
+        index: usize,
+        p: &Paragraph,
+        has_composed_lines: bool,
+        cell_inner_width: f64,
+        (spacing_before, spacing_after): (f64, f64),
+        styles: &ResolvedStyleSet,
+    ) -> Option<f64> {
+        if let Some(advance) = self.unstored_picture_advance_px(cell, index, styles) {
+            return Some(advance);
+        }
+        if has_composed_lines
+            || cell.text_direction != 0
+            || cell.paragraphs.len() < 2
+            || !p.controls.iter().all(|control| {
+                matches!(control, Control::Picture(picture) if picture.common.treat_as_char)
+            })
+        {
+            return None;
+        }
+        unstored_tac_object_flow_height_px(
+            p,
+            styles,
+            self.dpi,
+            Some(cell_inner_width),
+            index + 1 == cell.paragraphs.len(),
+        )
+        .map(|height| spacing_before + height + spacing_after)
     }
 
     pub(crate) fn set_section_column_spacing_hu(&self, spacing: i32) {
@@ -4803,6 +4927,12 @@ let body_height=match nested_body_heights
                                 };
                                 return Ok(spacing_before + row_advance + spacing_after);
                             }
+                            if let Some(height) = self.unstored_picture_flow_height_px(
+                                cell, pidx, p, !comp.lines.is_empty(), cell_inner_width,
+                                (spacing_before, spacing_after), styles,
+                            ) {
+                                return Ok(height);
+                            }
                             if let Some(extent) = object_only_tac_picture_line_extent_px(p, self.dpi)
                             {
                                 return Ok(spacing_before + extent + spacing_after);
@@ -6024,6 +6154,12 @@ let body_height=match nested_body_heights
                             } else {
                                 0.0
                             };
+                            if let Some(height) = self.unstored_picture_flow_height_px(
+                                cell, pidx, p, !comp.lines.is_empty(), cell_inner_width,
+                                (spacing_before, spacing_after), styles,
+                            ) {
+                                return Ok(height);
+                            }
     Ok(if comp.lines.is_empty() {
                                 // [#2169] NO_LS 순수 빈 문단 = em 줄박스 (한글 공식).
                                 let h = if crate::renderer::para_has_no_stored_line_segs(p)
@@ -6909,7 +7045,13 @@ let body_height=match nested_body_heights
                         };
                         // LINE_SEG의 line_height에 이미 중첩 표 높이가 반영되어 있으므로
                         // 별도 추가 줄로 넣으면 이중 계산됨
-                        if comp.lines.is_empty() {
+                        if let Some(height) = self.unstored_picture_flow_height_px(
+                            cell, pi, p, !comp.lines.is_empty(), inner_width,
+                            (spacing_before, spacing_after), styles,
+                        ) {
+                            storage.push(&mut line_heights, height)?;
+                            storage.push(&mut para_line_counts, 1)?;
+                        } else if comp.lines.is_empty() {
                             storage.push(&mut line_heights, spacing_before + hwpunit_to_px(400, self.dpi) + spacing_after)?;
                             storage.push(&mut para_line_counts, 1)?;
                         } else {
