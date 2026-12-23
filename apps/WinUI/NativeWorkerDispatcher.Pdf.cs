@@ -25,15 +25,18 @@ internal sealed partial class NativeWorkerDispatcher
         if (page.Page >= page.PageCount)
             throw new ArgumentOutOfRangeException(nameof(page));
 
-        JsonElement receipt = Submit(EnsureWorker(), new
+        var request = new Dictionary<string, object>
         {
-            op = "exportPdf",
-            target = page.Target,
-            page.FontGeneration,
-            firstPage = page.Page,
-            pageCount = 1,
-            maxOutputBytes,
-        }, cancellation);
+            ["op"] = "exportPdf",
+            ["target"] = page.Target,
+            ["fontGeneration"] = page.FontGeneration,
+            ["firstPage"] = page.Page,
+            ["pageCount"] = 1,
+            ["maxOutputBytes"] = maxOutputBytes,
+        };
+        if (limits.Tagged)
+            request["tagged"] = true;
+        JsonElement receipt = Submit(EnsureWorker(), request, cancellation);
 
         ulong buffer = receipt.GetProperty("buffer").GetUInt64();
         try

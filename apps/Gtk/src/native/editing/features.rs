@@ -336,11 +336,12 @@ impl Worker {
                 "PDF는 한 번에 최대 {max_pages}쪽까지 내보낼 수 있습니다."
             );
             let max_bytes = pdf_byte_limit(&caps["maxLivePdfBytes"], MAX_PDF_BYTES)?;
-            (
-                json!({"op": "exportPdf", "fontGeneration": font_generation, "firstPage": first_page,
-                "pageCount": page_count, "maxOutputBytes": max_bytes}),
-                max_bytes,
-            )
+            let mut request = json!({"op": "exportPdf", "fontGeneration": font_generation,
+                "firstPage": first_page, "pageCount": page_count, "maxOutputBytes": max_bytes});
+            if caps["taggedPdf"] == true {
+                request["tagged"] = json!(true);
+            }
+            (request, max_bytes)
         };
         let response = self.current(request, stop)?;
         let buffer = response["buffer"]
