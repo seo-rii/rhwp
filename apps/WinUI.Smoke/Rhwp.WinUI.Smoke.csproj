@@ -51,6 +51,7 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.HeaderFooter.cs" Link="NativeWorkerDispatcher.HeaderFooter.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Story.cs" Link="NativeWorkerDispatcher.Story.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Typing.cs" Link="NativeWorkerDispatcher.Typing.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.References.cs" Link="NativeWorkerDispatcher.References.cs" />
     <Compile Include="../WinUI/ClipboardHtml.cs" Link="ClipboardHtml.cs" />
     <Compile Include="../WinUI/DocumentPassword.cs" Link="DocumentPassword.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Equation.cs" Link="NativeWorkerDispatcher.Equation.cs" />

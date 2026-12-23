@@ -2,7 +2,8 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record NativeEquationLimits(int ScriptBytes, int MinimumSize, int MaximumSize, bool SupportsColor);
+internal sealed record NativeEquationLimits(int ScriptBytes, int MinimumSize, int MaximumSize, bool SupportsColor,
+    bool SupportsInline = false);
 
 internal sealed record NativeEquationAddress(uint Section, uint Paragraph, uint Control);
 internal sealed record NativeEquationProperties(string? Script, uint FontSize);
@@ -25,17 +26,20 @@ internal sealed partial class NativeWorkerDispatcher
 
         var limits = new NativeEquationLimits(capabilities.GetProperty("maxEquationScriptBytes").GetInt32(),
             capabilities.GetProperty("minEquationFontSize").GetInt32(),
-            capabilities.GetProperty("maxEquationFontSize").GetInt32(), HasCapability(capabilities, "equationColor"));
+            capabilities.GetProperty("maxEquationFontSize").GetInt32(), HasCapability(capabilities, "equationColor"),
+            HasCapability(capabilities, "inlineEquation"));
         if (limits.ScriptBytes < 1 || limits.MinimumSize < 1 || limits.MinimumSize > limits.MaximumSize)
             throw new InvalidDataException("Native 수식 입력 제한이 올바르지 않습니다.");
 
         return limits;
     }
 
+    /// <summary>inline이면 수식을 문장 안에 넣는다. 아니면 수식만 든 문단을 새로 만든다.</summary>
     public Task<EditResult> InsertEquationAsync(DocumentTarget expected, string script, int fontSize, uint? color,
-        CancellationToken cancellation) =>
-        Dispatch(token => AdoptEditOutcome(expected,
-            SubmitEditCommand(expected, EquationCommand(script, fontSize, color), token)), cancellation);
+        CancellationToken cancellation, bool inline = false) =>
+        Dispatch(token => AdoptEditOutcome(expected, SubmitEditCommand(expected, inline
+            ? new { command = "insertEquation", script, fontSize, color, inline }
+            : EquationCommand(script, fontSize, color), token)), cancellation);
 
     public Task<PageFrame?> RenderEquationPreviewAsync(string script, int fontSize, uint? color, double deviceScale,
         CancellationToken cancellation) =>

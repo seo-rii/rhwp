@@ -163,6 +163,7 @@ public sealed partial class DocumentEditor
         });
 
         NativeStoryKind? noteMarker = textContext ? await FindContextNoteAsync(current) : null;
+        ContextReferences? references = textContext ? await FindContextReferencesAsync() : null;
         if (!DocumentActionsAvailable || page?.Target != current.Target)
             return;
 
@@ -184,6 +185,7 @@ public sealed partial class DocumentEditor
             if (InsertPictureMenuItem.IsEnabled)
                 menu.Items.Add(ContextAction("그림 삽입…", "ContextInsertPicture", OnInsertPictureClicked, true));
             AddStoryContextActions(menu, noteMarker);
+            AddReferenceContextActions(menu, references);
             menu.Items.Add(new MenuFlyoutSeparator());
         }
 

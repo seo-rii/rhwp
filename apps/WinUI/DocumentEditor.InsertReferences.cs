@@ -46,6 +46,7 @@ public sealed partial class DocumentEditor
         InsertEndnoteMenuItem.IsEnabled = noteCaret && endnoteTextAvailable;
         InsertFieldMenuItem.IsEnabled = bodyCaret;
         PageRestartNumberMenuItem.IsEnabled = bodyCaret;
+        RefreshReferenceEditing();
     }
 
     private async void OnInsertReferenceClicked(object sender, RoutedEventArgs args)
@@ -58,6 +59,11 @@ public sealed partial class DocumentEditor
         if (storyTextAvailable && !hyperlink && !bookmark)
         {
             await InsertNoteAsync(endnote);
+            return;
+        }
+        if (referenceEditing && (hyperlink || bookmark))
+        {
+            await (hyperlink ? InsertLinkAsync() : InsertBookmarkAsync());
             return;
         }
 
@@ -86,6 +92,12 @@ public sealed partial class DocumentEditor
 
     private async void OnInsertFieldClicked(object sender, RoutedEventArgs args)
     {
+        if (referenceEditing)
+        {
+            await InsertFieldAsync();
+            return;
+        }
+
         await RunReferenceDialogAsync(hyperlink: false, async root =>
         {
             const int maxNameBytes = 256;

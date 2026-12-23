@@ -120,6 +120,7 @@ internal sealed partial class NativeWorkerDispatcher
     private const int MaxNativeCellDepth = 32;
     private bool? workerTextSearch;
     private bool? workerReplaceAll;
+    private bool searchStories;
     internal bool CanPageSearch { get; private set; }
 
     public Task<bool> CanSearchAsync(CancellationToken cancellation) => Dispatch(token =>
@@ -130,6 +131,7 @@ internal sealed partial class NativeWorkerDispatcher
         using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
         workerTextSearch = HasCapability(capabilities.RootElement, "workerTextSearch");
         CanPageSearch = HasCapability(capabilities.RootElement, "workerSearchTextPage");
+        searchStories = HasCapability(capabilities.RootElement, "storySearch");
         return workerTextSearch.Value;
     }, cancellation);
 
@@ -141,7 +143,7 @@ internal sealed partial class NativeWorkerDispatcher
             throw new ArgumentOutOfRangeException(nameof(maxMatches));
 
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        var request = new { query, caseSensitive, maxMatches };
+        object request = SearchRequest(query, caseSensitive, maxMatches);
         object command = offset == 0
             ? new { op = "searchText", target = expected, request }
             : new { op = "searchTextPage", target = expected, request, offset };
@@ -210,8 +212,8 @@ internal sealed partial class NativeWorkerDispatcher
         ValidateSearchQuery(query);
         JsonElement reply = Submit(EnsureWorker(), new
         {
-            op = "replaceAllMatches", target = expected, request = new { query, caseSensitive, maxMatches = MaxSearchMatches },
-            text,
+            op = "replaceAllMatches", target = expected,
+            request = SearchRequest(query, caseSensitive, MaxSearchMatches), text,
         }, token);
         RequireSearchTarget(reply, "replaceAllMatches", expected);
         JsonElement result = reply.GetProperty("result");
@@ -223,6 +225,19 @@ internal sealed partial class NativeWorkerDispatcher
 
         return new ReplaceAllResult(AdoptEditOutcome(expected, result), replaced, skipped, omitted);
     }, cancellation);
+
+    /// <summary>엔진이 할 수 있으면 머리말·꼬리말과 주석, 글상자까지 찾는다.</summary>
+    private object SearchRequest(string query, bool caseSensitive, int maxMatches)
+    {
+        if (workerTextSearch is null)
+        {
+            using JsonDocument capabilities = ReadSuccess(RhwpNative.SessionCapabilities());
+            searchStories = HasCapability(capabilities.RootElement, "storySearch");
+        }
+        return searchStories
+            ? new { query, caseSensitive, maxMatches, includeStories = true }
+            : new { query, caseSensitive, maxMatches };
+    }
 
     private static void ValidateSearchQuery(string query)
     {

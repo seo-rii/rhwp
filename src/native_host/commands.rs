@@ -85,16 +85,68 @@ pub enum NativeSimpleShape {
     Ellipse,
     Line,
     TextBox,
+    Triangle,
+    Diamond,
+    Pentagon,
+    Hexagon,
+    Arc,
+    ConnectorStraight,
+    ConnectorStraightArrow,
+    ConnectorStroke,
+    ConnectorStrokeArrow,
+    ConnectorArc,
+    ConnectorArcArrow,
 }
 
 impl NativeSimpleShape {
-    fn core_name(self) -> &'static str {
+    pub(super) fn core_name(self) -> &'static str {
         match self {
             Self::Rectangle => "rectangle",
             Self::Ellipse => "ellipse",
             Self::Line => "line",
             Self::TextBox => "textbox",
+            Self::Triangle | Self::Diamond | Self::Pentagon | Self::Hexagon => "polygon",
+            Self::Arc => "arc",
+            Self::ConnectorStraight => "connector-straight",
+            Self::ConnectorStraightArrow => "connector-straight-arrow",
+            Self::ConnectorStroke => "connector-stroke",
+            Self::ConnectorStrokeArrow => "connector-stroke-arrow",
+            Self::ConnectorArc => "connector-arc",
+            Self::ConnectorArcArrow => "connector-arc-arrow",
         }
+    }
+
+    /// 다각형이면 그 크기에 맞춘 꼭짓점. 다른 도형은 비어 있다.
+    pub(super) fn points(self, width: u32, height: u32) -> Vec<crate::model::Point> {
+        // 틀의 너비와 높이를 1로 본 자리다. 오각형은 틀에 꼭 맞는 정오각형이다.
+        let corners: &[(f64, f64)] = match self {
+            Self::Triangle => &[(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            Self::Diamond => &[(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)],
+            Self::Pentagon => &[
+                (0.5, 0.0),
+                (1.0, 0.382),
+                (0.809, 1.0),
+                (0.191, 1.0),
+                (0.0, 0.382),
+            ],
+            Self::Hexagon => &[
+                (0.25, 0.0),
+                (0.75, 0.0),
+                (1.0, 0.5),
+                (0.75, 1.0),
+                (0.25, 1.0),
+                (0.0, 0.5),
+            ],
+            _ => &[],
+        };
+        let at = |ratio: f64, size: u32| (ratio * f64::from(size)).round() as i32;
+        corners
+            .iter()
+            .map(|&(x, y)| crate::model::Point {
+                x: at(x, width),
+                y: at(y, height),
+            })
+            .collect()
     }
 }
 
@@ -435,10 +487,14 @@ pub enum NativeEditCommand {
     /// Insert a displayed HWP equation at a collapsed body caret. Font size
     /// uses HWPUNIT (100 per point), with a default of 10 points. Color
     /// is a 24-bit COLORREF (0x00BBGGRR), with black as the default.
+    /// `inline` keeps the equation in the text of the caret's paragraph
+    /// instead of giving it a paragraph of its own.
     InsertEquation {
         script: String,
         font_size: Option<u32>,
         color: Option<u32>,
+        #[serde(default)]
+        inline: bool,
     },
     /// Update an equation in a body paragraph. Unspecified fields keep their values.
     UpdateEquationObject {
@@ -563,6 +619,10 @@ pub enum NativeEditCommand {
     /// Headers, footers, footnotes, endnotes and page hiding.
     EditStory {
         action: super::story_edit::NativeStoryAction,
+    },
+    /// Links, bookmarks and click-here fields.
+    EditReference {
+        action: super::reference_edit::NativeReferenceAction,
     },
     SetWatermark {
         section: u32,
@@ -756,7 +816,8 @@ impl NativeEditor {
                 script,
                 font_size,
                 color,
-            } => self.insert_equation(expected_revision, script, font_size, color)?,
+                inline,
+            } => self.insert_equation(expected_revision, script, font_size, color, inline)?,
             NativeEditCommand::UpdateEquationObject {
                 equation,
                 properties,
@@ -931,6 +992,9 @@ impl NativeEditor {
             )?,
             NativeEditCommand::EditStory { action } => {
                 self.edit_story(expected_revision, action)?
+            }
+            NativeEditCommand::EditReference { action } => {
+                self.edit_reference(expected_revision, action)?
             }
             NativeEditCommand::SetWatermark { section, text } => {
                 self.set_watermark(expected_revision, section, &text)?
@@ -1476,6 +1540,7 @@ impl NativeEditor {
         script: String,
         font_size: Option<u32>,
         color: Option<u32>,
+        inline: bool,
     ) -> Result<NativeEditOutcome, NativeHostError> {
         let script = normalize_equation_script(script)?;
         let font_size = font_size.unwrap_or(DEFAULT_EQUATION_FONT_SIZE);
@@ -1488,6 +1553,26 @@ impl NativeEditor {
         }
 
         self.require_body_selection("insertEquation")?;
+        if inline {
+            let caret = self.object_insertion_caret("insertEquation")?;
+            let offset = self.session().document().native_layout_offset(&caret)?;
+            let mut after = caret.clone();
+            after.inline_affinity += 1;
+            return self.edit_explicit_ranges_transaction(revision, |core| {
+                core.insert_equation_native(
+                    caret.section as usize,
+                    caret.paragraph as usize,
+                    offset,
+                    &script,
+                    font_size,
+                    color,
+                )?;
+                Ok(NativeTextSelection {
+                    anchor: after.clone(),
+                    focus: after,
+                })
+            });
+        }
         self.insert_display_object(revision, "insertEquation", |core, position| {
             core.insert_equation_native(
                 position.section as usize,
@@ -1515,8 +1600,8 @@ impl NativeEditor {
             )));
         }
         self.require_body_selection("insertShape")?;
-        self.insert_display_object(revision, "insertShape", |core, position| {
-            core.create_shape_control_native(
+        self.insert_object_paragraph(revision, "insertShape", |core, position| {
+            let created = core.create_shape_control_native(
                 position.section as usize,
                 position.paragraph as usize,
                 0,
@@ -1529,9 +1614,26 @@ impl NativeEditor {
                 shape.core_name(),
                 false,
                 false,
-                &[],
+                &shape.points(width, height),
             )?;
-            Ok(())
+            if shape != NativeSimpleShape::TextBox {
+                return Ok(None);
+            }
+            // 글상자는 글을 쓰려고 넣으므로 커서를 그 안에 둔다.
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Created {
+                control_idx: u32,
+            }
+            let created: Created = serde_json::from_str(&created)
+                .map_err(|error| HwpError::RenderError(error.to_string()))?;
+            let mut inside = position.clone();
+            inside.cell_path.push(NativeCellPathEntry {
+                control: created.control_idx,
+                cell: 0,
+                paragraph: 0,
+            });
+            Ok(Some(inside))
         })
     }
 
@@ -1569,6 +1671,21 @@ impl NativeEditor {
         command: &str,
         insert: impl FnOnce(&mut DocumentCore, &NativeTextPosition) -> Result<(), HwpError>,
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        self.insert_object_paragraph(revision, command, |core, position| {
+            insert(core, position).map(|()| None)
+        })
+    }
+
+    /// 개체만 든 문단을 넣는다. `insert`가 자리를 돌려주면 그곳에, 아니면 개체 뒤에 커서를 둔다.
+    fn insert_object_paragraph(
+        &mut self,
+        revision: u64,
+        command: &str,
+        insert: impl FnOnce(
+            &mut DocumentCore,
+            &NativeTextPosition,
+        ) -> Result<Option<NativeTextPosition>, HwpError>,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
         let caret = self.object_insertion_caret(command)?;
         let paragraphs_added =
             1 + u32::from(self.session().document().native_layout_offset(&caret)? != 0);
@@ -1590,10 +1707,10 @@ impl NativeEditor {
             if caret.leaf_paragraph() != object.leaf_paragraph() {
                 split_at_position(core, &object)?;
             }
-            insert(core, &object)?;
+            let caret = insert(core, &object)?.unwrap_or(after);
             Ok(NativeTextSelection {
-                anchor: after.clone(),
-                focus: after,
+                anchor: caret.clone(),
+                focus: caret,
             })
         })
     }

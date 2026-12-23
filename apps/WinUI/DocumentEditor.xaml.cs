@@ -516,7 +516,7 @@ public sealed partial class DocumentEditor : UserControl
             _ = LoadTitleBarLogoAsync();
             _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
                 LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync,
-                LoadStoryCapabilitiesAsync, LoadTypingFeaturesAsync);
+                LoadStoryCapabilitiesAsync, LoadTypingFeaturesAsync, LoadReferenceFeaturesAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();

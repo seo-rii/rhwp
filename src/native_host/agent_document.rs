@@ -583,12 +583,6 @@ impl NativeEditor {
                     if shape != NativeSimpleShape::TextBox && !text.is_empty() {
                         return Err(invalid("only a text box accepts text"));
                     }
-                    let kind = match shape {
-                        NativeSimpleShape::Rectangle => "rectangle",
-                        NativeSimpleShape::Ellipse => "ellipse",
-                        NativeSimpleShape::Line => "line",
-                        NativeSimpleShape::TextBox => "textbox",
-                    };
                     let addr = checked_result(core.create_shape_control_native(
                         s,
                         p,
@@ -599,10 +593,10 @@ impl NativeEditor {
                         0,
                         true,
                         "InFrontOfText",
-                        kind,
+                        shape.core_name(),
                         false,
                         false,
-                        &[],
+                        &shape.points(width, height),
                     )?)?;
                     if !text.is_empty() {
                         let ctrl = addr["controlIdx"]

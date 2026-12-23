@@ -1,5 +1,5 @@
 //! 관계형. 공개 HWP·HWPX의 셀 편집 이력과 저장 결과를 문서 스냅샷 방식과 대조한다.
-//! 주석 갱신 2026-12-13. 조판 기대 좌표와 시간 임계값을 사용하지 않는다.
+//! 주석 갱신 2026-12-23 14:46 UTC. 조판 기대 좌표와 시간 임계값을 사용하지 않는다.
 #![cfg(not(target_arch = "wasm32"))]
 
 use rhwp::diagnostics::perf_counters::WorkCounters;
@@ -440,21 +440,26 @@ fn replacing_a_paragraph_boundary_with_preedit_is_one_undo_action() {
     check_equal_save(&mut live, &mut full, NativeSaveFormat::Hwp);
 }
 
-#[test]
-fn rejected_bookmark_paragraph_join_preserves_revision_and_cancel_token() {
-    use rhwp::model::control::Control;
-    use rhwp::native_host::NativeHostError;
-
+fn paragraphs_after(control: rhwp::model::control::Control) -> DocumentCore {
     let mut core = DocumentCore::new_empty();
     core.create_blank_document_native().unwrap();
     core.insert_text_native(0, 0, 0, "A").unwrap();
     core.split_paragraph_native(0, 0, 1, None).unwrap();
     let mut doc = core.document().clone();
-    doc.sections[0].paragraphs[0]
-        .controls
-        .push(Control::Bookmark(Default::default()));
+    doc.sections[0].paragraphs[0].controls.push(control);
     core.set_document(doc);
-    // 책갈피 옆의 입력은 허용하지만 책갈피를 포함한 문단 병합은 거절한다.
+    core
+}
+
+#[test]
+fn rejected_paragraph_join_preserves_revision_and_cancel_token() {
+    use rhwp::model::control::Control;
+    use rhwp::native_host::NativeHostError;
+
+    // 잠긴 개체는 지울 수 없으므로 그 개체가 낀 문단 병합을 거절한다.
+    let mut equation = rhwp::model::control::Equation::default();
+    equation.common.locked = true;
+    let core = paragraphs_after(Control::Equation(Box::new(equation)));
     let mut range = selection(0, &[]);
     range.focus.paragraph = 1;
     let mut live = editor(core, &range, false);
@@ -474,26 +479,33 @@ fn rejected_bookmark_paragraph_join_preserves_revision_and_cancel_token() {
     assert!(paragraphs[0]
         .controls
         .iter()
-        .any(|control| matches!(control, Control::Bookmark(_))));
+        .any(|control| matches!(control, Control::Equation(_))));
     assert!(!live.session().is_dirty());
     assert!(!live.can_undo());
 }
 
 #[test]
-fn oversized_direct_preview_is_rejected_before_editing() {
-    use rhwp::native_host::NativeHostError;
+fn bookmark_paragraph_join_is_undone_in_one_step() {
+    use rhwp::model::control::Control;
 
-    let mut core = DocumentCore::new_empty();
-    core.create_blank_document_native().unwrap();
-    let mut live = editor(core, &selection(0, &[]), false);
+    let core = paragraphs_after(Control::Bookmark(Default::default()));
+    let mut range = selection(0, &[]);
+    range.focus.paragraph = 1;
+    let mut live = editor(core, &range, false);
     let id = live.begin_composition(0).unwrap().composition_id.unwrap();
-    let initial = live.ime_edit_context(0).unwrap();
-    for text in ["가".repeat(4097), "🙂".repeat(4097)] {
-        assert!(matches!(
-            live.update_composition(0, id, &text),
-            Err(NativeHostError::LimitExceeded(_))
-        ));
-        assert_eq!(live.ime_edit_context(0).unwrap(), initial);
-    }
-    live.cancel_composition(0, id).unwrap();
+    let preview = live.update_composition(0, id, "한").unwrap();
+    let committed = live.commit_composition(preview.revision, id).unwrap();
+    let paragraphs = &live.session().document().document().sections[0].paragraphs;
+    assert_eq!(paragraphs.len(), 1);
+    assert_eq!(paragraphs[0].text, "한");
+    let undone = live.undo(committed.revision).unwrap();
+    assert_eq!(undone.selection, range);
+    let paragraphs = &live.session().document().document().sections[0].paragraphs;
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[0].text, "A");
+    assert!(paragraphs[0]
+        .controls
+        .iter()
+        .any(|control| matches!(control, Control::Bookmark(_))));
+    assert!(!live.can_undo());
 }

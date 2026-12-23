@@ -794,7 +794,7 @@ impl NativeEditor {
             ));
         }
         if first == last {
-            return Self::check_inline_deletion_protection(core, selection);
+            Self::check_inline_deletion_protection(core, selection)
         } else {
             Self::check_spanning_deletion(core, start, end)
         }

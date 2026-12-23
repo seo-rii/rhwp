@@ -394,7 +394,7 @@ impl NativeEditor {
             }
         };
         let selection = self.selection().clone();
-        let ranks = [&selection.anchor, &selection.focus].map(|at| control_ranks(core, at));
+        let ranks = [&selection.anchor, &selection.focus].map(|at| container_ranks(core, at));
         self.edit_explicit_ranges_transaction(revision, |core| {
             core.set_page_hide_on_page_native(
                 page,
@@ -417,8 +417,8 @@ impl NativeEditor {
             }
             let [anchor_ranks, focus_ranks] = ranks;
             Ok(NativeTextSelection {
-                anchor: at_control_ranks(core, selection.anchor, &anchor_ranks)?,
-                focus: at_control_ranks(core, selection.focus, &focus_ranks)?,
+                anchor: at_container_ranks(core, selection.anchor, &anchor_ranks)?,
+                focus: at_container_ranks(core, selection.focus, &focus_ranks)?,
             })
         })
     }
@@ -551,7 +551,7 @@ fn note_start(
     Ok(position)
 }
 
-fn header_footer_start(
+pub(super) fn header_footer_start(
     core: &DocumentCore,
     section: usize,
     is_header: bool,
@@ -621,9 +621,9 @@ fn without_control(
     position
 }
 
-/// 경로가 지나는 문단마다 그 컨트롤 앞에 감추기가 아닌 컨트롤이 몇 개인지 센다. 감추기 표식을
-/// 넣고 빼도 이 순서는 그대로다.
-fn control_ranks(core: &DocumentCore, position: &NativeTextPosition) -> Vec<usize> {
+/// 경로가 지나는 문단마다 그 컨트롤이 글을 담는 컨트롤 가운데 몇 번째인지 센다. 감추기나
+/// 책갈피 같은 표식을 넣고 빼도 이 순서는 그대로다.
+pub(super) fn container_ranks(core: &DocumentCore, position: &NativeTextPosition) -> Vec<usize> {
     let mut host = position.clone();
     host.cell_path.clear();
     host.scalar_offset = 0;
@@ -636,7 +636,7 @@ fn control_ranks(core: &DocumentCore, position: &NativeTextPosition) -> Vec<usiz
         ranks.push(
             paragraph.controls[..entry.control as usize]
                 .iter()
-                .filter(|control| !matches!(control, Control::PageHide(_)))
+                .filter(|control| holds_text(control))
                 .count(),
         );
         host.cell_path.push(entry.clone());
@@ -644,7 +644,7 @@ fn control_ranks(core: &DocumentCore, position: &NativeTextPosition) -> Vec<usiz
     ranks
 }
 
-fn at_control_ranks(
+pub(super) fn at_container_ranks(
     core: &DocumentCore,
     mut position: NativeTextPosition,
     ranks: &[usize],
@@ -659,13 +659,27 @@ fn at_control_ranks(
             .controls
             .iter()
             .enumerate()
-            .filter(|(_, control)| !matches!(control, Control::PageHide(_)))
+            .filter(|(_, control)| holds_text(control))
             .nth(*rank)
             .ok_or_else(|| invalid("the caret control was lost"))?
             .0 as u32;
         host.cell_path.push(entry.clone());
     }
+    let length = core.native_text_paragraph(&host)?.text.chars().count() as u32;
+    position.scalar_offset = position.scalar_offset.min(length);
     Ok(position)
+}
+
+fn holds_text(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::Table(_)
+            | Control::Shape(_)
+            | Control::Header(_)
+            | Control::Footer(_)
+            | Control::Footnote(_)
+            | Control::Endnote(_)
+    )
 }
 
 fn collapsed(position: NativeTextPosition) -> NativeTextSelection {

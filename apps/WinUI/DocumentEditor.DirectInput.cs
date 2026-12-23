@@ -92,7 +92,7 @@ public sealed partial class DocumentEditor
             if (continuousPages is { } layout && layout.TryGet(cellPage.Page, out var placement))
                 PreferViewportPage(cellPage, placement);
             _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-            _ = EnqueueDirectEdit(() => ToggleTableCellAsync(cellPage, cellPoint));
+            _ = EnqueueDirectEdit(() => FollowLinkOrToggleCellAsync(cellPage, cellPoint));
             return;
         }
 
