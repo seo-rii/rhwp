@@ -52,8 +52,8 @@ internal sealed record DocumentAutomationRegion(
 
 internal enum DocumentFormType { PushButton, CheckBox, ComboBox, RadioButton, Edit }
 
-/// The state of a form control. A password arrives masked. Controls in headers
-/// and text boxes have no address and are read-only.
+/// The state of a form control. A password arrives masked. Controls on a master
+/// page have no address and are read-only.
 internal sealed record DocumentAutomationForm(DocumentFormType Type, int? Value, string? Text, bool Enabled,
     bool ReadOnly, bool Password, IReadOnlyList<string> Items, DocumentFormAddress? Address)
 {

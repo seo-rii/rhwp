@@ -55,7 +55,8 @@ internal static class AccessibilitySmoke
                  "items":[{"kind":"paragraph","text":"머리글","pageBounds":[]}]},
                 {"kind":"picture","key":"object:p","nodeIndex":2,"items":[],"label":"매출","pageBounds":[],
                  "anchor":{"position":{"section":0,"paragraph":1,"scalarOffset":0,
-                   "cellPath":[{"control":0,"cell":0,"paragraph":0}]},"control":0,"inline":true,"cellLayouts":[]}}]
+                   "cellPath":[{"control":0,"cell":0,"paragraph":0}]},"control":0,"inline":true,"cellLayouts":[
+                     {"row":0,"column":0,"rowSpan":1,"columnSpan":1,"rowCount":1,"columnCount":1}]}}]
             }}
             """);
         DocumentAutomationNode root = DocumentAutomationNode.Build(
@@ -79,6 +80,10 @@ internal static class AccessibilitySmoke
                  "form":{"type":"checkBox","value":2,"enabled":true,"readOnly":false,"password":false,"multiLine":false},
                  "anchor":{"position":{"section":0,"paragraph":1,"scalarOffset":0,"cellPath":[]},
                    "control":4,"inline":true,"cellLayouts":[]}},
+                {"kind":"form","key":"object:h","nodeIndex":0,"items":[],"label":"머리말 동의","pageBounds":[],
+                 "form":{"type":"checkBox","value":0,"enabled":true,"readOnly":false,"password":false,"multiLine":false},
+                 "anchor":{"position":{"section":0,"paragraph":0,"scalarOffset":0,
+                   "cellPath":[{"control":2,"cell":0,"paragraph":0}]},"control":0,"inline":true,"cellLayouts":[]}},
                 {"kind":"form","key":"object:b","nodeIndex":0,"items":[],"pageBounds":[],
                  "form":{"type":"comboBox","text":"나","enabled":true,"readOnly":false,"password":false,
                    "multiLine":false,"items":["가","나"]}}]
@@ -89,6 +94,8 @@ internal static class AccessibilitySmoke
         if (root.Children is not [
             { Role: DocumentAutomationRole.Form, Name: "동의", Form: { Type: DocumentFormType.CheckBox, Value: 2,
                 Editable: true, Address.Control: 4 } },
+            // A header or a text box is no table.
+            { Role: DocumentAutomationRole.Form, Name: "머리말 동의", Form.Editable: true },
             { Name: "양식 개체", HelpText: "가, 나", Form: { Type: DocumentFormType.ComboBox, Text: "나", Editable: false } }])
             throw new InvalidOperationException("Form controls must keep their state, and only addressed ones may change.");
     }
