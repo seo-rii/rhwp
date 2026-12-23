@@ -43,6 +43,7 @@
   별도 정리 지시나 재승인 없이 자동 삭제하며 추가 백업·압축·이관을 하지 않는다. debug는 빌드·테스트 사용 종료 후
   삭제하며, 상세 범위·실제 사용 판정·완료 검증은 [종료 정리](mydocs/manual/pr_review/post_merge.md#77-branch-worktree-검토-전용-target-정리)를 따른다.
 - 구현 전에 관련 이슈, 기존 계획·보고서·트러블슈팅을 확인한다.
+- Studio의 신규 메뉴·툴바·대화상자·상태 문자열은 한국어와 영문 카탈로그를 같은 변경에 함께 추가하고 실제 두 언어의 표시·동작을 검증한다. 내부 값과 문서 내용은 보존한다. [i18n 지침](rhwp-studio/src/i18n/README.md#신규-메뉴ui-추가-시-필수-검토)을 따른다.
 - **이슈 개선 착수 시 해당 GitHub 이슈의 담당자(assignee)를 지정하고 다시 조회해 확인한다.**
   상태 확인·일괄 분류에서 개선으로 전환할 때도 적용한다. 기존 브랜치에서 이어서 작업하거나 한
   브랜치에서 여러 이슈를 해결할 때도 실제 개선하는 이슈마다, 원인 조사·구현을 시작하기 전에
@@ -252,6 +253,11 @@
   포함된 라이선스 확인 테스트 자원을 명시적으로 공급한다. 설치 여부에 따라 검사를 조용히
   건너뛰지 않는다. 독립 Print 시각 측정에 사용한 글꼴 환경은 별도로 기록한다.
   전체·집중 회귀는 [최소 글꼴 환경](mydocs/manual/pr_review/local_validation.md#회귀-테스트의-최소-글꼴-환경)에서 실행하고 실제 노출된 글꼴을 확인한다.
+  macOS 격리 프로필은 공식 테스트 fixture(예: `ttfs/redistributable/happiness-sans/HappinessSansVF.ttf`)의
+  실제 읽기를 허용하고 개인 글꼴은 차단한다. 전체 컴파일 전에 양쪽 파일 접근과 글꼴 노출 목록,
+  `review_font_preflight.py isolated`의 성공을 확인한다.
+  보호문서 일괄 실행 계획에는 `linked_images`도 이관한다. `sample10` WASM의 연결 그림 3개를
+  전쪽 실행 전에 확인하며 [Visual Sweep 지침](mydocs/manual/verification/visual_sweep_guide.md)을 따른다.
   OTF를 포함한 글꼴 파일은 출처·라이선스·재배포 권한과 필요한 고지 절차를 확인하기 전에는
   저장소나 배포물에 넣지 않는다. 시스템에 설치돼 있다는 사실은 배포 허가가 아니다.
 - 새 회귀 테스트 파일은 **첫 줄부터** 실제 시각 측정 결과와 근거를 주석으로 기록한다.
@@ -375,6 +381,8 @@ SHA-256·이전/보존 경로·활성 유지/제거 목록·복원 조건을 기
   어긋나면 글꼴이 달라도 배치 결함을 먼저 수정하고 다시 캡처한다(#7359 p14).
   `RHWP_FONT_PATH`를 쓰면 각 디렉터리가 존재하고 입력 문서의 face를 실제 공급하는지 먼저 확인한다.
   존재하지 않는 과거 font 경로로 생긴 fallback은 예외가 아니라 올바른 글꼴 공급으로 재실행할 사유다.
+  동명 전체판·소형판의 실제 사용 글리프와 폭을 확인하고 필요한 원본 프로그램 하나를 기준·후보에 공급한다.
+  [동명 글꼴과 실제 사용 글리프 확인](mydocs/manual/verification/visual_sweep_guide.md#동명-글꼴과-실제-사용-글리프-확인)을 따른다.
   변경 후 이전 캡처를 재사용하지 않으며 CI나 자동 점수만으로 직접 판독을 대신하지 않는다.
   영향 페이지에서 큰 위치·줄바꿈·외곽선 차이가 보이면 전체 회귀보다 이 차이의 원인 확인과
   재캡처를 먼저 한다. 기존 차이 또는 합성 입력이라는 분류만으로 보류 사유를 해소하지 않는다.
@@ -471,10 +479,10 @@ SHA-256·이전/보존 경로·활성 유지/제거 목록·복원 조건을 기
   (`scripts/`·`pkg/`·`rhwp-studio/`가 함께 있는 디렉터리)**에서
   `CARGO_TARGET_DIR="${rhwp_review_target_dir:?기본 작업공간에서 공용 target 경로를 먼저 고정하세요}" scripts/wasm-pack-locked.sh --target web --out-dir pkg`를
   실행한다. `rhwp-studio/` 안에서는 `scripts/wasm-pack-locked.sh`가 없고 그곳의 `pkg/`는
-  개발 서버 입력이 아니므로 사용하지 않는다. 이 wrapper는 성공한 루트 기본 `pkg/` web package의 `rhwp.js`·`rhwp_bg.wasm`을
-  `rhwp-studio/public/`에도 자동 동기화한다. SHA-256 일치 및 브라우저 새로고침 뒤 실제
-  동작을 확인한다. Rust target만 빌드하거나 wrapper 밖에서 `pkg/`만 갱신한 상태를 Studio
-  검증으로 보고하지 않는다.
+  개발 서버 입력이 아니므로 사용하지 않는다. Vite의 기본 `@wasm`은 저장소 루트 `pkg/`를
+  직접 읽는다. `public/`을 직접 제공하는 배포 경로는 빌드 뒤 `scripts/sync_studio_wasm.py`로
+  명시적으로 동기화한다. 브라우저 새로고침 뒤 실제 수신 WASM의 SHA-256을 빌드 산출물과
+  대조하고 동작을 확인한다. Rust target만 빌드한 상태를 Studio 검증으로 보고하지 않는다.
 - **Rust source 또는 Rust test/baseline helper를 바꾼 모든 PR·push 직전 필수**: 포맷만 확인하고
   Clippy를 CI에 넘기지 않는다. PR review worktree에서 파생 integration suite를 준비한 뒤 아래
   Rust lint 묶음을 **순차로** 모두 통과시킨다. `cargo clippy -- -D warnings`만으로는
