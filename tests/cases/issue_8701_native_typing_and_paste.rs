@@ -1,6 +1,6 @@
 //! 관계형. 탭·줄 바꿈·낱말 이동·덮어쓰기와 표·그림이 든 붙여넣기, 개체가 낀 삭제의 글 순서와
 //! 소속을 검사한다.
-//! 주석 갱신 2026-12-24T03:04:07+09:00.
+//! 주석 갱신 2026-12-24T06:54:39+09:00.
 //! 합성 문서의 글과 컨트롤 소속만 본다. 절대 좌표·쪽수를 고정하지 않으므로 한컴 PDF 대비
 //! Native·fresh WASM raw 시각 측정은 비해당이다.
 #![cfg(not(target_arch = "wasm32"))]
@@ -11,6 +11,7 @@ use rhwp::document_core::native_interaction::{
 use rhwp::model::control::Control;
 use rhwp::model::paragraph::Paragraph;
 use rhwp::model::table::Table;
+use rhwp::native_host::clipboard::NativeClipboardSource;
 use rhwp::native_host::commands::NativeEditCommand as Command;
 use rhwp::native_host::editor::NativeEditor;
 use rhwp::native_host::save::NativeSaveFormat;
@@ -130,6 +131,16 @@ fn in_cell(editor: &NativeEditor, cell: u32, scalar_offset: u32) -> NativeTextPo
         }],
         ..at(paragraph, scalar_offset)
     }
+}
+
+/// 저장하고 다시 열기를 두 번 되풀이한 편집기.
+fn reopened(editor: &mut NativeEditor, format: NativeSaveFormat) -> NativeEditor {
+    let again = |editor: &mut NativeEditor| {
+        let saved = editor.prepare_save(format).unwrap();
+        let core = DocumentCore::from_bytes(saved.bytes()).unwrap();
+        NativeEditor::new(NativeDocumentSession::from_core(core), caret(at(0, 0))).unwrap()
+    };
+    again(&mut again(editor))
 }
 
 const TABLE: &str = "<table><tr><td>하나 둘</td><td>셋</td></tr></table>";
@@ -421,6 +432,34 @@ fn office_markup_pastes_only_the_visible_fragment() {
     );
     assert_eq!(texts(&editor), ["가나", "1 < 2 굵게"]);
     assert_eq!(pictures(paragraphs(&editor)), 1);
+}
+
+#[test]
+fn a_table_pasted_from_html_can_be_copied_again() {
+    let mut editor = editor("앞");
+    paste_objects(&mut editor, TABLE);
+    let mut documents = vec![reopened(&mut editor, NativeSaveFormat::Hwp)];
+    documents.push(reopened(&mut editor, NativeSaveFormat::Hwpx));
+    documents.push(editor);
+    for mut editor in documents {
+        let before = texts(&editor).join("|");
+        run(&mut editor, Command::SelectAll {});
+        let all = editor.selection().clone();
+        let source = NativeClipboardSource::Text {
+            selection: all.clone(),
+        };
+        let revision = editor.session().revision();
+        let (_, bytes) = editor.session().copy_fragment(revision, &source).unwrap();
+        select(&mut editor, caret(all.focus));
+        let revision = editor.session().revision();
+        editor.paste_fragment(revision, &bytes).unwrap();
+        let tables = tables(paragraphs(&editor));
+        assert_eq!(tables.len(), 2);
+        assert_eq!(cell_texts(tables[0]), ["하나 둘", "셋"]);
+        assert_eq!(cell_texts(tables[1]), ["하나 둘", "셋"]);
+        undo(&mut editor);
+        assert_eq!(texts(&editor).join("|"), before);
+    }
 }
 
 #[test]
