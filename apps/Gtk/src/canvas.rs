@@ -2,7 +2,7 @@ use crate::native::{Frame, Overlay, Page, PageSize};
 use crate::viewport::{DocumentLayout, MARGIN, Viewport, page_left};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use gtk::{gdk, glib, graphene};
+use gtk::{gdk, glib, graphene, gsk};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
@@ -52,6 +52,7 @@ mod imp {
             let Some(layout) = layout.as_ref() else {
                 return;
             };
+            let contrast = high_contrast(&*self.obj());
             let zoom = self.zoom.get();
             let overlay = self.overlay.borrow();
             let sheets = self.sheets.borrow();
@@ -89,22 +90,61 @@ mod imp {
                 }
                 for selection in overlay.rects.iter().filter(|r| r.page == index) {
                     let r = selection.bounds;
-                    snapshot.append_color(
-                        &gdk::RGBA::new(0.16, 0.46, 0.91, 0.30),
-                        &rect(r.x, r.y, r.width, r.height),
-                    );
+                    let area = rect(r.x, r.y, r.width, r.height);
+                    snapshot.append_color(&gdk::RGBA::new(0.16, 0.46, 0.91, 0.30), &area);
+                    if contrast {
+                        outline(snapshot, &area);
+                    }
                 }
                 if let Some(caret) = overlay.caret.filter(|r| r.page == index) {
-                    snapshot.append_color(
-                        &gdk::RGBA::new(0.06, 0.25, 0.55, 1.),
-                        &rect(caret.x, caret.y, 1.5 / zoom, caret.height),
-                    );
+                    let mark = rect(caret.x, caret.y, 1.5 / zoom, caret.height);
+                    if contrast {
+                        snapshot.append_color(&gdk::RGBA::WHITE, &mark.inset_r(-2., -2.));
+                        snapshot.append_color(&gdk::RGBA::BLACK, &mark.inset_r(-1., -1.));
+                    } else {
+                        snapshot.append_color(&gdk::RGBA::new(0.06, 0.25, 0.55, 1.), &mark);
+                    }
                 }
                 snapshot.pop();
             }
         }
     }
 }
+
+/// Pages keep the colors of the document, whatever the system theme is. A black
+/// and white pair stands out from any of them. Drawn outside the area to leave its text whole.
+fn outline(snapshot: &gtk::Snapshot, area: &graphene::Rect) {
+    for (width, color) in [(3., gdk::RGBA::WHITE), (2., gdk::RGBA::BLACK)] {
+        snapshot.append_border(
+            &gsk::RoundedRect::from_rect(area.inset_r(-width, -width), 0.),
+            &[width; 4],
+            &[color; 4],
+        );
+    }
+}
+
+/// The high contrast setting of the desktop. GTK 4.20 reports it as a property;
+/// older versions switch to a theme named after it.
+fn high_contrast(widget: &impl IsA<gtk::Widget>) -> bool {
+    let settings = widget.settings();
+    let themed = settings
+        .gtk_theme_name()
+        .is_some_and(|name| name.to_ascii_lowercase().contains("highcontrast"));
+    themed
+        || settings
+            .find_property("gtk-interface-contrast")
+            .is_some_and(|property| {
+                settings
+                    .property_value(property.name())
+                    .transform::<i32>()
+                    .ok()
+                    .and_then(|value| value.get::<i32>().ok())
+                    == Some(MORE_CONTRAST)
+            })
+}
+
+/// `GTK_INTERFACE_CONTRAST_MORE`.
+const MORE_CONTRAST: i32 = 2;
 
 glib::wrapper! {
     pub struct PageCanvas(ObjectSubclass<imp::PageCanvas>)

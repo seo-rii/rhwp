@@ -1,3 +1,4 @@
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
@@ -8,6 +9,8 @@ namespace Rhwp.WinUI;
 public sealed partial class DocumentCanvas : Canvas
 {
     internal IReadOnlyList<DocumentAutomationPage> AutomationPages { get; private set; } = [];
+    /// Applies a change that assistive technology made to a form control.
+    internal Action<DocumentFormAddress, object>? FormChangeRequested { get; set; }
     private ScrollViewer? automationViewport;
     private double zoom = 1;
 
@@ -123,7 +126,8 @@ internal sealed class DocumentCanvasAutomationPeer : FrameworkElementAutomationP
 }
 
 internal sealed class DocumentContentAutomationPeer(DocumentCanvas canvas,
-    DocumentAutomationSnapshot snapshot, DocumentAutomationNode node) : AutomationPeer, IScrollItemProvider
+    DocumentAutomationSnapshot snapshot, DocumentAutomationNode node) : AutomationPeer, IScrollItemProvider,
+    IToggleProvider, IValueProvider, ISelectionItemProvider
 {
     private IList<AutomationPeer>? children;
 
@@ -134,6 +138,7 @@ internal sealed class DocumentContentAutomationPeer(DocumentCanvas canvas,
         DocumentAutomationRole.Cell => "DocumentCell",
         DocumentAutomationRole.Region => "DocumentRegion",
         DocumentAutomationRole.Image => "DocumentImage",
+        DocumentAutomationRole.Form => "DocumentForm",
         _ => "DocumentParagraph",
     };
 
@@ -145,6 +150,14 @@ internal sealed class DocumentContentAutomationPeer(DocumentCanvas canvas,
         {
             DocumentAutomationRole.Paragraph => AutomationControlType.Text,
             DocumentAutomationRole.Image => AutomationControlType.Image,
+            DocumentAutomationRole.Form => node.Form!.Type switch
+            {
+                DocumentFormType.PushButton => AutomationControlType.Button,
+                DocumentFormType.CheckBox => AutomationControlType.CheckBox,
+                DocumentFormType.RadioButton => AutomationControlType.RadioButton,
+                DocumentFormType.ComboBox => AutomationControlType.ComboBox,
+                _ => AutomationControlType.Edit,
+            },
             _ => AutomationControlType.Group,
         };
     protected override AutomationHeadingLevel GetHeadingLevelCore() => node.HeadingLevel is { } level
@@ -154,10 +167,44 @@ internal sealed class DocumentContentAutomationPeer(DocumentCanvas canvas,
     protected override bool IsContentElementCore() => true;
     protected override bool IsKeyboardFocusableCore() => false;
     protected override bool HasKeyboardFocusCore() => false;
-    protected override bool IsEnabledCore() => true;
+    protected override bool IsEnabledCore() => node.Form?.Enabled ?? true;
+    protected override bool IsPasswordCore() => node.Form?.Password ?? false;
 
     protected override object? GetPatternCore(PatternInterface patternInterface) =>
-        patternInterface == PatternInterface.ScrollItem ? this : base.GetPatternCore(patternInterface);
+        (patternInterface, node.Form?.Type) switch
+        {
+            (PatternInterface.ScrollItem, _) => this,
+            (PatternInterface.Toggle, DocumentFormType.CheckBox) => this,
+            (PatternInterface.SelectionItem, DocumentFormType.RadioButton) => this,
+            (PatternInterface.Value, DocumentFormType.ComboBox or DocumentFormType.Edit) => this,
+            _ => base.GetPatternCore(patternInterface),
+        };
+
+    public ToggleState ToggleState => node.Form?.Value switch
+    {
+        1 => ToggleState.On,
+        2 => ToggleState.Indeterminate,
+        _ => ToggleState.Off,
+    };
+    public void Toggle() => Change(new { value = ToggleState == ToggleState.On ? 0 : 1 });
+
+    public bool IsSelected => node.Form?.Value == 1;
+    public IRawElementProviderSimple? SelectionContainer => null;
+    public void Select() => Change(new { value = 1 });
+    public void AddToSelection() => Select();
+    public void RemoveFromSelection() =>
+        throw new InvalidOperationException("라디오 단추는 다른 단추를 골라 해제합니다.");
+
+    public string Value => node.Form?.Text ?? "";
+    public bool IsReadOnly => node.Form is not { Editable: true };
+    public void SetValue(string value) => Change(new { text = value });
+
+    private void Change(object change)
+    {
+        if (node.Form is not { Editable: true, Address: { } address })
+            throw new ElementNotEnabledException();
+        canvas.FormChangeRequested?.Invoke(address, change);
+    }
     public void ScrollIntoView() => canvas.ScrollAutomationIntoView(snapshot, node);
 
     protected override bool IsOffscreenCore() => GetBoundingRectangleCore() is not { Width: > 0, Height: > 0 };

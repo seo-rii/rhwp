@@ -135,7 +135,7 @@ internal sealed partial class NativeWorkerDispatcher
             regions.Add(new DocumentAutomationRegion(region.Key, region.Kind, region.NodeIndex, region.Label, cells,
                 ReadBounds(region.PageBounds),
                 [.. region.Items.Select(item => new DocumentAutomationRegionItem(item.Kind == "picture",
-                    item.Text ?? "", ReadBounds(item.PageBounds)))]));
+                    item.Text ?? "", ReadBounds(item.PageBounds)))], ReadForm(region)));
         }
 
         // Reaching a request limit is not an omission when the page continues.
@@ -155,6 +155,23 @@ internal sealed partial class NativeWorkerDispatcher
             return bounds;
         }
     }
+
+    private static DocumentAutomationForm? ReadForm(AutomationRegion region)
+    {
+        if (region.Form is not { } form)
+            return null;
+        if (!Enum.TryParse(form.Type, ignoreCase: true, out DocumentFormType type))
+            throw new InvalidDataException("Native 양식 개체의 종류가 올바르지 않습니다.");
+        return new DocumentAutomationForm(type, form.Value, form.Text, form.Enabled, form.ReadOnly, form.Password,
+            form.Items ?? [], region.Anchor is { } anchor
+                ? new DocumentFormAddress(anchor.Position, anchor.Control) : null);
+    }
+
+    /// One undoable edit. The text selection stays where it is.
+    public Task<EditResult> SetFormControlAsync(DocumentTarget expected, DocumentFormAddress form, object change,
+        CancellationToken cancellation) =>
+        Dispatch(token => AdoptEditOutcome(expected,
+            SubmitEditCommand(expected, new { command = "setFormControl", form, change }, token)), cancellation);
 
     private static DocumentAutomationCell[] ReadCells(TextPosition position, Func<int, GridCellData?> layout)
     {
@@ -182,9 +199,12 @@ internal sealed partial class NativeWorkerDispatcher
         int? HeadingLevel = null, string? Marker = null);
 
     private sealed record AutomationRegion(string Kind, string Key, int NodeIndex, AutomationAnchor? Anchor,
-        string? Label, AutomationRegionItem[] Items, CaretBounds[]? PageBounds);
+        string? Label, AutomationRegionItem[] Items, CaretBounds[]? PageBounds, AutomationForm? Form = null);
 
-    private sealed record AutomationAnchor(TextPosition Position, GridCellData[]? CellLayouts);
+    private sealed record AutomationForm(string Type, int? Value, string? Text, bool Enabled, bool ReadOnly,
+        bool Password, string[]? Items = null);
+
+    private sealed record AutomationAnchor(TextPosition Position, uint Control, GridCellData[]? CellLayouts);
 
     private sealed record AutomationRegionItem(string Kind, string? Text, CaretBounds[]? PageBounds);
 

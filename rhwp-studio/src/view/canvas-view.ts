@@ -247,6 +247,17 @@ export class CanvasView {
       regionName: kind => t(`pageText.region.${kind}`),
       limitationNote: limitations => limitations.some(value => !value.startsWith('geometry'))
         ? t('pageText.incomplete') : '',
+      onForm: ({ anchor }, page) => {
+        if (!anchor) return;
+        const { section, paragraph, cellPath } = anchor.position;
+        eventBus.emit('form-control-activate', {
+          page,
+          address: {
+            section, para: paragraph, control: anchor.control,
+            cellPath: cellPath.map(step => [step.control, step.cell, step.paragraph]),
+          },
+        });
+      },
       onError: (error, page) => console.warn(`[CanvasView] ${page + 1}쪽 접근성 글 조회 실패:`, error),
     });
     // 표시 언어를 바꾸면 쪽 이름과 안내도 새 언어로 다시 붙인다.

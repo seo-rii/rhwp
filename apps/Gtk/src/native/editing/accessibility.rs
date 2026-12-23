@@ -27,6 +27,56 @@ struct Region {
     label: Option<String>,
     #[serde(default)]
     items: Vec<RegionItem>,
+    anchor: Option<RegionAnchor>,
+    form: Option<FormState>,
+}
+
+#[derive(Clone, Deserialize)]
+struct RegionAnchor {
+    position: Position,
+    control: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FormType {
+    PushButton,
+    CheckBox,
+    ComboBox,
+    RadioButton,
+    Edit,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormState {
+    #[serde(rename = "type")]
+    pub kind: FormType,
+    /// 0 off, 1 on, 2 mixed.
+    pub value: Option<i32>,
+    /// A password arrives masked.
+    pub text: Option<String>,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub password: bool,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// A form control of the page and the change to apply to it.
+#[derive(Clone)]
+pub struct FormEdit {
+    pub(super) position: Position,
+    control: u32,
+    change: Value,
+}
+
+impl FormEdit {
+    pub(super) fn command(&self) -> Value {
+        json!({"op": "executeCommand", "command": {"command": "setFormControl",
+            "form": {"position": self.position, "control": self.control},
+            "change": self.change}})
+    }
 }
 
 #[derive(Deserialize)]
@@ -49,11 +99,37 @@ impl Region {
             "picture" => "그림",
             "equation" => "수식",
             "drawing" => "그리기 개체",
+            "form" => match self.form.as_ref().map(|form| form.kind) {
+                Some(FormType::PushButton) => "단추",
+                Some(FormType::CheckBox) => "선택 상자",
+                Some(FormType::ComboBox) => "목록 상자",
+                Some(FormType::RadioButton) => "라디오 단추",
+                Some(FormType::Edit) => "입력 상자",
+                None => "양식 개체",
+            },
             _ => "개체",
         }
     }
 
     fn text(&self) -> String {
+        if let Some(form) = &self.form {
+            let state = match (form.kind, form.value) {
+                (FormType::CheckBox | FormType::RadioButton, Some(1)) => "선택함",
+                (FormType::CheckBox | FormType::RadioButton, Some(2)) => "일부 선택함",
+                (FormType::CheckBox | FormType::RadioButton, _) => "선택 안 함",
+                _ => form.text.as_deref().unwrap_or_default(),
+            };
+            let disabled = if form.enabled {
+                ""
+            } else {
+                "사용할 수 없음"
+            };
+            return [self.label.as_deref().unwrap_or_default(), state, disabled]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
         self.label
             .as_deref()
             .into_iter()
@@ -238,6 +314,28 @@ impl PageText {
         Some(match self.entries().into_iter().nth(index)? {
             Entry::Node(node) => node.text.clone(),
             Entry::Region(region) => region.text(),
+        })
+    }
+    pub fn form(&self, index: usize) -> Option<(&str, &FormState)> {
+        match self.entries().into_iter().nth(index)? {
+            Entry::Region(region) => {
+                let name = region.label.as_deref().unwrap_or_else(|| region.name());
+                Some((name, region.form.as_ref()?))
+            }
+            Entry::Node(_) => None,
+        }
+    }
+    /// Header, footer and text box controls have no address and stay read-only.
+    pub fn form_edit(&self, index: usize, change: Value) -> Option<FormEdit> {
+        let Entry::Region(region) = self.entries().into_iter().nth(index)? else {
+            return None;
+        };
+        let RegionAnchor { position, control } = region.anchor.clone()?;
+        region.form.as_ref()?;
+        Some(FormEdit {
+            position,
+            control,
+            change,
         })
     }
     pub fn focused(&self, selection: &Selection) -> Option<usize> {
@@ -492,5 +590,42 @@ mod tests {
         let selection = page.selection(4, 0, 2).unwrap();
         assert_eq!(selection.focus.paragraph, 1);
         assert_eq!(page.focused(&selection), Some(4));
+    }
+
+    #[test]
+    fn a_form_control_reads_its_state_and_addresses_its_change() {
+        let anchor = json!({"position":{"section":0,"paragraph":3,"scalarOffset":1,"cellPath":[]},
+            "control":2,"inline":true,"cellLayouts":[]});
+        let state = |kind: &str, extra: Value| {
+            let mut form = json!({"type":kind,"enabled":true,"readOnly":false,"password":false,"multiLine":false});
+            form.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            form
+        };
+        let page = PageText {
+            nodes: vec![],
+            regions: serde_json::from_value(json!([
+                {"kind":"form","nodeIndex":0,"label":"동의","anchor":anchor,
+                    "form":state("checkBox", json!({"value":1}))},
+                {"kind":"form","nodeIndex":0,
+                    "form":state("comboBox", json!({"text":"나","items":["가","나"],"enabled":false}))},
+            ]))
+            .unwrap(),
+            complete: true,
+        };
+        assert_eq!(
+            page.description(),
+            "선택 상자. 동의, 선택함\n목록 상자. 나, 사용할 수 없음"
+        );
+        assert_eq!(page.form(0).unwrap().0, "동의");
+        assert_eq!(page.form(1).unwrap().1.items.len(), 2);
+        let edit = page.form_edit(0, json!({"value":0})).unwrap();
+        assert_eq!(
+            edit.command()["command"],
+            json!({"command":"setFormControl","change":{"value":0},
+                "form":{"position":anchor["position"],"control":2}})
+        );
+        assert!(page.form_edit(1, json!({"text":"가"})).is_none());
     }
 }

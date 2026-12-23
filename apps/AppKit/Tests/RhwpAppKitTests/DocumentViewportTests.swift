@@ -145,9 +145,37 @@ final class DocumentViewportTests: XCTestCase {
             switch content {
             case let .paragraph(paragraph): return paragraph.text
             case let .region(entry): return "\(entry.name)\(entry.isImage ? "*" : ""):\(entry.text ?? "")"
+            case let .form(form): return form.name
             }
         }
         XCTAssertEqual(read, ["머리말:머리글", "앞", "그림*:매출", "뒤", "꼬리말:- 1 -"])
+    }
+
+    func testAccessibilityOffersOnlyChangesAFormControlAccepts() throws {
+        func form(_ state: String, addressed: Bool = true) throws -> AccessibleForm {
+            let anchor = #""anchor":{"position":{"section":0,"paragraph":3,"scalarOffset":1,"cellPath":[]},"control":2,"inline":true},"#
+            let json = #"{"kind":"form","nodeIndex":0,"label":"동의","items":[],"pageBounds":[],\#(addressed ? anchor : "")"#
+                + #""form":{\#(state),"password":false,"multiLine":false}}"#
+            let region = try JSONDecoder().decode(AccessibleRegion.self, from: Data(json.utf8))
+            guard case let .form(form)? = region.content.first else { throw ViewerError.invalidReply }
+            return form
+        }
+        let usable = #""enabled":true,"readOnly":false"#
+        let check = try form(#""type":"checkBox","value":1,\#(usable)"#)
+        XCTAssertEqual(check.name, "동의")
+        XCTAssertEqual(check.address?.control, 2)
+        XCTAssertEqual(check.press, .value(0))
+        XCTAssertNil(check.entry("글"))
+        XCTAssertNil(try form(#""type":"checkBox","value":1,\#(usable)"#, addressed: false).press)
+        XCTAssertNil(try form(#""type":"checkBox","value":1,"enabled":false,"readOnly":false"#).press)
+        XCTAssertEqual(try form(#""type":"radioButton","value":1,\#(usable)"#).press, .value(1))
+        XCTAssertNil(try form(#""type":"pushButton","text":"확인",\#(usable)"#).press)
+        let combo = try form(#""type":"comboBox","text":"나","items":["가","나"],\#(usable)"#)
+        XCTAssertEqual(combo.step(-1), .text("가"))
+        XCTAssertNil(combo.step(1))
+        XCTAssertNil(combo.entry("다"))
+        XCTAssertEqual(try form(#""type":"edit","text":"",\#(usable)"#).entry("이름"), .text("이름"))
+        XCTAssertNil(try form(#""type":"edit","text":"","enabled":true,"readOnly":true"#).entry("이름"))
     }
 
     func testAccessibilityReadsAParagraphAcrossPagesInSeveralRequests() throws {

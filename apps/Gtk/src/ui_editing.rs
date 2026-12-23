@@ -443,7 +443,10 @@ impl Viewer {
 
     pub(super) fn queue_edit(self: &Rc<Self>, edit: Edit) {
         if self.reader.has_focus()
-            && !matches!(&edit, Edit::Accessible(..) | Edit::Clipboard { cut: false })
+            && !matches!(
+                &edit,
+                Edit::Accessible(..) | Edit::Form(..) | Edit::Clipboard { cut: false }
+            )
         {
             return;
         }

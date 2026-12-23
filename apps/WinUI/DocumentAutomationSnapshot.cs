@@ -28,7 +28,8 @@ internal sealed record DocumentAutomationRegion(
     string? Label,
     IReadOnlyList<DocumentAutomationCell> CellPath,
     IReadOnlyList<CaretBounds> PageBounds,
-    IReadOnlyList<DocumentAutomationRegionItem> Items)
+    IReadOnlyList<DocumentAutomationRegionItem> Items,
+    DocumentAutomationForm? Form = null)
 {
     internal string Name => Kind switch
     {
@@ -44,9 +45,23 @@ internal sealed record DocumentAutomationRegion(
         "picture" => "그림",
         "equation" => "수식",
         "drawing" => "그리기 개체",
+        "form" => "양식 개체",
         _ => "개체",
     };
 }
+
+internal enum DocumentFormType { PushButton, CheckBox, ComboBox, RadioButton, Edit }
+
+/// The state of a form control. A password arrives masked. Controls in headers
+/// and text boxes have no address and are read-only.
+internal sealed record DocumentAutomationForm(DocumentFormType Type, int? Value, string? Text, bool Enabled,
+    bool ReadOnly, bool Password, IReadOnlyList<string> Items, DocumentFormAddress? Address)
+{
+    internal bool Editable => Address is not null && Enabled && !ReadOnly;
+    internal bool Checkable => Type is DocumentFormType.CheckBox or DocumentFormType.RadioButton;
+}
+
+internal sealed record DocumentFormAddress(TextPosition Position, uint Control);
 
 internal sealed record DocumentAutomationRegionItem(bool Picture, string Text, IReadOnlyList<CaretBounds> PageBounds);
 
@@ -69,6 +84,7 @@ internal enum DocumentAutomationRole
     Paragraph,
     Region,
     Image,
+    Form,
 }
 
 internal sealed class DocumentAutomationNode(
@@ -77,13 +93,15 @@ internal sealed class DocumentAutomationNode(
     string text = "",
     bool textComplete = true,
     IReadOnlyList<CaretBounds>? pageBounds = null,
-    int? headingLevel = null)
+    int? headingLevel = null,
+    DocumentAutomationForm? form = null)
 {
     internal DocumentAutomationRole Role { get; } = role;
     internal string Key { get; } = key;
     internal string Text { get; } = text;
     internal bool TextComplete { get; } = textComplete;
     internal int? HeadingLevel { get; } = headingLevel;
+    internal DocumentAutomationForm? Form { get; } = form;
     internal DocumentAutomationCell? Layout { get; private set; }
     internal List<DocumentAutomationNode> Children { get; } = [];
     private IReadOnlyList<CaretBounds> PageBounds { get; } = pageBounds ?? [];
@@ -121,6 +139,12 @@ internal sealed class DocumentAutomationNode(
         void AddRegion(DocumentAutomationRegion region)
         {
             string key = $"{scope}region:{region.Key}";
+            if (region.Form is { } state)
+            {
+                FindContainer(region.CellPath).Children.Add(new DocumentAutomationNode(DocumentAutomationRole.Form, key,
+                    region.Label ?? region.Name, pageBounds: region.PageBounds, form: state));
+                return;
+            }
             // A table description and a note number are text; other objects without items are pictures.
             DocumentAutomationRole role = region.Items.Count != 0 ? DocumentAutomationRole.Region
                 : region.Kind is "table" or "noteReference" ? DocumentAutomationRole.Paragraph
@@ -170,7 +194,8 @@ internal sealed class DocumentAutomationNode(
 
     internal string Name => Role switch
     {
-        DocumentAutomationRole.Page or DocumentAutomationRole.Region or DocumentAutomationRole.Image => Text,
+        DocumentAutomationRole.Page or DocumentAutomationRole.Region or DocumentAutomationRole.Image or
+            DocumentAutomationRole.Form => Text,
         DocumentAutomationRole.Table when Layout is { RowCount: int rows, ColumnCount: int columns } =>
             $"표, {rows}행 {columns}열",
         DocumentAutomationRole.Table => "표",
@@ -237,6 +262,7 @@ internal sealed class DocumentAutomationNode(
     {
         DocumentAutomationRole.Cell when Layout is { RowSpan: int rows, ColumnSpan: int columns }
             && (rows > 1 || columns > 1) => $"{rows}행 {columns}열에 걸친 병합 셀",
+        DocumentAutomationRole.Form when Form is { Items.Count: > 0 } choices => string.Join(", ", choices.Items),
         DocumentAutomationRole.Paragraph when !TextComplete => "문단의 일부만 제공됩니다.",
         _ => "",
     };

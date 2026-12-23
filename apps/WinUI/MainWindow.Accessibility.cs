@@ -21,9 +21,25 @@ public sealed partial class MainWindow
             yield return current.Page - 1;
     }
 
+    private void ChangeFormControl(DocumentFormAddress form, object change)
+    {
+        if (page is not { } requested || !CanQueueDirectEdit)
+            return;
+        EnqueueDirectEdit(async () =>
+        {
+            // The address belongs to the revision that assistive technology read.
+            if (page is not { } current || current.Target != requested.Target)
+                return;
+            EditResult edit = await worker.SetFormControlAsync(current.Target, form, change, CancellationToken.None);
+            await RefreshEditedPageAsync(current, edit);
+            await UpdateDirectGeometryAsync(followCaret: false);
+        });
+    }
+
     private void UpdateAutomationDocument(PageInfo? current)
     {
         PageCanvas.UpdateAutomationViewport(PageScroll, zoom);
+        PageCanvas.FormChangeRequested ??= ChangeFormControl;
         if (current is not null && firstPaintDocument == current.Target.DocumentId)
             return;
 

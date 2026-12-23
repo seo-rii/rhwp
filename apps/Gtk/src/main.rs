@@ -1212,6 +1212,9 @@ impl Viewer {
                     self.update_edit_receipt(receipt, typing, follow_caret);
                 }
                 result => {
+                    if let Edit::Form(..) = &edit {
+                        self.reader.rejected();
+                    }
                     if let Edit::Accessible(_, selection) = &edit {
                         self.reader.acknowledged(selection);
                         self.reader
