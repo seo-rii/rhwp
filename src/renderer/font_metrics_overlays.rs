@@ -14,7 +14,6 @@ pub(crate) fn implicit_symbol_advance_em(character: char) -> Option<f64> {
         return Some(advance);
     }
     match character {
-        '\u{F09E}' | '\u{F0A0}' => Some(312.0 / 1000.0),
         // 웹한글기안기 인쇄는 Wingdings 원문자·체크 상자를 문서 글꼴과
         // 상관없이 Haan Wings로 그린다. 내장 글꼴 폭: 0x80~0x95 /W891,
         // 0xFE /W892 (1000 단위). 표시용 ①·☑ 의 전각 폭을 빌리지 않는다.
@@ -30,6 +29,9 @@ pub(crate) fn implicit_symbol_advance_em(character: char) -> Option<f64> {
         // A854/A855 프로그램을 사용한다. /W512, UPEM1024이며 표시용
         // 전각 흰 겹낫표의 폭으로 원본 반각 전진을 덮어쓰지 않는다.
         '\u{F0854}' | '\u{F0855}' => Some(0.5),
+        // #10639 독립 한컴 2020 Print의 전각 큰따옴표는
+        // Haansoft Batang 원 프로그램에서 1024/1024em을 전진한다.
+        '\u{F0852}' | '\u{F0853}' => Some(1.0),
         // 한컴 PUA 선문자(가로선·관계도)는 표시할 때만 box drawing 으로 낮춘다(`map_pua_bullet_char`).
         // 원본 선 glyph의 전진은 0.5em 이다. 2009 교원능력평가 여론조사 응답자 특성표(굴림체 7.2pt,
         // 원본 A811·A81A 등)는 한컴 2020·2024 Print 모두 61자 윗줄이 x 255–547px(4.8px = 0.5em)다.
@@ -41,6 +43,8 @@ pub(crate) fn implicit_symbol_advance_em(character: char) -> Option<f64> {
         // 준비한 경우의 전진은 앞선 native_pua_metrics가 소유하고,
         // 그 프로그램이 없을 때도 표시용 Unicode ►의 전각 폭을 빌리지 않는다.
         '\u{F02FC}' => Some(0.5),
+        // #10657: 독립 Hancom 2020 Print 및 한컴바탕 1.21 GID49213, 1024/1024.
+        '\u{F00DA}' => Some(1.0),
         _ => None,
     }
 }

@@ -1,3 +1,4 @@
+import { t as uiText } from '../i18n/index.ts';
 // 문서 전체 HTML 조립과 HTML / Word(.doc) 내보내기 페이로드 생성.
 //
 // 엔진의 `exportSelectionHtml` 은 섹션 단위 선택 범위를 클립보드용
@@ -36,7 +37,7 @@ export const HTML_EXPORT_DETAILS: Record<
   { extension: string; mimeType: string; label: string }
 > = {
   html: { extension: 'html', mimeType: 'text/html;charset=utf-8', label: 'HTML' },
-  doc: { extension: 'doc', mimeType: 'application/msword', label: 'Word 문서(.doc)' },
+  doc: { extension: 'doc', mimeType: 'application/msword', get label() { return uiText('ui.export.html.x4dfbb0acf'); } },
 };
 
 /**
@@ -108,7 +109,7 @@ ${innerHtml}
 
 /** "문서.hwp" → "문서". 이름이 비면 기본값을 쓴다. */
 export function htmlExportBaseName(fileName: string | undefined): string {
-  const name = (fileName ?? '').trim() || '문서';
+  const name = (fileName ?? '').trim() || uiText('ui.document.defaultBaseName');
   return name.replace(/\.(hwpx?|hml|html?|doc)$/i, '');
 }
 
