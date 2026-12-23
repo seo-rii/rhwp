@@ -1,3 +1,4 @@
+using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -975,15 +976,28 @@ public sealed partial class MainWindow
         DrawCompositionFeedback();
     }
 
+    private readonly Windows.UI.ViewManagement.AccessibilitySettings accessibilitySettings = new();
+
     private void DrawMark(double x, double y, double width, double height, Brush brush, double opacity)
     {
         if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height))
             return;
 
-        var mark = new Rectangle { Width = width, Height = height, Fill = brush, Opacity = opacity };
-        Canvas.SetLeft(mark, x * zoom);
-        Canvas.SetTop(mark, y * zoom);
-        DirectEditOverlay.Children.Add(mark);
+        Add(new Rectangle { Width = width, Height = height, Fill = brush, Opacity = opacity });
+        // Pages keep the colors of the document in every contrast theme. A black
+        // and white pair stands out from any of them.
+        if (accessibilitySettings.HighContrast)
+        {
+            Add(new Rectangle { Width = width, Height = height, Stroke = new SolidColorBrush(Colors.White), StrokeThickness = 3 });
+            Add(new Rectangle { Width = width, Height = height, Stroke = new SolidColorBrush(Colors.Black), StrokeThickness = 2 });
+        }
+
+        void Add(Rectangle mark)
+        {
+            Canvas.SetLeft(mark, x * zoom);
+            Canvas.SetTop(mark, y * zoom);
+            DirectEditOverlay.Children.Add(mark);
+        }
     }
 
     private void ClearDirectGeometry()

@@ -35,6 +35,7 @@ internal static class AccessibilitySmoke
             throw new InvalidOperationException("Accessibility text must stay grouped by its laid-out page.");
         CheckContinuation(page);
         CheckRegions(page);
+        CheckForms(page);
     }
 
     // Regions keep the engine's reading order and their table cell.
@@ -64,6 +65,32 @@ internal static class AccessibilitySmoke
             root.Children[1] is not { Name: "1. 제목", HeadingLevel: 2 } ||
             cell is not [{ Name: "셀" }, { Name: "매출", Role: DocumentAutomationRole.Image }])
             throw new InvalidOperationException("Accessibility regions must stay in reading order inside their cell.");
+    }
+
+    // A control keeps its state and the address that changes it.
+    private static void CheckForms(PageInfo page)
+    {
+        using var reply = JsonDocument.Parse("""
+            {"kind":"accessibility","target":{"documentId":1,"revision":2},"snapshot":{
+              "revision":2,"fontGeneration":3,"scope":"bodyAndTableCellText","page":520,
+              "complete":true,"truncated":false,"nodes":[],
+              "regions":[
+                {"kind":"form","key":"object:a","nodeIndex":0,"items":[],"label":"동의","pageBounds":[],
+                 "form":{"type":"checkBox","value":2,"enabled":true,"readOnly":false,"password":false,"multiLine":false},
+                 "anchor":{"position":{"section":0,"paragraph":1,"scalarOffset":0,"cellPath":[]},
+                   "control":4,"inline":true,"cellLayouts":[]}},
+                {"kind":"form","key":"object:b","nodeIndex":0,"items":[],"pageBounds":[],
+                 "form":{"type":"comboBox","text":"나","enabled":true,"readOnly":false,"password":false,
+                   "multiLine":false,"items":["가","나"]}}]
+            }}
+            """);
+        DocumentAutomationNode root = DocumentAutomationNode.Build(
+            NativeWorkerDispatcher.ReadAutomationDocument(reply.RootElement, page, page.Page));
+        if (root.Children is not [
+            { Role: DocumentAutomationRole.Form, Name: "동의", Form: { Type: DocumentFormType.CheckBox, Value: 2,
+                Editable: true, Address.Control: 4 } },
+            { Name: "양식 개체", HelpText: "가, 나", Form: { Type: DocumentFormType.ComboBox, Text: "나", Editable: false } }])
+            throw new InvalidOperationException("Form controls must keep their state, and only addressed ones may change.");
     }
 
     // One paragraph spans two pages, and the second page needs two responses.

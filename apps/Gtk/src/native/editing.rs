@@ -146,6 +146,7 @@ impl WordContext {
 #[derive(Clone)]
 pub enum Edit {
     Accessible(Page, Selection),
+    Form(Page, accessibility::FormEdit),
     Point {
         x: f64,
         y: f64,
@@ -240,6 +241,21 @@ impl Worker {
 
     fn apply_edit(&mut self, edit: Edit, page: u32, stop: &AtomicBool) -> Result<Option<String>> {
         let mut info = self.read_editor(stop)?;
+        if let Edit::Form(snapshot, form) = edit {
+            ensure!(
+                info.document.target == snapshot.document.target && info.composition_id.is_none(),
+                "문서가 변경되어 양식 값을 바꿀 수 없습니다."
+            );
+            if info.selection.is_none() {
+                let selection = Selection {
+                    anchor: form.position.clone(),
+                    focus: form.position.clone(),
+                };
+                self.edit_command(json!({"op":"beginEdit","selection":selection}), stop)?;
+            }
+            self.edit_command(form.command(), stop)?;
+            return Ok(None);
+        }
         if let Edit::Accessible(snapshot, selection) = edit {
             ensure!(
                 snapshot.index == page
@@ -340,7 +356,10 @@ impl Worker {
                 info.check_paste_target(page, &target)?;
                 json!({"op": "pasteText", "text": text})
             }
-            Edit::Accessible(..) | Edit::FinishComposition { .. } | Edit::Point { .. } => {
+            Edit::Accessible(..)
+            | Edit::Form(..)
+            | Edit::FinishComposition { .. }
+            | Edit::Point { .. } => {
                 unreachable!()
             }
         };

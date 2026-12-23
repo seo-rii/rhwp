@@ -80,6 +80,78 @@ struct AccessibleParagraph: Decodable {
     }
 }
 
+enum FormControlType: String, Decodable {
+    case pushButton, checkBox, comboBox, radioButton, edit
+}
+
+/// The state of a form control. A password arrives masked.
+struct FormControlState: Decodable {
+    let type: FormControlType
+    /// 0 off, 1 on, 2 mixed.
+    var value: Int? = nil
+    var text: String? = nil
+    let enabled: Bool
+    let readOnly: Bool
+    let password: Bool
+    let multiLine: Bool
+    var items: [String]? = nil
+}
+
+struct FormControlAddress: Codable, Equatable {
+    let position: TextPosition
+    let control: UInt32
+}
+
+enum FormControlChange: Equatable {
+    case value(Int)
+    case text(String)
+
+    var fields: [String: Any] {
+        switch self {
+        case let .value(value): return ["value": value]
+        case let .text(text): return ["text": text]
+        }
+    }
+}
+
+/// A form control on the page. Controls in headers and text boxes have no
+/// address and are read-only.
+struct AccessibleForm {
+    let name: String
+    let state: FormControlState
+    let address: FormControlAddress?
+    let bounds: CGRect
+
+    var editable: Bool { address != nil && state.enabled && !state.readOnly }
+
+    /// What pressing the control does. A button may run a script of the
+    /// document, which this app does not.
+    var press: FormControlChange? {
+        guard editable else { return nil }
+        switch state.type {
+        case .checkBox: return .value(state.value == 1 ? 0 : 1)
+        case .radioButton: return .value(1)
+        case .pushButton, .comboBox, .edit: return nil
+        }
+    }
+
+    /// The next or previous choice of a combo box.
+    func step(_ delta: Int) -> FormControlChange? {
+        guard editable, state.type == .comboBox, let items = state.items else { return nil }
+        let next = (items.firstIndex(of: state.text ?? "") ?? (delta > 0 ? -1 : items.count)) + delta
+        return items.indices.contains(next) ? .text(items[next]) : nil
+    }
+
+    func entry(_ text: String) -> FormControlChange? {
+        guard editable else { return nil }
+        switch state.type {
+        case .edit: return .text(text)
+        case .comboBox: return state.items?.isEmpty != false || state.items?.contains(text) == true ? .text(text) : nil
+        case .pushButton, .checkBox, .radioButton: return nil
+        }
+    }
+}
+
 /// Headers, notes, text boxes, captions, pictures and equations. Their text is
 /// what the page shows and has no editing position.
 struct AccessibleRegion: Decodable {
@@ -102,6 +174,8 @@ struct AccessibleRegion: Decodable {
     var label: String? = nil
     let items: [Item]
     let pageBounds: [PageBounds]
+    var form: FormControlState? = nil
+    var anchor: FormControlAddress? = nil
 
     private static let names = [
         "masterPage": "바탕쪽",
@@ -117,7 +191,14 @@ struct AccessibleRegion: Decodable {
         "equation": "수식",
         "drawing": "그리기 개체",
         "object": "개체",
+        "form": "양식 개체",
     ]
+
+    var content: [AccessiblePageContent] {
+        guard let form else { return entries.map(AccessiblePageContent.region) }
+        return [.form(AccessibleForm(name: label ?? "양식 개체", state: form, address: anchor,
+                                     bounds: pageBounds.reduce(.null) { $0.union($1.rect) }))]
+    }
 
     var entries: [Entry] {
         let name = Self.names[kind] ?? "개체"
@@ -138,6 +219,7 @@ struct AccessibleRegion: Decodable {
 enum AccessiblePageContent {
     case paragraph(AccessibleParagraph)
     case region(AccessibleRegion.Entry)
+    case form(AccessibleForm)
 }
 
 struct PageAccessibilitySnapshot: Decodable {
@@ -158,12 +240,12 @@ struct PageAccessibilitySnapshot: Decodable {
         var rest = (regions ?? [])[...]
         for (index, node) in nodes.enumerated() {
             while let region = rest.first, region.nodeIndex <= index {
-                result += region.entries.map(AccessiblePageContent.region)
+                result += region.content
                 rest.removeFirst()
             }
             result.append(.paragraph(node))
         }
-        return result + rest.flatMap(\.entries).map(AccessiblePageContent.region)
+        return result + rest.flatMap(\.content)
     }
 
     /// Reaching a request limit is not an omission when the page continues.
@@ -174,6 +256,14 @@ struct PageAccessibilitySnapshot: Decodable {
 }
 
 extension NativeViewer {
+    /// Changes a form control as one undoable edit and keeps the text selection.
+    func setFormControl(_ address: FormControlAddress, to change: FormControlChange) throws -> ViewerEditorState {
+        if try currentInfo()["editing"] as? Bool != true {
+            _ = try select(TextSelection(anchor: address.position, focus: address.position))
+        }
+        return try execute("setFormControl", fields: ["form": encodeRequest(address), "change": change.fields])
+    }
+
     /// Read the page in bounded requests until its text ends.
     func accessibilitySnapshot(for page: ViewerPage, nodeLimit: Int = 512) throws -> PageAccessibilitySnapshot {
         let batchLimit = 8
@@ -319,8 +409,44 @@ final class ParagraphAccessibilityText: NSAccessibilityElement {
     }
 }
 
+final class FormAccessibilityElement: NSAccessibilityElement {
+    weak var pageView: PageView?
+    var form: AccessibleForm?
+    var pageIdentity: AccessibilityPageID?
+
+    private func apply(_ change: FormControlChange?) -> Bool {
+        guard let change, let address = form?.address, let controller = pageView?.controller,
+              controller.settleComposition(), let page = controller.page,
+              AccessibilityPageID(page) == pageIdentity else { return false }
+        return controller.performEdit(followCaret: false) { try $0.setFormControl(address, to: change) }
+    }
+
+    override func accessibilityPerformPress() -> Bool { apply(form?.press) }
+    override func accessibilityPerformIncrement() -> Bool { apply(form?.step(1)) }
+    override func accessibilityPerformDecrement() -> Bool { apply(form?.step(-1)) }
+
+    override func setAccessibilityValue(_ value: Any?) {
+        guard let text = value as? String else { return }
+        _ = apply(form?.entry(text))
+    }
+
+    /// The value shown to assistive technology, without the edit above.
+    func describe(_ value: Any?) { super.setAccessibilityValue(value) }
+
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        switch NSStringFromSelector(selector) {
+        case "accessibilityPerformPress": return form?.press != nil
+        case "accessibilityPerformIncrement": return form?.step(1) != nil
+        case "accessibilityPerformDecrement": return form?.step(-1) != nil
+        case "setAccessibilityValue:":
+            return form.map { $0.editable && ($0.state.type == .edit || $0.state.type == .comboBox) } ?? false
+        default: return super.isAccessibilitySelectorAllowed(selector)
+        }
+    }
+}
+
 struct AccessiblePageElement {
-    let element: ParagraphAccessibilityText
+    let element: NSAccessibilityElement
     let bounds: CGRect
 
     init(paragraph: AccessibleParagraph, parent: PageView, identity: AccessibilityPageID) {
@@ -363,10 +489,42 @@ struct AccessiblePageElement {
         self.bounds = entry.bounds
     }
 
+    init(form: AccessibleForm, parent: PageView, identity: AccessibilityPageID) {
+        let element = FormAccessibilityElement()
+        element.pageView = parent
+        element.pageIdentity = identity
+        element.form = form
+        element.setAccessibilityParent(parent)
+        element.setAccessibilityLabel(form.name)
+        element.setAccessibilityEnabled(form.state.enabled)
+        switch form.state.type {
+        case .pushButton: element.setAccessibilityRole(.button)
+        case .checkBox: element.setAccessibilityRole(.checkBox)
+        case .radioButton: element.setAccessibilityRole(.radioButton)
+        case .comboBox: element.setAccessibilityRole(.comboBox)
+        case .edit:
+            element.setAccessibilityRole(form.state.multiLine ? .textArea : .textField)
+            if form.state.password { element.setAccessibilitySubrole(.secureTextField) }
+        }
+        if form.state.type == .checkBox || form.state.type == .radioButton {
+            element.describe(NSNumber(value: form.state.value ?? 0))
+        } else {
+            element.describe(form.state.text ?? "")
+        }
+        if let items = form.state.items, !items.isEmpty {
+            element.setAccessibilityHelp(items.joined(separator: ", "))
+        } else if form.state.readOnly {
+            element.setAccessibilityHelp("읽기 전용")
+        }
+        self.element = element
+        self.bounds = form.bounds
+    }
+
     init(content: AccessiblePageContent, parent: PageView, identity: AccessibilityPageID) {
         switch content {
         case let .paragraph(paragraph): self.init(paragraph: paragraph, parent: parent, identity: identity)
         case let .region(entry): self.init(entry: entry, parent: parent)
+        case let .form(form): self.init(form: form, parent: parent, identity: identity)
         }
     }
 }

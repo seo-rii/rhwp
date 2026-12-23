@@ -104,7 +104,7 @@ final class PageView: NSView, NSTextInputClient {
     func selectionChanged(from previous: TextSelection?, to next: TextSelection?) {
         guard previous != next else { return }
         for node in accessibleContent {
-            guard let paragraph = node.element.paragraph,
+            guard let paragraph = (node.element as? ParagraphAccessibilityText)?.paragraph,
                   paragraph.selectedRange(previous) != paragraph.selectedRange(next) else { continue }
             NSAccessibility.post(element: node.element, notification: .selectedTextChanged)
         }
@@ -167,6 +167,20 @@ final class PageView: NSView, NSTextInputClient {
         for area in editor.selectionAreas where area.page == index {
             controller.viewRect(area.bounds.rect, on: index).fill(using: .sourceOver)
         }
+        // Pages keep the colors of the document, whatever the system theme is.
+        // A black and white pair stands out from any of them.
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        if highContrast {
+            for area in editor.selectionAreas where area.page == index {
+                let rect = controller.viewRect(area.bounds.rect, on: index)
+                for (width, color) in [(CGFloat(4), NSColor.white), (2, .black)] {
+                    color.setStroke()
+                    let outline = NSBezierPath(rect: rect)
+                    outline.lineWidth = width
+                    outline.stroke()
+                }
+            }
+        }
         NSColor.controlAccentColor.setFill()
         for area in editor.markedAreas where area.page == index {
             let line = controller.viewRect(area.bounds.rect, on: index)
@@ -175,7 +189,15 @@ final class PageView: NSView, NSTextInputClient {
         if isActive, let caret = editor.caret, caret.page == index,
            editor.selection?.anchor == editor.selection?.focus {
             let line = controller.viewRect(caret.rect, on: index)
-            NSRect(x: line.minX, y: line.minY, width: 1.5, height: line.height).fill()
+            let mark = NSRect(x: line.minX, y: line.minY, width: 1.5, height: line.height)
+            if highContrast {
+                NSColor.white.setFill()
+                mark.insetBy(dx: -2, dy: -2).fill()
+                NSColor.black.setFill()
+                mark.insetBy(dx: -1, dy: -1).fill()
+            } else {
+                mark.fill()
+            }
         }
     }
 
