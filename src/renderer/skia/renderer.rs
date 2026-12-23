@@ -496,10 +496,12 @@ struct PageReplayOutput {
     replay_time: Duration,
 }
 
-enum ReplayMode {
+enum ReplayMode<'a> {
     Raster,
-    Strict,
-    StrictTiles,
+    Strict {
+        destination: &'a Canvas,
+        cache_page_root: bool,
+    },
 }
 
 pub struct SkiaLayerRenderer {
@@ -823,11 +825,10 @@ impl SkiaLayerRenderer {
 
     /// Render only an enclosing integer pixel window on the full-page grid.
     ///
-    /// Replay uses the full page's surface size and device origin, then copies
-    /// the intersecting pixels without resampling. Even an exact integer CTM
-    /// translation can change Skia antialiasing, so a translated small surface
-    /// cannot satisfy the full-page crop contract. Off-page pixels retain the
-    /// normal clear color. This is not subtree culling or a GPU surface.
+    /// Replay keeps the full page's device origin and copies pixels without
+    /// resampling. Screen draws with proven clip or ink bounds can omit
+    /// trailing rows and columns. Even an integer CTM translation can change
+    /// antialiasing. Off-page pixels retain the normal clear color.
     ///
     /// Output dimensions/pixels still use `options`. Independently, the working
     /// raster is limited to 16,384 per dimension and 16,777,216 pixels; working
@@ -957,12 +958,10 @@ impl SkiaLayerRenderer {
             .checked_mul(height as usize)
             .ok_or_else(|| HwpError::ResourceLimit("raster byte count overflow".into()))?;
         let (surface_width, surface_height, origin_x, origin_y) = match region {
-            Some(plan) => (
-                plan.page_width(),
-                plan.page_height(),
-                plan.origin_x(),
-                plan.origin_y(),
-            ),
+            Some(plan) => {
+                let (w, h) = plan.transient_size(tree, options.scale as f32);
+                (w, h, plan.origin_x(), plan.origin_y())
+            }
             None => (width, height, 0, 0),
         };
         // Region copy bounds and working/output budgets come from the same
@@ -1002,7 +1001,7 @@ impl SkiaLayerRenderer {
                 })?;
             let canvas = surface.canvas();
             canvas.clear(clear_color);
-            // Full-page and region replay have identical CTM and device clip.
+            // Keep the original CTM, including its unshifted origin.
             if options.scale != 1.0 {
                 canvas.scale((options.scale as f32, options.scale as f32));
             }
@@ -1079,21 +1078,20 @@ impl SkiaLayerRenderer {
     /// caller's responsibility.
     pub(super) fn render_page_to_canvas_strict<'a>(
         &self,
+        destination: &Canvas,
         tree: &PageLayerTree,
         fallback_raster_scale: f32,
         cache_page_root: bool,
         prepare_canvas: impl FnOnce() -> &'a Canvas,
     ) -> LayerRenderResult<usize> {
-        let mode = if cache_page_root {
-            ReplayMode::StrictTiles
-        } else {
-            ReplayMode::Strict
-        };
         self.render_page_to_canvas_with_options(
             prepare_canvas,
             tree,
             fallback_raster_scale,
-            mode,
+            ReplayMode::Strict {
+                destination,
+                cache_page_root,
+            },
             None,
             None,
         )
@@ -1111,7 +1109,10 @@ impl SkiaLayerRenderer {
             || canvas,
             tree,
             fallback_raster_scale,
-            ReplayMode::Strict,
+            ReplayMode::Strict {
+                destination: canvas,
+                cache_page_root: false,
+            },
             None,
             pdf_headings,
         )
@@ -1142,7 +1143,7 @@ impl SkiaLayerRenderer {
         prepare_canvas: impl FnOnce() -> &'a Canvas,
         tree: &PageLayerTree,
         fallback_raster_scale: f32,
-        mode: ReplayMode,
+        mode: ReplayMode<'_>,
         preparation: Option<&OnceCell<CheckedReplayPreparation>>,
         pdf_headings: Option<&crate::renderer::pdf::PdfHeadingTags>,
     ) -> LayerRenderResult<PageReplayOutput> {
@@ -1180,11 +1181,20 @@ impl SkiaLayerRenderer {
             })?;
         // Host transforms, clipping and background fills follow successful preparation.
         let canvas = prepare_canvas();
+        // A PictureRecorder has an unknown color type, even when replay will
+        // land on a raster host. Keep stroke and clip policy tied to the host.
+        let (destination, cache_page_root) = match mode {
+            ReplayMode::Raster => (canvas, false),
+            ReplayMode::Strict {
+                destination,
+                cache_page_root,
+            } => (destination, cache_page_root),
+        };
         let mut cache_context = ReplayCacheContext::new(
             tree,
             fallback_raster_scale,
             strict_resource_failures,
-            tile_raster || canvas.image_info().color_type() != skia_safe::ColorType::Unknown,
+            tile_raster || destination.image_info().color_type() != skia_safe::ColorType::Unknown,
             &diagnostics,
             preparation,
         );
@@ -1228,7 +1238,7 @@ impl SkiaLayerRenderer {
                 fallback_raster_scale,
                 strict_resource_failures,
                 &cache_context,
-                matches!(mode, ReplayMode::StrictTiles),
+                cache_page_root,
             )?;
         }
         if pdf_headings.is_some() {
