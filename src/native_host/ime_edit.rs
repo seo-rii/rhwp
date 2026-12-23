@@ -276,7 +276,8 @@ impl NativeEditor {
         Self::check_editable_text_span(&self.session.core, &self.selection)?;
         // Every range in a batch is expressed in this one paragraph.
         let target = planned[0].0.clone();
-        let plain = !typed_here || formatting.is_empty();
+        let plain = (!typed_here || formatting.is_empty())
+            && Self::formula_table(&self.session.core, &target.anchor).is_none();
         let outcome = self.commit_edit_transaction(plain.then_some(&target), |core| {
             // Each range refers to the original context. Apply from right to
             // left so earlier scalar offsets remain valid. Surrounding-text
@@ -289,6 +290,7 @@ impl NativeEditor {
                 };
                 Self::apply_replacement_with_format(core, &range, text, style)?;
             }
+            Self::recalculate_formulas(core, &selection.focus)?;
             Ok((selection, None))
         })?;
         if typed_here {
@@ -432,7 +434,8 @@ impl NativeEditor {
         let target = (!self.has_external_snapshots
             && committed_format.is_empty()
             && preview_format.is_empty()
-            && self.typing_format.is_empty())
+            && self.typing_format.is_empty()
+            && Self::formula_table(&self.session.core, &committed.range.anchor).is_none())
         .then_some(&committed.range);
         let ((after, preview_before), mut rollback) =
             self.ime_transaction(slots, mutation, target, |core, allocated| {
@@ -448,6 +451,7 @@ impl NativeEditor {
                         &replacement.text,
                         &committed_format,
                     )?;
+                    Self::recalculate_formulas(core, &committed_selection.focus)?;
                 }
                 let after = history_changed.then(|| retain_checkpoint(core, allocated, target));
                 let preview_before = preview.as_ref().map(|next| {
@@ -466,6 +470,7 @@ impl NativeEditor {
                             &preview.text,
                             &preview_format,
                         )?;
+                        Self::recalculate_formulas(core, &preview.selection.focus)?;
                     }
                 }
                 Ok((after, preview_before))

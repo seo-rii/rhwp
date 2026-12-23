@@ -385,6 +385,25 @@ fn a_formula_follows_the_cells_it_reads() {
     undo(&mut editor);
     assert_eq!(grid(&editor, 0)[0], ["110", "20", "130"]);
 
+    // 모바일 입력기가 보내는 편집도 같다.
+    let ime = |editor: &mut NativeEditor, edit: Value| {
+        let revision = editor.session().revision();
+        let context = editor.ime_edit_context(revision).unwrap();
+        let edit = serde_json::from_value(edit).unwrap();
+        editor.apply_ime_edit(revision, &context, edit).unwrap();
+    };
+    let first = |text: &str| json!({ "range": { "start": 0, "end": 1 }, "text": text });
+    for edit in [
+        json!({ "kind": "commit", "replacement": first("7") }),
+        json!({ "kind": "commitBatch", "replacements": [first("7")] }),
+    ] {
+        select(&mut editor, caret(source.clone()));
+        ime(&mut editor, edit.clone());
+        assert_eq!(grid(&editor, 0)[0], ["710", "20", "730"], "{edit}");
+        undo(&mut editor);
+        assert_eq!(grid(&editor, 0)[0], ["110", "20", "130"], "{edit}");
+    }
+
     for format in [NativeSaveFormat::Hwp, NativeSaveFormat::Hwpx] {
         let mut saved = reopened(&mut editor, format);
         assert_eq!(formula(&saved, &total)["formula"], "=A1+B1");
