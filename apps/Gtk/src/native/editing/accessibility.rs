@@ -79,6 +79,7 @@ impl TextNode {
             .checked_add(u32::try_from(offset).ok()?)?;
         (scalar_offset <= self.end.scalar_offset).then(|| Position {
             scalar_offset,
+            inline_affinity: None,
             ..self.start.clone()
         })
     }

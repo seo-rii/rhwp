@@ -192,6 +192,9 @@ impl WordContext {
         }
         let mut anchor = self.position.clone();
         let mut focus = self.position;
+        // 낱말 끝은 다른 글자 위치이므로 커서가 지나온 개체 수를 물려받지 않는다.
+        anchor.inline_affinity = None;
+        focus.inline_affinity = None;
         anchor.scalar_offset = self
             .absolute_start_scalar
             .checked_add(bounds.0)
