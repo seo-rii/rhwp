@@ -4971,7 +4971,7 @@ impl LayoutEngine {
         })
     }
 
-    fn spanning_cells<'a>(
+    pub(crate) fn spanning_cells<'a>(
         &self,
         table: &'a crate::model::table::Table,
     ) -> impl Iterator<Item = &'a crate::model::table::Cell> {
@@ -18530,6 +18530,14 @@ impl LayoutEngine {
                                 control_index,
                                 paragraphs.get(para_index + 1),
                             )
+                            .or_else(|| {
+                                let Control::Table(table) = para.controls.get(control_index)? else {return None;};
+                                crate::renderer::float_placement::stored_empty_rowbreak_host_before_unstored_text(
+                                    self.profile.get().hwp5_stored_pagination_layout() && !self.profile.get().session_edited(),
+                                    para, table, para_index.checked_sub(1).and_then(|i| paragraphs.get(i)),
+                                    paragraphs.get(para_index + 1), styles, self.dpi,
+                                )
+                            })
                             .map(|line_advance| {
                                 let outer_bottom = match para.controls.get(control_index) {
                                     Some(Control::Table(table)) => table.outer_margin_bottom as i32,

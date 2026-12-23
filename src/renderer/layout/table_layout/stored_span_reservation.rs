@@ -55,7 +55,6 @@ impl LayoutEngine {
             return None;
         }
         let spacing = hwpunit_to_px(table.cell_spacing as i32, self.dpi);
-        // A cell starting before end_row and ending after it spans at least two rows.
         self.spanning_cells(table)
             .filter(|cell| {
                 let first = usize::from(cell.row);

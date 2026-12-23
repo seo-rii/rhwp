@@ -1096,50 +1096,6 @@ pub(crate) fn declared_row_height_px(table: &Table, row: usize, dpi: f64) -> f64
         .fold(0.0f64, f64::max)
 }
 
-/// [#2063, #9703] 측정과 크기 고정 모두 한 번의 셀 순회로 행별 선언 높이를 구한다.
-/// 병합 칸과 범위 밖의 행은 단일 행의 높이를 결정하지 않는다.
-fn collect_declared_rows<'a>(
-    cells: impl IntoIterator<Item = &'a crate::model::table::Cell>,
-    declared: &mut [f64],
-    dpi: f64,
-    mut visit: impl FnMut(usize, &'a crate::model::table::Cell),
-) {
-    declared.fill(0.0);
-    for cell in cells {
-        let row = usize::from(cell.row);
-        if cell.row_span != 1 || row >= declared.len() {
-            continue;
-        }
-        declared[row] = declared[row].max(hwpunit_to_px(cell.height as i32, dpi));
-        visit(row, cell);
-    }
-}
-
-/// [#2063] 행별 선언 높이와 저장 줄 없는 칸의 존재를 한 번의 셀 순회로 구한다.
-/// 한 행에서 선언 높이가 가장 큰 칸과 재조판되는 칸은 서로 다를 수 있다.
-fn measure_declared_rows<'a, S: crate::storage::Storage>(
-    cells: impl IntoIterator<Item = &'a crate::model::table::Cell>,
-    row_heights: &[f64],
-    declared: &mut [f64],
-    dpi: f64,
-    storage: &S,
-) -> Result<f64, S::Error> {
-    debug_assert_eq!(declared.len(), row_heights.len());
-    let mut reflowed = storage.filled(declared.len(), false)?;
-    collect_declared_rows(cells, declared, dpi, |row, cell| {
-        if !reflowed[row] {
-            reflowed[row] = cell
-                .paragraphs
-                .iter()
-                .any(crate::renderer::para_has_no_stored_line_segs);
-        }
-    });
-    Ok((0..declared.len())
-        .filter(|&row| reflowed[row])
-        .map(|row| (row_heights[row] - declared[row]).max(0.0))
-        .sum())
-}
-
 /// A plain HWPX cell whose saved ink already exceeds its own declaration.
 /// Both measurement and paint use this witness before accepting a new line.
 pub(crate) fn undersized_plain_stored_cell(
@@ -1172,9 +1128,14 @@ pub(crate) fn keep_size_protected_declared_rows(
     if !table.common.size_protect {
         return;
     }
-    // 병합 칸 배분이 끝난 행 버퍼를 재사용한다.
+    // [#2063] 병합 칸 배분이 끝난 행 버퍼에 행별 선언 높이를 한 번의 셀 순회로 모은다.
     debug_assert_eq!(scratch.len(), row_heights.len());
-    collect_declared_rows(&table.cells, scratch, dpi, |_, _| {});
+    scratch.fill(0.0);
+    for cell in table.cells.iter().filter(|cell| cell.row_span == 1) {
+        if let Some(declared) = scratch.get_mut(usize::from(cell.row)) {
+            *declared = declared.max(hwpunit_to_px(cell.height as i32, dpi));
+        }
+    }
     for (height, &declared) in row_heights.iter_mut().zip(scratch.iter()) {
         if declared > 0.0 {
             *height = declared;
@@ -3678,7 +3639,7 @@ impl HeightMeasurer {
         let mut reach = 0.0_f64;
         if depth < Self::MAX_NESTED_DEPTH {
             for (index, para) in cell.paragraphs.iter().enumerate() {
-                for control in &para.controls {
+                for (control_index, control) in para.controls.iter().enumerate() {
                     let Control::Table(child) = control else {
                         continue;
                     };
@@ -3703,6 +3664,8 @@ impl HeightMeasurer {
                         i32::from(child.outer_margin_top) + i32::from(child.outer_margin_bottom);
                     if let Some(frame) =
                         crate::renderer::float_placement::nested_overlay_outer_frame(
+                            para,
+                            control_index,
                             child,
                             origin,
                             body.total_height + hwpunit_to_px(margins, self.dpi),
@@ -6541,15 +6504,29 @@ let body_height=match nested_body_heights
         // 있는 다른 행을 줄여 흡수하지 않는다(36454139 1쪽: 두 줄로 재조판되는 칸 2개만큼
         // 표가 선언 483.5px 보다 약 20px 커지고 나머지 행은 선언 28.4px 그대로).
         // 그래서 이 성장분을 뺀 높이가 선언 안에 들면 비례 축소 대상이 아니다.
-        // 병합 높이 배분이 끝난 버퍼를 편집 하한용 선언 높이에 재사용한다.
-        let mut baseline_declared_row_heights = initial_span_rows;
-        let reflowed_row_growth = measure_declared_rows(
-            &table.cells,
-            &row_heights,
-            &mut baseline_declared_row_heights,
-            self.dpi,
-            storage,
-        )?;
+        // 같은 행별 선언은 성장 판정과 최종 측정 기록에서 모두 읽는다.
+        // 전체 셀을 행마다 다시 찾지 않고 원본 셀의 한 순회에서 모은다.
+        let mut baseline_declared_row_heights = storage.filled(row_heights.len(), 0.0f64)?;
+        let mut rows_without_stored_lines = storage.filled(row_count, false)?;
+        for cell in &table.cells {
+            if cell.row_span != 1 {
+                continue;
+            }
+            let row = usize::from(cell.row);
+            if let Some(height) = baseline_declared_row_heights.get_mut(row) {
+                *height = height.max(hwpunit_to_px(cell.height as i32, self.dpi));
+            }
+            if let Some(unstored) = rows_without_stored_lines.get_mut(row) {
+                *unstored |= cell
+                    .paragraphs
+                    .iter()
+                    .any(crate::renderer::para_has_no_stored_line_segs);
+            }
+        }
+        let reflowed_row_growth: f64 = (0..row_count)
+            .filter(|&r| rows_without_stored_lines[r])
+            .map(|r| (row_heights[r] - baseline_declared_row_heights[r]).max(0.0))
+            .sum();
         let table_height = if stored_rows.is_some()
             || stale_recomposed_rows.iter().any(|changed| *changed)
         {
@@ -7248,7 +7225,6 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
         }
         let (row_block_start, row_block_end) =
             compute_row_blocks_with_storage(table, row_heights.len(), storage)?;
-        storage.bytes(0)?;
         if std::env::var("RHWP_DIAG_MEASURED_TABLE").is_ok_and(|filter| {
             filter == "all"
                 || filter
@@ -7629,6 +7605,7 @@ let mut tables=p.controls.iter().filter_map(|c| match c{Control::Table(t)=>Some(
 
 impl MeasuredCell {
     /// Only single-row owners participate in the ordinary row-cut stream.
+    /// [Task #1073] 다줄 셀 또는 per-중첩행 분해 가능한 중첩 표 셀(2행 이상)이면 분할 가능.
     fn allows_row_cut(&self) -> bool {
         self.row_span == 1
             && (self.line_heights.len() > 1
@@ -8403,53 +8380,51 @@ mod tests {
     }
 
     #[test]
-    fn declared_rows_match_individual_scans_in_one_cell_pass() {
-        let line = |tag| Paragraph {
-            line_segs: vec![LineSeg {
-                tag,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let cell = |row, row_span, height, paragraphs| Cell {
+    fn declared_row_passes_match_individual_row_scans() {
+        let cell = |row, row_span, height| Cell {
             row,
             row_span,
             height,
-            paragraphs,
             ..Default::default()
         };
-        let table = Table {
+        let mut table = Table {
             row_count: 5,
             cells: vec![
-                cell(3, 1, 200, vec![line(0x8000_0000)]),
-                cell(0, 1, 300, vec![line(0)]),
-                cell(1, 1, 500, vec![line(0)]),
-                cell(2, 2, 900, vec![Paragraph::default()]),
-                cell(3, 1, 600, vec![line(0)]),
-                cell(1, 1, u32::MAX, vec![]),
-                cell(4, 1, 700, vec![Paragraph::default()]),
-                cell(0, 1, 100, vec![line(0), Paragraph::default()]),
-                cell(5, 1, 800, vec![Paragraph::default()]),
+                cell(3, 1, 200),
+                cell(0, 1, 300),
+                cell(1, 1, 500),
+                cell(2, 2, 900),
+                cell(3, 1, 600),
+                cell(1, 1, u32::MAX),
+                cell(4, 1, 700),
+                cell(0, 1, 100),
+                cell(5, 1, 800),
             ],
             ..Default::default()
         };
         let dpi = 72.0;
-        let mut declared = [42.0; 5];
-        let mut visits = 0;
-        let growth = measure_declared_rows(
-            table.cells.iter().inspect(|_| visits += 1),
-            &[4.0, 10.0, 9.0, 8.0, 5.0],
-            &mut declared,
-            dpi,
-            &crate::storage::Unbounded,
-        )
-        .unwrap();
-        assert_eq!(visits, table.cells.len());
-        for (row, &height) in declared.iter().enumerate() {
+        let resolved = [4.0, 10.0, 9.0, 8.0, 5.0];
+        let mut heights = resolved;
+        // 앞 단계의 값이 남은 버퍼를 넘겨도 선언 높이만 남아야 한다.
+        let mut scratch = [42.0; 5];
+        keep_size_protected_declared_rows(&table, &mut heights, &mut scratch, dpi);
+        assert_eq!(heights, resolved);
+
+        table.common.size_protect = true;
+        keep_size_protected_declared_rows(&table, &mut heights, &mut scratch, dpi);
+        for (row, &height) in scratch.iter().enumerate() {
             assert_eq!(height, declared_row_height_px(&table, row, dpi));
         }
-        // 0행은 4−3, 3행은 8−6만큼 늘었다. 선언보다 작은 4행은 다른 행을 줄이지 않는다.
-        assert_eq!(growth, 3.0);
+        // 병합 칸만 시작하는 2행은 선언이 없어 측정값을 유지한다.
+        assert_eq!(heights, [3.0, 5.0, 9.0, 6.0, 7.0]);
+
+        table.cells.pop();
+        let measurer = HeightMeasurer::with_default_dpi();
+        let measured = measurer.measure_table(&table, 0, 0, &ResolvedStyleSet::default());
+        assert_eq!(measured.baseline_declared_row_heights.len(), 5);
+        for (row, &height) in measured.baseline_declared_row_heights.iter().enumerate() {
+            assert_eq!(height, declared_row_height_px(&table, row, measurer.dpi));
+        }
     }
 
     #[test]
