@@ -1,3 +1,4 @@
+import { t as uiText } from '../i18n/index.ts';
 import {
   SAVE_FORMAT_DETAILS,
   type FilePickerType,
@@ -65,7 +66,7 @@ export const HWP_DOCUMENT_ACCEPT: Record<string, string[]> = {
 };
 
 const HWP_OPEN_PICKER_TYPES: FilePickerType[] = [{
-  description: 'HWP/HWPX/HML 문서',
+  get description() { return uiText('ui.file.system.access.x7fde1d36c'); },
   accept: HWP_DOCUMENT_ACCEPT,
 }];
 
@@ -76,10 +77,10 @@ export function documentFileInputAccept(pdfImportEnabled = false): string {
 
 export function unsupportedDocumentMessage(fileName: string, pdfImportEnabled: boolean, images = false): string {
   if (/\.pdf$/i.test(fileName.trim()) && !pdfImportEnabled) {
-    return '현재 빌드는 PDF 가져오기를 지원하지 않습니다.';
+    return uiText('ui.file.unsupportedPdf');
   }
   const formats = pdfImportEnabled ? 'HWP/HWPX/HML/PDF' : 'HWP/HWPX/HML';
-  return `${formats} 파일${images ? ' 또는 이미지 파일' : ''}만 지원합니다.`;
+  return uiText(images ? 'ui.file.unsupportedWithImages' : 'ui.file.unsupported', { formats });
 }
 
 function pickerTypesForFormat(format: SaveFormat): FilePickerType[] {
@@ -135,7 +136,7 @@ export async function pickOpenFileHandle(windowLike: FileSystemWindowLike, pdfIm
       excludeAcceptAllOption: true,
       multiple: false,
       types: pdfImportEnabled
-        ? [{ description: 'HWP/HWPX/HML/PDF 문서', accept: { ...HWP_DOCUMENT_ACCEPT, 'application/pdf': ['.pdf'] } }]
+        ? [{ description: uiText('ui.file.system.access.x07e68761b'), accept: { ...HWP_DOCUMENT_ACCEPT, 'application/pdf': ['.pdf'] } }]
         : HWP_OPEN_PICKER_TYPES,
     });
     return handles[0] ?? null;
