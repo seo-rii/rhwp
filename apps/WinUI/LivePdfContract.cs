@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Rhwp.WinUI;
 
-internal sealed record LivePdfLimits(int MaxOutputBytes);
+internal sealed record LivePdfLimits(int MaxOutputBytes, bool Tagged);
 
 internal static class LivePdfContract
 {
@@ -19,7 +19,9 @@ internal static class LivePdfContract
             bytes.ValueKind != JsonValueKind.Number || !bytes.TryGetInt32(out int maxBytes) || maxBytes < 1)
             return null;
 
-        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes));
+        bool tagged = capabilities.TryGetProperty("taggedPdf", out JsonElement tags) &&
+            tags.ValueKind == JsonValueKind.True;
+        return new LivePdfLimits(Math.Min(maxBytes, MaxUiOutputBytes), tagged);
     }
 
     public static int ValidateReceipt(JsonElement receipt, PageInfo expected, int maxOutputBytes)
