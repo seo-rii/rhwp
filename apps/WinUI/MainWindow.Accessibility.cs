@@ -30,9 +30,6 @@ public sealed partial class MainWindow
             // The address belongs to the revision that assistive technology read.
             if (page is not { } current || current.Target != requested.Target)
                 return;
-            if (editorInfo is not { Editing: true, Selection: not null })
-                editorInfo = await worker.BeginEditAsync(current.Target, new TextSelection(form.Position, form.Position),
-                    CancellationToken.None);
             EditResult edit = await worker.SetFormControlAsync(current.Target, form, change, CancellationToken.None);
             await RefreshEditedPageAsync(current, edit);
             await UpdateDirectGeometryAsync(followCaret: false);

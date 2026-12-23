@@ -112,11 +112,11 @@ mod imp {
 }
 
 /// Pages keep the colors of the document, whatever the system theme is. A black
-/// and white pair stands out from any of them.
+/// and white pair stands out from any of them. Drawn outside the area to leave its text whole.
 fn outline(snapshot: &gtk::Snapshot, area: &graphene::Rect) {
     for (width, color) in [(3., gdk::RGBA::WHITE), (2., gdk::RGBA::BLACK)] {
         snapshot.append_border(
-            &gsk::RoundedRect::from_rect(*area, 0.),
+            &gsk::RoundedRect::from_rect(area.inset_r(-width, -width), 0.),
             &[width; 4],
             &[color; 4],
         );

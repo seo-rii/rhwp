@@ -246,13 +246,6 @@ impl Worker {
                 info.document.target == snapshot.document.target && info.composition_id.is_none(),
                 "문서가 변경되어 양식 값을 바꿀 수 없습니다."
             );
-            if info.selection.is_none() {
-                let selection = Selection {
-                    anchor: form.position.clone(),
-                    focus: form.position.clone(),
-                };
-                self.edit_command(json!({"op":"beginEdit","selection":selection}), stop)?;
-            }
             self.edit_command(form.command(), stop)?;
             return Ok(None);
         }

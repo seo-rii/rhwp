@@ -168,14 +168,15 @@ final class PageView: NSView, NSTextInputClient {
             controller.viewRect(area.bounds.rect, on: index).fill(using: .sourceOver)
         }
         // Pages keep the colors of the document, whatever the system theme is.
-        // A black and white pair stands out from any of them.
+        // A black and white pair stands out from any of them. It is drawn outside
+        // the area to leave its text whole.
         let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if highContrast {
             for area in editor.selectionAreas where area.page == index {
                 let rect = controller.viewRect(area.bounds.rect, on: index)
                 for (width, color) in [(CGFloat(4), NSColor.white), (2, .black)] {
                     color.setStroke()
-                    let outline = NSBezierPath(rect: rect)
+                    let outline = NSBezierPath(rect: rect.insetBy(dx: -2, dy: -2))
                     outline.lineWidth = width
                     outline.stroke()
                 }

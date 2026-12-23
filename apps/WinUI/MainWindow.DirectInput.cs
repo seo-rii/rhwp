@@ -985,17 +985,26 @@ public sealed partial class MainWindow
 
         Add(new Rectangle { Width = width, Height = height, Fill = brush, Opacity = opacity });
         // Pages keep the colors of the document in every contrast theme. A black
-        // and white pair stands out from any of them.
+        // and white pair stands out from any of them. It is drawn outside the
+        // area to leave its text whole.
         if (accessibilitySettings.HighContrast)
         {
-            Add(new Rectangle { Width = width, Height = height, Stroke = new SolidColorBrush(Colors.White), StrokeThickness = 3 });
-            Add(new Rectangle { Width = width, Height = height, Stroke = new SolidColorBrush(Colors.Black), StrokeThickness = 2 });
+            Outline(Colors.White, 3);
+            Outline(Colors.Black, 2);
         }
 
-        void Add(Rectangle mark)
+        void Outline(Windows.UI.Color color, double thickness) => Add(new Rectangle
         {
-            Canvas.SetLeft(mark, x * zoom);
-            Canvas.SetTop(mark, y * zoom);
+            Width = width + 2 * thickness,
+            Height = height + 2 * thickness,
+            Stroke = new SolidColorBrush(color),
+            StrokeThickness = thickness,
+        }, thickness);
+
+        void Add(Rectangle mark, double outset = 0)
+        {
+            Canvas.SetLeft(mark, x * zoom - outset);
+            Canvas.SetTop(mark, y * zoom - outset);
             DirectEditOverlay.Children.Add(mark);
         }
     }

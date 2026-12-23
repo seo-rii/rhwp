@@ -258,10 +258,7 @@ struct PageAccessibilitySnapshot: Decodable {
 extension NativeViewer {
     /// Changes a form control as one undoable edit and keeps the text selection.
     func setFormControl(_ address: FormControlAddress, to change: FormControlChange) throws -> ViewerEditorState {
-        if try currentInfo()["editing"] as? Bool != true {
-            _ = try select(TextSelection(anchor: address.position, focus: address.position))
-        }
-        return try execute("setFormControl", fields: ["form": encodeRequest(address), "change": change.fields])
+        try execute("setFormControl", fields: ["form": encodeRequest(address), "change": change.fields])
     }
 
     /// Read the page in bounded requests until its text ends.
