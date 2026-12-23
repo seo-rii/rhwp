@@ -7,7 +7,7 @@ export const toolCommands: CommandDef[] = [
   {
     id: 'tool:object-descriptions',
     opensDialog: true,
-    label: t('command.tool.objectDescriptions.label'),
+    get label() { return t('command.tool.objectDescriptions.label'); },
     canExecute: (ctx) => ctx.hasDocument && ctx.isEditable,
     execute(services) {
       new ObjectDescriptionDialog(services).show();
@@ -16,13 +16,21 @@ export const toolCommands: CommandDef[] = [
   {
     id: 'tool:options',
     opensDialog: true,
-    label: t('command.tool.options.label'),
+    get label() { return t('command.tool.options.label'); },
     execute(services) {
       const dlg = new OptionsDialog(services.eventBus, () => {
         if (!services.wasm.pageCount) return [];
         return services.wasm.getDocumentFontCandidates();
       });
       dlg.show();
+    },
+  },
+  {
+    id: 'tool:display-language',
+    opensDialog: true,
+    get label() { return t('dialog.options.displayLanguage'); },
+    execute(services) {
+      new OptionsDialog(services.eventBus, () => services.wasm.pageCount ? services.wasm.getDocumentFontCandidates() : [], 'general').show();
     },
   },
 ];
