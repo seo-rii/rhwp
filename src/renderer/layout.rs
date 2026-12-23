@@ -1457,6 +1457,18 @@ fn tac_column_top_stored_vpos_px(para: &Paragraph, spacing_before: f64, dpi: f64
     (vpos_px <= spacing_before + 0.5).then_some(vpos_px)
 }
 
+/// 앞 문단의 글자처럼 취급 표를 잇는 이 표가 자기 문단의 앞 간격을 직접 더하는가.
+/// 같은 문단의 뒤 표는 줄 전진이 이미 간격을 담으므로 첫 컨트롤만 해당한다.
+fn following_tac_table_owns_spacing_before(para: &Paragraph, control_index: usize) -> bool {
+    control_index == 0
+        && matches!(
+            para.controls.get(control_index),
+            Some(Control::Table(table)) if table.common.treat_as_char
+                && matches!(table.common.text_wrap, TextWrap::TopAndBottom)
+        )
+        && !para_has_non_whitespace_text(para)
+}
+
 pub(crate) fn para_has_non_whitespace_text(para: &Paragraph) -> bool {
     para.text
         .chars()
@@ -10576,10 +10588,10 @@ impl LayoutEngine {
             if hcursor.min_flow_floor > f64::MIN {
                 // 공통 저장 경계가 확정한 위 간격 뒤의 글줄 시작을 보호한다.
                 // 실제 표 바닥은 유지하며 논리 문단 상단만 간격 앞에 둘 수 있다.
-                let saved_empty_slot = y_before_vpos_adjust < hcursor.min_flow_floor
-                    && self.profile.get().hwp5_stored_pagination_layout()
+                let saved_advance = y_before_vpos_adjust < hcursor.min_flow_floor
                     && !self.profile.get().session_edited()
-                    && matches!(item, PageItem::FullParagraph { .. })
+                    && (self.profile.get().hwp5_stored_pagination_layout()
+                        || self.profile.get().hwpx_stored_layout())
                     && (|| {
                         let PageItem::Table {
                             para_index,
@@ -10597,7 +10609,52 @@ impl LayoutEngine {
                             .inline_placements
                             .get(&(*para_index, *control_index))?
                             .advance_end?;
+                        if para_index.checked_add(1) != Some(item_para)
+                            || !table.common.treat_as_char
+                            || (col_area.y + end - y_before_vpos_adjust).abs() > self.dpi / 7200.0
+                        {
+                            return None;
+                        }
                         let para = paragraphs.get(item_para)?;
+                        if let PageItem::Table {
+                            control_index: next,
+                            ..
+                        } = item
+                        {
+                            let previous = paragraphs.get(*para_index)?;
+                            let after = styles
+                                .para_styles
+                                .get(previous.para_shape_id as usize)?
+                                .spacing_after;
+                            let before = styles
+                                .para_styles
+                                .get(para.para_shape_id as usize)?
+                                .spacing_before;
+                            // 앞 간격을 표 배치가 더하지 않는 모양은 저장 원점을 재현하지 못한다.
+                            if before > 0.0 && !following_tac_table_owns_spacing_before(para, *next)
+                            {
+                                return None;
+                            }
+                            // 저장 글줄이 확인한 표 사이의 음수 전진을 그대로 소비한다.
+                            return super::height_cursor::stored_inline_table_boundary(
+                                previous,
+                                *control_index,
+                                para,
+                                *next,
+                                super::px_to_hwpunit(
+                                    hcursor.min_flow_floor - y_before_vpos_adjust,
+                                    self.dpi,
+                                ),
+                                super::px_to_hwpunit(after, self.dpi),
+                                super::px_to_hwpunit(before, self.dpi),
+                            )
+                            .then_some(());
+                        }
+                        if !self.profile.get().hwp5_stored_pagination_layout()
+                            || !matches!(item, PageItem::FullParagraph { .. })
+                        {
+                            return None;
+                        }
                         let [line] = para.line_segs.as_slice() else {
                             return None;
                         };
@@ -10614,10 +10671,7 @@ impl LayoutEngine {
                                     || border.gradient.is_some()
                                     || border.image_fill.is_some()
                             });
-                        (para_index.checked_add(1) == Some(item_para)
-                            && table.common.treat_as_char
-                            && !table.common.affect_line_spacing
-                            && (col_area.y + end - y_before_vpos_adjust).abs() <= self.dpi / 7200.0
+                        (!table.common.affect_line_spacing
                             && para.text.is_empty()
                             && para.controls.is_empty()
                             && !para.stored_text_partition_is_dirty()
@@ -10631,9 +10685,9 @@ impl LayoutEngine {
                             .then_some(())
                     })()
                     .is_some();
-                // 저장 TAC 전진에 붙은, 칠할 내용이 없는 0전진 줄은 상자 안에서 시작할 수 있다.
+                // 표 사이의 음수 전진과 빈 0전진 줄은 저장 원점을 쓴다.
                 // 실제 표의 하한은 다음 가시 문단에도 남긴다.
-                let guard = if saved_empty_slot {
+                let guard = if saved_advance {
                     y_before_vpos_adjust
                 } else {
                     y_before_vpos_adjust.max(hcursor.min_flow_floor)
@@ -17927,17 +17981,11 @@ impl LayoutEngine {
                         // 간격을 둔다(한글문서파일형식 25쪽 pi=166→167: 5438 + 15368 + 600 + 500 =
                         // 21906). 조판은 이 간격을 이미 전진에 넣으므로 배치만 빠뜨려 표마다
                         // 6.67px 씩 위로 누적됐다.
-                        if control_index == 0
-                            && !is_column_top
+                        if !is_column_top
                             && (self.profile.get().hwpx_stored_layout()
                                 || self.profile.get().hwp5_stored_pagination_layout()
                                 || crate::renderer::para_has_no_stored_line_segs(para))
-                            && t.common.treat_as_char
-                            && matches!(
-                                t.common.text_wrap,
-                                crate::model::shape::TextWrap::TopAndBottom
-                            )
-                            && !para_has_non_whitespace_text(para)
+                            && following_tac_table_owns_spacing_before(para, control_index)
                         {
                             let spacing_before = styles
                                 .para_styles
