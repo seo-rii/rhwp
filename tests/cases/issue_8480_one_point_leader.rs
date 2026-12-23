@@ -1,3 +1,6 @@
+//! 관계형. 갱신 2026-12-23T10:29:02+09:00. 직전 변경 dc1096c887f62e50dc4c634da7171b99f2f17b81 (2026-12-23T01:35:32+09:00).
+//! 표기용 ID로 원본 CFF를 고른 합성 문서에서 한컴바탕 대체 선언의 유무가 전진을 바꾸지 않는지 대조한다.
+//! 이 조합의 독립 인쇄본은 없어 절대 폭은 단언하지 않는다.
 //! 관계형. 갱신 2026-12-23T01:28:00+09:00. 직전 변경 21fbc6b2c30d3a1ad0f0fbc782ea2ed2650f2f06 (2026-12-23T00:36:40+09:00).
 //! 윤명조320을 표시용으로만 치환한 합성 문서에서도 선언한 한컴바탕의 기호 전진이 유지되는지 대조한다.
 //! 관계형. 갱신 2026-12-20T13:42:31+09:00. 직전 변경 00625741c377ab5e4868f952576c269fa3e41ff9 (2026-12-20T10:32:28+09:00).
@@ -193,6 +196,42 @@ fn yoon_gothic_latin_slot_preserves_hyphen_advance_across_display_fonts() {
         let unrelated = advances(&trace(&mut other, text));
         assert_eq!(unrelated.len(), expected.len());
         assert_ne!(unrelated, expected);
+    }
+}
+
+/// 원본 CFF를 고르면 그 폭을 쓰고, 화면용 웹폰트를 고르면 선언한 한컴바탕의 폭을 유지한다.
+#[test]
+fn selected_source_cff_keeps_its_advance_over_the_declared_substitute() {
+    let measure = |mut core: DocumentCore| {
+        let metrics = trace(&mut core, "표-3 F2");
+        ["-", "3", "F", "2"].map(|ch| glyph(&metrics, ch)["finalAdvanceHwpunit"].as_i64().unwrap())
+    };
+    let expected = measure(styled_document("Haansoft Batang", None, false, false, 1, 1));
+    for source in ["산돌명조 L", "-윤고딕310"] {
+        let with_program = |declared: Option<&str>, query: &str| {
+            let mut core = styled_document(source, declared, false, false, 1, 1);
+            let config = serde_json::json!({
+                "id": "catalog", "preserveSourceMetrics": true,
+                "substitutions": { source: query },
+                "selectedPrograms": { source: {
+                    "query": query, "family": query, "programId": "font-catalog"
+                } },
+            });
+            core.set_font_environment(Some(
+                FontEnvironment::from_json(&config.to_string()).unwrap(),
+            ))
+            .unwrap();
+            measure(core)
+        };
+        let declared = Some("한컴바탕");
+        let original = with_program(declared, source);
+        assert_ne!(original, expected, "{source}");
+        assert_eq!(original, with_program(None, source), "{source}");
+        assert_eq!(
+            with_program(declared, "Pretendard-Regular"),
+            expected,
+            "{source}"
+        );
     }
 }
 

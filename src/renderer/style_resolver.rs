@@ -130,6 +130,10 @@ pub(crate) fn try_resolve_styles_for_document<S: storage::Storage>(
                         && !style.italic
                         && font.subst_font.as_ref().is_some_and(|sub| {
                             sub.font_type == 1 && !sub.is_embedded && sub.face == "한컴바탕"
+                        })
+                        // 원본 프로그램을 직접 골랐으면 해시가 없는 CFF라도 그 폭을 쓴다.
+                        && !environment.is_some_and(|env| {
+                            env.selects_source_program_for(&font.name, 1, latin_id)
                         }) =>
                 {
                     "Haansoft Batang"
