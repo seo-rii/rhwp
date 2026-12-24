@@ -1439,7 +1439,8 @@ impl SkiaLayerRenderer {
                           effect,
                           brightness,
                           contrast,
-                          print_area| {
+                          print_area,
+                          jpeg_source| {
             draw_image_bytes(
                 canvas,
                 &self.image_cache,
@@ -1456,6 +1457,7 @@ impl SkiaLayerRenderer {
                 brightness,
                 contrast,
                 image_sampling()
+                    .with_jpeg_source(jpeg_source)
                     .with_paper_grid(cache_context.bitmap_paper_grid)
                     .with_print_page((print_area && cache_context.raster_target).then_some((
                         cache_context.page_extent.0,
@@ -2126,6 +2128,7 @@ impl SkiaLayerRenderer {
                                         image.display_brightness_contrast().1
                                     },
                                     false,
+                                    false,
                                 );
                                 if needs_watermark_opacity {
                                     canvas.restore();
@@ -2558,7 +2561,11 @@ impl SkiaLayerRenderer {
                             } else {
                                 None
                             };
-                            let resolved = resolved.as_deref().or(fallback.as_ref());
+                            let resolved =
+                                resolved.as_deref().or(fallback.as_ref()).filter(|payload| {
+                                    self.pdf_fonts.is_none()
+                                        || !super::pdf_image::is_normalized_jpeg(image, payload)
+                                });
                             let prepared =
                                 crate::renderer::image_resolver::image_for_resolved_window(
                                     image, resolved,
@@ -2630,6 +2637,9 @@ impl SkiaLayerRenderer {
                                     crate::renderer::image_resolver::print_area_sampling(
                                         image, resolved,
                                     ),
+                                    image.data.as_deref().is_some_and(|data| {
+                                        super::pdf_image::is_jpeg_source(data, image.effect)
+                                    }),
                                 );
                                 if opacity < 1.0 {
                                     canvas.restore();
