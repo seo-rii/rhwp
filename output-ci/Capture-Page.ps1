@@ -78,14 +78,19 @@ public static class PageProbe {
         }
     }
     // 마지막으로 화면이 바뀐 때까지의 시간. 깜박이는 캐럿처럼 작은 변화는 세지 않는다.
+    public static System.Diagnostics.Stopwatch Clock;
+    public static void Start() { Clock = System.Diagnostics.Stopwatch.StartNew(); }
+    // 먹: 어두운 화소 수. 이미 그린 쪽이 지워졌다 다시 그려지면 도중의 최솟값이 처음과 끝보다 작다.
+    static int Ink(byte[] pixels) { int dark = 0; for (int i = 1; i < pixels.Length; i += 4) if (pixels[i] < 160) dark++; return dark; }
     public static string Settle(int x, int y, int width, int height, int quiet, int limit) {
-        var clock = System.Diagnostics.Stopwatch.StartNew(); long last = 0; int changes = 0; byte[] previous = Grab(x, y, width, height, null); int shots = 1;
+        var clock = Clock; long last = 0; int changes = 0; byte[] previous = Grab(x, y, width, height, null); int shots = 1;
+        long started = clock.ElapsedMilliseconds; var inks = new System.Text.StringBuilder(Ink(previous) + "@" + started);
         while (clock.ElapsedMilliseconds - last < quiet && clock.ElapsedMilliseconds < limit) {
             long at = clock.ElapsedMilliseconds; var pixels = Grab(x, y, width, height, null); shots++; int different = 0;
             for (int i = 0; i < pixels.Length; i += 4) if (pixels[i + 1] != previous[i + 1]) different++;
-            if (different > 400) { last = at; changes++; previous = pixels; }
+            if (different > 400) { last = at; changes++; previous = pixels; inks.Append(" " + Ink(pixels) + "@" + at); }
         }
-        return last + " ms, " + changes + " changes in " + shots + " captures";
+        return last + " ms, " + changes + " changes in " + shots + " captures, ink " + inks;
     }
     public static bool Same(byte[] a, byte[] b) {
         if (a == null || b == null || a.Length != b.Length) return false;
@@ -139,11 +144,11 @@ try {
         $script:shots += [ordered]@{ name = $name; percent = $percent; dpi = $dpi; width = $page; height = $h; raw = "$name.raw" }
         Write-Output "$name $percent%"
     }
-    function Zoom-Key([byte]$key) { [PageProbe]::Key(0x11, $true); [PageProbe]::Key($key, $true); [PageProbe]::Key($key, $false); [PageProbe]::Key(0x11, $false); Settle "key $key" }
+    function Zoom-Key([byte]$key) { [PageProbe]::Start(); [PageProbe]::Key(0x11, $true); [PageProbe]::Key($key, $true); [PageProbe]::Key($key, $false); [PageProbe]::Key(0x11, $false); Settle "key $key" }
     function Settle([string]$what) { Write-Output "settle $what $([PageProbe]::Settle($x, $y, $w, $h, 2500, 20000))" }
     function Point-Page { [void][PageProbe]::SetCursorPos($x + [int]($w / 2) + 37, $y + [int]($h / 3)); Start-Sleep -Milliseconds 100 }
-    function Zoom-Wheel([int]$notches) { Point-Page; [PageProbe]::Key(0x11, $true); for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; [PageProbe]::Key(0x11, $false); Settle "wheel $notches" }
-    function Scroll([int]$notches) { Point-Page; for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; Settle "scroll $notches" }
+    function Zoom-Wheel([int]$notches) { Point-Page; [PageProbe]::Start(); [PageProbe]::Key(0x11, $true); for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; [PageProbe]::Key(0x11, $false); Settle "wheel $notches" }
+    function Scroll([int]$notches) { Point-Page; [PageProbe]::Start(); for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; Settle "scroll $notches" }
     function Scroll-Percent([double]$percent) {
         $pattern = (Find 'DocumentViewport').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
         $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $percent); Start-Sleep -Milliseconds 900
@@ -151,6 +156,7 @@ try {
     if ($Window -eq 'row') {
         Zoom-Key 0x30; Shoot 'row-100'; Zoom-Key 0x6D; Shoot 'row-80'; Zoom-Key 0x30
         Zoom-Wheel 1; Shoot 'row-wheel-1'; Zoom-Wheel 1; Shoot 'row-wheel-2'; Zoom-Wheel 1; Shoot 'row-wheel-3'
+        Zoom-Key 0x6B; Zoom-Key 0x6B; Zoom-Key 0x6B; Shoot 'row-in'; Zoom-Key 0x30; Shoot 'row-100-back'
         return
     }
     if ($Window -eq 'large') {
@@ -158,6 +164,7 @@ try {
         for ($i = 0; $i -lt 4; $i++) { Zoom-Key 0x6B }; Shoot 'large-key-4'
         Zoom-Key 0x6B; Shoot 'large-key-5'; Zoom-Key 0x6B; Shoot 'large-key-6'
         Zoom-Wheel -1; Shoot 'large-wheel'; Scroll -1; Shoot 'large-wheel-scrolled'
+        Zoom-Key 0x30; Shoot 'large-100-back'
         return
     }
     Shoot 'opened'

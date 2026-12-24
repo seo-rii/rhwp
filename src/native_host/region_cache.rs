@@ -436,8 +436,8 @@ impl NativeRegionCache {
 impl NativeDocumentSession {
     /// Configure combined retention for up to four full-page snapshots, four
     /// estimated page pictures and 64 fixed-grid tiles, from zero (disabled) to
-    /// 64 MiB. Changing the limit evicts all entries before returning. Rejected values leave the existing limit,
-    /// snapshots and counters intact.
+    /// 64 MiB. Changing the limit evicts all entries before returning. Rejected
+    /// values leave the existing limit, snapshots and counters intact.
     /// The per-request 128 MiB bitmap peak remains independent of this limit.
     pub fn set_region_cache_limit(&self, max_bytes: usize) -> Result<(), NativeHostError> {
         if max_bytes > MAX_REGION_CACHE_BYTES {

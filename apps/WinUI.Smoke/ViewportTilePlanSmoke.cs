@@ -5,6 +5,7 @@ internal static class ViewportTilePlanSmoke
     internal static void Run()
     {
         CheckLargeViewport();
+        CheckScaleFallback();
         var layout = new ContinuousPageLayout();
         var document = new PageInfo(new DocumentTarget(7, 12), 3, 0, 140, 794, 1123);
         const double zoom = 0.25;
@@ -127,7 +128,39 @@ internal static class ViewportTilePlanSmoke
             return (pixels.Right - pixels.Left) * (pixels.Bottom - pixels.Top);
         });
         Check(multi.ByPage.Count >= 4 && visible.All(tile => tile.Visible) && covered <= 25L * PageTile.MaxPixelBytes / 4,
-            "a high-DPI viewport crossing paper rows stays within the same raster budget");
+            "a high-DPI viewport crossing paper rows does not request more than 25 full tiles of pixels");
+
+        // Several sheets beside each other on a 4K screen, at the zoom levels that showed them blurred.
+        foreach (double sheets in new[] { 0.8, 1.0, 1.1, 1.21, 1.331 })
+            Check(PageTile.RasterScale(2560, 1440, sheets, 1.5) == 1.5 * sheets,
+                "a 4K window keeps the display's scale while it shows several sheets");
+    }
+
+    private static void CheckScaleFallback()
+    {
+        // One A4 sheet in a 4K window at 150%, zoomed out before the new tiles arrive.
+        var sheet = new PageInfo(new DocumentTarget(9, 4), 2, 0, 1, 794, 1123);
+        int VisibleTiles(double zoom)
+        {
+            var layout = new ContinuousPageLayout();
+            layout.UpdateDocument(sheet, 2513 / zoom);
+            double scale = PageTile.RasterScale(Math.Min(2513, layout.Width * zoom), 1218, zoom, 1.5);
+            return new ViewportTilePlan(layout, new ViewportTilePlan.View(layout.PlacementVersion, sheet.Target,
+                sheet.FontGeneration, new ViewportOffset(0, 400), 2513, 1218, zoom, scale, 1, Moving: true),
+                null, null).VisibleTileCount;
+        }
+
+        int wide = VisibleTiles(4), half = VisibleTiles(2), whole = VisibleTiles(1);
+        Check(wide > 2 * whole, "zooming out leaves more painted tiles than twice the new plan");
+        var fallback = new ScaleFallback();
+        Check(fallback.Budget(wide, whole, refining: false) >= wide,
+            "zooming out keeps every painted tile on screen until the new ones arrive");
+        Check(fallback.Budget(0, wide, refining: false) >= wide, "zooming in keeps room for one viewport");
+        fallback.Budget(wide, half, refining: false);
+        Check(fallback.Budget(half, whole, refining: true) >= wide + half,
+            "a second gesture keeps the first viewport beneath its partial refinement");
+        Check(fallback.Budget(whole, whole, refining: false) == Math.Max(8, 2 * whole),
+            "a covered viewport releases the larger budget");
     }
 
     private static void Check(bool condition, string message)

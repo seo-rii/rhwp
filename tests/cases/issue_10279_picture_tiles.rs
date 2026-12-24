@@ -112,6 +112,14 @@ fn a_full_pixel_cache_keeps_the_recording_of_the_page_being_filled() {
     let session = pages_of_bold_text(1);
     let direct = pages_of_bold_text(1);
     direct.set_region_cache_limit(0).unwrap();
+    // 한도를 온전한 타일 네 개에 꼭 맞춰, 기록이 남는 자리에 우연히 들어가지 못하게 한다.
+    let probe = display_tiles(3.)[0];
+    session
+        .render_display_tile_cancellable(0, probe, 3., 2, || true)
+        .unwrap();
+    let limit = 4 * session.region_cache_stats().retained_bytes;
+    session.set_region_cache_limit(limit).unwrap();
+    let recorded = session.region_cache_stats().tile_tree_replays;
     // 굵은 글자는 배율마다 따로 기록되므로 확대할 때 한 번만 다시 기록해야 한다.
     for (index, scale) in [3., 3.75].into_iter().enumerate() {
         let tiles = display_tiles(scale);
@@ -126,14 +134,11 @@ fn a_full_pixel_cache_keeps_the_recording_of_the_page_being_filled() {
                 .unwrap();
             assert!(frame.pixels.bytes == expected.pixels.bytes, "{tile:?}");
             let stats = session.region_cache_stats();
-            assert!(
-                stats.retained_bytes + stats.picture_retained_bytes
-                    <= rhwp::native_host::region_cache::DEFAULT_REGION_CACHE_BYTES
-            );
+            assert!(stats.retained_bytes + stats.picture_retained_bytes <= limit);
         }
         let stats = session.region_cache_stats();
         assert!(stats.tile_evictions > 0, "the request must overflow");
-        assert_eq!(stats.tile_tree_replays, index as u64 + 1);
+        assert_eq!(stats.tile_tree_replays - recorded, index as u64 + 1);
         assert!(stats.picture_retained_bytes > 0);
     }
 }
