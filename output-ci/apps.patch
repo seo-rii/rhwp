@@ -1,0 +1,769 @@
+diff --git a/apps/AppKit/README.md b/apps/AppKit/README.md
+index d8c721d5ada8..6bd7f51ceeab 100644
+--- a/apps/AppKit/README.md
++++ b/apps/AppKit/README.md
+@@ -4,11 +4,11 @@ HWP와 HWPX를 열고 저장하는 AppKit 앱입니다. 빈 문서와 열린 파
+ 
+ ## 편집 메뉴
+ 
+-편집·입력·서식·쪽·표 메뉴는 GTK 앱, Flutter 예제와 같은 목록(`apps/Shared/editing-actions.json`)으로 만듭니다. 각주와 미주, 메모, 링크, 책갈피, 누름틀, 표, 수식, 도형, 글자·문단 모양, 스타일, 번호와 글머리표, 쪽 설정과 테두리, 다단, 구역, 감추기, 셀 계산과 셀 모양 등을 여기에서 고릅니다. 지금 커서가 있는 곳에서 쓸 수 없는 항목은 흐리게 보입니다. 값을 묻는 항목은 문서 창에 시트를 열고, 값이 잘못되면 시트를 닫지 않고 이유를 보여 줍니다. Windows에서 Alt를 쓰는 단축키는 macOS에서 ⌥⌘를 씁니다. 예를 들어 글자 모양은 ⌥⌘L입니다.
++편집·입력·서식·쪽·표 메뉴는 GTK 앱, Flutter 예제와 같은 목록(`apps/Shared/editing-actions.json`)으로 만듭니다. 각주와 미주, 메모, 링크, 책갈피, 누름틀, 표, 수식, 도형, 글자·문단 모양, 스타일, 번호와 글머리표, 쪽 설정과 테두리, 다단, 구역, 감추기, 셀 계산과 셀 모양 등을 여기에서 고릅니다. 지금 커서가 있는 곳에서 쓸 수 없는 항목은 흐리게 보입니다. 값을 묻는 항목은 문서 창에 시트를 열고, 값이 잘못되면 시트를 닫지 않고 이유를 보여 줍니다. 시트가 열려 있으면 ⌘C, ⌘V, ⌘Z 같은 편집 단축키는 시트의 입력 칸에만 쓰이고, Tab으로 다음 칸에 갑니다. 차트 데이터 칸에서만 Tab이 값을 나눕니다. 책갈피 목록과 메모 목록에서는 입력한 글을 잃지 않도록 Return이 버튼을 누르지 않습니다. Windows에서 Alt를 쓰는 단축키는 macOS에서 ⌥⌘를 씁니다. 예를 들어 글자 모양은 ⌥⌘L입니다.
+ 
+-여러 셀을 고르려면 셀에서 셀로 드래그합니다. 고른 셀의 수는 상태 표시줄에 나타나고, 셀 합치기·셀 모양·계산은 고른 셀 전체에 적용됩니다.
++여러 셀을 고르려면 셀에서 셀로 드래그합니다. 고른 셀의 수는 상태 표시줄에 나타나고, 셀 합치기·셀 모양·계산과 굵게·기울임·밑줄은 고른 셀 전체에 적용됩니다. 커서를 옮기거나 문서를 고치면 셀 고르기가 끝납니다. 여러 셀을 고른 동안에는 Delete로 글을 지울 수 없습니다.
+ 
+-그림·도형·수식·차트를 오른쪽 클릭하면 모양, 글자 넣기, 순서, 캡션, 삭제 메뉴가 열립니다. 묶을 개체를 하나씩 **묶을 개체로 고르기**로 고른 뒤 **개체 묶기**를 실행합니다. 개체가 없는 자리를 오른쪽 클릭하면 잘라내기·복사·붙여넣기와 표 메뉴가 열립니다.
++그림·도형·수식·차트를 오른쪽 클릭하면 모양, 글자 넣기, 순서, 캡션, 삭제 메뉴가 열립니다. 묶을 개체를 하나씩 **묶을 개체로 고르기**로 고른 뒤 **고른 개체 묶기**를 실행합니다. 개체가 없는 자리를 오른쪽 클릭하면 잘라내기·복사·붙여넣기와 표 메뉴가 열립니다. 고른 글이나 셀 밖을 오른쪽 클릭하면 커서가 그 자리로 옮겨 갑니다.
+ 
+ ⌘O 또는 Finder로 PDF를 열면 원래 배치를 우선합니다. **파일 → PDF 편집용으로 열기…**로 열면 인식된 본문을 문단으로 편집할 수 있습니다. 글꼴, 줄바꿈, 쪽 경계가 달라질 수 있으며 스캔 이미지는 텍스트로 변환하지 않습니다. PDF는 원본과 분리하여 열므로 첫 ⌘S에서 새 HWPX 또는 HWP 경로를 고릅니다. **파일 → 문서 전체 PDF…**는 저장 전 편집까지 반영한 새 PDF 파일을 만듭니다. **HTML로 내보내기…**와 **Word로 내보내기…**도 같은 방식으로 새 파일을 만듭니다. 이 작업은 편집 내용을 저장한 것으로 처리하지 않습니다.
+ 
+@@ -16,7 +16,7 @@ HWP와 HWPX를 열고 저장하는 AppKit 앱입니다. 빈 문서와 열린 파
+ 
+ 머리말·꼬리말·각주·미주는 문서 안에서 바로 고칩니다. 쪽 메뉴의 머리말 편집과 꼬리말 편집을 고르거나 그 영역을 두 번 클릭하면 커서가 들어가고, 각주 번호를 두 번 클릭하면 각주로 이동합니다. Esc를 누르면 본문의 원래 자리로 돌아옵니다. 본문과 같은 입력·서식·표 기능을 쓰며 편집마다 실행 취소할 수 있습니다. 워터마크 편집은 문서 위에 입력 칸을 엽니다. 하단의 적용 버튼으로 문서에 반영하거나 취소 버튼과 Esc로 변경을 버립니다. 워터마크는 현재 구역의 한 줄 텍스트이며, 비운 뒤 적용하면 지워집니다.
+ 
+-앱은 Swift 바인딩의 `NativeDocumentSession`으로 Rust 문서 워커에 접근합니다. 화면에 필요한 쪽과 주변 영역을 Native Skia가 그립니다. 클립보드에는 선택한 내용과 참조 리소스를 포함하는 HWPX 문서 조각을 기록합니다. 문서 창이나 별도로 실행된 RHWP 사이에서는 이 조각으로 붙여넣고, 다른 앱에는 HTML과 일반 텍스트를 제공합니다. 다른 앱에서 복사한 HTML은 표와 포함된 그림까지 붙여넣고, 그림만 복사한 경우 그림으로 넣습니다. ⌥⇧⌘V는 서식 없이 붙여넣습니다. 표 메뉴의 **표 전체 복사**와 그림의 오른쪽 클릭 메뉴는 표나 그림 하나를 모양까지 복사합니다.
++앱은 Swift 바인딩의 `NativeDocumentSession`으로 Rust 문서 워커에 접근합니다. 화면에 필요한 쪽과 주변 영역을 Native Skia가 그립니다. 클립보드에는 선택한 내용과 참조 리소스를 포함하는 HWPX 문서 조각을 기록합니다. 문서 창이나 별도로 실행된 RHWP 사이에서는 이 조각으로 붙여넣고, 다른 앱에는 HTML과 일반 텍스트를 제공합니다. 다른 앱에서 복사한 HTML은 표와 포함된 그림까지 붙여넣고, 그림만 복사한 경우 그림으로 넣습니다. 웹 화면에서 복사한 그림 하나도 그림으로 넣습니다. ⌥⇧⌘V는 서식 없이 붙여넣습니다. 표 메뉴의 **표 전체 복사**와 그림의 오른쪽 클릭 메뉴는 표나 그림 하나를 모양까지 복사합니다.
+ 
+ ## 빌드와 확인
+ 
+@@ -30,7 +30,7 @@ output/RHWP.app/Contents/MacOS/RhwpAppKit --acceptance samples/issue5599_oracle/
+ open output/RHWP.app
+ ```
+ 
+-macOS 네이티브 호스트 패키지의 `RHWP-macOS.zip`에 라이브러리와 앱 아이콘이 들어 있는 개발용 .app이 포함됩니다. 번들은 ad-hoc 서명을 사용합니다. 패키지 생성 시 빈 문서 편집, 한국어 조합, 중첩 표 셀 편집, HWP/HWPX 재열기, Skia 렌더링, AppKit 입력 콜백, 메뉴와 표 만들기 시트, 머리말·꼬리말 편집, NSDocument 저장을 실행합니다. 실제 macOS 한국어 입력기의 후보창 배치와 Retina 화면의 스크롤은 앱에서도 확인할 수 있습니다.
++macOS 네이티브 호스트 패키지의 `RHWP-macOS.zip`에 라이브러리와 앱 아이콘이 들어 있는 개발용 .app이 포함됩니다. 번들은 ad-hoc 서명을 사용합니다. 패키지 생성 시 빈 문서 편집, 한국어 조합, 중첩 표 셀 편집, HWP/HWPX 재열기, Skia 렌더링, AppKit 입력 콜백, 메뉴와 표 만들기 시트의 키보드 조작, 머리말·꼬리말 편집, NSDocument 저장을 실행합니다. 실제 macOS 한국어 입력기의 후보창 배치와 Retina 화면의 스크롤은 앱에서도 확인할 수 있습니다.
+ 
+ ## 실제 화면 확인
+ 
+diff --git a/apps/AppKit/Sources/RhwpAppKit/Acceptance.swift b/apps/AppKit/Sources/RhwpAppKit/Acceptance.swift
+index 1fe50cd5757c..28ff7c269402 100644
+--- a/apps/AppKit/Sources/RhwpAppKit/Acceptance.swift
++++ b/apps/AppKit/Sources/RhwpAppKit/Acceptance.swift
+@@ -244,26 +244,44 @@ private func pageStoryText(_ reply: [String: Any]) -> String? {
+     guard let controller = window.windowController as? NSMenuItemValidation else {
+         throw AcceptanceFailure("menu validation")
+     }
+-    let table = try item("표 만들기…"), merge = try item("셀 합치기")
++    let table = try item("표 만들기…"), merge = try item("셀 합치기"), undo = try item("실행 취소")
+     try require(controller.validateMenuItem(table) && !controller.validateMenuItem(merge),
+                 "menu items follow the caret")
+-    guard let action = table.action else { throw AcceptanceFailure("table action") }
++    try require((window.firstResponder as? NSMenuItemValidation)?.validateMenuItem(undo) == true,
++                "the document answers undo before its window does")
++    guard let action = table.action, let undoAction = undo.action else { throw AcceptanceFailure("table action") }
+     _ = window.windowController?.perform(action, with: table)
+     try await waitFor({ window.attachedSheet != nil }, "the table dialog did not open")
+     let controls = window.attachedSheet?.contentView.map { views(in: $0) } ?? []
+-    guard let rows = controls.compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityLabel() == "줄 수" }),
+-          let apply = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "확인" }) else {
++    func field(_ label: String) -> NSTextField? {
++        controls.compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == label }
++    }
++    func button(_ title: String) -> NSButton? {
++        controls.compactMap { $0 as? NSButton }.first { $0.title == title }
++    }
++    guard let sheet = window.attachedSheet, let rows = field("줄 수"), let columns = field("칸 수"),
++          let apply = button("확인"), let cancel = button("취소") else {
+         throw AcceptanceFailure("table dialog controls")
+     }
++    sheet.makeFirstResponder(rows)
++    guard let typing = rows.currentEditor() else { throw AcceptanceFailure("table dialog text") }
++    for title in ["실행 취소", "다시 실행", "잘라내기", "복사", "붙여넣기", "서식 없이 붙여넣기", "모두 선택"] {
++        let entry = try item(title)
++        try require(typing.responds(to: entry.action) || sheet.responds(to: entry.action), "\(title) works in a dialog")
++        try require(!controller.validateMenuItem(entry), "\(title) leaves the document behind a dialog alone")
++    }
++    sheet.selectKeyView(following: rows)
++    try require(columns.currentEditor() != nil, "Tab moves on to the next field of a dialog")
+     rows.stringValue = "줄"
+     apply.performClick(nil)
+     try require(window.attachedSheet != nil, "a wrong value keeps the dialog open")
+     rows.stringValue = "3"
+     apply.performClick(nil)
++    try require(!cancel.isEnabled, "a change on its way to the document cannot be cancelled")
+     try await waitFor({ window.attachedSheet == nil }, "the table dialog did not close")
+     try require(controller.validateMenuItem(merge), "the caret is in the new table")
+-    try await session.edit("undo")
+-    try require(!controller.validateMenuItem(merge) && session.ime?.text == "😀한", "undo removes the table")
++    _ = window.firstResponder?.tryToPerform(undoAction, with: undo)
++    try await waitFor({ !controller.validateMenuItem(merge) && session.ime?.text == "😀한" }, "undo removes the table")
+ }
+ 
+ @MainActor private func exercisePageContent(in canvas: NSView, controller: NSWindowController,
+diff --git a/bindings/swift/Sources/Rhwp/AppKit/RhwpAppKitApplication.swift b/bindings/swift/Sources/Rhwp/AppKit/RhwpAppKitApplication.swift
+index 01ac76ea26e8..020a7015a1e6 100644
+--- a/bindings/swift/Sources/Rhwp/AppKit/RhwpAppKitApplication.swift
++++ b/bindings/swift/Sources/Rhwp/AppKit/RhwpAppKitApplication.swift
+@@ -70,15 +70,16 @@ import AppKit
+         file.addItem(withTitle: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+         let edit = menu("편집")
+         typealias Editor = RhwpDocumentWindowController
+-        edit.addItem(withTitle: "실행 취소", action: #selector(Editor.undoEdit(_:)), keyEquivalent: "z")
+-        edit.addItem(withTitle: "다시 실행", action: #selector(Editor.redoEdit(_:)), keyEquivalent: "Z")
++        // The standard selectors. A text field of a dialog or a save panel answers them before the document does.
++        edit.addItem(withTitle: "실행 취소", action: #selector(RhwpDocumentCanvas.undo(_:)), keyEquivalent: "z")
++        edit.addItem(withTitle: "다시 실행", action: #selector(RhwpDocumentCanvas.redo(_:)), keyEquivalent: "Z")
+         edit.addItem(.separator())
+-        edit.addItem(withTitle: "잘라내기", action: #selector(Editor.cutText(_:)), keyEquivalent: "x")
+-        edit.addItem(withTitle: "복사", action: #selector(Editor.copyText(_:)), keyEquivalent: "c")
+-        edit.addItem(withTitle: "붙여넣기", action: #selector(Editor.pasteText(_:)), keyEquivalent: "v")
+-        let plain = edit.addItem(withTitle: "서식 없이 붙여넣기", action: #selector(Editor.pastePlainText(_:)), keyEquivalent: "V")
++        edit.addItem(withTitle: "잘라내기", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
++        edit.addItem(withTitle: "복사", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
++        edit.addItem(withTitle: "붙여넣기", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
++        let plain = edit.addItem(withTitle: "서식 없이 붙여넣기", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "V")
+         plain.keyEquivalentModifierMask = [.command, .option]
+-        edit.addItem(withTitle: "모두 선택", action: #selector(Editor.selectAllText(_:)), keyEquivalent: "a")
++        edit.addItem(withTitle: "모두 선택", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+         edit.addEditingActions("edit")
+         menu("입력").addEditingActions("insert")
+         let format = menu("서식")
+diff --git a/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift b/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift
+index 685565612eed..807fa57ba4e1 100644
+--- a/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift
++++ b/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift
+@@ -3,7 +3,7 @@ import AppKit
+ 
+ /// Scroll coordinates are AppKit points. Native page coordinates use 96 dpi.
+ /// Raster rectangles share one page-wide device pixel grid at each zoom level.
+-@MainActor final class RhwpDocumentCanvas: NSView {
++@MainActor final class RhwpDocumentCanvas: NSView, NSMenuItemValidation {
+     static let pointsPerPixel: CGFloat = 72 / 96
+     weak var editor: RhwpDocumentWindowController?
+     var session: NativeDocumentSession? { editor?.file?.session }
+@@ -337,7 +337,8 @@ import AppKit
+         Task { @MainActor [weak self] in
+             do {
+                 let object = try await session.object(page: page, x: at.x, y: at.y)
+-                if object == nil, !keepsCaret, !session.hasTextSelection, session.cells == nil {
++                // The menu is about what was pointed at, so a choice elsewhere gives way to the caret.
++                if object == nil, !keepsCaret, !nativeSelection(session.selectionRects, covers: at.x, at.y, page: page) {
+                     try await session.submitSelection(page: page, x: at.x, y: at.y, extend: false).value
+                 }
+                 guard let self, !invalidated else { return }
+@@ -393,6 +394,20 @@ import AppKit
+         }
+     }
+ 
++    // A window answers these two with its own undo manager, so they have to be taken before they reach it.
++    @objc func undo(_ sender: Any?) { editor?.undoEdit(sender) }
++    @objc func redo(_ sender: Any?) { editor?.redoEdit(sender) }
++
++    func validateMenuItem(_ item: NSMenuItem) -> Bool {
++        // A dialog names them after the typing that they would undo in it.
++        switch item.action {
++        case #selector(undo(_:)): item.title = "실행 취소"
++        case #selector(redo(_:)): item.title = "다시 실행"
++        default: break
++        }
++        return editor?.validateMenuItem(item) == true
++    }
++
+     func revealCaret() {
+         if let rect = nativeCaret, !visibleRect.contains(rect) { scrollToVisible(rect.insetBy(dx: -5, dy: -8)) }
+     }
+diff --git a/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentWindowController.swift b/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentWindowController.swift
+index 7e6fb4d64aee..379e23a52d7d 100644
+--- a/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentWindowController.swift
++++ b/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentWindowController.swift
+@@ -14,6 +14,10 @@ import AppKit
+     private var pageContentApply: Task<Void, Error>?
+     var isSelectingPageContent: Bool { pageContentRequest != nil || pageContent != nil }
+     var hasPageContentDraft: Bool { pageContent?.hasChanges == true }
++    /// A menu command that a dialog does not answer goes on to the window behind it.
++    private var takesCommands: Bool {
++        window?.attachedSheet == nil && file?.session?.state?.pageCountComplete == true
++    }
+     /// Shown in place of the page number until the document changes.
+     private var notice: String?
+     /// Objects picked one by one for a group.
+@@ -308,7 +312,7 @@ import AppKit
+     @objc func redoEdit(_ sender: Any?) {
+         if let pageContent { pageContent.draftUndo.redo() } else { perform("redo") }
+     }
+-    @objc func selectAllText(_ sender: Any?) {
++    override func selectAll(_ sender: Any?) {
+         if let pageContent { pageContent.text.selectAll(sender) }
+         else { perform("executeCommand", ["command": ["command": "selectAll"]]) }
+     }
+@@ -318,28 +322,31 @@ import AppKit
+     @objc func zoomIn(_ sender: Any?) { zoom(scroll.magnification * 1.2) }
+     @objc func zoomOut(_ sender: Any?) { zoom(scroll.magnification / 1.2) }
+     @objc func resetZoom(_ sender: Any?) { zoom(1) }
+-    @objc func cutText(_ sender: Any?) {
++    @objc func cut(_ sender: Any?) {
+         if let pageContent { pageContent.text.cut(sender) } else { copy(cut: true) }
+     }
+-    @objc func copyText(_ sender: Any?) {
++    @objc func copy(_ sender: Any?) {
+         if let pageContent { pageContent.text.copy(sender) } else { copy(cut: false) }
+     }
+-    @objc func pasteText(_ sender: Any?) {
+-        guard file?.session?.state?.pageCountComplete == true else { return }
++    @objc func paste(_ sender: Any?) {
++        guard takesCommands else { return }
+         if let pageContent { pageContent.text.pasteAsPlainText(sender); return }
+         let pasteboard = NSPasteboard.general
+         if let session = file?.session, session.clipboardFragmentLimit > 0, let data = pasteboard.data(forType: Self.fragmentType) {
+             canvas.observe(session.submitPasteFragment(data), reveal: true)
+         } else if let session = file?.session, let html = pasteboard.string(forType: .html) {
+-            canvas.observe(session.submitPasteHTML(html), reveal: true)
++            // A browser puts the picture itself beside the HTML that only names its address.
++            if NativeDocumentSession.holdsOnlyWebPictures(html), let picture = Self.picture(in: pasteboard) {
++                canvas.observe(session.submitPastePicture(picture), reveal: true)
++            } else { canvas.observe(session.submitPasteHTML(html), reveal: true) }
+         } else if let text = pasteboard.string(forType: .string) { perform("pasteText", ["text": text]) }
+         else if let session = file?.session, let picture = Self.picture(in: pasteboard) {
+             canvas.observe(session.submitPastePicture(picture), reveal: true)
+         }
+     }
+ 
+-    @objc func pastePlainText(_ sender: Any?) {
+-        guard file?.session?.state?.pageCountComplete == true, pageContent == nil,
++    @objc func pasteAsPlainText(_ sender: Any?) {
++        guard takesCommands, pageContent == nil,
+               let text = NSPasteboard.general.string(forType: .string) else { return }
+         perform("pasteText", ["text": text])
+     }
+@@ -352,7 +359,7 @@ import AppKit
+     }
+ 
+     private func copy(cut: Bool) {
+-        guard let session = file?.session, session.state?.pageCountComplete == true else { return }
++        guard takesCommands, let session = file?.session else { return }
+         canvas.observe(session.submitCopy(cut: cut) { payload in
+             let item = NSPasteboardItem()
+             if let fragment = payload["fragment"] as? Data { item.setData(fragment, forType: Self.fragmentType) }
+@@ -368,13 +375,13 @@ import AppKit
+     }
+ 
+     private func perform(_ operation: String, _ arguments: [String: Any] = [:]) {
+-        guard !isSelectingPageContent, let session = file?.session, session.state?.pageCountComplete == true else { return }
++        guard takesCommands, !isSelectingPageContent, let session = file?.session else { return }
+         if canvas.hasMarkedText() { canvas.unmarkText() }
+         canvas.observe(session.submitEdit(operation, arguments), reveal: true)
+     }
+ 
+     private func toggle(_ property: String) {
+-        guard !isSelectingPageContent, let session = file?.session, session.state?.pageCountComplete == true else { return }
++        guard takesCommands, !isSelectingPageContent, let session = file?.session else { return }
+         canvas.observe(session.submitToggle(property))
+     }
+ 
+@@ -384,7 +391,7 @@ import AppKit
+     }
+ 
+     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+-        guard file?.session?.state?.pageCountComplete == true else {
++        guard takesCommands else {
+             switch item.action {
+             case #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(resetZoom(_:)): return true
+             default: return false
+@@ -392,12 +399,12 @@ import AppKit
+         }
+         if let mode = pageContent {
+             switch item.action {
+-            case #selector(undoEdit(_:)): return !mode.isApplying && mode.draftUndo.canUndo
+-            case #selector(redoEdit(_:)): return !mode.isApplying && mode.draftUndo.canRedo
+-            case #selector(copyText(_:)): return mode.text.selectedRange().length > 0
+-            case #selector(cutText(_:)): return mode.text.isEditable && mode.text.selectedRange().length > 0
+-            case #selector(pasteText(_:)): return mode.text.isEditable && NSPasteboard.general.string(forType: .string) != nil
+-            case #selector(selectAllText(_:)): return !mode.text.string.isEmpty
++            case #selector(RhwpDocumentCanvas.undo(_:)): return !mode.isApplying && mode.draftUndo.canUndo
++            case #selector(RhwpDocumentCanvas.redo(_:)): return !mode.isApplying && mode.draftUndo.canRedo
++            case #selector(copy(_:)): return mode.text.selectedRange().length > 0
++            case #selector(cut(_:)): return mode.text.isEditable && mode.text.selectedRange().length > 0
++            case #selector(paste(_:)): return mode.text.isEditable && NSPasteboard.general.string(forType: .string) != nil
++            case #selector(selectAll(_:)): return !mode.text.string.isEmpty
+             default: break
+             }
+         }
+@@ -406,18 +413,18 @@ import AppKit
+             return !isSelectingPageContent && file?.session?.supportsPageContent(.header) == true
+         case #selector(editPageWatermark(_:)):
+             return !isSelectingPageContent && file?.session?.supportsPageContent(.watermark) == true
+-        case #selector(undoEdit(_:)): return file?.session?.state?.canUndo == true
+-        case #selector(redoEdit(_:)): return file?.session?.state?.canRedo == true
++        case #selector(RhwpDocumentCanvas.undo(_:)): return file?.session?.state?.canUndo == true
++        case #selector(RhwpDocumentCanvas.redo(_:)): return file?.session?.state?.canRedo == true
+         case #selector(startEditingAction(_:)): return canStart(item)
+-        case #selector(copyText(_:)), #selector(cutText(_:)): return file?.session?.hasTextSelection == true
++        case #selector(copy(_:)), #selector(cut(_:)): return file?.session?.hasTextSelection == true
+         case #selector(copyTable(_:)): return file?.session?.isInCell == true && (file?.session?.clipboardFragmentLimit ?? 0) > 0
+-        case #selector(pasteText(_:)):
++        case #selector(paste(_:)):
+             return file?.session?.state?.selection != nil
+                 && NSPasteboard.general.availableType(from: [Self.fragmentType, .string, .html, .png, .tiff]) != nil
+-        case #selector(pastePlainText(_:)):
++        case #selector(pasteAsPlainText(_:)):
+             return !isSelectingPageContent && file?.session?.state?.selection != nil
+                 && NSPasteboard.general.string(forType: .string) != nil
+-        case #selector(boldEdit(_:)), #selector(italicEdit(_:)), #selector(underlineEdit(_:)), #selector(selectAllText(_:)):
++        case #selector(boldEdit(_:)), #selector(italicEdit(_:)), #selector(underlineEdit(_:)), #selector(selectAll(_:)):
+             return !isSelectingPageContent && file?.session?.state?.selection != nil
+         default: return true
+         }
+diff --git a/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingDialog.swift b/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingDialog.swift
+index 42d6d6790930..f23139e31a06 100644
+--- a/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingDialog.swift
++++ b/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingDialog.swift
+@@ -3,7 +3,7 @@ import AppKit
+ 
+ /// The dialog of one editing entry, shown as a sheet. It stays open until the
+ /// document has taken the change, so a refused value can be corrected.
+-@MainActor final class RhwpEditingDialog: NSObject {
++@MainActor final class RhwpEditingDialog: NSObject, NSTextViewDelegate {
+     private let session: NativeDocumentSession
+     private let action: EditingAction
+     private let opened: EditingForm
+@@ -15,6 +15,7 @@ import AppKit
+     private var inputs: [EditingInput] = []
+     private let rows: [EditingValue]
+     private var rowInputs: [NSTextField] = []
++    /// Every button, with the one that cancels. None works while a change is on its way to the document.
+     private var buttons: [NSButton] = []
+ 
+     init(_ opened: EditingForm, action: EditingAction, session: NativeDocumentSession,
+@@ -47,6 +48,8 @@ import AppKit
+         for (field, text) in zip(form.fields, form.texts) {
+             let input = EditingInput(field, text: text)
+             inputs.append(input)
++            // In the table of a chart Tab separates two values.
++            if case let .lines(_, box) = input, field.kind == .lines { box.delegate = self }
+             // A check box carries its own label.
+             add(field.kind == .check ? nil : field.label, input.view, multiline: field.kind == .lines || field.kind == .chart)
+         }
+@@ -72,11 +75,12 @@ import AppKit
+         message.isHidden = true
+         let cancel = NSButton(title: "취소", target: self, action: #selector(cancel(_:)))
+         cancel.keyEquivalent = "\u{1b}"
+-        buttons = action.send == nil
++        let actions: [NSButton] = action.send == nil
+             ? action.buttons.enumerated().map { index, item in button(item.label, tag: index, destructive: item.destructive == true) }
+             : [button("확인", tag: 0, destructive: false)]
+-        buttons.first?.keyEquivalent = "\r"
+-        let footer = NSStackView(views: [cancel] + buttons.reversed())
++        if let index = action.returnButton { actions[index].keyEquivalent = "\r" }
++        buttons = [cancel] + actions.reversed()
++        let footer = NSStackView(views: buttons)
+         footer.orientation = .horizontal
+         let title = NSTextField(labelWithString: action.title)
+         title.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+@@ -114,9 +118,21 @@ import AppKit
+             footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+         ])
+         panel.setContentSize(root.fittingSize)
++        root.layoutSubtreeIfNeeded()
++        // The order of the Tab key. A window that is given its first field does not work it out by itself.
++        panel.recalculateKeyViewLoop()
+         panel.initialFirstResponder = inputs.first?.focus ?? rowInputs.first
+     }
+ 
++    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
++        switch commandSelector {
++        case #selector(NSResponder.insertTab(_:)): panel.selectNextKeyView(nil)
++        case #selector(NSResponder.insertBacktab(_:)): panel.selectPreviousKeyView(nil)
++        default: return false
++        }
++        return true
++    }
++
+     private func button(_ title: String, tag: Int, destructive: Bool) -> NSButton {
+         let button = NSButton(title: title, target: self, action: #selector(apply(_:)))
+         button.tag = tag
+diff --git a/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingMenus.swift b/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingMenus.swift
+index fdee9c388b05..97dfb92631cd 100644
+--- a/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingMenus.swift
++++ b/bindings/swift/Sources/Rhwp/AppKit/RhwpEditingMenus.swift
+@@ -114,9 +114,9 @@ extension RhwpDocumentWindowController {
+         let menu = NSMenu()
+         guard let session = file?.session else { return menu }
+         guard let object else {
+-            menu.addItem(withTitle: "잘라내기", action: #selector(cutText(_:)), keyEquivalent: "")
+-            menu.addItem(withTitle: "복사", action: #selector(copyText(_:)), keyEquivalent: "")
+-            menu.addItem(withTitle: "붙여넣기", action: #selector(pasteText(_:)), keyEquivalent: "")
++            menu.addItem(withTitle: "잘라내기", action: #selector(cut(_:)), keyEquivalent: "")
++            menu.addItem(withTitle: "복사", action: #selector(copy(_:)), keyEquivalent: "")
++            menu.addItem(withTitle: "붙여넣기", action: #selector(paste(_:)), keyEquivalent: "")
+             if session.isInCell { menu.addEditingActions("table", where: session.offers) }
+             return menu
+         }
+diff --git a/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift b/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift
+index 77eb22cba189..0d852ff21928 100644
+--- a/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift
++++ b/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift
+@@ -25,10 +25,19 @@ public struct EditingStory: Equatable {
+ 
+ struct EditingCells {
+     let revision: UInt64
++    /// Where the caret waits, hidden, while the cells are chosen.
++    let caret: [String: Any]
+     let endpoints: [String: Any]
+     let count: Int
+     let rects: [[String: Any]]
+ 
++    /// An edit may have moved rows or columns, and a caret that went elsewhere left these cells.
++    func isCurrent(_ state: NativeDocumentState?) -> Bool {
++        guard let state, state.revision == revision, let anchor = state.selection?["anchor"] as? NSDictionary,
++              let focus = state.selection?["focus"] as? NSDictionary else { return false }
++        return anchor.isEqual(to: caret) && focus.isEqual(to: caret)
++    }
++
+     /// The positions are in different cells of one table.
+     static func areInOneTable(_ first: [String: Any], _ second: [String: Any]) -> Bool {
+         guard first["section"] as? Int == second["section"] as? Int,
+@@ -84,6 +93,21 @@ enum EditingStart {
+     case done
+ }
+ 
++/// Whether a point is on the chosen text or cells. The space between two chosen lines belongs to them.
++func nativeSelection(_ rects: [[String: Any]], covers x: Double, _ y: Double, page: Int) -> Bool {
++    let areas = rects.filter { $0["page"] as? Int == page }.compactMap { $0["bounds"] as? [String: Any] }
++    if areas.contains(where: { nativeContains($0, x: x, y: y) }) { return true }
++    return zip(areas, areas.dropFirst()).contains { upper, lower in
++        guard let top = upper["y"] as? Double, let height = upper["height"] as? Double,
++              let next = lower["y"] as? Double else { return false }
++        var space = lower
++        space["y"] = top + height
++        // Negative for cells side by side and for the next column, which leave no space between them.
++        space["height"] = next - top - height
++        return nativeContains(space, x: x, y: y)
++    }
++}
++
+ extension NativeDocumentSession {
+     private static func failure(_ message: String) -> RhwpNativeHostError {
+         .failed(code: "invalidArgument", message: message)
+@@ -128,8 +152,8 @@ extension NativeDocumentSession {
+         guard let block = reply["selection"] as? [String: Any], let count = block["selectedCellCount"] as? Int,
+               count > 1, let bounds = block["bounds"] as? [[String: Any]],
+               let first = block["anchor"], let last = block["focus"] else { return }
+-        cells = EditingCells(revision: state.revision, endpoints: ["anchor": first, "focus": last], count: count,
+-                             rects: bounds.map { ["page": page, "bounds": $0] })
++        cells = EditingCells(revision: state.revision, caret: anchor, endpoints: ["anchor": first, "focus": last],
++                             count: count, rects: bounds.map { ["page": page, "bounds": $0] })
+         // The text selection stays in the first cell, where typing goes.
+         try await adopt(send("setSelection", ["selection": ["anchor": anchor, "focus": anchor]]))
+     }
+@@ -148,11 +172,9 @@ extension NativeDocumentSession {
+                 return true
+             }
+             for isHeader in [true, false] {
+-                let area = try await send("headerFooter", ["page": page, "isHeader": isHeader])["headerFooter"] as? [String: Any]
+-                guard let bounds = area?["bounds"] as? [String: Any], let left = bounds["x"] as? Double,
+-                      let top = bounds["y"] as? Double, let width = bounds["width"] as? Double,
+-                      let height = bounds["height"] as? Double,
+-                      (left...left + width).contains(x), (top...top + height).contains(y) else { continue }
++                // The engine refuses a header inside a table. The click then belongs to the text of the page.
++                let area = try? await send("headerFooter", ["page": page, "isHeader": isHeader])["headerFooter"] as? [String: Any]
++                guard nativeContains(area?["bounds"] as? [String: Any], x: x, y: y) else { continue }
+                 try await beginEditing(page: page)
+                 try await editStory(["kind": "openHeaderFooter", "page": page, "isHeader": isHeader])
+                 return true
+@@ -313,6 +335,17 @@ extension NativeDocumentSession {
+         }
+     }
+ 
++    /// Whether HTML holds nothing but pictures that are left on the web, as after copying one picture
++    /// in a browser. The engine reads only `data:` pictures and would paste a placeholder word.
++    static func holdsOnlyWebPictures(_ html: String) -> Bool {
++        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
++        guard html.range(of: #"<img\b"#, options: options) != nil,
++              html.range(of: #"<img\b[^>]*\bsrc\s*=\s*["']?\s*data:"#, options: options) == nil else { return false }
++        let unseen = #"(?s)<(style|script|head)\b.*?</(style|script|head)\s*>|<!--.*?-->|<[^>]*>|&nbsp;|&#160;"#
++        return html.replacingOccurrences(of: unseen, with: " ", options: options)
++            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++    }
++
+     func submitPastePicture(_ data: Data) -> Task<Void, Error> {
+         enqueue { [self] in
+             try await finishCompositionNow()
+diff --git a/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift b/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift
+index 4d82be98a3d0..8ec5f7fcc862 100644
+--- a/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift
++++ b/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift
+@@ -160,6 +160,13 @@ func nativeInt(_ object: [String: Any], _ key: String) throws -> Int {
+     return Int(value)
+ }
+ 
++/// Margins that leave no room give a header or footer a negative height. Such bounds hold no point.
++func nativeContains(_ bounds: [String: Any]?, x: Double, y: Double) -> Bool {
++    guard let left = bounds?["x"] as? Double, let top = bounds?["y"] as? Double,
++          let width = bounds?["width"] as? Double, let height = bounds?["height"] as? Double else { return false }
++    return x >= left && x <= left + width && y >= top && y <= top + height
++}
++
+ /// AppKit/SwiftUI observe owned values on the main actor. The native worker
+ /// and its pixel buffers stay on a dedicated owner thread.
+ /// Mutations are serialized; each receives the revision produced by its predecessor.
+@@ -408,10 +415,8 @@ public final class NativeDocumentSession {
+             if let story { request["page"] = story.page }
+             if let anchor = selection["anchor"] as? NSDictionary, !anchor.isEqual(to: focus) {
+                 selectionRects = (try? await send("selectionRects", request)["rects"] as? [[String: Any]]) ?? []
+-                cells = nil
+             } else { selectionRects = [] }
+-            // An edit ends the choice of cells, since rows or columns may have moved.
+-            if let cells, cells.revision == state?.revision { selectionRects = cells.rects } else { cells = nil }
++            if let cells, cells.isCurrent(state) { selectionRects = cells.rects } else { cells = nil }
+             ime = try? NativeImeSnapshot(json: await send("imeEditContext")["context"] as? [String: Any] ?? [:])
+         } else { caret = nil; ime = nil; selectionRects = []; story = nil; cells = nil }
+         if let ime, let marked = ime.preedit, let anchor = ime.position(atUTF16: marked.location),
+@@ -516,7 +521,16 @@ public final class NativeDocumentSession {
+                 command["preferredX"] = preferredX
+                 arguments["command"] = command
+             }
+-            try await adopt(send(op, arguments))
++            let name = (arguments["command"] as? [String: Any])?["command"] as? String
++            if cells != nil, ["deleteBackward", "deleteForward", "deleteWordBackward", "deleteWordForward"].contains(name) {
++                // Only text beside the hidden caret would go, while whole cells look chosen.
++                throw RhwpNativeHostError.failed(code: "invalidState",
++                    message: "여러 셀을 고른 동안에는 글을 지울 수 없습니다. 한 셀 안의 글을 골라 주세요.")
++            }
++            let reply = try await send(op, arguments)
++            // A key ends the choice of cells even where the caret has no place to go.
++            cells = nil
++            try await adopt(reply)
+         }
+     }
+ 
+@@ -602,6 +616,13 @@ public final class NativeDocumentSession {
+         enqueue { [self] in
+             try await finishCompositionNow()
+             guard let state, let selection = state.selection else { throw RhwpNativeHostError.invalidResponse }
++            if let cells {
++                let chosen: [String: Any] = ["selection": cells.endpoints, "cellBlock": true]
++                let shape = try await send("textShape", chosen)["values"] as? [String: Any]
++                let value = (shape?["character"] as? [String: Any])?[property] as? Bool ?? false
++                let command = chosen.merging(["command": "formatTextShape", "character": [property: !value]]) { _, new in new }
++                return try await adopt(send("executeCommand", ["command": command]))
++            }
+             let reply = try await send("selectionFormatting", ["selection": selection, "fontGeneration": state.fontGeneration])
+             let value = ((reply["formatting"] as? [String: Any])?[property] as? [String: Any])?["value"] as? Bool ?? false
+             try await adopt(send("executeCommand", ["command": ["command": "formatCharacters", property: !value]]))
+diff --git a/bindings/swift/Sources/Rhwp/NativeEditingActions.swift b/bindings/swift/Sources/Rhwp/NativeEditingActions.swift
+index 319e3e82fa07..f5e0ffd38357 100644
+--- a/bindings/swift/Sources/Rhwp/NativeEditingActions.swift
++++ b/bindings/swift/Sources/Rhwp/NativeEditingActions.swift
+@@ -180,6 +180,10 @@ struct EditingAction: Decodable {
+ 
+     var title: String { label.hasSuffix("…") ? String(label.dropLast()) : label }
+ 
++    /// The button that the Return key presses, if any. A first button that sends nothing of the
++    /// inputs, such as "이동" in the list of bookmarks, would throw away what was just typed.
++    var returnButton: Int? { send != nil || buttons.first?.send.sendsInputs == true ? 0 : nil }
++
+     init(from decoder: Decoder) throws {
+         let values = try decoder.container(keyedBy: Key.self)
+         label = try values.decode(String.self, forKey: .label)
+@@ -324,6 +328,17 @@ struct EditingValueMissing: LocalizedError, Equatable {
+ }
+ 
+ extension EditingValue {
++    /// Whether a template sends anything that the user can type or choose in the dialog.
++    var sendsInputs: Bool {
++        switch self {
++        case let .text(text):
++            return ["$values", "$changes", "$merged", "$filled"].contains { text.hasPrefix($0) }
++        case let .list(values): return values.contains { $0.sendsInputs }
++        case let .object(values): return values.values.contains { $0.sendsInputs }
++        default: return false
++        }
++    }
++
+     /// Fills `$path` strings. `$path?` drops the key when the value is missing or empty.
+     func filled(from scope: EditingValue) throws -> EditingValue { try fill(scope) ?? .null }
+ 
+diff --git a/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift b/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift
+index d3faadd35618..0aa3502451fb 100644
+--- a/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift
++++ b/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift
+@@ -1,5 +1,8 @@
+ import XCTest
+ @testable import Rhwp
++#if canImport(AppKit)
++import AppKit
++#endif
+ 
+ final class EditingActionsTests: XCTestCase {
+     private struct Cases: Decodable {
+@@ -65,6 +68,30 @@ final class EditingActionsTests: XCTestCase {
+         }
+     }
+ 
++    #if canImport(AppKit)
++    /// Otherwise AppKit hands ⌘V in a dialog on to the document behind it.
++    @MainActor func testTextOfADialogAnswersTheEditMenu() throws {
++        let app = NSApplication.shared
++        RhwpAppKitApplication.installMenus(for: app, documents: RhwpDocumentController())
++        let edit = try XCTUnwrap(app.mainMenu?.items.compactMap(\.submenu).first { $0.title == "편집" })
++        for title in ["실행 취소", "다시 실행", "잘라내기", "복사", "붙여넣기", "서식 없이 붙여넣기", "모두 선택"] {
++            let action = try XCTUnwrap(edit.item(withTitle: title)?.action, title)
++            XCTAssertTrue(NSTextView.instancesRespond(to: action) || NSPanel.instancesRespond(to: action), title)
++        }
++    }
++    #endif
++
++    func testReturnNeverPressesAButtonThatDropsTheInputs() {
++        let actions = EditingCatalog.shared.actions
++        for name in ["bookmarks", "memos"] { XCTAssertNil(actions[name]?.returnButton, name) }
++        for name in ["editLink", "caption", "formula", "table", "fillFields"] {
++            XCTAssertEqual(actions[name]?.returnButton, 0, name)
++        }
++        for (name, action) in actions where action.returnButton != nil && action.send == nil {
++            XCTAssertNotEqual(action.buttons.first?.destructive, true, name)
++        }
++    }
++
+     func testOnlyChangedFormFieldsAreFilled() throws {
+         let fields = try XCTUnwrap(EditingCatalog.shared.actions["fillFields"]?.repeated)
+         let rows = try EditingValue([["fieldId": 3, "name": "이름", "value": "홍길동"],
+diff --git a/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift b/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift
+index 7543fd13bbeb..be8042d69a7c 100644
+--- a/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift
++++ b/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift
+@@ -94,6 +94,51 @@ final class NativeDocumentEditingTests: XCTestCase {
+         }
+     }
+ 
++    func testBoundsWithoutRoomHoldNoPoint() {
++        let header = ["x": 100.0, "y": 40.0, "width": 300.0, "height": 20.0]
++        XCTAssertTrue(nativeContains(header, x: 100, y: 60))
++        XCTAssertFalse(nativeContains(header, x: 99, y: 50))
++        XCTAssertFalse(nativeContains(header, x: 200, y: 61))
++        let squeezed = ["x": 100.0, "y": 40.0, "width": 300.0, "height": -20.0]
++        for y in [20.0, 30, 40, 60] { XCTAssertFalse(nativeContains(squeezed, x: 200, y: y)) }
++        XCTAssertFalse(nativeContains(["x": 100.0, "y": 40.0], x: 100, y: 40))
++        XCTAssertFalse(nativeContains(nil, x: 0, y: 0))
++    }
++
++    func testChosenLinesIncludeTheSpaceBetweenThem() {
++        func line(_ page: Int, _ x: Double, _ y: Double, _ width: Double) -> [String: Any] {
++            ["page": page, "bounds": ["x": x, "y": y, "width": width, "height": 13.0]]
++        }
++        let text = [line(0, 100, 100, 500), line(0, 100, 121, 200), line(1, 100, 100, 500)]
++        XCTAssertTrue(nativeSelection(text, covers: 550, 105, page: 0))
++        XCTAssertTrue(nativeSelection(text, covers: 250, 117, page: 0))
++        XCTAssertFalse(nativeSelection(text, covers: 550, 117, page: 0))
++        XCTAssertFalse(nativeSelection(text, covers: 250, 140, page: 0))
++        XCTAssertFalse(nativeSelection(text, covers: 250, 125, page: 1))
++        XCTAssertFalse(nativeSelection(text, covers: 250, 105, page: 2))
++        // The last line of one column and the first of the next.
++        let columns = [line(0, 100, 900, 200), line(0, 400, 100, 200)]
++        XCTAssertFalse(nativeSelection(columns, covers: 450, 500, page: 0))
++        XCTAssertFalse(nativeSelection([], covers: 0, 0, page: 0))
++    }
++
++    /// The footer of this document is inside a table, which the engine refuses to open.
++    @MainActor func testDoubleClickSelectsAWordWhereTheFooterCannotBeOpened() async throws {
++        try await edit { editor in
++            let session = editor.session
++            let sample = repositoryRoot().appendingPathComponent("samples/issue8626/stale-table-width-pushed-boundary.hwpx")
++            try await session.open(Data(contentsOf: sample))
++            let reply = try await session.query("pageSize", ["page": 0])
++            let size = try XCTUnwrap(reply["size"] as? [String: Any])
++            let x = try XCTUnwrap(size["width"] as? Double) / 2, y = try XCTUnwrap(size["height"] as? Double) / 2
++            let entered = try await session.submitStoryEntry(page: 0, x: x, y: y).value
++            XCTAssertFalse(entered)
++            try await session.submitSelection(page: 0, x: x, y: y, extend: false, unit: "word").value
++            XCTAssertNil(session.story)
++            XCTAssertNotNil(session.caret)
++        }
++    }
++
+     @MainActor func testCellsAreChosenByDraggingAndChangedTogether() async throws {
+         try await edit { editor in
+             let session = editor.session
+@@ -136,6 +181,93 @@ final class NativeDocumentEditingTests: XCTestCase {
+         }
+     }
+ 
++    @MainActor func testPictureCopiedInABrowserIsNotReadAsHTML() {
++        let picture = "<meta charset='utf-8'><img src=\"https://example.com/a.png\" alt=\"그림\">"
++        for html in [picture, "<html><head><title>글</title></head><body><!--StartFragment-->\n<IMG\nSRC=a.png>&nbsp;</body></html>",
++                     "<style>p { color: red }</style><a href=\"b\">\(picture)</a>"] {
++            XCTAssertTrue(NativeDocumentSession.holdsOnlyWebPictures(html), html)
++        }
++        for html in ["<img src=\"data:image/png;base64,AA==\">", picture + "<img src='data:image/png;base64,AA=='>",
++                     picture + "설명", "<p>글</p>", "<table><tr><td></td></tr></table>", ""] {
++            XCTAssertFalse(NativeDocumentSession.holdsOnlyWebPictures(html), html)
++        }
++    }
++
++    func testChosenCellsEndWithAnEditOrAMove() throws {
++        func position(_ cell: Int) -> [String: Any] {
++            ["section": 0, "paragraph": 0, "scalarOffset": 0, "cellPath": [["control": 2, "cell": cell, "paragraph": 0]]]
++        }
++        func state(_ revision: Int, _ anchor: Int, _ focus: Int) throws -> NativeDocumentState {
++            try NativeDocumentState(["documentId": 1, "revision": revision, "fontGeneration": 0, "pageCount": 1,
++                                     "selection": ["anchor": position(anchor), "focus": position(focus)]])
++        }
++        let cells = EditingCells(revision: 4, caret: position(0), endpoints: [:], count: 2, rects: [])
++        XCTAssertTrue(cells.isCurrent(try state(4, 0, 0)))
++        XCTAssertFalse(cells.isCurrent(try state(5, 0, 0)))
++        XCTAssertFalse(cells.isCurrent(try state(4, 3, 3)))
++        XCTAssertFalse(cells.isCurrent(try state(4, 0, 1)))
++        XCTAssertFalse(cells.isCurrent(nil))
++    }
++
++    @MainActor func testKeysAndFormattingFollowTheChosenCells() async throws {
++        try await edit { editor in
++            let session = editor.session
++            try await editor.run("header")
++            try await editor.run("leaveStory")
++            try await editor.run("table", ["줄 수": "2", "칸 수": "2"])
++            let first = try editor.caret
++            try await session.text("가")
++            try await editor.command(["command": "navigateTableCell", "direction": "next"])
++            let second = try editor.caret
++            try await session.text("나")
++            @MainActor func choose() async throws {
++                try await editor.click(first)
++                try await editor.click(second, extend: true)
++                XCTAssertEqual(session.cells?.count, 2)
++            }
++
++            try await choose()
++            let before = try await editor.text()
++            for key in ["deleteBackward", "deleteForward", "deleteWordBackward", "deleteWordForward"] {
++                do {
++                    try await editor.command(["command": key])
++                    XCTFail("\(key) changed one cell of the block.")
++                } catch let error as RhwpNativeHostError {
++                    XCTAssertTrue(error.localizedDescription.hasPrefix("여러 셀을 고른 동안"))
++                }
++            }
++            XCTAssertEqual(session.cells?.count, 2)
++            XCTAssertTrue(nativeSelection(session.selectionRects, covers: second.x, second.y, page: 0))
++            XCTAssertFalse(nativeSelection(session.selectionRects, covers: second.x, second.y + 200, page: 0))
++            let after = try await editor.text()
++            XCTAssertEqual(before, after)
++
++            // The second key finds the caret at the first place of the table.
++            for key in ["moveDown", "home"] {
++                try await choose()
++                try await editor.command(["command": key])
++                XCTAssertNil(session.cells, key)
++                XCTAssertTrue(session.selectionRects.isEmpty, key)
++            }
++            // An existing header opens without a new revision.
++            try await choose()
++            try await editor.run("header")
++            XCTAssertNotNil(session.story)
++            XCTAssertNil(session.cells)
++            try await editor.run("leaveStory")
++
++            try await choose()
++            let cells = try XCTUnwrap(session.cells)
++            for property in ["bold", "italic", "underline"] {
++                try await choose()
++                try await session.submitToggle(property).value
++                let shape = try await session.query("textShape", ["selection": cells.endpoints, "cellBlock": true])
++                let character = (shape["values"] as? [String: Any])?["character"] as? [String: Any]
++                XCTAssertEqual(character?[property] as? Bool, true, property)
++            }
++        }
++    }
++
+     @MainActor func testListsAndDialogsHoldTheCurrentValues() async throws {
+         try await edit { editor in
+             let session = editor.session
