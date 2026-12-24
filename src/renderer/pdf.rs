@@ -1747,7 +1747,7 @@ fn default_mono_family() -> &'static str {
 
 /// 폰트 데이터베이스를 초기화 (시스템 폰트 + 프로젝트 폰트 로드)
 #[cfg(not(target_arch = "wasm32"))]
-fn create_fontdb(options: &PdfExportOptions) -> usvg::fontdb::Database {
+pub(crate) fn create_fontdb(options: &PdfExportOptions) -> usvg::fontdb::Database {
     let mut fontdb = usvg::fontdb::Database::new();
     fontdb.load_system_fonts();
     // [#2864] 조달 순서는 renderer::font_paths 가 단일 정의한다.
@@ -1785,6 +1785,26 @@ fn create_fontdb(options: &PdfExportOptions) -> usvg::fontdb::Database {
         }
     }
     fontdb
+}
+
+/// PDF가 쓸 글꼴에 구형 수식의 원 face가 있으면 그 글리프 포함 정보를 등록한다. SVG를 만들기 전에 알아야 그 face가
+/// 가진 빼기 기호('-')를 다른 글꼴의 U+2212로 바꾸지 않는다. 현대 face의 사설 코드는 종전처럼 공급 여부와 관계없이
+/// 공개 문자로 적는다.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn register_legacy_equation_face(
+    fontdb: &usvg::fontdb::Database,
+    coverage: &mut super::pua_glyph::FontCoverage,
+) {
+    let family = super::equation::hancom_glyphs::LEGACY_FAMILY;
+    let face = fontdb.query(&usvg::fontdb::Query {
+        families: &[usvg::fontdb::Family::Name(family)],
+        ..Default::default()
+    });
+    if let Some(face) = face {
+        fontdb.with_face_data(face, |data, index| {
+            let _ = coverage.register(family, data, index);
+        });
+    }
 }
 
 /// Copy the explicitly supplied file programs once per export. The font database
@@ -2181,8 +2201,7 @@ fn equation_font_chain(equation_font: &str) -> String {
         return equation_font.trim().to_string();
     }
     let first = css_family_for_attr(equation_font);
-    let default =
-        "'Latin Modern Math', 'STIX Two Text', 'STIX Two Math', 'Times New Roman', 'Times', serif";
+    let default = crate::renderer::equation::equation_font_family!();
     if first == "'Latin Modern Math'" {
         default.to_string()
     } else {
