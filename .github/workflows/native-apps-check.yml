@@ -1,0 +1,132 @@
+name: Native apps check
+
+# Windows·AppKit·Flutter 앱을 실제 OS에서 빌드하고 시험하는 일회성 확인. 제품 브랜치에는 넣지 않는다.
+# SOURCE의 소스에 output-ci/apps.patch가 있으면 덧댄 뒤 확인한다.
+on:
+  push:
+    branches: [claude/optimistic-curie-wf7vtw]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SOURCE: 5709413dcfe96b33df81c6d04424da9acda93772
+  ENGINE_RUN: '51451827840'
+  GH_TOKEN: ${{ github.token }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps: &prepare
+      - name: Checkout check files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: check
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /output-ci/
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE }}
+          path: source
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /apps/
+            /assets/logo/
+            /bindings/
+            /rhwp-desk/icons/
+            /samples/hwpx/
+            /samples/issue5599_oracle/
+            /tests/fixtures/
+            /ttfs/
+      - name: Apply the change under test
+        run: |
+          git -C source config core.autocrlf false
+          if [ -s check/output-ci/apps.patch ]; then git -C source apply --stat ../check/output-ci/apps.patch | tail -40; git -C source apply --binary ../check/output-ci/apps.patch; else echo 'no patch: the source as it is'; fi
+      - name: Get the native library
+        run: |
+          case "$RUNNER_OS" in Windows) p=windows-x86_64;; macOS) p=macos-aarch64;; *) p=linux-x86_64;; esac
+          gh run download "$ENGINE_RUN" --repo "$GITHUB_REPOSITORY" --name "rhwp-native-host-$p" --dir native
+          find native -type f | head -40
+          cd native; for z in *.zip *.tar.gz; do [ -f "$z" ] || continue; case "$z" in *.zip) unzip -q "$z" -d "x-$z";; *) mkdir "x-$z"; tar xzf "$z" -C "x-$z";; esac; done; cd ..
+          lib=$(find "$PWD/native" -type f \( -name 'rhwp_native_ffi.dll' -o -name 'librhwp_native_ffi.dylib' -o -name 'librhwp_native_ffi.so' \) | head -1)
+          [ "$RUNNER_OS" = Windows ] && lib=$(cygpath -m "$lib")
+          echo "NATIVE=$lib" | tee -a "$GITHUB_ENV"
+      - name: Build and test the Windows app
+        if: runner.os == 'Windows'
+        run: |
+          dotnet publish source/apps/WinUI/Rhwp.WinUI.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true -p:PublishSingleFile=false "-p:RhwpNativeDll=$NATIVE" -o app 2>&1 | grep -vE '^\s*$' | tail -60
+          test "${PIPESTATUS[0]}" = 0
+          dotnet build source/apps/WinUI.Smoke/Rhwp.WinUI.Smoke.csproj -c Release -o smoke 2>&1 | tail -20
+          test "${PIPESTATUS[0]}" = 0
+          cp "$NATIVE" smoke/
+          failed=0
+          for t in $(grep -oE 'args is \["--[a-z0-9-]*contract-only"(\]|, \.\.)' source/apps/WinUI.Smoke/Program.cs | grep -oE -- '--[a-z0-9-]+' | sort -u); do
+            if timeout 150 smoke/Rhwp.WinUI.Smoke.exe "$t" > out.txt 2>&1; then echo "PASS $t: $(tail -1 out.txt | cut -c1-160)"; else echo "FAIL $t rc=$?"; tail -12 out.txt; failed=1; fi
+          done
+          exit $failed
+      - name: Start the Windows app once
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem app -Filter Rhwp*.exe | Where-Object Name -NotMatch 'createdump|RestartAgent' | Select-Object -First 1
+          $doc = Get-ChildItem source/samples/hwpx -Filter *.hwpx | Sort-Object Length | Select-Object -First 1
+          $p = Start-Process $exe.FullName -ArgumentList "`"$($doc.FullName)`"" -PassThru
+          Start-Sleep 15
+          $p.Refresh(); "exited=$($p.HasExited) title=$($p.MainWindowTitle)"
+          if ($p.HasExited) { exit 1 }
+          Stop-Process -Id $p.Id -Force
+      - name: Build and test the Swift package
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p lib && cp "$NATIVE" lib/ && install_name_tool -id "$PWD/lib/librhwp_native_ffi.dylib" lib/librhwp_native_ffi.dylib && codesign --force --sign - lib/librhwp_native_ffi.dylib
+          swift --version
+          cd source/bindings/swift
+          swift test -Xlinker -L"$GITHUB_WORKSPACE/lib" 2>&1 | grep -vE "^\[[0-9]+/[0-9]+\]|passed \(|started\.?$" | tail -150
+          test "${PIPESTATUS[0]}" = 0
+      - name: Build the AppKit app and run its acceptance
+        if: always() && runner.os == 'macOS'
+        run: |
+          mkdir -p output
+          source/apps/AppKit/build-app.sh "$NATIVE" output/RHWP.app 2>&1 | tail -60
+          test "${PIPESTATUS[0]}" = 0
+          output/RHWP.app/Contents/MacOS/RhwpAppKit --acceptance source/samples/issue5599_oracle/3191107_leave_request_form.hwpx
+      - name: Install Flutter
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q >/dev/null && sudo apt-get install -y -q libfontconfig1 libfreetype6 libgl1 ninja-build libgtk-3-dev >/dev/null
+          git clone -q --depth 1 -b stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"; "$HOME/flutter/bin/flutter" --version
+      - name: Analyze the Flutter package
+        if: runner.os == 'Linux'
+        run: |
+          cd source/bindings/Flutter
+          python3 tool/build_dispatcher.py --output "$GITHUB_WORKSPACE/librhwp_flutter_owner.so"
+          flutter pub get | tail -3
+          flutter analyze
+      - name: Test the Flutter package
+        if: always() && runner.os == 'Linux'
+        run: |
+          cd source/bindings/Flutter
+          flutter test --concurrency=2 --reporter=expanded --dart-define=RHWP_OWNER_LIBRARY="$GITHUB_WORKSPACE/librhwp_flutter_owner.so" --dart-define=RHWP_NATIVE_LIBRARY="$NATIVE" > ../../../flutter.txt 2>&1 || rc=$?
+          grep -nE "\[E\]|Error:|Exception|Skip|All tests passed|Some tests failed" ../../../flutter.txt | head -120; tail -5 ../../../flutter.txt; exit ${rc:-0}
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps: *prepare
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps: *prepare
