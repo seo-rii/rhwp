@@ -1159,6 +1159,7 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["storyTextEditing"] = true.into();
         capabilities["documentQuery"] = true.into();
         capabilities["referenceEditing"] = true.into();
+        capabilities["storySearch"] = true.into();
         capabilities["insertTextControls"] = true.into();
         capabilities["wordEditing"] = true.into();
         capabilities["documentEdgeMovement"] = true.into();
