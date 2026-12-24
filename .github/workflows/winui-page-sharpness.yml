@@ -65,19 +65,21 @@ jobs:
           dotnet build after/apps/WinUI.Smoke/Rhwp.WinUI.Smoke.csproj -c Release -o smoke
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item $env:NATIVE smoke/
-      - name: Capture and measure the released app
-        id: before
-        continue-on-error: true
+      - name: Capture and measure the released and fixed apps
         shell: powershell
         run: |
-          after\output-ci\Capture-Page.ps1 -App (Resolve-Path app-before\Rhwp.WinUI.exe).Path -Document (Resolve-Path after\samples\hwpx\exam_social-p1.hwpx).Path -Out shots\before
-          smoke\Rhwp.WinUI.Smoke.exe --page-sharpness after\samples\hwpx\exam_social-p1.hwpx shots\before\shots.json
-      - name: Capture and measure the fixed app
-        if: always() && steps.before.conclusion == 'success'
-        shell: powershell
-        run: |
-          after\output-ci\Capture-Page.ps1 -App (Resolve-Path app-after\Rhwp.WinUI.exe).Path -Document (Resolve-Path after\samples\hwpx\exam_social-p1.hwpx).Path -Out shots\after
-          smoke\Rhwp.WinUI.Smoke.exe --page-sharpness after\samples\hwpx\exam_social-p1.hwpx shots\after\shots.json
+          $document = (Resolve-Path after\samples\hwpx\exam_social-p1.hwpx).Path
+          $failed = $false
+          foreach ($case in @(@('screen', 100), @('large', 100), @('screen', 150))) {
+            foreach ($side in 'before', 'after') {
+              $out = "shots\$side-$($case[0])-$($case[1])"
+              Write-Output "== $out"
+              try { after\output-ci\Capture-Page.ps1 -App (Resolve-Path "app-$side\Rhwp.WinUI.exe").Path -Document $document -Out $out -Window $case[0] -Scale $case[1] }
+              catch { Write-Output "capture failed: $_ $($_.ScriptStackTrace)"; $failed = $true }
+              if (Test-Path "$out\shots.json") { smoke\Rhwp.WinUI.Smoke.exe --page-sharpness $document "$out\shots.json"; if ($LASTEXITCODE) { $failed = $true } }
+            }
+          }
+          if ($failed) { exit 1 }
       - name: Keep the captures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
