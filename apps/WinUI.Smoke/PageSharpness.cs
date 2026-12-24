@@ -35,19 +35,14 @@ internal static class PageSharpness
         foreach (Shot shot in shots)
         {
             Gray screen = ToGray(File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(shotsPath)!, shot.Raw)), shot.Width, shot.Height);
-            double scale = shot.Percent / 100 * shot.Dpi;
-            Gray sheet = await RenderAsync(worker, page, scale);
-            (int X, int Y) shift = Locate(screen, sheet);
-            for (int pass = 0; pass < 4; pass++)
+            // 상태 표시줄의 배율은 정수 %로 반올림된다. 앱의 단계(키 1.25배, 휠 1.1배)로 만들 수 있는 정확한 배율을 모두 대조한다.
+            double scale = 0; Gray sheet = null!; (int X, int Y) shift = default; double best = -1;
+            foreach (double zoom in Zooms(shot.Percent))
             {
-                // 상태 표시줄의 배율은 정수 %로 반올림된다. 떨어진 두 조각의 어긋남에서 실제 배율을 구한다.
-                double? slope = Slope(screen, sheet, shift);
-                if (slope is not { } drift || Math.Abs(drift) < 2e-6) break;
-                double next = scale / (1 + drift);
-                Gray refined = await RenderAsync(worker, page, next);
-                (int, int) moved = Locate(screen, refined);
-                if (Score(screen, refined, moved) < Score(screen, sheet, shift)) break;
-                (scale, sheet, shift) = (next, refined, moved);
+                Gray drawn = await RenderAsync(worker, page, zoom * shot.Dpi);
+                (int, int) found = Locate(screen, drawn);
+                double same = Score(screen, drawn, found);
+                if (same > best) (best, scale, sheet, shift) = (same, zoom * shot.Dpi, drawn, found);
             }
             var measured = Measure(screen, sheet, shift);
             results.Add(new { shot.Name, shot.Percent, zoom = Math.Round(scale / shot.Dpi * 100, 4), measured.patches, measured.sharpness, measured.same });
@@ -57,12 +52,33 @@ internal static class PageSharpness
         await worker.CloseAsync();
     }
 
+    private static IEnumerable<double> Zooms(double percent)
+    {
+        var zooms = new List<double> { percent / 100 };
+        for (int key = -6; key <= 8; key++)
+            for (int wheel = -8; wheel <= 8; wheel++)
+            {
+                double zoom = Math.Pow(1.25, key) * Math.Pow(1.1, wheel);
+                if (Math.Abs(zoom * 100 - percent) <= 0.51 && zooms.All(known => Math.Abs(known / zoom - 1) > 1e-6)) zooms.Add(zoom);
+            }
+        return zooms;
+    }
+
+    // 앱과 같은 512픽셀 타일로 쪽 전체를 그려 잇는다.
     private static async Task<Gray> RenderAsync(NativeWorkerDispatcher worker, PageInfo page, double scale)
     {
-        double limit = (PageViewport.MaxRasterDimension - 2) / scale;
-        var region = new RenderRegion(0, 0, Math.Min(page.Width, limit), Math.Min(page.Height, limit));
-        PageFrame frame = await worker.RenderAsync(page, new PageViewport(region, scale, 1), default);
-        return ToGray(frame.Bgra, frame.PixelWidth, frame.PixelHeight);
+        var sheet = new Gray((int)Math.Ceiling(page.Width * scale), (int)Math.Ceiling(page.Height * scale), []);
+        sheet = sheet with { Pixels = new byte[sheet.Width * sheet.Height] };
+        foreach (PageTile tile in PageTile.Intersecting(new RenderRegion(0, 0, page.Width, page.Height), scale))
+        {
+            PageFrame frame = await worker.RenderAsync(page, tile.Viewport(page.Width, page.Height, scale, 1), default);
+            int left = Math.Max(0, tile.Column * PageTile.Size - PageTile.SamplingBorder), top = Math.Max(0, tile.Row * PageTile.Size - PageTile.SamplingBorder);
+            for (int y = 0; y < frame.PixelHeight; y++)
+                for (int x = 0; x < frame.PixelWidth; x++)
+                    if (left + x < sheet.Width && top + y < sheet.Height)
+                        sheet.Pixels[(top + y) * sheet.Width + left + x] = frame.Bgra[(y * frame.PixelWidth + x) * 4 + 1];
+        }
+        return sheet;
     }
 
     private static Gray ToGray(byte[] bgra, int width, int height)
@@ -151,34 +167,6 @@ internal static class PageSharpness
                 if (error < best.Item3) best = (dx, dy, error);
             }
         return best;
-    }
-
-    private static double SubPixel(double before, double at, double after)
-    {
-        double curve = before - 2 * at + after;
-        return curve <= 0 ? 0 : Math.Clamp((before - after) / (2 * curve), -0.5, 0.5);
-    }
-
-    private static double? Slope(Gray screen, Gray sheet, (int X, int Y) shift)
-    {
-        var points = new List<(double At, double Off, bool Horizontal)>();
-        foreach (var (x, y) in Patches(screen, sheet, shift))
-        {
-            var (dx, dy, error) = Refine(screen, sheet, x, y, shift, 8);
-            int sx = shift.X + dx, sy = shift.Y + dy;
-            if (!sheet.Has(x + sx - 1, y + sy - 1, Patch + 2)) continue;
-            points.Add((x, dx + SubPixel(Difference(screen, sheet, x, y, sx - 1, sy), error, Difference(screen, sheet, x, y, sx + 1, sy)), true));
-            points.Add((y, dy + SubPixel(Difference(screen, sheet, x, y, sx, sy - 1), error, Difference(screen, sheet, x, y, sx, sy + 1)), false));
-        }
-        // 가로와 세로의 시작점은 다르고 기울기는 같다.
-        double top = 0, bottom = 0;
-        foreach (var group in points.GroupBy(p => p.Horizontal))
-        {
-            double meanAt = group.Average(p => p.At), meanOff = group.Average(p => p.Off);
-            top += group.Sum(p => (p.At - meanAt) * (p.Off - meanOff));
-            bottom += group.Sum(p => (p.At - meanAt) * (p.At - meanAt));
-        }
-        return bottom > 0 ? top / bottom : null;
     }
 
     private static double Energy(Gray image, int x, int y)

@@ -1,7 +1,7 @@
 ﻿# 앱에서 배율을 바꾸고 스크롤한 뒤 멈춘 화면을 저장한다.
 param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$Document, [Parameter(Mandatory)][string]$Out,
     # 화면보다 큰 창은 넓은 모니터처럼 타일 수를 정한다. 화면에 걸친 부분만 잰다.
-    [ValidateSet('screen', 'large')][string]$Window = 'screen', [int]$Scale = 100)
+    [ValidateSet('screen', 'large', 'row')][string]$Window = 'screen', [int]$Scale = 100)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationTypes, UIAutomationClient, WindowsBase
 Add-Type -ReferencedAssemblies System.dll, System.Core.dll, System.Drawing.dll -TypeDefinition @'
@@ -105,14 +105,17 @@ try {
     }
     if (!$ready) { [void][PageProbe]::Grab(0, 0, 1024, 768, (Join-Path $Out 'not-ready.png')); throw "The document did not become ready: $($process.MainWindowTitle)" }
     $handle = $process.MainWindowHandle
-    [void][PageProbe]::ShowWindow($handle, $(if ($Window -eq 'large') { 9 } else { 3 })); [void][PageProbe]::SetForegroundWindow($handle)
+    [void][PageProbe]::ShowWindow($handle, $(if ($Window -eq 'screen') { 3 } else { 9 })); [void][PageProbe]::SetForegroundWindow($handle)
     [void][PageProbe]::SetWindowPos($handle, [IntPtr](-1), 0, 0, 0, 0, 0x43)
-    if ($Window -eq 'large') { [void][PageProbe]::SetWindowPos($handle, [IntPtr]::Zero, -960, -300, 3840, 2100, 0x454) }
+    # 3840x2100은 작업 표시줄을 뺀 4K 화면이다.
+    if ($Window -ne 'screen') { [void][PageProbe]::SetWindowPos($handle, [IntPtr]::Zero, $(if ($Window -eq 'row') { 0 } else { -960 }), -300, 3840, 2100, 0x454) }
     Start-Sleep -Seconds 3
     $box = (Find 'DocumentViewport').Current.BoundingRectangle; $dpi = [PageProbe]::GetDpiForWindow($handle) / 96.0
     Write-Output "viewport $box dpi $dpi foreground $([PageProbe]::GetForegroundWindow() -eq $handle)"
     $x = [Math]::Max(0, [int][Math]::Ceiling($box.Left)); $y = [Math]::Max(0, [int][Math]::Ceiling($box.Top))
     $w = [Math]::Min(1920, [int][Math]::Floor($box.Right)) - $x; $h = [Math]::Min(1080, [int][Math]::Floor($box.Bottom)) - $y
+    # 여러 쪽이 나란하면 첫 쪽이 있는 왼쪽만 잰다.
+    if ($Window -eq 'row') { $w = [Math]::Min($w, 1240) }
     [void][PageProbe]::SetCursorPos($x + [int]($w / 2), $y + [int]($h / 3))
     [PageProbe]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [PageProbe]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Seconds 1
     function Shoot([string]$name) {
@@ -130,6 +133,15 @@ try {
     function Point-Page { [void][PageProbe]::SetCursorPos($x + [int]($w / 2) + 37, $y + [int]($h / 3)); Start-Sleep -Milliseconds 100 }
     function Zoom-Wheel([int]$notches) { Point-Page; [PageProbe]::Key(0x11, $true); for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; [PageProbe]::Key(0x11, $false); Start-Sleep -Milliseconds 900 }
     function Scroll([int]$notches) { Point-Page; for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; Start-Sleep -Milliseconds 900 }
+    function Scroll-Percent([double]$percent) {
+        $pattern = (Find 'DocumentViewport').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+        $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $percent); Start-Sleep -Milliseconds 900
+    }
+    if ($Window -eq 'row') {
+        Zoom-Key 0x30; Shoot 'row-100'; Zoom-Key 0x6D; Shoot 'row-80'; Zoom-Key 0x30
+        Zoom-Wheel 1; Shoot 'row-wheel-1'; Zoom-Wheel 1; Shoot 'row-wheel-2'; Zoom-Wheel 1; Shoot 'row-wheel-3'
+        return
+    }
     if ($Window -eq 'large') {
         Zoom-Key 0x30; Shoot 'large-100'
         for ($i = 0; $i -lt 4; $i++) { Zoom-Key 0x6B }; Shoot 'large-key-4'
@@ -141,6 +153,7 @@ try {
     Zoom-Key 0x30; Shoot 'key-100'
     Zoom-Key 0x6B; Shoot 'key-125'; Scroll -1; Shoot 'key-125-scrolled'
     Zoom-Key 0x6B; Shoot 'key-156'
+    try { Scroll-Percent 23.4567; Shoot 'key-156-percent' } catch { Write-Output "percent scroll: $_" }
     Zoom-Key 0x30
     Zoom-Wheel 1; Shoot 'wheel-1'; Scroll -1; Shoot 'wheel-1-scrolled'
     Zoom-Wheel 1; Shoot 'wheel-2'

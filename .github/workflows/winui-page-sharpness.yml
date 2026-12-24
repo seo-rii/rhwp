@@ -12,6 +12,10 @@ permissions:
 jobs:
   measure:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ['screen 100', 'screen 125', 'screen 150', 'screen 175', 'large 150', 'row 150']
     timeout-minutes: 40
     env:
       BEFORE: 105745646b3c9e3eb05d97955be8df104bb60614
@@ -31,6 +35,7 @@ jobs:
             /bindings/csharp/
             /rhwp-desk/icons/
             /samples/hwpx/exam_social-p1.hwpx
+            /samples/hwpx/exam_social.hwpx
             /output-ci/
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,23 +73,23 @@ jobs:
       - name: Capture and measure the released and fixed apps
         shell: powershell
         run: |
-          $document = (Resolve-Path after\samples\hwpx\exam_social-p1.hwpx).Path
+          $window, $scale = '${{ matrix.case }}' -split ' '
+          $name = if ($window -eq 'row') { 'exam_social.hwpx' } else { 'exam_social-p1.hwpx' }
+          $document = (Resolve-Path "after\samples\hwpx\$name").Path
           $failed = $false
-          foreach ($case in @(@('screen', 100), @('large', 100), @('screen', 150))) {
-            foreach ($side in 'before', 'after') {
-              $out = "shots\$side-$($case[0])-$($case[1])"
-              Write-Output "== $out"
-              try { after\output-ci\Capture-Page.ps1 -App (Resolve-Path "app-$side\Rhwp.WinUI.exe").Path -Document $document -Out $out -Window $case[0] -Scale $case[1] }
-              catch { Write-Output "capture failed: $_ $($_.ScriptStackTrace)"; $failed = $true }
-              if (Test-Path "$out\shots.json") { smoke\Rhwp.WinUI.Smoke.exe --page-sharpness $document "$out\shots.json"; if ($LASTEXITCODE) { $failed = $true } }
-            }
+          foreach ($side in 'before', 'after') {
+            $out = "shots\$side-$window-$scale"
+            Write-Output "== $out"
+            try { after\output-ci\Capture-Page.ps1 -App (Resolve-Path "app-$side\Rhwp.WinUI.exe").Path -Document $document -Out $out -Window $window -Scale $scale }
+            catch { Write-Output "capture failed: $_ $($_.ScriptStackTrace)"; $failed = $true }
+            if (Test-Path "$out\shots.json") { smoke\Rhwp.WinUI.Smoke.exe --page-sharpness $document "$out\shots.json"; if ($LASTEXITCODE) { $failed = $true } }
           }
           if ($failed) { exit 1 }
       - name: Keep the captures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: winui-page-sharpness
+          name: winui-page-sharpness-${{ strategy.job-index }}
           path: |
             shots/**/*.png
             shots/**/*.json
