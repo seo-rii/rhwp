@@ -1,0 +1,89 @@
+name: WinUI page sharpness
+
+# 실제 Windows 화면에서 수정 전후의 쪽 선명도를 재는 일회성 확인. 제품 브랜치에는 넣지 않는다.
+on:
+  push:
+    branches: [claude/optimistic-curie-wf7vtw]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      BEFORE: 105745646b3c9e3eb05d97955be8df104bb60614
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - name: Checkout fix
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: after
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /apps/WinUI/
+            /apps/WinUI.Smoke/
+            /bindings/csharp/
+            /rhwp-desk/icons/
+            /samples/hwpx/exam_social-p1.hwpx
+            /output-ci/
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BEFORE }}
+          path: before
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /apps/WinUI/
+            /bindings/csharp/
+            /rhwp-desk/icons/
+      - name: Get the released native library
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 50959061431 --repo ${{ github.repository }} --name rhwp-native-host-windows-x86_64 --dir native
+          Get-ChildItem native -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize -Wrap
+          if (Test-Path native/*.zip) { Expand-Archive native/*.zip native/unpacked }
+          $dll = Get-ChildItem native -Recurse -Filter rhwp_native_ffi.dll | Select-Object -First 1
+          "NATIVE=$($dll.FullName)" | Add-Content $env:GITHUB_ENV
+          dotnet --list-sdks
+      - name: Build both apps and the measuring tool
+        shell: pwsh
+        run: |
+          foreach ($side in 'before', 'after') {
+            dotnet publish "$side/apps/WinUI/Rhwp.WinUI.csproj" -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:WindowsAppSDKSelfContained=true -p:EnableMsixTooling=true -p:PublishSingleFile=false "-p:RhwpNativeDll=$env:NATIVE" -o "app-$side"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          dotnet build after/apps/WinUI.Smoke/Rhwp.WinUI.Smoke.csproj -c Release -o smoke
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item $env:NATIVE smoke/
+      - name: Capture and measure the released app
+        id: before
+        continue-on-error: true
+        shell: powershell
+        run: |
+          after\output-ci\Capture-Page.ps1 -App (Resolve-Path app-before\Rhwp.WinUI.exe).Path -Document (Resolve-Path after\samples\hwpx\exam_social-p1.hwpx).Path -Out shots\before
+          smoke\Rhwp.WinUI.Smoke.exe --page-sharpness after\samples\hwpx\exam_social-p1.hwpx shots\before\shots.json
+      - name: Capture and measure the fixed app
+        if: always() && steps.before.conclusion == 'success'
+        shell: powershell
+        run: |
+          after\output-ci\Capture-Page.ps1 -App (Resolve-Path app-after\Rhwp.WinUI.exe).Path -Document (Resolve-Path after\samples\hwpx\exam_social-p1.hwpx).Path -Out shots\after
+          smoke\Rhwp.WinUI.Smoke.exe --page-sharpness after\samples\hwpx\exam_social-p1.hwpx shots\after\shots.json
+      - name: Keep the captures
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: winui-page-sharpness
+          path: |
+            shots/**/*.png
+            shots/**/*.json
+          retention-days: 14

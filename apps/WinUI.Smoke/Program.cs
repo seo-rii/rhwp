@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using Rhwp.WinUI;
 
+if (args is ["--page-sharpness", var sharpDocument, var sharpShots])
+{
+    await PageSharpness.RunAsync(sharpDocument, sharpShots);
+    return;
+}
+
 if (args is ["--search-contract-only", var searchForm])
 {
     await SearchSmoke.RunAsync(searchForm);
