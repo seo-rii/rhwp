@@ -1,5 +1,5 @@
 //! 관계형 · #10279. 쪽 트리의 재생과 완성된 타일 수를 별도로 대조한다.
-//! 주석 갱신 2026-12-13. 합성 문서, 시간 임계값 없음.
+//! 주석 갱신 2026-12-24. 합성 문서, 시간 임계값 없음.
 #![cfg(all(feature = "native-skia", not(target_arch = "wasm32")))]
 
 use rhwp::native_host::NativeDocumentSession;
@@ -11,6 +11,22 @@ fn sample() -> NativeDocumentSession {
     core.create_blank_document_native().unwrap();
     core.insert_text_native(0, 0, 0, "한글 문서의 페이지 타일")
         .unwrap();
+    NativeDocumentSession::from_core(core)
+}
+
+fn pages_of_bold_text(pages: u32) -> NativeDocumentSession {
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    for page in 0..pages as usize {
+        core.insert_text_native(0, page, 0, "쪽마다 따로 기록하는 굵은 글자")
+            .unwrap();
+        core.apply_char_format_native(0, page, 0, 17, r#"{"bold":true}"#)
+            .unwrap();
+        if page + 1 < pages as usize {
+            core.insert_page_break_native(0, page, 17).unwrap();
+        }
+    }
+    assert_eq!(core.page_count(), pages);
     NativeDocumentSession::from_core(core)
 }
 
@@ -75,6 +91,72 @@ fn neighboring_requests_reuse_the_recording_until_clear_or_pressure() {
     let off = session.region_cache_stats();
     assert_eq!((off.retained_bytes, off.picture_retained_bytes), (0, 0));
     assert_eq!(off.tile_tree_replays, limited.tile_tree_replays + 1);
+}
+
+/// 앱처럼 표본 여백을 둔 타일 하나씩을 쪽 전체에 걸쳐 요청한다.
+fn display_tiles(scale: f64) -> Vec<RasterRegion> {
+    let step = 512. / scale;
+    (0..(1100. / step) as usize)
+        .flat_map(|row| (0..(780. / step) as usize).map(move |column| (column, row)))
+        .map(|(column, row)| RasterRegion {
+            x: column as f64 * step,
+            y: row as f64 * step,
+            width: step,
+            height: step,
+        })
+        .collect()
+}
+
+#[test]
+fn a_full_pixel_cache_keeps_the_recording_of_the_page_being_filled() {
+    let session = pages_of_bold_text(1);
+    let direct = pages_of_bold_text(1);
+    direct.set_region_cache_limit(0).unwrap();
+    // 굵은 글자는 배율마다 따로 기록되므로 확대할 때 한 번만 다시 기록해야 한다.
+    for (index, scale) in [3., 3.75].into_iter().enumerate() {
+        let tiles = display_tiles(scale);
+        for tile in &tiles {
+            let frame = session
+                .render_display_tile_cancellable(0, *tile, scale, 2, || true)
+                .unwrap()
+                .unwrap();
+            let expected = direct
+                .render_display_tile_cancellable(0, *tile, scale, 2, || true)
+                .unwrap()
+                .unwrap();
+            assert!(frame.pixels.bytes == expected.pixels.bytes, "{tile:?}");
+            let stats = session.region_cache_stats();
+            assert!(
+                stats.retained_bytes + stats.picture_retained_bytes
+                    <= rhwp::native_host::region_cache::DEFAULT_REGION_CACHE_BYTES
+            );
+        }
+        let stats = session.region_cache_stats();
+        assert!(stats.tile_evictions > 0, "the request must overflow");
+        assert_eq!(stats.tile_tree_replays, index as u64 + 1);
+        assert!(stats.picture_retained_bytes > 0);
+    }
+}
+
+#[test]
+fn pages_shown_together_are_each_recorded_once() {
+    let pages = 4;
+    let session = pages_of_bold_text(pages);
+    let tiles = display_tiles(2.);
+    for tile in &tiles {
+        for page in 0..pages {
+            session
+                .render_display_tile_cancellable(page, *tile, 2., 2, || true)
+                .unwrap();
+        }
+    }
+    let stats = session.region_cache_stats();
+    assert!(stats.tile_evictions > 0, "the request must overflow");
+    assert_eq!(stats.tile_tree_replays, u64::from(pages));
+    assert_eq!(
+        stats.picture_hits,
+        (tiles.len() as u64 - 1) * u64::from(pages)
+    );
 }
 
 #[test]

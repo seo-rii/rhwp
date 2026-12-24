@@ -17,6 +17,8 @@ pub const MAX_REGION_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Bound metadata as well as pixel storage, including very small page rasters.
 pub const MAX_REGION_CACHE_ENTRIES: usize = 4;
 pub const MAX_TILE_CACHE_ENTRIES: usize = 64;
+/// 한 화면에 함께 보이는 쪽들의 타일이 번갈아 요청되어도 쪽마다 한 번만 기록한다.
+pub const MAX_PAGE_PICTURES: usize = 4;
 
 /// Counters accumulate for the session lifetime, including across cache clears.
 /// `replays` counts successful exact rasterizations for region requests.
@@ -127,8 +129,9 @@ impl RegionEntry {
 pub(super) struct NativeRegionCache {
     // Least recently used first. A successful read moves its entry to the back.
     entries: VecDeque<RegionEntry>,
-    // At most the most recent screen picture. The pixel LRU has priority.
-    picture: Option<(RegionKey, SkiaPagePicture)>,
+    // 쪽마다 하나씩, 가장 오래 쓰지 않은 기록이 앞에 온다. 남은 타일을 모두 싸게
+    // 만들므로 한도의 절반까지는 다시 그릴 수 있는 타일 픽셀보다 먼저 지킨다.
+    pictures: VecDeque<(RegionKey, SkiaPagePicture)>,
     max_bytes: usize,
     stats: NativeRegionCacheStats,
 }
@@ -137,7 +140,7 @@ impl Default for NativeRegionCache {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
-            picture: None,
+            pictures: VecDeque::new(),
             max_bytes: DEFAULT_REGION_CACHE_BYTES,
             stats: NativeRegionCacheStats::default(),
         }
@@ -185,16 +188,57 @@ impl NativeRegionCache {
     }
 
     fn evict_all(&mut self) {
-        self.picture = None;
+        self.pictures.clear();
         while !self.entries.is_empty() {
             self.evict_oldest();
         }
     }
 
     fn picture_bytes(&self) -> usize {
-        self.picture
-            .as_ref()
-            .map_or(0, |(_, p)| p.estimated_bytes())
+        self.pictures.iter().map(|(_, p)| p.estimated_bytes()).sum()
+    }
+
+    fn over_budget(&self, additional: usize) -> bool {
+        self.retained_bytes()
+            .saturating_add(self.picture_bytes())
+            .saturating_add(additional)
+            > self.max_bytes
+    }
+
+    fn protected_picture_bytes(&self) -> usize {
+        self.max_bytes / 2
+    }
+
+    fn take_picture(&mut self, key: RegionKey) -> Option<SkiaPagePicture> {
+        let index = self.pictures.iter().position(|(stored, picture)| {
+            *stored == key || (stored.same_page(key) && picture.accepts_other_scales())
+        })?;
+        self.pictures.remove(index).map(|(_, picture)| picture)
+    }
+
+    /// 방금 쓴 기록을 보관한다. 새 타일 하나는 항상 남기고, 그래도 자리가 없으면
+    /// 기록을 버린다.
+    fn keep_picture(&mut self, key: RegionKey, picture: SkiaPagePicture) {
+        let bytes = picture.estimated_bytes();
+        // 같은 쪽의 다른 배율이나 이전 내용은 다시 쓰이지 않는다.
+        self.pictures.retain(|(stored, _)| stored.page != key.page);
+        while self.pictures.len() >= MAX_PAGE_PICTURES {
+            self.pictures.pop_front();
+        }
+        let protected = self.protected_picture_bytes();
+        if bytes <= protected {
+            while self.picture_bytes() + bytes > protected {
+                self.pictures.pop_front();
+            }
+            while self.over_budget(bytes) && self.entries.len() > 1 {
+                self.evict_oldest();
+            }
+        } else {
+            while self.over_budget(bytes) && self.pictures.pop_front().is_some() {}
+        }
+        if !self.over_budget(bytes) {
+            self.pictures.push_back((key, picture));
+        }
     }
 
     fn retained_bytes(&self) -> usize {
@@ -209,8 +253,15 @@ impl NativeRegionCache {
     }
 
     fn reserve(&mut self, bytes: usize, for_tile: bool, allocation_bytes: u64) {
-        if self.retained_bytes() + bytes + self.picture_bytes() > self.max_bytes {
-            self.picture = None;
+        // 전체 쪽 화면은 기록 없이 그대로 읽는다. 타일은 기록이 절반 몫을 넘을 때만
+        // 기록부터 줄인다.
+        let kept = if for_tile {
+            self.protected_picture_bytes()
+        } else {
+            0
+        };
+        while self.over_budget(bytes) && self.picture_bytes() > kept {
+            self.pictures.pop_front();
         }
         if bytes > self.max_bytes {
             // Preserve oversized full-page bypass and use the same policy for
@@ -235,9 +286,10 @@ impl NativeRegionCache {
                     .expect("entry at kind limit");
                 self.evict(index);
             }
-            while self.retained_bytes() + bytes > self.max_bytes {
+            while self.over_budget(bytes) && !self.entries.is_empty() {
                 self.evict_oldest();
             }
+            while self.over_budget(bytes) && self.pictures.pop_front().is_some() {}
         }
         self.evict_for_allocation(allocation_bytes);
     }
@@ -260,15 +312,13 @@ impl NativeRegionCache {
     /// Keep recency order and the original key of each unaffected raster.
     pub(super) fn discard_changed_pages(&mut self, core: &crate::DocumentCore) {
         self.stats.invalidations = self.stats.invalidations.saturating_add(1);
-        if self.entries.is_empty() && self.picture.is_none() {
+        if self.entries.is_empty() && self.pictures.is_empty() {
             return;
         }
         let page_count = core.page_count();
-        if self.picture.as_ref().is_some_and(|(key, _)| {
-            key.page >= page_count || key.page_generation != core.page_generation(key.page)
-        }) {
-            self.picture = None;
-        }
+        self.pictures.retain(|(key, _)| {
+            key.page < page_count && key.page_generation == core.page_generation(key.page)
+        });
         self.entries.retain(|entry| {
             let key = entry.key;
             if key.page < page_count && key.page_generation == core.page_generation(key.page) {
@@ -384,9 +434,9 @@ impl NativeRegionCache {
 }
 
 impl NativeDocumentSession {
-    /// Configure combined retention for up to four full-page snapshots, one
-    /// estimated page picture and 64 fixed-grid tiles, from zero (disabled) to 64 MiB. Changing the limit evicts all
-    /// entries before returning. Rejected values leave the existing limit,
+    /// Configure combined retention for up to four full-page snapshots, four
+    /// estimated page pictures and 64 fixed-grid tiles, from zero (disabled) to
+    /// 64 MiB. Changing the limit evicts all entries before returning. Rejected values leave the existing limit,
     /// snapshots and counters intact.
     /// The per-request 128 MiB bitmap peak remains independent of this limit.
     pub fn set_region_cache_limit(&self, max_bytes: usize) -> Result<(), NativeHostError> {
@@ -707,16 +757,10 @@ impl NativeDocumentSession {
         let key = RegionKey::new(self, page, scale);
         // Temporarily borrow the matching picture for the active request, even
         // if its newly produced tiles leave no room to retain it afterwards.
-        let mut picture = if cache.picture.as_ref().is_some_and(|(stored, p)| {
-            *stored == key || (stored.same_page(key) && p.accepts_other_scales())
-        }) {
-            cache.picture.take().map(|(_, mut p)| {
-                p.set_playback_scale(scale as f32);
-                p
-            })
-        } else {
-            None
-        };
+        let mut picture = cache.take_picture(key).map(|mut p| {
+            p.set_playback_scale(scale as f32);
+            p
+        });
         let mut first_miss = true;
         let mut pending = None;
         let output = self
@@ -759,9 +803,7 @@ impl NativeDocumentSession {
                 should_continue,
             )?;
         if let Some(picture) = picture {
-            if picture.estimated_bytes() <= cache.max_bytes.saturating_sub(cache.retained_bytes()) {
-                cache.picture = Some((key, picture));
-            }
+            cache.keep_picture(key, picture);
         }
         Ok(output.map(|output| self.region_frame(output)))
     }
