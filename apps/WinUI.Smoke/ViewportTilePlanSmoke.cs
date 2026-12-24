@@ -76,7 +76,9 @@ internal static class ViewportTilePlanSmoke
         var sheet = new PageInfo(new DocumentTarget(9, 4), 2, 0, 1, 50000, 50000);
         foreach (var (width, height, dpi) in new[] {
             (1703.0, 945.0, 1.5), (945.0, 1703.0, 1.5), (3440.0, 960.0, 1.0),
-            (3840.0, 2160.0, 1.0), (3500.0, 3500.0, 1.5), (32000.0, 250.0, 1.25) })
+            (3840.0, 2160.0, 1.0), (2560.0, 1440.0, 1.5), (1440.0, 2560.0, 1.5), (1440.0, 900.0, 2.0),
+            (2560.0, 1440.0, 2.0), (3840.0, 2160.0, 2.0), (3500.0, 3500.0, 1.5), (32000.0, 250.0, 1.25),
+            (16000.0, 9000.0, 1.0) })
         {
             double scale = PageTile.RasterScale(width, height, zoom, dpi);
             double legacy = Math.Min(dpi, 2046 / Math.Max(width, height)) * zoom;
@@ -99,12 +101,12 @@ internal static class ViewportTilePlanSmoke
             }
             Console.WriteLine($"Viewport {width}x{height} at {dpi}x, raster scale {scale:R}, tiles {items.Length}, bytes {bytes}");
             Check(scale >= legacy && scale <= dpi * zoom, "a wide tile plan preserves the old minimum without oversampling");
-            if (width == 1703 || height == 1703 || width == 3440)
-                Check(scale == dpi * zoom, "a rectangular viewport within budget should preserve display DPI");
-            Check(items.Length is > 0 and <= 25 && bytes <= 25L * PageTile.MaxPixelBytes,
-                "subpixel scroll within a sheet preserves the original 5 by 5 tile budget");
-            Check(width * height * Math.Pow(scale / zoom, 2) <= 2046.0 * 2046 + 0.001,
-                "the unrounded display area stays within the old pixel budget");
+            // A lower scale is stretched back to the display and blurs every glyph.
+            Check(width * height * dpi * dpi > 7680.0 * 4320 || scale == dpi * zoom,
+                "a viewport up to an 8K screen keeps one raster pixel per display pixel");
+            Check(items.Length is > 0 and <= PageTile.MaxVisibleTiles &&
+                bytes <= (long)PageTile.MaxVisibleTiles * PageTile.MaxPixelBytes,
+                "subpixel scroll within a sheet stays within the tile budget");
             Check(settled.VisibleTileCount == items.Length && settled.ByPage[0].Count() <= items.Length + 8 &&
                 settled.ByPage[0].Take(items.Length).All(item => item.Visible),
                 "coming to rest keeps the same display tiles and bounds prefetch");

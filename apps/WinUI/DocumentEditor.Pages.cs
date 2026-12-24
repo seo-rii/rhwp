@@ -2,6 +2,7 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
@@ -694,6 +695,10 @@ public sealed partial class DocumentEditor
             Background = (Brush)PageLayers.Resources["PagePaperBrush"],
             Clip = new RectangleGeometry(),
         };
+        // Tiles hold one pixel per display pixel from the sheet's corner. Scrolling and
+        // the native transform kept after a pinch can leave that corner between pixels,
+        // which filters every tile. Align it after those transforms are applied.
+        ElementCompositionPreview.GetElementVisual(sheet).IsPixelSnappingEnabled = true;
         var surface = new PageSurface(sheet);
         pageSurfaces.Add(placement.Index, surface);
         PageLayers.Children.Add(sheet);
