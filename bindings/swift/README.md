@@ -10,6 +10,13 @@ The package exposes:
 - `Rhwp.exportPDFDirect(inputFile:outputFile:page:)` (native-skia opt-in)
 - `RhwpDocumentTextView(inputFile:page:)` for SwiftUI text display
 
+`NativeDocumentSession` opens a document for editing. On macOS the same package
+holds the AppKit editor, `RhwpAppKitApplication`, that `apps/AppKit` starts. Its
+menus and dialogs come from `apps/Shared/editing-actions.json`, which is linked
+as `Sources/Rhwp/Resources/editing-actions.json` and compiled into the library.
+`swift test` fills in every entry of that list, and it edits a document through
+them when the native library was built with `native-skia`.
+
 The export methods return `RhwpExportResult`; direct reads return
 `RhwpDocumentText`. All methods throw `RhwpError` when the native call fails.
 

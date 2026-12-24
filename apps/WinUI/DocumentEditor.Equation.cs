@@ -86,7 +86,7 @@ public sealed partial class DocumentEditor
                 return;
 
             EditResult edit = await worker.InsertEquationAsync(current.Target, equation.Script, equation.FontSize,
-                equation.Color, CancellationToken.None);
+                equation.Color, CancellationToken.None, inline: limits.SupportsInline);
             await RefreshEditedPageAsync(current, edit);
             await UpdateDirectGeometryAsync(followCaret: true, focus: true);
         });

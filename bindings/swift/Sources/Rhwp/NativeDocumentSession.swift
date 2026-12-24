@@ -175,7 +175,7 @@ public final class NativeDocumentSession {
     public var didChange: (() -> Void)?
     public var isDirty: Bool { (state?.isDirty ?? false) && !isPristineBlank }
 
-    private let owner: NativeWorkerOwner
+    let owner: NativeWorkerOwner
     private let viewportOpen: Bool
     private let pageSizeLimit: Int
     private let samplingBorder: Int
@@ -184,6 +184,15 @@ public final class NativeDocumentSession {
     private let headerFooterEdit: Bool
     private let watermarkEdit: Bool
     public let clipboardFragmentLimit: Int
+    /// Declared capabilities. A size limit above zero also counts as one.
+    let features: Set<String>
+    let htmlLimit: Int
+    let markupLimit: Int
+    /// The header, footer or note that holds the caret.
+    public private(set) var story: EditingStory?
+    /// A block of table cells. The text selection stays on one place in its first cell.
+    var cells: EditingCells?
+    private var preferredX: Any = NSNull()
     private var operationTail: Task<Void, Never>?
     private var inputTail: Task<Void, Never>?
     private var opening: Task<Void, Error>?
@@ -211,6 +220,11 @@ public final class NativeDocumentSession {
         watermarkEdit = capabilities["watermarkEdit"] as? Bool == true
         clipboardFragmentLimit = capabilities["richClipboardFragments"] as? Bool == true
             ? min(16 * 1024 * 1024, capabilities["maxClipboardFragmentBytes"] as? Int ?? 0) : 0
+        features = Set(capabilities.compactMap { name, value in
+            (value as? NSNumber).map { $0.doubleValue > 0 } == true ? name : nil
+        })
+        htmlLimit = capabilities["htmlObjectPaste"] as? Bool == true ? capabilities["maxHtmlObjectBytes"] as? Int ?? 0 : 0
+        markupLimit = capabilities["maxDocumentMarkupBytes"] as? Int ?? 0
         owner = NativeWorkerOwner()
     }
 
@@ -221,7 +235,7 @@ public final class NativeDocumentSession {
         }
     }
 
-    private func enqueue<T>(isOpen: Bool = false, _ body: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
+    func enqueue<T>(isOpen: Bool = false, _ body: @escaping @MainActor () async throws -> T) -> Task<T, Error> {
         // Do not replay input or a save against the eventual document when the
         // user acted on a preview. Only read-only size and tile requests bypass this queue.
         if !isOpen && (opening != nil || state?.pageCountComplete == false) {
@@ -240,7 +254,7 @@ public final class NativeDocumentSession {
         return operation
     }
 
-    private func queued<T>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
+    func queued<T>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
         try await enqueue(body).value
     }
 
@@ -248,12 +262,12 @@ public final class NativeDocumentSession {
         RhwpNativeHostError.failed(code: "documentClosed", message: "문서가 닫혔습니다.")
     }
 
-    private func submit(_ command: [String: Any]) async throws -> [String: Any] {
+    func submit(_ command: [String: Any]) async throws -> [String: Any] {
         guard !closing else { throw closedError() }
         return try await owner.request(["op": "workerSubmit", "command": command])
     }
 
-    private func send(_ op: String, _ arguments: [String: Any] = [:]) async throws -> [String: Any] {
+    func send(_ op: String, _ arguments: [String: Any] = [:]) async throws -> [String: Any] {
         guard let target = state?.target else { throw RhwpNativeHostError.invalidResponse }
         return try await submit(arguments.merging(["op": op, "target": target]) { _, supplied in supplied })
     }
@@ -311,7 +325,7 @@ public final class NativeDocumentSession {
             }
             let opened = try NativeDocumentState(info)
             state = opened
-            caret = nil; ime = nil; selectionRects = []; markedRects = []
+            caret = nil; ime = nil; selectionRects = []; markedRects = []; story = nil; cells = nil
             isUntitled = bytes == nil
             isPristineBlank = bytes == nil
             pendingPreview = opened.pageCountComplete ? nil : .activate
@@ -384,12 +398,22 @@ public final class NativeDocumentSession {
             }
         }
         if let selection = state?.selection, let focus = selection["focus"] as? [String: Any] {
-            caret = try? await send("caretRect", ["position": focus])["caret"] as? [String: Any]
+            let previous = story
+            caret = await readCaret(focus)
+            if let caret { story = EditingStory(caret: caret) }
+            // A new header may not be drawn on any page yet.
+            else if (focus["cellPath"] as? [Any])?.isEmpty != false { story = nil }
+            else { story = previous }
+            var request: [String: Any] = ["selection": selection]
+            if let story { request["page"] = story.page }
             if let anchor = selection["anchor"] as? NSDictionary, !anchor.isEqual(to: focus) {
-                selectionRects = (try? await send("selectionRects", ["selection": selection])["rects"] as? [[String: Any]]) ?? []
+                selectionRects = (try? await send("selectionRects", request)["rects"] as? [[String: Any]]) ?? []
+                cells = nil
             } else { selectionRects = [] }
+            // An edit ends the choice of cells, since rows or columns may have moved.
+            if let cells, cells.revision == state?.revision { selectionRects = cells.rects } else { cells = nil }
             ime = try? NativeImeSnapshot(json: await send("imeEditContext")["context"] as? [String: Any] ?? [:])
-        } else { caret = nil; ime = nil; selectionRects = [] }
+        } else { caret = nil; ime = nil; selectionRects = []; story = nil; cells = nil }
         if let ime, let marked = ime.preedit, let anchor = ime.position(atUTF16: marked.location),
            let focus = ime.position(atUTF16: NSMaxRange(marked)), marked.length > 0 {
             markedRects = (try? await send("selectionRects", ["selection": ["anchor": anchor, "focus": focus]])["rects"] as? [[String: Any]]) ?? []
@@ -397,10 +421,22 @@ public final class NativeDocumentSession {
         if !closing && !Task.isCancelled { didChange?() }
     }
 
-    private func adopt(_ reply: [String: Any]) async throws {
+    /// A header is drawn on many pages. Keep the caret on the one being edited.
+    private func readCaret(_ focus: [String: Any]) async -> [String: Any]? {
+        if let story, let pages = state?.pageCount, story.contains(focus) {
+            let page = min(story.page, max(0, pages - 1))
+            if let reply = try? await send("caretRect", ["position": focus, "page": page]) {
+                return reply["caret"] as? [String: Any]
+            }
+        }
+        return try? await send("caretRect", ["position": focus])["caret"] as? [String: Any]
+    }
+
+    func adopt(_ reply: [String: Any]) async throws {
         if let outcome = reply["outcome"] as? [String: Any], outcome["documentChanged"] as? Bool == true {
             isPristineBlank = false
         }
+        preferredX = reply["preferredX"] ?? NSNull()
         // info owns both the monotonic revision and the undo checkpoint's dirty flag.
         try await refresh()
     }
@@ -413,7 +449,7 @@ public final class NativeDocumentSession {
         state?.pageCountComplete == true && (kind == .watermark ? watermarkEdit : headerFooterEdit)
     }
 
-    private func requirePageContentContext(_ expected: NativeDocumentState) throws -> NativeDocumentState {
+    func requirePageContentContext(_ expected: NativeDocumentState) throws -> NativeDocumentState {
         guard let state, expected.matchesPageContentContext(state) else {
             throw RhwpNativeHostError.failed(code: "staleTarget", message: "문서가 바뀌었습니다. 편집할 쪽을 다시 선택해 주세요.")
         }
@@ -472,7 +508,16 @@ public final class NativeDocumentSession {
     /// Enqueue synchronously from NSTextInputClient callbacks, so successive
     /// key/IME events retain their event order before their Tasks start running.
     public func submitEdit(_ op: String, _ arguments: [String: Any] = [:]) -> Task<Void, Error> {
-        enqueue { [self] in try await adopt(send(op, arguments)) }
+        enqueue { [self] in
+            var arguments = arguments
+            // Up and down keep the column the caret started from.
+            if var command = arguments["command"] as? [String: Any],
+               ["moveUp", "moveDown"].contains(command["command"] as? String) {
+                command["preferredX"] = preferredX
+                arguments["command"] = command
+            }
+            try await adopt(send(op, arguments))
+        }
     }
 
     public func text(_ text: String, marked: Bool = false, replacement: NSRange? = nil,
@@ -529,11 +574,22 @@ public final class NativeDocumentSession {
             if let expected { _ = try requirePageContentContext(expected) }
             try await finishCompositionNow()
             if let expected { _ = try requirePageContentContext(expected) }
-            let hit = try await send("hitTest", ["page": page, "x": x, "y": y])
+            let dragged = extend ? state?.selection?["anchor"] as? [String: Any] : nil
+            var request: [String: Any] = ["page": page, "x": x, "y": y]
+            if let story {
+                request["headerFooter"] = story.isHeaderFooter
+                // A drag that began in a header or note stays inside it.
+                if let dragged, story.depth(dragged) == 0 { request["within"] = dragged }
+            }
+            let hit = try await send("hitTest", request)
             guard let position = (hit["hit"] as? [String: Any])?["position"] as? [String: Any] else {
                 throw RhwpNativeHostError.invalidResponse
             }
-            let anchor = extend ? (state?.selection?["anchor"] as? [String: Any] ?? position) : position
+            if let dragged, EditingCells.areInOneTable(dragged, position) {
+                return try await selectCells(page: page, from: dragged, to: position)
+            }
+            cells = nil
+            let anchor = dragged ?? position
             let selection: [String: Any] = ["anchor": anchor, "focus": position]
             try await adopt(send(state?.selection == nil ? "beginEdit" : "setSelection", ["selection": selection]))
             if let unit {
@@ -715,7 +771,7 @@ public final class NativeDocumentSession {
         }
     }
 
-    private func finishCompositionNow() async throws {
+    func finishCompositionNow() async throws {
         if let composition = state?.compositionID {
             try await adopt(send("commitComposition", ["compositionId": composition]))
         }

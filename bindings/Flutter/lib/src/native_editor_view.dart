@@ -1,11 +1,15 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import 'native_document.dart';
 import 'native_document_view.dart';
+import 'native_editing.dart';
+import 'native_editing_menus.dart';
 import 'native_editor_controller.dart';
 import 'native_viewport.dart';
 
@@ -26,7 +30,7 @@ class NativeEditorView extends StatefulWidget {
     this.page = 0,
     this.viewportBuilder,
     this.onControllerChanged,
-
+    this.editing,
     this.pageViewports,
     this.backgroundBuilder,
     this.onCaretChanged,
@@ -38,6 +42,9 @@ class NativeEditorView extends StatefulWidget {
   /// Observe the view-owned editor to drain accepted input before host actions.
   /// The host must not dispose it. Null means it is being detached or replaced.
   final ValueChanged<NativeEditorController?>? onControllerChanged;
+
+  /// Adds the shared editing menu: its shortcuts, a context menu and dialogs.
+  final NativeEditingHost? editing;
 
   /// Placements supplied by one multi-page viewport owner. This widget owns
   /// input only; [backgroundBuilder] must supply that owner's rendered pages.
@@ -63,6 +70,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
   Object? _dragTicket;
   bool _dragActive = false;
   Offset? _dragLatest;
+  Offset? _pressed;
+  Duration _pressedAt = Duration.zero;
+  int _presses = 0;
 
   @override
   void initState() {
@@ -86,7 +96,10 @@ class _NativeEditorViewState extends State<NativeEditorView>
     _dragLatest = null;
     _dragActive = false;
     final old = _editor;
-    if (old != null) widget.onControllerChanged?.call(null);
+    if (old != null) {
+      widget.onControllerChanged?.call(null);
+      widget.editing?.attach(null);
+    }
     old?.removeListener(_changed);
     old?.dispose();
     _editor = null;
@@ -101,6 +114,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
       await editor.initialize();
       if (!mounted || binding != _binding) return;
       widget.onControllerChanged?.call(editor);
+      widget.editing?.attach(editor, _focus.requestFocus);
       final page = await widget.document.pageSize(widget.page);
       if (!mounted || binding != _binding) return;
       setState(() {
@@ -252,7 +266,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
       } else if (key == LogicalKeyboardKey.keyX) {
         _perform(() => editor.copy(cut: true));
       } else if (key == LogicalKeyboardKey.keyV) {
-        _perform(editor.paste);
+        _perform(() => editor.paste(textOnly: keyboard.isShiftPressed));
       } else if (key == LogicalKeyboardKey.keyA) {
         _perform(() => editor.command('selectAll'));
       } else if (key == LogicalKeyboardKey.keyZ) {
@@ -261,19 +275,45 @@ class _NativeEditorViewState extends State<NativeEditorView>
         );
       } else if (key == LogicalKeyboardKey.keyY) {
         _perform(() => editor.command('redo'));
+      } else if (_wordCommand(key, editor) case final command?) {
+        _perform(
+          () => editor.command(command, extend: keyboard.isShiftPressed),
+        );
       } else {
-        return KeyEventResult.ignored;
+        return _shared(event);
       }
       return KeyEventResult.handled;
     }
     if (event.logicalKey == LogicalKeyboardKey.escape) {
-      _perform(() => editor.focusLost(cancel: true));
+      final leave = widget.editing?.catalog.actions['leaveStory'];
+      if (editor.document.info?.compositionId == null &&
+          leave != null &&
+          editor.offers(leave)) {
+        widget.editing!.start(
+          context,
+          const NativeEditingRequest('leaveStory'),
+        );
+      } else {
+        _perform(() => editor.focusLost(cancel: true));
+      }
       return KeyEventResult.handled;
     }
     // Let the platform IME own editing keys while composing; handling them here
     // as native document commands would apply the same input twice.
     if (editor.value.composing.isValid && !editor.value.composing.isCollapsed) {
       return KeyEventResult.ignored;
+    }
+    if (_shared(event) == KeyEventResult.handled) return KeyEventResult.handled;
+    if (event.logicalKey == LogicalKeyboardKey.tab) {
+      return _tab(editor, back: keyboard.isShiftPressed)
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.enter &&
+        keyboard.isShiftPressed &&
+        editor.supports('insertTextControls')) {
+      _perform(() => _control(editor, 'lineBreak'));
+      return KeyEventResult.handled;
     }
     final command = {
       LogicalKeyboardKey.arrowLeft: 'moveLeft',
@@ -289,6 +329,53 @@ class _NativeEditorViewState extends State<NativeEditorView>
     if (command == null) return KeyEventResult.ignored;
     _perform(() => editor.command(command, extend: keyboard.isShiftPressed));
     return KeyEventResult.handled;
+  }
+
+  KeyEventResult _shared(KeyEvent event) =>
+      widget.editing?.handleKey(context, event) == true
+      ? KeyEventResult.handled
+      : KeyEventResult.ignored;
+
+  /// Ctrl with a movement or deletion key. A Mac sends these as selectors.
+  String? _wordCommand(LogicalKeyboardKey key, NativeEditorController editor) {
+    final command = {
+      LogicalKeyboardKey.arrowLeft: ('moveWordLeft', 'wordEditing'),
+      LogicalKeyboardKey.arrowRight: ('moveWordRight', 'wordEditing'),
+      LogicalKeyboardKey.backspace: ('deleteWordBackward', 'wordEditing'),
+      LogicalKeyboardKey.delete: ('deleteWordForward', 'wordEditing'),
+      LogicalKeyboardKey.home: ('moveDocumentStart', 'documentEdgeMovement'),
+      LogicalKeyboardKey.end: ('moveDocumentEnd', 'documentEdgeMovement'),
+    }[key];
+    return command != null &&
+            HardwareKeyboard.instance.isControlPressed &&
+            editor.supports(command.$2)
+        ? command.$1
+        : null;
+  }
+
+  Future<void> _control(NativeEditorController editor, String control) =>
+      editor.command('insertTextControl', arguments: {'control': control});
+
+  /// Tab moves between cells or types a tab. False leaves it to move the focus.
+  bool _tab(NativeEditorController editor, {required bool back}) {
+    if (editor.isInCell) {
+      // The last cell gets a new row below it.
+      _perform(
+        () => !back && editor.supports('tabKeyCommands')
+            ? editor.command('advanceTableCell')
+            : editor.command(
+                'navigateTableCell',
+                arguments: {'direction': back ? 'previous' : 'next'},
+              ),
+      );
+    } else if (back && editor.supports('tabKeyCommands')) {
+      _perform(() => editor.command('setHangingIndent'));
+    } else if (!back && editor.supports('insertTextControls')) {
+      _perform(() => _control(editor, 'tab'));
+    } else {
+      return false;
+    }
+    return true;
   }
 
   NativePageViewport? _geometryFor(int page) => widget.pageViewports == null
@@ -311,9 +398,58 @@ class _NativeEditorViewState extends State<NativeEditorView>
     if (page == null || editor == null) return;
     final geometry = _geometryFor(page);
     if (geometry == null) return;
-    final point = geometry.toNative(local);
-    _perform(() => editor.point(page, point.dx, point.dy, extend: extend));
+    final point = geometry.toNative(local), presses = extend ? 1 : _presses;
+    _perform(() async {
+      // Two clicks open a header, footer or note, or select a word.
+      if (presses == 2 && await editor.enterStory(page, point.dx, point.dy)) {
+        return;
+      }
+      await editor.point(
+        page,
+        point.dx,
+        point.dy,
+        extend: extend,
+        unit: presses == 2 ? 'word' : (presses > 2 ? 'sentence' : null),
+      );
+    });
   }
+
+  void _press(PointerDownEvent event) {
+    final previous = _pressed;
+    _presses =
+        previous != null &&
+            event.timeStamp - _pressedAt <= kDoubleTapTimeout &&
+            (event.localPosition - previous).distance <= kTouchSlop
+        ? _presses + 1
+        : 1;
+    _pressed = event.localPosition;
+    _pressedAt = event.timeStamp;
+    _dragActive = true;
+    _focus.requestFocus();
+    _point(
+      event.localPosition,
+      extend: _presses == 1 && HardwareKeyboard.instance.isShiftPressed,
+    );
+  }
+
+  void _contextMenu(PointerDownEvent event) {
+    final page = _pageAt(event.localPosition), editing = widget.editing;
+    final geometry = page == null ? null : _geometryFor(page);
+    if (editing == null || geometry == null) return;
+    _focus.requestFocus();
+    unawaited(
+      editing.openContextMenu(
+        context,
+        event.position,
+        page: page!,
+        point: geometry.toNative(event.localPosition),
+      ),
+    );
+  }
+
+  /// Moving a little while pressing is still a click.
+  bool _dragged(Offset local) =>
+      _pressed == null || (local - _pressed!).distance > kPrecisePointerPanSlop;
 
   void _drag(Offset local) {
     _dragLatest = local;
@@ -407,20 +543,28 @@ class _NativeEditorViewState extends State<NativeEditorView>
               selection: editor?.value.selection,
               child: Listener(
                 onPointerDown: (event) {
-                  if ((event.buttons & 1) != 0) {
-                    _dragActive = true;
-                    _focus.requestFocus();
-                    _point(event.localPosition);
+                  final secondary =
+                      event.buttons & kSecondaryButton != 0 ||
+                      defaultTargetPlatform == TargetPlatform.macOS &&
+                          HardwareKeyboard.instance.isControlPressed;
+                  if (secondary) {
+                    _contextMenu(event);
+                  } else if (event.buttons & kPrimaryButton != 0) {
+                    _press(event);
                   }
                 },
                 onPointerMove: (event) {
-                  if (_dragActive && (event.buttons & 1) != 0) {
+                  if (_dragActive &&
+                      (event.buttons & kPrimaryButton) != 0 &&
+                      _dragged(event.localPosition)) {
+                    _pressed = null;
                     _drag(event.localPosition);
                   }
                 },
                 onPointerUp: (event) {
                   if (_dragActive) {
                     _dragActive = false;
+                    if (!_dragged(event.localPosition)) return;
                     if (_dragTicket != null) {
                       _dragLatest = event.localPosition;
                     } else {
@@ -478,6 +622,13 @@ class _NativeEditorViewState extends State<NativeEditorView>
   @override
   void didUpdateWidget(NativeEditorView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(widget.editing, oldWidget.editing)) {
+      oldWidget.editing?.attach(null);
+      if (identical(widget.document, oldWidget.document) &&
+          _editor?.ready == true) {
+        widget.editing?.attach(_editor, _focus.requestFocus);
+      }
+    }
     if (widget.onControllerChanged != oldWidget.onControllerChanged) {
       oldWidget.onControllerChanged?.call(null);
       if (identical(widget.document, oldWidget.document) &&
@@ -537,6 +688,16 @@ class _NativeEditorViewState extends State<NativeEditorView>
     final name = selectorName.replaceAll(':', '');
     final extend = name.endsWith('AndModifySelection');
     final base = name.replaceAll('AndModifySelection', '');
+    if (base == 'insertTab' || base == 'insertBacktab') {
+      _tab(editor, back: base == 'insertBacktab');
+      return;
+    }
+    if (base == 'insertLineBreak' && editor.supports('insertTextControls')) {
+      _perform(() => _control(editor, 'lineBreak'));
+      return;
+    }
+    final words = editor.supports('wordEditing');
+    final edges = editor.supports('documentEdgeMovement');
     final command = {
       'moveLeft': 'moveLeft',
       'moveRight': 'moveRight',
@@ -547,6 +708,17 @@ class _NativeEditorViewState extends State<NativeEditorView>
       'deleteBackward': 'deleteBackward',
       'deleteForward': 'deleteForward',
       'insertNewline': 'splitParagraph',
+      'insertLineBreak': 'splitParagraph',
+      if (words) ...{
+        'moveWordLeft': 'moveWordLeft',
+        'moveWordRight': 'moveWordRight',
+        'deleteWordBackward': 'deleteWordBackward',
+        'deleteWordForward': 'deleteWordForward',
+      },
+      if (edges) ...{
+        'moveToBeginningOfDocument': 'moveDocumentStart',
+        'moveToEndOfDocument': 'moveDocumentEnd',
+      },
       'selectAll': 'selectAll',
       'undo': 'undo',
       'redo': 'redo',
@@ -573,6 +745,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
   void dispose() {
     _binding++;
     widget.onControllerChanged?.call(null);
+    widget.editing?.attach(null);
     _closeInput();
     unawaited(_changes?.cancel());
     final editor = _editor;

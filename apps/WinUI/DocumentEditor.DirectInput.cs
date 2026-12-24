@@ -92,7 +92,16 @@ public sealed partial class DocumentEditor
             if (continuousPages is { } layout && layout.TryGet(cellPage.Page, out var placement))
                 PreferViewportPage(cellPage, placement);
             _ = CommitFormattingFontSizeAsync(restoreEditorFocus: false);
-            _ = EnqueueDirectEdit(() => ToggleTableCellAsync(cellPage, cellPoint));
+            _ = EnqueueDirectEdit(() => FollowLinkOrToggleCellAsync(cellPage, cellPoint));
+            return;
+        }
+        if (IsKeyPressed(VirtualKey.Shift) && !HasActiveComposition &&
+            AcceptPageInput(point.Position, out PageInfo objectPage, out Point objectPoint) &&
+            TryAddGroupedObject(objectPage, objectPoint))
+        {
+            args.Handled = true;
+            lastPageClick = null;
+            CancelKeyboardNavigation();
             return;
         }
 
@@ -261,7 +270,8 @@ public sealed partial class DocumentEditor
         }
 
         bool exitObject = args.Key == VirtualKey.Escape &&
-            (selectedTable is not null || selectedPicture is not null || selectedShape is not null || selectedEquation is not null);
+            (selectedTable is not null || selectedPicture is not null || selectedShape is not null || selectedEquation is not null ||
+                groupedObjects.Count > 0);
         if ((!exitObject && (args.Key != VirtualKey.F2 || IsKeyPressed(VirtualKey.Control))) ||
             !DocumentActionsAvailable || page is not PageInfo current)
             return;
@@ -426,7 +436,7 @@ public sealed partial class DocumentEditor
             }
         }
 
-        hit ??= await worker.HitTestAsync(current, location.X, location.Y, token);
+        hit ??= await HitActiveTextAsync(current, location, extend, token);
         if (hit?.Caret?.Page != current.Page)
         {
             if (extend)
@@ -517,6 +527,8 @@ public sealed partial class DocumentEditor
         }
         preferredX = null;
         directEditing = true;
+        if (!extend)
+            AdoptStory(hit.Caret);
         await UpdateDirectGeometryAsync(followCaret: false, focus: !extend);
         return true;
     }
@@ -730,7 +742,9 @@ public sealed partial class DocumentEditor
         if (!directEditing || page is not PageInfo current || editorInfo?.Editing != true)
             return;
 
-        EditResult edit = await worker.ReplaceAsync(current.Target, text, CancellationToken.None);
+        EditResult edit = overwriteTyping && text.Length != 0
+            ? await worker.OverwriteTextAsync(current.Target, text, CancellationToken.None)
+            : await worker.ReplaceAsync(current.Target, text, CancellationToken.None);
         preferredX = null;
         await RefreshEditedPageAsync(current, edit);
         DeferDirectGeometry(caretViewport);
@@ -847,7 +861,9 @@ public sealed partial class DocumentEditor
                     !SharesTextLeaf(selection.Anchor, selection.Focus))
                     return;
 
-                EditResult started = await worker.BeginCompositionAsync(current.Target, token);
+                EditResult started = overwriteTyping
+                    ? await worker.BeginOverwriteCompositionAsync(current.Target, token)
+                    : await worker.BeginCompositionAsync(current.Target, token);
                 await RefreshEditedPageAsync(current, started);
                 // The next queued preview or commit can use this composition directly.
                 if (liveVersion != previewVersion)
@@ -965,13 +981,19 @@ public sealed partial class DocumentEditor
             return;
         }
 
-        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args))
+        if (TryHandleObjectDelete(args) || TryHandleTableCellKey(args) || TryLeaveStoryKey(args))
         {
             args.Handled = true;
             return;
         }
 
-        if (control && !shift && TryZoomFromKey(args.Key))
+        if (TryHandleTypingKey(args, control, shift))
+        {
+            args.Handled = true;
+            return;
+        }
+
+        if (control && !shift && !IsWordMovementKey(args.Key) && TryZoomFromKey(args.Key))
         {
             args.Handled = true;
             return;
@@ -990,12 +1012,11 @@ public sealed partial class DocumentEditor
             args.Handled = true;
             if (args.Key != VirtualKey.C)
                 EmptyInputControl();
-            EnqueueClipboardAction(args.Key);
+            EnqueueClipboardAction(args.Key, textOnly: shift && args.Key == VirtualKey.V);
             return;
         }
 
-        if (!control && args.Key == VirtualKey.Tab &&
-            editorInfo?.Selection?.Focus is { CellPath.Length: > 0 } tabFocus && !InShapeParagraph(tabFocus))
+        if (!control && args.Key == VirtualKey.Tab && TabMovesTableCell)
         {
             args.Handled = true;
             EmptyInputControl();
@@ -1005,7 +1026,7 @@ public sealed partial class DocumentEditor
         }
 
         NativeEditKey? key = control
-            ? args.Key == VirtualKey.A ? NativeEditKey.SelectAll : null
+            ? ControlEditKey(args.Key)
             : args.Key switch
             {
                 VirtualKey.Left => NativeEditKey.MoveLeft,
@@ -1024,7 +1045,7 @@ public sealed partial class DocumentEditor
             args.Handled = true;
             EmptyInputControl();
             ulong? viewport = CaptureCaretViewport();
-            if (command is NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward)
+            if (IsDeletionKey(command))
                 _ = EnqueueTextInput(() => ApplyDirectKeyAsync(command, shift, viewport));
             else
                 _ = EnqueueDirectEdit(() => ApplyDirectKeyAsync(command, shift, viewport));
@@ -1045,6 +1066,9 @@ public sealed partial class DocumentEditor
         await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion, keyboard: true);
     }
 
+    private static bool IsDeletionKey(NativeEditKey key) => key is NativeEditKey.DeleteBackward or
+        NativeEditKey.DeleteForward or NativeEditKey.DeleteWordBackward or NativeEditKey.DeleteWordForward;
+
     private async Task ApplyDirectKeyAsync(NativeEditKey key, bool extendSelection, ulong? viewport)
     {
         if (page is not PageInfo current || editorInfo?.Selection is not { } selection)
@@ -1054,7 +1078,7 @@ public sealed partial class DocumentEditor
         if (selection.Focus.CellPath.Length != 0 && key != NativeEditKey.SplitParagraph &&
             !await worker.SupportsCellTextNavigationAsync(token))
         {
-            if (key is NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward &&
+            if (IsDeletionKey(key) &&
                 !SamePosition(selection.Anchor, selection.Focus))
             {
                 EditResult removed = await worker.ReplaceAsync(current.Target, "", token);
@@ -1070,7 +1094,7 @@ public sealed partial class DocumentEditor
             preferredX);
         preferredX = result.PreferredX;
         await RefreshEditedPageAsync(current, result.Edit);
-        if (key is NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward)
+        if (IsDeletionKey(key))
         {
             TextSelection updated = result.Edit.Outcome.Selection;
             if (result.Edit.Outcome.DocumentChanged || !SamePosition(selection.Anchor, updated.Anchor) ||
@@ -1079,7 +1103,8 @@ public sealed partial class DocumentEditor
             return;
         }
         bool movement = key is NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.MoveUp or
-            NativeEditKey.MoveDown or NativeEditKey.Home or NativeEditKey.End;
+            NativeEditKey.MoveDown or NativeEditKey.Home or NativeEditKey.End or NativeEditKey.MoveWordLeft or
+            NativeEditKey.MoveWordRight or NativeEditKey.MoveDocumentStart or NativeEditKey.MoveDocumentEnd;
         await UpdateDirectGeometryAsync(followCaret: viewport == viewportCaretVersion, keyboard: movement);
     }
 
@@ -1092,11 +1117,13 @@ public sealed partial class DocumentEditor
 
         ulong? caretViewport = CaptureCaretViewport();
         CancellationToken token = CancellationToken.None;
-        PageCaret? caret = await worker.CaretAsync(current.Target, selection.Focus, token);
+        uint? editedPage = StoryPageHint(current, selection.Focus);
+        PageCaret? caret = await worker.CaretAsync(current.Target, selection.Focus, token, editedPage);
         SelectionRectangle[] rectangles = SamePosition(selection.Anchor, selection.Focus) ? [] :
-            await worker.GetSelectionRectanglesAsync(current, selection, token);
+            await worker.GetSelectionRectanglesAsync(current, selection, token, editedPage);
         if (page is not { } active || active.Target != current.Target || active.FontGeneration != current.FontGeneration)
             return;
+        AdoptStory(caret);
 
         directGeometry = (current.Target, current.FontGeneration, selection, caret, rectangles);
         if (caret is not null && pendingEditPaint?.Target == current.Target)
@@ -1183,6 +1210,7 @@ public sealed partial class DocumentEditor
         presentationMetrics?.CancelInput();
         shapeTextOwner = null;
         directEditing = false;
+        AdoptStory(null, leave: true);
         directCaretUpdatesPending = 0;
         pendingCaretViewport = null;
         compositionCaretViewport = null;

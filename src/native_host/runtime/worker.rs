@@ -513,6 +513,13 @@ fn execute(
                 paragraph_styles,
             })
         }
+        C::DocumentQuery { target, query } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.finish_layout();
+            let data = doc.session().document_query(target.revision, query)?;
+            Ok(O::DocumentQuery { target, data })
+        }
         C::HeaderFooter {
             target,
             page,
@@ -767,6 +774,13 @@ fn execute(
                 .paste_html(target.revision, &html)
                 .map(O::Edited)
         }
+        C::PasteHtmlObjects { target, html } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .paste_html_objects(target.revision, &html)
+                .map(O::Edited)
+        }
         C::PageSize { target, page } => {
             let doc = document(owner)?;
             doc.check(target)?;
@@ -794,24 +808,50 @@ fn execute(
                 sizes: doc.session().page_sizes(first_page, page_count)?,
             })
         }
-        C::CaretRect { target, position } => {
+        C::CaretRect {
+            target,
+            position,
+            page,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             doc.finish_layout();
             Ok(O::CaretRect {
                 target,
-                caret: Some(doc.session().document().native_caret_rect(&position)?),
+                caret: Some(
+                    doc.session()
+                        .document()
+                        .native_caret_rect_on(&position, page)?,
+                ),
             })
         }
-        C::HitTest { target, page, x, y } => {
+        C::HitTest {
+            target,
+            page,
+            x,
+            y,
+            header_footer,
+            within,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
-            Ok(O::HitTest {
-                target,
-                hit: doc.session().document().native_hit_test(page, x, y)?,
-            })
+            let core = doc.session().document();
+            let story = match within {
+                Some(position) => core.native_story_hit_test(&position, page, x, y)?,
+                None if header_footer => core.native_header_footer_hit_test(page, x, y)?,
+                None => None,
+            };
+            let hit = match story {
+                Some(hit) => hit,
+                None => core.native_hit_test(page, x, y)?,
+            };
+            Ok(O::HitTest { target, hit })
         }
-        C::SelectionRects { target, selection } => {
+        C::SelectionRects {
+            target,
+            selection,
+            page,
+        } => {
             let doc = document(owner)?;
             doc.check(target)?;
             doc.finish_layout();
@@ -820,7 +860,7 @@ fn execute(
                 rects: doc
                     .session()
                     .document()
-                    .native_selection_rects(&selection)?,
+                    .native_selection_rects_on(&selection, page)?,
             })
         }
         C::CloseDocument { target } => {
@@ -1214,6 +1254,13 @@ fn execute(
             doc.check(target)?;
             doc.editor()?
                 .begin_composition(target.revision)
+                .map(O::Edited)
+        }
+        C::BeginOverwriteComposition { target } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            doc.editor()?
+                .begin_overwrite_composition(target.revision)
                 .map(O::Edited)
         }
         C::UpdateComposition {

@@ -1,0 +1,1025 @@
+{
+  "version": 1,
+  "choices": {
+    "noteNumber": [["digit", "1, 2, 3"], ["circledDigit", "①, ②, ③"], ["upperRoman", "I, II, III"], ["lowerRoman", "i, ii, iii"], ["upperAlpha", "A, B, C"], ["lowerAlpha", "a, b, c"], ["circledUpperAlpha", "Ⓐ, Ⓑ, Ⓒ"], ["circledLowerAlpha", "ⓐ, ⓑ, ⓒ"], ["hangulSyllable", "가, 나, 다"], ["circledHangulSyllable", "㉮, ㉯, ㉰"], ["hangulJamo", "ㄱ, ㄴ, ㄷ"], ["circledHangulJamo", "㉠, ㉡, ㉢"], ["hangulDigit", "일, 이, 삼"], ["hanjaDigit", "一, 二, 三"], ["circledHanjaDigit", "㊀, ㊁, ㊂"], ["hanjaGapEul", "갑, 을, 병"], ["hanjaGapEulHanja", "甲, 乙, 丙"], ["fourSymbol", "*, †, ‡, § 되풀이"], ["userChar", "직접 정한 문자"]],
+    "listNumber": [[0, "1, 2, 3"], [1, "①, ②, ③"], [2, "I, II, III"], [3, "i, ii, iii"], [4, "A, B, C"], [5, "a, b, c"], [6, "Ⓐ, Ⓑ, Ⓒ"], [7, "ⓐ, ⓑ, ⓒ"], [8, "가, 나, 다"], [9, "㉮, ㉯, ㉰"], [10, "ㄱ, ㄴ, ㄷ"], [11, "㉠, ㉡, ㉢"], [12, "일, 이, 삼"], [13, "一, 二, 三"], [14, "㊀, ㊁, ㊂"], [15, "갑, 을, 병"], [16, "甲, 乙, 丙"]],
+    "bullet": [["", "●"], ["", "•"], ["", "■"], ["", "▪"], ["", "◆"], ["", "⬥"], ["▶", "▶"], ["◯", "◯"], ["□", "□"], ["◇", "◇"], ["▷", "▷"], ["", "☑"], ["", "✓"], ["", "★"], ["", "☞"]],
+    "line": [[1, "실선"], [2, "파선"], [3, "점선"], [4, "일점쇄선"], [5, "이점쇄선"], [6, "긴 파선"], [7, "원형 점선"], [8, "이중선"], [9, "가는 선 + 굵은 선"], [10, "굵은 선 + 가는 선"], [11, "삼중선"]],
+    "borderLine": [[0, "없음"], [1, "실선"], [2, "파선"], [3, "점선"], [4, "일점쇄선"], [5, "이점쇄선"], [6, "긴 파선"], [7, "원형 점선"], [8, "이중선"]],
+    "lineWidth": [[0, "0.1 mm"], [1, "0.12 mm"], [2, "0.15 mm"], [3, "0.2 mm"], [4, "0.25 mm"], [5, "0.3 mm"], [6, "0.4 mm"], [7, "0.5 mm"], [8, "0.6 mm"], [9, "0.7 mm"], [10, "1 mm"], [11, "1.5 mm"], [12, "2 mm"], [13, "3 mm"], [14, "4 mm"], [15, "5 mm"]],
+    "alignment": [["justify", "양쪽"], ["left", "왼쪽"], ["center", "가운데"], ["right", "오른쪽"], ["distribute", "배분"], ["split", "나눔"]],
+    "scope": [["$section", "이 구역"], [null, "문서 전체"]],
+    "cells": [[false, "고른 셀"], [true, "표 전체"]],
+    "applyTo": [[0, "양쪽"], [1, "짝수 쪽"], [2, "홀수 쪽"]],
+    "side": [["bottom", "아래"], ["top", "위"], ["left", "왼쪽"], ["right", "오른쪽"]],
+    "captionAlign": [["top", "위"], ["center", "가운데"], ["bottom", "아래"]]
+  },
+  "menus": [
+    {"id": "edit", "label": "편집", "actions": ["copyFormat", "pasteFormat", "hangingIndent"]},
+    {"id": "insert", "label": "입력", "actions": ["footnote", "endnote", "openNote", null, "memo", "memos", "memoShape", null, "link", "bookmarkLink", "editLink", "bookmark", "bookmarks", null, "field", "editField", "fillFields", null, "table", "shape", "equation", null, "lineBreak", "noBreakSpace", "fixedSpace"]},
+    {"id": "format", "label": "서식", "actions": ["characterShape", "paragraphShape", null, "applyStyle", "newStyle", "editStyle", null, "numbering", "bullet", "restartNumbering", "levelUp", "levelDown", "noList"]},
+    {"id": "page", "label": "쪽", "actions": ["pageSetup", "pageBorder", "columns", null, "pageBreak", "columnBreak", null, "header", "footer", "headerFor", "headerField", "leaveStory", "watermark", "pageHide", null, "section", "footnoteShape", "endnoteShape"]},
+    {"id": "table", "label": "표", "actions": ["rowAbove", "rowBelow", "columnLeft", "columnRight", "deleteRow", "deleteColumn", null, "mergeCells", "unmergeCells", "splitCells", null, "cellShape", "tableShape", "tableSize", "deleteTable", null, "splitTable", "joinTable", null, "equalWidths", "equalHeights", null, "copyTransposed", "pasteTransposed", "transpose", null, "formula", "blockFormula", "recalculate", "thousands", "addDecimal", "removeDecimal"]},
+    {"id": "object", "label": "개체", "actions": ["pictureShape", "shapeShape", "shapeText", "deleteObject", null, "front", "forward", "backward", "back", null, "group", "ungroup", null, "caption", "chart"]}
+  ],
+  "actions": {
+    "copyFormat": {
+      "label": "모양 복사",
+      "keys": ["Alt+C"],
+      "needs": "caret",
+      "capability": "styleEditing",
+      "send": {"command": "editStyle", "action": {"kind": "copyFormat", "position": "$position"}},
+      "done": "모양을 복사했습니다. 바꿀 글을 고르고 ‘복사한 모양 붙이기’를 고르세요."
+    },
+    "pasteFormat": {
+      "label": "복사한 모양 붙이기",
+      "keys": ["Alt+Shift+C"],
+      "needs": "caret",
+      "capability": "styleEditing",
+      "send": {"command": "editStyle", "action": {"kind": "pasteFormat", "selection": "$cells", "cellBlock": "$cellBlock"}}
+    },
+    "hangingIndent": {
+      "label": "커서 자리로 내어쓰기",
+      "keys": ["Shift+Tab"],
+      "needs": "caret",
+      "capability": "wordEditing",
+      "send": {"command": "setHangingIndent"}
+    },
+    "footnote": {
+      "label": "각주 넣기",
+      "needs": "caret",
+      "capability": "storyTextEditing",
+      "send": {"command": "editStory", "action": {"kind": "insertNote", "endnote": false}}
+    },
+    "endnote": {
+      "label": "미주 넣기",
+      "needs": "caret",
+      "capability": "storyTextEditing",
+      "send": {"command": "editStory", "action": {"kind": "insertNote", "endnote": true}}
+    },
+    "openNote": {
+      "label": "커서 자리의 주석 편집",
+      "needs": "caret",
+      "capability": "storyTextEditing",
+      "send": {"command": "editStory", "action": {"kind": "openNote"}}
+    },
+    "memo": {
+      "label": "메모 넣기…",
+      "needs": "selection",
+      "capability": "memoEditing",
+      "fields": [
+        {"key": "author", "label": "작성자", "type": "text"},
+        {"key": "text", "label": "메모", "type": "lines"}
+      ],
+      "send": {"command": "editMemo", "action": {"kind": "insert", "author": "$values.author", "text": "$values.text"}}
+    },
+    "memos": {
+      "label": "메모 목록…",
+      "needs": "caret",
+      "capability": "memoEditing",
+      "pick": {"read": {"op": "documentQuery", "query": {"kind": "memos"}}, "rows": "data.memos", "label": ["author", "text"], "empty": "메모가 없습니다."},
+      "at": "row",
+      "fields": [
+        {"key": "text", "label": "메모", "type": "lines"},
+        {"key": "reply", "label": "댓글", "type": "lines"},
+        {"key": "author", "label": "댓글 작성자", "type": "text", "value": ""}
+      ],
+      "buttons": [
+        {"label": "메모한 글로 이동", "send": {"op": "setSelection", "selection": {"anchor": "$row.anchor", "focus": "$row.anchorEnd"}}},
+        {"label": "메모 글 바꾸기", "send": {"command": "editMemo", "action": {"kind": "setText", "id": "$row.id", "text": "$values.text"}}},
+        {"label": "댓글 달기", "send": {"command": "editMemo", "action": {"kind": "reply", "id": "$row.id", "author": "$values.author", "text": "$values.reply"}}},
+        {"label": "지우기", "destructive": true, "send": {"command": "editMemo", "action": {"kind": "remove", "id": "$row.id"}}}
+      ]
+    },
+    "memoShape": {
+      "label": "메모 모양…",
+      "needs": "caret",
+      "capability": "memoEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "memoShape", "section": "$section"}},
+      "at": "read.data",
+      "fields": [
+        {"key": "width", "label": "너비 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 300},
+        {"key": "lineType", "label": "선 종류", "type": "choice", "choices": "line"},
+        {"key": "lineWidth", "label": "선 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "lineColor", "label": "선 색", "type": "color"},
+        {"key": "fillColor", "label": "바탕색", "type": "color"},
+        {"key": "activeColor", "label": "고른 메모의 바탕색", "type": "color"}
+      ],
+      "extra": [{"key": "section", "label": "적용 범위", "type": "choice", "choices": "scope", "value": "$section"}],
+      "send": {"command": "editMemo", "action": {"kind": "setShape", "section": "$values.section", "shape": "$merged"}}
+    },
+    "link": {
+      "label": "링크 넣기…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "fields": [
+        {"key": "url", "label": "주소", "type": "text"},
+        {"key": "text", "label": "표시할 글 (고른 글이 있으면 비워 둠)", "type": "text"}
+      ],
+      "send": {"command": "editReference", "action": {"kind": "insertLink", "destination": {"url": "$values.url"}, "text": "$values.text?"}}
+    },
+    "bookmarkLink": {
+      "label": "책갈피로 가는 링크…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "pick": {"read": {"op": "documentQuery", "query": {"kind": "bookmarks"}}, "rows": "data.bookmarks", "label": ["name"], "empty": "책갈피가 없습니다."},
+      "at": "row",
+      "fields": [{"key": "text", "label": "표시할 글 (고른 글이 있으면 비워 둠)", "type": "text"}],
+      "send": {"command": "editReference", "action": {"kind": "insertLink", "destination": {"bookmark": "$row.name"}, "text": "$values.text?"}}
+    },
+    "editLink": {
+      "label": "링크 고치기…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "linkAt", "position": "$position"}},
+      "at": "read.data.link",
+      "missing": "커서 자리에 링크가 없습니다.",
+      "fields": [
+        {"key": "url", "label": "주소", "type": "text"},
+        {"key": "text", "label": "표시할 글", "type": "text"}
+      ],
+      "buttons": [
+        {"label": "고치기", "send": {"command": "editReference", "action": {"kind": "updateLink", "position": "$position", "fieldId": "$read.data.link.fieldId", "destination": {"url": "$values.url"}, "text": "$changes.text?"}}},
+        {"label": "링크 지우기", "destructive": true, "send": {"command": "editReference", "action": {"kind": "removeLink", "position": "$position", "fieldId": "$read.data.link.fieldId"}}}
+      ]
+    },
+    "bookmark": {
+      "label": "책갈피 넣기…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "fields": [{"key": "name", "label": "이름", "type": "text"}],
+      "send": {"command": "editReference", "action": {"kind": "insertBookmark", "name": "$values.name"}}
+    },
+    "bookmarks": {
+      "label": "책갈피 목록…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "pick": {"read": {"op": "documentQuery", "query": {"kind": "bookmarks"}}, "rows": "data.bookmarks", "label": ["name"], "empty": "책갈피가 없습니다."},
+      "at": "row",
+      "fields": [{"key": "name", "label": "이름", "type": "text"}],
+      "buttons": [
+        {"label": "이동", "send": {"op": "setSelection", "selection": "$row.selection"}},
+        {"label": "이름 바꾸기", "send": {"command": "editReference", "action": {"kind": "renameBookmark", "place": "$row.place", "control": "$row.control", "name": "$values.name"}}},
+        {"label": "지우기", "destructive": true, "send": {"command": "editReference", "action": {"kind": "deleteBookmark", "place": "$row.place", "control": "$row.control"}}}
+      ]
+    },
+    "field": {
+      "label": "누름틀 넣기…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "fields": [
+        {"key": "name", "label": "이름", "type": "text"},
+        {"key": "guide", "label": "안내문", "type": "text"},
+        {"key": "memo", "label": "도움말", "type": "text"},
+        {"key": "editable", "label": "양식 모드에서 편집 가능", "type": "check", "value": true}
+      ],
+      "send": {"command": "editReference", "action": {"kind": "insertField", "field": "$merged"}}
+    },
+    "editField": {
+      "label": "누름틀 고치기…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "fieldAt", "position": "$position"}},
+      "at": "read.data.field.properties",
+      "missing": "커서 자리에 누름틀이 없습니다.",
+      "fields": [
+        {"key": "name", "label": "이름", "type": "text"},
+        {"key": "guide", "label": "안내문", "type": "text"},
+        {"key": "memo", "label": "도움말", "type": "text"},
+        {"key": "editable", "label": "양식 모드에서 편집 가능", "type": "check"}
+      ],
+      "buttons": [
+        {"label": "고치기", "send": {"command": "editReference", "action": {"kind": "updateField", "fieldId": "$read.data.field.fieldId", "field": {"name": "$values.name", "guide": "$values.guide", "memo": "$values.memo", "editable": "$values.editable"}}}},
+        {"label": "누름틀 지우기", "destructive": true, "send": {"command": "editReference", "action": {"kind": "removeField", "position": "$position"}}}
+      ]
+    },
+    "fillFields": {
+      "label": "누름틀 채우기…",
+      "needs": "caret",
+      "capability": "referenceEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "fields"}},
+      "repeat": {"rows": "data.fields", "id": "fieldId", "label": "name", "value": "value", "empty": "누름틀이 없습니다."},
+      "send": {"command": "editReference", "action": {"kind": "fillFields", "values": "$filled"}}
+    },
+    "shape": {
+      "label": "도형 삽입…",
+      "needs": "caret",
+      "capability": "shapeKinds",
+      "fields": [
+        {"key": "shape", "label": "도형", "type": "choice", "choices": [["rectangle", "사각형"], ["ellipse", "타원"], ["line", "선"], ["textBox", "글상자"], ["triangle", "삼각형"], ["diamond", "마름모"], ["pentagon", "오각형"], ["hexagon", "육각형"], ["arc", "호"], ["connectorStraight", "직선 연결선"], ["connectorStraightArrow", "직선 화살표"], ["connectorStroke", "꺾인 연결선"], ["connectorStrokeArrow", "꺾인 화살표"], ["connectorArc", "굽은 연결선"], ["connectorArcArrow", "굽은 화살표"]], "value": "rectangle"},
+        {"key": "width", "label": "너비 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 1000, "value": 8504},
+        {"key": "height", "label": "높이 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 1000, "value": 5669}
+      ],
+      "send": {"command": "insertShape", "shape": "$values.shape", "width": "$values.width", "height": "$values.height"}
+    },
+    "table": {
+      "label": "표 만들기…",
+      "needs": "caret",
+      "capability": "createTable",
+      "fields": [
+        {"key": "rows", "label": "줄 수", "type": "number", "min": 1, "max": 200, "value": 2},
+        {"key": "columns", "label": "칸 수", "type": "number", "min": 1, "max": 63, "value": 2}
+      ],
+      "send": {"command": "createTable", "rows": "$values.rows", "columns": "$values.columns"}
+    },
+    "equation": {
+      "label": "수식 넣기…",
+      "needs": "caret",
+      "capability": "inlineEquation",
+      "fields": [
+        {"key": "script", "label": "수식 스크립트", "type": "lines"},
+        {"key": "fontSize", "label": "크기 (pt)", "type": "number", "unit": 100, "min": 1, "max": 128, "value": 1000}
+      ],
+      "send": {"command": "insertEquation", "script": "$values.script", "fontSize": "$values.fontSize", "inline": true}
+    },
+    "lineBreak": {
+      "label": "강제 줄 나눔",
+      "keys": ["Shift+Enter"],
+      "needs": "caret",
+      "capability": "insertTextControls",
+      "send": {"command": "insertTextControl", "control": "lineBreak"}
+    },
+    "noBreakSpace": {
+      "label": "묶음 빈칸",
+      "keys": ["Mod+Alt+Space"],
+      "needs": "caret",
+      "capability": "insertTextControls",
+      "send": {"command": "insertTextControl", "control": "nonBreakingSpace"}
+    },
+    "fixedSpace": {
+      "label": "고정폭 빈칸",
+      "keys": ["Alt+Space"],
+      "needs": "caret",
+      "capability": "insertTextControls",
+      "send": {"command": "insertTextControl", "control": "fixedWidthSpace"}
+    },
+    "characterShape": {
+      "label": "글자 모양…",
+      "keys": ["Alt+L"],
+      "needs": "caret",
+      "capability": "textShapeFormatting",
+      "read": {"op": "textShape", "selection": "$cells", "cellBlock": "$cellBlock"},
+      "at": "read.values",
+      "fields": [
+        {"key": "character.bold", "label": "굵게", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.italic", "label": "기울임", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.fontSlotNames.*", "label": "글꼴", "type": "text", "at": "character.fontFamilies.0"},
+        {"key": "character.fontSize", "label": "크기 (pt)", "type": "number", "unit": 100, "min": 1, "max": 4096},
+        {"key": "character.metricSlots.*.ratio", "label": "장평 (%)", "type": "number", "min": 50, "max": 200, "at": "character.ratios.0"},
+        {"key": "character.metricSlots.*.spacing", "label": "자간 (%)", "type": "number", "min": -50, "max": 50, "at": "character.spacings.0"},
+        {"key": "character.metricSlots.*.relativeSize", "label": "상대 크기 (%)", "type": "number", "min": 10, "max": 250, "at": "character.relativeSizes.0"},
+        {"key": "character.metricSlots.*.offset", "label": "글자 위치 (%)", "type": "number", "min": -100, "max": 100, "at": "character.charOffsets.0"},
+        {"key": "character.textColor", "label": "글자색", "type": "color"},
+        {"key": "character.shadeColor", "label": "음영색", "type": "color"},
+        {"key": "character.underlineType", "label": "밑줄", "type": "choice", "choices": [["None", "없음"], ["Bottom", "아래"], ["Top", "위"]]},
+        {"key": "character.strikethrough", "label": "취소선", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.superscript", "label": "위 첨자", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.subscript", "label": "아래 첨자", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.outlineType", "label": "외곽선", "type": "choice", "choices": [[0, "없음"], [1, "실선"], [2, "점선"], [3, "굵은 선"], [4, "파선"], [5, "일점쇄선"], [6, "이점쇄선"]]},
+        {"key": "character.emphasisDot", "label": "강조점", "type": "choice", "choices": [[0, "없음"], [1, "검정 동그라미"], [2, "속 빈 동그라미"]]},
+        {"key": "character.shadowType", "label": "그림자", "type": "choice", "choices": [[0, "없음"], [1, "비연속"], [2, "연속"]]}
+      ],
+      "send": {"command": "formatTextShape", "selection": "$cells", "cellBlock": "$cellBlock", "character": "$changes.character"}
+    },
+    "paragraphShape": {
+      "label": "문단 모양…",
+      "keys": ["Alt+T"],
+      "needs": "caret",
+      "capability": "textShapeFormatting",
+      "read": {"op": "textShape", "selection": "$cells", "cellBlock": "$cellBlock"},
+      "at": "read.values",
+      "fields": [
+        {"key": "paragraph.alignment", "label": "정렬", "type": "choice", "choices": "alignment"},
+        {"key": "paragraph.marginLeft", "label": "왼쪽 여백 (pt)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.marginRight", "label": "오른쪽 여백 (pt)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.indent", "label": "첫 줄 (pt, 음수는 내어쓰기)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.spacingBefore", "label": "문단 위 간격 (pt)", "type": "number", "unit": 100, "min": 0, "max": 1000},
+        {"key": "paragraph.spacingAfter", "label": "문단 아래 간격 (pt)", "type": "number", "unit": 100, "min": 0, "max": 1000},
+        {"key": "paragraph.lineSpacing", "label": "줄 간격 (%)", "type": "number", "min": 1, "max": 10000, "with": {"paragraph.lineSpacingType": "Percent"}},
+        {"key": "paragraph.koreanBreakUnit", "label": "한글 줄 나눔", "type": "choice", "choices": [[0, "어절"], [1, "글자"]]},
+        {"key": "paragraph.englishBreakUnit", "label": "영어 줄 나눔", "type": "choice", "choices": [[0, "단어"], [1, "하이픈"], [2, "글자"]]},
+        {"key": "paragraph.verticalAlign", "label": "세로 정렬", "type": "choice", "choices": [[0, "글꼴 기준"], [1, "위쪽"], [2, "가운데"], [3, "아래쪽"]]},
+        {"key": "paragraph.widowOrphan", "label": "외톨이줄 보호", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "paragraph.keepWithNext", "label": "다음 문단과 함께", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "paragraph.keepLines", "label": "문단 보호", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "paragraph.pageBreakBefore", "label": "문단 앞에서 쪽 나눔", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]}
+      ],
+      "send": {"command": "formatTextShape", "selection": "$cells", "cellBlock": "$cellBlock", "paragraph": "$changes.paragraph"}
+    },
+    "applyStyle": {
+      "label": "스타일 적용…",
+      "keys": [],
+      "needs": "caret",
+      "capability": "agentParagraphStyles",
+      "pick": {"read": {"op": "paragraphStyles", "selection": "$selection"}, "rows": "styles", "label": ["name"], "empty": "스타일이 없습니다."},
+      "send": {"command": "applyParagraphStyle", "styleId": "$row.id"}
+    },
+    "newStyle": {
+      "label": "스타일 만들기…",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "fields": [
+        {"key": "name", "label": "이름", "type": "text"},
+        {"key": "englishName", "label": "영문 이름", "type": "text"},
+        {"key": "characterStyle", "label": "종류", "type": "choice", "choices": [[false, "문단 스타일"], [true, "글자 스타일"]], "value": false},
+        {"key": "character.bold", "label": "굵게", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.italic", "label": "기울임", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.fontSlotNames.*", "label": "글꼴", "type": "text", "at": "character.fontFamilies.0"},
+        {"key": "character.fontSize", "label": "크기 (pt)", "type": "number", "unit": 100, "min": 1, "max": 4096},
+        {"key": "character.textColor", "label": "글자색", "type": "color"},
+        {"key": "paragraph.alignment", "label": "정렬", "type": "choice", "choices": "alignment"},
+        {"key": "paragraph.marginLeft", "label": "왼쪽 여백 (pt)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.marginRight", "label": "오른쪽 여백 (pt)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.indent", "label": "첫 줄 (pt, 음수는 내어쓰기)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.spacingBefore", "label": "문단 위 간격 (pt)", "type": "number", "unit": 100, "min": 0, "max": 1000},
+        {"key": "paragraph.spacingAfter", "label": "문단 아래 간격 (pt)", "type": "number", "unit": 100, "min": 0, "max": 1000},
+        {"key": "paragraph.lineSpacing", "label": "줄 간격 (%)", "type": "number", "min": 1, "max": 10000, "with": {"paragraph.lineSpacingType": "Percent"}}
+      ],
+      "send": {"command": "editStyle", "action": {"kind": "create", "characterStyle": "$values.characterStyle", "name": "$values.name", "englishName": "$values.englishName", "character": "$changes.character?", "paragraph": "$changes.paragraph?"}}
+    },
+    "editStyle": {
+      "label": "스타일 고치기…",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "pick": {"read": {"op": "documentQuery", "query": {"kind": "styles"}}, "rows": "data.styles", "label": ["name", "englishName"], "empty": "스타일이 없습니다."},
+      "read": {"op": "documentQuery", "query": {"kind": "styleShape", "id": "$row.id"}},
+      "at": "read.data",
+      "fields": [
+        {"key": "name", "label": "이름", "type": "text", "at": "$row.name"},
+        {"key": "englishName", "label": "영문 이름", "type": "text", "at": "$row.englishName"},
+        {"key": "character.bold", "label": "굵게", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.italic", "label": "기울임", "type": "choice", "choices": [[true, "켜기"], [false, "끄기"]]},
+        {"key": "character.fontSlotNames.*", "label": "글꼴", "type": "text", "at": "character.fontFamilies.0"},
+        {"key": "character.fontSize", "label": "크기 (pt)", "type": "number", "unit": 100, "min": 1, "max": 4096},
+        {"key": "character.textColor", "label": "글자색", "type": "color"},
+        {"key": "paragraph.alignment", "label": "정렬", "type": "choice", "choices": "alignment"},
+        {"key": "paragraph.marginLeft", "label": "왼쪽 여백 (pt)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.marginRight", "label": "오른쪽 여백 (pt)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.indent", "label": "첫 줄 (pt, 음수는 내어쓰기)", "type": "number", "unit": 200, "min": -1000, "max": 1000},
+        {"key": "paragraph.spacingBefore", "label": "문단 위 간격 (pt)", "type": "number", "unit": 100, "min": 0, "max": 1000},
+        {"key": "paragraph.spacingAfter", "label": "문단 아래 간격 (pt)", "type": "number", "unit": 100, "min": 0, "max": 1000},
+        {"key": "paragraph.lineSpacing", "label": "줄 간격 (%)", "type": "number", "min": 1, "max": 10000, "with": {"paragraph.lineSpacingType": "Percent"}}
+      ],
+      "buttons": [
+        {"label": "고치기", "send": {"command": "editStyle", "action": {"kind": "update", "id": "$row.id", "name": "$values.name", "englishName": "$values.englishName", "character": "$changes.character?", "paragraph": "$changes.paragraph?"}}},
+        {"label": "지우기", "destructive": true, "send": {"command": "editStyle", "action": {"kind": "delete", "id": "$row.id"}}}
+      ]
+    },
+    "numbering": {
+      "label": "문단 번호 모양…",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "base": [{"format": "^1.", "numberFormat": 0, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}, {"format": "^2.", "numberFormat": 8, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}, {"format": "^3)", "numberFormat": 0, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}, {"format": "^4)", "numberFormat": 8, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}, {"format": "(^5)", "numberFormat": 0, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}, {"format": "(^6)", "numberFormat": 8, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}, {"format": "^7", "numberFormat": 1, "start": 1, "align": 0, "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": 50}],
+      "fields": [
+        {"key": "0.format", "label": "1수준 형식 (^1이 번호 자리)", "type": "text"},
+        {"key": "0.numberFormat", "label": "1수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "0.start", "label": "1수준 시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "1.format", "label": "2수준 형식 (^2이 번호 자리)", "type": "text"},
+        {"key": "1.numberFormat", "label": "2수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "1.start", "label": "2수준 시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "2.format", "label": "3수준 형식 (^3이 번호 자리)", "type": "text"},
+        {"key": "2.numberFormat", "label": "3수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "2.start", "label": "3수준 시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "3.format", "label": "4수준 형식 (^4이 번호 자리)", "type": "text"},
+        {"key": "3.numberFormat", "label": "4수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "3.start", "label": "4수준 시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "4.format", "label": "5수준 형식 (^5이 번호 자리)", "type": "text"},
+        {"key": "4.numberFormat", "label": "5수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "4.start", "label": "5수준 시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "5.format", "label": "6수준 형식 (^6이 번호 자리)", "type": "text"},
+        {"key": "5.numberFormat", "label": "6수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "5.start", "label": "6수준 시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "6.format", "label": "7수준 형식 (^7이 번호 자리)", "type": "text"},
+        {"key": "6.numberFormat", "label": "7수준 번호 모양", "type": "choice", "choices": "listNumber"},
+        {"key": "6.start", "label": "7수준 시작 번호", "type": "number", "min": 1, "max": 65535}
+      ],
+      "extra": [{"key": "target", "label": "쓸 곳", "type": "choice", "choices": [["selection", "고른 문단"], ["outline", "이 구역의 개요 번호"]], "value": "selection"}],
+      "send": {"command": "editStyle", "action": {"kind": "defineNumbering", "levels": "$merged", "target": "$values.target"}}
+    },
+    "bullet": {
+      "label": "글머리표 모양…",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "fields": [
+        {"key": "char", "label": "글머리표", "type": "choice", "choices": "bullet", "value": ""},
+        {"key": "align", "label": "정렬", "type": "choice", "choices": [[0, "왼쪽"], [1, "가운데"], [2, "오른쪽"]], "value": 0},
+        {"key": "textOffset", "label": "본문과의 간격 (글자 너비의 %)", "type": "number", "min": 0, "max": 1000, "value": 50}
+      ],
+      "send": {"command": "editStyle", "action": {"kind": "defineBullet", "bullet": {"char": "$values.char", "align": "$values.align", "useInstWidth": true, "autoIndent": true, "widthAdjust": 0, "textOffset": "$values.textOffset"}}}
+    },
+    "restartNumbering": {
+      "label": "번호 새로 시작…",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "fields": [{"key": "start", "label": "시작 번호", "type": "number", "min": 1, "max": 65535, "value": 1}],
+      "buttons": [
+        {"label": "이 번호부터 시작", "send": {"command": "editStyle", "action": {"kind": "restartNumbering", "restart": {"kind": "new", "start": "$values.start"}}}},
+        {"label": "앞 번호에 이어서", "send": {"command": "editStyle", "action": {"kind": "restartNumbering", "restart": {"kind": "continue"}}}},
+        {"label": "이전 번호 목록에 이어서", "send": {"command": "editStyle", "action": {"kind": "restartNumbering", "restart": {"kind": "previous"}}}}
+      ]
+    },
+    "levelUp": {
+      "label": "한 수준 위로",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "send": {"command": "editStyle", "action": {"kind": "changeLevel", "down": false}}
+    },
+    "levelDown": {
+      "label": "한 수준 아래로",
+      "needs": "caret",
+      "capability": "styleEditing",
+      "send": {"command": "editStyle", "action": {"kind": "changeLevel", "down": true}}
+    },
+    "noList": {
+      "label": "번호와 글머리표 없애기",
+      "needs": "caret",
+      "capability": "textShapeFormatting",
+      "send": {"command": "formatTextShape", "selection": "$cells", "cellBlock": "$cellBlock", "paragraph": {"headType": "None"}}
+    },
+    "pageSetup": {
+      "label": "쪽 설정…",
+      "keys": ["F7"],
+      "needs": "caret",
+      "capability": "pageSetup",
+      "read": {"op": "pageSetup", "page": "$page"},
+      "at": "read.pageSetup.settings",
+      "fields": [
+        {"key": "width", "label": "용지 너비 (mm)", "type": "number", "unit": "mm", "min": 10, "max": 2000},
+        {"key": "height", "label": "용지 높이 (mm)", "type": "number", "unit": "mm", "min": 10, "max": 2000},
+        {"key": "landscape", "label": "방향", "type": "choice", "choices": [[false, "세로"], [true, "가로"]]},
+        {"key": "marginLeft", "label": "왼쪽 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "marginRight", "label": "오른쪽 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "marginTop", "label": "위 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "marginBottom", "label": "아래 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "marginHeader", "label": "머리말 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "marginFooter", "label": "꼬리말 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "marginGutter", "label": "제본 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "binding", "label": "제본", "type": "choice", "choices": [[0, "한쪽"], [1, "맞쪽"], [2, "위로"]]}
+      ],
+      "send": {"command": "setPageSetup", "section": "$read.pageSetup.section", "settings": "$merged"}
+    },
+    "pageBorder": {
+      "label": "쪽 테두리/배경…",
+      "needs": "caret",
+      "capability": "pageBorderFill",
+      "read": {"op": "pageBorderFill", "page": "$page"},
+      "at": "read.borderFill.properties",
+      "fields": [
+        {"key": "borderLeft.type", "label": "왼쪽 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderLeft.width", "label": "왼쪽 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderLeft.color", "label": "왼쪽 색", "type": "color"},
+        {"key": "borderRight.type", "label": "오른쪽 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderRight.width", "label": "오른쪽 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderRight.color", "label": "오른쪽 색", "type": "color"},
+        {"key": "borderTop.type", "label": "위 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderTop.width", "label": "위 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderTop.color", "label": "위 색", "type": "color"},
+        {"key": "borderBottom.type", "label": "아래 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderBottom.width", "label": "아래 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderBottom.color", "label": "아래 색", "type": "color"},
+        {"key": "spacingLeft", "label": "왼쪽 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "spacingRight", "label": "오른쪽 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "spacingTop", "label": "위 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "spacingBottom", "label": "아래 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "fillType", "label": "배경", "type": "choice", "choices": [["none", "없음"], ["solid", "한 가지 색"]]},
+        {"key": "fillColor", "label": "배경색", "type": "color"}
+      ],
+      "send": {"command": "setPageBorderFill", "section": "$read.borderFill.section", "properties": "$changes"}
+    },
+    "columns": {
+      "label": "다단 설정…",
+      "needs": "caret",
+      "capability": "pageLayoutCommands",
+      "read": {"op": "pageSetup", "page": "$page"},
+      "at": "read.pageSetup.columns",
+      "missing": "이 쪽에는 단 설정이 여러 개 있어 여기에서 바꿀 수 없습니다.",
+      "fields": [
+        {"key": "count", "label": "단 수", "type": "number", "min": 1, "max": 8},
+        {"key": "kind", "label": "단 종류", "type": "choice", "choices": [[0, "일반"], [1, "배분"], [2, "평행"]]},
+        {"key": "gap", "label": "단 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 115},
+        {"key": "sameWidth", "label": "모든 단을 같은 너비로", "type": "check"}
+      ],
+      "send": {"command": "setPageColumns", "section": "$read.pageSetup.section", "columns": "$merged"}
+    },
+    "pageBreak": {
+      "label": "쪽 나누기",
+      "keys": ["Mod+Enter"],
+      "needs": "body",
+      "capability": "pageLayoutCommands",
+      "send": {"command": "insertLayoutBreak", "column": false}
+    },
+    "columnBreak": {
+      "label": "단 나누기",
+      "keys": ["Mod+Shift+Enter"],
+      "needs": "body",
+      "capability": "pageLayoutCommands",
+      "send": {"command": "insertLayoutBreak", "column": true}
+    },
+    "header": {
+      "label": "머리말 편집",
+      "needs": "page",
+      "capability": "storyTextEditing",
+      "send": {"command": "editStory", "action": {"kind": "openHeaderFooter", "page": "$page", "isHeader": true}}
+    },
+    "footer": {
+      "label": "꼬리말 편집",
+      "needs": "page",
+      "capability": "storyTextEditing",
+      "send": {"command": "editStory", "action": {"kind": "openHeaderFooter", "page": "$page", "isHeader": false}}
+    },
+    "headerFor": {
+      "label": "머리말·꼬리말 새로 만들기…",
+      "needs": "page",
+      "capability": "storyTextEditing",
+      "fields": [
+        {"key": "isHeader", "label": "종류", "type": "choice", "choices": [[true, "머리말"], [false, "꼬리말"]], "value": true},
+        {"key": "applyTo", "label": "적용할 쪽", "type": "choice", "choices": "applyTo", "value": 0}
+      ],
+      "buttons": [
+        {"label": "편집", "send": {"command": "editStory", "action": {"kind": "openHeaderFooter", "page": "$page", "isHeader": "$values.isHeader", "applyTo": "$values.applyTo"}}},
+        {"label": "지우기", "destructive": true, "send": {"command": "editStory", "action": {"kind": "deleteHeaderFooter", "section": "$section", "isHeader": "$values.isHeader", "applyTo": "$values.applyTo"}}}
+      ]
+    },
+    "headerField": {
+      "label": "머리말에 쪽 번호·파일 이름 넣기…",
+      "needs": "story",
+      "capability": "storyTextEditing",
+      "fields": [{"key": "field", "label": "넣을 것", "type": "choice", "choices": [["pageNumber", "쪽 번호"], ["pageCount", "전체 쪽수"], ["fileName", "파일 이름"]], "value": "pageNumber"}],
+      "send": {"command": "editStory", "action": {"kind": "insertField", "field": "$values.field"}}
+    },
+    "leaveStory": {
+      "label": "본문으로 돌아가기",
+      "needs": "story",
+      "capability": "storyTextEditing",
+      "send": {"command": "editStory", "action": {"kind": "leave"}}
+    },
+    "watermark": {
+      "label": "워터마크…",
+      "needs": "caret",
+      "capability": "headerFooterEdit",
+      "read": {"op": "watermark", "page": "$page"},
+      "at": "read.watermark",
+      "fields": [{"key": "text", "label": "글 (비우면 지움)", "type": "text"}],
+      "send": {"command": "setWatermark", "section": "$read.watermark.section", "text": "$values.text"}
+    },
+    "pageHide": {
+      "label": "감추기…",
+      "needs": "caret",
+      "capability": "storyTextEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "pageHide", "page": "$page"}},
+      "at": "read.data",
+      "fields": [
+        {"key": "header", "label": "머리말", "type": "check"},
+        {"key": "footer", "label": "꼬리말", "type": "check"},
+        {"key": "pageNumber", "label": "쪽 번호", "type": "check"},
+        {"key": "border", "label": "테두리", "type": "check"},
+        {"key": "fill", "label": "배경", "type": "check"},
+        {"key": "masterPage", "label": "바탕쪽", "type": "check"}
+      ],
+      "send": {"command": "editStory", "action": {"kind": "setPageHide", "page": "$page", "hide": "$merged"}}
+    },
+    "section": {
+      "label": "구역 설정…",
+      "needs": "caret",
+      "capability": "sectionEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "sectionSettings", "section": "$section"}},
+      "at": "read.data",
+      "fields": [
+        {"key": "pageNumType", "label": "시작 쪽", "type": "choice", "choices": [[0, "앞 구역에 이어서"], [1, "홀수 쪽"], [2, "짝수 쪽"]]},
+        {"key": "pageNum", "label": "쪽 번호 직접 정하기 (0은 자동)", "type": "number", "min": 0, "max": 65535},
+        {"key": "pictureNum", "label": "그림 시작 번호 (0은 이어서)", "type": "number", "min": 0, "max": 65535},
+        {"key": "tableNum", "label": "표 시작 번호 (0은 이어서)", "type": "number", "min": 0, "max": 65535},
+        {"key": "equationNum", "label": "수식 시작 번호 (0은 이어서)", "type": "number", "min": 0, "max": 65535},
+        {"key": "columnSpacing", "label": "단 사이 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "defaultTabSpacing", "label": "기본 탭 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 1000},
+        {"key": "hideHeader", "label": "첫 쪽에만 머리말 감추기", "type": "check"},
+        {"key": "hideFooter", "label": "첫 쪽에만 꼬리말 감추기", "type": "check"},
+        {"key": "hideMasterPage", "label": "첫 쪽에만 바탕쪽 감추기", "type": "check"},
+        {"key": "hideBorder", "label": "첫 쪽에만 테두리 감추기", "type": "check"},
+        {"key": "hideFill", "label": "첫 쪽에만 배경 감추기", "type": "check"},
+        {"key": "hideEmptyLine", "label": "빈 줄 감추기", "type": "check"}
+      ],
+      "extra": [{"key": "section", "label": "적용 범위", "type": "choice", "choices": "scope", "value": "$section"}],
+      "send": {"command": "editSection", "action": {"kind": "setSection", "section": "$values.section", "properties": "$changes"}}
+    },
+    "footnoteShape": {
+      "label": "각주 모양…",
+      "needs": "caret",
+      "capability": "sectionEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "noteShape", "section": "$section", "endnote": false}},
+      "at": "read.data",
+      "fields": [
+        {"key": "numberFormat", "label": "번호 모양", "type": "choice", "choices": "noteNumber"},
+        {"key": "userChar", "label": "직접 정한 문자", "type": "text"},
+        {"key": "prefixChar", "label": "앞 장식 문자", "type": "text"},
+        {"key": "suffixChar", "label": "뒤 장식 문자", "type": "text"},
+        {"key": "numbering", "label": "번호 매기기", "type": "choice", "choices": [["continue", "앞 구역에 이어서"], ["restartSection", "구역마다 새로"], ["restartPage", "쪽마다 새로"]]},
+        {"key": "startNumber", "label": "시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "separatorEnabled", "label": "구분선 넣기", "type": "check"},
+        {"key": "separatorLength", "label": "구분선 길이 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 300},
+        {"key": "separatorLineType", "label": "구분선 종류", "type": "choice", "choices": "line"},
+        {"key": "separatorLineWidth", "label": "구분선 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "separatorColor", "label": "구분선 색", "type": "color"},
+        {"key": "separatorMarginTop", "label": "구분선 위 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "separatorMarginBottom", "label": "구분선 아래 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "noteSpacing", "label": "각주 사이 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "numberCodeSuperscript", "label": "주석 안 번호를 작게 위로 올리기", "type": "check"}
+      ],
+      "extra": [{"key": "section", "label": "적용 범위", "type": "choice", "choices": "scope", "value": "$section"}],
+      "send": {"command": "editSection", "action": {"kind": "setNoteShape", "section": "$values.section", "endnote": false, "properties": "$changes"}}
+    },
+    "endnoteShape": {
+      "label": "미주 모양…",
+      "needs": "caret",
+      "capability": "sectionEditing",
+      "read": {"op": "documentQuery", "query": {"kind": "noteShape", "section": "$section", "endnote": true}},
+      "at": "read.data",
+      "fields": [
+        {"key": "numberFormat", "label": "번호 모양", "type": "choice", "choices": "noteNumber"},
+        {"key": "userChar", "label": "직접 정한 문자", "type": "text"},
+        {"key": "prefixChar", "label": "앞 장식 문자", "type": "text"},
+        {"key": "suffixChar", "label": "뒤 장식 문자", "type": "text"},
+        {"key": "numbering", "label": "번호 매기기", "type": "choice", "choices": [["continue", "앞 구역에 이어서"], ["restartSection", "구역마다 새로"]]},
+        {"key": "startNumber", "label": "시작 번호", "type": "number", "min": 1, "max": 65535},
+        {"key": "separatorEnabled", "label": "구분선 넣기", "type": "check"},
+        {"key": "separatorLength", "label": "구분선 길이 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 300},
+        {"key": "separatorLineType", "label": "구분선 종류", "type": "choice", "choices": "line"},
+        {"key": "separatorLineWidth", "label": "구분선 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "separatorColor", "label": "구분선 색", "type": "color"},
+        {"key": "separatorMarginTop", "label": "구분선 위 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "separatorMarginBottom", "label": "구분선 아래 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "noteSpacing", "label": "미주 사이 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "numberCodeSuperscript", "label": "주석 안 번호를 작게 위로 올리기", "type": "check"}
+      ],
+      "extra": [{"key": "section", "label": "적용 범위", "type": "choice", "choices": "scope", "value": "$section"}],
+      "send": {"command": "editSection", "action": {"kind": "setNoteShape", "section": "$values.section", "endnote": true, "properties": "$changes"}}
+    },
+    "rowAbove": {
+      "label": "위에 줄 넣기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "insertRowAbove"}}
+    },
+    "rowBelow": {
+      "label": "아래에 줄 넣기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "insertRowBelow"}}
+    },
+    "columnLeft": {
+      "label": "왼쪽에 칸 넣기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "insertColumnLeft"}}
+    },
+    "columnRight": {
+      "label": "오른쪽에 칸 넣기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "insertColumnRight"}}
+    },
+    "deleteRow": {
+      "label": "줄 지우기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "deleteRow"}}
+    },
+    "deleteColumn": {
+      "label": "칸 지우기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "deleteColumn"}}
+    },
+    "mergeCells": {
+      "label": "셀 합치기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "merge"}}
+    },
+    "unmergeCells": {
+      "label": "합친 셀 풀기",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "unmerge"}}
+    },
+    "splitCells": {
+      "label": "셀 나누기…",
+      "needs": "cell",
+      "capability": "tableGridEditing",
+      "fields": [
+        {"key": "rows", "label": "줄 수", "type": "number", "min": 1, "max": 256, "value": 1},
+        {"key": "columns", "label": "칸 수", "type": "number", "min": 1, "max": 256, "value": 2},
+        {"key": "equalRowHeight", "label": "줄 높이를 같게", "type": "check", "value": false},
+        {"key": "mergeFirst", "label": "먼저 합치고 나누기", "type": "check", "value": false}
+      ],
+      "send": {"command": "editTableGrid", "selection": "$cells", "action": {"kind": "split", "rows": "$values.rows", "columns": "$values.columns", "equalRowHeight": "$values.equalRowHeight", "mergeFirst": "$values.mergeFirst"}}
+    },
+    "cellShape": {
+      "label": "셀 모양…",
+      "needs": "cell",
+      "capability": "tableCellAppearance",
+      "read": {"op": "tableCellAppearance", "selection": "$cells"},
+      "at": "read.appearance.values",
+      "fields": [
+        {"key": "borderLeft.type", "label": "왼쪽 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderLeft.width", "label": "왼쪽 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderLeft.color", "label": "왼쪽 색", "type": "color"},
+        {"key": "borderRight.type", "label": "오른쪽 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderRight.width", "label": "오른쪽 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderRight.color", "label": "오른쪽 색", "type": "color"},
+        {"key": "borderTop.type", "label": "위 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderTop.width", "label": "위 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderTop.color", "label": "위 색", "type": "color"},
+        {"key": "borderBottom.type", "label": "아래 선", "type": "choice", "choices": "borderLine"},
+        {"key": "borderBottom.width", "label": "아래 굵기", "type": "choice", "choices": "lineWidth"},
+        {"key": "borderBottom.color", "label": "아래 색", "type": "color"},
+        {"key": "fillType", "label": "배경", "type": "choice", "choices": [["none", "없음"], ["solid", "한 가지 색"]]},
+        {"key": "fillColor", "label": "배경색", "type": "color"},
+        {"key": "verticalAlign", "label": "세로 정렬", "type": "choice", "choices": [[0, "위"], [1, "가운데"], [2, "아래"]]},
+        {"key": "textDirection", "label": "글자 방향", "type": "choice", "choices": [[0, "가로"], [1, "세로"]]},
+        {"key": "applyInnerMargin", "label": "안쪽 여백 직접 정하기", "type": "check"},
+        {"key": "paddingLeft", "label": "왼쪽 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingRight", "label": "오른쪽 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingTop", "label": "위 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingBottom", "label": "아래 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "isHeader", "label": "제목 셀", "type": "check"},
+        {"key": "cellProtect", "label": "셀 보호", "type": "check"}
+      ],
+      "extra": [{"key": "all", "label": "셀", "type": "choice", "choices": "cells", "value": false}, {"key": "borderScope", "label": "선을 바꿀 곳", "type": "choice", "choices": [["each", "셀마다"], ["outer", "바깥쪽만"], ["inner", "안쪽만"], ["asOne", "한 셀처럼"]], "value": "each"}],
+      "send": {"command": "formatTableCells", "selection": "$cells", "all": "$values.all", "borderScope": "$values.borderScope", "properties": "$changes"}
+    },
+    "tableShape": {
+      "label": "표 모양…",
+      "needs": "cell",
+      "capability": "tableObjectProperties",
+      "read": {"op": "tableObject", "page": "$caretPage", "position": "$position"},
+      "at": "read.table.properties",
+      "fields": [
+        {"key": "pageBreak", "label": "쪽 경계에서", "type": "choice", "choices": [[0, "나누지 않음"], [1, "셀 단위로 나눔"], [2, "나눔"]]},
+        {"key": "repeatHeader", "label": "제목 줄 되풀이", "type": "check"},
+        {"key": "cellSpacing", "label": "셀 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingLeft", "label": "셀 안쪽 왼쪽 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingRight", "label": "셀 안쪽 오른쪽 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingTop", "label": "셀 안쪽 위 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "paddingBottom", "label": "셀 안쪽 아래 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerLeft", "label": "표 바깥 왼쪽 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerRight", "label": "표 바깥 오른쪽 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerTop", "label": "표 바깥 위 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerBottom", "label": "표 바깥 아래 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "placement.treatAsChar", "label": "글자처럼 취급", "type": "check"},
+        {"key": "placement.textWrap", "label": "본문과의 배치", "type": "choice", "choices": [["Square", "어울림"], ["TopAndBottom", "자리 차지"], ["BehindText", "글 뒤로"], ["InFrontOfText", "글 앞으로"]]},
+        {"key": "placement.horzRelTo", "label": "가로 기준", "type": "choice", "choices": [["Paper", "종이"], ["Page", "쪽"], ["Column", "단"], ["Para", "문단"]]},
+        {"key": "placement.horzAlign", "label": "가로 정렬", "type": "choice", "choices": [["Left", "왼쪽"], ["Center", "가운데"], ["Right", "오른쪽"]]},
+        {"key": "placement.horzOffset", "label": "가로 위치 (mm)", "type": "number", "unit": "mm", "min": -2000, "max": 2000},
+        {"key": "placement.vertRelTo", "label": "세로 기준", "type": "choice", "choices": [["Paper", "종이"], ["Page", "쪽"], ["Para", "문단"]]},
+        {"key": "placement.vertAlign", "label": "세로 정렬", "type": "choice", "choices": [["Top", "위"], ["Center", "가운데"], ["Bottom", "아래"]]},
+        {"key": "placement.vertOffset", "label": "세로 위치 (mm)", "type": "number", "unit": "mm", "min": -2000, "max": 2000}
+      ],
+      "send": {"command": "setTableObjectProperties", "table": "$read.table.address", "properties": {"pageBreak": "$changes.pageBreak?", "repeatHeader": "$changes.repeatHeader?", "cellSpacing": "$changes.cellSpacing?", "paddingLeft": "$changes.paddingLeft?", "paddingRight": "$changes.paddingRight?", "paddingTop": "$changes.paddingTop?", "paddingBottom": "$changes.paddingBottom?", "outerLeft": "$changes.outerLeft?", "outerRight": "$changes.outerRight?", "outerTop": "$changes.outerTop?", "outerBottom": "$changes.outerBottom?", "placement": "$merged.placement"}}
+    },
+    "tableSize": {
+      "label": "표 크기…",
+      "needs": "cell",
+      "capability": "tableObjectProperties",
+      "read": {"op": "tableObject", "page": "$caretPage", "position": "$position"},
+      "at": "read.table.properties",
+      "fields": [
+        {"key": "tableWidth", "label": "너비 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 2000},
+        {"key": "tableHeight", "label": "높이 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 5000}
+      ],
+      "send": {"command": "resizeTableObject", "table": "$read.table.address", "width": "$changes.tableWidth?", "height": "$changes.tableHeight?"}
+    },
+    "deleteTable": {
+      "label": "표 지우기",
+      "needs": "cell",
+      "capability": "deleteTableAndPictureObjects",
+      "send": {"command": "deleteTableObject", "position": "$position"}
+    },
+    "splitTable": {
+      "label": "이 줄부터 표 나누기",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "split"}}
+    },
+    "joinTable": {
+      "label": "다음 표 이어 붙이기",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "joinNext"}}
+    },
+    "equalWidths": {
+      "label": "셀 너비를 같게",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": true, "action": {"kind": "equalizeWidths"}}
+    },
+    "equalHeights": {
+      "label": "셀 높이를 같게",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": true, "action": {"kind": "equalizeHeights"}}
+    },
+    "copyTransposed": {
+      "label": "행·열 바꿔 복사",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": true, "action": {"kind": "copyTransposed"}},
+      "done": "표를 복사했습니다. ‘행·열 바꿔 붙이기’로 붙입니다."
+    },
+    "pasteTransposed": {
+      "label": "행·열 바꿔 붙이기",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "pasteTransposed"}}
+    },
+    "transpose": {
+      "label": "표의 행과 열 바꾸기",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": true, "action": {"kind": "transpose"}}
+    },
+    "formula": {
+      "label": "계산식…",
+      "needs": "cell",
+      "capability": "tableTools",
+      "read": {"op": "documentQuery", "query": {"kind": "cellFormula", "position": "$position"}},
+      "at": "read.data.formula",
+      "fields": [
+        {"key": "formula", "label": "계산식 (예: =SUM(left), =AVERAGE(above))", "type": "text", "value": "=SUM(left)"},
+        {"key": "format", "label": "형식", "type": "choice", "choices": [["%g", "기본 형식"], ["%g,", "기본 형식, 세 자리 쉼표"], ["%.0f", "정수"], ["%.0f,", "정수, 세 자리 쉼표"], ["%.1f", "소수 1자리"], ["%.1f,", "소수 1자리, 세 자리 쉼표"], ["%.2f", "소수 2자리"], ["%.2f,", "소수 2자리, 세 자리 쉼표"]], "value": "%g"}
+      ],
+      "buttons": [
+        {"label": "넣기", "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "setFormula", "formula": "$values.formula", "format": "$values.format"}}},
+        {"label": "계산식 지우기", "destructive": true, "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "removeFormula"}}}
+      ]
+    },
+    "blockFormula": {
+      "label": "블록 계산…",
+      "needs": "cell",
+      "capability": "tableTools",
+      "fields": [
+        {"key": "function", "label": "계산", "type": "choice", "choices": [["sum", "합계"], ["average", "평균"], ["product", "곱"]], "value": "sum"},
+        {"key": "all", "label": "셀", "type": "choice", "choices": "cells", "value": true}
+      ],
+      "send": {"command": "editTableTools", "selection": "$cells", "all": "$values.all", "action": {"kind": "blockFormula", "function": "$values.function"}}
+    },
+    "recalculate": {
+      "label": "계산식 다시 계산",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": true, "action": {"kind": "recalculate"}}
+    },
+    "thousands": {
+      "label": "세 자리마다 쉼표",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "numberFormat", "change": "toggleThousands"}}
+    },
+    "addDecimal": {
+      "label": "소수 자리 늘리기",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "numberFormat", "change": "addDecimal"}}
+    },
+    "removeDecimal": {
+      "label": "소수 자리 줄이기",
+      "needs": "cell",
+      "capability": "tableTools",
+      "send": {"command": "editTableTools", "selection": "$cells", "all": false, "action": {"kind": "numberFormat", "change": "removeDecimal"}}
+    },
+    "pictureShape": {
+      "label": "그림 크기와 배치…",
+      "needs": "object",
+      "capability": "pictureObjectProperties",
+      "when": "hit.properties.placement",
+      "at": "hit.properties",
+      "fields": [
+        {"key": "width", "label": "너비 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 2000},
+        {"key": "height", "label": "높이 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 2000},
+        {"key": "transform.rotationAngle", "label": "회전 (°)", "type": "number", "min": -359, "max": 359},
+        {"key": "transform.horzFlip", "label": "좌우 뒤집기", "type": "check"},
+        {"key": "transform.vertFlip", "label": "위아래 뒤집기", "type": "check"},
+        {"key": "placement.treatAsChar", "label": "글자처럼 취급", "type": "check"},
+        {"key": "placement.textWrap", "label": "본문과의 배치", "type": "choice", "choices": [["Square", "어울림"], ["TopAndBottom", "자리 차지"], ["BehindText", "글 뒤로"], ["InFrontOfText", "글 앞으로"]]},
+        {"key": "placement.horzRelTo", "label": "가로 기준", "type": "choice", "choices": [["Paper", "종이"], ["Page", "쪽"], ["Column", "단"], ["Para", "문단"]]},
+        {"key": "placement.horzAlign", "label": "가로 정렬", "type": "choice", "choices": [["Left", "왼쪽"], ["Center", "가운데"], ["Right", "오른쪽"]]},
+        {"key": "placement.horzOffset", "label": "가로 위치 (mm)", "type": "number", "unit": "mm", "min": -2000, "max": 2000},
+        {"key": "placement.vertRelTo", "label": "세로 기준", "type": "choice", "choices": [["Paper", "종이"], ["Page", "쪽"], ["Para", "문단"]]},
+        {"key": "placement.vertAlign", "label": "세로 정렬", "type": "choice", "choices": [["Top", "위"], ["Center", "가운데"], ["Bottom", "아래"]]},
+        {"key": "placement.vertOffset", "label": "세로 위치 (mm)", "type": "number", "unit": "mm", "min": -2000, "max": 2000}
+      ],
+      "send": {"command": "updatePictureObject", "picture": "$object", "width": "$changes.width?", "height": "$changes.height?", "placement": "$merged.placement", "transform": "$merged.transform"}
+    },
+    "shapeShape": {
+      "label": "도형 크기와 배치…",
+      "needs": "object",
+      "capability": "shapeObjectProperties",
+      "when": "hit.shapeType",
+      "read": {"op": "shapeObject", "address": "$object"},
+      "at": "read.shape.properties",
+      "fields": [
+        {"key": "width", "label": "너비 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 2000},
+        {"key": "height", "label": "높이 (mm)", "type": "number", "unit": "mm", "min": 1, "max": 2000},
+        {"key": "sizeProtect", "label": "크기 고정", "type": "check"},
+        {"key": "lineType", "label": "선 종류", "type": "choice", "choices": [[0, "없음"], [1, "실선"], [2, "파선"], [3, "점선"], [4, "일점쇄선"], [5, "이점쇄선"], [6, "긴 파선"], [7, "원형 점선"], [8, "이중선"]], "optional": true},
+        {"key": "borderWidth", "label": "선 굵기 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100, "optional": true},
+        {"key": "outerMarginLeft", "label": "바깥 왼쪽 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerMarginRight", "label": "바깥 오른쪽 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerMarginTop", "label": "바깥 위 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "outerMarginBottom", "label": "바깥 아래 여백 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100},
+        {"key": "treatAsChar", "label": "글자처럼 취급", "type": "check"},
+        {"key": "textWrap", "label": "본문과의 배치", "type": "choice", "choices": [["Square", "어울림"], ["TopAndBottom", "자리 차지"], ["BehindText", "글 뒤로"], ["InFrontOfText", "글 앞으로"]]},
+        {"key": "horzRelTo", "label": "가로 기준", "type": "choice", "choices": [["Paper", "종이"], ["Page", "쪽"], ["Column", "단"], ["Para", "문단"]]},
+        {"key": "horzAlign", "label": "가로 정렬", "type": "choice", "choices": [["Left", "왼쪽"], ["Center", "가운데"], ["Right", "오른쪽"]]},
+        {"key": "horzOffset", "label": "가로 위치 (mm)", "type": "number", "unit": "mm", "min": -2000, "max": 2000},
+        {"key": "vertRelTo", "label": "세로 기준", "type": "choice", "choices": [["Paper", "종이"], ["Page", "쪽"], ["Para", "문단"]]},
+        {"key": "vertAlign", "label": "세로 정렬", "type": "choice", "choices": [["Top", "위"], ["Center", "가운데"], ["Bottom", "아래"]]},
+        {"key": "vertOffset", "label": "세로 위치 (mm)", "type": "number", "unit": "mm", "min": -2000, "max": 2000}
+      ],
+      "send": {"command": "updateShapeObject", "shape": "$object", "properties": "$changes"}
+    },
+    "shapeText": {
+      "label": "도형 안에 글 쓰기",
+      "needs": "object",
+      "capability": "shapeTextEditing",
+      "when": "state.canEditText",
+      "send": {"command": "editShapeText", "shape": "$object"}
+    },
+    "deleteObject": {
+      "label": "개체 지우기",
+      "needs": "object",
+      "capability": "objectArrange",
+      "when": "state.canDelete",
+      "send": {"command": "arrangeObjects", "action": {"kind": "delete", "object": "$object"}}
+    },
+    "front": {
+      "label": "맨 앞으로",
+      "needs": "object",
+      "capability": "objectArrange",
+      "send": {"command": "arrangeObjects", "action": {"kind": "order", "object": "$object", "to": "front"}},
+      "when": "state.canOrder"
+    },
+    "forward": {
+      "label": "앞으로",
+      "needs": "object",
+      "capability": "objectArrange",
+      "send": {"command": "arrangeObjects", "action": {"kind": "order", "object": "$object", "to": "forward"}},
+      "when": "state.canOrder"
+    },
+    "backward": {
+      "label": "뒤로",
+      "needs": "object",
+      "capability": "objectArrange",
+      "send": {"command": "arrangeObjects", "action": {"kind": "order", "object": "$object", "to": "backward"}},
+      "when": "state.canOrder"
+    },
+    "back": {
+      "label": "맨 뒤로",
+      "needs": "object",
+      "capability": "objectArrange",
+      "send": {"command": "arrangeObjects", "action": {"kind": "order", "object": "$object", "to": "back"}},
+      "when": "state.canOrder"
+    },
+    "group": {
+      "label": "고른 개체 묶기",
+      "needs": "objects",
+      "capability": "objectArrange",
+      "send": {"command": "arrangeObjects", "action": {"kind": "group", "objects": "$objects"}}
+    },
+    "ungroup": {
+      "label": "개체 풀기",
+      "needs": "object",
+      "capability": "objectArrange",
+      "send": {"command": "arrangeObjects", "action": {"kind": "ungroup", "object": "$object"}},
+      "when": "state.canUngroup"
+    },
+    "caption": {
+      "label": "캡션…",
+      "needs": "object",
+      "capability": "objectArrange",
+      "when": "state.canCaption",
+      "read": {"op": "documentQuery", "query": {"kind": "objectState", "object": "$object"}},
+      "at": "read.data.caption.layout",
+      "fields": [
+        {"key": "side", "label": "위치", "type": "choice", "choices": "side", "value": "bottom"},
+        {"key": "align", "label": "세로 정렬 (옆 캡션)", "type": "choice", "choices": "captionAlign", "value": "top"},
+        {"key": "width", "label": "너비 (mm, 옆 캡션)", "type": "number", "unit": "mm", "min": 1, "max": 1000, "value": 8504},
+        {"key": "spacing", "label": "개체와의 간격 (mm)", "type": "number", "unit": "mm", "min": 0, "max": 100, "value": 850}
+      ],
+      "buttons": [
+        {"label": "넣거나 고치기", "send": {"command": "arrangeObjects", "action": {"kind": "setCaption", "object": "$object", "layout": "$merged"}}},
+        {"label": "캡션 지우기", "destructive": true, "send": {"command": "arrangeObjects", "action": {"kind": "removeCaption", "object": "$object"}}}
+      ]
+    },
+    "chart": {
+      "label": "차트 데이터…",
+      "needs": "object",
+      "capability": "objectArrange",
+      "when": "state.chart",
+      "read": {"op": "documentQuery", "query": {"kind": "chartData", "chart": "$state.chart"}},
+      "at": "read.data",
+      "fields": [{"key": "data", "label": "항목과 계열 (첫 줄은 계열 이름, 칸 사이는 탭)", "type": "chart", "at": ""}],
+      "send": {"command": "arrangeObjects", "action": {"kind": "setChartData", "chart": "$state.chart", "data": "$values.data"}}
+    }
+  }
+}

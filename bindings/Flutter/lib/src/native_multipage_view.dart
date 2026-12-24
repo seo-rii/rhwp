@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import 'native_document.dart';
 import 'native_document_view.dart';
+import 'native_editing_menus.dart';
 import 'native_editor_controller.dart';
 import 'native_editor_view.dart';
 import 'native_ffi.dart';
@@ -120,6 +121,7 @@ class NativePagedDocumentView extends StatefulWidget {
     this.maxPages = 256,
     this.onViewportReady,
     this.onControllerChanged,
+    this.editing,
   });
   final NativeDocument document;
   final NativePagedViewportController? controller;
@@ -130,6 +132,9 @@ class NativePagedDocumentView extends StatefulWidget {
   final bool editable;
   final int maxPages;
   final ValueChanged<NativeEditorController?>? onControllerChanged;
+
+  /// Adds the shared editing menu: its shortcuts, a context menu and dialogs.
+  final NativeEditingHost? editing;
 
   /// The shared layout and (for CPU) decoded batch are ready for Flutter paint.
   /// GPU publication has its own controller state; this is not consumer completion.
@@ -497,6 +502,7 @@ class _NativePagedDocumentViewState extends State<NativePagedDocumentView> {
                 backgroundBuilder: background,
                 onCaretChanged: _controller._follow,
                 onControllerChanged: widget.onControllerChanged,
+                editing: widget.editing,
               )
             else
               background(context),

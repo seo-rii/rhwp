@@ -322,7 +322,32 @@ import AppKit
         }
     }
 
+    override func rightMouseDown(with event: NSEvent) { openContextMenu(at: convert(event.locationInWindow, from: nil)) }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let caret = nativeCaret else { return false }
+        openContextMenu(at: CGPoint(x: caret.midX, y: caret.midY), keepsCaret: true)
+        return true
+    }
+
+    private func openContextMenu(at point: CGPoint, keepsCaret: Bool = false) {
+        guard displayedState?.pageCountComplete == true, let editor, !editor.isSelectingPageContent, let session,
+              let (page, at) = pagePoint(at: point) else { return }
+        window?.makeFirstResponder(self)
+        Task { @MainActor [weak self] in
+            do {
+                let object = try await session.object(page: page, x: at.x, y: at.y)
+                if object == nil, !keepsCaret, !session.hasTextSelection, session.cells == nil {
+                    try await session.submitSelection(page: page, x: at.x, y: at.y, extend: false).value
+                }
+                guard let self, !invalidated else { return }
+                editor.contextMenu(for: object).popUp(positioning: nil, at: point, in: self)
+            } catch { self?.editor?.report(error) }
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) { return rightMouseDown(with: event) }
         guard displayedState?.pageCountComplete == true else { return }
         if let mode = editor?.pageContent {
             window?.makeFirstResponder(mode.text)
@@ -363,14 +388,22 @@ import AppKit
         Task { @MainActor [weak self] in
             do {
                 try await work.value
-                if reveal, let self, let rect = nativeCaret, !visibleRect.contains(rect) { scrollToVisible(rect.insetBy(dx: -5, dy: -8)) }
+                if reveal { self?.revealCaret() }
             } catch { self?.editor?.report(error) }
         }
+    }
+
+    func revealCaret() {
+        if let rect = nativeCaret, !visibleRect.contains(rect) { scrollToVisible(rect.insetBy(dx: -5, dy: -8)) }
     }
 
     override func keyDown(with event: NSEvent) {
         guard editor?.isSelectingPageContent != true else { return }
         guard session?.state?.selection != nil else { super.keyDown(with: event); return }
+        // Cocoa sends the same command for Return and Shift-Return.
+        if [36, 76].contains(event.keyCode), !hasMarkedText(),
+           event.modifierFlags.intersection([.shift, .command, .control, .option]) == .shift,
+           handleEditorCommand("insertLineBreak:") { return }
         interpretKeyEvents([event])
     }
 

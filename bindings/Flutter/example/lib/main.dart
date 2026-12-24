@@ -23,6 +23,7 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
       _gpuDetached ? null : _gpuSession?.controller;
   NativeDocumentLifecycle? _lifecycle;
   NativeEditorController? _editor;
+  NativeEditingHost? _editing;
   String? _error;
   bool _busy = true;
 
@@ -70,6 +71,11 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
           : await bundle.connect();
       document = await NativeDocument.connect(transport);
       await document.newDocument();
+      final catalog = await NativeEditingCatalog.load();
+      _editing ??= NativeEditingHost(
+        catalog,
+        visiblePage: () => _pages.currentPage,
+      );
       if (const bool.fromEnvironment('RHWP_GPU')) {
         final platform = NativeTexturePlatform.current(
           preferContinuous: const bool.fromEnvironment('RHWP_GPU_CONTINUOUS'),
@@ -330,6 +336,60 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
     return identical(lifecycle, _lifecycle) && lifecycle.isClosed;
   }
 
+  /// Writes a copy in another format. The open document keeps its own file.
+  Future<void> _export(String format, String extension) => _edit(() async {
+    final editor = _editor;
+    final path = await _askPath('내보낼 $extension 파일 경로');
+    if (editor == null || path == null) return;
+    if (await File(path).exists() &&
+        !await _approve('기존 파일을 교체합니다.', '선택한 파일을 내보낸 문서로 교체하시겠습니까?')) {
+      return;
+    }
+    await File(path).writeAsBytes(await editor.exportMarkup(format));
+  });
+
+  Future<void> _insertPicture() => _edit(() async {
+    final editor = _editor;
+    final path = await _askPath('넣을 PNG/JPEG 그림 경로');
+    if (editor == null || path == null) return;
+    await editor.insertPicture(await File(path).readAsBytes());
+  });
+
+  Future<void> _edit(Future<void> Function() action) async {
+    setState(() => _error = null);
+    try {
+      await action();
+    } catch (error) {
+      if (mounted) setState(() => _error = nativeEditingErrorText(error));
+    }
+  }
+
+  /// The app's own menu, beside the ones for editing.
+  Widget _fileMenu(NativeEditorController? editor) {
+    bool can(String capability) => editor?.supports(capability) == true;
+    return SubmenuButton(
+      menuChildren: [
+        MenuItemButton(
+          onPressed: can('insertPicture') ? _insertPicture : null,
+          child: const Text('그림 넣기…'),
+        ),
+        MenuItemButton(
+          onPressed: can('maxDocumentMarkupBytes')
+              ? () => _export('html', 'HTML')
+              : null,
+          child: const Text('HTML로 내보내기…'),
+        ),
+        MenuItemButton(
+          onPressed: can('documentDocxExport')
+              ? () => _export('docx', 'Word')
+              : null,
+          child: const Text('Word로 내보내기…'),
+        ),
+      ],
+      child: const Text('파일'),
+    );
+  }
+
   Widget _documentView() {
     final view = NativePagedDocumentView(
       document: _document!,
@@ -337,6 +397,7 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
       gpuController: _texture,
       editable: _document!.transport.capabilities['atomicImeEdits'] == true,
       onControllerChanged: (editor) => _editor = editor,
+      editing: _editing,
       onViewportReady: (_) {
         if (mounted) setState(() {});
       },
@@ -420,6 +481,25 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
                   ),
               ],
             ),
+          if (_document != null && _editing != null)
+            ListenableBuilder(
+              listenable: _editing!,
+              builder: (context, _) => Column(
+                children: [
+                  NativeEditingMenuBar(
+                    host: _editing!,
+                    leading: [_fileMenu(_editing!.editor)],
+                    enabled: !_busy && _lifecycle?.isBusy != true,
+                  ),
+                  // Always one line, so that the page does not move while dragging.
+                  Text(
+                    [?_editing!.place, ?_editing!.notice].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
           if (_lifecycle?.sourcePath != null) Text(_lifecycle!.sourcePath!),
           if (_document != null)
             Wrap(
@@ -496,6 +576,7 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
 
   @override
   void dispose() {
+    _editing?.dispose();
     _path.dispose();
     _pages.dispose();
     _lifecycle?.removeListener(_lifecycleChanged);

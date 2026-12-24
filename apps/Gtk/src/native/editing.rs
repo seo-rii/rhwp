@@ -1,5 +1,10 @@
 pub mod accessibility;
+pub(super) mod actions;
+pub(super) mod clipboard;
 pub(super) mod features;
+pub(super) mod history;
+#[cfg(test)]
+mod live_tests;
 pub(super) mod objects;
 pub(super) mod recovery;
 
@@ -7,6 +12,7 @@ use super::{Document, Page, Worker};
 use crate::file_store::{MAX_DOCUMENT_BYTES, SourceFile};
 use crate::viewport::Rect;
 use anyhow::{Context, Result, bail, ensure};
+pub use clipboard::{Copied, Pasted};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -28,6 +34,24 @@ struct Position {
     paragraph: u32,
     scalar_offset: u32,
     cell_path: Vec<CellPathEntry>,
+    /// Which side of an inline object the caret is on. Older libraries omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline_affinity: Option<Value>,
+}
+
+impl Position {
+    /// Both positions are in different cells of one table.
+    fn shares_table(&self, other: &Self) -> bool {
+        let (Some((cell, outer)), Some((other_cell, other_outer))) =
+            (self.cell_path.split_last(), other.cell_path.split_last())
+        else {
+            return false;
+        };
+        (self.section, self.paragraph) == (other.section, other.paragraph)
+            && outer == other_outer
+            && cell.control == other_cell.control
+            && cell.cell != other_cell.cell
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -62,6 +86,39 @@ pub struct Overlay {
     pub rects: Vec<SelectionRect>,
 }
 
+impl Selection {
+    /// The innermost table around the caret, as a source for the clipboard.
+    pub fn table_source(&self) -> Value {
+        json!({"kind": "table", "position": self.focus})
+    }
+}
+
+/// Text outside the body that is being edited: a header, footer or note.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Story {
+    kind: String,
+    /// A longer cell path is inside a table or text box of this story.
+    path_length: usize,
+    #[serde(skip)]
+    page: u32,
+}
+
+impl Story {
+    fn is_header_footer(&self) -> bool {
+        matches!(self.kind.as_str(), "header" | "footer")
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "header" => "머리말",
+            "footer" => "꼬리말",
+            "footnote" => "각주",
+            _ => "미주",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EditorView {
     pub selection: Option<Selection>,
@@ -70,7 +127,11 @@ pub struct EditorView {
     pub composing: bool,
     pub has_selection: bool,
     pub collapsed_caret: bool,
+    /// The caret is in a table cell or text box, not merely in a header or note.
     pub in_cell: bool,
+    pub story: Option<Story>,
+    pub cells: Option<actions::Cells>,
+    pub overwrite: bool,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +192,9 @@ impl WordContext {
         }
         let mut anchor = self.position.clone();
         let mut focus = self.position;
+        // 낱말 끝은 다른 글자 위치이므로 커서가 지나온 개체 수를 물려받지 않는다.
+        anchor.inline_affinity = None;
+        focus.inline_affinity = None;
         anchor.scalar_offset = self
             .absolute_start_scalar
             .checked_add(bounds.0)
@@ -159,19 +223,27 @@ pub enum Edit {
     Command(Value),
     Undo,
     Redo,
+    ToggleOverwrite,
     Clipboard {
         cut: bool,
     },
     Paste {
         target: (Page, Selection),
-        text: String,
+        content: Pasted,
     },
+}
+
+impl Edit {
+    /// Anything but these two ends the choice of table cells.
+    fn leaves_cells(&self) -> bool {
+        !matches!(self, Self::FinishComposition { .. } | Self::ToggleOverwrite)
+    }
 }
 
 pub struct EditReceipt {
     pub page: Page,
     pub editor: EditorView,
-    pub clipboard: Option<String>,
+    pub clipboard: Option<Copied>,
     pub error: Option<String>,
 }
 
@@ -238,8 +310,29 @@ impl Worker {
         Ok(())
     }
 
-    fn apply_edit(&mut self, edit: Edit, page: u32, stop: &AtomicBool) -> Result<Option<String>> {
+    fn apply_edit(&mut self, edit: Edit, page: u32, stop: &AtomicBool) -> Result<Option<Copied>> {
         let mut info = self.read_editor(stop)?;
+        if let Some(cells) = self.cells.take_if(|_| edit.leaves_cells()) {
+            let refused = match &edit {
+                Edit::Clipboard { .. } => true,
+                Edit::Command(command) => matches!(
+                    command["command"].as_str(),
+                    Some("deleteBackward" | "deleteForward")
+                ),
+                _ => false,
+            };
+            if refused {
+                // Acting on the one cell with the caret would not be what is shown.
+                self.cells = Some(cells);
+                bail!(
+                    "여러 칸을 고른 동안에는 글을 지우거나 복사할 수 없습니다. 한 칸 안의 글을 골라 주세요."
+                );
+            }
+        }
+        if matches!(edit, Edit::ToggleOverwrite) {
+            self.overwrite = !self.overwrite;
+            return Ok(None);
+        }
         if let Edit::Accessible(snapshot, selection) = edit {
             ensure!(
                 snapshot.index == page
@@ -266,13 +359,33 @@ impl Worker {
             if info.composition_id.is_some() {
                 info = self.read_editor(stop)?;
             }
-            let hit = self.current(json!({"op": "hitTest", "page": page, "x": x, "y": y}), stop)?;
-            let focus: Position = serde_json::from_value(hit["hit"]["position"].clone())?;
-            let anchor = info
+            let dragged = info
                 .selection
                 .as_ref()
                 .filter(|_| mode == PointSelection::Extend)
-                .map_or_else(|| focus.clone(), |selection| selection.anchor.clone());
+                .map(|selection| selection.anchor.clone());
+            if mode == PointSelection::Word && self.enter_story(&info, page, x, y, stop)? {
+                return Ok(None);
+            }
+            let mut request = json!({"op": "hitTest", "page": page, "x": x, "y": y});
+            if let Some(story) = &self.story {
+                request["headerFooter"] = story.is_header_footer().into();
+                // A drag that began in a header or note stays inside it.
+                if let Some(anchor) = dragged
+                    .as_ref()
+                    .filter(|anchor| anchor.cell_path.len() == story.path_length)
+                {
+                    request["within"] = json!(anchor);
+                }
+            }
+            let hit = self.current(request, stop)?;
+            let focus: Position = serde_json::from_value(hit["hit"]["position"].clone())?;
+            if let Some(anchor) = &dragged
+                && anchor.shares_table(&focus)
+            {
+                return self.drag_cells(page, anchor, &focus, stop).map(|()| None);
+            }
+            let anchor = dragged.unwrap_or_else(|| focus.clone());
             let op = if info.selection.is_some() {
                 "setSelection"
             } else {
@@ -295,6 +408,12 @@ impl Worker {
             info.selection.is_some(),
             "편집할 본문이나 표의 셀을 클릭해 주세요."
         );
+        if let Edit::Paste { target, content } = edit {
+            info.check_paste_target(page, &target)?;
+            self.preferred_x = None;
+            self.paste(content, stop)?;
+            return Ok(None);
+        }
         let command = match edit {
             Edit::Preedit(text) if text.is_empty() => {
                 self.finish_composition(info.composition_id, false, stop)?;
@@ -303,10 +422,18 @@ impl Worker {
             Edit::Preedit(text) => {
                 let id = match info.composition_id {
                     Some(id) => id,
-                    None => self.edit_command(json!({"op": "beginComposition"}), stop)?["outcome"]
-                        ["compositionId"]
-                        .as_u64()
-                        .context("한글 조합을 시작할 수 없습니다.")?,
+                    None => {
+                        let over = self.overwrite
+                            && info.selection.as_ref().is_some_and(|s| s.anchor == s.focus);
+                        let op = if over {
+                            "beginOverwriteComposition"
+                        } else {
+                            "beginComposition"
+                        };
+                        self.edit_command(json!({"op": op}), stop)?["outcome"]["compositionId"]
+                            .as_u64()
+                            .context("한글 조합을 시작할 수 없습니다.")?
+                    }
                 };
                 self.preferred_x = None;
                 json!({"op": "updateComposition", "compositionId": id, "text": text})
@@ -320,6 +447,8 @@ impl Worker {
                 self.finish_composition(Some(id), true, stop)?;
                 return Ok(None);
             }
+            Edit::Insert(text) if self.overwrite => json!({"op": "executeCommand",
+                "command": {"command": "overwriteText", "text": text}}),
             Edit::Insert(text) => json!({"op": "replace", "text": text}),
             Edit::Undo if info.composition_id.is_some() => {
                 self.finish_composition(info.composition_id, false, stop)?;
@@ -334,22 +463,22 @@ impl Worker {
                 json!({"op": "executeCommand", "command": command})
             }
             Edit::Clipboard { cut } => {
-                json!({"op": if cut { "cutSelection" } else { "copySelection" }})
+                self.finish_composition(info.composition_id, true, stop)?;
+                self.preferred_x = None;
+                return self.copy_selection(cut, stop);
             }
-            Edit::Paste { target, text } => {
-                info.check_paste_target(page, &target)?;
-                json!({"op": "pasteText", "text": text})
-            }
-            Edit::Accessible(..) | Edit::FinishComposition { .. } | Edit::Point { .. } => {
-                unreachable!()
-            }
+            Edit::Accessible(..)
+            | Edit::FinishComposition { .. }
+            | Edit::Point { .. }
+            | Edit::Paste { .. }
+            | Edit::ToggleOverwrite => unreachable!(),
         };
         if info.composition_id.is_some() && command["op"] != "updateComposition" {
             self.finish_composition(info.composition_id, true, stop)?;
         }
         let response = self.edit_command(command, stop)?;
         self.preferred_x = response["preferredX"].as_f64();
-        Ok(response["payload"]["plainText"].as_str().map(str::to_owned))
+        Ok(None)
     }
 
     fn editor_receipt(
@@ -360,19 +489,51 @@ impl Worker {
     ) -> Result<EditReceipt> {
         let info = self.read_editor(stop)?;
         let mut overlay = Overlay::default();
+        let previous = self.story.take();
         if let Some(selection) = &info.selection {
-            let caret = self.current(
-                json!({"op": "caretRect", "position": selection.focus}),
-                stop,
-            )?;
-            overlay.caret = serde_json::from_value(caret["caret"].clone())?;
+            let mut request = json!({"op": "caretRect", "position": selection.focus});
+            // A header is drawn on many pages; keep the caret on the one being edited.
+            if let Some(story) = previous
+                .as_ref()
+                .filter(|story| selection.focus.cell_path.len() >= story.path_length)
+            {
+                request["page"] = story.page.min(info.document.page_count - 1).into();
+            }
+            let caret = match self.current(request.clone(), stop) {
+                Err(_) if request["page"].is_u64() => {
+                    request.as_object_mut().unwrap().remove("page");
+                    self.current(request, stop)
+                }
+                caret => caret,
+            };
+            match caret {
+                Ok(caret) => {
+                    overlay.caret = serde_json::from_value(caret["caret"].clone())?;
+                    self.story = caret["caret"]
+                        .get("story")
+                        .map(|story| serde_json::from_value::<Option<Story>>(story.clone()))
+                        .transpose()?
+                        .flatten();
+                    if let (Some(story), Some(caret)) = (&mut self.story, overlay.caret) {
+                        story.page = caret.page;
+                    }
+                }
+                // A new header may not be drawn on any page yet.
+                Err(_) if !selection.focus.cell_path.is_empty() => self.story = previous,
+                Err(error) => return Err(error),
+            }
             if selection.anchor != selection.focus {
-                let rects = self.current(
-                    json!({"op": "selectionRects", "selection": selection}),
-                    stop,
-                )?;
+                let mut request = json!({"op": "selectionRects", "selection": selection});
+                if let Some(story) = &self.story {
+                    request["page"] = story.page.into();
+                }
+                let rects = self.current(request, stop)?;
                 overlay.rects = serde_json::from_value(rects["rects"].clone())?;
             }
+        }
+        self.keep_cells(&info);
+        if let Some(cells) = &self.cells {
+            overlay.rects = cells.rects();
         }
         let page = if follow_caret {
             overlay.caret.map_or(page, |caret| caret.page)
@@ -389,10 +550,13 @@ impl Worker {
                 composing: info.composition_id.is_some(),
                 has_selection: info.selection.is_some(),
                 collapsed_caret: info.selection.as_ref().is_some_and(|s| s.anchor == s.focus),
-                in_cell: info
-                    .selection
-                    .as_ref()
-                    .is_some_and(|selection| !selection.focus.cell_path.is_empty()),
+                in_cell: info.selection.as_ref().is_some_and(|selection| {
+                    let outside = self.story.as_ref().map_or(0, |story| story.path_length);
+                    selection.focus.cell_path.len() > outside
+                }),
+                story: self.story.clone(),
+                cells: self.cells.clone(),
+                overwrite: self.overwrite,
             },
             clipboard: None,
             error: None,
@@ -576,6 +740,30 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_selects_cells_only_between_cells_of_one_table() {
+        let at = |paragraph: u32, path: &[(u32, u32)]| -> Position {
+            let path: Vec<_> = path
+                .iter()
+                .map(|(control, cell)| json!({"control": control, "cell": cell, "paragraph": 0}))
+                .collect();
+            serde_json::from_value(json!({"section": 0, "paragraph": paragraph,
+                "scalarOffset": 0, "cellPath": path}))
+            .unwrap()
+        };
+        assert!(at(1, &[(0, 0)]).shares_table(&at(1, &[(0, 3)])));
+        assert!(at(1, &[(0, 2), (1, 0)]).shares_table(&at(1, &[(0, 2), (1, 1)])));
+        for other in [
+            at(1, &[]),
+            at(1, &[(0, 0)]),
+            at(1, &[(1, 3)]),
+            at(2, &[(0, 3)]),
+            at(1, &[(0, 3), (0, 0)]),
+        ] {
+            assert!(!at(1, &[(0, 0)]).shares_table(&other));
+        }
+    }
+
+    #[test]
     fn unicode_boundaries_keep_native_scalar_offsets_and_table_position() {
         let position = Position {
             section: 2,
@@ -586,6 +774,7 @@ mod tests {
                 cell: 2,
                 paragraph: 1,
             }],
+            inline_affinity: None,
         };
         for (cursor, expected) in [
             (0, (100, 102)),

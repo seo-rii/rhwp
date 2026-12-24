@@ -92,7 +92,7 @@ fn resolve_shape<'a>(
     Ok((shape, editable))
 }
 
-fn supports_text(shape: &ShapeObject) -> bool {
+pub(super) fn supports_text(shape: &ShapeObject) -> bool {
     matches!(
         shape,
         ShapeObject::Rectangle(_)

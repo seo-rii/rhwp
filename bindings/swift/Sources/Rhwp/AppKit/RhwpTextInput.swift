@@ -130,13 +130,19 @@ extension RhwpDocumentCanvas {
     func handleEditorCommand(_ name: String) -> Bool {
         guard let session else { return false }
         if name == "cancelOperation:" {
-            guard hasMarkedText() else { return false }
+            guard hasMarkedText() else {
+                guard session.story != nil else { return false }
+                editor?.start(EditingRequest(name: "leaveStory"))
+                return true
+            }
             if var projection = input { projection.marked = nil; projectedInput = projection }
             finishInput(session.submitCompositionEnd(cancel: true))
             return true
         }
         if hasMarkedText() { unmarkText() }
         let extend = name.contains("AndModifySelection")
+        func supports(_ feature: String) -> Bool { session.features.contains(feature) }
+        var arguments: [String: Any] = [:]
         let command: String
         switch name.replacingOccurrences(of: "AndModifySelection", with: "") {
         case "moveLeft:", "moveBackward:": command = "moveLeft"
@@ -147,18 +153,36 @@ extension RhwpDocumentCanvas {
         case "moveToEndOfLine:", "moveToEndOfParagraph:": command = "end"
         case "deleteBackward:": command = "deleteBackward"
         case "deleteForward:": command = "deleteForward"
+        case "moveWordLeft:" where supports("wordEditing"), "moveWordBackward:" where supports("wordEditing"):
+            command = "moveWordLeft"
+        case "moveWordRight:" where supports("wordEditing"), "moveWordForward:" where supports("wordEditing"):
+            command = "moveWordRight"
+        case "deleteWordBackward:" where supports("wordEditing"): command = "deleteWordBackward"
+        case "deleteWordForward:" where supports("wordEditing"): command = "deleteWordForward"
+        case "moveToBeginningOfDocument:" where supports("documentEdgeMovement"): command = "moveDocumentStart"
+        case "moveToEndOfDocument:" where supports("documentEdgeMovement"): command = "moveDocumentEnd"
+        case "insertLineBreak:" where supports("insertTextControls"):
+            command = "insertTextControl"
+            arguments["control"] = "lineBreak"
         case "insertNewline:", "insertLineBreak:": command = "splitParagraph"
         case "insertTab:", "insertBacktab:":
-            let focus = session.state?.selection?["focus"] as? [String: Any]
-            if (focus?["cellPath"] as? [Any])?.isEmpty == false {
-                observe(session.submitEdit("executeCommand", ["command": ["command": "navigateTableCell",
-                    "direction": name == "insertBacktab:" ? "previous" : "next"]]), reveal: true)
-            } else if name == "insertBacktab:" { window?.selectPreviousKeyView(self) }
-            else { window?.selectNextKeyView(self) }
-            return true
+            let back = name == "insertBacktab:"
+            if session.isInCell {
+                // The last cell gets a new row below it.
+                command = !back && supports("tabKeyCommands") ? "advanceTableCell" : "navigateTableCell"
+                if command == "navigateTableCell" { arguments["direction"] = back ? "previous" : "next" }
+            } else if back, supports("tabKeyCommands") {
+                command = "setHangingIndent"
+            } else if !back, supports("insertTextControls") {
+                command = "insertTextControl"
+                arguments["control"] = "tab"
+            } else {
+                if back { window?.selectPreviousKeyView(self) } else { window?.selectNextKeyView(self) }
+                return true
+            }
         default: return false
         }
-        var arguments: [String: Any] = ["command": command]
+        arguments["command"] = command
         if extend { arguments["extendSelection"] = true }
         observe(session.submitEdit("executeCommand", ["command": arguments]), reveal: true)
         return true

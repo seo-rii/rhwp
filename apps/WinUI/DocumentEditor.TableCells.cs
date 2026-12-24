@@ -77,8 +77,8 @@ public sealed partial class DocumentEditor
             return false;
 
         if (args.Key == VirtualKey.F5 &&
-            (selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus is { CellPath.Length: > 0 } focus &&
-                !InShapeParagraph(focus))))
+            (selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus is { } focus &&
+                InTableCell(focus) && !InShapeParagraph(focus))))
         {
             EnqueueDirectEdit(AdvanceTableCellBlockAsync);
             return true;
@@ -95,6 +95,9 @@ public sealed partial class DocumentEditor
             _ = RunTableToolbarEditAsync(args.Key == VirtualKey.M ? "merge" : "split");
             return true;
         }
+
+        if (TryHandleTableToolKey(args.Key, control: false, IsKeyPressed(VirtualKey.Shift)))
+            return true;
 
         if (args.Key is VirtualKey.Escape or VirtualKey.Enter)
         {

@@ -1911,6 +1911,7 @@ impl DocumentCore {
         use crate::document_core::helpers::{json_bool, json_i32};
 
         let path = Self::parse_cell_path_json(cell_path_json)?;
+        self.remember_inline_object(section_idx, parent_para_idx, &path, inner_control_idx);
         let restrict_change = json_bool(props_json, "restrictInPage");
         let restrict_enabled_by_this_call = restrict_change.unwrap_or(false);
         let clamp_horz =
@@ -2028,6 +2029,24 @@ impl DocumentCore {
             inner_control_idx,
             |c| matches!(c, Control::Shape(_)),
             "도형이",
+        )
+    }
+
+    /// 표 셀·글상자 안 수식 삭제 (cell_path 기반).
+    pub fn delete_cell_equation_control_by_path_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        cell_path_json: &str,
+        inner_control_idx: usize,
+    ) -> Result<String, HwpError> {
+        self.delete_cell_control_by_path_native(
+            section_idx,
+            parent_para_idx,
+            cell_path_json,
+            inner_control_idx,
+            |c| matches!(c, Control::Equation(_)),
+            "수식이",
         )
     }
 
@@ -2156,6 +2175,7 @@ impl DocumentCore {
     ) -> Result<String, HwpError> {
         self.validate_image_fill_reference(props_json)?;
         let path = Self::parse_cell_path_json(cell_path_json)?;
+        self.remember_inline_object(section_idx, parent_para_idx, &path, inner_control_idx);
         let caption_styles = self.resolve_render_styles();
         let (dpi, hwp3_layout) = (self.dpi, self.document.layout_profile().hwp3_layout());
         let caption_changed = {

@@ -27,6 +27,7 @@ impl State {
                 work,
                 Work::Open(..)
                     | Work::OpenRecovery(_)
+                    | Work::OpenVersion(_)
                     | Work::New
                     | Work::PageSizes(..)
                     | Work::LayoutProgress(_)

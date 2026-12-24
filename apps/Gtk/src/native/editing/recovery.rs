@@ -25,13 +25,13 @@ const MAX_ENVELOPE_BYTES: u64 =
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum RecoveryFormat {
+pub(super) enum RecoveryFormat {
     Hwpx,
     Hwp,
 }
 
 impl RecoveryFormat {
-    fn matches_bytes(self, bytes: &[u8]) -> bool {
+    pub(super) fn matches_bytes(self, bytes: &[u8]) -> bool {
         match self {
             Self::Hwpx => bytes.starts_with(b"PK\x03\x04"),
             Self::Hwp => bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
@@ -102,7 +102,7 @@ impl RecoveryFile {
     }
 
     pub fn candidates() -> Result<Vec<Self>> {
-        let directory = recovery_directory()?;
+        let directory = private_directory("recovery")?;
         let mut candidates = Vec::new();
         for path in checkpoints(&directory)? {
             let lock_path = path.with_extension("lock");
@@ -182,17 +182,8 @@ impl Worker {
             .or_else(|| previous.map(|file| file.name.clone()))
             .or_else(|| self.import_name.clone())
             .unwrap_or_else(|| "제목 없는 문서".into());
-        let (format, bytes) =
-            if let Some(bytes) = self.recovery_bytes(&info, RecoveryFormat::Hwpx, stop)? {
-                (RecoveryFormat::Hwpx, bytes)
-            } else {
-                (
-                    RecoveryFormat::Hwp,
-                    self.recovery_bytes(&info, RecoveryFormat::Hwp, stop)?
-                        .context("편집 내용을 손실 없이 복구 사본에 저장할 수 없습니다.")?,
-                )
-            };
-        let directory = recovery_directory()?;
+        let (format, bytes) = self.document_copy(&info, stop)?;
+        let directory = private_directory("recovery")?;
         let lease = match previous {
             Some(file) => file.lease.clone(),
             None => {
@@ -224,6 +215,20 @@ impl Worker {
             modified: SystemTime::now(),
             captured: Some(target),
         })
+    }
+
+    /// The whole document in the first format that loses nothing.
+    pub(super) fn document_copy(
+        &self,
+        info: &EditorInfo,
+        stop: &AtomicBool,
+    ) -> Result<(RecoveryFormat, Vec<u8>)> {
+        for format in [RecoveryFormat::Hwpx, RecoveryFormat::Hwp] {
+            if let Some(bytes) = self.recovery_bytes(info, format, stop)? {
+                return Ok((format, bytes));
+            }
+        }
+        anyhow::bail!("편집 내용을 손실 없이 사본에 저장할 수 없습니다.")
     }
 
     fn recovery_bytes(
@@ -288,7 +293,7 @@ impl Worker {
             status["kind"] == "saveStatus"
                 && status["documentId"].as_u64() == Some(target.document_id)
                 && status["status"]["revision"].as_u64() == Some(target.revision)
-                && status["isDirty"] == true,
+                && status["isDirty"] == info.is_dirty,
             "복구 사본 저장 후 편집 상태를 확인할 수 없습니다."
         );
         Ok(copied)
@@ -299,12 +304,16 @@ impl Worker {
         recovery: &RecoveryFile,
         stop: &AtomicBool,
     ) -> Result<EditReceipt> {
+        self.open_copy(&recovery.read()?, stop)
+    }
+
+    /// Opens a copy as an unsaved document without a file of its own.
+    pub(super) fn open_copy(&mut self, bytes: &[u8], stop: &AtomicBool) -> Result<EditReceipt> {
         let capabilities = self.api.response(unsafe { (self.api.capabilities)() })?;
         ensure!(
             capabilities["recoveryOpen"] == true,
             "이 Native 라이브러리는 복구 문서 열기를 지원하지 않습니다."
         );
-        let bytes = recovery.read()?;
         ensure!(
             !stop.load(Ordering::Relaxed),
             "복구 문서 열기를 취소했습니다."
@@ -314,7 +323,7 @@ impl Worker {
             self.api.send(
                 json!({"op": "workerOpenRecovery", "worker": self.handle,
             "replace": replace}),
-                &bytes,
+                bytes,
             )?,
             stop,
         )?;
@@ -331,20 +340,21 @@ impl Worker {
     }
 }
 
-fn recovery_directory() -> Result<PathBuf> {
+/// A folder in this app's data that only the current user can read.
+pub(super) fn private_directory(name: &str) -> Result<PathBuf> {
     let app = glib::user_data_dir().join("kr.rhwp.GtkViewer");
     fs::create_dir_all(&app)?;
-    let directory = app.join("recovery");
+    let directory = app.join(name);
     match DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error).context("복구 폴더를 만들 수 없습니다."),
+        Err(error) => return Err(error).context("문서 사본 폴더를 만들 수 없습니다."),
     }
     let info = fs::symlink_metadata(&directory)?;
     // geteuid does not depend on any borrowed pointer.
     ensure!(
         info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0,
-        "복구 폴더의 소유자 또는 권한이 올바르지 않습니다."
+        "문서 사본 폴더의 소유자 또는 권한이 올바르지 않습니다."
     );
     Ok(directory)
 }
@@ -375,7 +385,8 @@ fn checkpoints(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(result)
 }
 
-fn claim(path: &Path) -> Result<Option<File>> {
+/// `None` when another window holds the lock.
+pub(super) fn claim(path: &Path) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -405,7 +416,7 @@ fn try_lock(file: &File) -> Result<bool> {
     }
 }
 
-fn checksum(bytes: &[u8]) -> Result<String> {
+pub(super) fn checksum(bytes: &[u8]) -> Result<String> {
     Ok(
         glib::compute_checksum_for_data(glib::ChecksumType::Sha256, bytes)
             .context("복구 문서의 지문을 계산할 수 없습니다.")?

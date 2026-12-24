@@ -11,7 +11,7 @@ use rhwp_core::document_core::native_interaction::{
     NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
 };
 use rhwp_core::native_host::accessibility::NativeAccessibilityRequest;
-use rhwp_core::native_host::clipboard::MAX_FRAGMENT_BYTES;
+use rhwp_core::native_host::clipboard::{MAX_FRAGMENT_BYTES, MAX_HTML_OBJECT_BYTES};
 use rhwp_core::native_host::commands::{
     MAX_CREATE_TABLE_CELLS, MAX_CREATE_TABLE_COLUMNS, MAX_CREATE_TABLE_ROWS,
     MAX_EQUATION_FONT_SIZE, MAX_EQUATION_SCRIPT_BYTES, MAX_SHAPE_SIZE, MIN_EQUATION_FONT_SIZE,
@@ -506,6 +506,11 @@ enum HostRequest {
         worker: u64,
         target: NativeRuntimeTarget,
     },
+    /// The data span holds UTF-8 HTML whose pictures are `data:` URLs.
+    WorkerPasteHtml {
+        worker: u64,
+        target: NativeRuntimeTarget,
+    },
     WorkerInsertPicture {
         worker: u64,
         target: NativeRuntimeTarget,
@@ -605,6 +610,7 @@ pub unsafe extern "C" fn rhwp_native_host_request(
             | HostRequest::WorkerOpenViewport { .. }
             | HostRequest::WorkerOpenRecovery { .. } => MAX_DOCUMENT_BYTES,
             HostRequest::WorkerPasteFragment { .. } => MAX_FRAGMENT_BYTES,
+            HostRequest::WorkerPasteHtml { .. } => MAX_HTML_OBJECT_BYTES,
             HostRequest::WorkerInsertPicture { .. } | HostRequest::WorkerInsertPictureAt { .. } => {
                 MAX_PICTURE_BYTES
             }
@@ -670,6 +676,16 @@ pub unsafe extern "C" fn rhwp_native_host_request(
                 let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
                 Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::PasteFragment { target, bytes: data.to_vec() })))
             }),
+            HostRequest::WorkerPasteHtml { worker, target } => {
+                let html = std::str::from_utf8(data)
+                    .map_err(|_| NativeHostError::InvalidArgument("clipboard HTML must be UTF-8".into()))?
+                    .to_owned();
+                HOST.with(|host| {
+                    let mut host = host.borrow_mut();
+                    let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
+                    Ok(worker_submit_result(runtime.try_submit(NativeRuntimeCommand::PasteHtmlObjects { target, html })))
+                })
+            },
             HostRequest::WorkerInsertPicture { worker, target } => HOST.with(|host| {
                 let mut host = host.borrow_mut();
                 let runtime = host.workers.get_mut(&worker).ok_or_else(invalid_handle)?;
@@ -878,6 +894,9 @@ fn worker_output(host: &mut Host, worker: u64, output: NativeRuntimeOutput) -> V
             }
             NativeRuntimeOutput::Watermark { target, watermark } => {
                 json!({"ok":true,"kind":"watermark","target":target,"watermark":watermark})
+            }
+            NativeRuntimeOutput::DocumentQuery { target, data } => {
+                json!({"ok":true,"kind":"documentQuery","target":target,"data":serde_json::from_str::<Value>(&data).map_err(|e| NativeHostError::InvalidArgument(e.to_string()))?})
             }
             NativeRuntimeOutput::HeaderFooter {
                 target,
@@ -1369,6 +1388,19 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["pageBorderFill"] = true.into();
         capabilities["pageLayoutCommands"] = true.into();
         capabilities["headerFooterEdit"] = true.into();
+        capabilities["storyTextEditing"] = true.into();
+        capabilities["documentQuery"] = true.into();
+        capabilities["referenceEditing"] = true.into();
+        capabilities["storySearch"] = true.into();
+        capabilities["shapeKinds"] = true.into();
+        capabilities["inlineEquation"] = true.into();
+        capabilities["insertTextControls"] = true.into();
+        capabilities["wordEditing"] = true.into();
+        capabilities["documentEdgeMovement"] = true.into();
+        capabilities["tabKeyCommands"] = true.into();
+        capabilities["overwriteTyping"] = true.into();
+        capabilities["htmlObjectPaste"] = true.into();
+        capabilities["maxHtmlObjectBytes"] = MAX_HTML_OBJECT_BYTES.into();
         capabilities["watermarkEdit"] = true.into();
         capabilities["workerClearCaches"] = true.into();
         capabilities["workerBackgroundPdf"] = cfg!(feature = "native-skia").into();
@@ -1403,6 +1435,11 @@ pub extern "C" fn rhwp_session_capabilities() -> *mut c_char {
         capabilities["insertPicture"] = true.into();
         capabilities["insertPictureAt"] = true.into();
         capabilities["insertPictureAtCell"] = true.into();
+        capabilities["tableTools"] = true.into();
+        capabilities["objectArrange"] = true.into();
+        capabilities["styleEditing"] = true.into();
+        capabilities["memoEditing"] = true.into();
+        capabilities["sectionEditing"] = true.into();
         capabilities["insertPictureInCell"] = true.into();
         capabilities["createTableInCell"] = true.into();
         capabilities["maxPictureBytes"] = MAX_PICTURE_BYTES.into();

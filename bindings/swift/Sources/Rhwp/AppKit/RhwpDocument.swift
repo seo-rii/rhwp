@@ -151,18 +151,44 @@ public final class RhwpDocument: NSDocument {
     }
 
     @objc func exportPDFCopy(_ sender: Any?) {
+        exportCopy(.pdf, message: "현재 문서 전체를 새 PDF 파일로 내보냅니다.") { try await $0.exportDocumentPDF() }
+    }
+
+    @objc func exportHTMLCopy(_ sender: Any?) {
+        exportCopy(.html, message: "고급 개체와 쪽 배치는 HTML에서 다르게 보일 수 있습니다.") { try await $0.exportMarkup("html") }
+    }
+
+    @objc func exportWordCopy(_ sender: Any?) {
+        guard let type = UTType(filenameExtension: "docx") else { return }
+        exportCopy(type, message: "고급 개체와 쪽 배치는 Word에서 다르게 보일 수 있습니다.") { try await $0.exportMarkup("docx") }
+    }
+
+    public override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(exportPDFCopy(_:)): return session?.state?.pageCountComplete == true
+        case #selector(exportHTMLCopy(_:)):
+            return session?.state?.pageCountComplete == true && (session?.markupLimit ?? 0) > 0
+        case #selector(exportWordCopy(_:)):
+            return session?.state?.pageCountComplete == true && (session?.markupLimit ?? 0) > 0
+                && session?.features.contains("documentDocxExport") == true
+        default: return super.validateUserInterfaceItem(item)
+        }
+    }
+
+    private func exportCopy(_ type: UTType, message: String,
+                            _ export: @escaping @MainActor (NativeDocumentSession) async throws -> Data) {
         guard let window = windowForSheet, let session, session.state?.pageCountComplete == true else { return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.pdf]
+        panel.allowedContentTypes = [type]
         let name = (fileURL ?? pdfSource)?.deletingPathExtension().lastPathComponent ?? "문서"
-        panel.nameFieldStringValue = name + (pdfSource == nil ? ".pdf" : " 수정본.pdf")
-        panel.message = "현재 문서 전체를 새 PDF 파일로 내보냅니다."
+        panel.nameFieldStringValue = name + (pdfSource == nil ? "" : " 수정본") + "." + (type.preferredFilenameExtension ?? "")
+        panel.message = message
         Task { @MainActor [self] in
             guard await panel.beginSheetModal(for: window) == .OK, !closed, let url = panel.url else { return }
             do {
                 try validateDestination(url)
                 try await commitPageContent()
-                let data = try await session.exportDocumentPDF()
+                let data = try await export(session)
                 guard !closed else { return }
                 try await Task.detached { try data.write(to: url, options: .withoutOverwriting) }.value
             } catch {

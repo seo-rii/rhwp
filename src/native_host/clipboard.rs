@@ -6,7 +6,9 @@
 //! Empty body HTML and empty text preserve selection/history.
 
 mod fragment;
+mod html_objects;
 pub use fragment::{NativeClipboardSource, MAX_FRAGMENT_BYTES};
+pub use html_objects::MAX_HTML_OBJECT_BYTES;
 
 use std::borrow::Cow;
 
@@ -63,7 +65,7 @@ impl NativeEditor {
             });
         }
         if !cell {
-            Self::check_body_text_span(self.session().document(), selection)?;
+            Self::check_exportable_text_span(self.session().document(), selection)?;
         }
         let plain_text = self.selected_text(selection);
         check_text_controls(&plain_text)?;
@@ -140,23 +142,12 @@ impl NativeEditor {
             Self::validate_selection(self.session().document(), &selection)?;
         }
         if !text.contains('\n') {
-            return self.replace_range(expected_revision, &selection, &text);
+            return self.replace_range_with_controls(expected_revision, &selection, &text);
         }
         let (start, end) = selection.ordered();
         if !start.cell_path.is_empty() {
-            if explicit.is_none() {
-                return Err(NativeHostError::Unsupported(
-                    "clipboard paste into a table cell requires a single paragraph".into(),
-                ));
-            }
-            if start.leaf_paragraph() != end.leaf_paragraph()
-                || self.session().document().native_is_shape_text(start)
-            {
-                return Err(NativeHostError::Unsupported(
-                    "inserting cell paragraphs requires a range in one table-cell paragraph".into(),
-                ));
-            }
             super::commands::check_structural_cell_paragraph(self.session().document(), start)?;
+            super::commands::check_structural_cell_paragraph(self.session().document(), end)?;
         }
         let lines: Vec<&str> = text
             .split('\n')
@@ -348,9 +339,12 @@ fn invalid_import_caret() -> NativeHostError {
 }
 
 fn check_text_controls(text: &str) -> Result<(), NativeHostError> {
-    if text.chars().any(|ch| ch.is_control() && ch != '\n') {
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
         return Err(NativeHostError::Unsupported(
-            "clipboard tabs and control characters are unsupported".into(),
+            "clipboard control characters are unsupported".into(),
         ));
     }
     Ok(())
@@ -509,7 +503,7 @@ fn clipboard_fragment_size(
 ) -> Result<usize, NativeHostError> {
     let mut bytes = 0;
     for ch in text.chars().skip(from).take(count) {
-        if ch.is_control() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
             return Err(NativeHostError::Unsupported(
                 "clipboard paragraph contains unsupported control characters".into(),
             ));

@@ -14,7 +14,7 @@ use std::ops::Range;
 
 type Props = Map<String, Value>;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NativeTextShape {
     pub paragraph: Props,
     pub character: Props,
@@ -273,6 +273,37 @@ fn read(
     Ok(props)
 }
 
+/// 스타일처럼 글이 아닌 곳이 가리키는 모양을 모양 창과 같은 꼴로 읽는다.
+pub(crate) fn read_shape(
+    core: &DocumentCore,
+    section: usize,
+    id: u32,
+    character: bool,
+) -> Result<Props, NativeHostError> {
+    read(core, section, id, shape_of(character))
+}
+
+/// 바꿀 값을 거르고 `base`에서 실제로 달라지는 값만 코어에 줄 꼴로 만든다.
+pub(crate) fn prepare_shape(
+    base: &Props,
+    mut patch: Props,
+    character: bool,
+) -> Result<Option<String>, NativeHostError> {
+    validate(&mut patch, shape_of(character))?;
+    if character {
+        normalized_character(&mut patch);
+    }
+    Ok(prepare(base, &patch))
+}
+
+fn shape_of(character: bool) -> Shape {
+    if character {
+        Shape::Character
+    } else {
+        Shape::Paragraph
+    }
+}
+
 const METRICS: [(&str, &str); 4] = [
     ("ratio", "ratios"),
     ("spacing", "spacings"),
@@ -282,6 +313,37 @@ const METRICS: [(&str, &str); 4] = [
 
 fn is_slot_array(key: &str) -> bool {
     key == "fontFamilies" || METRICS.iter().any(|(_, array)| key == *array)
+}
+
+/// 읽은 모양에서 다시 쓸 수 있는 값만 남긴다. 그림 채우기처럼 모양 창이 다루지 않는
+/// 값과 보이지 않는 선·채우기의 색은 옮기지 않는다.
+fn keep_settable(props: &mut Props, shape: Shape) {
+    drop_invisible(props);
+    props.retain(|key, value| {
+        let mut one = Props::from_iter([(key.clone(), value.clone())]);
+        validate(&mut one, shape).is_ok()
+    });
+}
+
+/// 없는 선의 굵기와 없는 채우기의 색은 뜻이 없으므로 지운다. 그대로 옮기면 채우기가
+/// 새로 생긴다.
+pub(super) fn drop_invisible(props: &mut Props) {
+    for edge in EDGES {
+        if props.get(edge).is_some_and(|line| line["type"] == 0) {
+            props.insert(edge.into(), json!({ "type": 0 }));
+        }
+    }
+    match props.get("fillType").and_then(Value::as_str) {
+        Some("solid") => {}
+        kind => {
+            if kind != Some("none") {
+                props.remove("fillType");
+            }
+            for key in ["fillColor", "patternColor", "patternType"] {
+                props.remove(key);
+            }
+        }
+    }
 }
 
 fn slot_change(base: &Props, key: &str, change: &Value) -> bool {
@@ -408,9 +470,9 @@ fn prepare(base: &Props, patch: &Props) -> Option<String> {
     Some(Value::Object(changes).to_string())
 }
 
-pub(super) struct Span {
-    pub(super) position: NativeTextPosition,
-    pub(super) range: Range<usize>,
+pub(crate) struct Span {
+    pub(crate) position: NativeTextPosition,
+    pub(crate) range: Range<usize>,
 }
 
 fn spans(
@@ -453,7 +515,7 @@ fn spans(
     Ok((spans, editable))
 }
 
-pub(super) fn scalar_spans(
+pub(crate) fn scalar_spans(
     core: &DocumentCore,
     selection: &NativeTextSelection,
 ) -> Result<Vec<Span>, NativeHostError> {
@@ -600,33 +662,7 @@ impl NativeEditor {
         };
         let mut character = take(characters);
         if caret {
-            let mut pending = typing_patch(&self.typing_format);
-            if let Some(font) = pending.remove("fontName") {
-                character.insert("fontFamilies".into(), Value::Array(vec![font; 7]));
-            }
-            if let Some(Value::Array(slots)) = pending.remove("fontSlotNames") {
-                if let Some(Value::Array(families)) = character.get_mut("fontFamilies") {
-                    for (name, choice) in families.iter_mut().zip(slots) {
-                        if choice.is_string() {
-                            *name = choice;
-                        }
-                    }
-                }
-            }
-            if let Some(Value::Array(slots)) = pending.remove("metricSlots") {
-                for (key, array) in METRICS {
-                    if let Some(Value::Array(v)) = character.get_mut(array) {
-                        for (current, change) in v.iter_mut().zip(&slots) {
-                            if let Some(value) = change.get(key).filter(|value| !value.is_null()) {
-                                *current = value.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            pending.retain(|key, _| allowed(key, Shape::Character));
-            normalized_character(&mut pending);
-            overlay(&mut character, &pending);
+            self.include_typing_format(&mut character);
         }
         Ok((
             NativeTextShape {
@@ -637,15 +673,134 @@ impl NativeEditor {
         ))
     }
 
+    /// 캐럿 자리에서 다음에 입력할 글자에 미리 정해 둔 모양을 덧씌운다.
+    fn include_typing_format(&self, character: &mut Props) {
+        let mut pending = typing_patch(&self.typing_format);
+        if let Some(font) = pending.remove("fontName") {
+            character.insert("fontFamilies".into(), Value::Array(vec![font; 7]));
+        }
+        if let Some(Value::Array(slots)) = pending.remove("fontSlotNames") {
+            if let Some(Value::Array(families)) = character.get_mut("fontFamilies") {
+                for (name, choice) in families.iter_mut().zip(slots) {
+                    if choice.is_string() {
+                        *name = choice;
+                    }
+                }
+            }
+        }
+        if let Some(Value::Array(slots)) = pending.remove("metricSlots") {
+            for (key, array) in METRICS {
+                if let Some(Value::Array(v)) = character.get_mut(array) {
+                    for (current, change) in v.iter_mut().zip(&slots) {
+                        if let Some(value) = change.get(key).filter(|value| !value.is_null()) {
+                            *current = value.clone();
+                        }
+                    }
+                }
+            }
+        }
+        pending.retain(|key, _| allowed(key, Shape::Character));
+        normalized_character(&mut pending);
+        overlay(character, &pending);
+    }
+
+    /// 첫 줄은 그대로 두고 둘째 줄부터 캐럿 자리에서 시작하게 한다.
+    pub(super) fn set_hanging_indent(
+        &mut self,
+        revision: u64,
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let selection = self.selection().clone();
+        let core = self.session().document();
+        let mut start = selection.focus.clone();
+        start.scalar_offset = core.native_story_text_start(&start);
+        start.inline_affinity = 0;
+        let caret = core.native_caret_rect(&selection.focus)?;
+        let first = core.native_caret_rect(&start)?;
+        // 문단 길이는 맨 아래 비트가 단위 표지라서 HWPUNIT의 두 배로 적는다.
+        let units = ((caret.x - first.x).max(0.0) * 75.0).round() as i64 * 2;
+        self.format_text_shape(
+            revision,
+            selection,
+            false,
+            Props::from_iter([("indent".into(), (-units).into())]),
+            Props::new(),
+            &[],
+        )
+    }
+
     pub(super) fn format_text_shape(
         &mut self,
         revision: u64,
         selection: NativeTextSelection,
         cell_block: bool,
-        mut paragraph: Props,
-        mut character: Props,
+        paragraph: Props,
+        character: Props,
         cells: &[u32],
     ) -> Result<NativeEditOutcome, NativeHostError> {
+        let shape = NativeTextShape {
+            paragraph,
+            character,
+        };
+        self.format_text_shape_with_list(revision, selection, cell_block, shape, None, cells)
+    }
+
+    /// 그 자리의 글자·문단 모양을 다른 글에 그대로 입힐 수 있는 꼴로 읽는다. 번호나
+    /// 글머리표 문단이면 그 모양의 번호도 준다.
+    pub(in crate::native_host) fn copied_text_shape(
+        &self,
+        position: &NativeTextPosition,
+    ) -> Result<(NativeTextShape, Option<u16>), NativeHostError> {
+        let core = self.session().document();
+        core.validate_native_text_position(position)?;
+        let para = core.native_text_paragraph(position)?;
+        let section = position.section as usize;
+        let at = (position.scalar_offset as usize).saturating_sub(1);
+        let id = para.char_shape_id_at(at).unwrap_or(0);
+        let mut character = read(core, section, id, Shape::Character)?;
+        let selection = self.selection();
+        if selection.anchor == selection.focus && selection.focus == *position {
+            self.include_typing_format(&mut character);
+        }
+        let mut paragraph = read(core, section, para.para_shape_id.into(), Shape::Paragraph)?;
+        let list = paragraph
+            .get("numberingId")
+            .and_then(Value::as_u64)
+            .and_then(|id| u16::try_from(id).ok());
+        let metrics: Vec<Value> = (0..7)
+            .map(|slot| {
+                let slot = METRICS
+                    .iter()
+                    .map(|(field, array)| (field.to_string(), character[*array][slot].clone()));
+                Value::Object(slot.collect())
+            })
+            .collect();
+        character.insert("fontSlotNames".into(), character["fontFamilies"].clone());
+        character.insert("metricSlots".into(), Value::Array(metrics));
+        keep_settable(&mut character, Shape::Character);
+        keep_settable(&mut paragraph, Shape::Paragraph);
+        Ok((
+            NativeTextShape {
+                paragraph,
+                character,
+            },
+            list,
+        ))
+    }
+
+    /// `list`는 이미 있는 번호나 글머리표 모양의 번호다. 없으면 기본 모양을 쓴다.
+    pub(in crate::native_host) fn format_text_shape_with_list(
+        &mut self,
+        revision: u64,
+        selection: NativeTextSelection,
+        cell_block: bool,
+        shape: NativeTextShape,
+        list: Option<u16>,
+        cells: &[u32],
+    ) -> Result<NativeEditOutcome, NativeHostError> {
+        let NativeTextShape {
+            mut paragraph,
+            mut character,
+        } = shape;
         self.check_edit_ready(revision)?;
         if !cell_block && selection != *self.selection() {
             return Err(invalid("stale text selection"));
@@ -668,6 +823,7 @@ impl NativeEditor {
         let heading = paragraph.get("headType").and_then(Value::as_str);
         let numbering = match heading {
             Some("None") => Some(0),
+            Some(_) if list.is_some() => list,
             Some("Number") => Some(1),
             Some("Bullet") => Some(
                 core.default_bullet_id('●')
@@ -675,8 +831,8 @@ impl NativeEditor {
             ),
             _ => None,
         };
-        let default_bullet = heading == Some("Bullet");
-        let default_number = heading == Some("Number");
+        let default_bullet = heading == Some("Bullet") && list.is_none();
+        let default_number = heading == Some("Number") && list.is_none();
         if let Some(id) = numbering {
             paragraph.insert("numberingId".into(), json!(id));
         }

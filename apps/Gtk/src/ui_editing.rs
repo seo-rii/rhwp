@@ -1,5 +1,8 @@
 use super::{DocumentTransition, Viewer, Work};
-use crate::native::{Edit, EditReceipt, PointSelection};
+use crate::native::{
+    Copied, Edit, EditReceipt, MAX_FRAGMENT_BYTES, ObjectContext, ObjectTarget, Pasted,
+    PointSelection,
+};
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
@@ -20,6 +23,46 @@ pub struct ContextPoint {
 
 const MAX_EDIT_QUEUE: usize = 64;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Carries tables, pictures and styles between windows of this app.
+const FRAGMENT_TYPE: &str = "application/x-rhwp-fragment";
+
+async fn read_clipboard(clipboard: &gdk::Clipboard, kind: &str) -> anyhow::Result<Vec<u8>> {
+    const CHUNK: usize = 64 * 1024;
+    let (stream, _) = clipboard
+        .read_future(&[kind], glib::Priority::DEFAULT)
+        .await?;
+    let mut content = Vec::new();
+    loop {
+        let bytes = stream
+            .read_bytes_future(CHUNK, glib::Priority::DEFAULT)
+            .await?;
+        if bytes.is_empty() {
+            return Ok(content);
+        }
+        anyhow::ensure!(
+            content.len() + bytes.len() <= MAX_FRAGMENT_BYTES,
+            "내용이 16 MiB를 넘습니다."
+        );
+        content.extend_from_slice(&bytes);
+    }
+}
+
+/// `None` leaves the paste to plain text.
+fn pasted(kind: &str, bytes: Vec<u8>) -> Option<Pasted> {
+    if bytes.is_empty() {
+        return None;
+    }
+    match kind {
+        FRAGMENT_TYPE => Some(Pasted::Fragment(bytes.into())),
+        // Some programs end the text with a zero byte.
+        "text/html" => String::from_utf8(bytes)
+            .ok()
+            .map(|html| html.trim_end_matches('\0').to_owned())
+            .filter(|html| !html.trim().is_empty())
+            .map(Pasted::Html),
+        _ => Some(Pasted::Picture(bytes.into())),
+    }
+}
 
 impl Viewer {
     pub(super) fn attach_editing(self: &Rc<Self>, app: &gtk::Application, menu: &gio::Menu) {
@@ -32,9 +75,11 @@ impl Viewer {
             ("잘라내기", "cut"),
             ("복사", "copy"),
             ("붙여넣기", "paste"),
+            ("텍스트만 붙여넣기", "paste-text"),
         ] {
             edit_menu.append(Some(title), Some(&format!("win.{action}")));
         }
+        self.append_shared_menu("edit", &edit_menu);
         menu.append_section(Some("편집"), &edit_menu);
         self.action(app, "save", &["<Primary>s"], |ui| {
             ui.save_document(None, None)
@@ -56,7 +101,10 @@ impl Viewer {
         self.action(app, "cut", &["<Primary>x"], |ui| {
             ui.queue_edit(Edit::Clipboard { cut: true })
         });
-        self.action(app, "paste", &["<Primary>v"], Self::paste);
+        self.action(app, "paste", &["<Primary>v"], |ui| ui.paste(false));
+        self.action(app, "paste-text", &["<Primary><Shift>v"], |ui| {
+            ui.paste(true)
+        });
         self.action(app, "select-all", &["<Primary>a"], |ui| {
             ui.queue_edit(Edit::Command(json!({"command": "selectAll"})));
         });
@@ -222,7 +270,7 @@ impl Viewer {
             return;
         };
         let Some((sheet, px, py)) = self.canvas.page_point(x, y) else {
-            self.edit_menu(x, y, None);
+            self.edit_menu(x, y, None, None);
             return;
         };
         let point = ContextPoint {
@@ -242,14 +290,15 @@ impl Viewer {
                 crate::ui_objects::ObjectFeature::ObjectAt(point, capabilities),
             ));
         } else {
-            self.show_context_menu(point, None);
+            self.show_context_menu(point, None, None);
         }
     }
 
     pub(super) fn show_context_menu(
         self: &Rc<Self>,
         point: ContextPoint,
-        object: Option<crate::native::ObjectContext>,
+        object: Option<ObjectContext>,
+        target: Option<ObjectTarget>,
     ) {
         let (x, y) = (point.screen_x, point.screen_y);
         if !self
@@ -263,7 +312,7 @@ impl Viewer {
         {
             return;
         }
-        if object.is_none() {
+        if object.is_none() && target.is_none() {
             let selected = self.state.borrow().editor.overlay.rects.iter().any(|r| {
                 let b = r.bounds;
                 r.page == point.sheet
@@ -284,10 +333,16 @@ impl Viewer {
                 );
             }
         }
-        self.edit_menu(x, y, object);
+        self.edit_menu(x, y, object, target);
     }
 
-    fn edit_menu(self: &Rc<Self>, x: f64, y: f64, object: Option<crate::native::ObjectContext>) {
+    fn edit_menu(
+        self: &Rc<Self>,
+        x: f64,
+        y: f64,
+        object: Option<ObjectContext>,
+        target: Option<ObjectTarget>,
+    ) {
         let menu = gio::Menu::new();
         for (label, id) in [
             ("잘라내기", "cut"),
@@ -297,11 +352,36 @@ impl Viewer {
         ] {
             menu.append(Some(label), Some(&format!("win.{id}")));
         }
+        if self.state.borrow().editor.story.is_some() {
+            menu.append(Some("본문으로 돌아가기"), Some("win.shared-leaveStory"));
+        }
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        let actions = gio::SimpleActionGroup::new();
+        if let Some(target) = &target {
+            if let Some(source) = target.picture_source()
+                && self
+                    .state
+                    .borrow()
+                    .features
+                    .contains("richClipboardFragments")
+            {
+                let copy = gio::SimpleAction::new("copy", None);
+                let weak = Rc::downgrade(self);
+                copy.connect_activate(move |_, _| {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.queue_feature(crate::ui_features::Feature::Object(
+                            crate::ui_objects::ObjectFeature::Copy(source.clone()),
+                        ));
+                    }
+                });
+                actions.add_action(&copy);
+                menu.append(Some("그림 복사"), Some("object.copy"));
+            }
+            self.append_object_menu(&menu, &actions, target);
+        }
         if let Some(context) = object {
             let label = context.menu_label();
-            let actions = gio::SimpleActionGroup::new();
-            if let crate::native::ObjectContext::Picture(picture) = &context {
+            if let ObjectContext::Picture(picture) = &context {
                 use crate::ui_features::Feature;
                 use crate::ui_objects::ObjectFeature;
                 let caps = self.state.borrow().object_capabilities;
@@ -315,7 +395,10 @@ impl Viewer {
                     (
                         "delete",
                         "그림 삭제",
-                        caps.delete_table_and_picture_objects && picture.picture.can_delete,
+                        // The shared entries delete every kind of object.
+                        target.is_none()
+                            && caps.delete_table_and_picture_objects
+                            && picture.picture.can_delete,
                         ObjectFeature::DeletePicture as fn(_) -> _,
                     ),
                 ] {
@@ -338,17 +421,15 @@ impl Viewer {
             properties.connect_activate(move |_, _| {
                 if let Some(ui) = weak.upgrade() {
                     match context.clone() {
-                        crate::native::ObjectContext::Picture(context) => {
-                            ui.show_picture_properties(context)
-                        }
-                        crate::native::ObjectContext::Body(context) => ui.show_body_object(context),
+                        ObjectContext::Picture(context) => ui.show_picture_properties(context),
+                        ObjectContext::Body(context) => ui.show_body_object(context),
                     }
                 }
             });
             actions.add_action(&properties);
-            popover.insert_action_group("object", Some(&actions));
             menu.prepend(Some(label), Some("object.properties"));
         }
+        popover.insert_action_group("object", Some(&actions));
         popover.set_parent(&self.canvas);
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         // A menu button may close the popover before dispatching its action.
@@ -392,7 +473,15 @@ impl Viewer {
                     f64::from(r.y() + r.height())
                 }),
                 None,
+                None,
             );
+            return glib::Propagation::Stop;
+        }
+        if let Some(command) = self.word_command(key, modifiers) {
+            if self.maybe_composing() {
+                self.reset_ime();
+            }
+            self.enqueue_without_schedule(Edit::Command(command));
             return glib::Propagation::Stop;
         }
         if !self.accept_editor_input()
@@ -415,6 +504,23 @@ impl Viewer {
             return glib::Propagation::Stop;
         }
         let extend = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+        if key == gdk::Key::Escape && self.state.borrow().editor.story.is_some() {
+            let _ = gtk::prelude::WidgetExt::activate_action(
+                &self.window,
+                "win.shared-leaveStory",
+                None,
+            );
+            return glib::Propagation::Stop;
+        }
+        let (in_cell, features) = {
+            let state = self.state.borrow();
+            (state.editor.in_cell, state.features.clone())
+        };
+        if key == gdk::Key::Insert && !extend && features.contains("overwriteTyping") {
+            self.enqueue_without_schedule(Edit::ToggleOverwrite);
+            return glib::Propagation::Stop;
+        }
+        let back = extend || key == gdk::Key::ISO_Left_Tab;
         let command = match key {
             gdk::Key::Left => json!({"command": "moveLeft", "extendSelection": extend}),
             gdk::Key::Right => json!({"command": "moveRight", "extendSelection": extend}),
@@ -422,11 +528,28 @@ impl Viewer {
             gdk::Key::Down => json!({"command": "moveDown", "extendSelection": extend}),
             gdk::Key::Home => json!({"command": "home", "extendSelection": extend}),
             gdk::Key::End => json!({"command": "end", "extendSelection": extend}),
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab if self.state.borrow().editor.in_cell => {
-                json!({"command": "navigateTableCell", "direction": if extend || key == gdk::Key::ISO_Left_Tab { "previous" } else { "next" }})
+            gdk::Key::Tab if in_cell && !back && features.contains("tabKeyCommands") => {
+                json!({"command": "advanceTableCell"})
+            }
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab if in_cell => {
+                json!({"command": "navigateTableCell",
+                    "direction": if back { "previous" } else { "next" }})
+            }
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab
+                if back && features.contains("tabKeyCommands") =>
+            {
+                json!({"command": "setHangingIndent"})
+            }
+            gdk::Key::Tab if !back && features.contains("insertTextControls") => {
+                json!({"command": "insertTextControl", "control": "tab"})
             }
             gdk::Key::BackSpace => json!({"command": "deleteBackward"}),
             gdk::Key::Delete => json!({"command": "deleteForward"}),
+            gdk::Key::Return | gdk::Key::KP_Enter
+                if extend && features.contains("insertTextControls") =>
+            {
+                json!({"command": "insertTextControl", "control": "lineBreak"})
+            }
             gdk::Key::Return | gdk::Key::KP_Enter => json!({"command": "splitParagraph"}),
             _ => {
                 return if let Some(ch) = key.to_unicode().filter(|ch| !ch.is_control()) {
@@ -442,6 +565,39 @@ impl Viewer {
         }
         self.enqueue_without_schedule(Edit::Command(command));
         glib::Propagation::Stop
+    }
+
+    /// Ctrl moves or deletes by whole words, or goes to an end of the document.
+    fn word_command(
+        &self,
+        key: gdk::Key,
+        modifiers: gdk::ModifierType,
+    ) -> Option<serde_json::Value> {
+        if !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+            || modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK)
+            || !self.accept_editor_input()
+        {
+            return None;
+        }
+        let capability = match key {
+            gdk::Key::Home | gdk::Key::End => "documentEdgeMovement",
+            _ => "wordEditing",
+        };
+        if !self.state.borrow().features.contains(capability) {
+            return None;
+        }
+        let extend = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+        match key {
+            gdk::Key::Home => {
+                Some(json!({"command": "moveDocumentStart", "extendSelection": extend}))
+            }
+            gdk::Key::End => Some(json!({"command": "moveDocumentEnd", "extendSelection": extend})),
+            gdk::Key::Left => Some(json!({"command": "moveWordLeft", "extendSelection": extend})),
+            gdk::Key::Right => Some(json!({"command": "moveWordRight", "extendSelection": extend})),
+            gdk::Key::BackSpace if !extend => Some(json!({"command": "deleteWordBackward"})),
+            gdk::Key::Delete if !extend => Some(json!({"command": "deleteWordForward"})),
+            _ => None,
+        }
     }
 
     pub(super) fn queue_edit(self: &Rc<Self>, edit: Edit) {
@@ -469,8 +625,12 @@ impl Viewer {
         if state.file_busy() {
             return;
         }
-        if matches!(&edit, Edit::Insert(text) | Edit::Preedit(text) | Edit::Paste { text, .. } if text.len() > MAX_INPUT_BYTES)
-        {
+        let too_long = match &edit {
+            Edit::Insert(text) | Edit::Preedit(text) => text.len() > MAX_INPUT_BYTES,
+            Edit::Paste { content, .. } => content.is_large_text(MAX_INPUT_BYTES),
+            _ => false,
+        };
+        if too_long {
             drop(state);
             self.show_status("한 번에 입력할 수 있는 텍스트가 너무 깁니다.");
             return;
@@ -517,34 +677,85 @@ impl Viewer {
         }
     }
 
-    fn paste(self: &Rc<Self>) {
+    /// Reads the richest content on the clipboard: a document fragment of this app,
+    /// then HTML, a picture and plain text.
+    fn paste(self: &Rc<Self>, text_only: bool) {
         let Some(target) = self.insertion_target() else {
             return;
         };
         if self.maybe_composing() || self.state.borrow().requested_page != target.0.index {
             return;
         }
+        let clipboard = self.window.clipboard();
+        let formats = clipboard.formats();
+        let features = self.state.borrow().features.clone();
+        let offered = [
+            (FRAGMENT_TYPE, "richClipboardFragments"),
+            ("text/html", "htmlObjectPaste"),
+            ("image/png", "insertPicture"),
+            ("image/jpeg", "insertPicture"),
+        ]
+        .into_iter()
+        .filter(|(kind, feature)| {
+            !text_only && features.contains(*feature) && formats.contain_mime_type(kind)
+        })
+        // A picture copied beside text is a preview of that text.
+        .find(|(kind, _)| {
+            !kind.starts_with("image/") || !formats.contains_type(glib::Type::STRING)
+        });
         let weak = Rc::downgrade(self);
-        self.window
-            .clipboard()
-            .read_text_async(gio::Cancellable::NONE, move |result| {
-                let Some(viewer) = weak.upgrade() else { return };
-                let Ok(Some(text)) = result else { return };
-                if text.is_empty() {
-                    return;
-                }
-                if !viewer.insert_target_matches(&target)
-                    || viewer.maybe_composing()
-                    || viewer.state.borrow().requested_page != target.0.index
-                {
-                    viewer.show_status("붙여넣을 위치가 변경되었습니다. 다시 시도해 주세요.");
-                    return;
-                }
-                viewer.queue_edit(Edit::Paste {
-                    target,
-                    text: text.to_string(),
-                });
-            });
+        glib::spawn_future_local(async move {
+            let content = match offered {
+                Some((kind, _)) => match read_clipboard(&clipboard, kind).await {
+                    Ok(bytes) => pasted(kind, bytes),
+                    Err(error) => {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.show_status(&format!("클립보드를 읽을 수 없습니다: {error:#}"));
+                        }
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let content = match content {
+                Some(content) => content,
+                None => match clipboard.read_text_future().await {
+                    Ok(Some(text)) if !text.is_empty() => Pasted::Text(text.into()),
+                    _ => return,
+                },
+            };
+            let Some(viewer) = weak.upgrade() else { return };
+            if !viewer.insert_target_matches(&target)
+                || viewer.maybe_composing()
+                || viewer.state.borrow().requested_page != target.0.index
+            {
+                viewer.show_status("붙여넣을 위치가 변경되었습니다. 다시 시도해 주세요.");
+                return;
+            }
+            viewer.queue_edit(Edit::Paste { target, content });
+        });
+    }
+
+    pub(super) fn publish_copy(&self, copied: Copied) {
+        let mut offers = Vec::new();
+        if let Some(fragment) = &copied.fragment {
+            let bytes = glib::Bytes::from(fragment.as_slice());
+            offers.push(gdk::ContentProvider::for_bytes(FRAGMENT_TYPE, &bytes));
+        }
+        if let Some(html) = &copied.html {
+            let bytes = glib::Bytes::from(html.as_bytes());
+            offers.push(gdk::ContentProvider::for_bytes("text/html", &bytes));
+        }
+        if !copied.text.is_empty() {
+            offers.push(gdk::ContentProvider::for_value(&copied.text.to_value()));
+        }
+        if offers.is_empty() {
+            return;
+        }
+        let content = gdk::ContentProvider::new_union(&offers);
+        if self.window.clipboard().set_content(Some(&content)).is_err() {
+            self.show_status("클립보드에 복사하지 못했습니다.");
+        }
     }
 
     fn choose_save(self: &Rc<Self>, then: Option<DocumentTransition>) {
@@ -761,8 +972,8 @@ impl Viewer {
         } else {
             self.refresh_overlay(Some(page));
         }
-        if let Some(text) = receipt.clipboard {
-            self.window.clipboard().set_text(&text);
+        if let Some(copied) = receipt.clipboard {
+            self.publish_copy(copied);
         }
         if let Some(error) = receipt.error {
             self.show_status(&error);

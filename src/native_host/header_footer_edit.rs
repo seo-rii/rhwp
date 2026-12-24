@@ -17,6 +17,8 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub struct NativeHeaderFooter {
     section: u32,
     apply_to: u8,
+    /// Page ranges that this section already defines: both, even, odd.
+    defined: [bool; 3],
     start_position: Option<NativeTextPosition>,
     paragraphs: Vec<NativeHeaderFooterParagraph>,
     bounds: NativeInteractionBounds,
@@ -34,6 +36,13 @@ struct NativeHeaderFooterParagraph {
 pub struct NativeHeaderFooterTextEdit {
     paragraph: u32,
     text: String,
+}
+
+impl NativeHeaderFooter {
+    /// 그 쪽에 적용되거나 새로 만들 때 쓸 구역과 적용 쪽.
+    pub(super) fn target(&self) -> (usize, u8) {
+        (self.section as usize, self.apply_to)
+    }
 }
 
 impl NativeDocumentSession {
@@ -148,6 +157,15 @@ impl NativeDocumentSession {
                 )
             })?,
             apply_to,
+            defined: [0, 1, 2].map(|range| {
+                self.core
+                    .find_header_footer_control(
+                        section,
+                        is_header,
+                        header_footer_apply_from_u8(range),
+                    )
+                    .is_some()
+            }),
             start_position: setup.start_position,
             paragraphs,
             bounds,

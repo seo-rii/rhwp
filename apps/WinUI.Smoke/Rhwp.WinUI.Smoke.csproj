@@ -49,6 +49,16 @@
     <Compile Include="../WinUI/NativeWorkerDispatcher.CellAppearance.cs" Link="NativeWorkerDispatcher.CellAppearance.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.TableCells.cs" Link="NativeWorkerDispatcher.TableCells.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.HeaderFooter.cs" Link="NativeWorkerDispatcher.HeaderFooter.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.Story.cs" Link="NativeWorkerDispatcher.Story.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.Typing.cs" Link="NativeWorkerDispatcher.Typing.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.References.cs" Link="NativeWorkerDispatcher.References.cs" />
+    <Compile Include="../WinUI/NativeWorkerDispatcher.EditingTools.cs" Link="NativeWorkerDispatcher.EditingTools.cs" />
+    <Compile Include="../WinUI/TableFormulaText.cs" Link="TableFormulaText.cs" />
+    <Compile Include="../WinUI/ListFormats.cs" Link="ListFormats.cs" />
+    <Compile Include="../WinUI/ChartTable.cs" Link="ChartTable.cs" />
+    <Compile Include="../WinUI/PropertyDraft.cs" Link="PropertyDraft.cs" />
+    <Compile Include="../WinUI/ClipboardHtml.cs" Link="ClipboardHtml.cs" />
+    <Compile Include="../WinUI/DocumentPassword.cs" Link="DocumentPassword.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Equation.cs" Link="NativeWorkerDispatcher.Equation.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Shape.cs" Link="NativeWorkerDispatcher.Shape.cs" />
     <Compile Include="../WinUI/NativeWorkerDispatcher.Picture.cs" Link="NativeWorkerDispatcher.Picture.cs" />

@@ -60,7 +60,7 @@ def exercise(call, info):
         assert empty["revision"] == revision and not empty["documentChanged"], empty
         assert not empty["historyChanged"], empty
     rejected("staleRevision", lambda: call("cutSelection", revision - 1))
-    rejected("unsupported", lambda: call("pasteText", revision, text="bad\ttext"))
+    rejected("unsupported", lambda: call("pasteText", revision, text="bad\0text"))
     rejected("unsupported", lambda: call("pasteHtml", revision, html=(
         "<p>first</p><table><tr><td>cell</td></tr></table><p>last</p>"
     )))
@@ -271,14 +271,18 @@ def nested_cell_contract(library, verify_save=False):
 
         before = nodes(worker, target)
         revision = target["revision"]
-        rejected("unsupported", lambda: call("pasteText", text="한\r\n글"))
         rejected("unsupported", lambda: call("pasteHtml", html="<p>한글</p>"))
         assert nodes(worker, target) == before
         info = completed(worker, {"op": "info"})["info"]
         assert info["revision"] == revision and info["selection"] == selected
+        focus = edit("pasteText", text="한\r\n글")["selection"]["focus"]
+        assert focus["cellPath"][:-1] == start["cellPath"][:-1], focus
+        assert focus["cellPath"][-1]["paragraph"] == start["cellPath"][-1]["paragraph"] + 1, focus
+        split = nodes(worker, target)
+        assert [node["text"] for node in split[name_label + 1:name_label + 3]] == ["한", "글"], split
+        assert edit("undo")["selection"] == selected and nodes(worker, target) == before
 
         # Explicit MCP writing can add paragraphs inside the verified nested leaf.
-        # The interactive OS clipboard contract above intentionally remains single-line.
         incoming = {"anchor": end, "focus": end}
         outcome = edit("pasteTextRange", selection=incoming, text="甲\n🌱둘\n셋")
         leaf = outcome["selection"]["focus"]

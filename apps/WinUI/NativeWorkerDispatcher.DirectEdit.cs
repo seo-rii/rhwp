@@ -16,6 +16,12 @@ internal enum NativeEditKey
     SplitParagraph,
     JoinPreviousParagraph,
     SelectAll,
+    MoveWordLeft,
+    MoveWordRight,
+    DeleteWordBackward,
+    DeleteWordForward,
+    MoveDocumentStart,
+    MoveDocumentEnd,
 }
 
 internal enum NativeTextUnit { Word, Sentence }
@@ -76,10 +82,11 @@ internal sealed partial class NativeWorkerDispatcher
     }, cancellation);
 
     public Task<SelectionRectangle[]> GetSelectionRectanglesAsync(PageInfo page, TextSelection selection,
-        CancellationToken cancellation) => Dispatch(token =>
+        CancellationToken cancellation, uint? storyPage = null) => Dispatch(token =>
     {
-        JsonElement reply = Submit(EnsureWorker(),
-            new { op = "selectionRects", target = page.Target, selection }, token, interactive: true);
+        JsonElement reply = Submit(EnsureWorker(), storyPage is null
+            ? new { op = "selectionRects", target = page.Target, selection }
+            : new { op = "selectionRects", target = page.Target, selection, page = storyPage }, token, interactive: true);
         if (reply.GetProperty("kind").GetString() != "selectionRects" ||
             Read<DocumentTarget>(reply.GetProperty("target")) != page.Target)
             throw new InvalidDataException("Native 선택 영역 응답의 문서가 바뀌었습니다.");
@@ -103,10 +110,12 @@ internal sealed partial class NativeWorkerDispatcher
         object arguments = key switch
         {
             NativeEditKey.MoveUp or NativeEditKey.MoveDown => new { command, extendSelection, preferredX },
-            NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.Home or NativeEditKey.End =>
-                new { command, extendSelection },
+            NativeEditKey.MoveLeft or NativeEditKey.MoveRight or NativeEditKey.Home or NativeEditKey.End or
+                NativeEditKey.MoveWordLeft or NativeEditKey.MoveWordRight or
+                NativeEditKey.MoveDocumentStart or NativeEditKey.MoveDocumentEnd => new { command, extendSelection },
             NativeEditKey.DeleteBackward or NativeEditKey.DeleteForward or NativeEditKey.SplitParagraph or
-                NativeEditKey.JoinPreviousParagraph or NativeEditKey.SelectAll => new { command },
+                NativeEditKey.JoinPreviousParagraph or NativeEditKey.SelectAll or
+                NativeEditKey.DeleteWordBackward or NativeEditKey.DeleteWordForward => new { command },
             _ => throw new ArgumentOutOfRangeException(nameof(key)),
         };
 

@@ -27,6 +27,7 @@ internal static class EditorShortcutRegistry
         new("edit.cut", "편집", "잘라내기", "Ctrl+X"),
         new("edit.copy", "편집", "복사", "Ctrl+C"),
         new("edit.paste", "편집", "붙여넣기", "Ctrl+V"),
+        new("edit.formatCopy", "편집", "모양 복사", "Alt+C"),
         new("edit.selectAll", "편집", "모두 선택", "Ctrl+A"),
         new("edit.find", "편집", "찾기", "Ctrl+F"),
         new("edit.replace", "편집", "바꾸기", "Ctrl+H", "Ctrl+F2"),

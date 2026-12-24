@@ -148,7 +148,7 @@ public sealed partial class DocumentEditor
             context = new(table.Page, new(table.Position, table.Position), false, null, selected);
         }
         else if (directEditing && editorInfo is { Editing: true, Selection.Focus: { CellPath.Length: > 0 } focus } info &&
-            !InShapeParagraph(focus) && info.Target == current.Target && info.FontGeneration == current.FontGeneration)
+            InTableCell(focus) && !InShapeParagraph(focus) && info.Target == current.Target && info.FontGeneration == current.FontGeneration)
         {
             if (directGeometry?.Caret is { } caret && caret.Page < current.PageCount)
                 current = current with { Page = caret.Page };
@@ -168,6 +168,8 @@ public sealed partial class DocumentEditor
             tableToolbarContext = null;
             tableToolbarCells = null;
             Show(TableContextToolbar, false);
+            RefreshTableTools(cellContext: false, editable: false);
+            RefreshStoryToolbar();
             return;
         }
 
@@ -184,6 +186,7 @@ public sealed partial class DocumentEditor
         }
 
         Show(TableContextToolbar, true);
+        RefreshStoryToolbar();
         bool enabled = DocumentActionsAvailable;
         bool editable = enabled && tableToolbarCells is { GridEditable: true };
         bool cellContext = context.Object is null;
@@ -204,6 +207,7 @@ public sealed partial class DocumentEditor
         bool properties = enabled && context.Selection.Focus.CellPath.Length == 1;
         Enable(buttons.Properties, properties);
         Enable(buttons.Size, properties && (context.Object is null || context.Object.Context.Table.CanResize));
+        RefreshTableTools(cellContext, editable);
 
         static void Show(UIElement control, bool visible)
         {

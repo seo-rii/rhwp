@@ -28,6 +28,7 @@ pub struct ObjectCapabilities {
     pub max_shape_size: u32,
     max_picture_object_size: u32,
     pub insert_equation: bool,
+    inline_equation: bool,
     pub character_decoration_formatting: bool,
     pub character_font_color_formatting: bool,
     pub character_highlight_formatting: bool,
@@ -85,99 +86,10 @@ struct BodyObjectAddress {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TableProperties {
-    pub table_width: u32,
-    pub table_height: u32,
-    #[serde(flatten)]
-    pub layout: TableLayout,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableLayout {
-    pub cell_spacing: i16,
-    pub padding_left: i16,
-    pub padding_right: i16,
-    pub padding_top: i16,
-    pub padding_bottom: i16,
-    pub outer_left: i16,
-    pub outer_right: i16,
-    pub outer_top: i16,
-    pub outer_bottom: i16,
-    pub page_break: u8,
-    pub repeat_header: bool,
-}
-
-#[derive(Clone)]
-pub enum TableChange {
-    Layout(TableLayout),
-    Size { width: u32, height: u32 },
-}
-
-impl TableChange {
-    fn command(&self, table: &TableObject) -> Result<Option<Value>> {
-        ensure!(table.editable, "이 표의 속성은 읽기 전용입니다.");
-        Ok(Some(match self {
-            Self::Layout(layout) => {
-                let previous = serde_json::to_value(&table.properties.layout)?;
-                let mut changes = json!(layout);
-                let changes = changes
-                    .as_object_mut()
-                    .context("표 속성 목록을 만들 수 없습니다.")?;
-                changes.retain(|key, value| previous.get(key) != Some(value));
-                if changes.is_empty() {
-                    return Ok(None);
-                }
-                ensure!(
-                    changes
-                        .get("pageBreak")
-                        .and_then(Value::as_u64)
-                        .is_none_or(|v| v <= 2),
-                    "쪽 나눔 방식을 확인해 주세요."
-                );
-                ensure!(
-                    changes.values().all(|v| v.as_i64().is_none_or(|n| n >= 0)),
-                    "셀 간격과 여백은 0 이상이어야 합니다."
-                );
-                json!({"command":"setTableObjectProperties","table":table.address,"properties":changes})
-            }
-            Self::Size { width, height } => {
-                ensure!(table.can_resize, "이 표의 크기는 읽기 전용입니다.");
-                if (*width, *height)
-                    == (table.properties.table_width, table.properties.table_height)
-                {
-                    return Ok(None);
-                }
-                ensure!(
-                    [*width, *height]
-                        .iter()
-                        .all(|n| (1..=i32::MAX as u32).contains(n)),
-                    "표의 너비와 높이는 0보다 큰 값이어야 합니다."
-                );
-                json!({"command":"resizeTableObject","table":table.address,"width":width,"height":height})
-            }
-        }))
-    }
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableObject {
+struct TableObject {
     address: BodyObjectAddress,
     #[serde(default)]
     can_delete: bool,
-    pub editable: bool,
-    pub can_resize: bool,
-    pub row_count: u16,
-    pub column_count: u16,
-    pub properties: TableProperties,
-}
-
-#[derive(Clone)]
-pub struct TablePropertyContext {
-    page: Page,
-    pub table: TableObject,
-    selection: Selection,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -361,12 +273,42 @@ impl Worker {
     }
 
     pub fn delete_table(&mut self, page: Page, stop: &AtomicBool) -> Result<EditReceipt> {
-        let current = self.table_properties(page, stop)?;
         ensure!(
-            current.table.can_delete,
+            self.object_capabilities()?.table_object_properties,
+            "Native 표 속성을 지원하지 않습니다."
+        );
+        let info = self.feature_document(page, stop)?;
+        let focus = info.selection.context("표의 셀을 클릭해 주세요.")?.focus;
+        let [cell] = focus.cell_path.as_slice() else {
+            anyhow::bail!("지울 본문 표의 셀을 클릭해 주세요.");
+        };
+        let caret = self.current(json!({"op": "caretRect", "position": focus}), stop)?;
+        let caret_page = caret["caret"]["page"]
+            .as_u64()
+            .context("표의 셀 위치를 찾을 수 없습니다.")?;
+        let mut reply = self.current(
+            json!({"op": "tableObject", "position": focus, "page": caret_page}),
+            stop,
+        )?;
+        check_target(&reply, "tableObject", info.document.target)?;
+        ensure!(
+            reply["page"].as_u64() == Some(caret_page),
+            "Native 표의 쪽이 일치하지 않습니다."
+        );
+        let table: TableObject = serde_json::from_value(reply["table"].take())?;
+        ensure!(
+            table.address
+                == BodyObjectAddress {
+                    section: focus.section,
+                    paragraph: focus.paragraph,
+                    control: cell.control
+                },
+            "Native 표의 위치가 일치하지 않습니다."
+        );
+        ensure!(
+            table.can_delete,
             "잠긴 표 또는 보호된 개체가 있는 표는 삭제할 수 없습니다."
         );
-        let focus = current.selection.focus;
         self.edit_command(json!({"op":"executeCommand","command":{"command":"deleteTableObject","position":focus}}), stop)?;
         self.preferred_x = None;
         self.editor_receipt(page.index, false, stop)
@@ -399,7 +341,7 @@ impl Worker {
         self.edit_object_command(displayed, json!({"command":"resizePictureObject","picture":context.picture.address,"width":width,"height":height}), stop)
     }
 
-    fn begin_object_edit(
+    pub(super) fn begin_object_edit(
         &mut self,
         info: &EditorInfo,
         sheet: u32,
@@ -593,94 +535,6 @@ impl Worker {
         Ok(context)
     }
 
-    pub fn table_properties(
-        &mut self,
-        page: Page,
-        stop: &AtomicBool,
-    ) -> Result<TablePropertyContext> {
-        ensure!(
-            self.object_capabilities()?.table_object_properties,
-            "Native 표 속성을 지원하지 않습니다."
-        );
-        let info = self.feature_document(page, stop)?;
-        let selection = info.selection.context("표의 셀을 클릭해 주세요.")?;
-        let focus = &selection.focus;
-        let [cell] = focus.cell_path.as_slice() else {
-            anyhow::bail!("속성을 볼 본문 표의 셀을 클릭해 주세요.");
-        };
-        let caret = self.current(json!({"op": "caretRect", "position": focus}), stop)?;
-        let caret_page = caret["caret"]["page"]
-            .as_u64()
-            .context("표의 셀 위치를 찾을 수 없습니다.")?;
-        let mut reply = self.current(
-            json!({"op": "tableObject", "position": focus, "page": caret_page}),
-            stop,
-        )?;
-        check_target(&reply, "tableObject", info.document.target)?;
-        ensure!(
-            reply["page"].as_u64() == Some(caret_page),
-            "Native 표의 쪽이 일치하지 않습니다."
-        );
-        let table: TableObject = serde_json::from_value(reply["table"].take())?;
-        ensure!(
-            table.address
-                == BodyObjectAddress {
-                    section: focus.section,
-                    paragraph: focus.paragraph,
-                    control: cell.control
-                },
-            "Native 표의 위치가 일치하지 않습니다."
-        );
-        Ok(TablePropertyContext {
-            page,
-            table,
-            selection,
-        })
-    }
-
-    pub fn set_table_properties(
-        &mut self,
-        page: Page,
-        original: &TablePropertyContext,
-        change: &TableChange,
-        stop: &AtomicBool,
-    ) -> Result<EditReceipt> {
-        ensure!(
-            page.same_document_revision(original.page),
-            "문서가 바뀌었습니다. 표 속성을 다시 열어 주세요."
-        );
-        let current = self.table_properties(page, stop)?;
-        ensure!(
-            original.table.address == current.table.address,
-            "선택한 표가 바뀌었습니다."
-        );
-        let Some(command) = change.command(&current.table)? else {
-            return self.editor_receipt(page.index, false, stop);
-        };
-        // Table layout commands require a caret but keep the cell's text positions valid.
-        let selection = current.selection;
-        let ranged = selection.anchor != selection.focus;
-        if ranged {
-            self.edit_command(
-                json!({"op":"setSelection", "selection":{
-                    "anchor": selection.focus, "focus": selection.focus
-                }}),
-                stop,
-            )?;
-        }
-        let edit = self.edit_command(json!({"op":"executeCommand","command":command}), stop);
-        let restored = if ranged {
-            self.edit_command(json!({"op":"setSelection", "selection":selection}), stop)
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        edit?;
-        restored?;
-        self.preferred_x = None;
-        self.editor_receipt(page.index, true, stop)
-    }
-
     pub fn edit_table_grid(
         &mut self,
         page: Page,
@@ -763,14 +617,15 @@ impl Worker {
         let info = self.feature_document(page, stop)?;
         let selection = insertion_selection(&info)?;
         ensure!(
-            selection.focus.cell_path.is_empty(),
+            selection.focus.cell_path.is_empty() || capabilities.inline_equation,
             "수식을 넣을 본문 위치를 클릭해 주세요."
         );
-        self.edit_object_command(
-            page,
-            json!({"command": "insertEquation", "script": script, "fontSize": font_size}),
-            stop,
-        )
+        let mut command =
+            json!({"command": "insertEquation", "script": script, "fontSize": font_size});
+        if !selection.focus.cell_path.is_empty() {
+            command["inline"] = true.into();
+        }
+        self.edit_object_command(page, command, stop)
     }
 
     fn edit_object_command(
@@ -833,47 +688,4 @@ fn read_picture(path: &Path, limit: usize) -> Result<Vec<u8>> {
         "PNG 또는 JPEG 파일을 선택해 주세요."
     );
     Ok(bytes)
-}
-
-#[cfg(test)]
-mod table_tests {
-    use super::*;
-
-    #[test]
-    fn editing_one_margin_preserves_unmodified_legacy_values() {
-        let table: TableObject = serde_json::from_value(json!({
-            "address": {"section": 0, "paragraph": 6, "control": 1},
-            "editable": true, "canResize": false, "rowCount": 2, "columnCount": 2,
-            "properties": {
-                "tableWidth": 40000, "tableHeight": 5000,
-                "cellSpacing": 0, "pageBreak": 3, "repeatHeader": false,
-                "paddingLeft": -32, "paddingRight": 0, "paddingTop": 0, "paddingBottom": 0,
-                "outerLeft": 0, "outerRight": 0, "outerTop": 0, "outerBottom": 0
-            }
-        }))
-        .unwrap();
-        let mut layout = table.properties.layout.clone();
-        assert!(
-            TableChange::Layout(layout.clone())
-                .command(&table)
-                .unwrap()
-                .is_none()
-        );
-        layout.outer_bottom = 72;
-        let command = TableChange::Layout(layout.clone())
-            .command(&table)
-            .unwrap()
-            .unwrap();
-        assert_eq!(command["properties"], json!({"outerBottom": 72}));
-        layout.outer_bottom = -1;
-        assert!(TableChange::Layout(layout).command(&table).is_err());
-        assert!(
-            TableChange::Size {
-                width: 45000,
-                height: 5000
-            }
-            .command(&table)
-            .is_err()
-        );
-    }
 }

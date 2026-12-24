@@ -6,7 +6,7 @@ use crate::document_core::native_interaction::{legacy_cell_path, NativeTextSelec
 use crate::document_core::StructureEdit;
 use crate::native_host::editor::{NativeEditOutcome, NativeEditor};
 use crate::native_host::table_cell_selection::{
-    cell_index, position_in_cell, resolve_table, same_table, SelectedCells,
+    cell_index, position_in_cell, resolve_table, same_table, table_of, SelectedCells,
 };
 use crate::native_host::table_object::can_edit_table;
 use crate::native_host::NativeHostError;
@@ -223,7 +223,8 @@ impl NativeEditor {
             if let Some(parent_paint) = parent_paint {
                 parent_paint.verify(core, section, paragraph, &path)?;
             }
-            let table = resolve_table(core, &focus)?;
+            // 줄이나 칸이 줄어 옛 칸 번호가 없을 수 있다.
+            let table = table_of(core, &focus)?;
             let index = table
                 .cell_index_at(
                     new_row.min(table.row_count - 1),

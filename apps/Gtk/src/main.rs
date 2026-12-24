@@ -4,8 +4,10 @@ mod gl_renderer;
 mod native;
 mod preview;
 mod thumbnail;
+mod ui_actions;
 mod ui_editing;
 mod ui_features;
+mod ui_history;
 mod ui_layout;
 mod ui_objects;
 mod ui_print;
@@ -23,7 +25,7 @@ use native::{
     Edit, EditReceipt, EditorView, Frame, ObjectCapabilities, Page, PdfLayout, RecoveryFile, Worker,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,6 +52,7 @@ enum Work {
     CancelOpen,
     New,
     OpenRecovery(RecoveryFile),
+    OpenVersion(Box<native::Version>),
     CaptureRecovery {
         page: Page,
         previous: Option<RecoveryFile>,
@@ -190,6 +193,13 @@ fn execute(
             *candidate = Some(opened);
             Ok(Reply::Edited(receipt))
         }
+        Work::OpenVersion(version) => {
+            drop(candidate.take());
+            let mut opened = worker.sibling()?;
+            let receipt = opened.open_version(&version, stop)?;
+            *candidate = Some(opened);
+            Ok(Reply::Edited(receipt))
+        }
         Work::CaptureRecovery { page, previous } => worker
             .capture_recovery(page, previous.as_ref(), stop)
             .map(Reply::Recovery),
@@ -270,6 +280,8 @@ struct State {
     edits: VecDeque<(u32, Edit)>,
     feature: Option<Feature>,
     object_capabilities: ObjectCapabilities,
+    /// Names of what the Native library declares it can do.
+    features: Rc<HashSet<String>>,
     needs_capabilities: bool,
     recovery_file: Option<RecoveryFile>,
     recovery_page: Option<Page>,
@@ -298,6 +310,7 @@ impl Default for State {
             edits: VecDeque::new(),
             feature: None,
             object_capabilities: ObjectCapabilities::default(),
+            features: Rc::default(),
             needs_capabilities: true,
             recovery_file: None,
             recovery_page: None,
@@ -322,10 +335,13 @@ impl State {
                         | Work::CancelOpen
                         | Work::New
                         | Work::OpenRecovery(_)
+                        | Work::OpenVersion(_)
                         | Work::Close
                         | Work::Save { .. }
                         | Work::Feature {
-                            feature: Feature::Export { .. } | Feature::Print { .. },
+                            feature: Feature::Export { .. }
+                                | Feature::ExportMarkup { .. }
+                                | Feature::Print { .. },
                             ..
                         }
                 )
@@ -369,6 +385,8 @@ struct Viewer {
     status: gtk::Label,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
     page_label: gtk::Label,
+    /// What is being edited besides the body: a header, a note or a block of cells.
+    mode_label: gtk::Label,
     toolbar: gtk::Box,
     restore_toolbar: gtk::Button,
     scroll_anchor: Cell<f64>,
@@ -391,6 +409,9 @@ struct Viewer {
     recent: ui_recent::RecentDocuments,
     reader: ui_reading::ReadingPanel,
     find_panel: FindPanel,
+    /// Objects picked one by one to be grouped.
+    grouped: RefCell<Vec<native::ObjectTarget>>,
+    history: RefCell<Option<Rc<ui_history::HistoryWindow>>>,
     print_job: RefCell<Option<ui_print::PrintJob>>,
 }
 
@@ -419,13 +440,12 @@ impl Viewer {
         menu.append(Some("최근 문서…"), Some("win.recent-documents"));
         menu.append(Some("문서 닫기"), Some("win.close-document"));
         menu.append(Some("종료"), Some("win.quit"));
-        bar.pack_end(
-            &gtk::MenuButton::builder()
-                .icon_name("open-menu-symbolic")
-                .tooltip_text("파일 메뉴")
-                .menu_model(&menu)
-                .build(),
-        );
+        let menu_button = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("파일 메뉴")
+            .menu_model(&menu)
+            .build();
+        bar.pack_end(&menu_button);
 
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         controls.set_halign(gtk::Align::Center);
@@ -435,6 +455,10 @@ impl Viewer {
         let next = icon_button("go-next-symbolic", "다음 쪽", "win.next");
         let page_label = gtk::Label::new(None);
         page_label.set_width_chars(11);
+        let mode_label = gtk::Label::builder()
+            .visible(false)
+            .css_classes(["dim-label"])
+            .build();
         let zoom_out = icon_button("zoom-out-symbolic", "축소", "win.zoom-out");
         let zoom_in = icon_button("zoom-in-symbolic", "확대", "win.zoom-in");
         let zoom_label = gtk::Label::new(None);
@@ -447,6 +471,7 @@ impl Viewer {
         controls.append(&previous);
         controls.append(&page_label);
         controls.append(&next);
+        controls.append(&mode_label);
         controls.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         controls.append(&zoom_out);
         controls.append(&zoom_reset);
@@ -542,6 +567,7 @@ impl Viewer {
             status,
             chooser: RefCell::new(None),
             page_label,
+            mode_label,
             toolbar,
             restore_toolbar,
             scroll_anchor: Cell::new(0.),
@@ -563,14 +589,33 @@ impl Viewer {
             startup_recovery_checked: Cell::new(false),
             recent: ui_recent::RecentDocuments(glib::user_data_dir().join("rhwp-gtk")),
             find_panel,
+            grouped: RefCell::default(),
+            history: RefCell::default(),
             print_job: RefCell::new(None),
         });
         viewer.attach_zoom_gestures();
+        if let Some(popover) = menu_button.popover() {
+            let weak = Rc::downgrade(&viewer);
+            popover.connect_closed(move |_| {
+                let (weak, button) = (weak.clone(), menu_button.clone());
+                glib::idle_add_local_once(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    // Typing continues in the document unless the action moved the focus.
+                    let in_menu = ui
+                        .focus_widget()
+                        .is_none_or(|focus| focus == button || focus.is_ancestor(&button));
+                    if in_menu && ui.state.borrow().page.is_some() {
+                        ui.canvas.grab_focus();
+                    }
+                });
+            });
+        }
         viewer.attach_editing(app, &menu);
         viewer.attach_reading(app, &menu);
         viewer.attach_features(app, &menu);
         viewer.attach_objects(app, &menu);
         viewer.attach_recovery(app, &menu);
+        viewer.attach_history(app, &menu);
         viewer.attach_print(app, &menu);
         viewer.refresh_home_recent();
         if let Some(settings) = gtk::Settings::default() {
@@ -626,6 +671,8 @@ impl Viewer {
         viewer.action(app, "zoom-reset", &["<Primary>0"], |ui| {
             ui.set_zoom(DEFAULT_ZOOM)
         });
+        // Last, so that the actions above keep their keys.
+        viewer.attach_shared_actions(app);
         for adjustment in [viewer.scroller.hadjustment(), viewer.scroller.vadjustment()] {
             let weak = Rc::downgrade(&viewer);
             adjustment.connect_changed(move |_| {
@@ -664,6 +711,10 @@ impl Viewer {
         }
         viewer.refresh_controls();
         viewer
+    }
+
+    fn focus_widget(&self) -> Option<gtk::Widget> {
+        gtk::prelude::GtkWindowExt::focus(&self.window)
     }
 
     fn action(
@@ -758,7 +809,7 @@ impl Viewer {
         }
         self.show_status(match work {
             Work::New => "새 문서를 만드는 중…",
-            Work::Open(..) | Work::OpenRecovery(_) => "문서를 여는 중…",
+            Work::Open(..) | Work::OpenRecovery(_) | Work::OpenVersion(_) => "문서를 여는 중…",
             Work::CancelOpen => "문서 열기를 취소하는 중…",
             Work::Save { .. } => "문서를 저장하는 중…",
             _ => "",
@@ -1035,7 +1086,29 @@ impl Viewer {
         self.zoom_in
             .set_sensitive(usable && state.page.is_some() && state.zoom + 1 < ZOOM_PERCENT.len());
         drop(state);
+        self.refresh_mode();
         self.refresh_object_actions();
+        self.refresh_shared_actions();
+    }
+
+    fn refresh_mode(&self) {
+        let state = self.state.borrow();
+        let editor = &state.editor;
+        let mut modes = Vec::new();
+        if let Some(story) = &editor.story {
+            modes.push(format!("{} 편집", story.label()));
+        }
+        if let Some(cells) = &editor.cells {
+            modes.push(format!("셀 {}개", cells.count));
+        }
+        if editor.overwrite {
+            modes.push("겹쳐 쓰기".into());
+        }
+        let text = modes.join(" · ");
+        if self.mode_label.label() != text.as_str() {
+            self.mode_label.set_label(&text);
+        }
+        self.mode_label.set_visible(!text.is_empty());
     }
 
     fn show_status(&self, message: &str) {
@@ -1228,6 +1301,14 @@ impl Viewer {
                 }
                 result => self.show_status(&failure("복구 문서를 열 수 없습니다.", result)),
             },
+            Work::OpenVersion(version) => match reply {
+                Ok(Reply::Edited(receipt)) => {
+                    self.adopt_opened_page(receipt.page, version.restored_name(), true, None);
+                    self.apply_edit_receipt(receipt);
+                    self.show_status("이력에서 복원했습니다. 다른 이름으로 저장해 주세요.");
+                }
+                result => self.show_status(&failure("이력 문서를 열 수 없습니다.", result)),
+            },
             Work::CaptureRecovery { page, .. } => match reply {
                 Ok(Reply::Recovery(file)) => {
                     let mut state = self.state.borrow_mut();
@@ -1245,6 +1326,8 @@ impl Viewer {
                     self.gpu.take();
                     self.gpu_failed.set(false);
                     self.clear_recovery();
+                    self.close_history();
+                    self.grouped.take();
                     let mut state = self.state.borrow_mut();
                     state.page = None;
                     state.requested_page = 0;
@@ -1286,6 +1369,15 @@ impl Viewer {
                 result => {
                     self.print_job.take();
                     self.show_status(&failure("인쇄를 준비할 수 없습니다.", result));
+                }
+            },
+            Work::Feature {
+                feature: Feature::History(_),
+                ..
+            } => match reply {
+                Ok(Reply::Feature(reply)) => self.apply_feature_reply(reply),
+                result => {
+                    self.show_history_error(&failure("이력을 처리할 수 없습니다.", result));
                 }
             },
             Work::Feature { .. } | Work::ReadCapabilities => match reply {
@@ -1449,6 +1541,8 @@ impl Viewer {
         pdf: Option<PdfLayout>,
     ) {
         self.clear_recovery();
+        self.close_history();
+        self.grouped.take();
         self.canvas.clear();
         let mut state = self.state.borrow_mut();
         state.accessibility_page = None;

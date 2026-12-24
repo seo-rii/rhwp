@@ -29,6 +29,7 @@ public sealed partial class DocumentEditor
             EditResult edit = await worker.InsertDrawingShapeAsync(current.Target, shape.Kind, shape.Width, shape.Height,
                 CancellationToken.None);
             await RefreshEditedPageAsync(current, edit);
+            // 글상자를 넣으면 커서가 그 안에 있으므로 바로 쓸 수 있다.
             await UpdateDirectGeometryAsync(followCaret: true, focus: true);
         });
     }
@@ -41,14 +42,10 @@ public sealed partial class DocumentEditor
         var shapes = new ComboBox
         {
             Header = "도형", HorizontalAlignment = HorizontalAlignment.Stretch,
-            Items =
-            {
-                new ComboBoxItem { Content = "직사각형", Tag = NativeDrawingShape.Rectangle },
-                new ComboBoxItem { Content = "타원", Tag = NativeDrawingShape.Ellipse },
-                new ComboBoxItem { Content = "선", Tag = NativeDrawingShape.Line },
-            },
-            SelectedIndex = 0,
         };
+        foreach (var (kind, label) in limits.Choices)
+            shapes.Items.Add(new ComboBoxItem { Content = label, Tag = kind });
+        shapes.SelectedIndex = 0;
         AutomationProperties.SetAutomationId(shapes, "ShapeKind");
         NumberBox width = Dimension("너비 (mm)", "ShapeWidth", 30);
         NumberBox height = Dimension("높이 (mm)", "ShapeHeight", 20);

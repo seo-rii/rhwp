@@ -113,7 +113,10 @@ public sealed partial class DocumentEditor
             shapeTextOwner is null && headerFooterEditAvailable &&
             page is { } current && current.Target == click.Target && current.Page == click.Page)
         {
-            await BeginPageAreaEditAsync(point.Y < current.Height / 2 ? PageEditArea.Header : PageEditArea.Footer, click);
+            if (storyTextAvailable)
+                await EnqueueDirectEdit(() => EnterDoubleClickedStoryAsync(current, point, click));
+            else
+                await BeginPageAreaEditAsync(point.Y < current.Height / 2 ? PageEditArea.Header : PageEditArea.Footer, click);
         }
     }
 

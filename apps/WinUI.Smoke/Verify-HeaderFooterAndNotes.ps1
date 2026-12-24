@@ -37,11 +37,15 @@ function Probe-Id($window,[string]$id) {
     Find-ProbeControl $window ([System.Windows.Automation.PropertyCondition]::new($ae::AutomationIdProperty,$id))
 }
 
-function Probe-Name($window,[string]$name,$type) {
-    $condition = [System.Windows.Automation.AndCondition]::new(
-        [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,$name),
-        [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,$type))
-    Find-ProbeControl $window $condition
+function Wait-StoryInput([string]$description) {
+    # The toolbar names the open story and the caret is already inside its text.
+    $null = Wait-RhwpState $app "$description toolbar" { param($w) Probe-Id $w 'StoryToolbarTitle' }
+    $null = Wait-RhwpState $app "focused $description input" { Test-RhwpFocus $app 'DirectEditorInput' }
+}
+
+function Leave-Story([string]$description) {
+    Send-RhwpKeys $app @(0x1B)
+    $null = Wait-RhwpState $app "closed $description toolbar" { param($w) !(Probe-Id $w 'StoryToolbarTitle') }
 }
 
 function Open-ProbeMenu([string]$id) {
@@ -57,12 +61,6 @@ function Open-ProbeMenu([string]$id) {
         $item.SetFocus()
         Send-RhwpKeys $app @(0x0D)
     }
-}
-
-function Confirm-Insertion {
-    $buttonType = [System.Windows.Automation.ControlType]::Button
-    $window = Wait-RhwpState $app 'enabled Insert dialog button' { param($w) Probe-Name $w '삽입' $buttonType }
-    (Probe-Name $window '삽입' $buttonType).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
 function Find-BodyParagraph($window) {
@@ -117,7 +115,7 @@ function Save-ProbeDocument {
 try {
     if (Get-Process -Name 'Rhwp.WinUI' -ErrorAction SilentlyContinue) { throw 'The probe requires its own editor process.' }
     if ([IO.Path]::GetExtension($source) -ine '.hwpx') { throw 'Pass the plain ref_text.hwpx fixture.' }
-    $noteText = 'WinUI endnote ' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+    $noteText = [string](Get-Random -Minimum 10000000 -Maximum 99999999)
     $baseline = Read-HwpxFeatures $source $noteText
     if ($baseline.pageFields -ne 0 -or $baseline.endnotes -ne 0) { throw 'The fixture already contains a PAGE header field or endnote.' }
     $folder = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('rhwp-story-' + [Guid]::NewGuid().ToString('N')))
@@ -134,15 +132,12 @@ try {
 
     $report.stage = 'insert PAGE header field'
     Open-ProbeMenu 'PageMenu'
-    Open-ProbeMenu 'HeaderFooterFields'
-    Open-ProbeMenu 'InsertHeaderField'
-    $null = Wait-RhwpState $app 'visible header field picker' { param($w) Probe-Id $w 'HeaderFooterFieldKind' }
-    # PAGE is the first option and selected by default in this dialog.
-    Confirm-Insertion
-    $null = Wait-RhwpState $app 'committed header edit' {
-        param($w) $app.MainWindowTitle -ceq ($name + ' * — RHWP') -and
-            !(Probe-Id $w 'HeaderFooterFieldKind')
-    }
+    Open-ProbeMenu 'EditHeader'
+    Wait-StoryInput 'header'
+    Open-ProbeMenu 'StoryFields'
+    Open-ProbeMenu 'StoryField-pageNumber'
+    $null = Wait-RhwpState $app 'committed header edit' { $app.MainWindowTitle -ceq ($name + ' * — RHWP') }
+    Leave-Story 'header'
     Save-ProbeDocument
 
     $report.stage = 'insert endnote'
@@ -154,16 +149,10 @@ try {
     Send-RhwpKeys $app @(0x23)
     Open-ProbeMenu 'InsertMenu'
     Open-ProbeMenu 'InsertEndnote'
-    $editType = [System.Windows.Automation.ControlType]::Edit
-    $window = Wait-RhwpState $app 'visible endnote text box' { param($w) Probe-Name $w '미주 내용' $editType }
-    $edit = Probe-Name $window '미주 내용' $editType
-    $value = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $value.SetValue($noteText)
-    if ($value.Current.Value -cne $noteText) { throw 'The endnote box did not contain the exact entered text.' }
-    Confirm-Insertion
-    $null = Wait-RhwpState $app 'committed endnote edit' {
-        param($w) $app.MainWindowTitle -ceq ($name + ' * — RHWP') -and !(Probe-Name $w '미주 내용' $editType)
-    }
+    Wait-StoryInput 'endnote'
+    Send-RhwpDigits $app $noteText
+    $null = Wait-RhwpState $app 'committed endnote edit' { $app.MainWindowTitle -ceq ($name + ' * — RHWP') }
+    Leave-Story 'endnote'
 
     $report.stage = 'save'
     Save-ProbeDocument

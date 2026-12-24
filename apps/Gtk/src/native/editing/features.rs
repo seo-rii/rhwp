@@ -46,15 +46,23 @@ pub struct SearchResult {
     pub omitted_content: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    /// Also look in headers, footers and notes.
+    pub stories: bool,
+}
+
 impl SearchResult {
     fn current_for(&self, target: Target) -> bool {
         !self.cancelled.load(Ordering::Acquire) && self.target == target
     }
 
-    pub fn matches_query(&self, page: Page, query: &str, case_sensitive: bool) -> bool {
+    pub fn matches_query(&self, page: Page, query: &str, options: SearchOptions) -> bool {
         self.current_for(page.document.target)
             && self.request["query"] == query
-            && self.request["caseSensitive"] == case_sensitive
+            && self.request["caseSensitive"] == options.case_sensitive
+            && self.request["includeStories"].as_bool().unwrap_or(false) == options.stories
     }
 
     fn selected_match(&self, index: usize, current: Option<&Selection>) -> Result<&Selection> {
@@ -376,22 +384,24 @@ impl Worker {
         let released = self.api.release_buffer(buffer);
         let bytes = copied?;
         released?;
-        let directory = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-        staged.write_all(&bytes)?;
-        staged.as_file().sync_all()?;
-        ensure!(
-            !stop.load(Ordering::Relaxed),
-            "PDF 내보내기를 취소했습니다."
-        );
-        staged
-            .persist_noclobber(destination)
-            .context("PDF를 저장할 수 없습니다. 새 파일 이름을 선택해 주세요.")?;
-        Ok(())
+        publish_new_file(destination, &bytes, stop)
     }
+}
+
+/// An export never replaces a file that is already there.
+pub(super) fn publish_new_file(destination: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<()> {
+    let directory = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    ensure!(!stop.load(Ordering::Relaxed), "내보내기를 취소했습니다.");
+    staged
+        .persist_noclobber(destination)
+        .context("내보낸 파일을 저장할 수 없습니다. 새 파일 이름을 선택해 주세요.")?;
+    Ok(())
 }
 
 fn pdf_byte_limit(cap: &Value, limit: usize) -> Result<usize> {
@@ -443,17 +453,26 @@ mod tests {
     fn delayed_search_cannot_repopulate_changed_or_reentered_query() {
         let page = Page::fixture(7, 2, 1, true);
         let result = result_for(page);
-        assert!(result.matches_query(page, "Aa", true));
-        assert!(!result.matches_query(page, "Bb", true));
-        assert!(!result.matches_query(page, "Aa", false));
-        assert!(!result.matches_query(Page::fixture(8, 2, 1, true), "Aa", true));
+        let exact = SearchOptions {
+            case_sensitive: true,
+            stories: false,
+        };
+        assert!(result.matches_query(page, "Aa", exact));
+        assert!(!result.matches_query(page, "Bb", exact));
+        assert!(!result.matches_query(page, "Aa", SearchOptions::default()));
+        let stories = SearchOptions {
+            stories: true,
+            ..exact
+        };
+        assert!(!result.matches_query(page, "Aa", stories));
+        assert!(!result.matches_query(Page::fixture(8, 2, 1, true), "Aa", exact));
         let mut changed = page;
         changed.document.target.revision += 1;
-        assert!(!result.matches_query(changed, "Aa", true));
+        assert!(!result.matches_query(changed, "Aa", exact));
         let queued = result.clone();
         result.cancelled.store(true, Ordering::Release);
-        assert!(!queued.matches_query(page, "Aa", true));
-        assert!(result_for(page).matches_query(page, "Aa", true));
+        assert!(!queued.matches_query(page, "Aa", exact));
+        assert!(result_for(page).matches_query(page, "Aa", exact));
     }
 
     #[test]

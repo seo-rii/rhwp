@@ -182,6 +182,7 @@ public sealed partial class DocumentEditor : UserControl
             {
                 picker.FileTypeFilter.Add(".hwp");
                 picker.FileTypeFilter.Add(".hwpx");
+                picker.FileTypeFilter.Add(".hml");
             }
             picker.FileTypeFilter.Add(".pdf");
             path = (await picker.PickSingleFileAsync())?.Path;
@@ -214,9 +215,10 @@ public sealed partial class DocumentEditor : UserControl
         OpenedDocument? opened = null;
         bool committed = await ChangeDocumentAsync(async (token, progress) =>
         {
-            opened = await worker.OpenWithLocationAsync(path, token,
-                discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable,
-                preferViewport: !restoringWorkspaceTab);
+            opened = await OpenAskingPasswordAsync(Path.GetFileName(path), token, password =>
+                worker.OpenWithLocationAsync(path, token,
+                    discardChanges: decision == UnsavedDecision.Discard, progress: progress, pdfEditable: pdfEditable,
+                    preferViewport: !restoringWorkspaceTab, password: password));
             return opened.Page;
         }, Path.GetFileName(path), resetZoom: true, async result =>
         {
@@ -513,7 +515,8 @@ public sealed partial class DocumentEditor : UserControl
             _ = RefreshRecentDocumentsAsync();
             _ = LoadTitleBarLogoAsync();
             _ = worker.LoadStartupCapabilitiesAsync(LoadFormattingCapabilitiesAsync, LoadDocumentExportCapabilitiesAsync,
-                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync);
+                LoadInsertCapabilitiesAsync, LoadTableToolbarAsync, LoadPageSetupCapabilityAsync, LoadPageAreaEditCapabilitiesAsync,
+                LoadStoryCapabilitiesAsync, LoadTypingFeaturesAsync, LoadReferenceFeaturesAsync, LoadEditingToolsAsync);
         }
         ResumeView(restoreFocus: true);
         QueueRender();
@@ -576,6 +579,7 @@ public sealed partial class DocumentEditor : UserControl
         RefreshInsertActions();
         RefreshPageSetupAction();
         RefreshHeaderFooterActions();
+        RefreshStoryActions();
         RefreshEditorViewMarks(available);
         RefreshEditorMenuActions(available);
     }
@@ -589,12 +593,16 @@ public sealed partial class DocumentEditor : UserControl
         string section = shown is { Section: uint index, SectionCount: uint total }
             ? $"구역 {index + 1} / {total}" : "";
         string mode = shown is null ? "" :
+            groupedObjects.Count > 0 ? "개체 여러 개 선택" :
             selectedPicture is not null ? "그림 선택" :
             selectedEquation is not null ? "수식 선택" :
             selectedShape is not null ? "도형 선택" :
             selectedTable is not null ? "표 선택" :
-            selectedTableCells is not null || (directEditing && editorInfo?.Selection?.Focus.CellPath.Length > 0) ? "표 편집" :
+            selectedTableCells is not null || (directEditing && InTableCell(editorInfo?.Selection?.Focus)) ? "표 편집" :
+            directEditing && activeStory is { } story ? story.Label + " 편집" :
             directEditing ? "편집" : "보기";
+        if (directEditing && overwriteTyping && shown is not null)
+            mode += " · 덮어쓰기";
         SetStatusNumber(PagePositionButton, pages);
         SetStatusNumber(DocumentSectionButton, section);
         SetStatusNumber(ZoomValueButton, shown is null ? "" : $"{(int)Math.Round(ViewZoom * 100)}%");

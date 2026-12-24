@@ -2,10 +2,7 @@ mod cell_block;
 mod editable;
 mod palette;
 use super::Viewer;
-use crate::native::{
-    CharacterAppearance, Page, PictureContext, TableChange, TableGridAction, TableLayout,
-    TablePropertyContext, Worker,
-};
+use crate::native::{CharacterAppearance, Page, PictureContext, TableGridAction, Worker};
 use crate::ui_features::{Feature, FeatureReply};
 use anyhow::Result;
 use gtk::{gio, prelude::*};
@@ -42,12 +39,8 @@ pub enum ObjectFeature {
     SaveOriginal(crate::native::OriginalPicture, PathBuf),
     DeletePicture(PictureContext),
     DeleteTable,
-    TableProperties,
-    TableSize,
-    SetTableProperties {
-        context: TablePropertyContext,
-        change: TableChange,
-    },
+    /// Copies a whole table or picture, given as a clipboard source.
+    Copy(serde_json::Value),
     Style(CharacterAppearance),
     InsertPicture(PathBuf),
     InsertEquation {
@@ -72,7 +65,17 @@ impl ObjectFeature {
                 } else {
                     None
                 };
-                return Ok(FeatureReply::ObjectMenu(point, object));
+                // The menu still opens when the object has no shared entries.
+                let target = (point.source.same_document_revision(page)
+                    && worker.features()?.contains("objectArrange"))
+                .then(|| {
+                    worker
+                        .object_target(page, point.sheet, point.x, point.y, stop)
+                        .ok()
+                })
+                .flatten()
+                .flatten();
+                return Ok(FeatureReply::ObjectMenu(point, object, target));
             }
             Self::ChangeBodyObject { context, change } => {
                 worker.change_body_object(page, &context, change, stop)
@@ -91,6 +94,9 @@ impl ObjectFeature {
                 worker.save_original_picture(page, &original, &path, stop)?;
                 return Ok(FeatureReply::Status("원본 그림을 저장했습니다.".into()));
             }
+            Self::Copy(source) => {
+                return worker.copy_object(source, stop).map(FeatureReply::Copied);
+            }
             Self::DeletePicture(context) => {
                 return worker
                     .delete_picture(page, &context, stop)
@@ -100,19 +106,6 @@ impl ObjectFeature {
                 return worker
                     .delete_table(page, stop)
                     .map(FeatureReply::ObjectEditInPlace);
-            }
-            Self::TableProperties => {
-                return worker
-                    .table_properties(page, stop)
-                    .map(FeatureReply::TableProperties);
-            }
-            Self::TableSize => {
-                return worker
-                    .table_properties(page, stop)
-                    .map(FeatureReply::TableSize);
-            }
-            Self::SetTableProperties { context, change } => {
-                worker.set_table_properties(page, &context, &change, stop)
             }
             Self::SelectCellRange => {
                 return worker
@@ -152,7 +145,10 @@ impl ObjectFeature {
 }
 
 pub fn read_capabilities(worker: &Worker) -> Result<FeatureReply> {
-    worker.object_capabilities().map(FeatureReply::Capabilities)
+    Ok(FeatureReply::Capabilities(
+        worker.object_capabilities()?,
+        worker.features()?,
+    ))
 }
 
 impl Viewer {
@@ -177,7 +173,10 @@ impl Viewer {
             ui.queue_feature(Feature::Object(ObjectFeature::SelectCellRange));
         });
         self.enable_object_action("cell-block-format", false);
-        table.append(Some("셀 범위 테두리·배경…"), Some("win.cell-block-format"));
+        let range = gio::MenuItem::new(Some("셀 범위 테두리·배경…"), Some("win.cell-block-format"));
+        // Not every engine can address cells by row and column.
+        range.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+        table.append_item(&range);
         for (label, name, action) in TABLE_ACTIONS {
             let command = gio::SimpleAction::new(name, None);
             command.set_enabled(false);
@@ -194,22 +193,22 @@ impl Viewer {
             ui.queue_feature(Feature::Object(ObjectFeature::InspectTable))
         });
         self.enable_object_action("table-size-status", false);
-        self.action(app, "table-properties", &[], |ui| {
-            ui.queue_feature(Feature::Object(ObjectFeature::TableProperties))
-        });
-        self.action(app, "table-size", &[], |ui| {
-            ui.queue_feature(Feature::Object(ObjectFeature::TableSize))
-        });
         self.action(app, "delete-table", &[], |ui| {
             ui.queue_feature(Feature::Object(ObjectFeature::DeleteTable))
         });
         self.enable_object_action("delete-table", false);
         table.append(Some("표 삭제"), Some("win.delete-table"));
-        self.enable_object_action("table-properties", false);
-        self.enable_object_action("table-size", false);
-        table.append(Some("표 속성…"), Some("win.table-properties"));
-        table.append(Some("표 크기…"), Some("win.table-size"));
+        self.action(app, "copy-table", &[], |ui| {
+            let selection = ui.state.borrow().editor.selection.clone();
+            if let Some(source) = selection.map(|selection| selection.table_source()) {
+                ui.queue_feature(Feature::Object(ObjectFeature::Copy(source)));
+            }
+        });
+        self.enable_object_action("copy-table", false);
+        table.append(Some("표 전체 복사"), Some("win.copy-table"));
         table.append(Some("현재 표 행·열 수 확인"), Some("win.table-size-status"));
+        self.append_shared_menu("insert", &insert);
+        self.append_shared_menu("table", &table);
         self.attach_optional_styles(app, menu);
         menu.append_submenu(Some("삽입"), &insert);
         menu.append_submenu(Some("표"), &table);
@@ -269,28 +268,38 @@ impl Viewer {
 
     fn choose_color(self: &Rc<Self>, highlight: bool) {
         let title = if highlight { "형광펜" } else { "글자색" };
-        let dialog = gtk::ColorChooserDialog::new(Some(title), Some(&self.window));
+        let weak = Rc::downgrade(self);
+        self.choose_rgb(title, self.window.upcast_ref(), move |rgb| {
+            let Some(ui) = weak.upgrade() else { return };
+            let appearance = if highlight {
+                CharacterAppearance::Highlight(rgb)
+            } else {
+                CharacterAppearance::TextColor(rgb)
+            };
+            ui.queue_feature(Feature::Object(ObjectFeature::Style(appearance)));
+        });
+    }
+
+    /// Asks for a color and gives it as `#RRGGBB`.
+    pub(super) fn choose_rgb(
+        &self,
+        title: &str,
+        parent: &gtk::Window,
+        chosen: impl Fn(String) + 'static,
+    ) {
+        let dialog = gtk::ColorChooserDialog::new(Some(title), Some(parent));
         dialog.set_modal(true);
         dialog.set_use_alpha(false);
-        let weak = Rc::downgrade(self);
         dialog.connect_response(move |dialog, response| {
-            if response == gtk::ResponseType::Ok
-                && let Some(ui) = weak.upgrade()
-            {
+            if response == gtk::ResponseType::Ok {
                 let rgba = dialog.rgba();
                 let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let rgb = format!(
+                chosen(format!(
                     "#{:02X}{:02X}{:02X}",
                     channel(rgba.red()),
                     channel(rgba.green()),
                     channel(rgba.blue())
-                );
-                let appearance = if highlight {
-                    CharacterAppearance::Highlight(rgb)
-                } else {
-                    CharacterAppearance::TextColor(rgb)
-                };
-                ui.queue_feature(Feature::Object(ObjectFeature::Style(appearance)));
+                ));
             }
             dialog.close();
         });
@@ -321,22 +330,29 @@ impl Viewer {
                     .as_ref()
                     .is_some_and(|s| s.focus_in_body_table()),
         );
+        for (action, feature) in [
+            ("export-html", "maxDocumentMarkupBytes"),
+            ("export-docx", "documentDocxExport"),
+            ("document-history", "documentHistory"),
+        ] {
+            self.enable_object_action(action, editable && state.features.contains(feature));
+        }
+        self.enable_object_action(
+            "copy-table",
+            editable && state.editor.in_cell && state.features.contains("richClipboardFragments"),
+        );
         self.enable_object_action(
             "cell-block-format",
             editable && capabilities.supports_cell_blocks() && state.editor.in_cell,
         );
-        for action in ["table-properties", "table-size"] {
-            self.enable_object_action(
-                action,
-                editable && capabilities.table_object_properties && state.editor.in_cell,
-            );
-        }
         self.enable_object_action("insert-symbol", editable);
         self.enable_object_action("insert-table", editable && capabilities.create_table);
         self.enable_object_action("insert-picture", editable && capabilities.insert_picture);
         self.enable_object_action(
             "insert-equation",
-            editable && capabilities.insert_equation && !state.editor.in_cell,
+            editable
+                && capabilities.insert_equation
+                && (!state.editor.in_cell || state.features.contains("inlineEquation")),
         );
         self.enable_object_action(
             "table-size-status",
@@ -366,7 +382,7 @@ impl Viewer {
         }
     }
 
-    fn input_dialog(&self, title: &str, confirm: &str) -> gtk::Dialog {
+    pub(super) fn input_dialog(&self, title: &str, confirm: &str) -> gtk::Dialog {
         let dialog = gtk::Dialog::builder()
             .title(title)
             .modal(true)
@@ -504,149 +520,6 @@ impl Viewer {
             dialog.close();
         });
         dialog.present();
-    }
-
-    pub(super) fn show_table_size(self: &Rc<Self>, context: TablePropertyContext) {
-        let table = &context.table;
-        let editable = table.can_resize && table.editable;
-        let dialog = self.input_dialog("표 크기", if editable { "적용" } else { "닫기" });
-        let grid = gtk::Grid::builder()
-            .column_spacing(12)
-            .row_spacing(6)
-            .sensitive(editable)
-            .build();
-        let width = object_measurement(
-            &grid,
-            0,
-            "너비 (mm)",
-            table.properties.table_width.into(),
-            1,
-            i32::MAX,
-        );
-        let height = object_measurement(
-            &grid,
-            1,
-            "높이 (mm)",
-            table.properties.table_height.into(),
-            1,
-            i32::MAX,
-        );
-        dialog.content_area().append(&grid);
-        if !editable {
-            dialog
-                .content_area()
-                .append(&gtk::Label::new(Some("이 표의 크기는 읽기 전용입니다.")));
-        }
-        self.connect_table_change(&dialog, context, editable, move || TableChange::Size {
-            width: measurement_units(&width) as u32,
-            height: measurement_units(&height) as u32,
-        });
-        dialog.present();
-    }
-
-    pub(super) fn show_table_properties(self: &Rc<Self>, context: TablePropertyContext) {
-        let table = &context.table;
-        let editable = table.editable;
-        let dialog = self.input_dialog("표 속성", if editable { "적용" } else { "닫기" });
-        let suffix = if editable { "" } else { " · 읽기 전용" };
-        dialog.content_area().append(&gtk::Label::new(Some(&format!(
-            "{}행 × {}열{suffix}",
-            table.row_count, table.column_count
-        ))));
-        let layout = &table.properties.layout;
-        let grid = gtk::Grid::builder()
-            .column_spacing(12)
-            .row_spacing(6)
-            .sensitive(editable)
-            .build();
-        let measurements = [
-            ("셀 간격 (mm)", layout.cell_spacing),
-            ("셀 기본 여백 왼쪽 (mm)", layout.padding_left),
-            ("셀 기본 여백 오른쪽 (mm)", layout.padding_right),
-            ("셀 기본 여백 위쪽 (mm)", layout.padding_top),
-            ("셀 기본 여백 아래쪽 (mm)", layout.padding_bottom),
-            ("표 바깥 여백 왼쪽 (mm)", layout.outer_left),
-            ("표 바깥 여백 오른쪽 (mm)", layout.outer_right),
-            ("표 바깥 여백 위쪽 (mm)", layout.outer_top),
-            ("표 바깥 여백 아래쪽 (mm)", layout.outer_bottom),
-        ];
-        let fields = std::array::from_fn(|row| {
-            let (label, value) = measurements[row];
-            object_measurement(&grid, row as i32, label, value.into(), 0, i16::MAX.into())
-        });
-        let page_break =
-            gtk::DropDown::from_strings(&["나누지 않음", "셀 단위로 나눔", "글줄 단위로 나눔"]);
-        page_break.set_selected(layout.page_break.into());
-        page_break.set_sensitive(editable);
-        let caption = gtk::Label::builder()
-            .label("쪽 경계에서")
-            .xalign(0.0)
-            .build();
-        caption.set_mnemonic_widget(Some(&page_break));
-        grid.attach(&caption, 0, 9, 1, 1);
-        grid.attach(&page_break, 1, 9, 1, 1);
-        let header = gtk::CheckButton::with_label("제목 줄 반복");
-        header.set_active(layout.repeat_header);
-        header.set_sensitive(editable);
-        grid.attach(&header, 0, 10, 2, 1);
-        let scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_width(true)
-            .propagate_natural_height(true)
-            .max_content_height(440)
-            .child(&grid)
-            .build();
-        dialog.content_area().append(&scroll);
-        let original_page_break = layout.page_break;
-        self.connect_table_change(&dialog, context, editable, move || {
-            let [
-                cell_spacing,
-                padding_left,
-                padding_right,
-                padding_top,
-                padding_bottom,
-                outer_left,
-                outer_right,
-                outer_top,
-                outer_bottom,
-            ] = fields.each_ref().map(|spin| measurement_units(spin) as i16);
-            TableChange::Layout(TableLayout {
-                cell_spacing,
-                padding_left,
-                padding_right,
-                padding_top,
-                padding_bottom,
-                outer_left,
-                outer_right,
-                outer_top,
-                outer_bottom,
-                page_break: u8::try_from(page_break.selected()).unwrap_or(original_page_break),
-                repeat_header: header.is_active(),
-            })
-        });
-        dialog.present();
-    }
-
-    fn connect_table_change(
-        self: &Rc<Self>,
-        dialog: &gtk::Dialog,
-        context: TablePropertyContext,
-        editable: bool,
-        read: impl Fn() -> TableChange + 'static,
-    ) {
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(move |dialog, response| {
-            if response == gtk::ResponseType::Accept
-                && editable
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.queue_feature(Feature::Object(ObjectFeature::SetTableProperties {
-                    context: context.clone(),
-                    change: read(),
-                }));
-            }
-            dialog.close();
-        });
     }
 
     fn choose_table(self: &Rc<Self>) {
