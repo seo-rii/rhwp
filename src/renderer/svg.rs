@@ -1271,7 +1271,10 @@ impl SvgRenderer {
                     &eq.layout_box,
                     &eq.color_str,
                     eq.font_size,
-                    &|family, glyph| self.source_font_coverage.covers(family, glyph),
+                    &|family, glyph| {
+                        self.source_font_coverage
+                            .covers_equation_glyph(family, glyph)
+                    },
                 );
                 self.output.push_str(&equation_svg);
                 self.output.push_str("</g>\n");

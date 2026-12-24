@@ -148,11 +148,16 @@ fn glyph(ch: char, role: Role) -> Option<(char, u16)> {
 /// unavailable. Reuse `glyph` so painter fallbacks cannot invent another code
 /// table. Uppercase italic runs already carry their shear; lowercase PUA glyphs
 /// contain intrinsic italic outlines and need an italic fallback face instead.
+/// 구형 face는 빼기 기호를 공개 코드 '-'에 둔다. 이 계열의 '-'는 연산자에서만 나온다(인용 안의 '-'도 수식 기호로
+/// 조판한다). 문장용 하이픈이 섞이지 않으므로 현대 face의 U+E046과 같은 빼기 기호로 대체한다.
 pub(crate) fn semantic_fallback_glyph(family: &str, encoded: char) -> Option<(char, bool)> {
     use std::collections::BTreeMap;
     use std::sync::OnceLock;
     type Mappings = BTreeMap<char, (char, bool)>;
     static MAPPINGS: OnceLock<(Mappings, Mappings)> = OnceLock::new();
+    if encoded == '-' && family.eq_ignore_ascii_case(super::legacy_glyphs::FONT_FAMILY) {
+        return Some(('−', false));
+    }
     if !(0xe000..=0xf8ff).contains(&(encoded as u32)) {
         return None;
     }
@@ -231,6 +236,17 @@ pub(crate) fn source_fallback_glyph(
 }
 
 const HANCOM_EQN_FAMILY: &str = "HancomEQN";
+
+/// 없을 때 공개 글꼴로 대체하는 원 수식 face의 이름. 다른 이름이면 `None`이다.
+pub(crate) fn source_family(name: &str) -> Option<&'static str> {
+    [
+        FONT_FAMILY,
+        HANCOM_EQN_FAMILY,
+        super::legacy_glyphs::FONT_FAMILY,
+    ]
+    .into_iter()
+    .find(|family| family.eq_ignore_ascii_case(name))
+}
 
 /// 기울임이 윤곽 자체에 있는 단일 변수의 런과 원 코드, 공개 문자.
 pub(super) fn intrinsic_variable(
@@ -323,10 +339,11 @@ pub(crate) enum FontGlyphFallback {
     Outline(Vec<super::GlyphOutlineCommand>),
 }
 
-/// 낱 글리프 상자가 원 수식 face의 PUA 한 글자를 그리는데 원 face가 그 글리프를 갖지 않으면 대신 그릴 것.
+/// 낱 글리프 상자가 원 수식 face의 글자 하나를 그리는데 원 face가 그 글리프를 갖지 않으면 대신 그릴 것.
 /// 의미 문자가 있으면 글리프 런과 같은 판정(`semantic_fallback_glyph`)의 문자를, 없으면 HYhwpEQ 관계 화살표
 /// 조각의 공개 윤곽을 돌려준다. 글꼴 목록의 첫 family가 원 수식 face가 아니거나, 글자가 하나가 아니거나,
-/// 원 face가 글리프를 갖거나, 둘 다 없으면 `None`이고 상자를 원래대로 그린다. SVG·Canvas·Native가 같은 판정을 쓴다.
+/// 원 face가 글리프를 갖거나, 둘 다 없으면 `None`이고 상자를 원래대로 그린다. 구형 face의 '-'는 공개 문자라
+/// 목록의 다른 실제 글꼴이 가져도 원래대로다. SVG·Canvas·Native가 같은 판정을 쓴다.
 pub(crate) fn font_glyph_source_fallback(
     font_family: &str,
     text: &str,
@@ -334,27 +351,24 @@ pub(crate) fn font_glyph_source_fallback(
     baseline: f64,
     source_covers: &dyn Fn(&str, char) -> bool,
 ) -> Option<FontGlyphFallback> {
-    let first = font_family
+    let mut names = font_family
         .split(',')
-        .next()?
-        .trim()
-        .trim_matches(['\'', '"']);
-    let family = [FONT_FAMILY, HANCOM_EQN_FAMILY]
-        .into_iter()
-        .find(|family| family.eq_ignore_ascii_case(first))?;
+        .map(|name| name.trim().trim_matches(['\'', '"']));
+    let family = source_family(names.next()?)?;
     let mut glyphs = text.chars();
     let (Some(glyph), None) = (glyphs.next(), glyphs.next()) else {
         return None;
     };
     // 대체할 것이 있는 글자만 원 face 포함 여부를 묻는다. Native는 이 조회마다 원 face 후보를 만든다.
     if let Some((semantic, intrinsic_italic)) = semantic_fallback_glyph(family, glyph) {
-        return (!source_covers(family, glyph)).then_some(FontGlyphFallback::Semantic(
-            SourceGlyphFallback {
-                family,
-                semantic,
-                intrinsic_italic,
-            },
-        ));
+        let public = !(0xe000..=0xf8ff).contains(&u32::from(glyph));
+        let supplied = source_covers(family, glyph)
+            || public && names.any(|name| name != "serif" && source_covers(name, glyph));
+        return (!supplied).then_some(FontGlyphFallback::Semantic(SourceGlyphFallback {
+            family,
+            semantic,
+            intrinsic_italic,
+        }));
     }
     if family != FONT_FAMILY
         || !super::relation_arrow_outline::is_piece(glyph)
