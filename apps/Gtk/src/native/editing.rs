@@ -28,6 +28,9 @@ struct Position {
     paragraph: u32,
     scalar_offset: u32,
     cell_path: Vec<CellPathEntry>,
+    /// 같은 글자 위치에서 지나온 글자처럼 취급한 개체 수. 받은 값을 그대로 돌려보낸다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline_affinity: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -131,6 +134,9 @@ impl WordContext {
         }
         let mut anchor = self.position.clone();
         let mut focus = self.position;
+        // 낱말 끝은 다른 글자 위치이므로 커서가 지나온 개체 수를 물려받지 않는다.
+        anchor.inline_affinity = None;
+        focus.inline_affinity = None;
         anchor.scalar_offset = self
             .absolute_start_scalar
             .checked_add(bounds.0)
@@ -581,6 +587,7 @@ mod tests {
             section: 2,
             paragraph: 7,
             scalar_offset: 105,
+            inline_affinity: None,
             cell_path: vec![CellPathEntry {
                 control: 3,
                 cell: 2,
