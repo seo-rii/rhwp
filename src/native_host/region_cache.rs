@@ -17,8 +17,10 @@ pub const MAX_REGION_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Bound metadata as well as pixel storage, including very small page rasters.
 pub const MAX_REGION_CACHE_ENTRIES: usize = 4;
 pub const MAX_TILE_CACHE_ENTRIES: usize = 64;
-/// 한 화면에 함께 보이는 쪽들의 타일이 번갈아 요청되어도 쪽마다 한 번만 기록한다.
-pub const MAX_PAGE_PICTURES: usize = 4;
+/// 한 화면에 함께 보이는 쪽들의 타일이 번갈아 요청되어도 쪽마다 한 번만 기록할 만큼 둔다.
+/// 4K 창에 A4를 100%로 펴면 많아야 열여섯 쪽 안팎이고, 더 줄이면 쪽마다 타일이 한두 개뿐이다.
+/// 메모리는 바이트 한도가 정한다.
+pub const MAX_PAGE_PICTURES: usize = 16;
 
 /// Counters accumulate for the session lifetime, including across cache clears.
 /// `replays` counts successful exact rasterizations for region requests.
@@ -129,8 +131,7 @@ impl RegionEntry {
 pub(super) struct NativeRegionCache {
     // Least recently used first. A successful read moves its entry to the back.
     entries: VecDeque<RegionEntry>,
-    // 쪽마다 하나씩, 가장 오래 쓰지 않은 기록이 앞에 온다. 남은 타일을 모두 싸게
-    // 만들므로 한도의 절반까지는 다시 그릴 수 있는 타일 픽셀보다 먼저 지킨다.
+    // 쪽마다 하나씩, 가장 오래 쓰지 않은 기록이 앞에 온다.
     pictures: VecDeque<(RegionKey, SkiaPagePicture)>,
     max_bytes: usize,
     stats: NativeRegionCacheStats,
@@ -205,10 +206,6 @@ impl NativeRegionCache {
             > self.max_bytes
     }
 
-    fn protected_picture_bytes(&self) -> usize {
-        self.max_bytes / 2
-    }
-
     fn take_picture(&mut self, key: RegionKey) -> Option<SkiaPagePicture> {
         let index = self.pictures.iter().position(|(stored, picture)| {
             *stored == key || (stored.same_page(key) && picture.accepts_other_scales())
@@ -216,16 +213,15 @@ impl NativeRegionCache {
         self.pictures.remove(index).map(|(_, picture)| picture)
     }
 
-    /// 방금 쓴 기록을 보관한다. 새 타일 하나는 항상 남기고, 그래도 자리가 없으면
-    /// 기록을 버린다.
-    fn keep_picture(&mut self, key: RegionKey, picture: SkiaPagePicture) {
+    /// 방금 쓴 기록을 보관한다. 기록들이 `protected` 바이트 안이면 오래된 타일을 지워
+    /// 자리를 만들고 가장 최근 타일 하나는 남긴다. 그보다 크면 남는 자리에만 둔다.
+    fn keep_picture(&mut self, key: RegionKey, picture: SkiaPagePicture, protected: usize) {
         let bytes = picture.estimated_bytes();
-        // 같은 쪽의 다른 배율이나 이전 내용은 다시 쓰이지 않는다.
+        // 이전 내용의 기록은 다시 쓰이지 않는다. 다른 배율의 기록은 쪽마다 하나만 두려고 지운다.
         self.pictures.retain(|(stored, _)| stored.page != key.page);
         while self.pictures.len() >= MAX_PAGE_PICTURES {
             self.pictures.pop_front();
         }
-        let protected = self.protected_picture_bytes();
         if bytes <= protected {
             while self.picture_bytes() + bytes > protected {
                 self.pictures.pop_front();
@@ -233,7 +229,8 @@ impl NativeRegionCache {
             while self.over_budget(bytes) && self.entries.len() > 1 {
                 self.evict_oldest();
             }
-        } else {
+        } else if self.retained_bytes().saturating_add(bytes) <= self.max_bytes {
+            // 다른 쪽의 기록은 이 기록이 실제로 들어갈 수 있을 때만 지운다.
             while self.over_budget(bytes) && self.pictures.pop_front().is_some() {}
         }
         if !self.over_budget(bytes) {
@@ -252,15 +249,9 @@ impl NativeRegionCache {
             .count()
     }
 
-    fn reserve(&mut self, bytes: usize, for_tile: bool, allocation_bytes: u64) {
-        // 전체 쪽 화면은 기록 없이 그대로 읽는다. 타일은 기록이 절반 몫을 넘을 때만
-        // 기록부터 줄인다.
-        let kept = if for_tile {
-            self.protected_picture_bytes()
-        } else {
-            0
-        };
-        while self.over_budget(bytes) && self.picture_bytes() > kept {
+    /// 기록은 `protected` 바이트를 넘는 만큼만 타일이나 쪽 화면보다 먼저 지운다.
+    fn reserve(&mut self, bytes: usize, for_tile: bool, protected: usize, allocation_bytes: u64) {
+        while self.over_budget(bytes) && self.picture_bytes() > protected {
             self.pictures.pop_front();
         }
         if bytes > self.max_bytes {
@@ -407,6 +398,7 @@ impl NativeRegionCache {
         key: RegionKey,
         bounds: SkiaTileBounds,
         output_bytes: usize,
+        protected_pictures: usize,
         render: impl FnOnce(&mut Self) -> LayerRenderResult<PreparedSkiaTile>,
     ) -> LayerRenderResult<PreparedSkiaTile> {
         if let Some(tile) = self.read_tile(key, bounds.origin) {
@@ -414,7 +406,12 @@ impl NativeRegionCache {
         }
         self.stats.tile_misses = self.stats.tile_misses.saturating_add(1);
         let bytes = bounds.retained_bytes();
-        self.reserve(bytes, true, bytes as u64 + output_bytes as u64);
+        self.reserve(
+            bytes,
+            true,
+            protected_pictures,
+            bytes as u64 + output_bytes as u64,
+        );
         let tile = render(self)?;
         self.stats.tile_replays = self.stats.tile_replays.saturating_add(1);
         if tile.retained_bytes() <= self.max_bytes {
@@ -434,7 +431,7 @@ impl NativeRegionCache {
 }
 
 impl NativeDocumentSession {
-    /// Configure combined retention for up to four full-page snapshots, four
+    /// Configure combined retention for up to four full-page snapshots, 16
     /// estimated page pictures and 64 fixed-grid tiles, from zero (disabled) to
     /// 64 MiB. Changing the limit evicts all entries before returning. Rejected
     /// values leave the existing limit, snapshots and counters intact.
@@ -524,6 +521,7 @@ impl NativeDocumentSession {
         cache.reserve(
             plan.working_bytes() as usize,
             false,
+            0,
             plan.peak_bitmap_bytes(),
         );
         let result = self
@@ -755,6 +753,14 @@ impl NativeDocumentSession {
         let mut cache = self.region_cache.borrow_mut();
         cache.evict_for_allocation(plan.peak_bitmap_bytes());
         let key = RegionKey::new(self, page, scale);
+        // 표본 여백을 요청하는 앱은 받은 타일을 스스로 갖고 있으므로, 남은 타일을 모두 싸게
+        // 만드는 기록을 한도의 절반까지 먼저 지킨다. 영역을 통째로 받는 앱은 다음 요청에도
+        // 이 캐시의 타일을 쓰므로 타일이 먼저다.
+        let protected = if sampling_border != 0 {
+            cache.max_bytes / 2
+        } else {
+            0
+        };
         // Temporarily borrow the matching picture for the active request, even
         // if its newly produced tiles leave no room to retain it afterwards.
         let mut picture = cache.take_picture(key).map(|mut p| {
@@ -771,7 +777,7 @@ impl NativeDocumentSession {
                 plan,
                 options,
                 |bounds, replay| {
-                    cache.tile(key, bounds, plan.output_bytes(), |cache| {
+                    cache.tile(key, bounds, plan.output_bytes(), protected, |cache| {
                         if first_miss {
                             first_miss = false;
                             if picture.is_some() {
@@ -803,7 +809,16 @@ impl NativeDocumentSession {
                 should_continue,
             )?;
         if let Some(picture) = picture {
-            cache.keep_picture(key, picture);
+            // 한 번에 요청한 타일도 다 담지 못하는 한도라면 다음 요청도 모두 다시 그린다.
+            // 그때는 영역 요청에서도 기록이 먼저다.
+            let overflow = output.is_some()
+                && !plan.covered_by(|origin| cache.tile_index(key, origin).is_some());
+            let protected = if overflow {
+                cache.max_bytes / 2
+            } else {
+                protected
+            };
+            cache.keep_picture(key, picture, protected);
         }
         Ok(output.map(|output| self.region_frame(output)))
     }
