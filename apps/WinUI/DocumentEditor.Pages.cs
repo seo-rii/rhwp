@@ -13,7 +13,6 @@ public sealed partial class DocumentEditor
 {
     private const double PageOverscan = 96;
     private const int PagesPerRender = 4;
-    private const int ScaleFallbackTiles = 8;
     private const int LargeViewportTileCount = 8;
     private const double DocumentEndGap = 20;
     private const double DocumentEndHeight = 28;
@@ -34,6 +33,7 @@ public sealed partial class DocumentEditor
     private bool renderPosted;
     private bool viewportMoving;
     private double? tileScale;
+    private ScaleFallback scaleFallback;
     private double scrollTop;
     private int scrollDirection;
 
@@ -574,9 +574,9 @@ public sealed partial class DocumentEditor
 
     private void RetainTileSurfaces(ContinuousPageLayout layout, PageInfo current, ViewportTilePlan plan, double scale)
     {
-        // Preserve at least one viewport of old rasters while high-DPI tiles arrive.
-        // A second viewport allows another gesture to begin during that refinement.
-        int fallbackBudget = Math.Max(ScaleFallbackTiles, 2 * plan.VisibleTileCount);
+        int fallbackBudget = tileScale == scale ? 0 : scaleFallback.Budget(
+            pageSurfaces.Values.Sum(surface => surface.RasterCount), plan.VisibleTileCount,
+            pageSurfaces.Values.Any(surface => surface.HasFallback));
         // Keep a bounded number of already-painted neighboring tiles during a scroll reversal.
         int nearbyBudget = plan.IsMoving ? ViewportTilePlan.PrefetchTiles : 0;
         double nearbyMargin = ViewportTilePlan.PrefetchMargin(PageScroll.ViewportHeight);
@@ -714,6 +714,7 @@ public sealed partial class DocumentEditor
 
         public Canvas Layer { get; } = layer;
         public bool HasFallback => fallback.Count != 0;
+        public int RasterCount => rasters.Count;
         public bool HasRasters => rasters.Count != 0;
 
         public bool Covers(PageInfo page, PageTile tile, double scale) => rasters.TryGetValue(tile, out Raster? raster) &&
