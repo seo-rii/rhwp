@@ -1,5 +1,5 @@
 diff --git a/apps/AppKit/README.md b/apps/AppKit/README.md
-index d8c721d5ada8..6bd7f51ceeab 100644
+index d8c721d5ada8..a2207db7bd8a 100644
 --- a/apps/AppKit/README.md
 +++ b/apps/AppKit/README.md
 @@ -4,11 +4,11 @@ HWP와 HWPX를 열고 저장하는 AppKit 앱입니다. 빈 문서와 열린 파
@@ -13,7 +13,7 @@ index d8c721d5ada8..6bd7f51ceeab 100644
 +여러 셀을 고르려면 셀에서 셀로 드래그합니다. 고른 셀의 수는 상태 표시줄에 나타나고, 셀 합치기·셀 모양·계산과 굵게·기울임·밑줄은 고른 셀 전체에 적용됩니다. 커서를 옮기거나 문서를 고치면 셀 고르기가 끝납니다. 여러 셀을 고른 동안에는 Delete로 글을 지울 수 없습니다.
  
 -그림·도형·수식·차트를 오른쪽 클릭하면 모양, 글자 넣기, 순서, 캡션, 삭제 메뉴가 열립니다. 묶을 개체를 하나씩 **묶을 개체로 고르기**로 고른 뒤 **개체 묶기**를 실행합니다. 개체가 없는 자리를 오른쪽 클릭하면 잘라내기·복사·붙여넣기와 표 메뉴가 열립니다.
-+그림·도형·수식·차트를 오른쪽 클릭하면 모양, 글자 넣기, 순서, 캡션, 삭제 메뉴가 열립니다. 묶을 개체를 하나씩 **묶을 개체로 고르기**로 고른 뒤 **고른 개체 묶기**를 실행합니다. 개체가 없는 자리를 오른쪽 클릭하면 잘라내기·복사·붙여넣기와 표 메뉴가 열립니다. 고른 글이나 셀 밖을 오른쪽 클릭하면 커서가 그 자리로 옮겨 갑니다.
++그림·도형·수식·차트를 오른쪽 클릭하면 모양, 글자 넣기, 순서, 캡션, 삭제 메뉴가 열립니다. 묶을 개체를 하나씩 **묶을 개체로 고르기**로 고른 뒤 **고른 개체 묶기**를 실행합니다. 개체가 없는 자리를 오른쪽 클릭하면 잘라내기·복사·붙여넣기와 표 메뉴가 열립니다. 고른 글이나 셀을 오른쪽 클릭하면 고른 것이 그대로 남습니다. 고른 글 사이에 있는 표도 고른 것에 듭니다. 그 밖을 오른쪽 클릭하면 커서가 그 자리로 옮겨 갑니다.
  
  ⌘O 또는 Finder로 PDF를 열면 원래 배치를 우선합니다. **파일 → PDF 편집용으로 열기…**로 열면 인식된 본문을 문단으로 편집할 수 있습니다. 글꼴, 줄바꿈, 쪽 경계가 달라질 수 있으며 스캔 이미지는 텍스트로 변환하지 않습니다. PDF는 원본과 분리하여 열므로 첫 ⌘S에서 새 HWPX 또는 HWP 경로를 고릅니다. **파일 → 문서 전체 PDF…**는 저장 전 편집까지 반영한 새 PDF 파일을 만듭니다. **HTML로 내보내기…**와 **Word로 내보내기…**도 같은 방식으로 새 파일을 만듭니다. 이 작업은 편집 내용을 저장한 것으로 처리하지 않습니다.
  
@@ -119,7 +119,7 @@ index 01ac76ea26e8..020a7015a1e6 100644
          menu("입력").addEditingActions("insert")
          let format = menu("서식")
 diff --git a/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift b/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift
-index 685565612eed..807fa57ba4e1 100644
+index 685565612eed..1b3644abc0e4 100644
 --- a/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift
 +++ b/bindings/swift/Sources/Rhwp/AppKit/RhwpDocumentCanvas.swift
 @@ -3,7 +3,7 @@ import AppKit
@@ -137,7 +137,7 @@ index 685565612eed..807fa57ba4e1 100644
                  let object = try await session.object(page: page, x: at.x, y: at.y)
 -                if object == nil, !keepsCaret, !session.hasTextSelection, session.cells == nil {
 +                // The menu is about what was pointed at, so a choice elsewhere gives way to the caret.
-+                if object == nil, !keepsCaret, !nativeSelection(session.selectionRects, covers: at.x, at.y, page: page) {
++                if object == nil, !keepsCaret, try await !session.isChosen(page: page, x: at.x, y: at.y) {
                      try await session.submitSelection(page: page, x: at.x, y: at.y, extend: false).value
                  }
                  guard let self, !invalidated else { return }
@@ -389,17 +389,31 @@ index fdee9c388b05..97dfb92631cd 100644
              return menu
          }
 diff --git a/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift b/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift
-index 77eb22cba189..0d852ff21928 100644
+index 77eb22cba189..e586c6d76849 100644
 --- a/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift
 +++ b/bindings/swift/Sources/Rhwp/NativeDocumentEditing.swift
-@@ -25,10 +25,19 @@ public struct EditingStory: Equatable {
+@@ -23,20 +23,88 @@ public struct EditingStory: Equatable {
+     func contains(_ position: [String: Any]) -> Bool { depth(position) >= 0 }
+ }
  
++/// The step of a position into the table or text box that holds the text of `other`. Nil outside of it.
++private func nativeStep(of position: [String: Any], besides other: [String: Any]) -> [String: Any]? {
++    guard position["section"] as? Int == other["section"] as? Int,
++          position["paragraph"] as? Int == other["paragraph"] as? Int,
++          let path = position["cellPath"] as? [[String: Any]], let own = other["cellPath"] as? [[String: Any]],
++          let last = own.last, path.count >= own.count,
++          NSArray(array: Array(path.prefix(own.count - 1))).isEqual(to: Array(own.dropLast())),
++          path[own.count - 1]["control"] as? Int == last["control"] as? Int else { return nil }
++    return path[own.count - 1]
++}
++
  struct EditingCells {
      let revision: UInt64
 +    /// Where the caret waits, hidden, while the cells are chosen.
 +    let caret: [String: Any]
      let endpoints: [String: Any]
      let count: Int
++    let indices: Set<Int>
      let rects: [[String: Any]]
  
 +    /// An edit may have moved rows or columns, and a caret that went elsewhere left these cells.
@@ -409,14 +423,75 @@ index 77eb22cba189..0d852ff21928 100644
 +        return anchor.isEqual(to: caret) && focus.isEqual(to: caret)
 +    }
 +
++    /// Whether a position is in the chosen cells or in a table or text box inside them.
++    func contains(_ position: [String: Any]) -> Bool {
++        guard let cell = nativeStep(of: position, besides: caret)?["cell"] as? Int else { return false }
++        return indices.contains(cell)
++    }
++
      /// The positions are in different cells of one table.
      static func areInOneTable(_ first: [String: Any], _ second: [String: Any]) -> Bool {
-         guard first["section"] as? Int == second["section"] as? Int,
-@@ -84,6 +93,21 @@ enum EditingStart {
+-        guard first["section"] as? Int == second["section"] as? Int,
+-              first["paragraph"] as? Int == second["paragraph"] as? Int,
+-              let one = first["cellPath"] as? [[String: Any]], let other = second["cellPath"] as? [[String: Any]],
+-              let cell = one.last, let otherCell = other.last, one.count == other.count,
+-              NSArray(array: one.dropLast()).isEqual(to: Array(other.dropLast())) else { return false }
+-        return cell["control"] as? Int == otherCell["control"] as? Int && cell["cell"] as? Int != otherCell["cell"] as? Int
++        guard let one = first["cellPath"] as? [[String: Any]], let other = second["cellPath"] as? [[String: Any]],
++              one.count == other.count, let cell = one.last,
++              let otherCell = nativeStep(of: second, besides: first) else { return false }
++        return cell["cell"] as? Int != otherCell["cell"] as? Int
++    }
++}
++
++/// Chosen text by its first and last place, which are always in the same text.
++struct EditingText {
++    let first: [String: Any]
++    let last: [String: Any]
++
++    init?(_ selection: [String: Any]?) {
++        guard let anchor = selection?["anchor"] as? [String: Any], let focus = selection?["focus"] as? [String: Any],
++              let one = Self.order(anchor, in: anchor), let other = Self.order(focus, in: anchor), one != other
++        else { return nil }
++        first = one < other ? anchor : focus
++        last = one < other ? focus : anchor
++    }
++
++    /// Whether a point on none of the drawn areas still belongs to this text. A click there leads to `position`.
++    /// `isDrawn` is false when the engine told no area of this text at all, and `endsParagraph` tells that
++    /// nothing follows the last place in its paragraph.
++    func contains(_ position: [String: Any], isDrawn: Bool, endsParagraph: Bool) -> Bool {
++        guard let start = Self.order(first, in: first), let end = Self.order(last, in: first),
++              let place = Self.order(position, in: first), start.0 <= place.0, place.0 <= end.0 else { return false }
++        if start.0 < place.0 && place.0 < end.0 { return true }
++        if (position["cellPath"] as? [Any])?.count == (first["cellPath"] as? [Any])?.count {
++            // The drawn areas already told how much of the first and last paragraph is chosen.
++            return !isDrawn && start <= place && place <= end
++        }
++        // The engine does not tell where in its paragraph a table is, so the paragraph has to be chosen as a whole.
++        return (start.0 < place.0 || start == (start.0, 0, 0)) && (place.0 < end.0 || endsParagraph)
++    }
++
++    /// The paragraph, character and number of objects passed there, in the text that holds `other`.
++    /// A table or text box stands for the paragraph that it is in. Nil outside of the text.
++    private static func order(_ position: [String: Any], in other: [String: Any]) -> (Int, Int, Int)? {
++        guard position["section"] as? Int == other["section"] as? Int else { return nil }
++        var holder = position
++        if let own = (other["cellPath"] as? [[String: Any]])?.last {
++            guard let step = nativeStep(of: position, besides: other),
++                  step["cell"] as? Int == own["cell"] as? Int else { return nil }
++            holder = step
++        }
++        guard let paragraph = holder["paragraph"] as? Int, let offset = position["scalarOffset"] as? Int else { return nil }
++        return (paragraph, offset, position["inlineAffinity"] as? Int ?? 0)
+     }
+ }
+ 
+@@ -84,6 +152,21 @@ enum EditingStart {
      case done
  }
  
-+/// Whether a point is on the chosen text or cells. The space between two chosen lines belongs to them.
++/// Whether a point is on the drawn areas of chosen text or cells. The space between two chosen lines belongs to them.
 +func nativeSelection(_ rects: [[String: Any]], covers x: Double, _ y: Double, page: Int) -> Bool {
 +    let areas = rects.filter { $0["page"] as? Int == page }.compactMap { $0["bounds"] as? [String: Any] }
 +    if areas.contains(where: { nativeContains($0, x: x, y: y) }) { return true }
@@ -434,18 +509,53 @@ index 77eb22cba189..0d852ff21928 100644
  extension NativeDocumentSession {
      private static func failure(_ message: String) -> RhwpNativeHostError {
          .failed(code: "invalidArgument", message: message)
-@@ -128,8 +152,8 @@ extension NativeDocumentSession {
+@@ -128,12 +211,44 @@ extension NativeDocumentSession {
          guard let block = reply["selection"] as? [String: Any], let count = block["selectedCellCount"] as? Int,
                count > 1, let bounds = block["bounds"] as? [[String: Any]],
                let first = block["anchor"], let last = block["focus"] else { return }
 -        cells = EditingCells(revision: state.revision, endpoints: ["anchor": first, "focus": last], count: count,
--                             rects: bounds.map { ["page": page, "bounds": $0] })
 +        cells = EditingCells(revision: state.revision, caret: anchor, endpoints: ["anchor": first, "focus": last],
-+                             count: count, rects: bounds.map { ["page": page, "bounds": $0] })
++                             count: count, indices: Set(block["cellIndices"] as? [Int] ?? []),
+                              rects: bounds.map { ["page": page, "bounds": $0] })
          // The text selection stays in the first cell, where typing goes.
          try await adopt(send("setSelection", ["selection": ["anchor": anchor, "focus": anchor]]))
      }
-@@ -148,11 +172,9 @@ extension NativeDocumentSession {
+ 
++    /// Whether a menu opened at a point is about the chosen text or cells.
++    func isChosen(page: Int, x: Double, y: Double) async throws -> Bool {
++        try await queued { [self] in
++            if nativeSelection(selectionRects, covers: x, y, page: page) { return true }
++            guard cells != nil || hasTextSelection else { return false }
++            // Where the caret cannot go, the choice stays.
++            guard let hit = try? await textHit(page: page, x: x, y: y) else { return true }
++            // The body holds the number of a note, but the note is a text of its own.
++            if story == nil, hit.caret?["story"] is [String: Any] { return false }
++            if let cells {
++                // The engine tells the areas of chosen cells for one page only, and none for a table in a header.
++                let isDrawn = cells.rects.contains { $0["page"] as? Int == page }
++                return !isDrawn && cells.contains(hit.position)
++            }
++            guard let text = EditingText(state?.selection) else { return false }
++            let isWholeAtEnd = await endsParagraph(text.last)
++            return text.contains(hit.position, isDrawn: !selectionRects.isEmpty, endsParagraph: isWholeAtEnd)
++        }
++    }
++
++    /// Whether no character or object follows a position in its paragraph. The engine refuses a place behind the end.
++    private func endsParagraph(_ position: [String: Any]) async -> Bool {
++        let offset = position["scalarOffset"] as? Int ?? 0, passed = position["inlineAffinity"] as? Int ?? 0
++        let following: [[String: Any]] = [["inlineAffinity": passed + 1], ["scalarOffset": offset + 1, "inlineAffinity": 0]]
++        for place in following {
++            let next = position.merging(place) { _, new in new }
++            if (try? await send("caretRect", ["position": next])) != nil { return false }
++        }
++        return true
++    }
++
+     /// Puts the caret in a header or footer, or in the text of a note number, that was
+     /// clicked twice. Returns false when the click was on ordinary text.
+     func submitStoryEntry(page: Int, x: Double, y: Double) -> Task<Bool, Error> {
+@@ -148,11 +263,9 @@ extension NativeDocumentSession {
                  return true
              }
              for isHeader in [true, false] {
@@ -460,7 +570,7 @@ index 77eb22cba189..0d852ff21928 100644
                  try await beginEditing(page: page)
                  try await editStory(["kind": "openHeaderFooter", "page": page, "isHeader": isHeader])
                  return true
-@@ -313,6 +335,17 @@ extension NativeDocumentSession {
+@@ -313,6 +426,17 @@ extension NativeDocumentSession {
          }
      }
  
@@ -479,7 +589,7 @@ index 77eb22cba189..0d852ff21928 100644
          enqueue { [self] in
              try await finishCompositionNow()
 diff --git a/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift b/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift
-index 4d82be98a3d0..8ec5f7fcc862 100644
+index 4d82be98a3d0..aa0db70bae1d 100644
 --- a/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift
 +++ b/bindings/swift/Sources/Rhwp/NativeDocumentSession.swift
 @@ -160,6 +160,13 @@ func nativeInt(_ object: [String: Any], _ key: String) throws -> Int {
@@ -526,7 +636,43 @@ index 4d82be98a3d0..8ec5f7fcc862 100644
          }
      }
  
-@@ -602,6 +616,13 @@ public final class NativeDocumentSession {
+@@ -575,16 +589,7 @@ public final class NativeDocumentSession {
+             try await finishCompositionNow()
+             if let expected { _ = try requirePageContentContext(expected) }
+             let dragged = extend ? state?.selection?["anchor"] as? [String: Any] : nil
+-            var request: [String: Any] = ["page": page, "x": x, "y": y]
+-            if let story {
+-                request["headerFooter"] = story.isHeaderFooter
+-                // A drag that began in a header or note stays inside it.
+-                if let dragged, story.depth(dragged) == 0 { request["within"] = dragged }
+-            }
+-            let hit = try await send("hitTest", request)
+-            guard let position = (hit["hit"] as? [String: Any])?["position"] as? [String: Any] else {
+-                throw RhwpNativeHostError.invalidResponse
+-            }
++            let position = try await textHit(page: page, x: x, y: y, from: dragged).position
+             if let dragged, EditingCells.areInOneTable(dragged, position) {
+                 return try await selectCells(page: page, from: dragged, to: position)
+             }
+@@ -598,10 +603,31 @@ public final class NativeDocumentSession {
+         }
+     }
+ 
++    /// The place in the text that a click at a point leads to.
++    func textHit(page: Int, x: Double, y: Double,
++                 from dragged: [String: Any]? = nil) async throws -> (position: [String: Any], caret: [String: Any]?) {
++        var request: [String: Any] = ["page": page, "x": x, "y": y]
++        if let story {
++            request["headerFooter"] = story.isHeaderFooter
++            // A drag that began in a header or note stays inside it.
++            if let dragged, story.depth(dragged) == 0 { request["within"] = dragged }
++        }
++        guard let hit = try await send("hitTest", request)["hit"] as? [String: Any],
++              let position = hit["position"] as? [String: Any] else { throw RhwpNativeHostError.invalidResponse }
++        return (position, hit["caret"] as? [String: Any])
++    }
++
+     public func submitToggle(_ property: String) -> Task<Void, Error> {
          enqueue { [self] in
              try await finishCompositionNow()
              guard let state, let selection = state.selection else { throw RhwpNativeHostError.invalidResponse }
@@ -574,7 +720,7 @@ index 319e3e82fa07..f5e0ffd38357 100644
      func filled(from scope: EditingValue) throws -> EditingValue { try fill(scope) ?? .null }
  
 diff --git a/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift b/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift
-index d3faadd35618..0aa3502451fb 100644
+index d3faadd35618..a65fbb5d2023 100644
 --- a/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift
 +++ b/bindings/swift/Tests/RhwpTests/EditingActionsTests.swift
 @@ -1,5 +1,8 @@
@@ -605,7 +751,7 @@ index d3faadd35618..0aa3502451fb 100644
 +
 +    func testReturnNeverPressesAButtonThatDropsTheInputs() {
 +        let actions = EditingCatalog.shared.actions
-+        for name in ["bookmarks", "memos"] { XCTAssertNil(actions[name]?.returnButton, name) }
++        for name in ["bookmarks", "memos"] { XCTAssertNil(try XCTUnwrap(actions[name], name).returnButton, name) }
 +        for name in ["editLink", "caption", "formula", "table", "fillFields"] {
 +            XCTAssertEqual(actions[name]?.returnButton, 0, name)
 +        }
@@ -618,7 +764,7 @@ index d3faadd35618..0aa3502451fb 100644
          let fields = try XCTUnwrap(EditingCatalog.shared.actions["fillFields"]?.repeated)
          let rows = try EditingValue([["fieldId": 3, "name": "이름", "value": "홍길동"],
 diff --git a/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift b/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift
-index 7543fd13bbeb..be8042d69a7c 100644
+index 7543fd13bbeb..4044a7d98e5b 100644
 --- a/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift
 +++ b/bindings/swift/Tests/RhwpTests/NativeDocumentEditingTests.swift
 @@ -94,6 +94,51 @@ final class NativeDocumentEditingTests: XCTestCase {
@@ -673,7 +819,7 @@ index 7543fd13bbeb..be8042d69a7c 100644
      @MainActor func testCellsAreChosenByDraggingAndChangedTogether() async throws {
          try await edit { editor in
              let session = editor.session
-@@ -136,6 +181,93 @@ final class NativeDocumentEditingTests: XCTestCase {
+@@ -136,6 +181,218 @@ final class NativeDocumentEditingTests: XCTestCase {
          }
      }
  
@@ -697,12 +843,137 @@ index 7543fd13bbeb..be8042d69a7c 100644
 +            try NativeDocumentState(["documentId": 1, "revision": revision, "fontGeneration": 0, "pageCount": 1,
 +                                     "selection": ["anchor": position(anchor), "focus": position(focus)]])
 +        }
-+        let cells = EditingCells(revision: 4, caret: position(0), endpoints: [:], count: 2, rects: [])
++        let cells = EditingCells(revision: 4, caret: position(0), endpoints: [:], count: 2, indices: [0, 1], rects: [])
 +        XCTAssertTrue(cells.isCurrent(try state(4, 0, 0)))
 +        XCTAssertFalse(cells.isCurrent(try state(5, 0, 0)))
 +        XCTAssertFalse(cells.isCurrent(try state(4, 3, 3)))
 +        XCTAssertFalse(cells.isCurrent(try state(4, 0, 1)))
 +        XCTAssertFalse(cells.isCurrent(nil))
++    }
++
++    func testChosenCellsAndTextHoldTheTablesInsideThem() throws {
++        func step(_ cell: Int, _ paragraph: Int = 0) -> [String: Any] {
++            ["control": 2, "cell": cell, "paragraph": paragraph]
++        }
++        func place(_ paragraph: Int, _ offset: Int, _ path: [[String: Any]] = []) -> [String: Any] {
++            ["section": 0, "paragraph": paragraph, "scalarOffset": offset, "cellPath": path]
++        }
++        func text(_ anchor: [String: Any], _ focus: [String: Any]) throws -> EditingText {
++            try XCTUnwrap(EditingText(["anchor": anchor, "focus": focus]))
++        }
++        let cells = EditingCells(revision: 4, caret: place(1, 0, [step(0)]), endpoints: [:], count: 2,
++                                 indices: [0, 3], rects: [])
++        XCTAssertTrue(cells.contains(place(1, 5, [step(3)])))
++        XCTAssertTrue(cells.contains(place(1, 0, [step(3, 1), step(9)])))
++        XCTAssertFalse(cells.contains(place(1, 0, [step(1)])))
++        XCTAssertFalse(cells.contains(place(2, 0, [step(3)])))
++        XCTAssertFalse(cells.contains(place(1, 0)))
++
++        // Chosen upwards, from the third paragraph into the first.
++        let lines = try text(place(3, 2), place(1, 1))
++        XCTAssertEqual(lines.first["paragraph"] as? Int, 1)
++        for paragraph in 0...4 {
++            let table = place(paragraph, 0, [step(0)])
++            XCTAssertEqual(lines.contains(table, isDrawn: true, endsParagraph: false), paragraph == 2)
++            XCTAssertEqual(lines.contains(table, isDrawn: true, endsParagraph: true), [2, 3].contains(paragraph))
++        }
++        XCTAssertFalse(lines.contains(place(3, 1), isDrawn: true, endsParagraph: true))
++        // A document that begins with a table.
++        let all = try text(place(0, 0), place(1, 0))
++        XCTAssertTrue(all.contains(place(0, 0, [step(3)]), isDrawn: true, endsParagraph: true))
++
++        // The engine draws no text of a table in a header.
++        let word = try text(place(0, 1, [step(0)]), place(0, 3, [step(0)]))
++        XCTAssertTrue(word.contains(place(0, 3, [step(0)]), isDrawn: false, endsParagraph: false))
++        XCTAssertFalse(word.contains(place(0, 2, [step(0)]), isDrawn: true, endsParagraph: false))
++        XCTAssertFalse(word.contains(place(0, 4, [step(0)]), isDrawn: false, endsParagraph: false))
++        XCTAssertFalse(word.contains(place(0, 2, [step(1)]), isDrawn: false, endsParagraph: false))
++        XCTAssertFalse(word.contains(place(0, 2), isDrawn: false, endsParagraph: false))
++        XCTAssertNil(EditingText(["anchor": place(1, 1), "focus": place(1, 1)]))
++    }
++
++    /// The engine tells no areas for what is chosen in such a table.
++    @MainActor func testAMenuInAHeaderTableIsAboutTheChosenCellsAndText() async throws {
++        try await edit { editor in
++            let session = editor.session
++            try await session.text("본문")
++            let body = try editor.caret
++            try await editor.run("header")
++            try await editor.run("table", ["줄 수": "2", "칸 수": "2"])
++            let first = try editor.caret
++            try await session.text("가나")
++            try await editor.command(["command": "navigateTableCell", "direction": "next"])
++            let second = try editor.caret
++            try await session.text("다")
++            try await editor.command(["command": "navigateTableCell", "direction": "next"])
++            let below = try editor.caret
++            @MainActor func check(_ inside: [(x: Double, y: Double)], _ outside: [(x: Double, y: Double)]) async throws {
++                for point in inside {
++                    let chosen = try await session.isChosen(page: 0, x: point.x, y: point.y)
++                    XCTAssertTrue(chosen, "\(point)")
++                }
++                for point in outside {
++                    let chosen = try await session.isChosen(page: 0, x: point.x, y: point.y)
++                    XCTAssertFalse(chosen, "\(point)")
++                }
++            }
++
++            try await editor.click(first)
++            try await editor.click(second, extend: true)
++            XCTAssertEqual(session.cells?.count, 2)
++            try await check([first, second], [below, (body.x, body.y + 300)])
++            try await editor.run("mergeCells")
++            XCTAssertNil(session.cells)
++            try await session.edit("undo")
++
++            try await editor.click(first)
++            try await check([], [first])
++            for _ in 0..<2 { try await editor.command(["command": "moveRight", "extendSelection": true]) }
++            XCTAssertTrue(session.hasTextSelection)
++            try await check([(first.x + 4, first.y)], [second, (body.x, body.y + 300)])
++        }
++    }
++
++    @MainActor func testAMenuOnATableBetweenChosenLinesIsAboutAllOfThem() async throws {
++        try await edit { editor in
++            let session = editor.session
++            let start = NativeTextPosition().json
++            try await editor.run("table")
++            let only = try editor.caret
++            try await session.edit("setSelection", ["selection": ["anchor": start, "focus": start]])
++            try await editor.command(["command": "selectAll"])
++            let first = try await session.isChosen(page: 0, x: only.x, y: only.y)
++            XCTAssertTrue(first)
++        }
++        try await edit { editor in
++            let session = editor.session
++            try await session.text("앞")
++            let line = try editor.caret
++            try await editor.command(["command": "splitParagraph"])
++            try await editor.run("table")
++            let cell = try editor.caret
++            try await editor.click(line)
++            try await editor.run("footnote")
++            try await session.text("풀이")
++            let note = try editor.caret
++            try await editor.run("leaveStory")
++
++            try await editor.command(["command": "selectAll"])
++            let table = try await session.isChosen(page: 0, x: cell.x, y: cell.y)
++            XCTAssertTrue(table)
++            let footnote = try await session.isChosen(page: 0, x: note.x - 6, y: note.y)
++            XCTAssertFalse(footnote)
++            let below = try await session.isChosen(page: 0, x: cell.x, y: cell.y + 400)
++            XCTAssertFalse(below)
++
++            try await editor.click((line.x - 14, line.y))
++            try await editor.command(["command": "moveRight", "extendSelection": true])
++            XCTAssertTrue(session.hasTextSelection)
++            let word = try await session.isChosen(page: 0, x: line.x - 8, y: line.y)
++            XCTAssertTrue(word)
++            let elsewhere = try await session.isChosen(page: 0, x: cell.x, y: cell.y)
++            XCTAssertFalse(elsewhere)
++        }
 +    }
 +
 +    @MainActor func testKeysAndFormattingFollowTheChosenCells() async throws {
@@ -767,3 +1038,1829 @@ index 7543fd13bbeb..be8042d69a7c 100644
      @MainActor func testListsAndDialogsHoldTheCurrentValues() async throws {
          try await edit { editor in
              let session = editor.session
+diff --git a/bindings/Flutter/README.md b/bindings/Flutter/README.md
+index 774436240b01..c648c957a64f 100644
+--- a/bindings/Flutter/README.md
++++ b/bindings/Flutter/README.md
+@@ -104,8 +104,10 @@ Flutter DeltaTextInputClient의 UTF-16 문맥은 Native `imeEditContext`/`applyI
+ Escape는 현재 조합을 취소한다. 조합 중 Undo도 조합만 취소한다.
+ 
+ 키 이동·grapheme 삭제·문단 분리·undo/redo·clipboard는 Native 명령을 사용한다.
+-Ctrl+화살표·Backspace·Delete는 낱말 단위로, Ctrl+Home/End는 문서 처음과 끝으로 움직인다.
+-Tab은 셀 안에서 다음 셀로 가고 본문에서는 탭을 넣으며, Shift+Enter는 문단을 나누지 않고 줄을 바꾼다.
++Ctrl+왼쪽/오른쪽 화살표·Backspace·Delete는 낱말 단위로, Ctrl+Home/End는 문서 처음과 끝으로 움직인다.
++Mac에서는 Option+왼쪽/오른쪽 화살표·Backspace·Delete도 낱말 단위로 움직이거나 지운다.
++Tab은 표의 셀 안에서 다음 셀로 가고 그 밖에서는(도형 안의 글도) 탭을 넣으며, Shift+Enter는 문단을
++나누지 않고 줄을 바꾼다. Tab이 편집에 쓰이므로 키보드로는 F10을 눌러 메뉴 막대로 나간다.
+ 두 번 누르면 낱말을, 세 번 누르면 문장을 고른다.
+ AltGr를 Ctrl 단축키로 취급하지 않는다. 드래그 hit-test는 하나만 진행하고 다음 위치를 합친다.
+ IME candidate rect와 선택 overlay는 Native geometry에 동일한 page/viewport transform을 적용한다.
+@@ -139,15 +141,25 @@ NativePagedDocumentView(document: document, controller: pages, editing: editing)
+ 
+ - 메뉴 막대에는 편집·입력·서식·쪽·표 메뉴가 있다. Native library가 지원하지 않는 동작은 넣지 않고,
+   지금 자리에서 할 수 없는 동작은 흐리게 보인다.
++- 쪽 메뉴는 커서가 있는 쪽을 바꾼다. 창에 앞쪽 끝이 함께 보여도 마찬가지다. `visiblePage`는 커서 자리를
++  알 수 없을 때만 쓴다.
+ - 그림·도형·수식·차트는 오른쪽 클릭해 크기와 배치, 순서, 묶기, 캡션, 차트 값을 바꾼다. 여러 개체를
+   묶을 때는 하나씩 "묶을 개체로 고르기"를 누른 뒤 마지막 개체에서 "고른 개체 묶기"를 누른다.
++  차트 값을 적는 칸에서 Tab은 탭을 넣고, Shift+Tab은 앞의 칸으로 간다.
++- 고른 글이나 셀 밖을 오른쪽 클릭하면 커서가 그 자리로 가고, 메뉴는 그 자리에 적용된다.
++- 마우스 없이 F10은 메뉴 막대를, 메뉴 키나 Shift+F10은 커서 자리의 메뉴를 연다. 커서 바로 옆에 개체가
++  있으면 그 개체의 메뉴가 열린다.
+ - 머리말·꼬리말과 주석 번호를 두 번 누르면 그 안에서 바로 글을 쓰고, Esc를 누르면 본문으로 돌아온다.
+-  `NativeEditingHost.place`가 지금 쓰는 곳을, `notice`가 마지막 결과나 거절 사유를 알려 준다.
+-- 표에서 다른 셀까지 끌면 셀 구역을 고른다. 셀 합치기와 셀 모양은 그 구역 전체에 적용된다.
++  `NativeEditingHost.place`가 지금 쓰는 곳을, `notice`가 마지막 결과나 거절 사유를 알려 준다. 한 쪽짜리
++  문서의 짝수 쪽 머리말처럼 어느 쪽에도 보이지 않는 글을 쓸 때도 `place`가 그 사실을 알린다.
++- 표에서 다른 셀까지 끌면 셀 구역을 고른다. 셀 합치기와 셀 모양은 그 구역 전체에 적용된다. 구역을 고른
++  동안에는 글을 지우거나 복사하지 않고, 한 칸 안의 글을 고르라고 알린다.
+ - 창을 연 뒤 문서가 바뀌면 보내지 않고 다시 열라고 알린다. 거절된 값은 창을 닫지 않고 고칠 수 있다.
++  확인을 눌러 보낸 뒤에는 결과가 올 때까지 창을 닫을 수 없다.
+ 
+ Flutter의 `Clipboard`는 일반 글만 다룬다. 이 앱에서 복사한 글·표·그림은 다른 문서에도 모양 그대로
+-붙지만, 다른 앱에는 글만 간다. 다른 앱의 HTML이나 그림을 받으려면 앱이 플랫폼 클립보드에서 읽어
++붙지만, 다른 앱에는 글만 간다. 각주·수식·도형·누름틀이 섞인 글은 모양 조각으로 만들 수 없어 이 앱에서도
++글만 복사된다. 다른 앱의 HTML이나 그림을 받으려면 앱이 플랫폼 클립보드에서 읽어
+ `NativeEditorController.pasteHtml`이나 `insertPicture`에 넘긴다. 덮어쓰기 상태는 없다. 플랫폼 입력기가
+ 글을 따로 들고 있어, 빠르게 칠 때 덮어쓴 글이 어긋나기 때문이다.
+ 
+diff --git a/bindings/Flutter/example/lib/main.dart b/bindings/Flutter/example/lib/main.dart
+index 927ddf28b8d4..1ea53ac2e9ae 100644
+--- a/bindings/Flutter/example/lib/main.dart
++++ b/bindings/Flutter/example/lib/main.dart
+@@ -359,6 +359,10 @@ class _NativeReferenceAppState extends State<NativeReferenceApp> {
+     setState(() => _error = null);
+     try {
+       await action();
++    } on FileSystemException catch (error) {
++      if (mounted) {
++        setState(() => _error = '파일을 읽거나 쓰지 못했습니다: ${error.path ?? ''}');
++      }
+     } catch (error) {
+       if (mounted) setState(() => _error = nativeEditingErrorText(error));
+     }
+diff --git a/bindings/Flutter/lib/src/native_editing.dart b/bindings/Flutter/lib/src/native_editing.dart
+index 729b041e15d1..35bf42fe9b53 100644
+--- a/bindings/Flutter/lib/src/native_editing.dart
++++ b/bindings/Flutter/lib/src/native_editing.dart
+@@ -11,7 +11,15 @@ class NativeEditingStory {
+     required this.kind,
+     required this.page,
+     required this.pathLength,
+-  });
++  }) : isShown = true;
++
++  /// Text that no page shows, such as an even header in a document of one page.
++  /// The engine does not say which kind it is.
++  const NativeEditingStory.hidden({
++    required this.page,
++    required this.pathLength,
++  }) : kind = 'hidden',
++       isShown = false;
+ 
+   static NativeEditingStory? of(Map caret) {
+     final story = caret['story'];
+@@ -29,9 +37,18 @@ class NativeEditingStory {
+ 
+   /// A longer cell path is inside a table or text box of this story.
+   final int pathLength;
+-  bool get isHeaderFooter => kind == 'header' || kind == 'footer';
++
++  /// False when the caret cannot be drawn anywhere.
++  final bool isShown;
++  bool get isHeaderFooter => kind == 'header' || kind == 'footer' || !isShown;
+   String get title =>
+-      const {'header': '머리말', 'footer': '꼬리말', 'footnote': '각주'}[kind] ?? '미주';
++      const {
++        'header': '머리말',
++        'footer': '꼬리말',
++        'footnote': '각주',
++        'hidden': '머리말·꼬리말',
++      }[kind] ??
++      '미주';
+ 
+   /// Tables between the text of this story and the position. Negative outside of it.
+   int depth(Map position) =>
+@@ -139,13 +156,16 @@ extension NativeEditing on NativeEditorController {
+         !supports(action.capability)) {
+       return false;
+     }
+-    final hasCaret = document.info?.selection != null;
++    final focus = document.info?.selection?['focus'] as Map?;
++    final hasCaret = focus != null;
+     return switch (action.needs) {
+       'page' => true,
+       'caret' => hasCaret,
+       'selection' => hasTextSelection,
+       'cell' => isInCell,
+-      'body' => hasCaret && !isInCell && story == null,
++      // Text in a cell, shape, caption, header or note has a cell path.
++      'body' =>
++        focus != null && ((focus['cellPath'] as List?) ?? const []).isEmpty,
+       'story' => story != null,
+       _ => false,
+     };
+@@ -248,8 +268,25 @@ extension NativeEditing on NativeEditorController {
+         );
+       });
+ 
++  /// The object right after the caret, or else the one right before it.
++  Future<NativeEditingObject?> objectAtCaret() async {
++    final caret = this.caret;
++    if (caret == null || hasTextSelection || cells != null) return null;
++    double value(String key) => (caret[key]! as num).toDouble();
++    final page = caret['page']! as int;
++    final middle = value('y') + value('height') / 2;
++    // Far enough from the caret to be inside the object, near enough to miss
++    // the letter beyond a narrow one.
++    final step = value('height') / 4;
++    return await objectAt(page, value('x') + step, middle) ??
++        await objectAt(page, value('x') - step, middle);
++  }
++
+   /// Opens an entry: reads what it shows, or runs it when nothing has to be
+   /// asked. Returns null when the entry has run.
++  ///
++  /// An entry about a page works on the one with the caret, and on [page] only
++  /// while the caret has no place.
+   Future<NativeEditingQuestion?> start(
+     NativeEditingAction action,
+     NativeEditingRequest request, {
+@@ -303,13 +340,13 @@ extension NativeEditing on NativeEditorController {
+     final selection = document.info!.selection!, object = request.object;
+     final focus = selection['focus']! as Map;
+     return {
+-      'page': page,
++      'page': caret?['page'] ?? page,
+       'section': focus['section'],
+       'selection': selection,
+       'position': focus,
+       'cells': cells?.endpoints ?? selection,
+       'cellBlock': cells != null,
+-      // A new header may not be drawn on any page yet, so the caret can have no page.
++      // No page may show the header with the caret, so the caret can have no page.
+       if (caret?['page'] != null) 'caretPage': caret!['page'],
+       if (object != null) ...{
+         'object': object.address,
+diff --git a/bindings/Flutter/lib/src/native_editing_actions.dart b/bindings/Flutter/lib/src/native_editing_actions.dart
+index 7f48c3800602..a534f86542bf 100644
+--- a/bindings/Flutter/lib/src/native_editing_actions.dart
++++ b/bindings/Flutter/lib/src/native_editing_actions.dart
+@@ -367,8 +367,10 @@ class NativeEditingField {
+   }
+ 
+   static Object? _parseChart(String text, Object? original) {
++    // Rows copied from a spreadsheet end with CRLF.
++    final lines = text.replaceAll(RegExp(r'\r\n?'), '\n');
+     final rows = [
+-      for (final line in text.replaceFirst(RegExp(r'\n+$'), '').split('\n'))
++      for (final line in lines.replaceFirst(RegExp(r'\n+$'), '').split('\n'))
+         line.split('\t'),
+     ];
+     final width = rows.first.length;
+diff --git a/bindings/Flutter/lib/src/native_editing_dialog.dart b/bindings/Flutter/lib/src/native_editing_dialog.dart
+index 18c06ffd3828..8409413212fc 100644
+--- a/bindings/Flutter/lib/src/native_editing_dialog.dart
++++ b/bindings/Flutter/lib/src/native_editing_dialog.dart
+@@ -1,10 +1,31 @@
+ import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
+ 
+ import 'native_editing_actions.dart';
+ import 'native_ffi.dart';
+ 
+-String nativeEditingErrorText(Object error) =>
+-    error is NativeCallException ? error.message : '$error';
++/// What to tell the user about a failure. Refusals that are meant to be read are
++/// Korean sentences. Other messages are English or name parts of the engine, so
++/// only their code decides the sentence.
++String nativeEditingErrorText(Object error) {
++  final message = error is NativeCallException ? error.message : '$error';
++  if (message.contains(RegExp('[가-힣]')) &&
++      !message.contains(RegExp('[a-z]{3}'))) {
++    return message;
++  }
++  return switch (error is NativeCallException ? error.code : null) {
++    'unsupported' || 'featureDisabled' => '이 자리에서는 할 수 없는 일입니다.',
++    'invalidArgument' => '고른 자리나 넣은 값으로는 할 수 없는 일입니다.',
++    'limitExceeded' ||
++    'requestLimit' ||
++    'inputLimit' => '한 번에 다룰 수 있는 양을 넘었습니다.',
++    'staleRevision' ||
++    'staleDocument' ||
++    'staleContext' ||
++    'staleInput' => '그사이 문서가 바뀌었습니다. 다시 해 주세요.',
++    _ => '하려던 일을 마치지 못했습니다.',
++  };
++}
+ 
+ /// Asks for one row of a list. Returns its index, or null when cancelled.
+ Future<int?> chooseNativeEditingRow(
+@@ -83,7 +104,15 @@ class _NativeEditingDialogState extends State<NativeEditingDialog> {
+         _error = null;
+       });
+       await widget.onSend(filled);
+-      if (mounted) Navigator.pop(context, true);
++      if (!mounted) return;
++      final route = ModalRoute.of(context);
++      // The host may have closed the dialog, and then the next route is its page.
++      // A list of colors can still be open above the dialog.
++      if (route != null && route.isActive) {
++        Navigator.of(context)
++          ..popUntil((other) => identical(other, route))
++          ..pop(true);
++      }
+     } catch (error) {
+       if (mounted) {
+         setState(() {
+@@ -134,26 +163,42 @@ class _NativeEditingDialogState extends State<NativeEditingDialog> {
+           ),
+         );
+       default:
+-        final tall =
+-            field.kind == NativeEditingInput.lines ||
+-            field.kind == NativeEditingInput.chart;
+-        return TextField(
++        final chart = field.kind == NativeEditingInput.chart;
++        final tall = chart || field.kind == NativeEditingInput.lines;
++        final input = TextField(
+           controller: text,
+           autofocus: index == 0,
+           minLines: tall ? 3 : 1,
+           maxLines: tall ? 8 : 1,
+           decoration: InputDecoration(labelText: field.label),
+         );
++        if (!chart) return input;
++        // Tabs separate the cells of a chart. Shift+Tab still leaves the input.
++        return CallbackShortcuts(
++          bindings: {
++            const SingleActivator(LogicalKeyboardKey.tab): () => _typeTab(text),
++          },
++          child: input,
++        );
+     }
+   }
+ 
++  static void _typeTab(TextEditingController text) {
++    final selection = text.selection;
++    if (!selection.isValid) return;
++    text.value = TextEditingValue(
++      text: text.text.replaceRange(selection.start, selection.end, '\t'),
++      selection: TextSelection.collapsed(offset: selection.start + 1),
++    );
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final action = widget.action;
+     final buttons = action.send != null
+         ? [(label: '확인', send: action.send, destructive: false)]
+         : action.buttons;
+-    return AlertDialog(
++    final dialog = AlertDialog(
+       title: Text(action.title),
+       content: SizedBox(
+         width: 420,
+@@ -191,7 +236,7 @@ class _NativeEditingDialogState extends State<NativeEditingDialog> {
+       ),
+       actions: [
+         TextButton(
+-          onPressed: () => Navigator.pop(context, false),
++          onPressed: _busy ? null : () => Navigator.pop(context, false),
+           child: const Text('취소'),
+         ),
+         for (final (index, button) in buttons.indexed)
+@@ -211,6 +256,8 @@ class _NativeEditingDialogState extends State<NativeEditingDialog> {
+                 ),
+       ],
+     );
++    // A change that was sent cannot be taken back, so the dialog waits for it.
++    return PopScope(canPop: !_busy, child: dialog);
+   }
+ 
+   @override
+diff --git a/bindings/Flutter/lib/src/native_editing_menus.dart b/bindings/Flutter/lib/src/native_editing_menus.dart
+index 82efaa993ead..8ddfa2e28f31 100644
+--- a/bindings/Flutter/lib/src/native_editing_menus.dart
++++ b/bindings/Flutter/lib/src/native_editing_menus.dart
+@@ -16,7 +16,9 @@ class NativeEditingHost extends ChangeNotifier {
+ 
+   final NativeEditingCatalog catalog;
+ 
+-  /// The page that entries about a page work on.
++  /// The page that entries about a page work on while the caret has no place.
++  /// Otherwise they work on the page with the caret, which need not be the first
++  /// one in the window.
+   final int Function() visiblePage;
+   NativeEditorController? _editor;
+   VoidCallback? _requestFocus;
+@@ -24,6 +26,10 @@ class NativeEditingHost extends ChangeNotifier {
+   String? _notice;
+   bool _asking = false;
+ 
++  /// The first menu of [NativeEditingMenuBar] that has entries.
++  final _firstMenu = GlobalKey();
++  final _firstMenuController = MenuController();
++
+   NativeEditorController? get editor => _editor;
+ 
+   /// The last result or refusal, for the app to show.
+@@ -52,7 +58,9 @@ class NativeEditingHost extends ChangeNotifier {
+     final editor = _editor;
+     if (editor?.cells case final cells?) return '셀 ${cells.count}개를 골랐습니다.';
+     final story = editor?.story;
+-    return story == null ? null : '${story.title} 편집 중 · Esc로 본문에 돌아갑니다.';
++    if (story == null) return null;
++    final hidden = story.isShown ? '' : '이 글을 보이는 쪽이 없습니다. ';
++    return '${story.title} 편집 중 · ${hidden}Esc로 본문에 돌아갑니다.';
+   }
+ 
+   Future<void> start(BuildContext context, NativeEditingRequest request) async {
+@@ -120,20 +128,43 @@ class NativeEditingHost extends ChangeNotifier {
+     return false;
+   }
+ 
++  /// Opens the menu bar with the first of its menus, for the keyboard. False
++  /// when no menu can open.
++  bool openMenuBar() {
++    if (_firstMenu.currentContext == null) return false;
++    _firstMenuController.open();
++    return true;
++  }
++
+   /// The menu of the object under the pointer, or of the text around it.
+   Future<void> openContextMenu(
+     BuildContext context,
+     Offset global, {
+     required int page,
+     required Offset point,
+-  }) async {
++  }) => _openMenu(context, global, (editor) async {
++    final object = await editor.objectAt(page, point.dx, point.dy);
++    // Entries work on the selection, so it has to be what was pointed at.
++    if (object == null && !await editor.isSelected(page, point.dx, point.dy)) {
++      await editor.point(page, point.dx, point.dy);
++    }
++    return object;
++  });
++
++  /// The same menu for the keyboard: of the object beside the caret, or of the
++  /// text there.
++  Future<void> openCaretMenu(BuildContext context, Offset global) =>
++      _openMenu(context, global, (editor) => editor.objectAtCaret());
++
++  Future<void> _openMenu(
++    BuildContext context,
++    Offset global,
++    Future<NativeEditingObject?> Function(NativeEditorController) find,
++  ) async {
+     final editor = _editor, above = Overlay.of(context);
+     if (editor == null || _asking) return;
+     try {
+-      final object = await editor.objectAt(page, point.dx, point.dy);
+-      if (object == null && !editor.hasTextSelection && editor.cells == null) {
+-        await editor.point(page, point.dx, point.dy);
+-      }
++      final object = await find(editor);
+       if (!context.mounted || !above.mounted) return;
+       final overlay = above.context.findRenderObject()! as RenderBox;
+       final chosen = await showMenu<VoidCallback>(
+@@ -159,8 +190,16 @@ class NativeEditingHost extends ChangeNotifier {
+     NativeEditorController editor,
+     NativeEditingObject? object,
+   ) {
+-    PopupMenuEntry<VoidCallback> item(String label, VoidCallback run) =>
+-        PopupMenuItem(value: run, height: 36, child: Text(label));
++    PopupMenuEntry<VoidCallback> item(
++      String label,
++      VoidCallback run, {
++      bool enabled = true,
++    }) => PopupMenuItem(
++      value: run,
++      enabled: enabled,
++      height: 36,
++      child: Text(label),
++    );
+     Future<void> act(Future<void> Function() action) async {
+       try {
+         await action();
+@@ -185,9 +224,15 @@ class NativeEditingHost extends ChangeNotifier {
+               ),
+     ];
+     if (object == null) {
++      // For a block of cells they say why its text cannot be copied.
++      final selected = editor.hasTextSelection || editor.cells != null;
+       return [
+-        item('잘라내기', () => act(() => editor.copy(cut: true))),
+-        item('복사', () => act(editor.copy)),
++        item(
++          '잘라내기',
++          () => act(() => editor.copy(cut: true)),
++          enabled: selected,
++        ),
++        item('복사', () => act(editor.copy), enabled: selected),
+         item('붙여넣기', () => act(editor.paste)),
+         if (editor.isInCell) ...[
+           const PopupMenuDivider(),
+@@ -327,17 +372,26 @@ class NativeEditingMenuBar extends StatelessWidget {
+     listenable: host,
+     builder: (context, _) {
+       final editor = enabled ? host.editor : null;
++      final menus = {
++        for (final menu in ['edit', 'insert', 'format', 'page', 'table'])
++          menu: nativeEditingEntries(
++            host.catalog,
++            menu,
++            (action) => editor?.supports(action.capability) == true,
++          ),
++      };
++      final first = menus.keys
++          .where((menu) => menus[menu]!.isNotEmpty)
++          .firstOrNull;
+       return MenuBar(
+         children: [
+           ...leading,
+-          for (final menu in ['edit', 'insert', 'format', 'page', 'table'])
++          for (final MapEntry(key: menu, value: names) in menus.entries)
+             SubmenuButton(
++              key: menu == first ? host._firstMenu : null,
++              controller: menu == first ? host._firstMenuController : null,
+               menuChildren: [
+-                for (final name in nativeEditingEntries(
+-                  host.catalog,
+-                  menu,
+-                  (action) => editor?.supports(action.capability) == true,
+-                ))
++                for (final name in names)
+                   name == null
+                       ? const Divider(height: 8)
+                       : _item(context, name, editor),
+diff --git a/bindings/Flutter/lib/src/native_editor_controller.dart b/bindings/Flutter/lib/src/native_editor_controller.dart
+index bc64c6788b7f..df2cd8f01832 100644
+--- a/bindings/Flutter/lib/src/native_editor_controller.dart
++++ b/bindings/Flutter/lib/src/native_editor_controller.dart
+@@ -39,6 +39,9 @@ class NativeEditorController extends ChangeNotifier {
+   /// The header, footer or note that holds the caret.
+   NativeEditingStory? story;
+ 
++  /// The caret is in a table cell. Text in a shape or caption is not.
++  bool isInCell = false;
++
+   /// A block of table cells. The text selection stays on one place in its first cell.
+   NativeEditingCells? cells;
+ 
+@@ -208,33 +211,24 @@ class NativeEditorController extends ChangeNotifier {
+     if (selection == null) {
+       story = null;
+       cells = null;
++      isInCell = false;
+     } else {
+-      try {
+-        final focus = Map<String, Object?>.from(selection['focus']! as Map);
+-        final c = await _readCaret(focus);
+-        story = c['caret'] == null
+-            // A new header may not be drawn on any page yet.
+-            ? ((focus['cellPath'] as List?) ?? const []).isEmpty
+-                  ? null
+-                  : story
+-            : NativeEditingStory.of(c['caret']! as Map);
+-        final r = await document.request('selectionRects', {
+-          'selection': selection,
+-          if (story != null) 'page': story!.page,
+-        });
+-        if (document.info!.revision == info.revision &&
+-            document.info!.fontGeneration == info.fontGeneration) {
+-          caret = c['caret'] == null
+-              ? null
+-              : Map<String, Object?>.from(c['caret']! as Map);
+-          rectangles = List.unmodifiable(
+-            (r['rects']! as List)
+-                .take(64)
+-                .map((item) => Map<String, Object?>.from(item as Map)),
+-          );
++      final focus = Map<String, Object?>.from(selection['focus']! as Map);
++      final place = await _readCaret(focus);
++      await _readContainer(focus, place);
++      if (place != null) {
++        try {
++          final areas = await _readSelection(selection);
++          if (document.info!.revision == info.revision &&
++              document.info!.fontGeneration == info.fontGeneration) {
++            caret = Map<String, Object?>.from(place);
++            rectangles = List.unmodifiable(
++              areas.take(64).map((item) => Map<String, Object?>.from(item)),
++            );
++          }
++        } on NativeCallException {
++          /* Native geometry may be unavailable for controls. */
+         }
+-      } on NativeCallException {
+-        /* Native geometry may be unavailable for controls. */
+       }
+       // An edit ends the choice of cells, since rows or columns may have moved.
+       if (cells?.revision != info.revision || hasTextSelection) cells = null;
+@@ -264,32 +258,86 @@ class NativeEditorController extends ChangeNotifier {
+         jsonEncode(selection['anchor']) != jsonEncode(selection['focus']);
+   }
+ 
+-  bool get isInCell {
+-    final focus = document.info?.selection?['focus'] as Map?;
+-    if (focus == null) return false;
+-    final story = this.story;
+-    return story == null
+-        ? ((focus['cellPath'] as List?) ?? const []).isNotEmpty
+-        : story.depth(focus) > 0;
+-  }
+-
+   /// A header is drawn on many pages. Keep the caret on the one being edited.
+-  Future<Map<String, Object?>> _readCaret(Map<String, Object?> focus) async {
++  /// Null when no page shows the position.
++  Future<Map?> _readCaret(Map<String, Object?> focus) async {
+     final story = this.story;
+     if (story != null && story.depth(focus) >= 0) {
+       final last = document.info!.pageCount - 1;
+       try {
+-        return await document.request('caretRect', {
++        final reply = await document.request('caretRect', {
+           'position': focus,
+           'page': story.page.clamp(0, last < 0 ? 0 : last),
+         });
++        return reply['caret'] as Map?;
+       } on NativeCallException {
+         /* The header left this page. */
+       }
+     }
+-    return document.request('caretRect', {'position': focus});
++    try {
++      final reply = await document.request('caretRect', {'position': focus});
++      return reply['caret'] as Map?;
++    } on NativeCallException {
++      return null;
++    }
++  }
++
++  /// Reads what holds the caret. Cells, shapes, captions, headers and notes all
++  /// have a cell path, so its length alone does not tell them apart.
++  Future<void> _readContainer(Map<String, Object?> focus, Map? place) async {
++    final depth = ((focus['cellPath'] as List?) ?? const []).length;
++    final shown = place == null ? null : NativeEditingStory.of(place);
++    isInCell = depth > (shown?.pathLength ?? 0);
++    if (isInCell && supports('tableCellSelection')) {
++      try {
++        await document.request('tableCellSelection', {
++          'page': place?['page'] ?? 0,
++          'fontGeneration': document.info!.fontGeneration,
++          'anchor': focus,
++          'focus': focus,
++        });
++      } on NativeCallException {
++        isInCell = false;
++      }
++    }
++    // The engine refuses the caret of a header that no page shows, for example
++    // an even one in a document of one page. Esc still has to lead out of it.
++    story =
++        place == null && depth > 0 && !isInCell && supports('storyTextEditing')
++        ? NativeEditingStory.hidden(page: story?.page ?? 0, pathLength: depth)
++        : shown;
+   }
+ 
++  Future<List<Map>> _readSelection(Object selection) async {
++    final reply = await document.request('selectionRects', {
++      'selection': selection,
++      if (story != null) 'page': story!.page,
++    });
++    return (reply['rects']! as List).cast<Map>();
++  }
++
++  /// Whether the point lies on the selected text or cells.
++  Future<bool> isSelected(int page, double x, double y) => run(() async {
++    final selection = document.info?.selection;
++    if (selection == null || cells == null && !hasTextSelection) return false;
++    final List<Map> areas;
++    try {
++      // [rectangles] has only the start of a long selection.
++      areas = cells?.rectangles ?? await _readSelection(selection);
++    } on NativeCallException {
++      return false;
++    }
++    return areas.any((area) {
++      final bounds = area['bounds']! as Map;
++      double value(String key) => (bounds[key]! as num).toDouble();
++      return area['page'] == page &&
++          x >= value('x') &&
++          x <= value('x') + value('width') &&
++          y >= value('y') &&
++          y <= value('y') + value('height');
++    });
++  });
++
+   Future<void> applyDeltas(List<TextEditingDelta> deltas) {
+     if (deltas.isEmpty) return Future<void>.value();
+     if (deltas.length > 32) {
+@@ -344,12 +392,33 @@ class NativeEditorController extends ChangeNotifier {
+     ]);
+   }
+ 
++  /// Deleting or copying in the one cell with the caret would not be what a
++  /// block of cells shows.
++  static Never _refuseCells() => throw const NativeCallException(
++    'invalidArgument',
++    '여러 칸을 고른 동안에는 글을 지우거나 복사할 수 없습니다. 한 칸 안의 글을 골라 주세요.',
++  );
++
+   /// One editing command. [extend] keeps the anchor of a caret movement.
+   Future<void> command(
+     String command, {
+     bool extend = false,
+     Map<String, Object?> arguments = const {},
+-  }) => _run(() async {
++  }) async {
++    var refused = false;
++    await _run(() async {
++      refused = cells != null && command.startsWith('delete');
++      if (!refused) await _command(command, extend, arguments);
++    });
++    // Outside of the queue, so that the block and later input stay valid.
++    if (refused) _refuseCells();
++  }
++
++  Future<void> _command(
++    String command,
++    bool extend,
++    Map<String, Object?> arguments,
++  ) async {
+     if ((command == 'undo' || command == 'redo') &&
+         document.info?.compositionId != null) {
+       await _settleComposition(cancel: true);
+@@ -384,7 +453,7 @@ class NativeEditorController extends ChangeNotifier {
+       preferredX = (result['preferredX'] as num?)?.toDouble();
+     }
+     await _synchronize();
+-  });
++  }
+ 
+   Future<void> _settleComposition({bool cancel = false}) async {
+     final id = document.info?.compositionId;
+@@ -504,12 +573,25 @@ class NativeEditorController extends ChangeNotifier {
+     checkNativeTextBoundary(snapshot.value.text, selection.baseOffset);
+     checkNativeTextBoundary(snapshot.value.text, selection.extentOffset);
+     final context = snapshot.expected['context']! as Map;
+-    Map<String, Object?> position(int offset) => {
+-      ...Map<String, Object?>.from(context['position']! as Map),
+-      'scalarOffset':
+-          (context['absoluteStartScalar']! as int) +
+-          snapshot.value.text.substring(0, offset).runes.length,
+-    };
++    final start = context['absoluteStartScalar']! as int;
++    final caret = Map<String, Object?>.from(context['position']! as Map);
++    final affinity = caret.remove('inlineAffinity');
++    Map<String, Object?> position(int offset) {
++      final scalar =
++          start + snapshot.value.text.substring(0, offset).runes.length;
++      return {
++        ...caret,
++        'scalarOffset': scalar,
++        // How many objects at this one offset lie before the position. With
++        // another offset it would name a place that does not exist.
++        'inlineAffinity': ?(scalar == caret['scalarOffset']
++            ? affinity
++            : scalar == start
++            ? context['startInlineAffinity']
++            : null),
++      };
++    }
++
+     final native = {
+       'anchor': position(selection.baseOffset),
+       'focus': position(selection.extentOffset),
+@@ -526,28 +608,38 @@ class NativeEditorController extends ChangeNotifier {
+   }
+ 
+   /// Copies the selection. Another document of this app gets it with its look
+-  /// and objects; other apps get plain text.
+-  Future<void> copy({bool cut = false}) => _run(() async {
+-    await _settleComposition();
+-    final selection = document.info?.selection;
+-    if (selection != null && supports('maxClipboardFragmentBytes')) {
+-      final source = {'kind': 'text', 'selection': selection};
+-      final result = await document.request('copyFragment', {'source': source});
+-      final text = (result['payload']! as Map)['plainText']! as String;
+-      await _putOnClipboard(text, result['data']! as Uint8List);
++  /// and objects; other apps get plain text. Without a selection the clipboard
++  /// keeps what it has.
++  Future<void> copy({bool cut = false}) => run(() async {
++    if (cells != null) _refuseCells();
++    if (!hasTextSelection) return;
++    final source = {'kind': 'text', 'selection': document.info!.selection!};
++    Map<String, Object?>? fragment;
++    if (supports('maxClipboardFragmentBytes')) {
++      try {
++        fragment = await document.request('copyFragment', {'source': source});
++      } on NativeCallException {
++        // It cannot hold notes, equations, shapes or fields. The text around
++        // them is still copied below.
++      }
++    }
++    if (fragment != null) {
++      final text = (fragment['payload']! as Map)['plainText']! as String;
++      await _putOnClipboard(text, fragment['data']! as Uint8List);
+       if (cut) await document.request('removeFragment', {'source': source});
+-      await _synchronize();
+       return;
+     }
+     final result = await document.request('copySelection');
+-    final payload = result['payload']! as Map;
+-    await Clipboard.setData(
+-      ClipboardData(text: payload['plainText']! as String),
+-    );
+-    if (cut) {
+-      await document.request('cutSelection');
++    final text = (result['payload']! as Map)['plainText']! as String;
++    if (text.isEmpty) {
++      throw const NativeCallException(
++        'unsupported',
++        '고른 개체는 복사하거나 잘라낼 수 없습니다.',
++      );
+     }
+-    await _synchronize();
++    await Clipboard.setData(ClipboardData(text: text));
++    _copied = null;
++    if (cut) await document.request('cutSelection');
+   });
+ 
+   /// Copies one picture or table with its look, for other documents of this app.
+diff --git a/bindings/Flutter/lib/src/native_editor_view.dart b/bindings/Flutter/lib/src/native_editor_view.dart
+index 9a2f7f78d6ae..34f0895b8605 100644
+--- a/bindings/Flutter/lib/src/native_editor_view.dart
++++ b/bindings/Flutter/lib/src/native_editor_view.dart
+@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
+ import 'native_document.dart';
+ import 'native_document_view.dart';
+ import 'native_editing.dart';
++import 'native_editing_dialog.dart';
+ import 'native_editing_menus.dart';
+ import 'native_editor_controller.dart';
+ import 'native_viewport.dart';
+@@ -304,6 +305,7 @@ class _NativeEditorViewState extends State<NativeEditorView>
+       return KeyEventResult.ignored;
+     }
+     if (_shared(event) == KeyEventResult.handled) return KeyEventResult.handled;
++    if (_menuKey(event) case final result?) return result;
+     if (event.logicalKey == LogicalKeyboardKey.tab) {
+       return _tab(editor, back: keyboard.isShiftPressed)
+           ? KeyEventResult.handled
+@@ -315,17 +317,19 @@ class _NativeEditorViewState extends State<NativeEditorView>
+       _perform(() => _control(editor, 'lineBreak'));
+       return KeyEventResult.handled;
+     }
+-    final command = {
+-      LogicalKeyboardKey.arrowLeft: 'moveLeft',
+-      LogicalKeyboardKey.arrowRight: 'moveRight',
+-      LogicalKeyboardKey.arrowUp: 'moveUp',
+-      LogicalKeyboardKey.arrowDown: 'moveDown',
+-      LogicalKeyboardKey.home: 'home',
+-      LogicalKeyboardKey.end: 'end',
+-      LogicalKeyboardKey.backspace: 'deleteBackward',
+-      LogicalKeyboardKey.delete: 'deleteForward',
+-      LogicalKeyboardKey.enter: 'splitParagraph',
+-    }[event.logicalKey];
++    final command =
++        _wordCommand(event.logicalKey, editor) ??
++        {
++          LogicalKeyboardKey.arrowLeft: 'moveLeft',
++          LogicalKeyboardKey.arrowRight: 'moveRight',
++          LogicalKeyboardKey.arrowUp: 'moveUp',
++          LogicalKeyboardKey.arrowDown: 'moveDown',
++          LogicalKeyboardKey.home: 'home',
++          LogicalKeyboardKey.end: 'end',
++          LogicalKeyboardKey.backspace: 'deleteBackward',
++          LogicalKeyboardKey.delete: 'deleteForward',
++          LogicalKeyboardKey.enter: 'splitParagraph',
++        }[event.logicalKey];
+     if (command == null) return KeyEventResult.ignored;
+     _perform(() => editor.command(command, extend: keyboard.isShiftPressed));
+     return KeyEventResult.handled;
+@@ -336,7 +340,36 @@ class _NativeEditorViewState extends State<NativeEditorView>
+       ? KeyEventResult.handled
+       : KeyEventResult.ignored;
+ 
+-  /// Ctrl with a movement or deletion key. A Mac sends these as selectors.
++  /// The keys that open a menu without a pointer. Null for any other key.
++  KeyEventResult? _menuKey(KeyEvent event) {
++    final editing = widget.editing, keyboard = HardwareKeyboard.instance;
++    final menu = event.logicalKey == LogicalKeyboardKey.contextMenu;
++    if (editing == null ||
++        !menu && event.logicalKey != LogicalKeyboardKey.f10 ||
++        keyboard.isAltPressed) {
++      return null;
++    }
++    // A key that is held down must not open a second menu.
++    if (event is KeyRepeatEvent) return KeyEventResult.handled;
++    if (menu || keyboard.isShiftPressed) {
++      unawaited(editing.openCaretMenu(context, _belowCaret()));
++      return KeyEventResult.handled;
++    }
++    return editing.openMenuBar()
++        ? KeyEventResult.handled
++        : KeyEventResult.ignored;
++  }
++
++  /// In the corner of the view while the caret has no place in it.
++  Offset _belowCaret() {
++    final caret = _editor?.caret;
++    final geometry = caret == null ? null : _geometryFor(caret['page']! as int);
++    final box = context.findRenderObject()! as RenderBox;
++    return box.localToGlobal(geometry?.caret(caret!).bottomLeft ?? Offset.zero);
++  }
++
++  /// A movement or deletion key with Ctrl, or with Option on a Mac. The keys come
++  /// here first, so a Mac does not send its selectors for them.
+   String? _wordCommand(LogicalKeyboardKey key, NativeEditorController editor) {
+     final command = {
+       LogicalKeyboardKey.arrowLeft: ('moveWordLeft', 'wordEditing'),
+@@ -346,11 +379,15 @@ class _NativeEditorViewState extends State<NativeEditorView>
+       LogicalKeyboardKey.home: ('moveDocumentStart', 'documentEdgeMovement'),
+       LogicalKeyboardKey.end: ('moveDocumentEnd', 'documentEdgeMovement'),
+     }[key];
+-    return command != null &&
+-            HardwareKeyboard.instance.isControlPressed &&
+-            editor.supports(command.$2)
+-        ? command.$1
+-        : null;
++    if (command == null || !editor.supports(command.$2)) return null;
++    final keyboard = HardwareKeyboard.instance;
++    final held = keyboard.isAltPressed
++        ? defaultTargetPlatform == TargetPlatform.macOS &&
++              command.$2 == 'wordEditing' &&
++              !keyboard.isControlPressed &&
++              !keyboard.isMetaPressed
++        : keyboard.isControlPressed;
++    return held ? command.$1 : null;
+   }
+ 
+   Future<void> _control(NativeEditorController editor, String control) =>
+@@ -607,7 +644,9 @@ class _NativeEditorViewState extends State<NativeEditorView>
+                         alignment: Alignment.bottomCenter,
+                         child: ColoredBox(
+                           color: const Color(0xccffffff),
+-                          child: Text('입력 상태: $_error'),
++                          child: Text(
++                            '입력 상태: ${nativeEditingErrorText(_error!)}',
++                          ),
+                         ),
+                       ),
+                   ],
+diff --git a/bindings/Flutter/test/native_editing_actions_test.dart b/bindings/Flutter/test/native_editing_actions_test.dart
+index 2e4f1e08df0b..56c9ec707562 100644
+--- a/bindings/Flutter/test/native_editing_actions_test.dart
++++ b/bindings/Flutter/test/native_editing_actions_test.dart
+@@ -61,6 +61,42 @@ void main() {
+     }
+   });
+ 
++  test('chart rows from a spreadsheet lose their line ends', () {
++    final form = NativeEditingForm(
++      NativeEditingAction({
++        'label': '',
++        'at': 'read.data',
++        'fields': [
++          {'key': 'data', 'label': '값', 'type': 'chart', 'at': ''},
++        ],
++      }),
++      choices: const {},
++      scope: {
++        'read': {
++          'data': {
++            'labels': ['1월'],
++            'series': [
++              {
++                'name': '매출',
++                'values': ['3'],
++              },
++            ],
++          },
++        },
++      },
++    );
++    form.texts[0] = '\t매출\r\n1월\t3\r\n2월\t4\r\n';
++    expect(_json(form.result()['values'])['data'], {
++      'series': [
++        {
++          'name': '매출',
++          'values': ['3', '4'],
++        },
++      ],
++      'labels': ['1월', '2월'],
++    });
++  });
++
+   test('forms follow the shared cases', () {
+     for (final item in cases['forms']! as List) {
+       final json = _json(item);
+diff --git a/bindings/Flutter/test/native_editing_integration_test.dart b/bindings/Flutter/test/native_editing_integration_test.dart
+index 82c966a0b8ae..1beadb2e7da3 100644
+--- a/bindings/Flutter/test/native_editing_integration_test.dart
++++ b/bindings/Flutter/test/native_editing_integration_test.dart
+@@ -254,6 +254,150 @@ void main() {
+     expect(page, contains('칸'));
+   });
+ 
++  test('text with a note number is copied and cut', skip: _skip, () async {
++    final editor = await open(), controller = editor.controller;
++    Future<String?> clipboard() async =>
++        (await Clipboard.getData(Clipboard.kTextPlain))?.text;
++    await Clipboard.setData(const ClipboardData(text: '전에 복사한 글'));
++    await controller.copy();
++    expect(await clipboard(), '전에 복사한 글', reason: 'Nothing was selected.');
++    expect(controller.caret, isNotNull);
++
++    await editor.type('본문');
++    await editor.run('footnote');
++    await editor.run('leaveStory');
++    await controller.command('home', extend: true);
++    await controller.copy();
++    expect(await clipboard(), '본문');
++    await controller.copy(cut: true);
++    expect(controller.value.text, isEmpty);
++    await controller.paste();
++    expect(controller.value.text, '본문');
++  });
++
++  test('an object alone cannot be cut as text', skip: _skip, () async {
++    final editor = await open(), controller = editor.controller;
++    await editor.type('가나');
++    await controller.command('moveLeft');
++    await editor.run('equation', texts: {'script': 'A over B'});
++    await Clipboard.setData(const ClipboardData(text: '전에 복사한 글'));
++    await controller.command('moveLeft', extend: true);
++    expect(controller.hasTextSelection, isTrue);
++    final revision = editor.document.info!.revision;
++    await expectLater(
++      controller.copy(cut: true),
++      throwsA(isA<NativeCallException>()),
++    );
++    expect(editor.document.info!.revision, revision);
++    expect((await Clipboard.getData(Clipboard.kTextPlain))?.text, '전에 복사한 글');
++  });
++
++  test('the caret moves away from an object', skip: _skip, () async {
++    final editor = await open(), controller = editor.controller;
++    await editor.type('가나다');
++    await controller.command('moveLeft');
++    await controller.command('moveLeft');
++    await editor.run('equation', texts: {'script': 'A over B'});
++    // Behind the equation the caret has an affinity that other places do not.
++    expect(editor.focus['inlineAffinity'], 1);
++    final text = controller.value.text;
++    expect(text, '나다');
++    await controller.setLocalSelection(
++      const TextSelection(baseOffset: 0, extentOffset: 2),
++    );
++    final selection = editor.document.info!.selection!;
++    expect(selection['anchor'], containsPair('inlineAffinity', 1));
++    expect(editor.focus['scalarOffset'], 3);
++    expect(editor.focus['inlineAffinity'], isNull);
++
++    await controller.setLocalSelection(
++      const TextSelection.collapsed(offset: 0),
++    );
++    expect(editor.focus, selection['anchor']);
++    final object = await controller.objectAtCaret();
++    expect(object?.hit['bounds'], isNotNull);
++  });
++
++  test('text in a shape is not in a cell', skip: _skip, () async {
++    final editor = await open(), controller = editor.controller;
++    await editor.type('앞');
++    await editor.run('shape');
++    NativeEditingObject? shape;
++    for (var y = 60.0; y < 500 && shape == null; y += 40) {
++      for (var x = 60.0; x < 700 && shape == null; x += 40) {
++        shape = await controller.objectAt(0, x, y);
++      }
++    }
++    await editor.run('shapeText', object: shape);
++    expect(editor.focus['cellPath'], hasLength(1));
++    expect(controller.isInCell, isFalse);
++    expect(controller.story, isNull);
++    expect(controller.offers(editor.action('rowBelow')), isFalse);
++    expect(controller.offers(editor.action('pageBreak')), isFalse);
++    await controller.command(
++      'insertTextControl',
++      arguments: {'control': 'tab'},
++    );
++    expect(controller.value.text, '\t');
++  });
++
++  test('a header that no page shows can be left', skip: _skip, () async {
++    final editor = await open(), controller = editor.controller;
++    await editor.type('본문');
++    Future<void> openEvenHeader() async {
++      final question = await controller.start(
++        editor.action('headerFor'),
++        const NativeEditingRequest('headerFor'),
++        page: 0,
++      );
++      await controller.answer(question!, {
++        'command': 'editStory',
++        'action': {
++          'kind': 'openHeaderFooter',
++          'page': 0,
++          'isHeader': true,
++          'applyTo': 1,
++        },
++      });
++    }
++
++    await openEvenHeader();
++    expect(controller.caret, isNull);
++    expect(controller.isInCell, isFalse);
++    expect(controller.story?.isShown, isFalse);
++    await editor.type('짝수');
++    expect(controller.value.text, '짝수');
++    await editor.run('leaveStory');
++    expect(controller.story, isNull);
++    expect(controller.value.text, '본문');
++
++    // Undoing what was typed there goes back into the header.
++    await controller.command('undo');
++    expect(controller.story?.isShown, isFalse);
++    await editor.run('leaveStory');
++    expect(controller.story, isNull);
++
++    // It has a place as soon as a second page shows it.
++    await editor.run('pageBreak');
++    await openEvenHeader();
++    expect(controller.story?.title, '머리말');
++    expect(controller.caret, containsPair('page', 1));
++  });
++
++  test('page entries follow the caret', skip: _skip, () async {
++    final editor = await open(), controller = editor.controller;
++    await editor.type('첫 쪽');
++    await editor.run('pageBreak');
++    expect(controller.caret, containsPair('page', 1));
++    // The window still shows the end of the first page.
++    final question = await controller.start(
++      editor.action('pageHide'),
++      const NativeEditingRequest('pageHide'),
++      page: 0,
++    );
++    expect(question!.scope['page'], 1);
++  });
++
+   test('up and down keep the column', skip: _skip, () async {
+     final editor = await open(), controller = editor.controller;
+     await editor.type('긴 문단의 글');
+diff --git a/bindings/Flutter/test/native_editing_menus_test.dart b/bindings/Flutter/test/native_editing_menus_test.dart
+index 76b0edeca5da..fb320b4f71e9 100644
+--- a/bindings/Flutter/test/native_editing_menus_test.dart
++++ b/bindings/Flutter/test/native_editing_menus_test.dart
+@@ -1,3 +1,6 @@
++import 'dart:async';
++
++import 'package:flutter/foundation.dart';
+ import 'package:flutter/gestures.dart';
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+@@ -22,9 +25,52 @@ class EditingTransport extends ViewTransport {
+     });
+   }
+   Map<String, Object?>? shape;
++
++  /// The data of a chart in [shape].
++  Map<String, Object?>? chart;
+   bool refuse = false;
+ 
+-  static const _reads = {'documentQuery', 'pictureObjectAt', 'headerFooter'};
++  /// Where the caret is, when it is not in the one paragraph of [ViewTransport].
++  Map<String, Object?>? selection, caret;
++
++  /// The place under the pointer, and the marked areas of the selection.
++  Map<String, Object?>? hit;
++  List<Map<String, Object?>> areas = const [];
++
++  /// Requests that the engine refuses, with the code and message it gives.
++  final refusals = <String, (String, String)>{};
++
++  /// Holds back the reply to an edit.
++  Completer<void>? gate;
++
++  static const _reads = {
++    'documentQuery',
++    'pictureObjectAt',
++    'headerFooter',
++    'tableCellSelection',
++    'copyFragment',
++    'copySelection',
++    'cutSelection',
++  };
++
++  /// A place in a cell of the table that is control 0, or in the shape there.
++  static Map<String, Object?> cell(int index) => {
++    ...ViewTransport.point,
++    'cellPath': [
++      {'control': 0, 'cell': index, 'paragraph': 0},
++    ],
++  };
++
++  static Map<String, Object?> between(Object anchor, [Object? focus]) => {
++    'anchor': anchor,
++    'focus': focus ?? anchor,
++  };
++
++  @override
++  Map<String, Object?> get info => {...super.info, 'selection': ?selection};
++
++  /// What was asked of the engine since the last clear.
++  Iterable<Object?> get asked => requests.map((request) => request['op']);
+ 
+   List<Map> get edits => [
+     for (final request in requests)
+@@ -38,19 +84,56 @@ class EditingTransport extends ViewTransport {
+   }) async {
+     final command = request['command'];
+     final op = command is Map ? command['op'] : null;
+-    final refused = refuse && op == 'executeCommand';
+-    if (!_reads.contains(op) && !refused) {
++    if (op == 'executeCommand') await gate?.future;
++    final refusal =
++        refusals[op] ??
++        (refuse && op == 'executeCommand'
++            ? ('invalidArgument', '표를 넣을 수 없습니다.')
++            : null);
++    if (op == 'setSelection' && selection != null) {
++      selection = Map<String, Object?>.from(
++        (command as Map)['selection']! as Map,
++      );
++    }
++    final placed =
++        op == 'caretRect' && caret != null ||
++        op == 'selectionRects' && areas.isNotEmpty ||
++        op == 'hitTest' && hit != null;
++    if (!_reads.contains(op) && !placed && refusal == null) {
+       return super.hostRequest(request, data: data);
+     }
+     requests.add(Map<String, Object?>.from(command as Map));
+     final id = ++serial;
+     completions.add({
+-      'ok': !refused,
++      'ok': refusal == null,
+       'requestId': id,
+-      if (refused) ...{'code': 'invalidArgument', 'error': '표를 넣을 수 없습니다.'},
++      if (refusal != null) ...{'code': refusal.$1, 'error': refusal.$2},
++      if (op == 'caretRect') 'caret': caret,
++      if (op == 'selectionRects') 'rects': areas,
++      if (op == 'hitTest') 'hit': {'position': hit},
+       if (op == 'pictureObjectAt' && shape != null) 'shape': shape,
+-      if (op == 'documentQuery') 'data': {'canOrder': true},
++      if (op == 'documentQuery')
++        'data': (command['query']! as Map)['kind'] == 'chartData'
++            ? chart
++            : {'canOrder': true, 'chart': ?(chart == null ? null : 0)},
+       if (op == 'headerFooter') 'headerFooter': {'bounds': null},
++      if (op == 'copySelection' || op == 'cutSelection' || op == 'copyFragment')
++        'payload': {'plainText': '고른 글'},
++      if (op == 'copyFragment' && refusal == null) ...{
++        'buffer': 42,
++        'byteLength': 4,
++      },
++      if (op == 'tableCellSelection')
++        'selection': {
++          'anchor': command['anchor'],
++          'focus': command['focus'],
++          'selectedCellCount': '${command['anchor']}' == '${command['focus']}'
++              ? 1
++              : 2,
++          'bounds': [
++            {'x': 0, 'y': 0, 'width': 2, 'height': 2},
++          ],
++        },
+     });
+     return {'ok': true, 'requestId': id};
+   }
+@@ -95,6 +178,12 @@ void main() {
+     await tester.pump();
+   }
+ 
++  /// Any input reads where the caret is again.
++  Future<void> refresh(WidgetTester tester) async {
++    unawaited(host.editor!.command('moveRight'));
++    await pumpUntil(tester, () => host.editor!.pending == 0);
++  }
++
+   Future<void> close(WidgetTester tester) async {
+     await tester.pumpWidget(const SizedBox.shrink());
+     await tester.pump(const Duration(milliseconds: 400));
+@@ -139,6 +228,101 @@ void main() {
+     await close(tester);
+   });
+ 
++  testWidgets('a sent change cannot be cancelled', (tester) async {
++    await open(tester);
++    await tester.tap(find.text('입력'));
++    await tester.pumpAndSettle();
++    await tester.ensureVisible(find.text('표 만들기…'));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('표 만들기…'));
++    await pumpUntil(tester, () => find.text('확인').evaluate().isNotEmpty);
++    await tester.pumpAndSettle();
++
++    transport.gate = Completer<void>();
++    await tester.tap(find.text('확인'));
++    await tester.pump();
++    TextButton cancel() => tester.widget(find.widgetWithText(TextButton, '취소'));
++    expect(cancel().enabled, isFalse);
++    await tester.tap(find.text('취소'), warnIfMissed: false);
++    await tester.binding.handlePopRoute();
++    await tester.pumpAndSettle();
++    expect(find.text('표 만들기'), findsOneWidget);
++
++    transport.gate!.complete();
++    await pumpUntil(tester, () => find.text('확인').evaluate().isEmpty);
++    await tester.pumpAndSettle();
++    // Only the dialog was closed, not the page with the document below it.
++    expect(find.byType(NativeEditorView), findsOneWidget);
++    expect(transport.edits.single['command'], 'createTable');
++    await close(tester);
++  });
++
++  testWidgets('a list open above the dialog closes with it', (tester) async {
++    final sent = Completer<void>();
++    bool? applied;
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Builder(
++          builder: (context) => TextButton(
++            onPressed: () async => applied = await showDialog<bool>(
++              context: context,
++              builder: (context) => NativeEditingDialog(
++                action: NativeEditingAction(const {
++                  'label': '색 바꾸기…',
++                  'fields': [
++                    {'key': 'color', 'label': '색', 'type': 'color'},
++                  ],
++                  'send': {'command': 'paint'},
++                }),
++                choices: const {},
++                scope: const {},
++                onSend: (_) => sent.future,
++              ),
++            ),
++            child: const Text('문서'),
++          ),
++        ),
++      ),
++    );
++    await tester.tap(find.text('문서'));
++    await tester.pumpAndSettle();
++    await tester.enterText(find.byType(TextField), '#FF0000');
++    await tester.tap(find.text('확인'));
++    await tester.pump();
++    await tester.tap(find.byTooltip('색 고르기'));
++    await tester.pumpAndSettle();
++    expect(find.text('#00B050'), findsOneWidget);
++    sent.complete();
++    await tester.pumpAndSettle();
++    expect(applied, isTrue);
++    expect(find.text('#00B050'), findsNothing);
++    expect(find.text('문서'), findsOneWidget);
++  });
++
++  testWidgets('page entries work on the page with the caret', (tester) async {
++    await open(tester);
++    Future<Object?> openHeader() async {
++      transport.requests.clear();
++      await tester.tap(find.text('쪽'));
++      await tester.pumpAndSettle();
++      await tester.tap(find.text('머리말 편집'));
++      await pumpUntil(tester, () => transport.edits.isNotEmpty);
++      await pumpUntil(tester, () => host.editor!.pending == 0);
++      return (transport.edits.single['action']! as Map)['page'];
++    }
++
++    // The app still names the first page, of which the end is in the window.
++    transport.caret = {'page': 1, 'x': 1, 'y': 1, 'height': 2};
++    await refresh(tester);
++    expect(await openHeader(), 1);
++
++    transport.refusals['caretRect'] = ('documentError', 'no caret');
++    await refresh(tester);
++    expect(host.editor!.caret, isNull);
++    expect(await openHeader(), 0);
++    await close(tester);
++  });
++
+   testWidgets('entries that cannot run at the caret are disabled', (
+     tester,
+   ) async {
+@@ -201,6 +385,101 @@ void main() {
+     await close(tester);
+   });
+ 
++  testWidgets(
++    'Option moves and deletes by word on a Mac',
++    (tester) async {
++      await open(tester);
++      const option = LogicalKeyboardKey.altLeft;
++      for (final (key, command) in [
++        (LogicalKeyboardKey.arrowLeft, 'moveWordLeft'),
++        (LogicalKeyboardKey.arrowRight, 'moveWordRight'),
++        (LogicalKeyboardKey.backspace, 'deleteWordBackward'),
++        (LogicalKeyboardKey.delete, 'deleteWordForward'),
++        (LogicalKeyboardKey.arrowUp, 'moveUp'),
++      ]) {
++        transport.requests.clear();
++        await tester.sendKeyDownEvent(option);
++        await tester.sendKeyEvent(key);
++        await tester.sendKeyUpEvent(option);
++        await pumpUntil(tester, () => transport.edits.isNotEmpty);
++        await pumpUntil(tester, () => host.editor!.pending == 0);
++        expect(
++          transport.edits.single['command'],
++          defaultTargetPlatform == TargetPlatform.macOS
++              ? command
++              : isNot(contains('Word')),
++        );
++      }
++      await close(tester);
++    },
++    variant: const TargetPlatformVariant({
++      TargetPlatform.macOS,
++      TargetPlatform.windows,
++    }),
++  );
++
++  testWidgets('Tab moves between cells but types a tab in a shape', (
++    tester,
++  ) async {
++    await open(tester);
++    transport.capabilities.addAll({
++      'tableCellSelection': true,
++      'tableGridEditing': true,
++    });
++    transport.selection = EditingTransport.between(EditingTransport.cell(0));
++    Future<Object?> tab() async {
++      await refresh(tester);
++      transport.requests.clear();
++      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
++      await pumpUntil(tester, () => transport.edits.isNotEmpty);
++      await pumpUntil(tester, () => host.editor!.pending == 0);
++      return transport.edits.single['command'];
++    }
++
++    final addRow = host.catalog.actions['rowBelow']!;
++    final pageBreak = host.catalog.actions['pageBreak']!;
++    transport.capabilities['pageLayoutCommands'] = true;
++    await refresh(tester);
++    expect(host.editor!.offers(addRow), isTrue);
++    expect(await tab(), 'advanceTableCell');
++
++    // The engine has no table at the end of this path.
++    transport.refusals['tableCellSelection'] = (
++      'documentError',
++      '렌더링 오류: 경로[0]: controls[0]가 표가 아닙니다',
++    );
++    expect(await tab(), 'insertTextControl');
++    expect(host.editor!.offers(addRow), isFalse);
++    expect(host.editor!.offers(pageBreak), isFalse);
++    expect(host.editor!.story, isNull);
++    await close(tester);
++  });
++
++  testWidgets('Esc leaves a header that no page shows', (tester) async {
++    await open(tester);
++    transport.selection = EditingTransport.between(EditingTransport.cell(0));
++    transport.capabilities['tableCellSelection'] = true;
++    transport.refusals.addAll({
++      'tableCellSelection': ('documentError', 'not a table'),
++      'caretRect': ('unsupported', 'no page of this document shows this'),
++    });
++    await refresh(tester);
++    expect(host.place, contains('보이는 쪽이 없습니다'));
++    expect(host.place, contains('Esc'));
++    expect(host.editor!.isInCell, isFalse);
++
++    transport.requests.clear();
++    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
++    await pumpUntil(tester, () => transport.edits.isNotEmpty);
++    expect(transport.edits.single, host.catalog.actions['leaveStory']!.send);
++
++    transport.refusals.clear();
++    transport.selection = null;
++    await refresh(tester);
++    expect(host.place, isNull);
++    await close(tester);
++  });
++
+   testWidgets('a second click opens a note before it selects a word', (
+     tester,
+   ) async {
+@@ -227,6 +506,185 @@ void main() {
+     await close(tester);
+   });
+ 
++  testWidgets('a right click acts on what is under the pointer', (
++    tester,
++  ) async {
++    await open(tester);
++    transport.selection = EditingTransport.between(EditingTransport.cell(1), {
++      ...EditingTransport.cell(1),
++      'scalarOffset': 1,
++    });
++    await refresh(tester);
++    transport.hit = EditingTransport.cell(5);
++    // The page is 4 wide and 4 high. The menu is opened at its height 2.
++    Future<void> openMenu(double top) async {
++      transport.areas = [
++        {
++          'page': 0,
++          'bounds': {'x': 0, 'y': top, 'width': 4, 'height': 1},
++        },
++      ];
++      transport.requests.clear();
++      await tester.tapAt(
++        onPage(tester),
++        buttons: kSecondaryMouseButton,
++        kind: PointerDeviceKind.mouse,
++      );
++      await pumpUntil(tester, () => find.text('붙여넣기').evaluate().isNotEmpty);
++      await tester.pumpAndSettle();
++    }
++
++    PopupMenuItem<VoidCallback> entry(String label) => tester.widget(
++      find.ancestor(
++        of: find.text(label),
++        matching: find.byType(PopupMenuItem<VoidCallback>),
++      ),
++    );
++
++    await openMenu(1.5);
++    expect(transport.asked, isNot(contains('setSelection')));
++    expect(entry('복사').enabled, isTrue);
++    await tester.tapAt(Offset.zero);
++    await tester.pumpAndSettle();
++
++    await openMenu(3);
++    expect(transport.selection, {
++      'anchor': EditingTransport.cell(5),
++      'focus': EditingTransport.cell(5),
++    });
++    // Nothing is selected any more.
++    expect(entry('복사').enabled, isFalse);
++    expect(entry('잘라내기').enabled, isFalse);
++    expect(entry('붙여넣기').enabled, isTrue);
++    await tester.tapAt(Offset.zero);
++    await tester.pumpAndSettle();
++    await close(tester);
++  });
++
++  testWidgets('Delete says why a block of cells stays', (tester) async {
++    await open(tester);
++    transport.capabilities['tableCellSelection'] = true;
++    transport.selection = EditingTransport.between(EditingTransport.cell(0));
++    transport.hit = EditingTransport.cell(1);
++    await refresh(tester);
++    unawaited(host.editor!.point(0, 1, 1, extend: true));
++    await pumpUntil(tester, () => host.editor!.pending == 0);
++    expect(host.place, '셀 2개를 골랐습니다.');
++    transport.requests.clear();
++    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
++    await pumpUntil(
++      tester,
++      () => find.textContaining('여러 칸을 고른 동안에는').evaluate().isNotEmpty,
++    );
++    expect(transport.edits, isEmpty);
++    expect(host.place, '셀 2개를 골랐습니다.');
++    await close(tester);
++  });
++
++  testWidgets('menus open and close from the keyboard', (tester) async {
++    await open(tester);
++    bool editing() => tester.testTextInput.hasAnyClients;
++    Future<void> press(LogicalKeyboardKey key) async {
++      await tester.sendKeyEvent(key);
++      await tester.pumpAndSettle();
++    }
++
++    await press(LogicalKeyboardKey.f10);
++    // The menu bar has the focus: an arrow opens the next menu.
++    expect(find.text('표 만들기…'), findsNothing);
++    expect(editing(), isFalse);
++    await press(LogicalKeyboardKey.arrowRight);
++    expect(find.text('표 만들기…'), findsOneWidget);
++    await press(LogicalKeyboardKey.escape);
++    expect(find.text('표 만들기…'), findsNothing);
++    await pumpUntil(tester, editing);
++
++    await press(LogicalKeyboardKey.contextMenu);
++    await pumpUntil(tester, () => find.text('붙여넣기').evaluate().isNotEmpty);
++    await press(LogicalKeyboardKey.escape);
++    expect(find.text('붙여넣기'), findsNothing);
++    await pumpUntil(tester, editing);
++
++    // An object beside the caret is what the menu is about.
++    transport.shape = {
++      'address': {'section': 0, 'paragraph': 0, 'control': 1},
++    };
++    transport.requests.clear();
++    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
++    await press(LogicalKeyboardKey.f10);
++    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
++    await pumpUntil(tester, () => find.text('맨 앞으로').evaluate().isNotEmpty);
++    await tester.pumpAndSettle();
++    await press(LogicalKeyboardKey.arrowDown);
++    await press(LogicalKeyboardKey.enter);
++    await pumpUntil(tester, () => transport.edits.isNotEmpty);
++    expect(transport.edits.single['command'], 'arrangeObjects');
++    await close(tester);
++  });
++
++  testWidgets('Tab separates the cells of a chart', (tester) async {
++    await open(tester);
++    transport.shape = {
++      'address': {'section': 0, 'paragraph': 0, 'control': 1},
++    };
++    transport.chart = {
++      'labels': ['1월'],
++      'series': [
++        {
++          'name': '매출',
++          'values': ['3'],
++        },
++      ],
++    };
++    await tester.tapAt(
++      onPage(tester),
++      buttons: kSecondaryMouseButton,
++      kind: PointerDeviceKind.mouse,
++    );
++    await pumpUntil(tester, () => find.text('차트 데이터…').evaluate().isNotEmpty);
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('차트 데이터…'));
++    await pumpUntil(tester, () => find.text('확인').evaluate().isNotEmpty);
++    await tester.pumpAndSettle();
++
++    final input = tester.widget<TextField>(find.byType(TextField)).controller!;
++    expect(input.text, '\t매출\n1월\t3');
++    Future<void> typeAt(int offset, String text) async {
++      input.selection = TextSelection.collapsed(offset: offset);
++      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
++      expect(input.selection, TextSelection.collapsed(offset: offset + 1));
++      tester.testTextInput.updateEditingValue(
++        TextEditingValue(
++          text: input.text.replaceRange(offset + 1, offset + 1, text),
++          selection: TextSelection.collapsed(offset: offset + 1 + text.length),
++        ),
++      );
++      await tester.pump();
++    }
++
++    await typeAt(input.text.length, '4');
++    await typeAt(input.text.indexOf('\n'), '비용');
++    expect(input.text, '\t매출\t비용\n1월\t3\t4');
++    transport.requests.clear();
++    await tester.tap(find.text('확인'));
++    await pumpUntil(tester, () => transport.edits.isNotEmpty);
++    expect((transport.edits.single['action']! as Map)['data'], {
++      'labels': ['1월'],
++      'series': [
++        {
++          'name': '매출',
++          'values': ['3'],
++        },
++        {
++          'name': '비용',
++          'values': ['4'],
++        },
++      ],
++    });
++    await pumpUntil(tester, () => find.text('확인').evaluate().isEmpty);
++    await close(tester);
++  });
++
+   testWidgets('an object has its own menu', (tester) async {
+     await open(tester);
+     transport.shape = {
+diff --git a/bindings/Flutter/test/native_editing_selection_test.dart b/bindings/Flutter/test/native_editing_selection_test.dart
+new file mode 100644
+index 000000000000..c1b9ca571f91
+--- /dev/null
++++ b/bindings/Flutter/test/native_editing_selection_test.dart
+@@ -0,0 +1,215 @@
++// What a selection, a block of cells and a failure mean to the controller, over
++// a transport that answers like the engine.
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:rhwp_native_reference/rhwp_native_flutter.dart';
++
++import 'native_editing_menus_test.dart' show EditingTransport;
++import 'native_editor_view_test.dart' show ViewTransport;
++
++/// The paragraph is one letter, an object and [text]. The caret is behind the
++/// object or [cursor] letters further.
++class _ObjectTransport extends EditingTransport {
++  @override
++  Map<String, Object?> get ime => {
++    ...super.ime,
++    'context': {
++      ...super.ime['context']! as Map,
++      'absoluteStartScalar': 1,
++      'startInlineAffinity': 1,
++      'position': {
++        ...ViewTransport.point,
++        'scalarOffset': cursor + 1,
++        if (cursor == 0) 'inlineAffinity': 1,
++      },
++    },
++  };
++}
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  String? clipboard;
++
++  setUp(() {
++    clipboard = '전에 복사한 글';
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
++        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
++          if (call.method == 'Clipboard.setData') {
++            clipboard = (call.arguments as Map)['text'] as String?;
++          }
++          return call.method == 'Clipboard.getData'
++              ? {'text': clipboard}
++              : null;
++        });
++  });
++
++  Future<NativeEditorController> open(EditingTransport transport) async {
++    transport.capabilities.addAll({
++      'maxClipboardFragmentBytes': 1,
++      'tableCellSelection': true,
++    });
++    final document = await NativeDocument.connect(transport);
++    addTearDown(document.dispose);
++    await document.newDocument();
++    final editor = NativeEditorController(document);
++    addTearDown(editor.dispose);
++    await editor.initialize();
++    transport.requests.clear();
++    return editor;
++  }
++
++  EditingTransport selecting() => EditingTransport()
++    ..selection = EditingTransport.between(ViewTransport.point, {
++      ...ViewTransport.point,
++      'scalarOffset': 1,
++    });
++
++  final refused = throwsA(
++    isA<NativeCallException>().having(
++      (error) => error.message,
++      'message',
++      startsWith('여러 칸을 고른 동안에는'),
++    ),
++  );
++
++  test('nothing is copied without a selection', () async {
++    final transport = EditingTransport(), editor = await open(transport);
++    await editor.copy();
++    await editor.copy(cut: true);
++    expect(clipboard, '전에 복사한 글');
++    expect(
++      transport.asked.toSet().intersection({
++        'copyFragment',
++        'copySelection',
++        'cutSelection',
++      }),
++      isEmpty,
++    );
++    expect(editor.error, isNull);
++    expect(editor.caret, isNotNull);
++  });
++
++  test('text that a fragment cannot hold is copied and cut as text', () async {
++    final transport = selecting(), editor = await open(transport);
++    await editor.copy();
++    expect(transport.asked, isNot(contains('copySelection')));
++    clipboard = null;
++    transport.refusals['copyFragment'] = (
++      'documentError',
++      '렌더링 오류: paragraph block: unsupported control',
++    );
++    await editor.copy();
++    expect(clipboard, '고른 글');
++    expect(transport.asked, isNot(contains('cutSelection')));
++
++    clipboard = null;
++    await editor.copy(cut: true);
++    expect(clipboard, '고른 글');
++    expect(transport.asked, contains('cutSelection'));
++    expect(transport.asked, isNot(contains('removeFragment')));
++    expect(editor.error, isNull);
++
++    // Pasting it does not bring back a fragment that was copied before.
++    transport.requests.clear();
++    transport.refusals.clear();
++    transport.refusals['pasteText'] = ('unsupported', 'recorded only');
++    await expectLater(editor.paste(), throwsA(isA<NativeCallException>()));
++    expect(transport.asked, contains('pasteText'));
++  });
++
++  test('a block of cells is not deleted or copied as text', () async {
++    final transport = EditingTransport()
++      ..selection = EditingTransport.between(EditingTransport.cell(0))
++      ..hit = EditingTransport.cell(1);
++    final editor = await open(transport);
++    await editor.point(0, 1, 1, extend: true);
++    expect(editor.cells?.count, 2);
++    final marked = editor.rectangles;
++    expect(marked, isNotEmpty);
++
++    transport.requests.clear();
++    for (final command in [
++      'deleteBackward',
++      'deleteForward',
++      'deleteWordBackward',
++      'deleteWordForward',
++    ]) {
++      await expectLater(editor.command(command), refused);
++    }
++    await expectLater(editor.copy(), refused);
++    await expectLater(editor.copy(cut: true), refused);
++    expect(transport.edits, isEmpty);
++    expect(clipboard, '전에 복사한 글');
++    // The block stays, and later input still works.
++    expect(editor.cells?.count, 2);
++    expect(editor.rectangles, marked);
++    expect(await editor.isSelected(0, 1, 1), isTrue);
++    expect(await editor.isSelected(0, 3, 3), isFalse);
++    expect(await editor.isSelected(1, 1, 1), isFalse);
++    await editor.command('moveRight');
++    expect(transport.edits.single['command'], 'moveRight');
++  });
++
++  test('all of a long selection can be pointed at', () async {
++    final transport = selecting(), editor = await open(transport);
++    transport.areas = [
++      for (var page = 0; page < 100; page++)
++        {
++          'page': page,
++          'bounds': {'x': 0, 'y': 0, 'width': 2, 'height': 2},
++        },
++    ];
++    expect(await editor.isSelected(99, 1, 1), isTrue);
++    expect(await editor.isSelected(99, 3, 1), isFalse);
++    expect(editor.rectangles.length, lessThan(100));
++    transport.selection = EditingTransport.between(ViewTransport.point);
++    await editor.command('moveLeft');
++    expect(await editor.isSelected(99, 1, 1), isFalse);
++  });
++
++  test('a place without an object has no inline affinity', () async {
++    for (final cursor in [0, 2]) {
++      final transport = _ObjectTransport()
++        ..text = '나다라'
++        ..cursor = cursor;
++      final editor = await open(transport);
++      await editor.setLocalSelection(
++        const TextSelection(baseOffset: 0, extentOffset: 2),
++      );
++      final sent = transport.requests.firstWhere(
++        (request) => request['op'] == 'setSelection',
++      );
++      expect(sent['selection'], {
++        'anchor': {
++          ...ViewTransport.point,
++          'scalarOffset': 1,
++          'inlineAffinity': 1,
++        },
++        'focus': {...ViewTransport.point, 'scalarOffset': 3},
++      }, reason: 'cursor $cursor');
++    }
++  });
++
++  test('failures are told in Korean', () {
++    String text(String code, String message) =>
++        nativeEditingErrorText(NativeCallException(code, message));
++    const refusal = '‘색’에는 #RRGGBB 모양의 값을 넣어 주세요.';
++    expect(text('invalidArgument', refusal), refusal);
++    for (final error in <Object>[
++      const NativeCallException('invalidArgument', 'copy requires a selection'),
++      const NativeCallException('unsupported', 'requires an owning table'),
++      const NativeCallException(
++        'documentError',
++        '렌더링 오류: 경로[0]: controls[2]가 표가 아닙니다',
++      ),
++      const NativeCallException('staleInput', 'Input context was refreshed.'),
++      const FormatException('Stale platform oldText.'),
++    ]) {
++      expect(
++        nativeEditingErrorText(error),
++        isNot(contains(RegExp('[A-Za-z]'))),
++        reason: '$error',
++      );
++    }
++  });
++}
