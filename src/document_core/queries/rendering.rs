@@ -2091,7 +2091,8 @@ impl DocumentCore {
     }
 
     fn render_layer_tree_svg(&self, layer_tree: &PageLayerTree) -> Result<String, HwpError> {
-        self.render_layer_tree_svg_with_limit(layer_tree, None)
+        let coverage = self.legacy_font_outlines.pua_coverage.clone();
+        self.render_layer_tree_svg_with_limit(layer_tree, coverage, None)
     }
 
     pub(crate) fn render_page_svg_bounded(
@@ -2101,18 +2102,20 @@ impl DocumentCore {
         reservation: std::sync::Arc<dyn crate::storage::Reservation>,
     ) -> Result<String, HwpError> {
         let tree = self.build_page_layer_tree_shared_with_profile(page, RenderProfile::Screen)?;
-        self.render_layer_tree_svg_with_limit(&tree, Some((maximum, reservation)))
+        let coverage = self.legacy_font_outlines.pua_coverage.clone();
+        self.render_layer_tree_svg_with_limit(&tree, coverage, Some((maximum, reservation)))
     }
 
     fn render_layer_tree_svg_with_limit(
         &self,
         layer_tree: &PageLayerTree,
+        coverage: crate::renderer::pua_glyph::FontCoverage,
         limit: Option<(usize, std::sync::Arc<dyn crate::storage::Reservation>)>,
     ) -> Result<String, HwpError> {
         let profile = layer_tree.profile;
 
         let mut renderer = SvgLayerRenderer::new();
-        renderer.inner_mut().source_font_coverage = self.legacy_font_outlines.pua_coverage.clone();
+        renderer.inner_mut().source_font_coverage = coverage;
         let embedded_fonts = self.collect_embedded_font_bytes_by_name();
         for (family, bytes) in &embedded_fonts {
             let _ = renderer
@@ -2250,12 +2253,18 @@ impl DocumentCore {
             ));
         }
 
+        // SVG를 만들 때와 PDF로 바꿀 때 같은 글꼴 모음을 본다.
+        let fontdb = fontdb
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(crate::renderer::pdf::create_fontdb(options)));
+        let mut coverage = self.legacy_font_outlines.pua_coverage.clone();
+        crate::renderer::pdf::register_legacy_equation_face(&fontdb, &mut coverage);
         let mut svg_pages = Vec::with_capacity(page_nums.len());
         let mut page_links = Vec::with_capacity(page_nums.len());
         let mut destinations = Vec::with_capacity(page_nums.len());
         for &page_num in page_nums {
             let tree = self.build_page_layer_tree_shared_with_profile(page_num, profile)?;
-            svg_pages.push(self.render_layer_tree_svg(&tree)?);
+            svg_pages.push(self.render_layer_tree_svg_with_limit(&tree, coverage.clone(), None)?);
             destinations.push(self.bookmarks_in_layer_tree(&tree)?);
             page_links.push(self.pdf_links_in_layer_tree(&tree)?);
         }
@@ -2266,7 +2275,7 @@ impl DocumentCore {
             &destinations,
             &outline,
             options,
-            fontdb,
+            Some(&fontdb),
         )
         .map_err(HwpError::RenderError)
     }
