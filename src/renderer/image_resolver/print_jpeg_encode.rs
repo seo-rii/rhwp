@@ -253,12 +253,14 @@ pub(crate) fn print_bottom_cropped_bmp(
 }
 
 /// 원본 RGB를 유지하는 한컴 Print는 큰 PNG와 24비트 BMP를 JPEG 띠로 전송한다.
+/// `whole`이면 같은 화소와 품질을 나누지 않고 한 장으로 압축한다.
 pub(crate) fn print_jpeg_bands(
     image: &ImageNode,
     bbox: BoundingBox,
     dpi: f64,
     print_png_rgb555: Option<bool>,
     frame: PrintRasterFrame,
+    whole: bool,
 ) -> Option<Vec<(BoundingBox, ResolvedImagePayload)>> {
     let source = image.data.as_deref()?;
     let format = match detect_image_mime_type(source) {
@@ -340,6 +342,7 @@ pub(crate) fn print_jpeg_bands(
     if band_rows == transfer_rows {
         return None;
     }
+    let band_rows = if whole { transfer_rows } else { band_rows };
     let rgb = if jpeg {
         let rgb = super::print_tone::decode_jpeg_fill_rgb(data)?;
         if super::print_codec::palette_len(&rgb) < 32 {
