@@ -20,6 +20,8 @@ internal static class PageSharpness
     }
 
     private const int Patch = 160;
+    private static double Drawn;
+    private static int Tiles;
 
     internal static async Task RunAsync(string document, string shotsPath)
     {
@@ -48,6 +50,7 @@ internal static class PageSharpness
             results.Add(new { shot.Name, shot.Percent, zoom = Math.Round(scale / shot.Dpi * 100, 4), measured.patches, measured.sharpness, measured.same });
             Console.WriteLine($"{shot.Name,-22} {shot.Percent,5}% zoom {scale / shot.Dpi * 100:F3} patches {measured.patches,2} sharpness {measured.sharpness:F3} same {measured.same:F3}");
         }
+        Console.WriteLine($"native tiles {Tiles}, {Drawn / Tiles:F2} ms each");
         File.WriteAllText(Path.ChangeExtension(shotsPath, ".result.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
         await worker.CloseAsync();
     }
@@ -67,16 +70,19 @@ internal static class PageSharpness
     // 앱과 같은 512픽셀 타일로 쪽 전체를 그려 잇는다.
     private static async Task<Gray> RenderAsync(NativeWorkerDispatcher worker, PageInfo page, double scale)
     {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         var sheet = new Gray((int)Math.Ceiling(page.Width * scale), (int)Math.Ceiling(page.Height * scale), []);
         sheet = sheet with { Pixels = new byte[sheet.Width * sheet.Height] };
         foreach (PageTile tile in PageTile.Intersecting(new RenderRegion(0, 0, page.Width, page.Height), scale))
         {
             PageFrame frame = await worker.RenderAsync(page, tile.Viewport(page.Width, page.Height, scale, 1), default);
+            Drawn += clock.Elapsed.TotalMilliseconds; Tiles++;
             int left = Math.Max(0, tile.Column * PageTile.Size - PageTile.SamplingBorder), top = Math.Max(0, tile.Row * PageTile.Size - PageTile.SamplingBorder);
             for (int y = 0; y < frame.PixelHeight; y++)
                 for (int x = 0; x < frame.PixelWidth; x++)
                     if (left + x < sheet.Width && top + y < sheet.Height)
                         sheet.Pixels[(top + y) * sheet.Width + left + x] = frame.Bgra[(y * frame.PixelWidth + x) * 4 + 1];
+            clock.Restart();
         }
         return sheet;
     }

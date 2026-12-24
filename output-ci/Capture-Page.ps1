@@ -77,6 +77,16 @@ public static class PageProbe {
             frame.UnlockBits(data); return bytes;
         }
     }
+    // 마지막으로 화면이 바뀐 때까지의 시간. 깜박이는 캐럿처럼 작은 변화는 세지 않는다.
+    public static string Settle(int x, int y, int width, int height, int quiet, int limit) {
+        var clock = System.Diagnostics.Stopwatch.StartNew(); long last = 0; int changes = 0; byte[] previous = Grab(x, y, width, height, null); int shots = 1;
+        while (clock.ElapsedMilliseconds - last < quiet && clock.ElapsedMilliseconds < limit) {
+            long at = clock.ElapsedMilliseconds; var pixels = Grab(x, y, width, height, null); shots++; int different = 0;
+            for (int i = 0; i < pixels.Length; i += 4) if (pixels[i + 1] != previous[i + 1]) different++;
+            if (different > 400) { last = at; changes++; previous = pixels; }
+        }
+        return last + " ms, " + changes + " changes in " + shots + " captures";
+    }
     public static bool Same(byte[] a, byte[] b) {
         if (a == null || b == null || a.Length != b.Length) return false;
         for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false; return true;
@@ -115,24 +125,25 @@ try {
     $x = [Math]::Max(0, [int][Math]::Ceiling($box.Left)); $y = [Math]::Max(0, [int][Math]::Ceiling($box.Top))
     $w = [Math]::Min(1920, [int][Math]::Floor($box.Right)) - $x; $h = [Math]::Min(1080, [int][Math]::Floor($box.Bottom)) - $y
     # 여러 쪽이 나란하면 첫 쪽이 있는 왼쪽만 잰다.
-    if ($Window -eq 'row') { $w = [Math]::Min($w, 1240) }
+    $page = if ($Window -eq 'row') { [Math]::Min($w, 1240) } else { $w }
     [void][PageProbe]::SetCursorPos($x + [int]($w / 2), $y + [int]($h / 3))
     [PageProbe]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [PageProbe]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Seconds 1
     function Shoot([string]$name) {
         # 타일이 모두 그려지고 두 번 연속 같은 화면일 때만 저장한다. 깜박이는 캐럿은 허용한다.
         [void][PageProbe]::SetCursorPos($x + $w - 60, $y + $h - 12); Start-Sleep -Milliseconds 1500
         $previous = $null
-        for ($i = 0; $i -lt 8; $i++) { [void][PageProbe]::DwmFlush(); $pixels = [PageProbe]::Grab($x, $y, $w, $h, $null); if ([PageProbe]::Same($pixels, $previous)) { break }; $previous = $pixels; Start-Sleep -Milliseconds 250 }
-        [void][PageProbe]::Grab($x, $y, $w, $h, (Join-Path $Out "$name.png"))
+        for ($i = 0; $i -lt 8; $i++) { [void][PageProbe]::DwmFlush(); $pixels = [PageProbe]::Grab($x, $y, $page, $h, $null); if ([PageProbe]::Same($pixels, $previous)) { break }; $previous = $pixels; Start-Sleep -Milliseconds 250 }
+        [void][PageProbe]::Grab($x, $y, $page, $h, (Join-Path $Out "$name.png"))
         [IO.File]::WriteAllBytes((Join-Path $Out "$name.raw"), $pixels)
         $percent = [double]((Find 'ZoomValue').Current.Name -replace '[^0-9.]', '')
-        $script:shots += [ordered]@{ name = $name; percent = $percent; dpi = $dpi; width = $w; height = $h; raw = "$name.raw" }
+        $script:shots += [ordered]@{ name = $name; percent = $percent; dpi = $dpi; width = $page; height = $h; raw = "$name.raw" }
         Write-Output "$name $percent%"
     }
-    function Zoom-Key([byte]$key) { [PageProbe]::Key(0x11, $true); [PageProbe]::Key($key, $true); [PageProbe]::Key($key, $false); [PageProbe]::Key(0x11, $false); Start-Sleep -Milliseconds 900 }
+    function Zoom-Key([byte]$key) { [PageProbe]::Key(0x11, $true); [PageProbe]::Key($key, $true); [PageProbe]::Key($key, $false); [PageProbe]::Key(0x11, $false); Settle "key $key" }
+    function Settle([string]$what) { Write-Output "settle $what $([PageProbe]::Settle($x, $y, $w, $h, 2500, 20000))" }
     function Point-Page { [void][PageProbe]::SetCursorPos($x + [int]($w / 2) + 37, $y + [int]($h / 3)); Start-Sleep -Milliseconds 100 }
-    function Zoom-Wheel([int]$notches) { Point-Page; [PageProbe]::Key(0x11, $true); for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; [PageProbe]::Key(0x11, $false); Start-Sleep -Milliseconds 900 }
-    function Scroll([int]$notches) { Point-Page; for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; Start-Sleep -Milliseconds 900 }
+    function Zoom-Wheel([int]$notches) { Point-Page; [PageProbe]::Key(0x11, $true); for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; [PageProbe]::Key(0x11, $false); Settle "wheel $notches" }
+    function Scroll([int]$notches) { Point-Page; for ($i = 0; $i -lt [Math]::Abs($notches); $i++) { [PageProbe]::Wheel([Math]::Sign($notches)); Start-Sleep -Milliseconds 250 }; Settle "scroll $notches" }
     function Scroll-Percent([double]$percent) {
         $pattern = (Find 'DocumentViewport').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
         $pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $percent); Start-Sleep -Milliseconds 900

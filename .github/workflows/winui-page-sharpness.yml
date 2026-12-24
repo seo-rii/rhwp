@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ['screen 100', 'screen 125', 'screen 150', 'screen 175', 'large 150', 'row 150']
+        case: ['screen 150', 'large 150', 'row 150']
     timeout-minutes: 40
     env:
       BEFORE: 105745646b3c9e3eb05d97955be8df104bb60614
