@@ -55,6 +55,7 @@ jobs:
             /samples/issue8626/
             /pdf/hwp_table_test-hwp-2020.pdf
             /LICENSE
+            /licenses/
             /THIRD_PARTY.md
             /THIRD_PARTY_LICENSES.md
             /tests/fixtures/
