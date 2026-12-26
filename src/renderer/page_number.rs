@@ -528,6 +528,7 @@ mod tests {
 
     fn mk_layout() -> PageLayoutInfo {
         PageLayoutInfo {
+            page_def: Default::default(),
             page_width: 0.0,
             page_height: 0.0,
             header_area: LayoutRect::default(),

@@ -490,7 +490,6 @@ impl TypesetEngine {
             paragraphs,
             composed,
             styles,
-            page_def,
             column_def,
             section_index,
             measured_tables,
@@ -514,6 +513,8 @@ impl TypesetEngine {
         let end = start
             .saturating_add(paragraph_budget.get())
             .min(paragraphs.len());
+        // 지연 조판과 재시작도 직전 쪽에 실제로 적용한 정의부터 잇는다.
+        let mut paper = st.layout.page_def.clone();
         let mut next_paragraph = start;
         for (offset, para) in paragraphs[start..end].iter().enumerate() {
             if st.pages.len() > wanted_closed_pages
@@ -792,6 +793,15 @@ impl TypesetEngine {
                 eprintln!("DIAG_ROUTE pi={} has_table={}", para_idx, has_table);
             }
 
+            if para_idx > 0 {
+                if let Some(next) = crate::model::document::page_def_at_break(para) {
+                    paper = PageDef {
+                        pagination_bottom_tolerance: paper.pagination_bottom_tolerance,
+                        ..next.clone()
+                    };
+                }
+            }
+            let page_def = &paper;
             let Some(boundary) = self.prepare_paragraph_boundary_with_storage(
                 st,
                 para_idx,
@@ -1047,7 +1057,6 @@ impl TypesetEngine {
             composed,
             styles,
             section_index,
-            page_def,
             measured_tables,
             endnote_shape,
             ..
@@ -1093,6 +1102,7 @@ impl TypesetEngine {
 
         // [미주 배치 — Hancom EndnoteEndOfSection/EndnoteEndOfDocument]
         let issue2424_endnote_started = issue2424_ts_enabled.then(std::time::Instant::now);
+        let page_def = &st.layout.page_def.clone();
         self.typeset_section_endnotes(
             &mut st,
             paragraphs,
