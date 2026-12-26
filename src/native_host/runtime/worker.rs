@@ -1044,6 +1044,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::Watermark { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
         );
         let mut open_timings = None;
@@ -1127,6 +1128,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 })
             }
             Ok(NativeRuntimeOutput::SearchText { result, .. }) => result.retained_bytes(),
+            Ok(NativeRuntimeOutput::Watermark { watermark, .. }) => watermark.retained_bytes(),
             Ok(NativeRuntimeOutput::ParagraphStyles {
                 paragraph_styles, ..
             }) => paragraph_styles.retained_bytes(),
