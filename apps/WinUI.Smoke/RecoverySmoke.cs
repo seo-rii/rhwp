@@ -83,6 +83,16 @@ internal static class RecoverySmoke
                 Assert(candidate.Header.Revision == 1 && candidate.Header.Name == "원본.hwpx",
                     "the last verified checkpoint survives a failed update");
                 byte[] bytes = await candidate.Lease.LoadAsync(candidate.Header);
+                using (var other = await store.CreateAsync())
+                    await other.SaveAsync(2, DocumentFormat.Hwpx, "두 번째.hwpx", bytes);
+                RecoveryCandidate second = await store.TryClaimLatestAsync()
+                    ?? throw new InvalidOperationException("The next recovery window could not claim its checkpoint.");
+                using (second.Lease)
+                {
+                    Assert(second.Header.Name == "두 번째.hwpx", "the next launch claims a distinct checkpoint");
+                    Assert(await store.TryClaimLatestAsync() is null, "both windows retain their leases");
+                    await second.Lease.DeleteAsync();
+                }
                 var recovered = new NativeWorkerDispatcher();
                 try
                 {

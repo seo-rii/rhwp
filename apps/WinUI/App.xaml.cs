@@ -123,7 +123,9 @@ public partial class App : Application
                 owner.Activate();
                 if (await owner.OpenDocumentAsync(path)) return;
             }
-            await OpenStartupWindowAsync(path, recover: false);
+            // The first window owns only one checkpoint. The store skips live
+            // leases so another launch can recover the next abandoned document.
+            await OpenStartupWindowAsync(path, recover: true);
         }
         catch (OperationCanceledException) when (!ordered && cancellation.IsCancellationRequested) { }
         finally
