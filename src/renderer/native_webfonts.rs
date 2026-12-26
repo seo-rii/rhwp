@@ -638,7 +638,9 @@ fn prepare_with_inventory(
                 faces.insert(0, "Noto Serif".into());
             }
         } else if url == HANCOM_BATANG
-            && slot == 0
+            // 반각 문장부호는 기호 슬롯을 쓴다. 같은 글꼴이 요청한 한컴바탕의
+            // 공개 대체 순서를 한글과 기호 양쪽에서 유지한다.
+            && matches!(slot, 0 | 5)
             && matches!(
                 normalized(&request.source).as_str(),
                 "kopub돋움체light" | "kopubdotumlight"

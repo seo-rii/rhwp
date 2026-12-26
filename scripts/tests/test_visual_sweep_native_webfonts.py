@@ -289,6 +289,28 @@ class NativeWebfontTests(unittest.TestCase):
         resource_mock.assert_not_called()
         self.assertIsNone(result['font_environment'])
 
+    def test_dotum_light_public_fallback_follows_halfwidth_symbols(self):
+        self.registry.write_text(json.dumps({'rules': [{
+            'status': 'active', 'sourceFace': '한컴바탕', 'supply': {
+                'kind': 'canvas2d-webfont', 'sourceUrl': web.HANCOM_BATANG_WEB,
+                'unicodeRange': None}}]}))
+        face = {'source': 'KoPub돋움체 Light', 'primary': ['KoPubDotumLight'],
+                'substitute': ['한컴바탕']}
+        plan = {'embeddedFamilies': [], 'requests': [face], 'scopedRequests': [
+            dict(face, languageSlot=slot, fontId=idx) for idx, slot in enumerate((0, 5, 2), 1)]}
+        public = {'url': web.HANCOM_BATANG_WEB, 'native_path': str(self.root / 'public.ttf'),
+                  'native_face': 'HCRBatang', 'source_sha256': 'source', 'native_sha256': 'native'}
+        with patch.object(web, '_installed_names', return_value={'kopubdotumlight', 'notosanskrextralight'}), \
+                patch.object(web, '_postscript_aliases', return_value={}), \
+                patch.object(web, '_resource', return_value=public), \
+                patch.object(web, '_run', side_effect=[plan, {'fontEnvironment': None}]):
+            result = web.prepare(self.root, self.hwp, 'rhwp', [], None, '2024', 96)
+        env = json.loads(result['font_environment'].read_text())
+        faces = {entry['languageSlot']: entry['faces'] for entry in env['documentGlyphFallbacks']}
+        self.assertEqual(faces[0], ['Noto Sans KR ExtraLight', 'HCRBatang'])
+        self.assertEqual(faces[5], faces[0])
+        self.assertEqual(faces[2], ['HCRBatang'])
+
     def test_ambiguous_postscript_names_are_not_used_as_aliases(self):
         fixtures = Path(__file__).resolve().parents[2] / 'tests/fixtures'
         paths = [
