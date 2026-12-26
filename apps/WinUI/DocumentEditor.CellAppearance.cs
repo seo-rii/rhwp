@@ -44,6 +44,12 @@ public sealed partial class DocumentEditor
                         var table = await worker.GetTableObjectAsync(sheet, selected.Context.Position, CancellationToken.None);
                         await SelectTableObjectAsync(new(sheet, selected.Context.Position, table));
                     }
+                    else if (context.Object is null && directEditing)
+                    {
+                        // Relayout invalidated both the selection and the IME anchor.
+                        // Keep focus on the properties panel while refreshing them.
+                        await UpdateDirectGeometryAsync(followCaret: false, focus: false);
+                    }
                     if (!TryGetTableToolbarContext(out var updated) || updated.Page.Target != edit.Target ||
                         !SamePosition(updated.Selection.Anchor, cells.Selection.Anchor) ||
                         !SamePosition(updated.Selection.Focus, cells.Selection.Focus)) return;
