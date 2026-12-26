@@ -263,7 +263,7 @@ impl NativeEditor {
         let selection = plan_selection(expected, &result, selection, default_caret)?;
         self.check_next_ime_window(expected, &result, &selection, None)?;
         if planned.is_empty() {
-            self.selection = selection;
+            self.adopt_selection(selection);
             return Ok(self.outcome(false, false));
         }
 
@@ -427,7 +427,24 @@ impl NativeEditor {
         let slots =
             usize::from(mutation) + usize::from(history_changed) + usize::from(preview.is_some());
         let old_before = self.composition.as_ref().map(|value| value.before.clone());
-        let target = (!self.has_external_snapshots && breaks.is_none()).then_some(&committed.range);
+        // Only new text at the insertion point or within its existing preview
+        // inherits the reservation. An IME can also edit surrounding text.
+        let typing = !self.pending_character.is_empty()
+            && breaks.is_none()
+            && match expected.preedit {
+                Some(preedit) => {
+                    replacement.range.start >= preedit.start && replacement.range.end <= preedit.end
+                }
+                None => committed.range == expected.selection,
+            };
+        let keep_typing = typing
+            && committed_selection == Self::replacement_end(&committed.range, &replacement.text)?
+            && preview
+                .as_ref()
+                .is_none_or(|next| next.range == committed_selection);
+        let patch = self.pending_character.clone();
+        let target = (!self.has_external_snapshots && breaks.is_none() && patch.is_empty())
+            .then_some(&committed.range);
         let undo_selection = self
             .composition
             .as_ref()
@@ -444,7 +461,16 @@ impl NativeEditor {
                     breaks.apply(core, &committed.range)?;
                     check_structured_window(core, &committed_selection, None)?;
                 } else if committed.changed {
-                    Self::apply_replacement(core, &committed.range, &replacement.text)?;
+                    if typing {
+                        Self::apply_typed_replacement(
+                            core,
+                            &committed.range,
+                            &replacement.text,
+                            &patch,
+                        )?;
+                    } else {
+                        Self::apply_replacement(core, &committed.range, &replacement.text)?;
+                    }
                 }
                 let after = history_changed.then(|| retain_checkpoint(core, allocated, target));
                 let preview_before = preview.as_ref().map(|next| {
@@ -457,7 +483,16 @@ impl NativeEditor {
                 });
                 if let Some(preview) = &preview {
                     if preview.changed {
-                        Self::apply_replacement(core, &preview.range, &preview.text)?;
+                        if keep_typing {
+                            Self::apply_typed_replacement(
+                                core,
+                                &preview.range,
+                                &preview.text,
+                                &patch,
+                            )?;
+                        } else {
+                            Self::apply_replacement(core, &preview.range, &preview.text)?;
+                        }
                     }
                     if breaks.is_some() {
                         check_structured_window(core, &preview.selection, Some(preview))?;
@@ -489,6 +524,9 @@ impl NativeEditor {
         }
         if let Some(rollback) = rollback {
             self.release_checkpoint(&rollback);
+        }
+        if !keep_typing {
+            self.pending_character.clear();
         }
         self.selection = committed_selection.clone();
         if let Some(preview) = preview {

@@ -920,16 +920,18 @@ fn native_formatting_validates_properties_and_selection_before_mutation() {
         ));
     }
     select(&mut editor, caret(0, 1));
-    assert!(matches!(
-        editor.execute_command(
-            0,
-            Command::FormatCharacters(NativeCharacterFormatting {
-                bold: Some(true),
-                ..NativeCharacterFormatting::default()
-            })
-        ),
-        Err(NativeHostError::InvalidArgument(_))
-    ));
+    let reserved = run(
+        &mut editor,
+        Command::FormatCharacters(NativeCharacterFormatting {
+            bold: Some(true),
+            ..NativeCharacterFormatting::default()
+        }),
+    );
+    assert!(!reserved.outcome.document_changed && !reserved.outcome.history_changed);
+    let shape = |ed: &NativeEditor| ed.text_shape(0, ed.selection(), false).unwrap().0.character;
+    assert_eq!(shape(&editor)["bold"], true);
+    select(&mut editor, caret(0, 0));
+    assert_eq!(shape(&editor)["bold"], before.characters[0].0);
     select(&mut editor, selected(position(0, 1), position(1, 1)));
     assert!(matches!(
         editor.execute_command(
@@ -946,4 +948,180 @@ fn native_formatting_validates_properties_and_selection_before_mutation() {
         paragraph_formatting(editor.session().document(), &position(0, 0)),
         before
     );
+}
+
+#[test]
+fn body_typing_shape_survives_korean_preview_and_two_save_cycles() {
+    use rhwp::native_host::commands::NativeFormattingValue::Uniform;
+    use rhwp::native_host::editor::ime_edit::{
+        NativeImeEdit, NativeImePreedit, NativeImeReplacement, NativeImeUtf16Range,
+    };
+
+    let mut ed = editor(&["가나"]);
+    let at = caret(0, 1);
+    select(&mut ed, at.clone());
+    let before = paragraph_formatting(ed.session().document(), &at.focus);
+    let before_info = ed
+        .session()
+        .document()
+        .document()
+        .doc_info
+        .char_shapes
+        .len();
+    let size = 1750;
+    let bold = !before.characters[0].0;
+    run(
+        &mut ed,
+        Command::FormatCharacters(NativeCharacterFormatting {
+            bold: Some(bold),
+            font_size: Some(size),
+            ..Default::default()
+        }),
+    );
+    for fonts in [
+        serde_json::json!(["바탕", null, null, null, null, null, null]),
+        serde_json::json!([null, "Arial", null, null, null, null, null]),
+    ] {
+        let reserve = serde_json::from_value(serde_json::json!({
+            "command":"formatTextShape","selection": at, "character":{"fontFamilies": fonts}
+        }))
+        .unwrap();
+        let result = run(&mut ed, reserve).outcome;
+        assert_eq!(result.revision, 0);
+        assert!(!result.document_changed && !result.history_changed);
+    }
+    let fmt = ed
+        .selection_formatting(0, ed.session().font_generation(), &at)
+        .unwrap();
+    assert_eq!(fmt.font_names[0], Uniform(Some("바탕".into())));
+    assert_eq!(fmt.font_names[1], Uniform(Some("Arial".into())));
+    assert_eq!(fmt.font_size, Uniform(size));
+    assert_eq!(
+        paragraph_formatting(ed.session().document(), &at.focus),
+        before
+    );
+
+    let id = ed.begin_composition(0).unwrap().composition_id.unwrap();
+    for text in ["ㅎ", "하", "한"] {
+        ed.update_composition(ed.session().revision(), id, text)
+            .unwrap();
+        let preview = paragraph_formatting(ed.session().document(), &at.focus);
+        assert_eq!(preview.text, format!("가{text}나"));
+        assert_eq!(preview.characters[1], (bold, size));
+    }
+    let cancel = ed.cancel_composition(ed.session().revision(), id).unwrap();
+    assert_eq!(cancel.selection, at);
+    assert!(!ed.can_undo());
+    assert_eq!(
+        ed.session()
+            .document()
+            .document()
+            .doc_info
+            .char_shapes
+            .len(),
+        before_info
+    );
+    assert_eq!(
+        paragraph_formatting(ed.session().document(), &at.focus),
+        before
+    );
+
+    let replace = |start, end, text: &str| NativeImeReplacement {
+        range: NativeImeUtf16Range { start, end },
+        text: text.into(),
+    };
+    let preview = |index, text| {
+        Some(NativeImePreedit {
+            replacement: replace(index, index, text),
+            selection: None,
+        })
+    };
+    let mut step = |edit| {
+        let rev = ed.session().revision();
+        let ctx = ed.ime_edit_context(rev).unwrap();
+        ed.apply_ime_edit(rev, &ctx, edit).unwrap()
+    };
+    step(NativeImeEdit::Commit {
+        replacement: replace(1, 1, ""),
+        selection: None,
+        preedit: preview(1, "ㅎ"),
+    });
+    step(NativeImeEdit::Continue {
+        replacement: replace(1, 2, "하"),
+        selection: None,
+    });
+    let next = step(NativeImeEdit::Commit {
+        replacement: replace(1, 2, "한"),
+        selection: None,
+        preedit: preview(2, "ㄱ"),
+    });
+    let mut expected = before.clone();
+    expected.text = "가한나".into();
+    expected.characters.insert(1, (bold, size));
+    let result = ed
+        .cancel_composition(next.revision, next.composition_id.unwrap())
+        .unwrap();
+    assert_eq!(result.selection, caret(0, 2));
+    assert_eq!(
+        paragraph_formatting(ed.session().document(), &at.focus),
+        expected
+    );
+    let undo = ed.undo(result.revision).unwrap();
+    assert_eq!(undo.selection, at);
+    assert!(!ed.can_undo());
+    assert_eq!(
+        paragraph_formatting(ed.session().document(), &at.focus),
+        before
+    );
+    ed.redo(undo.revision).unwrap();
+
+    for format in [NativeSaveFormat::Hwp, NativeSaveFormat::Hwpx] {
+        let mut saved = ed.prepare_save(format).unwrap();
+        ed.cancel_save(saved.token()).unwrap();
+        for _ in 0..2 {
+            let core = DocumentCore::from_bytes(saved.bytes()).unwrap();
+            assert_eq!(paragraph_formatting(&core, &at.focus), expected);
+            let target = selected(position(0, 1), position(0, 2));
+            let mut reopened =
+                NativeEditor::new(NativeDocumentSession::from_core(core), target.clone()).unwrap();
+            let shape = reopened.text_shape(0, &target, false).unwrap().0;
+            assert_eq!(shape.character["fontFamilies"][0], "바탕");
+            assert_eq!(shape.character["fontFamilies"][1], "Arial");
+            saved = reopened.prepare_save(format).unwrap();
+        }
+    }
+}
+
+#[test]
+fn blank_body_caret_reserves_direct_commit_and_plain_typing_without_undo_entries() {
+    let mut ed = editor(&[""]);
+    let initial = ed.text_shape(0, ed.selection(), false).unwrap().0;
+    let bold = !initial.character["bold"].as_bool().unwrap();
+    let pending = run(
+        &mut ed,
+        Command::FormatCharacters(NativeCharacterFormatting {
+            bold: Some(bold),
+            font_size: Some(1700),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(pending.outcome.revision, 0);
+    assert!(!ed.can_undo());
+    let id = ed.begin_composition(0).unwrap().composition_id.unwrap();
+    let rev = ed.update_composition(0, id, "한").unwrap().revision;
+    ed.commit_composition(rev, id).unwrap();
+    let rev = ed.replace_selection(rev, "글").unwrap().revision;
+    let actual = paragraph_formatting(ed.session().document(), &position(0, 0));
+    assert_eq!(actual.text, "한글");
+    assert_eq!(actual.characters, [(bold, 1700), (bold, 1700)]);
+    let undo = ed.undo(rev).unwrap();
+    assert_eq!(texts(&ed), ["한"]);
+    let undo = ed.undo(undo.revision).unwrap();
+    assert_eq!(texts(&ed), [""]);
+    assert!(!ed.can_undo());
+    let restored = ed
+        .text_shape(undo.revision, ed.selection(), false)
+        .unwrap()
+        .0;
+    assert_eq!(restored.character, initial.character);
 }

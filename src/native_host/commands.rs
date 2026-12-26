@@ -361,11 +361,12 @@ pub enum NativeEditCommand {
         unit: NativeTextUnit,
         position: NativeTextPosition,
     },
-    /// Change at least one character property within a nonempty selection in one
-    /// plain paragraph. Font size is in HWPUNIT (100 units per point).
+    /// Change text in a single paragraph or reserve the next body input at
+    /// a collapsed caret. Font size is in HWPUNIT (100 units per point).
     FormatCharacters(NativeCharacterFormatting),
     /// Merge the changed values of the character and paragraph dialogs into the
-    /// selected text or cells. At a caret only the paragraph changes.
+    /// selected text or cells. A body caret reserves character changes while
+    /// paragraph changes apply immediately.
     FormatTextShape {
         selection: NativeTextSelection,
         #[serde(default)]
@@ -807,7 +808,42 @@ impl NativeEditor {
                 .map(|run| run.char_shape_id)
                 .collect()
         };
-        shape_formatting(doc_info, paragraph, ids)
+        let mut result = shape_formatting(doc_info, paragraph, ids)?;
+        use NativeFormattingValue::Uniform;
+        let patch = &self.pending_character;
+        for (key, property) in [
+            ("bold", &mut result.bold),
+            ("italic", &mut result.italic),
+            ("underline", &mut result.underline),
+            ("strikethrough", &mut result.strikethrough),
+        ] {
+            if let Some(value) = patch.get(key).and_then(|value| value.as_bool()) {
+                *property = Uniform(value);
+            }
+        }
+        if let Some(size) = patch.get("fontSize").and_then(|v| v.as_i64()) {
+            result.font_size = Uniform(size as i32);
+        }
+        if let Some(names) = patch.get("fontFamilies").and_then(|v| v.as_array()) {
+            for (slot, name) in result.font_names.iter_mut().zip(names) {
+                if let Some(name) = name.as_str() {
+                    *slot = Uniform(Some(name.trim().to_owned()));
+                }
+            }
+        }
+        let colour = |key: &str| {
+            patch
+                .get(key)
+                .and_then(|v| v.as_str())
+                .and_then(css_color_to_bgr)
+        };
+        if let Some(rgb) = colour("textColor") {
+            result.text_color = Uniform(Some(color_ref_to_css(rgb)));
+        }
+        if let Some(rgb) = colour("shadeColor") {
+            result.shade_color = Uniform(highlight_color(rgb).map(color_ref_to_css));
+        }
+        Ok(result)
     }
 
     fn format_characters(
@@ -873,9 +909,27 @@ impl NativeEditor {
         let paragraph = self.formatting_paragraph()?;
         let (start, end) = self.selection().ordered();
         let range = start.scalar_offset as usize..end.scalar_offset as usize;
+        if start == end && start.cell_path.is_empty() {
+            let serde_json::Value::Object(mut patch) = serde_json::to_value(&formatting)
+                .map_err(|err| NativeHostError::InvalidArgument(err.to_string()))?
+            else {
+                return Err(NativeHostError::InvalidArgument(
+                    "invalid character formatting".into(),
+                ));
+            };
+            patch.retain(|_, value| !value.is_null());
+            if let Some(name) = patch.remove("fontName") {
+                patch.insert(
+                    "fontFamilies".into(),
+                    serde_json::Value::Array(vec![name; 7]),
+                );
+            }
+            self.reserve_character(patch);
+            return Ok(self.outcome(false, false));
+        }
         if range.is_empty() {
             return Err(NativeHostError::InvalidArgument(
-                "formatCharacters requires a nonempty text selection".into(),
+                "formatCharacters requires a nonempty cell selection".into(),
             ));
         }
         let doc_info = &self.session().document().document().doc_info;

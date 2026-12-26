@@ -16,6 +16,7 @@ use crate::document_core::native_interaction::{
 use crate::model::control::Control;
 use crate::DocumentCore;
 
+use super::commands::text_shape::{format_insertion, Props};
 use super::save::{NativeSaveFormat, PreparedSave, SaveSnapshot, SerializedSave};
 use super::{NativeDocumentSession, NativeHostError};
 
@@ -82,6 +83,9 @@ struct Composition {
 pub struct NativeEditor {
     session: NativeDocumentSession,
     selection: NativeTextSelection,
+    /// Validated character changes reserved for typing at a body caret.
+    /// A composition owns that insertion point until commit or cancel.
+    pub(super) pending_character: Props,
     /// The shape remembered by copying a format. It belongs to the editor, not
     /// to the document, so undo leaves it alone.
     pub(super) copied_format: Option<super::style_edit::CopiedFormat>,
@@ -159,6 +163,7 @@ impl NativeEditor {
             history_byte_budget: DEFAULT_HISTORY_BYTES,
             session,
             selection,
+            pending_character: Props::new(),
             copied_format: None,
             story_return: None,
             undo: VecDeque::new(),
@@ -280,7 +285,7 @@ impl NativeEditor {
         self.session.check_revision(expected_revision)?;
         self.require_no_composition()?;
         Self::validate_selection(&self.session.core, &selection)?;
-        self.selection = self.after_note_number(selection);
+        self.adopt_selection(self.after_note_number(selection));
         if self.story_return.is_some()
             && (self.session.core)
                 .native_story(&self.selection.focus)
@@ -289,6 +294,13 @@ impl NativeEditor {
             self.story_return = None;
         }
         Ok(self.outcome(false, false))
+    }
+
+    fn adopt_selection(&mut self, selection: NativeTextSelection) {
+        if selection != self.selection {
+            self.pending_character.clear();
+        }
+        self.selection = selection;
     }
 
     /// A note paragraph starts with its automatic number and placeholder. The
@@ -344,25 +356,34 @@ impl NativeEditor {
             !start.cell_path.is_empty() && start.leaf_paragraph() != end.leaf_paragraph();
         let has_inline = Self::selection_has_objects(&self.session.core, selection)?;
         if !joins_cell_paragraphs && self.selected_text(selection) == text && !has_inline {
-            self.selection = selection_after;
+            self.adopt_selection(selection_after);
             return Ok(self.outcome(false, false));
         }
         // A committed mutation clears all search data. Only the single-leaf
         // text operation can prove that other structural addresses survived.
         let cached = self.session.take_search_for_replacement(start, end);
-        let outcome = if joins_cell_paragraphs {
+        let typing = selection == &self.selection && !self.pending_character.is_empty();
+        let outcome = if typing {
+            let patch = self.pending_character.clone();
+            let result = self.commit_edit_transaction(None, |core| {
+                Self::apply_typed_replacement(core, selection, text, &patch)?;
+                Ok((selection_after, None))
+            })?;
+            self.pending_character = patch;
+            result
+        } else if joins_cell_paragraphs {
             self.edit_explicit_ranges_transaction(expected_revision, |core| {
                 Self::apply_replacement(core, selection, text)?;
                 Ok(selection_after)
-            })
+            })?
         } else {
             Self::check_editable_text_span(&self.session.core, &self.selection)?;
             // Removing an object changes the control list, which text history does not keep.
             self.commit_edit_transaction((!has_inline).then_some(selection), |core| {
                 let page = Self::apply_replacement(core, selection, text)?;
                 Ok((selection_after, page))
-            })
-        }?;
+            })?
+        };
         if let Some(index) = cached {
             self.session.refresh_search_paragraph(index, start);
         }
@@ -460,7 +481,7 @@ impl NativeEditor {
             self.release_checkpoint(&after);
             return Err(self.rollback_and_release(before, error));
         }
-        self.selection = selection_after.clone();
+        self.adopt_selection(selection_after.clone());
         self.record(HistoryEntry {
             before,
             after,
@@ -517,7 +538,9 @@ impl NativeEditor {
         let original_text = self.selected_text(&range);
         let original_contains_inline = Self::selection_has_objects(&self.session.core, &range)?;
         ime_edit::check_text_bound(&original_text)?;
-        let before = self.checkpoint((!original_contains_inline).then_some(&range));
+        // A text checkpoint cannot roll back DocInfo fonts or character shapes.
+        let text_only = !original_contains_inline && self.pending_character.is_empty();
+        let before = self.checkpoint(text_only.then_some(&range));
         self.composition = Some(Composition {
             id: self.next_composition_id,
             before,
@@ -593,7 +616,9 @@ impl NativeEditor {
                 before,
                 after,
                 after_revision: self.session.revision(),
-                text_section: if composition.original_contains_inline {
+                text_section: if composition.original_contains_inline
+                    || !self.pending_character.is_empty()
+                {
                     None
                 } else {
                     Self::body_text_section(&composition.replacement_range)
@@ -656,6 +681,7 @@ impl NativeEditor {
             .restore(&mut self.session.core, entry.text_section)?;
         self.session.did_mutate()?;
         let entry = self.undo.pop_back().expect("checked history entry");
+        self.pending_character.clear();
         self.selection = entry.selection_before.clone();
         self.redo.push(entry);
         Ok(self.outcome(true, true))
@@ -673,6 +699,7 @@ impl NativeEditor {
             .restore(&mut self.session.core, entry.text_section)?;
         self.session.did_mutate()?;
         let entry = self.redo.pop().expect("checked history entry");
+        self.pending_character.clear();
         self.selection = entry.selection_after.clone();
         self.undo.push_back(entry);
         Ok(self.outcome(true, true))
@@ -1007,6 +1034,19 @@ impl NativeEditor {
             .join("\n")
     }
 
+    fn apply_typed_replacement(
+        core: &mut DocumentCore,
+        range: &NativeTextSelection,
+        text: &str,
+        patch: &Props,
+    ) -> Result<(), NativeHostError> {
+        Self::apply_replacement(core, range, text)?;
+        if !text.is_empty() && !patch.is_empty() {
+            format_insertion(core, range.ordered().0, text, patch)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_replacement(
         core: &mut DocumentCore,
         selection: &NativeTextSelection,
@@ -1161,12 +1201,27 @@ impl NativeEditor {
         };
         // A structural selection can span paragraphs and formatted controls.
         // Rebuild it from its full baseline rather than changing its shape twice.
-        if range.anchor != range.focus && before.snapshot().is_some() {
+        // Formatted previews can register fonts and shapes. Replaying the
+        // original checkpoint avoids accumulating entries for temporary jamo.
+        if (range.anchor != range.focus || !self.pending_character.is_empty())
+            && before.snapshot().is_some()
+        {
             self.check_snapshot_slots(1)?;
             let rollback = Checkpoint::capture(&mut self.session.core, None);
-            let result = before
-                .restore(&mut self.session.core, None)
-                .and_then(|_| Self::apply_replacement(&mut self.session.core, range, text))
+            let reset = if current.is_some() {
+                before.restore(&mut self.session.core, None)
+            } else {
+                Ok(())
+            };
+            let result = reset
+                .and_then(|_| {
+                    Self::apply_typed_replacement(
+                        &mut self.session.core,
+                        range,
+                        text,
+                        &self.pending_character,
+                    )
+                })
                 .and_then(|_| self.session.did_mutate().map(|_| ()));
             if let Err(error) = result {
                 return Err(self.rollback_and_release(rollback, error));
