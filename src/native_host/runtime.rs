@@ -350,6 +350,9 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
         max_output_bytes: usize,
+        /// Include structure tags and the reading order.
+        #[serde(default)]
+        tagged: bool,
     },
     /// Synchronous compatibility export. Limited to MAX_LIVE_PDF_PAGES.
     ExportPdf {
@@ -358,6 +361,9 @@ pub enum NativeRuntimeCommand {
         first_page: u32,
         page_count: u32,
         max_output_bytes: usize,
+        /// Include structure tags and the reading order.
+        #[serde(default)]
+        tagged: bool,
     },
     RenderRegion {
         target: NativeRuntimeTarget,
