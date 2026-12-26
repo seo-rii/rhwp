@@ -52,6 +52,7 @@ use super::table_cell_selection::{
     CELL_SELECTION_RESERVATION, CELL_SUMMARY_RESERVATION,
 };
 use super::table_object::NativeTableObject;
+use super::watermark_edit::NativeWatermark;
 use super::NativePageSize;
 use super::{
     NativeDocumentSession, NativeFrame, NativeHostError, MAX_DOCUMENT_BYTES, MAX_FRAME_PIXELS,
@@ -218,6 +219,10 @@ pub enum NativeRuntimeCommand {
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+    },
+    Watermark {
+        target: NativeRuntimeTarget,
+        page: u32,
     },
     PageSetup {
         target: NativeRuntimeTarget,
@@ -630,7 +635,11 @@ impl NativeRuntimeCommand {
                     },
                 ..
             } => Some(script.capacity()),
-            Self::Replace { text, .. }
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetWatermark { text, .. },
+                ..
+            }
+            | Self::Replace { text, .. }
             | Self::UpdateComposition { text, .. }
             | Self::PasteText { text, .. } => Some(text.capacity()),
             Self::PasteHtml { html, .. } => Some(html.capacity()),
@@ -843,6 +852,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         paragraph_styles: NativeParagraphStyles,
     },
+    Watermark {
+        target: NativeRuntimeTarget,
+        watermark: NativeWatermark,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
@@ -980,6 +993,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::CommandExecuted(_) => "CommandExecuted",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
+            Self::Watermark { .. } => "Watermark",
             Self::PageSetup { .. } => "PageSetup",
             Self::TableObject { .. } => "TableObject",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
