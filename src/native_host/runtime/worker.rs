@@ -322,6 +322,15 @@ fn execute(
                 paragraph_styles,
             })
         }
+        C::PageBorderFill { target, page } => {
+            let doc = document(owner)?;
+            doc.check(target)?;
+            let border_fill = doc.session().page_border_fill(target.revision, page)?;
+            Ok(O::PageBorderFill {
+                target,
+                border_fill,
+            })
+        }
         C::PageSetup {
             target,
             page,
@@ -1038,6 +1047,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
             &request.command,
             NativeRuntimeCommand::ExportRenderSnapshot { .. }
                 | NativeRuntimeCommand::ParagraphStyles { .. }
+                | NativeRuntimeCommand::PageBorderFill { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
         );
         let mut open_timings = None;
@@ -1096,6 +1106,9 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 .unwrap_or(usize::MAX),
             Ok(NativeRuntimeOutput::Accessibility { snapshot, .. }) => {
                 accessibility_retained_bytes(snapshot)
+            }
+            Ok(NativeRuntimeOutput::PageBorderFill { border_fill, .. }) => {
+                border_fill.retained_bytes()
             }
             Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
                 appearance.retained_bytes()

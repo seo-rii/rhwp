@@ -40,6 +40,7 @@ use super::commands::{
 use super::editable_object::{NativeEditableObject, NativeEquationPatch};
 use super::editor::ime_edit::{NativeImeEdit, NativeImeEditContext, NativeImeReplacement};
 use super::editor::{NativeEditOutcome, NativeEditor};
+use super::page_border_fill::NativePageBorderFill;
 use super::page_setup::NativePageSetup;
 use super::paragraph_style::NativeParagraphStyles;
 use super::picture_object::{NativePictureObject, NativePictureObjectAddress, MAX_PICTURE_BYTES};
@@ -218,6 +219,10 @@ pub enum NativeRuntimeCommand {
     ParagraphStyles {
         target: NativeRuntimeTarget,
         selection: NativeTextSelection,
+    },
+    PageBorderFill {
+        target: NativeRuntimeTarget,
+        page: u32,
     },
     PageSetup {
         target: NativeRuntimeTarget,
@@ -583,6 +588,10 @@ impl NativeRuntimeCommand {
                         })
                     })
             }
+            Self::ExecuteCommand {
+                command: NativeEditCommand::SetPageBorderFill { properties, .. },
+                ..
+            } => Some(super::commands::property_bytes(properties)),
             Self::TableCellAppearance {
                 selection, cells, ..
             } => selection_bytes(selection).and_then(|n| {
@@ -843,6 +852,10 @@ pub enum NativeRuntimeOutput {
         selection: NativeTextSelection,
         paragraph_styles: NativeParagraphStyles,
     },
+    PageBorderFill {
+        target: NativeRuntimeTarget,
+        border_fill: NativePageBorderFill,
+    },
     PageSetup {
         target: NativeRuntimeTarget,
         page_setup: NativePageSetup,
@@ -980,6 +993,7 @@ impl fmt::Debug for NativeRuntimeOutput {
             Self::CommandExecuted(_) => "CommandExecuted",
             Self::SelectionFormatting { .. } => "SelectionFormatting",
             Self::ParagraphStyles { .. } => "ParagraphStyles",
+            Self::PageBorderFill { .. } => "PageBorderFill",
             Self::PageSetup { .. } => "PageSetup",
             Self::TableObject { .. } => "TableObject",
             Self::TableCellAppearance { .. } => "TableCellAppearance",
