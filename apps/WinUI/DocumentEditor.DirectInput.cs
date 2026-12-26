@@ -957,7 +957,10 @@ public sealed partial class DocumentEditor
             RestorePageEditFocus();
             return;
         }
-        if (HasActiveComposition)
+        // Once the platform ends composition, FinishNativePreviewAsync is
+        // already queued. Keep the next edit key behind it, even while the
+        // worker still reports the old composition ID.
+        if (platformComposing || (editorInfo?.CompositionId is not null && !directQueueRunning))
             return;
 
         if (TryScrollDocumentKey(args.Key, editingText: true))
