@@ -1548,6 +1548,7 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
                 | NativeRuntimeCommand::ParagraphStyles { .. }
                 | NativeRuntimeCommand::TextShape { .. }
                 | NativeRuntimeCommand::PageBorderFill { .. }
+                | NativeRuntimeCommand::Watermark { .. }
                 | NativeRuntimeCommand::TableCellAppearance { .. }
                 | NativeRuntimeCommand::ShapeObject { .. }
                 | NativeRuntimeCommand::PictureObject { .. }
@@ -1654,6 +1655,27 @@ pub(super) fn worker_loop<'scope, 'env: 'scope>(
             Ok(NativeRuntimeOutput::TableCellAppearance { appearance, .. }) => {
                 appearance.retained_bytes()
             }
+            Ok(NativeRuntimeOutput::TableCellSelection { selection, .. }) => {
+                selection.as_ref().map_or(0, |s| {
+                    s.bounds
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<
+                            crate::document_core::native_interaction::NativeInteractionBounds,
+                        >())
+                        .saturating_add(
+                            s.cell_indices
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<u32>()),
+                        )
+                        .saturating_add(
+                            (s.anchor.cell_path.capacity() + s.focus.cell_path.capacity())
+                                .saturating_mul(std::mem::size_of::<
+                                    crate::document_core::native_interaction::NativeCellPathEntry,
+                                >()),
+                        )
+                })
+            }
+            Ok(NativeRuntimeOutput::Watermark { watermark, .. }) => watermark.retained_bytes(),
             Ok(NativeRuntimeOutput::ParagraphStyles {
                 paragraph_styles, ..
             }) => paragraph_styles.retained_bytes(),
