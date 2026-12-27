@@ -474,7 +474,10 @@ impl TypesetEngine {
         .flatten();
         // 종료 행의 원본 프레임은 현재 컷의 내용 높이와 독립적으로 닫힌다.
         // 마지막 한 행의 이어받기일 때 동일 높이를 예약과 그리기에 전달한다.
+        // 전체 행합에서 첫 상자를 뺀 값은 두 조각으로 끝날 때만 종료 조각의 높이다. 가운데
+        // 조각이 있으면 그 조각이 쓴 높이가 섞여 있으므로 쓰지 않는다.
         if is_continuation
+            && st.previous_table_fragment_is_opening(para_idx, ctrl_idx)
             && cursor_row + 1 == end_row
             && split_end_cut.is_empty()
             && start_cut.iter().any(|&cut| cut > 0)
@@ -779,7 +782,13 @@ impl TypesetEngine {
         if is_continuation
             && end_row >= row_count
             && split_end_limit == 0.0
-            && fragment_placement.is_none()
+            // 빈 어울림 표는 조각마다 예산에서 원점을 이미 받는다. 끝 조각의 아래 여백은
+            // 자리차지 표와 같은 뒤 저장 줄로 닫는다(문서 #1265 68쪽).
+            && (fragment_placement.is_none()
+                || crate::renderer::float_placement::empty_square_fragment_box(
+                    input.source.paragraph,
+                    table,
+                ))
             // [#5585] 끝 조각 뒤 흐름을 중첩 자식의 저장 빈 엔터 줄(`terminal_host_spacing`)가
             // 소유하면 그 간격이 이미 표 아래를 닫는다. 바깥 아래 여백을 따로 열면 둘을
             // 겹쳐 더한다 — 한글 2024 PDF 86712 26쪽: 조각 아래 괘선 145.76px 뒤 다음 표
@@ -985,6 +994,22 @@ impl TypesetEngine {
                         crate::renderer::px_to_hwpunit(style.spacing_after, self.dpi)
                     }),
             );
+        let host_after_stays_on_head_page = host_after_stays_on_head_page
+            || (is_continuation
+                && st.profile.hwpx_stored_layout()
+                && !st.profile.session_edited()
+                && styles
+                    .para_styles
+                    .get(input.source.paragraph.para_shape_id as usize)
+                    .is_some_and(|style| {
+                        crate::renderer::float_placement::split_hwpx_heading_owns_after(
+                            input.source.paragraph,
+                            input.source.paragraphs_all.get(para_idx + 1),
+                            input.source.paragraphs_all.get(para_idx + 2),
+                            (style.spacing_before, style.spacing_after),
+                            self.dpi,
+                        )
+                    }));
         let host_spacing_after_only = if host_after_stays_on_head_page {
             terminal_flow_outer_bottom
         } else {
@@ -1199,6 +1224,7 @@ impl TypesetEngine {
                     // (위 간격 포함)을 표 영역이 다시 밀지 않는다 — 배제 띠는 흐름 끝까지만.
                     st.add_visible_float_exclusion(VisibleFloatExclusion {
                         para_index: para_idx,
+                        table_index: Some(ctrl_idx),
                         top: placement.table_top,
                         bottom: successor_flow_end.map_or(placement.occupied_bottom, |end| {
                             end.min(placement.occupied_bottom)
@@ -1511,9 +1537,17 @@ impl TypesetEngine {
                     ))
                 .then_some((0, input.source.paragraph.line_segs.len()));
                 let host_tail = host_tail.or(lead_host);
-                let tail_opens_page =
-                    host_tail.is_some() && st.current_items.is_empty() && st.current_height < 0.5;
-                if tail_opens_page {
+                let opens_page = st.current_items.is_empty() && st.current_height < 0.5;
+                let tail_opens_page = host_tail.is_some() && opens_page;
+                // 먼저 선언된 어울림 표에 밀려 새 쪽을 여는 표도 같다(18248495 4쪽: 한/글 표
+                // 위끝 = 본문 위끝 + 283HU, 오프셋 2726HU 는 쓰지 않음).
+                let sibling_carried_table = opens_page
+                    && !st.profile.session_edited()
+                    && crate::renderer::typeset::controls::order::square_table_follows_overlapping_sibling(
+                        input.source.paragraph,
+                        ctrl_idx,
+                    );
+                if tail_opens_page || sibling_carried_table {
                     // 호스트 줄을 앞 쪽에 두고 넘긴 표는 그 쪽 앵커에서 문단 거리를 이미 썼다.
                     // 새 쪽에서는 본문 위 + 바깥 위 여백에서 연다. 저장 사다리가 이를 적는다:
                     // 되감긴 줄 vpos = 바깥 위 + 높이 + 바깥 아래(00255 4쪽 30624 = 283 + 30058
@@ -1571,7 +1605,8 @@ impl TypesetEngine {
                 match whole_successor_flow_end {
                     Some(end) => st.align_flow_to(end),
                     None => st.advance_flow_by(
-                        partial_height
+                        caption_extra
+                            + partial_height
                             + host_spacing_total
                             + (terminal_occupancy - host_spacing_after_in_total).max(0.0),
                     ),
@@ -2426,6 +2461,44 @@ impl TypesetEngine {
                 }
             }
         }
+        // 쪽을 넘는 표의 저장 높이는 첫 조각의 높이다. 첫 조각이 저장된 쪽 경계에서 끝나면 끝 행
+        // 상자는 그 높이까지 간다. 저장 높이와 내용의 차이가 남은 띠보다 크면 다른 분할이다.
+        // 이어받기 조각의 높이는 저장되지 않으므로 내용에서 닫는다. 칸이 하나인 표의 조각 상자는
+        // 단일 칸 경로가 이어받기 조각과 함께 정한다.
+        if !is_continuation
+            && table.cells.len() > 1
+            && cursor_row == 0
+            && start_cut.is_empty()
+            && split_end_limit > 0.0
+            && split_block_start.is_none()
+            && end_row_height_override.is_none()
+            && table_footnotes.is_empty()
+            && !st.profile.session_edited()
+            && (st.profile.hwpx_stored_layout() || st.profile.hwp5_stored_pagination_layout())
+            && !self.render_normalization.table_text_reflowed(table)
+            && std::ptr::eq(table, row_geometry_table)
+            && mt.allows_row_break_split()
+            && layout_engine.row_cut_closes_stored_page_frame(
+                table,
+                end_row - 1,
+                &split_end_cut,
+                styles,
+            )
+        {
+            let band = hwpunit_to_px(table.common.height as i32, self.dpi) - partial_height;
+            if band > 0.0 && band <= unreserved_page_end_band + 0.5 {
+                let content = layout_engine.row_cut_content_height(
+                    table,
+                    end_row - 1,
+                    start_cut,
+                    &split_end_cut,
+                    styles,
+                );
+                end_row_height_override = Some(content + band);
+                partial_height += band;
+                own_row_end_band = true;
+            }
+        }
         // [#8715] 행블록 분할의 머리 조각도 단일 행(#8105)과 같다 — 내용 컷으로 나뉜 끝 행의 칸 선언
         // 높이가 이 조각에서 그 행이 받은 내용 상자보다 크면 그 행이 쪽 끝 띠를 소유한다. 한/글은
         // 머리 조각의 끝 행을 닫는 선(본문 아래 − 바깥 아래 여백 − 100HU)까지 긋고, 다음 조각이
@@ -3021,6 +3094,48 @@ impl TypesetEngine {
                 }
             });
         commit_fragment(st, caption_extra + partial_height, false, None);
+        // #10522 시설오염 보고서 192·196·199쪽. 셀 분할 저장본의 선언 높이가
+        // 첫 조각의 실제 물리 상자에서 닫히고 모든 각주가 통째로 하단 영역에
+        // 들어가는 경우 그 첫 조각이 각주 영역을 소유한다. 끝 조각에서 다시 등록하지 않는다.
+        if !queue_table_footnotes
+            && !is_continuation
+            && cursor_row == 0
+            && end_row < row_count
+            && st.profile.hwp5_stored_pagination_layout()
+            && !st.profile.session_edited()
+            && st.col_count == 1
+            && caption_is_top
+            && crate::renderer::float_placement::is_para_topbottom_float(&table.common)
+            && table.layout_page_break() == crate::model::table::TablePageBreak::CellBreak
+            && (partial_height - hwpunit_to_px(table.common.height as i32, self.dpi)).abs() <= 0.5
+            && !table_footnotes.is_empty()
+            && table_footnotes
+                .iter()
+                .all(|note| note.fragment_split.is_none())
+            && st.current_height
+                + st.projected_footnote_height(
+                    table_footnotes.iter().map(|note| note.content_height).sum(),
+                    table_footnotes.len(),
+                )
+                <= st.base_available_height() + 0.5
+        {
+            crate::renderer::typeset::notes::register_unqueued_table_cells(
+                st,
+                table,
+                para_idx,
+                ctrl_idx,
+                |st, footnote, source| {
+                    self.register_unqueued_table_footnote(
+                        st,
+                        footnote,
+                        source,
+                        input.source.paragraphs_all,
+                        styles,
+                    );
+                },
+            );
+            st.mark_fragment_footnotes_queued((para_idx, ctrl_idx));
+        }
         // 부모 프레임만 현재 쪽에 남은 경우, 독립 자식의 이월은 뒤 본문까지
         // 소유하지 않는다. 수용한 소스 컷의 사실로 기존 후속 선배치를 공유한다.
         if !row_cursor_is_nested
@@ -3721,6 +3836,40 @@ impl TypesetEngine {
                 styles,
             )
             .or(next_start_row_height_override);
+        // The source first frame can close a fully consumed ordinary row
+        // before its complete physical band. Carry only the authenticated
+        // remainder, using the same exhausted unit cut on the next fragment.
+        let penultimate_tail = (!is_continuation
+            && cursor_row == 0
+            && split_end_limit == 0.0
+            && split_block_start.is_none()
+            && !crossing_span_owns_tail
+            && table_footnotes.is_empty()
+            && next_start_row_height_override.is_none()
+            && end_row + 1 == row_count
+            && saved_first_fragment_source_frame.is_some_and(|(height, _)| {
+                (height - partial_height).abs() <= hwpunit_to_px(2, self.dpi)
+            }))
+        .then(|| {
+            let row = end_row.checked_sub(1)?;
+            let accepted = end_row_height_override?;
+            let height = self.stored_repeated_header_penultimate_tail(st, input, row, accepted)?;
+            let cut = layout_engine.advance_row_cut(table, row, &[], accepted, styles);
+            (cut.fully_consumed
+                && layout_engine.row_cut_consumes_all_ordinary_units(
+                    table,
+                    row,
+                    &cut.end_cut,
+                    styles,
+                ))
+            .then_some((height, cut.end_cut))
+        })
+        .flatten();
+        let has_penultimate_tail = penultimate_tail.is_some();
+        let (next_start_row_height_override, next_source_cut) = match penultimate_tail {
+            Some((height, cut)) => (Some(height), cut),
+            None => (next_start_row_height_override, next_source_cut),
+        };
         if defer_terminal_advance && next_start_row_height_override.is_some() {
             st.advance_column_or_new_page();
         }
@@ -3739,8 +3888,9 @@ impl TypesetEngine {
             source_frame_band.max(reserved_straddle_end_band) + ledger_page_end_band
         };
         // 완료 일반 행을 다시 열지 않는다. 계속되는 병합 칸의 실제 공간은 공통 행 계획이 예약한다.
-        let has_intra_row_tail = split_end_limit > 0.0
-            && !(complete_physical_end_cut && next_start_row_height_override.is_none());
+        let has_intra_row_tail = has_penultimate_tail
+            || (split_end_limit > 0.0
+                && !(complete_physical_end_cut && next_start_row_height_override.is_none()));
         continuation.straddle_page_bands =
             crate::renderer::layout::LayoutEngine::straddle_page_bands_after_fragment(
                 row_geometry_table,

@@ -809,23 +809,26 @@ impl PathExtractor {
                 let m = state.ctm;
                 let scale2 = m.a * m.a + m.b * m.b;
                 // Line width lives in user space, not text space (9.3.6).
-                // Printer CTMs can round their orthogonal device scales independently.
-                // Compare the spread BEFORE rounding: widths closer than one storage
-                // unit (1/1000 pt) may straddle a rounding boundary. Their midpoint
-                // minimizes the largest error on either axis. Never cross the special
-                // zero-width (device hairline) boundary or approximate an affine pen.
+                // An anisotropic CTM needs an affine stroke, not an averaged width.
+                // The editable consumer stores widths in 1/1000 pt. Orthogonal
+                // axes no further apart than that one stored unit are
+                // representable without adding a document-specific scale
+                // tolerance (printer CTMs can carry independently rounded X/Y
+                // device resolutions). Compare the distance, not the rounded
+                // values: 0.28065 and 0.28049 straddle a rounding boundary.
                 let width_x = state.line_width * scale2.sqrt();
                 let width_y = state.line_width * (m.c * m.c + m.d * m.d).sqrt();
-                let x_mpt = f64::from(width_x) * 1000.0;
-                let y_mpt = f64::from(width_y) * 1000.0;
+                // Round the inclusive upper bound once to the precision of the
+                // CTM. Subtracting two already rounded widths in f64 would
+                // reject 1.0 and 1.001 pt, but accept 0.999 and 1.0 pt.
+                let max_width = (f64::from(width_x.min(width_y)) + 0.001) as f32;
                 if !scale2.is_finite()
                     || scale2 <= 0.0
                     || m.c * m.c + m.d * m.d <= 0.0
                     || (m.a * m.c + m.b * m.d).abs() > scale2 * 1e-6
                     || !width_x.is_finite()
                     || !width_y.is_finite()
-                    || (x_mpt - y_mpt).abs() >= 1.0
-                    || (x_mpt.round() == 0.0) != (y_mpt.round() == 0.0)
+                    || width_x.max(width_y) > max_width
                     || !state.line_width.is_finite()
                     || state.line_width < 0.0
                     || !state.miter_limit.is_finite()
@@ -857,7 +860,7 @@ impl PathExtractor {
                     self.paint.source_order.clone(),
                     crate::elements::TextStrokePaint {
                         fill: state.text_render_mode == 2,
-                        width: width_x.midpoint(width_y),
+                        width: width_x,
                         color: state.stroke_color_rgb,
                         fill_alpha: state.fill_alpha,
                         stroke_alpha: state.stroke_alpha,

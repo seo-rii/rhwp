@@ -429,7 +429,7 @@ pub(crate) fn caption_height_px_in_context_with_storage<S: crate::storage::Stora
 
     let mut line_seg_height = 0.0f64;
     let mut composed_height = 0.0f64;
-    for para in &caption.paragraphs {
+    for (para_index, para) in caption.paragraphs.iter().enumerate() {
         if let (Some(first), Some(last)) = (para.line_segs.first(), para.line_segs.last()) {
             let para_top = first.vertical_pos.min(0);
             let para_bottom = last.vertical_pos.saturating_add(last.line_height);
@@ -454,7 +454,11 @@ pub(crate) fn caption_height_px_in_context_with_storage<S: crate::storage::Stora
         } else {
             for (i, line) in composed.lines.iter().enumerate() {
                 let line_h = hwpunit_to_px(line.line_height, dpi);
-                let spacing = if i < composed.lines.len() - 1 {
+                // 저장 사다리가 없는 캡션은 다음 문단이 앞 문단의 줄 간격을 소비한다.
+                // 캡션 전체의 마지막 줄에서만 후행 간격을 제외한다 (#9356).
+                let next_caption_paragraph = para_index + 1 < caption.paragraphs.len()
+                    && crate::renderer::para_has_no_stored_line_segs(para);
+                let spacing = if i < composed.lines.len() - 1 || next_caption_paragraph {
                     hwpunit_to_px(line.line_spacing, dpi)
                 } else {
                     0.0 // 마지막 줄은 line_spacing 제외
@@ -649,6 +653,15 @@ fn try_convert_pua_display_text<S: crate::storage::Storage>(
             if !has_pua_display {
                 continue;
             }
+            // 옛한글 한 글자가 여러 자모가 되거나 제어 문자가 사라지면 원문과
+            // 표시 위치를 1:1로 묶을 수 없다. 이때는 확장된 위치에 기호 원 키를
+            // 남겨 두고 최종 그리기에서만 표시 문자로 투영한다 (#7153).
+            let mixed_symbols = chars.iter().any(|&ch| super::implicit_symbol::advance_em(ch).is_some())
+                && chars.iter().any(|&ch| {
+                    ch == '\u{00AD}'
+                        || map_pua_old_hangul(ch).is_some_and(|jamos| jamos.len() != 1)
+                        || pua_plain_text_display(ch).is_some_and(|text| text.chars().count() != 1)
+                });
             let mut display = storage.string("")?;
             let mut changed = false;
             for (index, ch) in chars.iter().copied().enumerate() {
@@ -665,6 +678,7 @@ fn try_convert_pua_display_text<S: crate::storage::Storage>(
                     .as_ref()
                     .is_some_and(|program| program.advance_em(ch).is_some())
                     || super::enclosed_pua(ch).is_some()
+                    || (mixed_symbols && super::implicit_symbol::advance_em(ch).is_some())
                 {
                     // 실제 공급한 원 glyph와 렌더러 합성 기호(#8201)는 Unicode 표시 대체보다
                     // 우선한다. 측정과 paint가 같은 원 키의 전진·표시를 소비한다.

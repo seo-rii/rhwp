@@ -11,6 +11,7 @@ name: Proptest roundtrip
 on:
   pull_request:
     branches: [main, devel]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +28,7 @@ env:
 
 jobs:
   trusted_postmerge_reuse:
+    if: ${{ github.event.pull_request.draft != true }}
     uses: ./.github/workflows/trusted-postmerge-ci-reuse.yml
     permissions:
       actions: read
@@ -46,12 +48,26 @@ jobs:
       fast_pass: ${{ needs.trusted_postmerge_reuse.outputs.reuse == 'true' && 'true' || steps.finalize.outputs.fast_pass || 'false' }}
       reason: ${{ needs.trusted_postmerge_reuse.outputs.reuse == 'true' && needs.trusted_postmerge_reuse.outputs.reason || steps.finalize.outputs.reason || 'preflight-unavailable' }}
     steps:
+      - name: Check out trusted CI impact classifier
+        id: checkout-impact-classifier
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'devel' && needs.trusted_postmerge_reuse.outputs.reuse != 'true' }}
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .trusted-ci-impact
+          persist-credentials: false
+          sparse-checkout: scripts/ci-impact-classifier.cjs
+          sparse-checkout-cone-mode: false
+
       # 문서 전용 devel PR과 검증된 코드 후보 뒤의 review-only tail도 `prop roundtrip`
       # check 이름은 남겨야 한다. workflow-level paths-ignore를 쓰면 required check가
       # 사라질 수 있으므로 job 조건으로 skip한다.
       - name: Detect review-only or trusted trailing review tail
         id: detect
         continue-on-error: true
+        env:
+          TRUSTED_CLASSIFIER_CHECKOUT: ${{ steps.checkout-impact-classifier.outcome }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -94,7 +110,7 @@ jobs:
                 || isSuiteManifestPath(file.previous_filename || '')) {
                 return false;
               }
-              if (filename === 'AGENTS.md' || filename === 'CLAUDE.md') {
+              if (['AGENTS.md', 'CLAUDE.md', 'README.md', 'README_EN.md'].includes(filename)) {
                 return !file.previous_filename
                   && (file.status === 'added' || file.status === 'modified');
               }
@@ -205,6 +221,18 @@ jobs:
             ))) {
               setResult(false, 'proptest-execution-surface-change');
               return;
+            }
+
+            if (process.env.TRUSTED_CLASSIFIER_CHECKOUT === 'success') {
+              try {
+                const { isFrontendOnlyChange } = require(`${process.env.GITHUB_WORKSPACE}/.trusted-ci-impact/scripts/ci-impact-classifier.cjs`);
+                if (isFrontendOnlyChange({ eventName: context.eventName, files })) {
+                  setResult(true, 'frontend-only-no-rust-roundtrip-impact');
+                  return;
+                }
+              } catch (error) {
+                core.warning(`Trusted frontend impact classification unavailable: ${error.message}`);
+              }
             }
 
             // 이미 검증된 테스트 목록 입력만 별도 증거로 재사용한다. 실행 정의 가드는 유지한다.
@@ -463,7 +491,7 @@ jobs:
           toolchain: 1.93.1
 
       - name: Rust build cache
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2.9.3 이후 workspace root key 보정
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2.9.3 이후 workspace root key 보정
         with:
           shared-key: ubuntu-24.04-proptest-roundtrip
           save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') }}
