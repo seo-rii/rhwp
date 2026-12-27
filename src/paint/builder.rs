@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 mod body_clip;
 mod page_square_order;
+mod print_gradient;
 
 #[derive(Clone, Copy)]
 struct ImagePaintFrame {
@@ -377,6 +378,14 @@ impl LayerBuilder {
                 layer
             })
             .collect::<Vec<_>>();
+        if self.profile == RenderProfile::Print
+            && !self.hangul2024_print
+            && matches!(source.node_type, RenderNodeType::Column(_))
+        {
+            if let Some(context) = self.page_context {
+                print_gradient::insert_text_backdrops(source, context, &mut children);
+            }
+        }
         self.page_context = previous_context;
         self.shape_group_depth = previous_group_depth;
         if self.output_options.show_control_codes {
@@ -848,6 +857,7 @@ impl LayerBuilder {
                             self.layout_dpi,
                             self.print_png_rgb555,
                             device_frame,
+                            node.layer.as_ref().is_some_and(|layer| layer.master_page),
                         )
                     }) {
                         image_band_bounds = Some(frame);
@@ -1125,6 +1135,14 @@ impl LayerBuilder {
                                 device,
                                 self.layout_dpi,
                             )
+                            .or_else(|| {
+                                crate::renderer::image_resolver::window_transfer_frame(
+                                    &image,
+                                    resolved.as_ref(),
+                                    device,
+                                    self.layout_dpi,
+                                )
+                            })
                         }) {
                             image_fill_clip = Some(frame);
                             frame = transfer;
@@ -1154,6 +1172,7 @@ impl LayerBuilder {
                 node.bbox,
                 crate::paint::metafile::raw_svg(
                     raw,
+                    self.layout_dpi,
                     self.metafile_device_pixel_width,
                     self.profile == RenderProfile::Print,
                 ),
