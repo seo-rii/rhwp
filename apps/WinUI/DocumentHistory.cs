@@ -234,6 +234,9 @@ internal static class DocumentHistoryComparison
                 if (matches[i] >= 0) next = right[matches[i]];
                 deletionAnchors[i] = next;
             }
+            // Compare the relative order of surviving paragraphs. Insertions and
+            // deletions shift absolute indices without changing that order.
+            int ordered = 0;
             for (int i = 0; i < left.Length; i++)
             {
                 var old = left[i];
@@ -242,6 +245,12 @@ internal static class DocumentHistoryComparison
                     differences.Add(new("문단", "삭제", old.Text, "", deletionAnchors[i]));
                     continue;
                 }
+                // Each match owns exactly one used slot, including adjacent edits.
+                while (!used[ordered]) ordered++;
+                if (matches[i] != ordered)
+                    differences.Add(new("문단 순서", "변경", old.Text, right[ordered].Text, right[ordered]));
+                ordered++;
+
                 var current = right[matches[i]];
                 if (old.TextHash != current.TextHash)
                     differences.Add(new("본문", "변경", old.Text, current.Text, current));

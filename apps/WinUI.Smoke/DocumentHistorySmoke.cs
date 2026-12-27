@@ -25,6 +25,19 @@ internal static class DocumentHistorySmoke
                 result.Any(x => x.Kind == "본문" && x.Before == "양식" && x.After == "휴일 양식" && x.Anchor?.Paragraph == 2) &&
                 result.Any(x => x.Kind == "표" && x.Change == "추가" && x.CurrentObject is { Kind: "table", Slot: 0 }) &&
                 result.Any(x => x.Kind == "문단 서식") && result.Any(x => x.Change == "삭제" && x.Before == "끝"));
+            foreach (bool hasIds in new[] { false, true })
+            {
+                var first = A(0, "첫째", hasIds ? "10" : "");
+                var second = A(1, "둘째", hasIds ? "20" : "");
+                var reordered = DocumentHistoryComparison.Compare([first, second],
+                    [second with { Paragraph = 0 }, first with { Paragraph = 1 }]);
+                Check(reordered.Count == 2 && reordered.All(d => d.Kind == "문단 순서") &&
+                    reordered[0].Before == "첫째" && reordered[0].After == "둘째" &&
+                    reordered[0].Anchor?.Paragraph == 0 && reordered[1].Anchor?.Paragraph == 1);
+                var shifted = DocumentHistoryComparison.Compare([first, second],
+                    [A(0, "새 문단"), first with { Paragraph = 1 }, second with { Paragraph = 2 }]);
+                Check(shifted.Count == 1 && shifted[0].Change == "추가");
+            }
             byte[] documentBytes = "edited document bytes"u8.ToArray();
             var complete = await store.SaveAsync("복원", "원본.hwpx", original, default,
                 new DocumentSnapshot(DocumentFormat.Hwpx, documentBytes));

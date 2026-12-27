@@ -30,8 +30,8 @@ use quick_xml::Writer;
 
 use crate::model::shape::{
     CommonObjAttr, DrawingObjAttr, HorzAlign, HorzRelTo, LineShape, ObjectNumberingType,
-    OleDrawingAspect, OleShape, RectangleShape, ShapeComponentAttr, SizeCriterion, TextBox,
-    TextFlow, TextWrap, VertAlign, VertRelTo,
+    OleDrawingAspect, OleObjectType, OleShape, RectangleShape, ShapeComponentAttr, SizeCriterion,
+    TextBox, TextFlow, TextWrap, VertAlign, VertRelTo,
 };
 use crate::model::style::{Fill, FillType, ImageFillMode, ShapeBorderLine, SolidFill};
 use crate::model::ColorRef;
@@ -97,7 +97,7 @@ where
             // [#2840] lock(개체 잠금) — 파서가 읽기 시작했으므로 IR 값을 방출한다.
             ("lock", bool01(c.locked)),
             ("dropcapstyle", drop_cap_style_str(c.drop_cap_style)),
-            ("href", ""),
+            ("href", sa.href.as_deref().unwrap_or("")),
             ("groupLevel", &group_level),
             ("instid", &instid),
             ("ratio", &ratio),
@@ -215,7 +215,7 @@ where
         // [#2840] lock(개체 잠금) — IR 보존 값 방출.
         ("lock", bool01(c.locked)),
         ("dropcapstyle", drop_cap_style_str(c.drop_cap_style)),
-        ("href", ""),
+        ("href", sa.href.as_deref().unwrap_or("")),
         ("groupLevel", &group_level),
         ("instid", &instid),
     ];
@@ -380,7 +380,7 @@ where
             // [#2840] lock(개체 잠금) — IR 보존 값 방출.
             ("lock", bool01(common.locked)),
             ("dropcapstyle", drop_cap_style_str(common.drop_cap_style)),
-            ("href", ""),
+            ("href", sa.href.as_deref().unwrap_or("")),
             ("groupLevel", &group_level),
             ("instid", &id_str),
         ],
@@ -481,6 +481,15 @@ where
         OleDrawingAspect::DocPrint => "DOCPRINT",
         OleDrawingAspect::Content => "CONTENT",
     };
+    // 개체 종류·수식 기준선은 원본 값을 보존한다(종전 "UNKNOWN"·"0" 하드코딩 제거).
+    let object_type = match ole.object_type {
+        OleObjectType::Unknown => "UNKNOWN",
+        OleObjectType::Embedded => "EMBEDDED",
+        OleObjectType::Link => "LINK",
+        OleObjectType::Static => "STATIC",
+        OleObjectType::Equation => "EQUATION",
+    };
+    let eq_baseline = xml_value(storage, ole.eq_baseline)?;
     // [#2931] 개체 잠금(lock) — IR(common.locked)을 보존(종전 "0" 하드코딩 제거).
     let lock = if c.locked { "1" } else { "0" };
     // [#5716] groupLevel — 컨테이너와 동형. IR(drawing.shape_attr.group_level)을
@@ -499,14 +508,14 @@ where
             // [#2840] lock(개체 잠금) — IR 보존 값 방출.
             ("lock", bool01(c.locked)),
             ("dropcapstyle", drop_cap_style_str(c.drop_cap_style)),
-            ("href", ""),
+            ("href", ole.drawing.shape_attr.href.as_deref().unwrap_or("")),
             ("groupLevel", &group_level),
             ("instid", &instid_str),
-            ("objectType", "UNKNOWN"),
+            ("objectType", object_type),
             ("binaryItemIDRef", &bidref),
-            ("hasMoniker", "0"),
+            ("hasMoniker", bool01(ole.has_moniker)),
             ("drawAspect", draw_aspect),
-            ("eqBaseLine", "0"),
+            ("eqBaseLine", &eq_baseline),
         ],
         storage,
     )?;
@@ -691,7 +700,11 @@ where
         start_tag_attrs_with_storage(
             w,
             "hp:drawText",
-            &[("lastWidth", &lw), ("name", ""), ("editable", "0")],
+            &[
+                ("lastWidth", &lw),
+                ("name", ""),
+                ("editable", bool01(tb.editable)),
+            ],
             storage,
         )?;
 

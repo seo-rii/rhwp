@@ -65,6 +65,38 @@ pub(super) struct WholeFitEvidence {
     pub hangul2024_rewind_override: bool,
 }
 
+/// 이 문단의 저장 줄 다음에 오는 첫 저장 줄이 새 쪽으로 되감기면서도 이 줄의
+/// 전진(lh+ls) 이상 아래에서 시작하는지 본다. 한/글은 쪽 첫 줄을 vpos 0 으로
+/// 저장하므로, 되감긴 다음 줄 위에 이 줄의 전진이 남아 있으면 저장본은 이 줄을
+/// 그 쪽 맨 위에 둔 것이다.
+fn saved_next_page_starts_below_line(paragraphs: &[Paragraph], para_idx: usize) -> bool {
+    let Some(curr) = paragraphs.get(para_idx).and_then(|p| {
+        p.line_segs
+            .iter()
+            .rev()
+            .find(|ls| !super::super::is_synthetic_line_seg(ls))
+    }) else {
+        return false;
+    };
+    let advance = curr.line_height.saturating_add(curr.line_spacing.max(0));
+    paragraphs
+        .iter()
+        .skip(para_idx + 1)
+        .take_while(|p| {
+            !matches!(
+                p.column_type,
+                crate::model::paragraph::ColumnBreakType::Page
+                    | crate::model::paragraph::ColumnBreakType::Section
+            )
+        })
+        .find_map(|p| {
+            p.line_segs
+                .iter()
+                .find(|ls| !super::super::is_synthetic_line_seg(ls))
+        })
+        .is_some_and(|next| next.vertical_pos < curr.vertical_pos && next.vertical_pos >= advance)
+}
+
 /// 기존 단락 평가를 유지하며 필요한 경우에만 진단을 포함한 가용 높이를 조회한다.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inspect(
@@ -204,7 +236,12 @@ pub(super) fn inspect(
                 // 스필해 현재 쪽에 유지한다 (156637323 pi=19: 저장 vpos+lh
                 // 956.6 > 본문 933.6 인데 한글 1쪽). 저장 page-last 증거가
                 // 있을 때만 발동하므로 스필 허용폭은 하단 여백 급(40px)로 한정.
-                let spill = if para_controls_only_tac_topbottom_objects(para) {
+                // 다음 쪽 첫 저장 줄이 이 줄의 전진(lh+ls)만큼 아래에서 시작하면
+                // 저장본은 이 줄을 다음 쪽 맨 위에 둔 것이다. 쪽 첫 줄은 vpos 0
+                // 으로 저장되므로 쪽 마지막 증거가 성립하지 않는다(#10874).
+                let spill = if para_controls_only_tac_topbottom_objects(para)
+                    && !saved_next_page_starts_below_line(paragraphs, para_idx)
+                {
                     40.0
                 } else {
                     0.0
@@ -320,7 +357,18 @@ pub(super) fn inspect(
             page.current_height,
             dpi,
         );
+    let stale_continuous_text_reset = super::stored_lines::continued_text_reset_is_stale(
+        page.profile,
+        page.col_count,
+        page.current_items,
+        paragraphs,
+        para_idx,
+        page.current_height,
+        available,
+        dpi,
+    );
     let stored_vpos_rewind_break = !stale_closed_float_reset
+        && !stale_continuous_text_reset
         && (saved_object_frame_reset
             || (stored_vpos_rewind_base
                 && (page_occupied_height >= available * STORED_VPOS_REWIND_MIN_FILL
@@ -343,6 +391,7 @@ pub(super) fn inspect(
     // 그대로 시작 하한을 쓴다 — 한/글은 들어가는 vpos 0 문단을 같은 쪽에 두기도 한다
     // (`pr8036_stored_tall_line/zero.hwpx`).
     let stored_vpos_rewind_overflow_break = stored_rewind_owner
+        && !stale_continuous_text_reset
         && stored_vpos_rewinds_after(preceding_line, para)
         && page.current_height + page_end_fit_height > available;
     // [compat 2024] 앵커 줄 회수분이 있거나 앞선 경계를 이미 덮은 상태에서

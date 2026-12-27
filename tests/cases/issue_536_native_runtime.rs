@@ -209,6 +209,7 @@ fn open_timings_follow_the_successful_request_and_skip_info_and_cancellation() {
             replace: None,
             bytes: data.clone(),
             password: None,
+            pdf_layout: None,
         })
         .unwrap();
     let query = runtime.try_submit(Command::Info {}).unwrap();
@@ -234,6 +235,7 @@ fn open_timings_follow_the_successful_request_and_skip_info_and_cancellation() {
             replace: Some(initial.target()),
             bytes: data,
             password: None,
+            pdf_layout: None,
         })
         .unwrap();
     let cancellation = runtime.cancel(replace);
@@ -557,6 +559,7 @@ fn open_cancellation_reports_the_outcome_of_document_replacement() {
                     replace: Some(target),
                     bytes: bytes.clone(),
                     password: None,
+                    pdf_layout: None,
                 }
             }
         };

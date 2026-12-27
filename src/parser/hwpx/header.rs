@@ -3,10 +3,10 @@
 //! header.xml은 글꼴, 글자모양, 문단모양, 스타일, 테두리/배경 등
 //! 문서 전체에서 참조하는 리소스 테이블을 포함한다.
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::Reader;
 
-use crate::model::document::{DocInfo, DocProperties, RawRecord};
+use crate::model::document::{DocInfo, DocProperties, LinkInheritance, RawRecord};
 use crate::model::document_compatibility::CompatibilityTarget;
 use crate::model::style::*;
 use crate::parser::tags;
@@ -88,14 +88,16 @@ fn parse_hwpx_head_attr(xml: &str, key: &[u8]) -> Option<String> {
 
 /// header.xml을 파싱하여 DocInfo와 DocProperties를 생성한다.
 pub fn parse_hwpx_header(xml: &str) -> Result<(DocInfo, DocProperties), HwpxError> {
-    parse_hwpx_header_with_plain_margin_units(xml, true)
+    parse_hwpx_header_with_plain_margin_units(xml, true).map(|(info, props, _)| (info, props))
 }
 
 /// 패키지 버전이 정한 평문 여백 단위를 헤더 소비자까지 전달한다.
 pub(super) fn parse_hwpx_header_with_plain_margin_units(
     xml: &str,
     physical_plain_margin: bool,
-) -> Result<(DocInfo, DocProperties), HwpxError> {
+) -> Result<(DocInfo, DocProperties, LinkInheritance), HwpxError> {
+    let xml = &*super::namespaces::canonicalize_prefixes(xml);
+    let mut link = LinkInheritance::default();
     let mut doc_info = DocInfo::default();
     let mut doc_props = DocProperties::default();
 
@@ -156,7 +158,7 @@ pub(super) fn parse_hwpx_header_with_plain_margin_units(
                         parse_memo_shape(e, &mut doc_info);
                     }
                     b"linkinfo" => {
-                        parse_doc_option_linkinfo(e, &mut doc_info);
+                        link = parse_doc_option_linkinfo(e, &mut doc_info);
                     }
                     b"trackchageConfig" => parse_track_change_config(e, &mut doc_info),
                     // [Task #1058 후속] BULLET 누락 시 한컴이 default 글머리표를 본문
@@ -198,7 +200,7 @@ pub(super) fn parse_hwpx_header_with_plain_margin_units(
                         parse_memo_shape(e, &mut doc_info);
                     }
                     b"linkinfo" => {
-                        parse_doc_option_linkinfo(e, &mut doc_info);
+                        link = parse_doc_option_linkinfo(e, &mut doc_info);
                     }
                     b"trackchageConfig" => parse_track_change_config(e, &mut doc_info),
                     _ => {}
@@ -217,10 +219,29 @@ pub(super) fn parse_hwpx_header_with_plain_margin_units(
     // compatibleDocument/docOption/trackchageConfig 등은 본문과 무관한 전역
     // 설정이라 헤더 재생성 시 splice 로 무손실 복원한다.
     doc_info.hwpx_head_tail = extract_head_tail(xml);
-    let target = match doc_info.hwpx_head_tail.as_deref() {
-        Some(tail) => parse_compatibility_target(tail, 0),
-        None => parse_compatibility_target(xml, 1),
-    };
+    let (settings, depth) = doc_info
+        .hwpx_head_tail
+        .as_deref()
+        .map_or((xml, 1), |tail| (tail, 0));
+    let target = header_element(settings, depth, b"compatibleDocument")
+        .and_then(|(node, _)| compatibility_target(&node));
+    if let Some(data) = forbidden_word_record(settings, depth) {
+        // 금칙 문자는 DOC_DATA의 자식이다. docOption이 없어도 한컴은 기본 묶음을 쓴다.
+        if !doc_info
+            .extra_records
+            .iter()
+            .any(|r| r.tag_id == tags::HWPTAG_DOC_DATA)
+        {
+            parse_doc_option_linkinfo(&BytesStart::new("hh:linkinfo"), &mut doc_info);
+        }
+        if let Some(record) = doc_info
+            .extra_records
+            .iter_mut()
+            .find(|r| r.tag_id == tags::HWPTAG_FORBIDDEN_CHAR)
+        {
+            record.data = data;
+        }
+    }
     let track_change = doc_info
         .extra_records
         .iter()
@@ -235,7 +256,7 @@ pub(super) fn parse_hwpx_header_with_plain_margin_units(
     }
     doc_info.memo_properties_xml = extract_memo_properties(xml);
 
-    Ok((doc_info, doc_props))
+    Ok((doc_info, doc_props, link))
 }
 
 /// HWPX 헤더 원문에서 `<hh:memoProperties>...</hh:memoProperties>`
@@ -269,22 +290,108 @@ fn extract_head_tail(xml: &str) -> Option<String> {
     Some(xml[start..end].to_string())
 }
 
-/// `<head>`의 직접 자식만 읽는다. 다른 요소의 문자열·주석·하위 동명 요소는 무관하다.
-fn parse_compatibility_target(xml: &str, parent_depth: usize) -> Option<CompatibilityTarget> {
-    let mut reader = Reader::from_str(xml);
-    let mut depth = 0usize;
+fn compatibility_target(node: &BytesStart<'_>) -> Option<CompatibilityTarget> {
+    node.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == "targetProgram")
+        .and_then(|a| CompatibilityTarget::from_xml(&attr_str(&a)))
+}
+
+/// 대상 프로그램과 그 바로 아래 layoutCompatibility에 열거된 설정만 읽는다.
+/// 명시적으로 비운 목록도 보존하며, 해석할 수 없는 목록을 일부만 옮기지 않는다.
+pub(crate) fn explicit_layout(
+    tail: &str,
+) -> Option<crate::model::document_compatibility::DocumentCompatibility> {
+    let (node, children) = header_element(tail, 0, b"compatibleDocument")?;
+    let (_, flags) = header_element(&children, 0, b"layoutCompatibility")?;
+    let mut layout = crate::model::document_compatibility::DocumentCompatibility {
+        target: compatibility_target(&node)?,
+        flags: [0; 5],
+    };
+    let mut reader = Reader::from_str(&flags);
     loop {
         let event = reader.read_event().ok()?;
         match &event {
-            Event::Start(node) | Event::Empty(node)
-                if depth == parent_depth
-                    && local_name(node.name().as_ref()) == b"compatibleDocument" =>
+            Event::Start(e) | Event::Empty(e) => {
+                layout.set_xml_flag(local_name(e.name().as_ref()))?;
+                if matches!(event, Event::Start(_))
+                    && !reader.read_text(e.name()).ok()?.trim().is_empty()
+                {
+                    return None;
+                }
+            }
+            Event::Comment(_) => {}
+            Event::Text(t) if t.trim().is_empty() => {}
+            Event::Eof => return Some(layout),
+            _ => return None,
+        }
+    }
+}
+
+/// 한컴의 FORBIDDEN_CHAR는 UTF-16 코드 단위 수 네 개 뒤에 각 목록의 본문을 잇는다.
+/// HWPX에서는 빈 목록도 한 칸(IAA=)으로 자리를 지킨다. itemCnt로 메모리를 예약하지 않는다.
+fn forbidden_word_record(xml: &str, depth: usize) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let (list, children) = header_element(xml, depth, b"forbiddenWordList")?;
+    let mut reader = Reader::from_str(&children);
+    let count = list
+        .attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == "itemCnt")
+        .and_then(|a| attr_str(&a).parse::<usize>().ok())?;
+    let mut data = vec![0; 16];
+    let mut index = 0;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(item) if local_name(item.name().as_ref()) == b"forbiddenWord" => {
+                let text = reader.read_text(item.name()).ok()?;
+                // HWP에 있는 네 자리까지만 옮긴다. 원본 HWPX 재저장에는 tail을 쓴다.
+                if index < 4 {
+                    let compact: String = text.split_ascii_whitespace().collect();
+                    let bytes = STANDARD.decode(compact).ok()?;
+                    if !bytes.len().is_multiple_of(2) {
+                        return None;
+                    }
+                    if bytes != [b' ', 0] {
+                        let units = u32::try_from(bytes.len() / 2).ok()?;
+                        data[index * 4..index * 4 + 4].copy_from_slice(&units.to_le_bytes());
+                        data.extend_from_slice(&bytes);
+                    }
+                }
+                index += 1;
+            }
+            Event::Empty(item) if local_name(item.name().as_ref()) == b"forbiddenWord" => {
+                index += 1
+            }
+            Event::Eof => return (index > 0 && index == count).then_some(data),
+            Event::Comment(_) => {}
+            Event::Text(t) if t.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+}
+
+/// `<head>`의 직접 자식만 읽는다. 다른 요소의 문자열·주석·하위 동명 요소는 무관하다.
+fn header_element<'a>(
+    xml: &'a str,
+    parent_depth: usize,
+    name: &[u8],
+) -> Option<(BytesStart<'a>, BytesText<'a>)> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(node)
+                if depth == parent_depth && local_name(node.name().as_ref()) == name =>
             {
-                return node
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref() == "targetProgram")
-                    .and_then(|a| CompatibilityTarget::from_xml(&attr_str(&a)));
+                let children = reader.read_text(node.name()).ok()?;
+                return Some((node, children));
+            }
+            Event::Empty(node)
+                if depth == parent_depth && local_name(node.name().as_ref()) == name =>
+            {
+                return Some((node, BytesText::new("")));
             }
             Event::Start(_) => depth += 1,
             Event::End(_) => depth = depth.saturating_sub(1),
@@ -294,18 +401,8 @@ fn parse_compatibility_target(xml: &str, parent_depth: usize) -> Option<Compatib
     }
 }
 
-fn parse_doc_option_linkinfo(e: &quick_xml::events::BytesStart, doc_info: &mut DocInfo) {
-    let mut page_inherit = false;
-    let mut footnote_inherit = false;
-
-    for attr in e.attributes().flatten() {
-        match attr.key.as_ref().as_bytes() {
-            b"pageInherit" => page_inherit = parse_bool(&attr),
-            b"footnoteInherit" => footnote_inherit = parse_bool(&attr),
-            _ => {}
-        }
-    }
-
+/// HWPX에서 생성하는 인쇄 설정 레코드. 구버전 변환본 복원도 이 배치 전체를 확인한다.
+pub(super) fn print_data(print_method: u32, overlap_size: u32) -> Vec<u8> {
     let mut data = Vec::with_capacity(80);
     data.extend_from_slice(&0x021c_u16.to_le_bytes());
     data.extend_from_slice(&1_u16.to_le_bytes());
@@ -319,8 +416,8 @@ fn parse_doc_option_linkinfo(e: &quick_xml::events::BytesStart, doc_info: &mut D
     let items = [
         (0x400a_u16, 0x0006_u16, 0_u32),
         (0x400e_u16, 0x0006_u16, 0_u32),
-        (0x4006_u16, 0x0006_u16, u32::from(page_inherit)),
-        (0x4010_u16, 0x0007_u16, u32::from(footnote_inherit)),
+        (0x4006_u16, 0x0006_u16, print_method),
+        (0x4010_u16, 0x0007_u16, overlap_size),
         (0x401a_u16, 0x0006_u16, 0_u32),
         (0x401d_u16, 0x0006_u16, 0_u32),
         (0x401f_u16, 0x0007_u16, 100_u32),
@@ -333,10 +430,30 @@ fn parse_doc_option_linkinfo(e: &quick_xml::events::BytesStart, doc_info: &mut D
         data.extend_from_slice(&value.to_le_bytes());
     }
 
+    data
+}
+
+fn parse_doc_option_linkinfo(
+    e: &quick_xml::events::BytesStart,
+    doc_info: &mut DocInfo,
+) -> LinkInheritance {
+    let mut page_inherit = false;
+    let mut footnote_inherit = false;
+
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref().as_bytes() {
+            b"pageInherit" => page_inherit = parse_bool(&attr),
+            b"footnoteInherit" => footnote_inherit = parse_bool(&attr),
+            _ => {}
+        }
+    }
+
+    // #10423: 이 두 DOC_DATA 항목은 PrintMethod와 OverlapSize이다.
+    // 문서 연결의 번호 이어받기는 DocOptions/_LinkDoc에 별도로 기록한다.
     doc_info.extra_records.push(RawRecord {
         tag_id: tags::HWPTAG_DOC_DATA,
         level: 0,
-        data,
+        data: print_data(0, 0),
     });
     doc_info.extra_records.push(RawRecord {
         tag_id: tags::HWPTAG_FORBIDDEN_CHAR,
@@ -351,6 +468,10 @@ fn parse_doc_option_linkinfo(e: &quick_xml::events::BytesStart, doc_info: &mut D
         level: 1,
         data: track_change,
     });
+    LinkInheritance {
+        page: page_inherit,
+        footnote: footnote_inherit,
+    }
 }
 
 /// `<hh:trackchageConfig flags>` 를 HWP5 `HWPTAG_TRACKCHANGE` 첫 `u32` 에 싣는다.
@@ -1393,6 +1514,7 @@ fn parse_para_shape_switch(
                         b"lineSpacing" => {
                             let mut ls_type = None;
                             let mut ls_val = None;
+                            let mut char_unit = false;
                             for attr in ce.attributes().flatten() {
                                 match attr.key.as_ref().as_bytes() {
                                     b"type" => {
@@ -1409,10 +1531,12 @@ fn parse_para_shape_switch(
                                         });
                                     }
                                     b"value" => ls_val = Some(parse_i32(&attr)),
+                                    b"unit" => char_unit = attr_str(&attr) == "CHAR",
                                     _ => {}
                                 }
                             }
                             if in_hwpunitchar_case {
+                                ps.hwpx_case_line_spacing_char = char_unit;
                                 if let Some(t) = ls_type {
                                     ps.line_spacing_type = t;
                                 }
@@ -1874,11 +1998,14 @@ fn parse_border_fill(
 
 // ─── TabDef ───
 
-fn parse_tab_item(ce: &quick_xml::events::BytesStart) -> TabItem {
+fn parse_tab_item(ce: &quick_xml::events::BytesStart, in_hwpunitchar_case: bool) -> TabItem {
     let mut item = TabItem::default();
     for attr in ce.attributes().flatten() {
         match attr.key.as_ref().as_bytes() {
             b"pos" => item.position = parse_u32(&attr),
+            b"unit" if in_hwpunitchar_case => {
+                item.hwpx_case_position_char = attr_str(&attr) == "CHAR"
+            }
             b"type" => {
                 item.tab_type = match attr_str(&attr).as_str() {
                     "LEFT" => 0,
@@ -1967,7 +2094,7 @@ fn parse_tab_def(
                     let cname = ce.name();
                     let local = local_name(cname.as_ref());
                     if local == b"tabItem" {
-                        let mut item = parse_tab_item(ce);
+                        let mut item = parse_tab_item(ce, in_hwpunitchar_case);
                         if in_hwpunitchar_case {
                             // HwpUnitChar 값은 실제 HWPUNIT(1× 스케일)이므로
                             // HWP 바이너리와 동일한 2× 스케일로 변환.
@@ -3197,7 +3324,11 @@ mod tests {
         let mut buf = Vec::new();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) => {
-                assert_eq!(parse_tab_item(e).fill_type, 8, "DOUBLE_SLIM → fill_type 8");
+                assert_eq!(
+                    parse_tab_item(e, false).fill_type,
+                    8,
+                    "DOUBLE_SLIM → fill_type 8"
+                );
             }
             other => panic!("tabItem not parsed: {other:?}"),
         }

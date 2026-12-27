@@ -6,6 +6,69 @@ import 'package:rhwp_native_reference/rhwp_native.dart';
 
 import 'support/fake_transport.dart';
 
+class _InputTransport extends FakeTransport {
+  Completer<void>? nextRasterAdmission;
+
+  @override
+  Future<Map<String, Object?>> hostRequest(
+    Map<String, Object?> request, {
+    Uint8List? data,
+  }) async {
+    final command = request['command'] as Map?;
+    if (command?['op'] == 'hitTest') {
+      commands.add('hitTest');
+      final id = ++serial;
+      completions.add({'ok': true, 'requestId': id, 'kind': 'hit'});
+      return {'ok': true, 'requestId': id};
+    }
+    final reply = await super.hostRequest(request, data: data);
+    if (command?['op'] == 'renderTiledRegion') {
+      final admission = nextRasterAdmission;
+      nextRasterAdmission = null;
+      await admission?.future;
+    }
+    return reply;
+  }
+}
+
+class _SelectionTransport extends FakeTransport {
+  int? offset = 0;
+  int? compositionId;
+
+  @override
+  Map<String, Object?> get info {
+    final position = {
+      'section': 0,
+      'paragraph': 0,
+      'scalarOffset': offset,
+      'cellPath': [],
+    };
+    return {
+      ...super.info,
+      'editing': true,
+      if (offset != null) 'selection': {'anchor': position, 'focus': position},
+      'compositionId': compositionId,
+    };
+  }
+
+  @override
+  Future<Map<String, Object?>> hostRequest(
+    Map<String, Object?> request, {
+    Uint8List? data,
+  }) async {
+    final reply = await super.hostRequest(request, data: data);
+    if ((request['command'] as Map?)?['op'] == 'executeCommand') {
+      completions.add({
+        'ok': true,
+        'requestId': reply['requestId'],
+        'kind': 'command',
+        'outcome': {'revision': ++revision},
+      });
+    }
+    return reply;
+  }
+}
+
 void main() {
   test(
     'new/info/page/render returns owned bytes after native release',
@@ -35,6 +98,92 @@ void main() {
         'pageSize',
         'renderTiledRegion',
       ]);
+    },
+  );
+
+  test(
+    'selection-bound commands reject an invalid captured selection',
+    () async {
+      const command = {'command': 'insertEquation', 'script': 'x'};
+      final staleSelection = isA<NativeCallException>().having(
+        (error) => error.code,
+        'code',
+        'staleSelection',
+      );
+      for (final composing in [false, true]) {
+        final transport = _SelectionTransport()
+          ..offset = composing ? 0 : null
+          ..compositionId = composing ? 1 : null;
+        final document = await NativeDocument.connect(transport);
+        addTearDown(document.dispose);
+        final captured = await document.newDocument();
+        if (composing) {
+          expect(captured.selection, isNotNull);
+          expect(captured.compositionId, 1);
+          transport.compositionId = null;
+          final settled = await document.refreshInfo();
+          expect(settled.compositionId, isNull);
+          expect(settled.selection, captured.selection);
+          expect(settled.revision, captured.revision);
+        } else {
+          expect(captured.selection, isNull);
+        }
+
+        expect(
+          () => document.executeCommandAtSelection(command, captured),
+          throwsA(staleSelection),
+        );
+        expect(transport.commands, isNot(contains('executeCommand')));
+      }
+    },
+  );
+
+  test(
+    'queued selection-bound commands check the current caret and composition',
+    () async {
+      const command = {'command': 'insertEquation', 'script': 'x'};
+      for (final change in ['selection', 'composition', 'unchanged']) {
+        final transport = _SelectionTransport();
+        final document = await NativeDocument.connect(transport);
+        addTearDown(document.dispose);
+        final captured = await document.newDocument();
+
+        transport.autoComplete = false;
+        final refresh = document.refreshInfo();
+        await waitFor(() => transport.commands.contains('info'));
+        final edit = document.executeCommandAtSelection(command, captured);
+        final rejected = change == 'unchanged'
+            ? null
+            : expectLater(
+                edit,
+                throwsA(
+                  isA<NativeCallException>().having(
+                    (error) => error.code,
+                    'code',
+                    'staleSelection',
+                  ),
+                ),
+              );
+        if (change == 'selection') transport.offset = 1;
+        if (change == 'composition') transport.compositionId = 1;
+        transport.autoComplete = true;
+        transport.completions.add({
+          'ok': true,
+          'requestId': transport.serial,
+          'kind': 'info',
+          'info': transport.info,
+        });
+        expect((await refresh).revision, captured.revision);
+
+        if (rejected != null) {
+          await rejected;
+          expect(transport.commands, isNot(contains('executeCommand')));
+        } else {
+          await edit;
+          expect(transport.commands, contains('executeCommand'));
+          expect(document.info!.revision, captured.revision + 1);
+        }
+      }
     },
   );
 
@@ -72,6 +221,86 @@ void main() {
         'cancel',
         'info',
       ]);
+    },
+  );
+
+  test(
+    'editor input discards queued and admitted speculative rasters',
+    () async {
+      final admission = Completer<void>();
+      final transport = _InputTransport()..nextRasterAdmission = admission;
+      final document = await NativeDocument.connect(transport);
+      addTearDown(document.dispose);
+      await document.newDocument();
+      final generation = document.viewGeneration;
+      Future<NativeRasterFrame?> raster({required bool interruptible}) =>
+          document.renderRegion(
+            page: 0,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            scale: 1,
+            interruptible: interruptible,
+          );
+
+      final pending = raster(interruptible: true);
+      await waitFor(() => transport.nextRasterAdmission == null);
+      final queued = raster(interruptible: true);
+      final hit = document.request('hitTest');
+      expect(await queued, isNull);
+      expect(transport.commands, ['new', 'renderTiledRegion']);
+      admission.complete();
+      expect(await pending, isNull);
+      expect((await hit)['kind'], 'hit');
+      expect(transport.commands, [
+        'new',
+        'renderTiledRegion',
+        'cancel',
+        'hitTest',
+      ]);
+      expect(transport.copied, isEmpty);
+      expect(transport.released, [42]);
+      expect(document.viewGeneration, generation);
+
+      final visible = raster(interruptible: false);
+      final nextHit = document.request('hitTest');
+      expect(await visible, isNotNull);
+      await nextHit;
+      expect(
+        transport.commands.where((command) => command == 'cancel'),
+        hasLength(1),
+      );
+      expect(transport.copied, [42]);
+      expect(transport.released, [42, 42]);
+    },
+  );
+
+  test(
+    'input arriving during a raster copy discards that frame once',
+    () async {
+      final copying = Completer<Uint8List>();
+      final transport = _InputTransport()..copyGate = copying;
+      final document = await NativeDocument.connect(transport);
+      addTearDown(document.dispose);
+      await document.newDocument();
+      final raster = document.renderRegion(
+        page: 0,
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+        scale: 1,
+        interruptible: true,
+      );
+      await waitFor(() => transport.copied.isNotEmpty);
+      final hit = document.request('hitTest');
+      copying.complete(Uint8List(64));
+      expect(await raster, isNull);
+      expect((await hit)['kind'], 'hit');
+      expect(transport.commands, ['new', 'renderTiledRegion', 'hitTest']);
+      expect(transport.copied, [42]);
+      expect(transport.released, [42]);
     },
   );
 

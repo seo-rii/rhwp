@@ -48,6 +48,9 @@ std::thread_local! {
 /// 표 개체 (HWPTAG_TABLE)
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Table {
+    /// 표의 라벨 인쇄용 용지와 상자 규격(hp:label).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwpx_label: Option<Box<crate::model::hwpx_property::HwpxProperty>>,
     /// 속성 비트 플래그
     pub attr: u32,
     /// 행 수
@@ -186,6 +189,9 @@ pub struct Cell {
     /// 셀 필드 이름 (한컴 셀 속성 → 필드 → 필드 이름)
     /// raw_list_extra의 offset 14-15(name_len) + offset 16~(UTF-16LE)에서 추출
     pub field_name: Option<String>,
+    /// HWPX 셀의 subList에 지정한 metatag. tc의 필드 이름과 독립적인 문자열이다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_list_metatag: Option<String>,
     /// HWPX `<hp:tc dirty>` 속성 (편집기 캐시 무효화 표시, 라운드트립 보존용).
     /// HWP5 바이너리에는 대응 비트가 없어 list_header_width_ref 재사용 대상에서 제외한다.
     pub dirty_flag: bool,
@@ -598,13 +604,65 @@ impl Cell {
             is_header: template.is_header,
             raw_list_extra: template.raw_list_extra.clone(),
             field_name: None,
+            sub_list_metatag: None,
             dirty_flag: false,
             paragraphs: vec![para],
         }
     }
 }
 
+/// 셀을 나눠 새로 생긴 셀이 따르는 원래 셀의 변.
+///
+/// `Left`·`Right`면 새 셀의 왼쪽·오른쪽 선을, `Top`·`Bottom`이면 위·아래 선을 모두 그 변의
+/// 선으로 둔다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitBorderSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// 재조판은 저장 태그를 보존하면서 새 줄·공백 규칙을 함께 발행할 수도 있다.
+/// 그 발행 출처를 소비해야 중첩 셀의 정상 저장 태그를 미편집으로 오인하지 않는다.
+fn paragraph_text_was_reflowed(paragraph: &Paragraph) -> bool {
+    paragraph
+        .layout_space_metrics
+        .iter()
+        .zip(&paragraph.line_segs)
+        .any(|((start, _), line)| *start == line.text_start)
+}
+
 impl Table {
+    /// rhwp가 이번 세션에 다시 짠 칸 문단이 있는 표인가. 한컴이 저장한 줄을 그대로 가진 표는 그
+    /// 높이(sz)가 한컴 조판값이므로 rhwp 측정으로 덮어쓰지 않는다. 본문 표는 이번 편집의 재조판
+    /// 표시도 본다.
+    ///
+    /// 파일에서 읽은 상태만으로는 다시 짠 증거가 되지 않는다 — 저장 줄이 없거나 옛 rhwp 줄
+    /// 표지(bit 31)를 지닌 칸 문단이라도 편집하지 않았으면 원본 높이를 쓴다. 한컴 2020은 이런
+    /// HWP 를 편집 없이 HWPX 로 저장해도 칸 줄을 새로 쓰지 않고 표 높이를 원본 그대로 둔다
+    /// (#8996, `samples/80168_regulatory_analysis.hwp` 표 184개 전부). rhwp 측정 높이로 키우면
+    /// 다시 열 때 그 선언 높이로 표를 통째로 다음 쪽에 넘겨 쪽 수가 157→159 로 갈렸다.
+    pub(crate) fn has_reflowed_cell_text(&self) -> bool {
+        self.cells
+            .iter()
+            .flat_map(|cell| &cell.paragraphs)
+            .any(paragraph_text_was_reflowed)
+    }
+
+    /// 문서를 연 뒤의 편집이 칸 글의 줄을 다시 나눴는가. 저장할 표 높이를 고칠지 정한다.
+    ///
+    /// 문서를 열 때 채운 줄은 화면 조판에는 새 줄이지만 편집이 아니다. 편집하지 않은 표는 원본에
+    /// 적힌 높이를 그대로 저장해야 다시 열어도 같은 쪽에 놓인다.
+    pub(crate) fn has_edited_cell_text(&self) -> bool {
+        self.cells
+            .iter()
+            .flat_map(|cell| &cell.paragraphs)
+            .any(|paragraph| {
+                !paragraph.layout_lines_from_load && paragraph_text_was_reflowed(paragraph)
+            })
+    }
+
     /// 이 표나 자식 표에 이번 편집에서 다시 만든 칸 글줄이 있는가.
     /// 저장된 호스트의 끝과 현재 칸의 끝을 구분할 때 사용한다.
     pub(crate) fn has_edited_cell_lines(&self) -> bool {
@@ -2035,8 +2093,8 @@ impl Table {
         }
 
         // 새 셀 생성: 병합 셀에 의해 커버되지 않는 열에만
-        // 삽입 지점 아래 행의 셀을 템플릿으로 우선 사용 (헤더 행 대신 데이터 행)
-        // target_row 아래(+1)의 셀이 원래 데이터 행이므로 먼저 시도, 없으면 위(-1), 그래도 없으면 아무 셀
+        // 한컴은 위에 넣든 아래에 넣든 기준 행의 셀을 본뜬다. 그 자리를 덮는 기준 행 셀이 없으면
+        // 삽입 지점 아래(+1), 위(-1), 아무 셀 순서로 찾는다.
         // 옮긴 뒤 기준 행의 인덱스. 위에 넣으면 기준 행이 한 줄 내려간다.
         let base_row = if below { row_idx } else { target_row + 1 };
         for c in 0..self.col_count {
@@ -2065,6 +2123,14 @@ impl Table {
                     })
                     .flatten();
                 let template = merged
+                    .or_else(|| {
+                        self.cells.iter().find(|cell| {
+                            cell.col == c
+                                && cell.col_span == 1
+                                && cell.row <= base_row
+                                && cell.row.saturating_add(cell.row_span) > base_row
+                        })
+                    })
                     .or_else(|| {
                         self.cells.iter().find(|cell| {
                             cell.col == c
@@ -2168,6 +2234,20 @@ impl Table {
         let row_heights = self.get_row_heights();
         let new_col_width = col_widths[col_idx as usize];
 
+        // 한컴은 새 열을 기준 열의 세로 병합대로 만든다(2줄을 합친 셀 옆에는 2줄짜리 새 셀).
+        // 기준 열을 덮는 셀마다 시작 행과 행 span을 옮기기 전에 적어 둔다.
+        let mut base_spans: Vec<Option<(u16, u16)>> = vec![None; self.row_count as usize];
+        for cell in &self.cells {
+            if cell.col <= col_idx
+                && checked_table_span_end(cell.col, cell.col_span, "열")? > col_idx
+            {
+                let end = cell.row.saturating_add(cell.row_span).min(self.row_count);
+                for r in cell.row.min(self.row_count)..end {
+                    base_spans[r as usize] = Some((cell.row, end - cell.row));
+                }
+            }
+        }
+
         // 병합 셀 확장 + 기존 셀 시프트
         let mut covered_rows = vec![false; self.row_count as usize];
 
@@ -2192,17 +2272,40 @@ impl Table {
         }
 
         // 새 셀 생성: 병합 셀에 의해 커버되지 않는 행에만
-        // 삽입 지점 오른쪽 열의 셀을 템플릿으로 우선 사용, 없으면 왼쪽, 그래도 없으면 아무 셀
+        // 한컴은 왼쪽에 넣든 오른쪽에 넣든 기준 열의 셀을 본뜬다. 그 자리를 덮는 기준 열 셀이
+        // 없으면 삽입 지점 오른쪽, 왼쪽, 아무 셀 순서로 찾는다.
+        // 옮긴 뒤 기준 열의 인덱스. 왼쪽에 넣으면 기준 열이 한 칸 밀린다.
+        let base_col = if right { col_idx } else { target_col + 1 };
         for r in 0..self.row_count {
             if !covered_rows[r as usize] {
-                let height = row_heights[r as usize];
-                let template = self
-                    .cells
-                    .iter()
-                    .find(|cell| {
-                        cell.row == r
-                            && cell.row_span == 1
-                            && cell.col == target_col.saturating_add(1)
+                // 기준 열의 세로 병합 셀: 시작 행에서 한 번만 같은 줄 수로 만든다.
+                let span = match base_spans[r as usize] {
+                    Some((start, span)) if span > 1 => {
+                        if start != r {
+                            continue;
+                        }
+                        span
+                    }
+                    _ => 1,
+                };
+                let base = self.cells.iter().find(|cell| {
+                    cell.row <= r
+                        && cell.row.saturating_add(cell.row_span) > r
+                        && cell.col <= base_col
+                        && cell.col.saturating_add(cell.col_span) > base_col
+                });
+                // 합친 셀의 높이는 그 셀이 가진 값이 맞다. 행마다 나눈 높이는 추정일 수 있다.
+                let height = match base {
+                    Some(cell) if span > 1 => cell.height,
+                    _ => row_heights[r as usize],
+                };
+                let template = base
+                    .or_else(|| {
+                        self.cells.iter().find(|cell| {
+                            cell.row == r
+                                && cell.row_span == 1
+                                && cell.col == target_col.saturating_add(1)
+                        })
                     })
                     .or_else(|| {
                         if target_col > 0 {
@@ -2221,7 +2324,7 @@ impl Table {
                     // 행 r 이 전부 병합 셀이면 위 탐색이 모두 실패한다. 서식 0 짜리 셀을
                     // 만드느니 표의 아무 셀이나 템플릿으로 쓴다 (주석의 "아무 셀").
                     .or_else(|| self.cells.first());
-                let new_cell = if let Some(tpl) = template {
+                let mut new_cell = if let Some(tpl) = template {
                     let cell = Cell::new_from_template(target_col, r, new_col_width, height, tpl);
                     inherit(&cell, tpl);
                     cell
@@ -2229,6 +2332,7 @@ impl Table {
                     // 셀이 하나도 없는 표 — 상속원이 존재하지 않는 유일한 경우
                     Cell::new_empty(target_col, r, new_col_width, height, self.border_fill_id)
                 };
+                new_cell.row_span = span;
                 self.cells.push(new_cell);
             }
         }
@@ -2502,7 +2606,13 @@ impl Table {
 
         // 비주 셀을 제거하며 (한컴 오피스와 동일하게 셀을 실제로 제거) 그 문단을 통째로
         // 옮긴다. 컨트롤·필드 범위와 빈 문단도 그대로 간다. 빈 셀(컨트롤 없는 빈 문단
-        // 하나)만 보탤 내용이 없어 건너뛴다.
+        // 하나)만 보탤 내용이 없어 건너뛴다. 뒤 칸에 내용이 있으면 빈 주 셀도 같다.
+        let is_empty_cell = |cell: &Cell| {
+            matches!(
+                cell.paragraphs.as_slice(),
+                [para] if para.text.is_empty() && para.controls.is_empty()
+            )
+        };
         let mut extra_paragraphs: Vec<Paragraph> = Vec::new();
         self.cells.retain_mut(|cell| {
             if cell.col == start_col && cell.row == start_row {
@@ -2515,11 +2625,7 @@ impl Table {
             if !in_range {
                 return true; // 범위 밖 셀 유지
             }
-            let empty_cell = matches!(
-                cell.paragraphs.as_slice(),
-                [para] if para.text.is_empty() && para.controls.is_empty()
-            );
-            if !empty_cell {
+            if !is_empty_cell(cell) {
                 extra_paragraphs.append(&mut cell.paragraphs);
             }
             false
@@ -2546,6 +2652,9 @@ impl Table {
         primary.height = new_height;
 
         // 옮긴 문단 추가
+        if !extra_paragraphs.is_empty() && is_empty_cell(primary) {
+            primary.paragraphs.clear();
+        }
         for para in extra_paragraphs {
             primary.paragraphs.push(para);
         }
@@ -2692,6 +2801,32 @@ impl Table {
         m_cols: u16,
         equal_row_height: bool,
         merge_first: bool,
+    ) -> Result<(), String> {
+        self.split_cell_into_with_borders(
+            target_row,
+            target_col,
+            n_rows,
+            m_cols,
+            equal_row_height,
+            merge_first,
+            &mut |id, _| id,
+        )
+    }
+
+    /// `split_cell_into`와 같고 새 셀의 테두리 번호를 `border_of(원래 번호, 따를 변)`로 정한다.
+    ///
+    /// 원래 자리에 남는 첫 셀의 선은 그대로다. 옆으로 생긴 셀은 원래 셀의 오른쪽 선(표의
+    /// 맨 오른쪽 셀이면 왼쪽 선)을, 아래로 생긴 셀은 아래 선(표의 맨 아래 셀이면 위 선)을 따른다.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn split_cell_into_with_borders(
+        &mut self,
+        target_row: u16,
+        target_col: u16,
+        n_rows: u16,
+        m_cols: u16,
+        equal_row_height: bool,
+        merge_first: bool,
+        border_of: &mut dyn FnMut(u16, SplitBorderSide) -> u16,
     ) -> Result<(), String> {
         if n_rows < 1 || m_cols < 1 {
             return Err("분할 행/열 수는 1 이상이어야 합니다".to_string());
@@ -2889,6 +3024,18 @@ impl Table {
             }
         }
 
+        // 표의 격자는 아직 나누기 전이므로 여기서 끝 셀인지 가린다.
+        let col_side = if checked_table_span_end(target_col, cs, "열")? >= self.col_count {
+            SplitBorderSide::Left
+        } else {
+            SplitBorderSide::Right
+        };
+        let row_side = if checked_table_span_end(target_row, rs, "행")? >= self.row_count {
+            SplitBorderSide::Top
+        } else {
+            SplitBorderSide::Bottom
+        };
+
         // 주 셀(0,0) 축소
         let template = self.cells[cell_idx].clone();
         let primary = &mut self.cells[cell_idx];
@@ -2919,6 +3066,12 @@ impl Table {
                 let w = sub_widths[ci as usize];
                 let h = sub_heights[ri as usize];
                 let mut new_cell = Cell::new_from_template(c, r, w, h, &template);
+                if ri > 0 {
+                    new_cell.border_fill_id = border_of(new_cell.border_fill_id, row_side);
+                }
+                if ci > 0 {
+                    new_cell.border_fill_id = border_of(new_cell.border_fill_id, col_side);
+                }
                 new_cell.col_span = sub_cspans[ci as usize];
                 new_cell.row_span = sub_rspans[ri as usize];
                 if new_cell.raw_list_extra.len() >= 4 {
@@ -3050,6 +3203,31 @@ impl Table {
         m_cols: u16,
         equal_row_height: bool,
     ) -> Result<(), String> {
+        self.split_cells_in_range_with_borders(
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            n_rows,
+            m_cols,
+            equal_row_height,
+            &mut |id, _| id,
+        )
+    }
+
+    /// `split_cells_in_range`와 같고 새 셀의 테두리는 `split_cell_into_with_borders`처럼 정한다.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn split_cells_in_range_with_borders(
+        &mut self,
+        start_row: u16,
+        start_col: u16,
+        end_row: u16,
+        end_col: u16,
+        n_rows: u16,
+        m_cols: u16,
+        equal_row_height: bool,
+        border_of: &mut dyn FnMut(u16, SplitBorderSide) -> u16,
+    ) -> Result<(), String> {
         if n_rows < 1 || m_cols < 1 {
             return Err("분할 행/열 수는 1 이상이어야 합니다".to_string());
         }
@@ -3066,7 +3244,15 @@ impl Table {
                 if !self.cells.iter().any(|cell| cell.col == c && cell.row == r) {
                     continue;
                 }
-                self.split_cell_into(r, c, n_rows, m_cols, equal_row_height, false)?;
+                self.split_cell_into_with_borders(
+                    r,
+                    c,
+                    n_rows,
+                    m_cols,
+                    equal_row_height,
+                    false,
+                    border_of,
+                )?;
             }
         }
 

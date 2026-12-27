@@ -517,6 +517,13 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
                     - sp_b)
                     + 0.5;
 
+        // Deferred stored frames are materialized only when the column is
+        // flushed. Their occupied height still prevents a first body line
+        // from being forced onto an effectively full page (#9094).
+        let carried_frame_holds_body = st.current_items.is_empty()
+            && !st.page_start_stored_frames.is_empty()
+            && st.current_height > 0.0
+            && cumulative <= st.base_available_height() - reserve - sp_b + 0.5;
         let Some(fragment) = placement::plan_fragment(
             fmt,
             para_idx,
@@ -531,7 +538,7 @@ pub(super) fn place_split_paragraph_with_storage<S: crate::storage::Storage>(
             used_saved_tail_vpos_fit,
             require_full_advance,
             &st.current_items,
-            carried_notes_hold_body,
+            carried_notes_hold_body || carried_frame_holds_body,
         ) else {
             st.advance_column_or_new_page_with_storage(storage)?;
             if cursor_line == 0
@@ -749,6 +756,23 @@ pub(super) fn place_fitted_paragraph_with_storage<S: crate::storage::Storage>(
                 fmt.spacing_before,
                 st.current_height,
             )
+            .or_else(|| {
+                if !st.profile.hwpx_stored_layout()
+                    || st.profile.session_edited()
+                    || *para_index + 1 != para_idx
+                {
+                    return None;
+                }
+                crate::renderer::float_placement::split_hwpx_blank_successor_spacing(
+                    host,
+                    para,
+                    paragraphs.get(para_idx + 1)?,
+                    st.current_start_height,
+                    (fmt.spacing_before, fmt.spacing_after),
+                    st.current_height,
+                    dpi,
+                )
+            })
         }),
         _ => None,
     };
@@ -1408,6 +1432,7 @@ pub(super) fn prepare_fit_budget_with_storage<S: crate::storage::Storage>(
                         crate::renderer::float_placement::overflow_para_object_next_page_placement(
                             control,
                             host_top,
+                            false,
                             st.available_height(),
                             dpi,
                         )

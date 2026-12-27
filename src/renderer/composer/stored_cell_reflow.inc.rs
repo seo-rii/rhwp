@@ -227,6 +227,7 @@ pub(crate) fn recompose_stored_lines_in_frame_with_known_square_band_with_storag
                 inner_width_px,
                 styles,
                 &frame,
+                hwpx_stored_layout,
                 storage,
             )?
             || line_breaking::remeasured_equation_start_row(para).is_some()
@@ -999,15 +1000,17 @@ pub(crate) fn missing_lineseg_indented_cell_has_uniform_metrics_with_tracking(
 /// | 1440 초과 | 83,127 | 0.8% |
 ///
 /// 근거·재현: `mydocs/report/2026-08-28-cell-min-line-width.md`
-const HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT: i32 = 1440;
+pub(crate) const HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT: i32 = 1440;
 
 /// 문단 여백으로 하한보다 좁아진 칸에서 원본이 기록한 줄 상자다.
 ///
 /// #9709 원본 31쪽의 7pt 숫자·라벨 칸은 안쪽 폭이 약 1740HU이고
 /// 문단 왼쪽 여백은 1500HU다. 한/글은 안쪽 왼끝부터 1440HU로 줄을
 /// 저장하고 그 상자에 가운데 정렬한다. 여백을 다시 적용하면 700도
-/// 세 줄로 잘린다. 편집된 줄이나 실제 들여쓰기가 있는 줄은 제외한다.
+/// 세 줄로 잘린다. 편집된 줄은 제외한다. #8123의 HWP3 원본은 첫 줄
+/// 들여쓰기를 기록한 경우에도 이 상자를 사용한다.
 pub(crate) fn stored_minimum_cell_row_width(
+    policy: crate::model::provenance::StoredGeometryPolicy,
     paragraph: &Paragraph,
     content_width: f64,
     style: Option<&crate::renderer::style_resolver::ResolvedParaStyle>,
@@ -1015,18 +1018,33 @@ pub(crate) fn stored_minimum_cell_row_width(
 ) -> Option<i32> {
     let style = style?;
     let minimum = HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT;
-    (style.indent == 0.0
+    // 문서 #1293: HWP5에서 내보낸 HWPX도 같은 저장 행의 시작점과 폭을 가진다.
+    let narrowed_by_margin = (policy.hwp5_stored_rows || policy.hwp3_native)
         && style.margin_left > 0.0
-        && matches!(style.head_type, crate::model::style::HeadType::None)
         && crate::renderer::px_to_hwpunit(content_width, dpi) >= minimum
-        && ParagraphBox::content_for_style(content_width, Some(style), dpi).width_hwp() < minimum
+        && ParagraphBox::content_for_style(content_width, Some(style), dpi).width_hwp() < minimum;
+    // HWPX의 좁은 칸에서는 안 여백을 뺀 폭을 이미 최소 폭까지 넓혔다.
+    // 여러 줄 모두 그 폭으로 저장됐으면 음수 오른쪽 여백으로 다시 넓히지 않는다.
+    // 여유가 있는 칸은 음수 여백을 포함한 문단 폭을 그대로 쓴다.
+    let floored_before_margin = policy.hwpx_cell_geometry
+        && style.margin_left == 0.0
+        && style.margin_right < 0.0
+        && style.indent == 0.0
+        && !paragraph.cell_format_vpos_dirty
+        && paragraph.line_segs.len() > 1
+        && crate::renderer::px_to_hwpunit(content_width, dpi) == minimum;
+    ((narrowed_by_margin || floored_before_margin)
+        && !policy.requires_realign
+        && (style.indent == 0.0 || (policy.hwp3_native && style.indent > 0.0))
+        && matches!(style.head_type, crate::model::style::HeadType::None)
         && paragraph.controls.is_empty()
         && !paragraph.stored_text_partition_is_dirty()
         && !paragraph.line_segs.is_empty()
         && paragraph.line_segs.iter().all(|line| {
             line.column_start == 0
                 && line.segment_width == minimum
-                && line.tag & (LineSeg::TAG_IMPLEMENTATION_PROPERTY | LineSeg::TAG_INDENTATION) == 0
+                && line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
+                && (policy.hwp3_native || line.tag & LineSeg::TAG_INDENTATION == 0)
         }))
     .then_some(minimum)
 }

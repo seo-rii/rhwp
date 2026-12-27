@@ -789,7 +789,7 @@ fn exercise_native_formatting(
     let characters = Command::FormatCharacters(NativeCharacterFormatting {
         bold: Some(!bold),
         font_size: Some(new_size),
-        ..Default::default()
+        ..NativeCharacterFormatting::default()
     });
     let mut expected = before.clone();
     expected.characters[1] = (!bold, new_size);
@@ -919,12 +919,23 @@ fn native_formatting_validates_properties_and_selection_before_mutation() {
                 0,
                 Command::FormatCharacters(NativeCharacterFormatting {
                     font_size,
-                    ..Default::default()
+                    ..NativeCharacterFormatting::default()
                 })
             ),
             Err(NativeHostError::InvalidArgument(_))
         ));
     }
+    select(&mut editor, caret(0, 1));
+    assert!(matches!(
+        editor.execute_command(
+            0,
+            Command::FormatCharacters(NativeCharacterFormatting {
+                bold: Some(true),
+                ..NativeCharacterFormatting::default()
+            })
+        ),
+        Err(NativeHostError::InvalidArgument(_))
+    ));
     select(&mut editor, selected(position(0, 1), position(1, 1)));
     assert!(matches!(
         editor.execute_command(

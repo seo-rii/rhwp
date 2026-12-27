@@ -29,8 +29,6 @@ const CI_PULL_REQUEST_PATHS_IGNORE = [
   'CONVENTIONS.md',
   'GEMINI.md',
   'QWEN.md',
-  'README.md',
-  'README_EN.md',
   'ROADMAP.md',
   'SECURITY.md',
   'THIRD_PARTY.md',
@@ -106,6 +104,8 @@ const RENDER_DIFF_PULL_REQUEST_PATHS = [
   'ttfs/**',
   'scripts/renderer_baseline.py',
   'scripts/measure_render_diff_wasm.py',
+  'scripts/ci_render_build_cache.py',
+  'scripts/tests/test_ci_render_build_cache.py',
   'scripts/wasm-pack-locked.sh',
   'scripts/renderer_baseline_manifest.json',
   'scripts/ci-impact-classifier.cjs',
@@ -342,7 +342,7 @@ function isAllowedReviewFile(file) {
     !normalized.previous_filename.startsWith('mydocs/')
     || RENDER_CONTRACT_DOC_PATHS.has(normalized.previous_filename)
   )) return false;
-  if (normalized.filename === 'AGENTS.md' || normalized.filename === 'CLAUDE.md') {
+  if (['AGENTS.md', 'CLAUDE.md', 'README.md', 'README_EN.md'].includes(normalized.filename)) {
     return !normalized.previous_filename
       && (normalized.status === 'added' || normalized.status === 'modified');
   }

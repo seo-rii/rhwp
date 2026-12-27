@@ -7,6 +7,7 @@ mod initial_fields;
 mod legacy_font_outlines;
 mod metafile_fonts;
 mod nested_row_page_starts;
+mod published_cell_origins;
 mod reflowed_table_frames;
 mod section_activation;
 mod stale_table_heights;
@@ -407,6 +408,7 @@ impl DocumentCore {
         // [#4813] 손상 입력 DoS 방어 — 파싱 직후, compose/pagination/layout 이 저장
         // line_seg 를 소비하기 전에 물리적으로 불가능한 과다 line_seg 배열을 제거한다.
         Self::drop_corrupt_oversized_linesegs(&mut document);
+        crate::document_core::queries::field_query::refresh_current_date_fields(&mut document)?;
         crate::renderer::equation::document_alignment::prepare(&mut document);
 
         // 저장 줄을 재조판하기 전에 물리 셀 프레임을 공통 모델에 복구한다.
@@ -473,6 +475,7 @@ impl DocumentCore {
             },
         )
         .map_err(storage_error)?;
+        crate::renderer::style_resolver::apply_original_hft_spaces(&document, &mut styles);
         // [#7051] 계보 신호가 없는 저장본은 저장 줄 사다리로 HFT ASCII 반각 조판을 판정한다.
         // 편집 중 판정이 흔들리지 않도록 로드 시 한 번만 내린다.
         if !styles.hft_ascii_halfwidth {
@@ -716,6 +719,7 @@ impl DocumentCore {
         // 로드 경로의 모델 보정 차이로 죽는다(honbo-save imgDim 실측). 이 지점
         // 이후 본문 변경은 편집 명령(raw_stream 무효화 동반) 또는 공개 모델 직접
         // 변경(봉인이 잡아야 할 대상)뿐이다.
+        grown_table_heights::mark_loaded_cell_lines(&mut doc.document);
         doc.document.seal_body_raw_provenance();
         if !keep_opening() {
             return Ok(None);
@@ -969,6 +973,61 @@ impl DocumentCore {
         }
     }
 
+    /// 로드 뒤 호환 세대를 바꾸면 본문 글자의 전진폭도 바뀐다.
+    /// 이전 세대의 줄 경계를 새 글꼴 폭에 그대로 적용하지 않는다.
+    pub(crate) fn refresh_inline_rows_after_compat_change(&mut self) -> bool {
+        let profile = self.document.layout_profile();
+        if profile.session_edited()
+            || !(profile.hwpx_stored_layout() || profile.hwp5_stored_pagination_layout())
+        {
+            return false;
+        }
+        let mut changed = false;
+        for section in &mut self.document.sections {
+            if section.section_def.cell_grid().is_some() {
+                continue;
+            }
+            let mut columns = crate::model::page::ColumnDef::default();
+            for para in &mut section.paragraphs {
+                for control in &para.controls {
+                    if let Control::ColumnDef(def) = control {
+                        columns = def.clone();
+                    }
+                }
+                if columns.column_count > 1
+                    || para.line_segs.len() < 2
+                    || !para
+                        .controls
+                        .iter()
+                        .any(|ctrl| matches!(ctrl, Control::Table(_)))
+                {
+                    continue;
+                }
+                let layout = PageLayoutInfo::from_page_def(
+                    &section.section_def.page_def,
+                    &columns,
+                    self.dpi,
+                );
+                let width = layout
+                    .column_areas
+                    .first()
+                    .map_or(layout.body_area.width, |c| c.width);
+                let frame = ParagraphBox::body_for_style(
+                    width,
+                    self.styles.para_styles.get(para.para_shape_id as usize),
+                    self.dpi,
+                );
+                changed |= crate::renderer::composer::refresh_inline_table_row_boundaries(
+                    para,
+                    &frame,
+                    &self.styles,
+                    self.dpi,
+                );
+            }
+        }
+        changed
+    }
+
     /// lineSegArray가 없는(line_height=0) 문단에 대해 합성 LineSeg를 생성한다.
     ///
     /// HWPX 파일에서 `<hp:lineSegArray>`가 누락된 문단은 모든 LineSeg 필드가 0으로
@@ -1161,7 +1220,12 @@ impl DocumentCore {
                     && current_single_column
                     && !stored_for_other_width
                     && cell_grid.is_none()
-                    && (crate::renderer::composer::reflow_overfull_terminal_inline_shape(
+                    && (crate::renderer::composer::reflow_overfull_leading_inline_shape(
+                        para,
+                        &paragraph_box,
+                        styles,
+                        dpi,
+                    ) || crate::renderer::composer::reflow_overfull_terminal_inline_shape(
                         para,
                         &paragraph_box,
                         styles,
@@ -1211,6 +1275,14 @@ impl DocumentCore {
                     }
                     changed_body_lines[pi] = true;
                     reflowed_paras.insert(pi);
+                } else if source_table_frames && current_single_column && cell_grid.is_none() {
+                    // 가로 경계만 바뀌면 같은 쪽의 저장 세로 원점을 다시 계산하지 않는다.
+                    crate::renderer::composer::refresh_inline_table_row_boundaries(
+                        para,
+                        &paragraph_box,
+                        styles,
+                        dpi,
+                    );
                 }
 
                 // HWPX: TAC 표가 있는 문단의 LINE_SEG lh 보정
@@ -1334,33 +1406,38 @@ impl DocumentCore {
                                 {
                                     cell_para.replace_line_segs(Vec::new());
                                 }
-                                if Self::needs_line_seg_reflow_in_scope(
-                                    cell_para,
-                                    inc,
-                                    section_sized,
-                                ) {
+                                let short_picture_row = !profile.session_edited()
+                                    && !profile.hwp3_layout()
+                                    && !cell_diagonal
+                                    && cell.text_direction == 0
+                                    && Self::stored_cell_picture_line_is_too_short(cell_para);
+                                if short_picture_row
+                                    || Self::needs_line_seg_reflow_in_scope(
+                                        cell_para,
+                                        inc,
+                                        section_sized,
+                                    )
+                                {
                                     // 셀 내용 상자 — 열이 없으므로 원점은 셀 왼쪽
                                     // 끝이고 기하 피치를 적용하지 않는다. 스냅하면
                                     // 표 소유자가 이미 확정한 셀 폭을 흔든다.
-                                    reflow_line_segs(
-                                        cell_para,
-                                        // [#7407] 칸 내용 상자도 본문과 **같은** 문단 여백 계약을 쓴다. 여백을 빼지
-                                        // 않으면 같은 문단이 본문일 때와 칸일 때 다른 상자를 받는다 — 칸 31 에서
-                                        // 줄 폭이 한/글의 39208 대신 40808 이 되어 줄마다 한 글자를 더 먹었다.
-                                        ParagraphBox::content_for_style(
-                                            cell_inner_width,
-                                            styles
-                                                .para_styles
-                                                .get(cell_para.para_shape_id as usize),
-                                            dpi,
-                                        )
-                                        .with_line_wrap_squeeze(
-                                            cell.line_wrap
-                                                == crate::model::table::CELL_LINE_WRAP_SQUEEZE,
-                                        ),
-                                        styles,
+                                    // [#7407] 칸 내용 상자도 본문과 같은 문단 여백 계약을 쓴다.
+                                    let frame = ParagraphBox::content_for_style(
+                                        cell_inner_width,
+                                        styles.para_styles.get(cell_para.para_shape_id as usize),
                                         dpi,
+                                    )
+                                    .with_line_wrap_squeeze(
+                                        cell.line_wrap
+                                            == crate::model::table::CELL_LINE_WRAP_SQUEEZE,
                                     );
+                                    if !short_picture_row
+                                        || !Self::reflow_terminal_cell_picture(
+                                            cell_para, &frame, styles, dpi,
+                                        )
+                                    {
+                                        reflow_line_segs(cell_para, frame, styles, dpi);
+                                    }
                                 }
                                 if include_cell_empty && !include_empty {
                                     Self::reflow_nested_native_empty_cell_paragraphs(
@@ -2150,6 +2227,58 @@ impl DocumentCore {
         Self::needs_line_seg_reflow_in_scope(para, include_empty, false)
     }
 
+    /// #10789. 그림을 인라인으로 바꾸기 전의 글줄이 HWP에 남으면 그림을 담을 높이가 없다.
+    /// 그림이 소유한 줄의 높이가 실제 점유 높이보다 작을 때만 기존 줄을 다시 채운다.
+    fn stored_cell_picture_line_is_too_short(para: &Paragraph) -> bool {
+        let [Control::Picture(picture)] = para.controls.as_slice() else {
+            return false;
+        };
+        if !picture.common.treat_as_char || picture.caption.is_some() || para.line_segs.len() < 2 {
+            return false;
+        }
+        let Some(index) = crate::renderer::composer::control_slot_line_index(para, 0) else {
+            return false;
+        };
+        let line = &para.line_segs[index];
+        // 편집 직전의 합성 줄도 HWP에 보존되므로 출처 대신 실제 점유 높이를 비교한다.
+        line.line_height > 0
+            && crate::renderer::composer::inline_picture_occupied_size_hu(picture).1
+                > line.line_height
+    }
+
+    /// #10789. 맨 끝의 그림은 앞줄과의 경계부터 다시 채운다. 이미 같은 상자로
+    /// 조판된 앞부분까지 다시 나누면 그림과 무관한 글자의 줄 소속도 달라진다.
+    fn reflow_terminal_cell_picture(
+        para: &mut Paragraph,
+        frame: &ParagraphBox,
+        styles: &ResolvedStyleSet,
+        dpi: f64,
+    ) -> bool {
+        let Some(index) = crate::renderer::composer::control_slot_line_index(para, 0) else {
+            return false;
+        };
+        let extent = frame.effective();
+        if index < 2
+            || index + 1 != para.line_segs.len()
+            || para.control_text_positions()[0] != para.text.chars().count()
+            || para.line_segs.iter().any(|line| {
+                line.column_start != extent.start || line.segment_width != extent.end - extent.start
+            })
+        {
+            return false;
+        }
+        let kept = index - 1;
+        let start = para.line_segs[kept].text_start;
+        crate::renderer::composer::reflow_line_segs_from(
+            para,
+            kept,
+            start,
+            frame.clone(),
+            styles,
+            dpi,
+        )
+    }
+
     /// 단일 일반 글자모양보다 큰 옛 글자 상자가 줄·텍스트 높이에 함께 남은 경우만 재구성한다.
     /// 텍스트 부분 높이는 실제 글꼴 테두리를 포함해 em보다 클 수 있으므로,
     /// 그 값만으로 정상 저장 줄을 무효화하지 않는다.
@@ -2189,9 +2318,12 @@ impl DocumentCore {
         {
             return false;
         }
-        let height = i64::from(shape.layout_base_size()) * i64::from(relative) / 100;
+        // 한/글은 상대크기가 100보다 작아도 줄 높이에 기준 크기를 적는다(16pt·94% 글의 줄은 1600).
+        let base = i64::from(shape.layout_base_size());
+        let height = base.max(base * i64::from(relative) / 100);
+        let line_height = i64::from(line.line_height);
         // 정수 HWPUNIT 변환의 반올림 한 단위만 허용한다.
-        line.text_height == line.line_height && i64::from(line.line_height) > height + 1
+        line.is_em_box() && line.text_height == line.line_height && line_height > height + 1
     }
 
     /// [#4898] `section_has_sized_lineseg` 는 **이 구역의 lineseg 가 배치 권위를 갖는가**다.
@@ -2275,6 +2407,85 @@ impl DocumentCore {
                 .any(|paragraph| paragraph.text.chars().any(|ch| !ch.is_whitespace()))
     }
 
+    /// #10788. 칸 안의 어울림 그림은 본문과 같은 배제 상자로 글줄을 나눈다.
+    /// 저장된 줄이 이미 그림 옆으로 좁아진 경우에는 그 줄의 배치를 보존한다.
+    pub(super) fn project_cell_square_picture_band(
+        paragraphs: &mut [Paragraph],
+        width: f64,
+        edited: Option<usize>,
+        styles: &ResolvedStyleSet,
+        dpi: f64,
+    ) -> bool {
+        use crate::model::shape::{HorzRelTo, TextWrap, VertRelTo};
+        let mut floats = paragraphs.iter().enumerate().flat_map(|(index, para)| {
+            para.controls
+                .iter()
+                .filter(|c| control_owns_body_band(c))
+                .map(move |c| (index, c))
+        });
+        let Some((host, Control::Picture(picture))) = floats.next() else {
+            return false;
+        };
+        let common = &picture.common;
+        if floats.next().is_some()
+            || common.text_wrap != TextWrap::Square
+            || common.vert_rel_to != VertRelTo::Para
+            || !matches!(common.horz_rel_to, HorzRelTo::Para | HorzRelTo::Column)
+            || picture.caption.is_some()
+            || edited.is_some_and(|index| index < host)
+            || !paragraphs[host..]
+                .iter()
+                .any(|para| !para.text.trim().is_empty())
+        {
+            return false;
+        }
+        let Some(band) = crate::renderer::composer::layout_container_picture_band(
+            paragraphs, host, width, styles, dpi, false,
+        ) else {
+            return false;
+        };
+        let range = band.paragraph_range;
+        if edited.is_some_and(|index| !range.contains(&index))
+            || !Self::picture_band_flows_text_beside(
+                &paragraphs[range.clone()],
+                &band.line_segs,
+                width,
+                styles,
+                dpi,
+            )
+        {
+            return false;
+        }
+        if edited.is_none()
+            && paragraphs[range.clone()].iter().any(|para| {
+                let frame = ParagraphBox::body_for_style(
+                    width,
+                    styles.para_styles.get(para.para_shape_id as usize),
+                    dpi,
+                )
+                .effective();
+                !crate::renderer::para_has_no_stored_line_segs(para)
+                    && para.line_segs.iter().any(|line| {
+                        crate::renderer::composer::row_is_carved_from_box(
+                            line.column_start,
+                            line.segment_width,
+                            &frame,
+                        )
+                    })
+            })
+        {
+            return false;
+        }
+        for (para, (rows, spaces)) in paragraphs[range]
+            .iter_mut()
+            .zip(band.line_segs.into_iter().zip(band.space_metrics))
+        {
+            para.publish_float_band_rows(rows, spaces);
+            para.cell_lines_edited |= edited.is_some();
+        }
+        true
+    }
+
     /// 그림 밴드가 실제로 그림 옆에 글을 흘리는가.
     ///
     /// host 빈 줄이 그림 옆(밴드 원점)에 남고, 뒤 문단의 글줄 하나 이상이 그림 옆 좁은 폭으로
@@ -2305,7 +2516,6 @@ impl DocumentCore {
             && band_paragraphs
                 .iter()
                 .zip(rows)
-                .skip(1)
                 .any(|(paragraph, paragraph_rows)| {
                     let paragraph_box = crate::renderer::composer::ParagraphBox::body_for_style(
                         width,
@@ -2405,6 +2615,15 @@ impl DocumentCore {
                             .max(0.0)
                                 * dpi
                                 / 7200.0;
+                            if admit_stored {
+                                Self::project_cell_square_picture_band(
+                                    &mut cell.paragraphs,
+                                    content_width,
+                                    None,
+                                    styles,
+                                    dpi,
+                                );
+                            }
                             Self::project_container_float_bands(
                                 &mut cell.paragraphs,
                                 content_width,
@@ -4150,6 +4369,9 @@ impl DocumentCore {
         } else {
             Cow::Borrowed(&self.document)
         };
+        if self.needs_published_cell_origins(&projected) {
+            self.write_published_cell_origins(projected.to_mut());
+        }
         // [#8941] 실제 저장과 검증 기대값이 같은 사본에서 삭제된 그림만 제거한다.
         if self.needs_bin_data_pruning(&projected) {
             self.prune_edit_orphaned_bin_data(projected.to_mut(), false);
@@ -4973,14 +5195,15 @@ impl DocumentCore {
             // 리터럴로 나간다(한글 2022 오라클 실측: x2x 26 · x2h 27 경로).
             //
             // 같은 함정이 소프트 하이픈(비트 24)·고정폭 빈칸(비트 31)에도 있다 —
-            // 고정폭 빈칸은 `hwpx_to_hwp.rs` 의 `materialize_fixed_width_space_control` 이
-            // 지워진 비트를 나중에 다시 세우는 방식으로 우회하고 있다.
+            // 고정폭 빈칸 비트(0x1F)까지 함께 보존해야 HWPX 재열기 후 내부 복사·붙여넣기에서도
+            // `<hp:fwSpace/>` 제어 출처가 리터럴 U+2007로 강등되지 않는다.
             mask | (para.control_mask & REPRESENTATION_ORIGIN_MASK)
         }
 
         /// 파서만 알 수 있는 **표기 출처** 비트 — 재계산으로 되살릴 수 없으므로 보존한다.
-        /// 묶음 빈칸(0x1E, #5174)과 소프트 하이픈 요소(0x18, #7993)를 파서가 세운다.
-        const REPRESENTATION_ORIGIN_MASK: u32 = (1u32 << 0x001E) | (1u32 << 0x0018);
+        /// 고정폭 빈칸 요소(0x1F, #4675), 묶음 빈칸(0x1E, #5174), 소프트 하이픈 요소(0x18, #7993)를 파서가 세운다.
+        const REPRESENTATION_ORIGIN_MASK: u32 =
+            (1u32 << 0x001F) | (1u32 << 0x001E) | (1u32 << 0x0018);
 
         fn process_para(para: &mut Paragraph) {
             if para.char_shapes.is_empty() {

@@ -1411,7 +1411,20 @@ fn accessibility_retained_bytes(snapshot: &NativeAccessibilitySnapshot) -> usize
             .saturating_add(node.key.capacity())
             .saturating_add(node.text.capacity())
             .saturating_add(position_bytes(&node.start))
-            .saturating_add(position_bytes(&node.end));
+            .saturating_add(position_bytes(&node.end))
+            .saturating_add(
+                node.page_bounds
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<
+                        crate::document_core::native_interaction::NativeInteractionBounds,
+                    >()),
+            )
+            .saturating_add(node.page_fragment.as_ref().map_or(0, |fragment| {
+                fragment
+                    .inline_offsets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>())
+            }));
     }
     if let Some(selection) = &snapshot.selection {
         bytes = bytes

@@ -19,6 +19,9 @@ flutter:
     - assets/editing-actions.json
   plugin:
     platforms:
+      android:
+        package: kr.rhwp.raster
+        pluginClass: RhwpRasterPlugin
       linux:
         pluginClass: RhwpTexturePlugin
       macos:
