@@ -33,6 +33,7 @@ pub(super) mod flow_table;
 pub(super) mod host_wrap;
 pub(super) mod mixed_host_line;
 pub(super) mod order;
+pub(super) mod overlay_blank_run;
 pub(super) mod paragraph_flow;
 pub(super) mod physical_tac;
 pub(super) mod shape_flow;
@@ -642,6 +643,7 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
                 crate::renderer::float_placement::overflow_para_object_next_page_placement(
                     ctrl,
                     host_top,
+                    false,
                     st.available_height(),
                     dpi,
                 )
@@ -772,6 +774,7 @@ pub(super) fn place_table_host_shape_with_storage<S: crate::storage::Storage>(
     if let Some((top, height)) = below_own_lines {
         st.add_visible_float_exclusion(super::VisibleFloatExclusion {
             para_index: para_idx,
+            table_index: None,
             top,
             bottom: top + height,
         });
