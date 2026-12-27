@@ -130,7 +130,37 @@ pub(crate) fn alloc_record_buf(length: usize) -> Result<Vec<u8>, io::Error> {
     Ok(vec![0u8; length])
 }
 
-/// 외부 입력 count (예: `point_count: u32`) 를 `Vec::with_capacity` 인자로 쓰기 전 검증.
+/// 선언 길이의 실제 바이트를 읽는다. 잘린 입력의 선언 길이만으로 큰 버퍼를 만들지 않는다.
+pub(crate) fn read_record_buf<R: Read>(
+    reader: &mut R,
+    length: usize,
+) -> Result<Vec<u8>, io::Error> {
+    check_record_count(length)?;
+    let mut data = Vec::new();
+    reader.take(length as u64).read_to_end(&mut data)?;
+    if data.len() != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated HWP3 record",
+        ));
+    }
+    Ok(data)
+}
+
+/// 슬라이스 커서는 남은 바이트가 확정되어 있으므로 할당 전에 확인한다.
+fn read_cursor_record_buf(reader: &mut Cursor<&[u8]>, length: usize) -> Result<Vec<u8>, io::Error> {
+    if length as u64 > (reader.get_ref().len() as u64).saturating_sub(reader.position()) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated HWP3 record",
+        ));
+    }
+    let mut data = alloc_record_buf(length)?;
+    reader.read_exact(&mut data)?;
+    Ok(data)
+}
+
+/// 외부 입력 바이트 크기를 할당 전에 검증한다.
 /// count > cap 일 때 graceful Err 반환 (#877).
 pub(crate) fn check_record_count(count: usize) -> Result<(), io::Error> {
     if count > HWP3_MAX_RECORD_SIZE {
@@ -930,6 +960,7 @@ fn convert_para_shape_with_layout_contract(
         };
         tab_items.push(crate::model::style::TabItem {
             position: hwp3_tab_position_to_ir(t.position),
+            hwpx_case_position_char: false,
             tab_type: t.tab_type,
             fill_type,
         });
@@ -1539,13 +1570,10 @@ fn parse_hwp3_object_dispatch(
         let caption_pos = (&info_buf[70..72]).read_u16::<LittleEndian>().unwrap_or(0);
 
         let mut cells = Vec::new();
-        let mut cell_buf = match alloc_record_buf(27 * (cell_count as usize)) {
+        let cell_buf = match read_cursor_record_buf(body_cursor, 27 * (cell_count as usize)) {
             Ok(b) => b,
             Err(_) => return Ok(Some(true)),
         };
-        if let Err(_) = body_cursor.read_exact(&mut cell_buf) {
-            return Ok(Some(true));
-        }
 
         // 격자 경계는 셀 왼쪽 변 x 전부(허용치 없음)와 표 오른쪽 끝, 위쪽 변 y 전부와 표 아래쪽 끝이다.
         // 오른쪽·아래쪽 변은 경계를 만들지 않는다 — 셀 높이 합이 틀보다 짧은 칸이 가짜 행을 만들고,
@@ -1712,6 +1740,24 @@ fn parse_hwp3_object_dispatch(
                 use_decrypted_layout_contract,
             )?;
             cell.paragraphs = nested;
+            // HWP3 원본에는 HWP5형 수평 줄 상자가 없다. 좁은 칸에서 문단
+            // 여백이 가용 폭을 모두 먹으면 한/글은 문단 왼쪽 여백을 풀고
+            // 1440HU 최소 상자를 합성한다. 명시적인 들여쓰기 표식은 남긴다.
+            let inner_width = w - i32::from(cell_padding_left) - i32::from(cell_padding_right);
+            let minimum = crate::renderer::composer::HANGUL_MIN_CELL_LINE_WIDTH_HWPUNIT;
+            for paragraph in &mut cell.paragraphs {
+                if paragraph.controls.is_empty() && inner_width >= minimum {
+                    if let Some(shape) = doc_para_shapes.get(paragraph.para_shape_id as usize) {
+                        let (_, width) = hwp3_para_line_box(Some(shape), inner_width);
+                        if shape.margin_left > 0 && width < minimum {
+                            for line in &mut paragraph.line_segs {
+                                line.column_start = 0;
+                                line.segment_width = minimum;
+                            }
+                        }
+                    }
+                }
+            }
             // HWP5 계약: 모든 셀 LIST_HEADER 는 최소 1개 문단을 가져야 한다. 빈 셀
             // (nPara=0)을 방출하면 한글 2022 가 LIST_HEADER 뒤 다음 레코드를 문단으로
             // 오독해 문서 전체 개방을 거부한다(크롤 빈티지 5986748 표 셀 COM 이등분:
@@ -2013,13 +2059,10 @@ fn parse_hwp3_object_dispatch(
         let n_ext = n_ext_from_buf;
 
         // [Task #877] garbage length 로 인한 거대 alloc → WASM panic 방지.
-        let mut ext_buf = match alloc_record_buf(n_ext as usize) {
+        let ext_buf = match read_cursor_record_buf(body_cursor, n_ext as usize) {
             Ok(b) => b,
             Err(_) => return Ok(Some(true)),
         };
-        if let Err(_) = body_cursor.read_exact(&mut ext_buf) {
-            return Ok(Some(true));
-        }
 
         let pic_type = info_buf[74];
         if pic_type == 0 || pic_type == 1 || pic_type == 2 {
@@ -2286,13 +2329,10 @@ fn parse_hwp3_object_dispatch(
         // header_val1 = n (필드 코드 세부 정보 길이).
         // 현재 8 byte (ch + dword + ch close) 소비 완료, 추가 n bytes 소비.
         if header_val1 > 0 {
-            let mut field_data = match alloc_record_buf(header_val1 as usize) {
+            let field_data = match read_cursor_record_buf(body_cursor, header_val1 as usize) {
                 Ok(b) => b,
                 Err(_) => return Ok(Some(true)),
             };
-            if let Err(_) = body_cursor.read_exact(&mut field_data) {
-                return Ok(Some(true));
-            }
             // [#3050] field_data 는 상호참조(ch==29)와 같은 계약으로 info_buf 에만
             // 실어 보내고, Control::Field 생성은 호출자 tail 에서 한 번만 한다.
             // 이 분기에서 직접 push 하면 tail 캐치올(`else`)이 Control::Unknown 을
@@ -2694,7 +2734,10 @@ fn parse_object_control_char(
         ));
     } else {
         controls.push(crate::model::control::Control::Unknown(
-            crate::model::control::UnknownControl { ctrl_id: ch as u32 },
+            crate::model::control::UnknownControl {
+                ctrl_id: ch as u32,
+                ..Default::default()
+            },
         ));
     }
     ctrl_data_records.push(None);
@@ -2875,13 +2918,17 @@ fn parse_field_control_char(
                         )
                     } else {
                         crate::model::control::Control::Unknown(
-                            crate::model::control::UnknownControl { ctrl_id: ch as u32 },
+                            crate::model::control::UnknownControl {
+                                ctrl_id: ch as u32,
+                                ..Default::default()
+                            },
                         )
                     }
                 }
                 _ => {
                     crate::model::control::Control::Unknown(crate::model::control::UnknownControl {
                         ctrl_id: ch as u32,
+                        ..Default::default()
                     })
                 }
             };
@@ -3226,7 +3273,10 @@ fn parse_simple_control_char(
                 utf16_len += 8;
                 text_string.push('\u{FFFC}');
                 controls.push(crate::model::control::Control::Unknown(
-                    crate::model::control::UnknownControl { ctrl_id: ch as u32 },
+                    crate::model::control::UnknownControl {
+                        ctrl_id: ch as u32,
+                        ..Default::default()
+                    },
                 ));
                 ctrl_data_records.push(None);
             }
@@ -4809,12 +4859,10 @@ fn parse_hwp3_inner(
     }
 
     let max_id = pic_name_to_id.values().max().copied().unwrap_or(0);
+    // 그림 번호마다 연결 레코드 자리를 먼저 채우고, 문서 안에 담긴 그림이 제 자리를 덮는다.
+    // 남은 자리(연결 그림)는 저장 스트림이 없다(`is_link_slot` — 저장할 때 건너뛴다).
     let mut doc_bin_data_content: Vec<crate::model::bin_data::BinDataContent> = (0..max_id)
-        .map(|_| crate::model::bin_data::BinDataContent {
-            id: 0,
-            extension: String::new(),
-            data: Vec::new().into(),
-        })
+        .map(|_| crate::model::bin_data::link_slot())
         .collect();
 
     for content in temp_bin_data_content {

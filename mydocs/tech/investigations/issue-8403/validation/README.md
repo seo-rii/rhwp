@@ -48,7 +48,7 @@ SHA는 `rebase/candidate/original-font-evidence.json`에 있다. 글꼴 바이�
 최적화 fresh WASM의 SHA-256은
 `17942ab2a5243aa9be2aea558c7449519b3607ca20368c1c94eee41cb1c52f69`다.
 시각·저장·편집·실패 후 복구 및 로컬 자동 검증을 완료했다. 전체 회귀의 기존 SVG reader
-4건은 기대값을 유지해 보정한 뒤 해당 모듈을 재검증했다. [완료 보고서](../../../../report/task_m100_8403_report.md)와
+4건은 기대값을 유지해 보정한 뒤 해당 모듈을 재검증했다. [완료 보고서](../../../../report/archives/task_m100_8403_report.md)와
 `local-validation-final.json`에 최초 전체 실행과 보정 뒤 결과를 구분했다.
 
 ## 전쪽 결과
@@ -117,7 +117,7 @@ PNG 해시 대조를 기록했다. Native 거절 결과는
 
 `*-first-sha256.txt`, `native-fixture-sha256.txt`, `native-negative-results.json`은 초기 구현의
 이력이다. 최초 원본 1쪽 88.11%, 첫 WASM HWP 패턴 98.91%, 이후 발견한 색상 crop 오류는
-[작업 기록](../../../../working/task_m100_8403_visual_gate.md)에 구분했다. 최종 판정에 초기
+[작업 기록](../../../../working/archives/task_m100_8403_visual_gate.md)에 구분했다. 최종 판정에 초기
 산출물의 통과를 대신 사용하지 않는다.
 
 최적화한 fresh WASM을 Studio에 적용한 뒤 실행한다.

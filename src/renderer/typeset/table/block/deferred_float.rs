@@ -11,7 +11,12 @@ use crate::renderer::hwpunit_to_px;
 use crate::renderer::pagination::PageItem;
 use crate::renderer::typeset::{DeferredStoredFrameControl, DeferredStoredFrameKind, TypesetState};
 
-pub(super) fn try_defer(st: &mut TypesetState, input: BlockTableInput<'_>, dpi: f64) -> bool {
+pub(super) fn try_defer(
+    st: &mut TypesetState,
+    input: BlockTableInput<'_>,
+    below_crossed_band: Option<f64>,
+    dpi: f64,
+) -> bool {
     let BlockTableInput {
         para,
         table,
@@ -44,26 +49,70 @@ pub(super) fn try_defer(st: &mut TypesetState, input: BlockTableInput<'_>, dpi: 
     // 계속 흘린다. 이때는 쪽 영역 제한 여부와 무관하다(한컴독스 Print, 생성 대조군
     // `samples/issue7620/b-rowbreak-bottom-margin-overflow.hwp` 1쪽 뒤 문단 · 2쪽 표).
     // 한 행이라도 들어가면 기존 분할 경로가 행 경계에서 나눈다(같은 대조 40행 표).
-    let rowbreak_without_first_unit = table.layout_page_break() == TablePageBreak::RowBreak
+    let saved_host = saved_host_matches_current_frame(st, input, dpi);
+    let defer_rowbreak = table.layout_page_break() == TablePageBreak::RowBreak
         && input.mt.is_some_and(|mt| {
             let outer_top = hwpunit_to_px(i32::from(table.outer_margin_top), dpi);
             let outer_bottom = hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi);
             let first_unit = mt.min_first_line_height_for_row(0, 0.0) + mt.max_padding_for_row(0);
             let whole = outer_top + ft.effective_height + outer_bottom;
-            first_unit > 0.0
+            let first_unit_does_not_fit = first_unit > 0.0
                 && st.current_height + fmt.spacing_before + outer_top + first_unit + outer_bottom
-                    > st.available_height()
+                    > st.available_height();
+            // 저장 사다리가 호스트 줄 바로 뒤에 본문이 같은 쪽에 남았음을 증명하면
+            // 첫 행만 들어가더라도 개체 전체가 다음 쪽을 소유한다 (#9387).
+            let stored_body_follows_host = saved_host
+                && input
+                    .paragraphs_all
+                    .get(para_idx + 1)
+                    .is_some_and(crate::renderer::layout::para_has_non_whitespace_text)
+                && !crate::renderer::typeset::rowbreak_table_has_internal_saved_vpos_reset(table);
+            (first_unit_does_not_fit || stored_body_follows_host)
                 && whole <= st.base_available_height()
         });
+    let table_top = hwpunit_to_px(i32::from(table.outer_margin_top), dpi);
+    let bottom =
+        table_top + ft.effective_height + hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi);
+    // [#10691] 다른 표의 띠 아래로 내려간 표가 남은 자리에 들지 않으면, 한/글은 나눔 속성과 세로
+    // offset 에 상관없이 표 전체를 다음 쪽 위로 옮기고 호스트와 뒤 글줄은 현재 쪽에 계속 흘린다.
+    // 한 쪽보다 큰 표는 이월 상자로 나눌 수 없어 띠 아래에서 나누는 기존 경로에 둔다.
+    let below_crossed_band = below_crossed_band.filter(|_| {
+        input.is_first_placed
+            && input.is_last_placed
+            && para
+                .controls
+                .iter()
+                .filter(|control| !control_leaves_table_anchor_empty(control))
+                .count()
+                == 1
+            && bottom <= st.base_available_height()
+    });
+    // [#8651] 문단 기준 세로 offset 은 개체가 호스트와 같은 쪽에 있을 때의 원점이다.
+    // 저장 사다리가 뒤 본문을 호스트 줄 바로 다음에 둔 경우(= 개체가 이 쪽 흐름을 밀지
+    // 않고 다음 쪽으로 이월됨)에만 양수 offset 을 허용한다. 이월된 표는 offset 을 버리고
+    // 다음 쪽 본문 위 + 바깥 위 여백에 놓인다(docs#817, 한/글 2024 13.0.0.4225 Print:
+    // offset 1450HU=19.3px 표의 괘선이 rhwp 의 offset 적용 위치보다 20px 위, 괘선 간격 동일).
+    // 음수 offset 과 계산 호스트 경로의 offset 은 독립 근거가 없어 기존처럼 제외한다.
+    let vertical_offset = signed_hwpunit(table.common.vertical_offset);
+    let current_page_offset = if below_crossed_band.is_some() {
+        0.0
+    } else if vertical_offset > 0 && saved_host {
+        hwpunit_to_px(vertical_offset, dpi)
+    } else if vertical_offset == 0 {
+        0.0
+    } else {
+        return false;
+    };
     if st.col_count != 1
         || !(table.layout_page_break() == TablePageBreak::None && table.common.flow_with_text
-            || rowbreak_without_first_unit)
+            || defer_rowbreak
+            || below_crossed_band.is_some())
         || !is_para_topbottom_float(&table.common)
         || table.common.vert_align != crate::model::shape::VertAlign::Top
         || !(computed_empty_table_host(para, table)
-            || saved_host_matches_current_frame(st, input, dpi)
-            || computed_visible_host)
-        || signed_hwpunit(table.common.vertical_offset) != 0
+            || saved_host
+            || computed_visible_host
+            || below_crossed_band.is_some())
         || table.caption.is_some()
         || !ft.table_footnotes.is_empty()
         || fmt.line_count() == 0
@@ -72,16 +121,48 @@ pub(super) fn try_defer(st: &mut TypesetState, input: BlockTableInput<'_>, dpi: 
     }
     // 호스트의 문단 간격·빈 줄은 현재 쪽의 점유다. 다음 쪽의 표 프레임에
     // 다시 더하지 않으며, 그 쪽은 표의 바깥 여백과 실제 셀 상자를 소유한다.
-    let table_top = hwpunit_to_px(i32::from(table.outer_margin_top), dpi);
-    let bottom =
-        table_top + ft.effective_height + hwpunit_to_px(i32::from(table.outer_margin_bottom), dpi);
     let available = st.available_height();
+    // 현재 쪽에 들어가는지는 offset 이나 띠를 적용한 실제 현재 쪽 위치로 판정한다.
+    let current_page_top = below_crossed_band.unwrap_or(st.current_height + current_page_offset);
     if !bottom.is_finite()
-        || st.current_height + bottom <= available
+        || current_page_top + bottom <= available
         || st.current_height + fmt.height_for_fit > available
     {
         return false;
     }
+    // 저장 사다리가 앞 쪽에 남는 빈 문단 뒤의 문단을 이 상자 아래끝에서 새 쪽으로 다시
+    // 시작하면, 그 문단이 이월 상자의 재시작 줄을 소유한다(`stored_table_next_page_placement`
+    // 와 같은 계약). 그 문단의 앞 간격은 상자 아래끝에 다시 붙지 않는다(#8997 식량안보
+    // 보고서 s2 문단 893 → 896: 빈 문단 894·895 는 89쪽, 896 의 저장 줄 22586HU = 상자 높이).
+    let restart_para = (saved_host
+        && !st.profile.session_edited()
+        && (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout()))
+    .then(|| {
+        let frame_hu = (bottom * 7200.0 / dpi).round() as i64;
+        input
+            .paragraphs_all
+            .iter()
+            .enumerate()
+            .skip(para_idx + 1)
+            .take_while(|(_, next)| {
+                next.controls.is_empty()
+                    && !crate::renderer::layout::para_has_non_whitespace_text(next)
+            })
+            .find(|(index, next)| {
+                next.line_segs
+                    .first()
+                    .is_some_and(|line| i64::from(line.vertical_pos) == frame_hu)
+                    && crate::renderer::height_cursor::stored_frame_successor(
+                        para_idx,
+                        *index,
+                        input.paragraphs_all,
+                        bottom,
+                        dpi,
+                    )
+            })
+            .map(|(index, _)| index)
+    })
+    .flatten();
     if computed_visible_host {
         st.record_host_text_fragment(para_idx, 0..fmt.line_count(), para, fmt, dpi);
     }
@@ -92,27 +173,66 @@ pub(super) fn try_defer(st: &mut TypesetState, input: BlockTableInput<'_>, dpi: 
     });
     st.advance_flow_by(fmt.total_height);
     st.mark_pre_emitted_host(para_idx);
+    let (stacked_page, stacked_top) = if below_crossed_band.is_some() {
+        slot_below_deferred_frames(st, bottom)
+    } else {
+        (None, 0.0)
+    };
     st.defer_stored_frame(DeferredStoredFrameControl {
-        target_page: None,
+        // 재시작 문단은 표와 같은 다음 쪽에서 시작한다(`entry` 의 저장 이월 경로와 같다).
+        target_page: restart_para.map(|_| st.pages.len() + 1).or(stacked_page),
         kind: DeferredStoredFrameKind::Table,
         para_index: para_idx,
         control_index: ctrl_idx,
         placement: ParagraphFloatPlacement {
-            flow: ParagraphFloatFlow::EmptyHost,
+            // 재시작 줄을 소유한 이월 상자는 다음 줄 흐름이다(`entry` 저장 이월 경로와 같다).
+            flow: if restart_para.is_some() {
+                ParagraphFloatFlow::NextLine
+            } else {
+                ParagraphFloatFlow::EmptyHost
+            },
             anchor_y: 0.0,
             stored_host_origin: None,
-            stored_successor_line_origin: None,
+            stored_successor_line_origin: restart_para.map(|_| bottom),
             table_left: None,
-            table_top,
-            occupied_bottom: bottom,
+            table_top: stacked_top + table_top,
+            occupied_bottom: stacked_top + bottom,
         },
-        following_body_para_index: None,
+        following_body_para_index: restart_para,
     });
     true
 }
 
+/// [#10691] 먼저 다음 쪽으로 넘긴 상자와 겹치지 않는 자리. 그 아래에 들지 않으면 그다음 쪽 맨 위다.
+/// 쪽 번호 `None` 은 바로 다음 쪽이다.
+fn slot_below_deferred_frames(st: &TypesetState, height: f64) -> (Option<usize>, f64) {
+    let next_page = st.pages.len() + 1;
+    let frames = || {
+        st.deferred_next_page_stored_frames
+            .iter()
+            .filter(|frame| frame.placement.occupied_bottom > 0.0)
+            .map(|frame| {
+                (
+                    frame.target_page.unwrap_or(next_page),
+                    frame.placement.occupied_bottom,
+                )
+            })
+    };
+    let page = frames().map(|(page, _)| page).fold(next_page, usize::max);
+    let top = frames()
+        .filter(|(frame_page, _)| *frame_page == page)
+        .map(|(_, bottom)| bottom)
+        .fold(0.0, f64::max);
+    if top > 0.0 && top + height > st.base_available_height() {
+        (Some(page + 1), 0.0)
+    } else {
+        ((page > next_page).then_some(page), top)
+    }
+}
+
 /// 저장 호스트와 뒤 본문이 같은 쪽의 연속 글줄임을 실제 저장 사다리로 확인한다.
 /// 개체만 이월될 때에도 이 줄들은 현재 쪽에 남는다. 계산 줄을 저장 줄로 간주하지 않는다.
+/// 호스트 줄의 보이는 글자 여부는 이 연속성 증명과 무관하다(#8651: 「<서식1>」 호스트).
 fn saved_host_matches_current_frame(
     st: &TypesetState,
     input: BlockTableInput<'_>,
@@ -121,7 +241,6 @@ fn saved_host_matches_current_frame(
     let para = input.para;
     if st.profile.session_edited()
         || !(st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
-        || !para.text.is_empty()
         || para.stored_text_partition_is_dirty()
         || para.cell_format_vpos_dirty
         || para

@@ -25,6 +25,7 @@ public sealed partial class DocumentEditor
 
     private void ResetContinuousPages()
     {
+        ResetForwardDelete();
         continuousPages = null;
         firstPaintDocument = null;
         pendingPriorityRenderPage = null;
@@ -50,6 +51,8 @@ public sealed partial class DocumentEditor
 
     private void UpdatePageExtent(ContinuousPageLayout layout)
     {
+        if (editLine is { } deleting && deleting.Zoom != zoom)
+            ResetForwardDelete();
         PageCanvas.Width = layout.Width * zoom;
         PageCanvas.Height = layout.Height * zoom;
         foreach (var (index, surface) in pageSurfaces)
@@ -172,7 +175,7 @@ public sealed partial class DocumentEditor
 
     private void ScheduleRender(bool immediate)
     {
-        if (closing || suspendedView is not null || renderRequest is not null || renderPosted || page is not { } current ||
+        if (closing || DeferPageRaster || suspendedView is not null || renderRequest is not null || renderPosted || page is not { } current ||
             continuousPages?.Matches(current) != true || PinchOwnsViewport)
             return;
 
@@ -200,7 +203,7 @@ public sealed partial class DocumentEditor
 
     private async Task RenderPagesAsync()
     {
-        if (closing || suspendedView is not null || renderRequest is not null || page is not PageInfo current ||
+        if (closing || DeferPageRaster || suspendedView is not null || renderRequest is not null || page is not PageInfo current ||
             continuousPages is not { } layout || !layout.Matches(current) ||
             PageScroll.ViewportHeight <= 0 || PageScroll.ViewportWidth <= 0 || PinchOwnsViewport)
             return;
@@ -247,6 +250,11 @@ public sealed partial class DocumentEditor
             PageSurface painted = GetPageSurface(placement);
             painted.Commit(measured, tile, viewport, renderZoom, frame);
             ArrangePage(painted, placement);
+            if (lastInputCaret?.Caret.Page == placement.Index)
+            {
+                DrawCompositionFeedback();
+                PrepareDirectEditLine();
+            }
             if (GetPageRegion(placement, 0) is { } currentVisible && PageTile.Overlaps(currentVisible, viewport.Region))
             {
                 CompleteFirstPaint(current.Target.DocumentId);
@@ -390,7 +398,7 @@ public sealed partial class DocumentEditor
 
     private bool OwnsRender(PageInfo current, ContinuousPageLayout layout, ulong placementVersion,
         double renderZoom, double deviceScale, CancellationTokenSource request) =>
-        !closing && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
+        !closing && !DeferPageRaster && !request.IsCancellationRequested && ReferenceEquals(continuousPages, layout) &&
         layout.PlacementVersion == placementVersion && page is { } active &&
         active.Target == current.Target && active.FontGeneration == current.FontGeneration &&
         zoom == renderZoom && !PinchOwnsViewport && (Root.XamlRoot?.RasterizationScale ?? 1) == deviceScale;
@@ -449,11 +457,34 @@ public sealed partial class DocumentEditor
 
     private sealed class PageSurface(Canvas layer)
     {
-        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale);
+        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration,
+            double Scale, WeakReference<PageFrame> Frame)
+        {
+            public Rect Area => new Rect(Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height);
+        }
         private readonly Dictionary<PageTile, Raster> rasters = [];
         private readonly List<Raster> fallback = [];
 
         public Canvas Layer { get; } = layer;
+
+        public bool ContainsCommittedPoint(DocumentTarget expected, Point point) =>
+            rasters.Values.Any(raster => raster.Target.DocumentId == expected.DocumentId &&
+                raster.Target.Revision >= expected.Revision && raster.Area.Contains(point));
+
+        // Keep a strong reference only while a line preview uses the tile's CPU pixels.
+        public (PageFrame Frame, ImageSource Source, Rect Bounds)? FindEditRaster(PageInfo page, PageCaret caret)
+        {
+            foreach (Raster raster in rasters.Values)
+                if (raster.Target == page.Target && raster.FontGeneration == page.FontGeneration &&
+                    raster.Area.Contains(new Point(caret.X, caret.Y)) && raster.Image.Source is { } source &&
+                    raster.Frame.TryGetTarget(out PageFrame? frame))
+                    return (frame, source, raster.Area);
+            return null;
+        }
+
+        public bool HasFrame(PageFrame expected) =>
+            rasters.Values.Any(raster => raster.Frame.TryGetTarget(out PageFrame? frame) &&
+                ReferenceEquals(frame, expected));
 
         public bool Covers(PageInfo page, PageTile tile, double scale) => rasters.TryGetValue(tile, out Raster? raster) &&
             raster.Target == page.Target && raster.FontGeneration == page.FontGeneration && raster.Scale == scale;
@@ -511,7 +542,8 @@ public sealed partial class DocumentEditor
 
             double scale = frame.DeviceScale * zoom;
             rasters[tile] = new Raster(image, new RenderRegion(frame.OriginX / scale, frame.OriginY / scale,
-                frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale);
+                frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale,
+                new WeakReference<PageFrame>(frame));
             if (!cached)
                 Layer.Children.Add(image);
         }

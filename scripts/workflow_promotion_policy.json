@@ -1,6 +1,19 @@
 {
   "schemaVersion": 1,
   "repository": "edwardkim/rhwp",
+  "retiredWorkflows": {
+    ".github/workflows/gym-release-gate.yml": {
+      "beforeSha256": "21e1bacfce2d8f68967c912757c217e9db9eb579d61df30c105d43fb7c3eb2af",
+      "evidencePath": ".github/workflows/ci.yml",
+      "executionMode": "contracts-only",
+      "sensitiveSurfaces": ["permissions", "artifact"],
+      "requiredJobs": ["CI preflight", "Lint (fmt, clippy, WASM check)", "Build & Test"],
+      "requiredSkippedJobs": [],
+      "requiredArtifacts": [],
+      "allowedEvents": ["workflow_dispatch"],
+      "allowedActors": ["edwardkim"]
+    }
+  },
   "workflows": {
     ".github/workflows/adapter-diff.yml": {
       "executionMode": "direct",
@@ -44,15 +57,6 @@
       "allowedEvents": ["workflow_dispatch"],
       "allowedActors": ["edwardkim"]
     },
-    ".github/workflows/gym-release-gate.yml": {
-      "executionMode": "contracts-only",
-      "sensitiveSurfaces": ["artifact"],
-      "requiredJobs": ["Gym benchmark contracts"],
-      "requiredSkippedJobs": ["Full Gym benchmark validation"],
-      "requiredArtifacts": [],
-      "allowedEvents": ["workflow_dispatch"],
-      "allowedActors": ["edwardkim"]
-    },
     ".github/workflows/oracle-public-advisory.yml": {
       "executionMode": "direct",
       "sensitiveSurfaces": ["artifact"],
@@ -85,6 +89,7 @@
         "Build x86_64-apple-darwin",
         "Build aarch64-apple-darwin",
         "Build x86_64-pc-windows-msvc",
+        "Build aarch64-pc-windows-msvc",
         "Publish packages after binary release / Validate release source",
         "Publish packages after binary release / Build WASM",
         "Publish packages after binary release / Build VSIX once",
@@ -103,6 +108,7 @@
         "rhwp-test-macos-x86_64.tar.gz",
         "rhwp-test-macos-aarch64.tar.gz",
         "rhwp-test-windows-x86_64.zip",
+        "rhwp-test-windows-aarch64.zip",
         "wasm-pkg",
         "vscode-vsix",
         "release-publish-evidence"
@@ -170,7 +176,12 @@
         "build-test-archive-b / Build test archive (b)",
         "build-test-archive-c / Build test archive (c)",
         "build-test-archive-d / Build test archive (d)",
-        "build-test-archive-e / Build test archive (e)"
+        "build-test-archive-e / Build test archive (e)",
+        "test-archive-a-shard-1 / Default-feature tests (Archive A)",
+        "test-archive-b-shard-1 / Default-feature tests (Archive B)",
+        "test-archive-c-shard-1 / Default-feature tests (Archive C)",
+        "test-archive-d-shard-1 / Default-feature tests (Archive D)",
+        "test-archive-e-shard-1 / Default-feature tests (Archive E)"
       ]
     },
     ".github/workflows/run-nextest-archives.yml": {
@@ -191,6 +202,11 @@
       "requiredJobs": [
         "CI preflight",
         "Build & Test",
+        "build-test-archive-a / Build test archive (a)",
+        "build-test-archive-b / Build test archive (b)",
+        "build-test-archive-c / Build test archive (c)",
+        "build-test-archive-d / Build test archive (d)",
+        "build-test-archive-e / Build test archive (e)",
         "test-archive-a-shard-1 / Default-feature tests (Archive A)",
         "test-archive-b-shard-1 / Default-feature tests (Archive B)",
         "test-archive-c-shard-1 / Default-feature tests (Archive C)",
@@ -308,6 +324,48 @@
       ],
       "evidencePath": ".github/workflows/ci.yml"
     },
+    ".github/actions/install-wasm-pack/action.yml": {
+      "executionMode": "verify-only",
+      "sensitiveSurfaces": [
+        "permissions",
+        "secrets",
+        "artifact",
+        "deployment",
+        "cache"
+      ],
+      "requiredJobs": [
+        "Validate release source",
+        "Build WASM",
+        "Build VSIX once",
+        "Publish channel aggregate"
+      ],
+      "requiredSkippedJobs": [
+        "Publish @rhwp/core",
+        "Publish @rhwp/editor",
+        "Publish VS Code Marketplace extension",
+        "Publish Open VSX extension"
+      ],
+      "requiredArtifacts": [
+        "wasm-pkg",
+        "vscode-vsix",
+        "release-publish-evidence",
+        "release-wasm-validation"
+      ],
+      "requiredVerdictArtifact": {
+        "name": "release-publish-evidence",
+        "requiredPath": "release-publish-evidence.json",
+        "acceptedVerdicts": [
+          "completed"
+        ]
+      },
+      "allowedEvents": [
+        "workflow_dispatch"
+      ],
+      "allowedActors": [
+        "edwardkim"
+      ],
+      "evidencePath": ".github/workflows/npm-publish.yml"
+    },
     ".github/actions/verify-release-wasm/action.yml": {
       "executionMode": "verify-only",
       "sensitiveSurfaces": [
@@ -388,6 +446,67 @@
         "CI preflight",
         "Build & Test",
         "release-operations-contracts / Release operations contracts"
+      ]
+    },
+    ".github/workflows/cache-generation-sweep.yml": {
+      "requiredSkippedJobs": [],
+      "requiredArtifacts": [],
+      "allowedEvents": [
+        "workflow_dispatch"
+      ],
+      "allowedActors": [
+        "edwardkim"
+      ],
+      "executionMode": "contracts-only",
+      "evidencePath": ".github/workflows/ci.yml",
+      "sensitiveSurfaces": [
+        "permissions",
+        "cache"
+      ],
+      "requiredJobs": [
+        "CI preflight",
+        "Build & Test",
+        "release-operations-contracts / Release operations contracts"
+      ]
+    },
+    ".github/workflows/cancel-stale-pr-runs.yml": {
+      "requiredSkippedJobs": [],
+      "requiredArtifacts": [],
+      "allowedEvents": [
+        "workflow_dispatch"
+      ],
+      "allowedActors": [
+        "edwardkim"
+      ],
+      "executionMode": "contracts-only",
+      "evidencePath": ".github/workflows/ci.yml",
+      "sensitiveSurfaces": [
+        "permissions"
+      ],
+      "requiredJobs": [
+        "CI preflight",
+        "Build & Test",
+        "release-operations-contracts / Release operations contracts"
+      ]
+    },
+    ".github/workflows/print-receipt-index.yml": {
+      "requiredSkippedJobs": [],
+      "requiredArtifacts": [],
+      "allowedEvents": [
+        "workflow_dispatch"
+      ],
+      "allowedActors": [
+        "edwardkim"
+      ],
+      "executionMode": "direct",
+      "evidencePath": ".github/workflows/ci.yml",
+      "sensitiveSurfaces": [
+        "permissions"
+      ],
+      "requiredJobs": [
+        "CI preflight",
+        "Build & Test",
+        "print-receipt-index / Check registered Print receipts"
       ]
     },
     ".github/workflows/full-renderer-sweep.yml": {
