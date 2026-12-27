@@ -4,7 +4,7 @@ use super::{
 };
 use crate::document_core::commands::paragraph_block::RepeatParagraphBlockRequest;
 use crate::model::{
-    control::{Control, Field, FieldType, Parameter},
+    control::{AutoNumberType, Control, Field, FieldType, Parameter},
     image::Picture,
     paragraph::{ColumnBreakType, Paragraph},
     shape::{Caption, CommonObjAttr, ShapeObject},
@@ -241,7 +241,10 @@ impl<'a> Scan<'a, '_> {
             }
             Control::Shape(s) => self.at(Step::Shape, |scan| scan.shape(s)),
             Control::Picture(p) => self.picture(p),
-            Control::Equation(e) => self.common(&e.common, &e.raw_ctrl_data),
+            Control::Equation(e) => {
+                self.common(&e.common, &e.raw_ctrl_data)?;
+                self.caption(e.caption.as_ref())
+            }
             Control::Field(f) => {
                 // Hyperlink commands are inert document data here. Identity and
                 // range closure use the same Field path as ClickHere below.
@@ -256,7 +259,7 @@ impl<'a> Scan<'a, '_> {
                     );
                 }
                 if (f.raw_parameters_xml.is_some() || !f.parameters.is_empty())
-                    && !plain_hyperlink_parameters(f)
+                    && !plain_command_parameters(f)
                 {
                     return Err(self.unsupported("unvalidated field parameters"));
                 }
@@ -266,8 +269,18 @@ impl<'a> Scan<'a, '_> {
             Control::ColumnDef(_) => Err(self.unsupported("ColumnDef")),
             Control::Header(_) => Err(self.unsupported("Header")),
             Control::Footer(_) => Err(self.unsupported("Footer")),
-            Control::Footnote(_) => Err(self.unsupported("Footnote")),
-            Control::Endnote(_) => Err(self.unsupported("Endnote")),
+            // 한컴 문서 끼워 넣기는 각주·미주를 함께 옮긴다. 번호는 넣은 뒤 문서 차례로 다시 매긴다.
+            Control::Footnote(n) => self.at(Step::Note, |s| s.paras(&n.paragraphs)),
+            Control::Endnote(n) => self.at(Step::Note, |s| s.paras(&n.paragraphs)),
+            // 각주·미주 문단 앞의 주석 번호 부호는 주석과 함께 옮긴다. 다른 자동 번호는 막는다.
+            Control::AutoNumber(a)
+                if matches!(
+                    a.number_type,
+                    AutoNumberType::Footnote | AutoNumberType::Endnote
+                ) =>
+            {
+                Ok(())
+            }
             Control::AutoNumber(_) => Err(self.unsupported("AutoNumber")),
             Control::NewNumber(_) => Err(self.unsupported("NewNumber")),
             Control::PageNumberPos(_) => Err(self.unsupported("PageNumberPos")),
@@ -329,16 +342,18 @@ impl<'a> Scan<'a, '_> {
     }
 }
 
-/// HWPX represents a plain hyperlink command as one named string. This is not
+/// HWPX represents a plain hyperlink or ClickHere command as one named string. This is not
 /// permission to copy opaque XML: both typed data and any verbatim cache must
 /// agree with the serializer's reference-free canonical representation.
-fn plain_hyperlink_parameters(field: &Field) -> bool {
-    if field.field_type != FieldType::Hyperlink
-        || field
-            .parameters
-            .name
-            .as_deref()
-            .is_some_and(|name| !name.is_empty())
+fn plain_command_parameters(field: &Field) -> bool {
+    if !matches!(
+        field.field_type,
+        FieldType::Hyperlink | FieldType::ClickHere
+    ) || field
+        .parameters
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty())
     {
         return false;
     }
