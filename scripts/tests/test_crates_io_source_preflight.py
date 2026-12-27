@@ -15,6 +15,39 @@ from pathlib import Path
 from scripts.crates_io_source_preflight import PreflightError, build_report, select_files
 
 
+class PackageExclusionTests(unittest.TestCase):
+    def test_remove_only_the_named_file_and_exact_subtree(self):
+        tree = dict.fromkeys(["Cargo.toml", "src/lib.rs", "src/tests.rs",
+                              "src/other/tests.rs", "src/check/x/y", "src/checked/x"],
+                             ("100644", "oid"))
+        spec = {"source": ".", "include": [
+            "Cargo.toml", "src/**", "!/src/tests.rs", "!/src/check/**",
+        ]}
+        self.assertEqual(set(select_files(spec, tree)),
+                         {"Cargo.toml", "src/lib.rs", "src/other/tests.rs", "src/checked/x"})
+
+    def test_exclusions_are_package_relative_and_allow_later_includes(self):
+        tree = dict.fromkeys(["leaf/Cargo.toml", "leaf/src/tests.rs", "leaf/src/lib.rs",
+                              "src/tests.rs"], ("100644", "oid"))
+        spec = {"source": "leaf", "include": [
+            "Cargo.toml", "src/**", "!/src/**", "src/lib.rs",
+        ]}
+        self.assertEqual(select_files(spec, tree),
+                         {"Cargo.toml": "leaf/Cargo.toml", "src/lib.rs": "leaf/src/lib.rs"})
+
+    def test_missing_unsafe_or_ambiguous_exclusions_fail(self):
+        tree = dict.fromkeys(["Cargo.toml", "src/lib.rs"], ("100644", "oid"))
+        for error, patterns in (
+            ("unmatched exclusion", ["!/src/missing.rs", "!/src/missing/**"]),
+            ("unsafe", ["!/../src/lib.rs", "!//src/lib.rs", "!/src/./lib.rs"]),
+            ("unsupported exclusion", ["!src/lib.rs", "!/src/*.rs", "!/src/**/tests.rs"]),
+            ("manifest omitted", ["!/Cargo.toml"]),
+        ):
+            for pattern in patterns:
+                with self.subTest(pattern=pattern), self.assertRaisesRegex(PreflightError, error):
+                    select_files({"source": ".", "include": ["Cargo.toml", "src/**", pattern]}, tree)
+
+
 class CargoReservedFileTests(unittest.TestCase):
     def test_cargo_generated_root_names_cannot_be_selected_as_source(self):
         for name in ("Cargo.toml.orig", ".cargo_vcs_info.json"):
@@ -78,6 +111,46 @@ class SourcePreflightTests(unittest.TestCase):
 
     def run_check(self, destination="output/run"):
         return build_report(self.repo, self.policy, self.runtime, self.repo / destination)
+
+    def test_reuse_compares_only_packaged_inputs_at_the_requested_ref(self):
+        origin = self.git("rev-parse", "HEAD")
+        leaf = self.policy["packages"][0]
+        leaf["published_origin"] = {"source_sha": origin, "archive_sha256": "1" * 64}
+        self.write("leaf/tests/local.rs", "// not packaged\n")
+        self.commit()
+        clean = self.git("rev-parse", "HEAD")
+        self.write("leaf/src/lib.rs", "pub fn new_api() {}\n")
+        self.commit()
+        build_report(self.repo, self.policy, self.runtime, self.repo / "output/clean", clean)
+        with self.assertRaisesRegex(PreflightError, "published source differs: leaf.*src/lib.rs"):
+            self.run_check()
+        del leaf["published_origin"]
+        self.run_check()
+
+    def test_reuse_detects_removed_source_and_changed_extra_file(self):
+        self.write("leaf/src/old.rs", "pub fn old_api() {}\n")
+        self.commit()
+        self.policy["packages"][0]["published_origin"] = {
+            "source_sha": self.git("rev-parse", "HEAD"), "archive_sha256": "1" * 64,
+        }
+        (self.repo / "leaf/src/old.rs").unlink()
+        self.commit()
+        with self.assertRaisesRegex(PreflightError, "published source differs: leaf.*src/old.rs"):
+            self.run_check()
+        self.write("leaf/src/old.rs", "pub fn old_api() {}\n")
+        self.write("LICENSE", "updated license\n")
+        self.commit()
+        with self.assertRaisesRegex(PreflightError, "published source differs: leaf.*LICENSE"):
+            self.run_check()
+
+    def test_reuse_requires_readable_origin(self):
+        leaf = self.policy["packages"][0]
+        for sha, message in (("HEAD", "invalid published source SHA"),
+                             ("0" * 40, "published source unavailable")):
+            with self.subTest(sha=sha):
+                leaf["published_origin"] = {"source_sha": sha, "archive_sha256": "1" * 64}
+                with self.assertRaisesRegex(PreflightError, message):
+                    self.run_check()
 
     def test_reproducible_archive_retains_original_manifest_and_never_claims_publish_ready(self):
         first = self.run_check("output/first")
