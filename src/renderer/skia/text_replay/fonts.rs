@@ -29,7 +29,30 @@ thread_local! {
     static VERIFIED_SYSTEM_GLYPHS: RefCell<HashMap<(u32, u32, char), bool>> = RefCell::new(HashMap::new());
 }
 
-include!("system_program_face.inc.rs");
+// Once full, start admitting the next document's faces. These decisions own
+// IDs and metadata only, so evicting them never changes the selected face.
+fn remember_face_decision<K: Eq + std::hash::Hash>(
+    cache: &mut HashMap<K, bool>,
+    key: K,
+    value: bool,
+) {
+    if cache.len() >= MAX_FACE_DECISIONS {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
+#[derive(Default)]
+struct SystemProgramFaces {
+    faces: HashMap<u32, Option<SystemProgramFace>>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct SystemProgramFace {
+    face: Typeface,
+    static_truetype: bool,
+}
 
 // Once full, start admitting the next document's faces. These decisions own
 // IDs and metadata only, so evicting them never changes the selected face.

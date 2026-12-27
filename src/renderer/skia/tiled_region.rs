@@ -16,7 +16,7 @@ use crate::renderer::raster_pixels::{
 /// Allocation-free preflight for a bounded tiled region.
 ///
 /// Every page pixel belongs to a fixed 512-pixel tile, independent of the
-/// requested window. Only one tile surface exists at a time. Its two-pixel
+/// requested window. The direct path needs one tile surface. Its two-pixel
 /// guard is clipped to the scaled page, never to the requested window.
 ///
 /// This is a separate raster contract from the full-page exact-crop API:
@@ -39,14 +39,27 @@ pub(crate) struct SkiaTileBounds {
 }
 
 impl SkiaTileBounds {
-    fn on_grid(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self {
-            origin: (x, y),
-            left: (x - SkiaTilePlan::GUARD_PIXELS).max(0),
-            top: (y - SkiaTilePlan::GUARD_PIXELS).max(0),
-            right: (x + SkiaTilePlan::TILE_SIZE + SkiaTilePlan::GUARD_PIXELS).min(width),
-            bottom: (y + SkiaTilePlan::TILE_SIZE + SkiaTilePlan::GUARD_PIXELS).min(height),
-        }
+    fn paint(
+        self,
+        clear: Color,
+        draw: impl FnOnce(&Canvas) -> LayerRenderResult<()>,
+    ) -> LayerRenderResult<PreparedSkiaTile> {
+        let bounds = self;
+        let mut surface = surfaces::raster_n32_premul((
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+        ))
+        .ok_or_else(|| HwpError::RenderError("Skia tile surface allocation failed".into()))?;
+        let canvas = surface.canvas();
+        canvas.clear(clear);
+        canvas.translate((-(bounds.left as f32), -(bounds.top as f32)));
+        draw(canvas)?;
+        let tile = PreparedSkiaTile {
+            image: surface.image_snapshot(),
+            bounds,
+        };
+        debug_assert_eq!(tile.retained_bytes(), bounds.retained_bytes());
+        Ok(tile)
     }
 
     pub(crate) fn retained_bytes(self) -> usize {
@@ -141,6 +154,31 @@ impl SkiaTilePlan {
         self.region.peak_bitmap_bytes()
     }
 
+    fn bounds(self, (x, y): (i32, i32)) -> SkiaTileBounds {
+        SkiaTileBounds {
+            origin: (x, y),
+            left: (x - Self::GUARD_PIXELS).max(0),
+            top: (y - Self::GUARD_PIXELS).max(0),
+            right: (x + Self::TILE_SIZE + Self::GUARD_PIXELS).min(self.region.page_width()),
+            bottom: (y + Self::TILE_SIZE + Self::GUARD_PIXELS).min(self.region.page_height()),
+        }
+    }
+
+    /// Follow exactly the same row-major order as the output copy loop.
+    pub(crate) fn following_tile(self, (x, y): (i32, i32)) -> Option<SkiaTileBounds> {
+        let (left, _, right, bottom) = self.region.intersection()?;
+        if x + Self::TILE_SIZE < right {
+            Some(self.bounds((x + Self::TILE_SIZE, y)))
+        } else if y + Self::TILE_SIZE < bottom {
+            Some(self.bounds((
+                left / Self::TILE_SIZE * Self::TILE_SIZE,
+                y + Self::TILE_SIZE,
+            )))
+        } else {
+            None
+        }
+    }
+
     /// Number of complete tile replays required by this request.
     pub fn tile_count(self) -> u64 {
         self.region
@@ -195,8 +233,7 @@ impl SkiaLayerRenderer {
         ) -> LayerRenderResult<PreparedSkiaTile>,
         mut should_continue: impl FnMut() -> bool,
     ) -> LayerRenderResult<Option<RasterRegionPixels>> {
-        let tile_plan = SkiaTilePlan::new(tree.page_width, tree.page_height, region, options)?;
-        let plan = tile_plan.region;
+        let plan = self.region;
         if !should_continue() {
             return Ok(None);
         }

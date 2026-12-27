@@ -263,15 +263,32 @@ mod image_adjustment_regressions {
             .position(|window| window == b"stream")
         {
             let stream_marker = cursor + relative_start;
-            let Some(dict_start) = issue_4764_rfind(&pdf[..stream_marker], b"<<") else {
-                cursor = stream_marker + b"stream".len();
+            let header = &pdf[cursor..stream_marker];
+            cursor = stream_marker + b"stream".len();
+            // 생성한 PDF의 사전 바로 뒤에 있는 스트림만 읽는다.
+            // endstream의 접미어나 다른 스트림의 사전을 다시 읽지 않는다.
+            let Some(header) = header.trim_ascii_end().strip_suffix(b">>") else {
                 continue;
             };
-            let Some(dict_end) = issue_4764_rfind(&pdf[..stream_marker], b">>") else {
-                cursor = stream_marker + b"stream".len();
+            let Some(dict_start) = issue_4764_rfind(header, b"<<") else {
                 continue;
             };
-            let dict = &pdf[dict_start..dict_end + 2];
+            let dict = &header[dict_start..];
+            let body = &pdf[cursor..];
+            let Some(payload) = body
+                .strip_prefix(b"\r\n")
+                .or_else(|| body.strip_prefix(b"\n"))
+                .or_else(|| body.strip_prefix(b"\r"))
+            else {
+                continue;
+            };
+            let Some(length) = issue_4764_pdf_dict_usize(dict, "/Length ") else {
+                continue;
+            };
+            let Some(raw) = payload.get(..length) else {
+                continue;
+            };
+            cursor += body.len() - payload.len() + raw.len();
             if !dict
                 .windows(b"/Subtype /Image".len())
                 .any(|window| window == b"/Subtype /Image")
@@ -280,38 +297,20 @@ mod image_adjustment_regressions {
                     .windows(b"/BitsPerComponent 8".len())
                     .any(|window| window == b"/BitsPerComponent 8")
             {
-                cursor = stream_marker + b"stream".len();
                 continue;
             }
             let Some(width) = issue_4764_pdf_dict_usize(dict, "/Width") else {
-                cursor = stream_marker + b"stream".len();
                 continue;
             };
             let Some(height) = issue_4764_pdf_dict_usize(dict, "/Height") else {
-                cursor = stream_marker + b"stream".len();
                 continue;
             };
-            let mut start = stream_marker + b"stream".len();
-            if pdf.get(start..start + 2) == Some(b"\r\n") {
-                start += 2;
-            } else if pdf.get(start) == Some(&b'\n') {
-                start += 1;
-            }
-            let Some(relative_end) = pdf[start..]
-                .windows(b"endstream".len())
-                .position(|window| window == b"endstream")
-            else {
-                break;
-            };
-            let end = start + relative_end;
-            let raw = &pdf[start..end];
             let pixels = if dict
                 .windows(b"/Filter /FlateDecode".len())
                 .any(|window| window == b"/Filter /FlateDecode")
             {
                 let mut decoded = Vec::new();
                 if ZlibDecoder::new(raw).read_to_end(&mut decoded).is_err() {
-                    cursor = end + b"endstream".len();
                     continue;
                 }
                 decoded
@@ -325,7 +324,6 @@ mod image_adjustment_regressions {
                     pixels,
                 });
             }
-            cursor = end + b"endstream".len();
         }
         images
     }
@@ -820,7 +818,7 @@ mod connector_arrow_regressions {
         ))
     }
 
-    fn vector_commands(pdf: &[u8]) -> String {
+    pub(super) fn vector_commands(pdf: &[u8]) -> String {
         use flate2::read::ZlibDecoder;
         use std::io::Read;
 
@@ -828,7 +826,7 @@ mod connector_arrow_regressions {
         assert!(pdf.windows(5).any(|bytes| bytes == b"%%EOF"));
         assert!(
             !String::from_utf8_lossy(pdf).contains("/Subtype /Image"),
-            "simple arrow outlines must remain vectors"
+            "a vector-only test page must contain no image XObjects"
         );
         let mut content = String::new();
         let mut cursor = 0;
@@ -877,7 +875,7 @@ mod connector_arrow_regressions {
         content
     }
 
-    fn assert_vertices(commands: &str, expected: &[(f64, f64)]) {
+    pub(super) fn assert_vertices(commands: &str, page_height: f64, expected: &[(f64, f64)]) {
         let mut vertices = Vec::new();
         let mut operands = Vec::new();
         let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -915,7 +913,7 @@ mod connector_arrow_regressions {
         for (x, y) in expected {
             // Standard PDF points have a bottom-left origin. Account for the
             // recorded CTM rather than pinning Skia's choice of matrix packing.
-            let point = (x * 0.75, (96.0 - y) * 0.75);
+            let point = (x * 0.75, (page_height - y) * 0.75);
             assert!(
                 vertices
                     .iter()
@@ -927,7 +925,10 @@ mod connector_arrow_regressions {
 
     #[test]
     fn direct_pdf_records_both_triangle_heads_at_the_original_line_and_connector_tips() {
+        let mut compound = style(ArrowStyle::Arrow);
+        compound.line_type = LineRenderType::Double;
         for tree in [
+            line(compound),
             line(style(ArrowStyle::Arrow)),
             path(connector(style(ArrowStyle::Arrow))),
         ] {
@@ -937,6 +938,7 @@ mod connector_arrow_regressions {
             // head length and width are 15.36 CSS px, with its tip at the source.
             assert_vertices(
                 &commands,
+                96.0,
                 &[
                     (20.0, 40.0),
                     (35.36, 32.32),
@@ -968,6 +970,7 @@ mod connector_arrow_regressions {
         let commands = vector_commands(&layer_trees_to_pdf(&[path(curved)]).unwrap());
         assert_vertices(
             &commands,
+            96.0,
             &[
                 (20.0, 40.0),
                 (12.32, 24.64),
@@ -1235,9 +1238,31 @@ mod connector_arrow_regressions {
             line.end_arrow = unrequested.1;
             let commands = vector_commands(&layer_trees_to_pdf(&[path(connector)]).unwrap());
             if let Some(expected) = expected {
-                assert_vertices(&commands, &expected);
+                assert_vertices(&commands, 96.0, &expected);
             }
         }
+    }
+
+    #[test]
+    fn direct_pdf_records_a_solid_parallel_line_as_two_vector_strokes() {
+        let mut parallel = style(ArrowStyle::None);
+        parallel.width = 6.0;
+        parallel.line_type = LineRenderType::ThinThickDouble;
+        let commands = vector_commands(&layer_trees_to_pdf(&[line(parallel)]).unwrap());
+        assert_eq!(
+            commands
+                .split_whitespace()
+                .filter(|&token| token == "S")
+                .count(),
+            2
+        );
+        let starts: Vec<f64> = commands
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(" m"))
+            .filter_map(|point| point.split_whitespace().nth(1)?.parse().ok())
+            .collect();
+        assert_eq!(starts.len(), 2, "{commands}");
+        assert!(starts[0] < 40.0 && starts[1] > 40.0, "{commands}");
     }
 
     #[test]
@@ -1252,12 +1277,17 @@ mod connector_arrow_regressions {
             offset_y: 2.0,
             alpha: 128,
         });
-        for style in [multiline, shadow] {
-            for invalid in [line(style.clone()), path(connector(style))] {
-                let error = layer_trees_to_pdf(&[invalid]).unwrap_err();
-                assert!(error.contains("multi-line or shadow style"), "{error}");
-                assert!(error.contains("use the svg backend"));
-            }
+        let mut dashed = multiline.clone();
+        dashed.dash_pattern = Some(vec![3.0, 2.0]);
+        for invalid in [
+            path(connector(multiline)),
+            line(dashed),
+            line(shadow.clone()),
+            path(connector(shadow)),
+        ] {
+            let error = layer_trees_to_pdf(&[invalid]).unwrap_err();
+            assert!(error.contains("multi-line or shadow style"), "{error}");
+            assert!(error.contains("use the svg backend"));
         }
         for unsupported in [
             PathCommand::ArcTo(40.0, 20.0, 0.0, false, true, 100.0, 40.0),
@@ -1283,7 +1313,7 @@ mod direct_pdf_preflight_contract {
         layer_trees_to_pdf, preflight_direct_pdf, DirectPdfExportOptions, DirectPdfPreflightLimit,
         DirectPdfPreflightLimits, DirectPdfPreflightLocation, DirectPdfPreflightReason as Reason,
     };
-    use rhwp::renderer::render_tree::{BoundingBox, ImageNode, RectangleNode};
+    use rhwp::renderer::render_tree::{BoundingBox, ImageNode, RawSvgNode, RectangleNode};
     use rhwp::renderer::{GradientFillInfo, PatternFillInfo, ShadowStyle, ShapeStyle};
 
     fn bounds() -> BoundingBox {
@@ -1470,6 +1500,74 @@ mod direct_pdf_preflight_contract {
     }
 
     #[test]
+    fn source_page_diagnostic_is_stable_across_different_selections() {
+        use rhwp::renderer::pdf::{layer_trees_to_pdf_with_source_pages, DirectPdfFailureStage};
+        let bad = page(leaf(vec![PaintOp::image(
+            bounds(),
+            ImageNode::new(1, Some(b"unrecognized image payload".to_vec())),
+            None,
+        )]));
+        let good = page(leaf(vec![]));
+        let options = DirectPdfExportOptions::default();
+        let selected = layer_trees_to_pdf_with_source_pages(
+            std::slice::from_ref(&bad),
+            &[vec![]],
+            &[],
+            &[129],
+            &options,
+        )
+        .unwrap_err();
+        let combined = layer_trees_to_pdf_with_source_pages(
+            &[good, bad],
+            &[vec![], vec![]],
+            &[],
+            &[128, 129],
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(selected.selection_index, Some(0));
+        assert_eq!(combined.selection_index, Some(1));
+        for failure in [selected, combined] {
+            assert_eq!(failure.source_page, Some(129));
+            assert_eq!(failure.backend, "direct");
+            assert_eq!(failure.stage, DirectPdfFailureStage::Preflight);
+            assert_eq!(failure.reason, Some(Reason::UnsupportedImageFormat));
+            assert_eq!(failure.suggested_backend, Some("svg"));
+            assert!(failure.to_string().contains("원본 130쪽"));
+            let runtime = rhwp::native_host::runtime::NativeRuntimeFailure::from(
+                rhwp::native_host::NativeHostError::DirectPdf(failure.clone()),
+            );
+            assert_eq!(runtime.code, "documentError");
+            assert_eq!(runtime.pdf_diagnostic, Some(failure));
+        }
+    }
+
+    #[test]
+    fn replay_error_reports_source_page_separately_from_static_preflight() {
+        use rhwp::renderer::pdf::{layer_trees_to_pdf_with_source_pages, DirectPdfFailureStage};
+        let bad = page(leaf(vec![PaintOp::raw_svg(
+            BoundingBox::new(8.0, 8.0, 20.0, 20.0),
+            RawSvgNode::new("<path".to_owned()),
+        )]));
+        let options = DirectPdfExportOptions::default();
+        assert!(preflight_direct_pdf(
+            std::slice::from_ref(&bad),
+            &options,
+            DirectPdfPreflightLimits::default(),
+        )
+        .is_admitted());
+        let failure =
+            layer_trees_to_pdf_with_source_pages(&[bad], &[vec![]], &[], &[129], &options)
+                .unwrap_err();
+        assert_eq!(failure.source_page, Some(129));
+        assert_eq!(failure.selection_index, Some(0));
+        assert_eq!(failure.stage, DirectPdfFailureStage::Replay);
+        assert_eq!(failure.reason, None);
+        assert_eq!(failure.suggested_backend, None);
+        assert!(failure.message.contains("raw SVG raster fallback failed"));
+    }
+
+    #[test]
     fn preflight_marks_only_omitted_issues_as_truncated_and_clamps_limits() {
         let pages = [page(leaf(vec![
             rectangle(2.0),
@@ -1546,6 +1644,31 @@ mod direct_pdf_preflight_contract {
             assert!(!complete.truncated);
             assert_eq!(complete.is_admitted(), tail_opacity == 1.0);
         }
+    }
+
+    #[test]
+    fn preflight_only_loads_pages_within_the_work_budget() {
+        let mut calls = 0;
+        let limits = DirectPdfPreflightLimits {
+            max_work_items: 2,
+            ..Default::default()
+        };
+        let report = rhwp::renderer::pdf::preflight_direct_pdf_pages(
+            3,
+            &DirectPdfExportOptions::default(),
+            limits,
+            |index| {
+                assert_eq!(index, 0);
+                calls += 1;
+                Ok::<_, ()>(page(leaf(Vec::new())))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            report.limit_reached,
+            Some(DirectPdfPreflightLimit::WorkItems)
+        );
     }
 
     #[test]
@@ -2058,6 +2181,62 @@ mod direct_pdf_radial_gradient_contract {
                 .contains("non-linear gradient fill"));
         }
     }
+
+    #[test]
+    fn direct_pdf_records_and_clips_opaque_square_bands_as_vectors() {
+        let source = GradientFillInfo {
+            gradient_type: 4,
+            angle: 45,
+            colors: vec![0x00ff_ffff, 0x00ff_ffff, 0x00ff_0000, 0x00ff_0000],
+            positions: vec![0.0, 0.5, 0.5, 1.0],
+            ..gradient()
+        };
+        for kind in ["rectangle", "ellipse"] {
+            let page = tree(kind, source.clone(), bounds(), 1.0);
+            assert!(report(&page).is_admitted());
+            let pdf = layer_trees_to_pdf(&[page]).unwrap();
+            let commands = super::connector_arrow_regressions::vector_commands(&pdf);
+            assert!(commands
+                .split_whitespace()
+                .any(|op| matches!(op, "W" | "W*")));
+            assert!(commands.contains("0 0 1 rg"));
+            assert!(commands.contains("1 1 1 rg"));
+            // A 45° square with a 20px half-side has its right point at
+            // x = 48 + sqrt(2) * 20 and y = 32 in the local CSS geometry.
+            super::connector_arrow_regressions::assert_vertices(
+                &commands,
+                64.0,
+                &[(48.0 + 20.0 * 2.0_f64.sqrt(), 32.0)],
+            );
+        }
+
+        let mut continuous = source.clone();
+        continuous.colors[1] = 0x00ff_0000;
+        let collapsed_corner = GradientFillInfo {
+            angle: 115,
+            center_x: 51,
+            center_y: 60,
+            ..source.clone()
+        };
+        for page in [
+            tree("rectangle", source.clone(), bounds(), 0.5),
+            tree("path", source.clone(), bounds(), 1.0),
+            tree("background", source, bounds(), 1.0),
+            tree("rectangle", continuous, bounds(), 1.0),
+            tree(
+                "rectangle",
+                collapsed_corner,
+                BoundingBox::new(990_579_000.0, 206_276_704.0, 116.0, 112.0),
+                1.0,
+            ),
+        ] {
+            assert!(report(&page)
+                .issues
+                .iter()
+                .any(|issue| issue.reason == Reason::UnsupportedGradientType));
+            assert!(layer_trees_to_pdf(&[page]).is_err());
+        }
+    }
 }
 
 // WMF paint도 같은 명시 공급 snapshot의 소유·중복 등록·저장 보존 계약을 따른다.
@@ -2246,6 +2425,55 @@ mod metafile_font_snapshot {
             "paint 공급이 저장 IR과 원래 WMF 바이트를 바꾸지 않는다"
         );
     }
+}
+
+#[cfg(feature = "pdf-import")]
+#[test]
+fn direct_pdf_exposes_the_wingdings_bullet_between_adjacent_text() {
+    use rhwp::paint::{LayerNode, PageLayerTree, PaintOp, RenderProfile};
+    use rhwp::renderer::pdf::layer_trees_to_pdf_with_options;
+    use rhwp::renderer::render_tree::{BoundingBox, TextRunNode};
+    use rhwp::renderer::TextStyle;
+
+    let run = TextRunNode {
+        text: "A\u{f09f}한".into(),
+        style: TextStyle {
+            font_family: "Noto Sans KR".into(),
+            font_size: 20.0,
+            ..Default::default()
+        },
+        baseline: 24.0,
+        char_shape_id: None,
+        para_shape_id: None,
+        section_index: None,
+        para_index: None,
+        char_start: None,
+        cell_context: None,
+        is_para_end: true,
+        is_line_break_end: false,
+        rotation: 0.0,
+        is_vertical: false,
+        char_overlap: None,
+        border_fill_id: 0,
+        field_marker: Default::default(),
+        layout_positions: None,
+        display_text: None,
+    };
+    let bounds = BoundingBox::new(0.0, 0.0, 180.0, 48.0);
+    let tree = PageLayerTree::with_profile(
+        bounds.width,
+        bounds.height,
+        LayerNode::leaf(bounds, None, vec![PaintOp::text_run(bounds, run)]),
+        RenderProfile::Print,
+    );
+    let mut options = DirectPdfExportOptions::default();
+    options
+        .font_paths
+        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("ttfs/opensource/NotoSansKR-Regular.ttf"));
+    let bytes = layer_trees_to_pdf_with_options(&[tree], &options).unwrap();
+    let pdf = pdf_oxide::PdfDocument::from_bytes_with_limits(bytes, Default::default()).unwrap();
+    let extracted: String = pdf.extract_text(0).unwrap().split_whitespace().collect();
+    assert_eq!(extracted, "A•한");
 }
 
 #[cfg(feature = "pdf-import")]

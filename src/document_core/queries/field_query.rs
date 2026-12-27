@@ -2,7 +2,7 @@
 //!
 //! 문서 전체에서 필드를 재귀 탐색하여 조회·설정하는 기능을 제공한다.
 
-use crate::document_core::DocumentCore;
+use crate::document_core::{DocumentCore, TABLE_CAPTION_CELL_SENTINEL};
 use crate::error::HwpError;
 use crate::model::control::{Control, Field, FieldType};
 use crate::model::event::DocumentEvent;
@@ -21,13 +21,13 @@ pub struct FieldLocation {
 /// 중첩 경로 항목 (표 셀 또는 글상자 내부)
 #[derive(Debug, Clone)]
 pub enum NestedEntry {
-    /// 표 셀: (control_index, cell_index, para_index)
+    /// 표 셀: (control_index, cell_index, para_index). 65534는 표 캡션이다.
     TableCell {
         control_index: usize,
         cell_index: usize,
         para_index: usize,
     },
-    /// 글상자: (control_index, para_index)
+    /// 글상자 또는 그림 캡션: (control_index, para_index)
     TextBox {
         control_index: usize,
         para_index: usize,
@@ -41,7 +41,7 @@ pub struct FieldInfo {
     pub location: FieldLocation,
     /// 필드 범위 내 텍스트 (빈 필드이면 빈 문자열)
     pub value: String,
-    /// field_ranges에서의 인덱스
+    /// field_ranges에서의 인덱스. 다른 문단에서 닫히는 누름틀은 usize::MAX.
     pub field_range_index: usize,
     /// 그 문단에서 필드 컨트롤의 번호. 같은 글자 자리의 필드를 가르는 주소다. 셀 이름 필드는 없다.
     pub control_index: Option<usize>,
@@ -97,15 +97,24 @@ pub struct CellGrid {
     pub cell_count: usize,
 }
 
+/// 필드 목록의 기존 표시 위치와 HwpCtrl의 UTF-16 스트림 위치는 단위가 다르다.
+#[derive(Clone, Copy)]
+enum FieldPositions {
+    FieldList,
+    Cursor,
+}
+
 /// 리스트 번호를 매기며 걷는 상태.
 struct ListWalk {
+    positions: FieldPositions,
     next_id: u32,
     lists: Vec<ListEntry>,
 }
 
 impl ListWalk {
-    fn new() -> Self {
+    fn new(positions: FieldPositions) -> Self {
         Self {
+            positions,
             next_id: FIRST_SUB_LIST_ID,
             lists: Vec::new(),
         }
@@ -129,18 +138,26 @@ impl DocumentCore {
     /// 둘을 따로 걸으면 리스트 번호가 서로 어긋난다 — 필드가 말하는 `listId` 와 리스트 표의
     /// 아이디가 같은 순회에서 나와야 커서 좌표가 성립한다.
     pub fn collect_fields_and_lists(&self) -> (Vec<FieldInfo>, Vec<ListEntry>) {
+        self.collect_fields_with_positions(FieldPositions::Cursor)
+    }
+
+    fn collect_fields_with_positions(
+        &self,
+        positions: FieldPositions,
+    ) -> (Vec<FieldInfo>, Vec<ListEntry>) {
         let mut result = Vec::new();
-        let mut walk = ListWalk::new();
+        let mut walk = ListWalk::new(positions);
         let mut para_base = 0;
         for (si, sec) in self.document.sections.iter().enumerate() {
-            for (pi, para) in sec.paragraphs.iter().enumerate() {
+            for pi in 0..sec.paragraphs.len() {
                 let loc = FieldLocation {
                     section_index: si,
                     para_index: pi,
                     nested_path: Vec::new(),
                 };
                 collect_fields_from_paragraph(
-                    para,
+                    &sec.paragraphs,
+                    pi,
                     &loc,
                     ROOT_LIST_ID,
                     para_base + pi,
@@ -151,6 +168,167 @@ impl DocumentCore {
             para_base += sec.paragraphs.len();
         }
         (result, walk.lists)
+    }
+
+    /// 한컴 날짜/시간 코드와 문서 만든 날짜를 본문에 삽입한다.
+    pub fn insert_date_field_native(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        char_offset: usize,
+        options_json: &str,
+    ) -> Result<String, HwpError> {
+        let (field, value, created_at) = self.prepare_date_field(options_json)?;
+        let field_id = field.field_id;
+        let location = FieldLocation {
+            section_index: section_idx,
+            para_index: para_idx,
+            nested_path: Vec::new(),
+        };
+        let stored_end = self.field_body_flow_end(&location);
+        let offset = insert_date_field_model(
+            self.get_para_mut_at_location(&location)?,
+            char_offset,
+            field,
+            &value,
+        )?;
+        if let Some(created_at) = created_at {
+            self.update_document_summary(super::document_info::DocumentSummary {
+                created_at: Some(created_at),
+                ..Default::default()
+            });
+        }
+        self.document.sections[section_idx].raw_stream = None;
+        self.reflow_field_location_after_edit(&location, stored_end)?;
+        self.recompose_paragraph(section_idx, para_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+        self.event_log.push(DocumentEvent::TextInserted {
+            section: section_idx,
+            para: para_idx,
+            offset,
+            len: value.chars().count(),
+        });
+        Ok(serde_json::json!({"ok":true,"fieldId":field_id,"charOffset":offset + value.chars().count()}).to_string())
+    }
+
+    /// 중첩 표·글상자 문단의 날짜 코드를 삽입한다.
+    pub fn insert_date_field_by_path_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        char_offset: usize,
+        options_json: &str,
+    ) -> Result<String, HwpError> {
+        let (field, value, created_at) = self.prepare_date_field(options_json)?;
+        let field_id = field.field_id;
+        let &(outer_ctrl, outer_cell, _) = path
+            .first()
+            .ok_or_else(|| HwpError::InvalidField("cellPath가 비어 있음".into()))?;
+        let inner_para = path.last().unwrap().2;
+        let offset = insert_date_field_model(
+            self.get_cell_paragraph_mut_by_path(section_idx, parent_para_idx, path)?,
+            char_offset,
+            field,
+            &value,
+        )?;
+        if let Some(created_at) = created_at {
+            self.update_document_summary(super::document_info::DocumentSummary {
+                created_at: Some(created_at),
+                ..Default::default()
+            });
+        }
+        self.reflow_cell_paragraph_by_path(section_idx, parent_para_idx, path, inner_para);
+        self.recalculate_cell_paragraph_vpos_by_path(
+            section_idx,
+            parent_para_idx,
+            path,
+            inner_para,
+            None,
+        );
+        self.mark_cell_control_dirty(section_idx, parent_para_idx, outer_ctrl);
+        self.document.sections[section_idx].raw_stream = None;
+        self.mark_section_dirty(section_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+        self.event_log.push(DocumentEvent::CellTextChanged {
+            section: section_idx,
+            para: parent_para_idx,
+            ctrl: outer_ctrl,
+            cell: outer_cell,
+        });
+        Ok(serde_json::json!({"ok":true,"fieldId":field_id,"charOffset":offset + value.chars().count()}).to_string())
+    }
+
+    pub(crate) fn prepare_date_field(
+        &self,
+        options_json: &str,
+    ) -> Result<(Field, String, Option<String>), HwpError> {
+        use chrono::{Local, Utc};
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Options {
+            kind: String,
+            format: Option<String>,
+        }
+        let options: Options = serde_json::from_str(options_json)
+            .map_err(|e| HwpError::InvalidField(e.to_string()))?;
+        let now = Local::now();
+        let field_id = self.next_click_here_field_id();
+        if field_id == u32::MAX {
+            return Err(HwpError::InvalidField(
+                "필드 ID 공간이 소진되었습니다".into(),
+            ));
+        }
+        let (field_type, ctrl_id, command, properties, value, created_at) =
+            match options.kind.as_str() {
+                "date" => {
+                    let format = options.format.as_deref().unwrap_or("1년 2월 3일");
+                    let command = format!(":{}", format.strip_prefix(':').unwrap_or(format));
+                    let value = format_date_command(&command, &now).ok_or_else(|| {
+                        HwpError::InvalidField("지원하지 않는 날짜 코드 형식".into())
+                    })?;
+                    (FieldType::Date, tags::FIELD_DATE, command, 0, value, None)
+                }
+                "docDate" if options.format.is_none() => {
+                    // 한컴 2020 InsertDateCode가 쓰는 실제 필드는 SUMMERY/$createtime이다.
+                    let summary = self.document_summary();
+                    let existing = summary
+                        .created_at
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+                    let date = existing
+                        .map(|value| value.with_timezone(&Local))
+                        .unwrap_or(now);
+                    let created_at = existing.is_none().then(|| {
+                        date.with_timezone(&Utc)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    });
+                    (
+                        FieldType::Summary,
+                        tags::FIELD_SUMMARY,
+                        "$createtime".to_string(),
+                        1,
+                        format_created_date(&date),
+                        created_at,
+                    )
+                }
+                _ => return Err(HwpError::InvalidField(
+                    "date 또는 docDate를 지정하십시오. docDate의 형식은 한컴 만든 날짜 형식입니다"
+                        .into(),
+                )),
+            };
+        let field = Field {
+            field_type,
+            command,
+            properties,
+            extra_properties: 8,
+            field_id,
+            ctrl_id,
+            ..Default::default()
+        };
+        Ok((field, value, created_at))
     }
 
     /// 본문 문단의 현재 커서 위치에 빈 ClickHere 누름틀을 삽입한다.
@@ -341,7 +519,16 @@ impl DocumentCore {
 
     /// getFieldList: 모든 필드를 JSON 배열로 반환
     pub fn get_field_list_json(&self) -> String {
-        let fields = self.collect_all_fields();
+        self.field_list_json(FieldPositions::FieldList)
+    }
+
+    /// HwpCtrl의 GetPos·MoveToField와 같은 UTF-16 스트림 좌표로 필드를 반환한다.
+    pub fn get_field_list_for_cursor_json(&self) -> String {
+        self.field_list_json(FieldPositions::Cursor)
+    }
+
+    fn field_list_json(&self, positions: FieldPositions) -> String {
+        let (fields, _) = self.collect_fields_with_positions(positions);
         let entries: Vec<String> = fields
             .iter()
             .map(|fi| {
@@ -365,7 +552,6 @@ impl DocumentCore {
                     start_char_idx,
                     end_char_idx,
                     fi.field.is_editable_in_form(),
-                    // 한글 커서 좌표(list/para/pos) — 웹한글컨트롤 GetPos·MoveToField 가 쓴다.
                     fi.list_id,
                     fi.para_in_list,
                     fi.start_pos,
@@ -517,6 +703,8 @@ impl DocumentCore {
         self.validate_field_reflow_location(&location)?;
         if is_cell_field {
             self.set_cell_field_text(&location, value)?;
+        } else if fri == usize::MAX {
+            self.replace_spanning_click_here(fi, value)?;
         } else {
             self.set_field_text_at(&location, fri, value)?;
         }
@@ -573,6 +761,8 @@ impl DocumentCore {
         if is_cell_field {
             // 셀 필드: 셀의 첫 문단 텍스트를 직접 교체
             self.set_cell_field_text(&location, value)?;
+        } else if fri == usize::MAX {
+            self.replace_spanning_click_here(fi, value)?;
         } else {
             // ClickHere 필드: field_ranges 기반 교체
             self.set_field_text_at(&location, fri, value)?;
@@ -795,8 +985,14 @@ impl DocumentCore {
         for (control_index, cell_index, para_index) in path {
             let ctrl = para.controls.get(*control_index)?;
             para = match ctrl {
+                Control::Table(table) if *cell_index == TABLE_CAPTION_CELL_SENTINEL => {
+                    table.caption.as_ref()?.paragraphs.get(*para_index)?
+                }
                 Control::Table(table) => {
                     table.cells.get(*cell_index)?.paragraphs.get(*para_index)?
+                }
+                Control::Picture(pic) if *cell_index == 0 => {
+                    pic.caption.as_ref()?.paragraphs.get(*para_index)?
                 }
                 // 그리기 개체는 글상자와 캡션을 연다 — 둘째 칸이 그중 몇 번째인지다.
                 // 여기가 표만 알던 탓에 글상자·캡션 리스트는 **자리가 있어도 못 닿았다**
@@ -832,17 +1028,11 @@ impl DocumentCore {
         }
         // (위치, field_range 인덱스, 셀 필드 여부). ctrl_id == 0 은 collect_all_fields 가
         // 셀 이름으로 만들어 낸 가상 필드다.
-        let targets: Vec<(FieldLocation, usize, bool)> = self
+        let targets: Vec<(FieldLocation, Option<usize>, bool)> = self
             .collect_all_fields()
             .iter()
             .filter(|fi| fi.field.field_name() == Some(oldname))
-            .map(|fi| {
-                (
-                    fi.location.clone(),
-                    fi.field_range_index,
-                    fi.field.ctrl_id == 0,
-                )
-            })
+            .map(|fi| (fi.location.clone(), fi.control_index, fi.field.ctrl_id == 0))
             .collect();
         if targets.is_empty() {
             return Ok(r#"{"ok":false,"renamed":0}"#.to_string());
@@ -850,7 +1040,7 @@ impl DocumentCore {
 
         let mut renamed = 0usize;
         let mut touched_sections: Vec<usize> = Vec::new();
-        for (location, field_range_index, is_cell) in targets {
+        for (location, control_index, is_cell) in targets {
             if is_cell {
                 let cell = self.cell_at_location_mut(&location)?;
                 cell.field_name = if newname.is_empty() {
@@ -860,11 +1050,8 @@ impl DocumentCore {
                 };
             } else {
                 let para = self.get_para_mut_at_location(&location)?;
-                let control_idx = para
-                    .field_ranges
-                    .get(field_range_index)
-                    .ok_or_else(|| HwpError::InvalidField("field_range 인덱스 초과".into()))?
-                    .control_idx;
+                let control_idx = control_index
+                    .ok_or_else(|| HwpError::InvalidField("필드 컨트롤 인덱스 없음".into()))?;
                 if let Some(Control::Field(field)) = para.controls.get_mut(control_idx) {
                     field.ctrl_data_name = if newname.is_empty() {
                         None
@@ -930,135 +1117,15 @@ impl DocumentCore {
         location: &FieldLocation,
         value: &str,
     ) -> Result<(), HwpError> {
-        if location.nested_path.is_empty() {
-            return Err(HwpError::InvalidField(
-                "셀 필드 위치에 중첩 경로 없음".into(),
-            ));
-        }
-        let sec = self
-            .document
-            .sections
-            .get_mut(location.section_index)
-            .ok_or_else(|| HwpError::InvalidField("구역 초과".into()))?;
-        let mut para: &mut Paragraph = sec
+        let cell = self.cell_at_location_mut(location)?;
+        let cell_para = cell
             .paragraphs
-            .get_mut(location.para_index)
-            .ok_or_else(|| HwpError::InvalidField("문단 초과".into()))?;
-
-        // 마지막 항목 직전까지 중첩 탐색
-        for (i, entry) in location.nested_path[..location.nested_path.len() - 1]
-            .iter()
-            .enumerate()
-        {
-            para = match entry {
-                NestedEntry::TableCell {
-                    control_index,
-                    cell_index,
-                    para_index,
-                } => {
-                    let ctrl = para.controls.get_mut(*control_index).ok_or_else(|| {
-                        HwpError::InvalidField(format!(
-                            "경로[{}]: 컨트롤 인덱스 {} 초과",
-                            i, control_index
-                        ))
-                    })?;
-                    if let Control::Table(ref mut table) = ctrl {
-                        let cell = table.cells.get_mut(*cell_index).ok_or_else(|| {
-                            HwpError::InvalidField(format!(
-                                "경로[{}]: 셀 인덱스 {} 초과",
-                                i, cell_index
-                            ))
-                        })?;
-                        cell.paragraphs.get_mut(*para_index).ok_or_else(|| {
-                            HwpError::InvalidField(format!(
-                                "경로[{}]: 셀 문단 인덱스 {} 초과",
-                                i, para_index
-                            ))
-                        })?
-                    } else {
-                        return Err(HwpError::InvalidField(format!(
-                            "경로[{}]: controls[{}]가 Table이 아님",
-                            i, control_index
-                        )));
-                    }
-                }
-                NestedEntry::TextBox {
-                    control_index,
-                    para_index,
-                } => {
-                    let ctrl = para.controls.get_mut(*control_index).ok_or_else(|| {
-                        HwpError::InvalidField(format!(
-                            "경로[{}]: 컨트롤 인덱스 {} 초과",
-                            i, control_index
-                        ))
-                    })?;
-                    if let Control::Shape(ref mut shape) = ctrl {
-                        let drawing = shape.drawing_mut().ok_or_else(|| {
-                            HwpError::InvalidField(format!(
-                                "경로[{}]: Shape에 DrawingObjAttr 없음",
-                                i
-                            ))
-                        })?;
-                        let tb = drawing.text_box.as_mut().ok_or_else(|| {
-                            HwpError::InvalidField(format!("경로[{}]: Shape에 TextBox 없음", i))
-                        })?;
-                        tb.paragraphs.get_mut(*para_index).ok_or_else(|| {
-                            HwpError::InvalidField(format!(
-                                "경로[{}]: 글상자 문단 인덱스 {} 초과",
-                                i, para_index
-                            ))
-                        })?
-                    } else {
-                        return Err(HwpError::InvalidField(format!(
-                            "경로[{}]: controls[{}]가 Shape가 아님",
-                            i, control_index
-                        )));
-                    }
-                }
-            };
-        }
-
-        // 마지막 항목: 셀의 첫 문단 텍스트를 교체
-        let last_idx = location.nested_path.len() - 1;
-        let last = location.nested_path.last().unwrap();
-        match last {
-            NestedEntry::TableCell {
-                control_index,
-                cell_index,
-                ..
-            } => {
-                let ctrl = para.controls.get_mut(*control_index).ok_or_else(|| {
-                    HwpError::InvalidField(format!(
-                        "경로[{}]: 컨트롤 인덱스 {} 초과",
-                        last_idx, control_index
-                    ))
-                })?;
-                if let Control::Table(ref mut table) = ctrl {
-                    let cell = table.cells.get_mut(*cell_index).ok_or_else(|| {
-                        HwpError::InvalidField(format!(
-                            "경로[{}]: 셀 인덱스 {} 초과",
-                            last_idx, cell_index
-                        ))
-                    })?;
-                    let cell_para = cell.paragraphs.first_mut().ok_or_else(|| {
-                        HwpError::InvalidField(format!(
-                            "경로[{}]: 셀 필드에 편집할 문단 없음",
-                            last_idx
-                        ))
-                    })?;
-                    let old_len = cell_para.text.chars().count();
-                    cell_para.replace_text_keeping_slots(0, old_len, value, None, false);
-                    cell_para.replace_line_segs(Vec::new());
-                    Ok(())
-                } else {
-                    Err(HwpError::InvalidField(format!(
-                        "경로[{}]: controls[{}]가 Table이 아님",
-                        last_idx, control_index
-                    )))
-                }
-            }
-            _ => Err(HwpError::InvalidField("셀 필드가 아닌 위치".into())),
-        }
+            .first_mut()
+            .ok_or_else(|| HwpError::InvalidField("셀 필드에 편집할 문단 없음".into()))?;
+        let old_len = cell_para.text.chars().count();
+        cell_para.replace_text_keeping_slots(0, old_len, value, None, false);
+        cell_para.replace_line_segs(Vec::new());
+        Ok(())
     }
 
     /// 필드 위치에서 텍스트를 교체한다.
@@ -1078,6 +1145,74 @@ impl DocumentCore {
         }
         let para = self.get_para_mut_at_location(location)?;
         Self::replace_field_text_model(para, field_range_index, value)
+    }
+
+    /// 값을 교체해도 문단 및 다른 개체가 가진 슬롯은 그대로 둔다. 첫 문단에 새 값을
+    /// 넣고, 이어진 문단에서는 실제 END 앞까지의 기존 글자만 걷어낸다.
+    fn replace_spanning_click_here(
+        &mut self,
+        field: &FieldInfo,
+        value: &str,
+    ) -> Result<(), HwpError> {
+        let ci = field
+            .control_index
+            .ok_or_else(|| HwpError::InvalidField("누름틀 시작 없음".into()))?;
+        let first = para_at_location(self, &field.location)
+            .ok_or_else(|| HwpError::InvalidField("누름틀 문단 없음".into()))?;
+        let start = *first
+            .control_text_positions()
+            .get(ci)
+            .ok_or_else(|| HwpError::InvalidField("누름틀 시작 위치 없음".into()))?;
+        let mut ranges = vec![(
+            field.location.clone(),
+            start,
+            first.text.chars().count().saturating_sub(start),
+        )];
+        let mut location = field.location.clone();
+        loop {
+            match location.nested_path.last_mut() {
+                Some(
+                    NestedEntry::TableCell { para_index, .. }
+                    | NestedEntry::TextBox { para_index, .. },
+                ) => *para_index += 1,
+                None => location.para_index += 1,
+            }
+            let para = para_at_location(self, &location)
+                .ok_or_else(|| HwpError::InvalidField("문단을 건넌 누름틀의 끝 없음".into()))?;
+            let end = para.orphan_field_ends.iter().find(|end| {
+                end.begin_id_ref == field.field.field_id && end.begin_ctrl_id == field.field.ctrl_id
+            });
+            ranges.push((
+                location.clone(),
+                0,
+                end.map_or_else(|| para.text.chars().count(), |end| end.char_idx),
+            ));
+            if end.is_some() {
+                break;
+            }
+        }
+        for (location, _, _) in &ranges {
+            self.validate_field_reflow_location(location)?;
+        }
+        for (index, (location, start, count)) in ranges.into_iter().enumerate().rev() {
+            let previous_flow_end = self.field_body_flow_end(&location);
+            let para = self.get_para_mut_at_location(&location)?;
+            if index == 0 {
+                para.replace_text_keeping_slots(start, count, value, Some(ci), true);
+                if !value.is_empty() {
+                    if let Some(Control::Field(field)) = para.controls.get_mut(ci) {
+                        field.properties |= 1 << 15;
+                    }
+                }
+            } else {
+                para.replace_text_keeping_slots(start, count, "", None, false);
+            }
+            para.replace_line_segs(Vec::new());
+            if index != 0 {
+                self.reflow_field_location_after_edit(&location, previous_flow_end)?;
+            }
+        }
+        Ok(())
     }
 
     /// Shared model-only operation for editor fields and detached template copies.
@@ -1147,6 +1282,18 @@ impl DocumentCore {
                         ))
                     })?;
                     if let Control::Table(ref mut table) = ctrl {
+                        if *cell_index == TABLE_CAPTION_CELL_SENTINEL {
+                            let caption = table.caption.as_mut().ok_or_else(|| {
+                                HwpError::InvalidField(format!("경로[{}]: 표 캡션 없음", i))
+                            })?;
+                            para = caption.paragraphs.get_mut(*para_index).ok_or_else(|| {
+                                HwpError::InvalidField(format!(
+                                    "경로[{}]: 표 캡션 문단 범위 초과",
+                                    i
+                                ))
+                            })?;
+                            continue;
+                        }
                         let cell = table.cells.get_mut(*cell_index).ok_or_else(|| {
                             HwpError::InvalidField(format!(
                                 "경로[{}]: 셀 인덱스 {} 초과",
@@ -1176,7 +1323,14 @@ impl DocumentCore {
                             i, control_index
                         ))
                     })?;
-                    if let Control::Shape(ref mut shape) = ctrl {
+                    if let Control::Picture(pic) = ctrl {
+                        let caption = pic.caption.as_mut().ok_or_else(|| {
+                            HwpError::InvalidField(format!("경로[{}]: 그림 캡션 없음", i))
+                        })?;
+                        caption.paragraphs.get_mut(*para_index).ok_or_else(|| {
+                            HwpError::InvalidField(format!("경로[{}]: 그림 캡션 문단 범위 초과", i))
+                        })?
+                    } else if let Control::Shape(ref mut shape) = ctrl {
                         let drawing = shape.drawing_mut().ok_or_else(|| {
                             HwpError::InvalidField(format!(
                                 "경로[{}]: Shape에 DrawingObjAttr 없음",
@@ -1353,6 +1507,62 @@ impl DocumentCore {
         );
         self.recompose_section(section_idx);
         self.paginate();
+        Ok(r#"{"ok":true}"#.to_string())
+    }
+
+    /// 중첩 표까지 cellPath 로 가리킨 문단의 커서 위치에서 필드를 제거한다.
+    ///
+    /// 삽입 짝 `insert_click_here_field_at_by_path` 와 같은 주소를 받는다. 문단이나 필드를 찾지
+    /// 못하면 문서를 바꾸지 않고 에러를 반환한다.
+    pub fn remove_field_at_by_path(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        char_offset: usize,
+    ) -> Result<String, HwpError> {
+        let (&(outer_ctrl, outer_cell, _), &(_, _, inner_para)) = path
+            .first()
+            .zip(path.last())
+            .ok_or_else(|| HwpError::InvalidField("cellPath가 비어 있음".into()))?;
+        let target = self.resolve_paragraph_by_path(section_idx, parent_para_idx, path)?;
+        find_field_ctrl_idx_in_para(target, char_offset)
+            .ok_or_else(|| HwpError::InvalidField("커서 위치에 누름틀 필드 없음".into()))?;
+
+        let para = self.get_cell_paragraph_mut_by_path(section_idx, parent_para_idx, path)?;
+        let removed = remove_field_in_para(para, char_offset)?;
+        Self::remap_active_field_control(
+            &mut self.active_field,
+            section_idx,
+            parent_para_idx,
+            path,
+            |index| match index.cmp(&removed) {
+                std::cmp::Ordering::Less => Some(index),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(index - 1),
+            },
+        );
+        self.reflow_cell_paragraph_by_path(section_idx, parent_para_idx, path, inner_para);
+        self.recalculate_cell_paragraph_vpos_by_path(
+            section_idx,
+            parent_para_idx,
+            path,
+            inner_para,
+            None,
+        );
+        self.mark_cell_control_dirty(section_idx, parent_para_idx, outer_ctrl);
+        if let Some(section) = self.document.sections.get_mut(section_idx) {
+            section.raw_stream = None;
+        }
+        self.mark_section_dirty(section_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+        self.event_log.push(DocumentEvent::CellTextChanged {
+            section: section_idx,
+            para: parent_para_idx,
+            ctrl: outer_ctrl,
+            cell: outer_cell,
+        });
         Ok(r#"{"ok":true}"#.to_string())
     }
 
@@ -1565,13 +1775,15 @@ pub(super) fn click_here_info(
 
 /// 문단에서 필드를 수집한다 (재귀: 표 셀, 글상자 내부 포함).
 fn collect_fields_from_paragraph(
-    para: &Paragraph,
+    paragraphs: &[Paragraph],
+    para_index: usize,
     base_location: &FieldLocation,
     list_id: u32,
     para_in_list: usize,
     walk: &mut ListWalk,
     result: &mut Vec<FieldInfo>,
 ) {
+    let para = &paragraphs[para_index];
     let host_para_index = if list_id == ROOT_LIST_ID {
         base_location.para_index
     } else {
@@ -1579,6 +1791,7 @@ fn collect_fields_from_paragraph(
     };
 
     // 현재 문단의 field_ranges에서 필드 수집
+    let first_local_field = result.len();
     for (fri, fr) in para.field_ranges.iter().enumerate() {
         if let Some(Control::Field(field)) = para.controls.get(fr.control_idx) {
             let value = if fr.start_char_idx < fr.end_char_idx {
@@ -1592,6 +1805,15 @@ fn collect_fields_from_paragraph(
                 String::new()
             };
 
+            let start_pos = field_content_start(para, fri, walk.positions);
+            let content_units = if fr.start_char_idx == fr.end_char_idx {
+                guide_units(para, fr.control_idx, walk.positions)
+            } else {
+                match walk.positions {
+                    FieldPositions::FieldList => fr.end_char_idx.saturating_sub(fr.start_char_idx),
+                    FieldPositions::Cursor => text_stream_units(value.chars()),
+                }
+            };
             result.push(FieldInfo {
                 field: field.clone(),
                 location: base_location.clone(),
@@ -1600,22 +1822,87 @@ fn collect_fields_from_paragraph(
                 control_index: Some(fr.control_idx),
                 list_id,
                 para_in_list,
-                start_pos: field_content_start(para, fri),
-                // 끝은 시작 + **내용 길이**다. 빈 누름틀의 내용은 한글이 채워 넣는 안내문이다.
-                end_pos: field_content_start(para, fri)
-                    + if fr.start_char_idx == fr.end_char_idx {
-                        guide_units(para, fr.control_idx)
-                    } else {
-                        fr.end_char_idx - fr.start_char_idx
-                    },
+                start_pos,
+                end_pos: start_pos + content_units,
             });
         }
+    }
+
+    let first_spanning_field = result.len();
+    // 문단을 가르는 누름틀은 시작 컨트롤과 뒤 문단의 FIELD_END를 함께 소유한다.
+    // 같은 문단의 FieldRange가 없는 경우에만 실제 끝 ID를 찾아 값을 구성한다.
+    for (ci, control) in para.controls.iter().enumerate() {
+        let Control::Field(field) = control else {
+            continue;
+        };
+        if field.field_type != FieldType::ClickHere
+            || field.field_id == 0
+            || para
+                .field_ranges
+                .iter()
+                .any(|range| range.control_idx == ci)
+        {
+            continue;
+        }
+        let Some((end_para, end_char)) = paragraphs
+            .iter()
+            .enumerate()
+            .skip(para_index + 1)
+            .find_map(|(index, paragraph)| {
+                paragraph
+                    .orphan_field_ends
+                    .iter()
+                    .find(|end| {
+                        end.begin_id_ref == field.field_id && end.begin_ctrl_id == field.ctrl_id
+                    })
+                    .map(|end| (index, end.char_idx))
+            })
+        else {
+            continue;
+        };
+        let start = para.control_text_positions()[ci];
+        let mut value: String = para.text.chars().skip(start).collect();
+        for middle in &paragraphs[para_index + 1..end_para] {
+            value.push_str(&middle.text);
+        }
+        value.extend(paragraphs[end_para].text.chars().take(end_char));
+        let start_pos = stream_pos(para, start);
+        let local_end = para.text.chars().count();
+        result.push(FieldInfo {
+            field: field.clone(),
+            location: base_location.clone(),
+            value,
+            // 이 필드는 한 문단 안에서 닫히지 않으므로 FieldRange 인덱스가 없다.
+            field_range_index: usize::MAX,
+            control_index: Some(ci),
+            list_id,
+            para_in_list,
+            start_pos,
+            end_pos: stream_pos(para, local_end),
+        });
+    }
+
+    if result.len() > first_spanning_field {
+        // 분할하기 전과 같은 시작 컨트롤의 문서 순서를 유지한다.
+        result[first_local_field..].sort_by_key(|field| field.control_index);
     }
 
     // 컨트롤 내부 재귀 탐색 (표 셀, 글상자)
     for (ci, ctrl) in para.controls.iter().enumerate() {
         match ctrl {
             Control::Table(table) => {
+                if let Some(caption) = &table.caption {
+                    collect_caption_fields(
+                        &caption.paragraphs,
+                        base_location,
+                        list_id,
+                        host_para_index,
+                        ci,
+                        Some(TABLE_CAPTION_CELL_SENTINEL),
+                        walk,
+                        result,
+                    );
+                }
                 for (cell_i, cell) in table.cells.iter().enumerate() {
                     // 셀에 먼저 번호를 주고 **그 다음** 셀 안으로 내려간다(깊이 우선).
                     let cell_list_id = walk.alloc();
@@ -1665,6 +1952,7 @@ fn collect_fields_from_paragraph(
                                 memo_paragraphs: Vec::new(),
                                 memo_text_direction: None,
                                 raw_parameters_xml: None,
+                                meta_tag: None,
                                 parameters: Default::default(),
                                 guide_residue: None,
                                 hyperlink_format: None,
@@ -1680,7 +1968,7 @@ fn collect_fields_from_paragraph(
                             end_pos: 0,
                         });
                     }
-                    for (pi, cell_para) in cell.paragraphs.iter().enumerate() {
+                    for pi in 0..cell.paragraphs.len() {
                         let mut loc = base_location.clone();
                         loc.nested_path.push(NestedEntry::TableCell {
                             control_index: ci,
@@ -1688,7 +1976,8 @@ fn collect_fields_from_paragraph(
                             para_index: pi,
                         });
                         collect_fields_from_paragraph(
-                            cell_para,
+                            &cell.paragraphs,
+                            pi,
                             &loc,
                             cell_list_id,
                             pi,
@@ -1696,6 +1985,20 @@ fn collect_fields_from_paragraph(
                             result,
                         );
                     }
+                }
+            }
+            Control::Picture(pic) => {
+                if let Some(caption) = &pic.caption {
+                    collect_caption_fields(
+                        &caption.paragraphs,
+                        base_location,
+                        list_id,
+                        host_para_index,
+                        ci,
+                        None,
+                        walk,
+                        result,
+                    );
                 }
             }
             Control::Shape(shape) => {
@@ -1716,18 +2019,69 @@ fn collect_fields_from_paragraph(
                         para_count: paragraphs.len(),
                         grid: None,
                     });
-                    for (pi, tb_para) in paragraphs.iter().enumerate() {
+                    for pi in 0..paragraphs.len() {
                         let mut loc = base_location.clone();
                         loc.nested_path.push(NestedEntry::TextBox {
                             control_index: ci,
                             para_index: pi,
                         });
-                        collect_fields_from_paragraph(tb_para, &loc, box_list_id, pi, walk, result);
+                        collect_fields_from_paragraph(
+                            paragraphs,
+                            pi,
+                            &loc,
+                            box_list_id,
+                            pi,
+                            walk,
+                            result,
+                        );
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+// 캡션도 한글의 리스트 좌표를 차지한다. 표 캡션은 셀 센티널, 그림 캡션은
+// 개체의 첫 텍스트 리스트로 접근한다. 두 경로 모두 기존 편집 API와 일치한다.
+fn collect_caption_fields(
+    paragraphs: &[Paragraph],
+    base_location: &FieldLocation,
+    host_list_id: u32,
+    host_para_index: usize,
+    control_index: usize,
+    table_caption_index: Option<usize>,
+    walk: &mut ListWalk,
+    result: &mut Vec<FieldInfo>,
+) {
+    let list_id = walk.alloc();
+    walk.lists.push(ListEntry {
+        list_id,
+        is_cell: false,
+        host_list_id,
+        section_index: base_location.section_index,
+        host_para_index,
+        control_index,
+        cell_index: table_caption_index.unwrap_or(0),
+        para_count: paragraphs.len(),
+        grid: None,
+    });
+    for para_index in 0..paragraphs.len() {
+        let mut location = base_location.clone();
+        location.nested_path.push(match table_caption_index {
+            Some(cell_index) => NestedEntry::TableCell {
+                control_index,
+                cell_index,
+                para_index,
+            },
+            None => NestedEntry::TextBox {
+                control_index,
+                para_index,
+            },
+        });
+        collect_fields_from_paragraph(
+            paragraphs, para_index, &location, list_id, para_index, walk, result,
+        );
     }
 }
 
@@ -1899,13 +2253,13 @@ pub(crate) fn select_start_pos(para: &Paragraph) -> usize {
 ///
 /// 원본 바이트로 확인한 세 규칙(영수증 서식 6개 필드 전수 일치):
 ///
-/// 1. 글자 하나는 1칸.
+/// 1. 본문 글자는 UTF-16 코드 유닛 수만큼, 탭은 8칸을 차지한다.
 /// 2. 확장 컨트롤(표·개체·누름틀 시작/끝)은 8칸. 누름틀 하나가 시작·끝 **두 개**를 낸다.
 /// 3. **빈 누름틀은 안내문 글자를 스트림에 담는다.** rhwp 는 적재 때 그것을 지우지만
 ///    한글은 파일을 열며 다시 채운다 — 그래서 그 뒤 위치가 안내문 길이만큼 밀린다.
 pub(crate) fn stream_pos(para: &Paragraph, char_idx: usize) -> usize {
     let control_positions = para.control_text_positions();
-    let mut units = char_idx + tab_padding(para, char_idx);
+    let mut units = text_stream_units(para.text.chars().take(char_idx));
 
     // 필드가 아닌 확장 컨트롤 — 자기 자리에서 8칸.
     //
@@ -1932,7 +2286,7 @@ pub(crate) fn stream_pos(para: &Paragraph, char_idx: usize) -> usize {
         if fr.end_char_idx <= char_idx {
             units += EXTENDED_CTRL_UNITS;
             if fr.start_char_idx == fr.end_char_idx {
-                units += guide_units(para, fr.control_idx);
+                units += guide_units(para, fr.control_idx, FieldPositions::Cursor);
             }
         }
     }
@@ -1979,25 +2333,23 @@ fn ctrl_stream_units(ctrl: &Control) -> usize {
     }
 }
 
-/// 탭이 스트림에서 더 차지하는 칸 수.
-///
-/// 파서는 탭(`0x0009`)을 **글자 하나** `'\t'` 로 담는데 한글 스트림에서 탭은 **8칸**이다
-/// (`parse_para_text` 의 탭 가지가 `pos += 16` 으로 넘어간다 — 16바이트 = 8 코드 유닛).
-/// 그래서 탭이 든 문단은 그 뒤 자리가 탭 하나당 7칸씩 앞당겨져 보였다. 누름틀 좌표가
-/// 어긋나는 결함이라, 오라클 실측(`InsertTab` 뒤 캐럿 3 → 11)으로 확인하고 여기서 메운다.
-fn tab_padding(para: &Paragraph, char_idx: usize) -> usize {
-    para.text
-        .chars()
-        .take(char_idx)
-        .filter(|c| *c == '\t')
-        .count()
-        * (EXTENDED_CTRL_UNITS - 1)
+/// 모델 글자를 문단 스트림의 폭으로 합산한다. 탭과 보조 평면 문자도 저장 모델과 같은 폭이다.
+fn text_stream_units(chars: impl Iterator<Item = char>) -> usize {
+    chars
+        .map(|ch| Paragraph::char_stream_len(ch) as usize)
+        .sum()
 }
 
 /// 빈 누름틀이 스트림에 담는 안내문 길이(글자 수). 안내문이 없으면 0.
-fn guide_units(para: &Paragraph, control_idx: usize) -> usize {
+fn guide_units(para: &Paragraph, control_idx: usize, positions: FieldPositions) -> usize {
     match para.controls.get(control_idx) {
-        Some(Control::Field(field)) => field.guide_text().map(|g| g.chars().count()).unwrap_or(0),
+        Some(Control::Field(field)) => field
+            .guide_text()
+            .map(|guide| match positions {
+                FieldPositions::FieldList => guide.chars().count(),
+                FieldPositions::Cursor => guide.encode_utf16().count(),
+            })
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -2018,12 +2370,23 @@ pub(crate) fn stream_len(para: &Paragraph) -> usize {
 /// [`stream_pos`] 를 그대로 쓰면 안 된다 — 그 함수는 "그 자리의 글자"를 기준으로 세기 때문에
 /// 빈 누름틀에서는 **자기 FIELD_END 와 자기 안내문까지** 앞선 것으로 친다. 내용의 시작은
 /// 자기 FIELD_BEGIN **바로 뒤**다.
-pub(crate) fn field_content_start(para: &Paragraph, field_range_index: usize) -> usize {
+fn field_content_start(
+    para: &Paragraph,
+    field_range_index: usize,
+    positions: FieldPositions,
+) -> usize {
     let Some(own) = para.field_ranges.get(field_range_index) else {
         return 0;
     };
     let control_positions = para.control_text_positions();
-    let mut units = own.start_char_idx + tab_padding(para, own.start_char_idx);
+    let prefix = para.text.chars().take(own.start_char_idx);
+    let mut units = match positions {
+        // getFieldList는 탭 슬롯을 펼치되 보조 평면 글자도 한 글자로 센다.
+        FieldPositions::FieldList => {
+            own.start_char_idx + prefix.filter(|ch| *ch == '\t').count() * (EXTENDED_CTRL_UNITS - 1)
+        }
+        FieldPositions::Cursor => text_stream_units(prefix),
+    };
 
     // 같은 글자 자리의 슬롯은 컨트롤 차례로 놓인다. 자기 FIELD_BEGIN 뒤의 것은 세지 않는다.
     let before_own = |pos: usize, ci: usize| {
@@ -2055,7 +2418,7 @@ pub(crate) fn field_content_start(para: &Paragraph, field_range_index: usize) ->
         {
             units += EXTENDED_CTRL_UNITS;
             if fr.start_char_idx == fr.end_char_idx {
-                units += guide_units(para, fr.control_idx);
+                units += guide_units(para, fr.control_idx, positions);
             }
         }
     }
@@ -2075,7 +2438,7 @@ pub(crate) fn field_content_start(para: &Paragraph, field_range_index: usize) ->
 pub(crate) fn caret_stops(para: &Paragraph) -> Vec<usize> {
     let mut stops = Vec::new();
     for (fri, _) in para.field_ranges.iter().enumerate() {
-        let content = field_content_start(para, fri);
+        let content = field_content_start(para, fri, FieldPositions::Cursor);
         stops.push(content.saturating_sub(EXTENDED_CTRL_UNITS)); // 시작 코드 앞
         stops.push(content);
     }
@@ -2107,7 +2470,7 @@ pub(crate) fn word_starts(para: &Paragraph) -> Vec<usize> {
     let mut starts = vec![leading_anchor_pos(para)];
 
     for (fri, _) in para.field_ranges.iter().enumerate() {
-        let content = field_content_start(para, fri);
+        let content = field_content_start(para, fri, FieldPositions::Cursor);
         starts.push(content.saturating_sub(EXTENDED_CTRL_UNITS));
         starts.push(content);
     }
@@ -2118,7 +2481,8 @@ pub(crate) fn word_starts(para: &Paragraph) -> Vec<usize> {
     for i in 1..chars.len() {
         if chars[i - 1].is_whitespace()
             && !chars[i].is_whitespace()
-            && stream_pos(para, i) == stream_pos(para, i - 1) + 1
+            && stream_pos(para, i)
+                == stream_pos(para, i - 1) + Paragraph::char_stream_len(chars[i - 1]) as usize
         {
             starts.push(stream_pos(para, i));
         }
@@ -2185,6 +2549,64 @@ fn code_unit_pos(para: &Paragraph, char_idx: usize, control_idx: usize) -> usize
         .last()
         .map(|last| *last as usize + 1)
         .unwrap_or_else(|| (para.char_count as usize).saturating_sub(1))
+}
+
+/// 문단과 그 안의 표 칸·글상자에서 번호가 `field_id` 인 누름틀을 깊이에 상관없이 찾는다.
+pub(crate) fn find_click_here(para: &Paragraph, field_id: u32) -> Option<&Field> {
+    let own = para.controls.iter().find_map(|ctrl| match ctrl {
+        Control::Field(field) if is_click_here(field, field_id) => Some(field),
+        _ => None,
+    });
+    own.or_else(|| {
+        para.controls.iter().find_map(|ctrl| match ctrl {
+            Control::Table(table) => table
+                .cells
+                .iter()
+                .flat_map(|cell| &cell.paragraphs)
+                .find_map(|inner| find_click_here(inner, field_id)),
+            Control::Shape(shape) => shape
+                .drawing()?
+                .text_box
+                .as_ref()?
+                .paragraphs
+                .iter()
+                .find_map(|inner| find_click_here(inner, field_id)),
+            _ => None,
+        })
+    })
+}
+
+/// [`find_click_here`] 와 같은 순서로 찾아 누름틀을 가진 문단과 컨트롤 번호를 돌려준다.
+pub(crate) fn find_click_here_mut(
+    para: &mut Paragraph,
+    field_id: u32,
+) -> Option<(&mut Paragraph, usize)> {
+    let own = para
+        .controls
+        .iter()
+        .position(|ctrl| matches!(ctrl, Control::Field(field) if is_click_here(field, field_id)));
+    if let Some(control_idx) = own {
+        return Some((para, control_idx));
+    }
+    para.controls.iter_mut().find_map(|ctrl| match ctrl {
+        Control::Table(table) => table
+            .cells
+            .iter_mut()
+            .flat_map(|cell| &mut cell.paragraphs)
+            .find_map(|inner| find_click_here_mut(inner, field_id)),
+        Control::Shape(shape) => shape
+            .drawing_mut()?
+            .text_box
+            .as_mut()?
+            .paragraphs
+            .iter_mut()
+            .find_map(|inner| find_click_here_mut(inner, field_id)),
+        _ => None,
+    })
+}
+
+fn is_click_here(field: &Field, field_id: u32) -> bool {
+    field.field_id == field_id && field.field_type == FieldType::ClickHere
 }
 
 /// 문단 CTRL_DATA 레코드의 필드 이름 부분을 새 이름으로 다시 쓴다.
@@ -2258,7 +2680,11 @@ fn para_at_location<'a>(core: &'a DocumentCore, location: &FieldLocation) -> Opt
             } => {
                 let ctrl = para.controls.get(*control_index)?;
                 if let Control::Table(table) = ctrl {
-                    table.cells.get(*cell_index)?.paragraphs.get(*para_index)?
+                    if *cell_index == TABLE_CAPTION_CELL_SENTINEL {
+                        table.caption.as_ref()?.paragraphs.get(*para_index)?
+                    } else {
+                        table.cells.get(*cell_index)?.paragraphs.get(*para_index)?
+                    }
                 } else {
                     return None;
                 }
@@ -2268,7 +2694,9 @@ fn para_at_location<'a>(core: &'a DocumentCore, location: &FieldLocation) -> Opt
                 para_index,
             } => {
                 let ctrl = para.controls.get(*control_index)?;
-                if let Control::Shape(shape) = ctrl {
+                if let Control::Picture(pic) = ctrl {
+                    pic.caption.as_ref()?.paragraphs.get(*para_index)?
+                } else if let Control::Shape(shape) = ctrl {
                     shape
                         .drawing()?
                         .text_box
@@ -2287,8 +2715,14 @@ fn para_at_location<'a>(core: &'a DocumentCore, location: &FieldLocation) -> Opt
 
 fn field_range_bounds(core: &DocumentCore, fi: &FieldInfo) -> Option<(usize, usize)> {
     let para = para_at_location(core, &fi.location)?;
-    let range = para.field_ranges.get(fi.field_range_index)?;
-    Some((range.start_char_idx, range.end_char_idx))
+    if let Some(range) = para.field_ranges.get(fi.field_range_index) {
+        return Some((range.start_char_idx, range.end_char_idx));
+    }
+    if fi.field_range_index == usize::MAX {
+        let start = *para.control_text_positions().get(fi.control_index?)?;
+        return Some((start, para.text.chars().count()));
+    }
+    None
 }
 
 impl DocumentCore {
@@ -2424,6 +2858,13 @@ pub(crate) fn collect_max_field_id(para: &Paragraph, max_id: &mut u32) {
                     }
                 }
             }
+            Control::Equation(eq) => {
+                if let Some(caption) = &eq.caption {
+                    for cap_para in &caption.paragraphs {
+                        collect_max_field_id(cap_para, max_id);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2492,12 +2933,141 @@ fn insert_click_here_field_in_para(
         memo_paragraphs: Vec::new(),
         memo_text_direction: None,
         raw_parameters_xml: None,
+        meta_tag: None,
         parameters: Default::default(),
         guide_residue: None,
         hyperlink_format: None,
     };
 
     insert_field_in_para(para, char_offset, field).map(|(start, _)| start)
+}
+
+/// Hancom 2024 Print에서 확인한 날짜 코드의 숫자 토큰을 사용한다.
+fn format_date_command(command: &str, date: &chrono::DateTime<chrono::Local>) -> Option<String> {
+    use chrono::{Datelike, Timelike};
+    let format = command.strip_prefix(':')?;
+    if format.is_empty() || format.len() > 256 || !format.chars().any(|ch| matches!(ch, '1'..='6'))
+    {
+        return None;
+    }
+    let weekday =
+        ["월", "화", "수", "목", "금", "토", "일"][date.weekday().num_days_from_monday() as usize];
+    let mut value = String::new();
+    for ch in format.chars() {
+        match ch {
+            '1' => value.push_str(&date.year().to_string()),
+            '2' => value.push_str(&date.month().to_string()),
+            '3' => value.push_str(&date.day().to_string()),
+            '4' => value.push_str(&date.hour12().1.to_string()),
+            '5' => value.push_str(&date.minute().to_string()),
+            '6' => value.push_str(weekday),
+            '0' | '7'..='9' | '\r' | '\n' | '\t' => return None,
+            c => value.push(c),
+        }
+    }
+    Some(value)
+}
+
+fn format_created_date(date: &chrono::DateTime<chrono::Local>) -> String {
+    use chrono::{Datelike, Timelike};
+    let weekday =
+        ["월", "화", "수", "목", "금", "토", "일"][date.weekday().num_days_from_monday() as usize];
+    let (pm, hour) = date.hour12();
+    format!(
+        "{}년 {}월 {}일 {}요일 {} {}:{:02}:{:02}",
+        date.year(),
+        date.month(),
+        date.day(),
+        weekday,
+        if pm { "오후" } else { "오전" },
+        hour,
+        date.minute(),
+        date.second()
+    )
+}
+
+pub(crate) fn insert_date_field_model(
+    para: &mut Paragraph,
+    char_offset: usize,
+    field: Field,
+    value: &str,
+) -> Result<usize, HwpError> {
+    if char_offset > para.text.chars().count()
+        || para
+            .field_ranges
+            .iter()
+            .any(|r| r.start_char_idx < char_offset && char_offset < r.end_char_idx)
+    {
+        return Err(HwpError::InvalidField(
+            "날짜 코드는 기존 필드 내부에 만들 수 없습니다".into(),
+        ));
+    }
+    let mut candidate = para.clone();
+    let properties = field.properties;
+    let (offset, ci) = insert_field_in_para(&mut candidate, char_offset, field)?;
+    let index = candidate
+        .field_ranges
+        .iter()
+        .position(|r| r.control_idx == ci)
+        .ok_or_else(|| HwpError::InvalidField("날짜 코드 범위 없음".into()))?;
+    DocumentCore::replace_field_text_model(&mut candidate, index, value)?;
+    if let Some(Control::Field(field)) = candidate.controls.get_mut(ci) {
+        field.properties = properties;
+    }
+    *para = candidate;
+    Ok(offset)
+}
+
+/// 문서가 열리는 시각의 날짜 코드를 실제 텍스트 범위에 적용한다.
+pub(crate) fn refresh_current_date_fields(
+    document: &mut crate::model::document::Document,
+) -> Result<(), HwpError> {
+    use crate::model::identity::walk::{walk, Node};
+    let now = chrono::Local::now();
+    for section in &mut document.sections {
+        let mut changed = false;
+        let mut refresh = |node: &mut Node<'_>| -> Result<(), HwpError> {
+            if let Node::Paragraph(para) = node {
+                for index in (0..para.field_ranges.len()).rev() {
+                    let range = &para.field_ranges[index];
+                    let ci = range.control_idx;
+                    let Some(Control::Field(field)) = para.controls.get(ci) else {
+                        continue;
+                    };
+                    if field.field_type != FieldType::Date {
+                        continue;
+                    }
+                    let Some(value) = format_date_command(&field.command, &now) else {
+                        continue;
+                    };
+                    let previous: String = para
+                        .text
+                        .chars()
+                        .skip(range.start_char_idx)
+                        .take(range.end_char_idx.saturating_sub(range.start_char_idx))
+                        .collect();
+                    if previous == value {
+                        continue;
+                    }
+                    let properties = field.properties;
+                    DocumentCore::replace_field_text_model(para, index, &value)?;
+                    if let Some(Control::Field(field)) = para.controls.get_mut(ci) {
+                        field.properties = properties;
+                    }
+                    changed = true;
+                }
+            }
+            Ok(())
+        };
+        walk(&mut section.paragraphs, &mut refresh)?;
+        for master in &mut section.section_def.master_pages {
+            walk(&mut master.paragraphs, &mut refresh)?;
+        }
+        if changed {
+            section.raw_stream = None;
+        }
+    }
+    Ok(())
 }
 
 /// 문단의 글자 자리에 빈 필드를 넣고 (시작 글자, 필드 컨트롤 번호)를 돌려준다.
@@ -2810,6 +3380,7 @@ mod tests {
             memo_paragraphs: Vec::new(),
             memo_text_direction: None,
             raw_parameters_xml: None,
+            meta_tag: None,
             parameters: Default::default(),
             guide_residue: None,
             hyperlink_format: None,

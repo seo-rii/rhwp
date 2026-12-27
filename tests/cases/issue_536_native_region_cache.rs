@@ -26,6 +26,10 @@ use rhwp::renderer::skia::{SkiaLayerRenderer, SkiaRegionPlan, SkiaTilePlan};
 use rhwp::renderer::{GradientFillInfo, ShapeStyle};
 use rhwp::{DocumentCore, HwpError};
 
+mod raster_pages {
+    include!("../support/native_raster_pages.rs");
+}
+
 fn request() -> RasterRegion {
     RasterRegion {
         x: 1.3,
@@ -1551,6 +1555,156 @@ fn edits_undo_and_redo_invalidate_region_snapshots_and_stamp_new_revision() {
     }
     assert_eq!(editor.session().region_cache_stats().replays, 8);
     assert_eq!(editor.session().region_cache_stats().tile_replays, 8);
+}
+
+#[test]
+fn middle_body_insert_replays_only_the_edited_page_and_tiles() {
+    // Exercise the raster change with glyphs covered by the Native CI font.
+    let mut editor = raster_pages::editor(3, "ABC");
+    let session = editor.session();
+    let caret: serde_json::Value =
+        serde_json::from_str(&session.document().get_cursor_rect_native(0, 3, 0).unwrap()).unwrap();
+    assert_eq!(caret["pageIndex"], 1);
+    let region = RasterRegion {
+        x: caret["x"].as_f64().unwrap() - 4.0,
+        y: caret["y"].as_f64().unwrap() - 4.0,
+        width: 100.0,
+        height: 40.0,
+    };
+    let scale = 0.5;
+    let mut before = Vec::new();
+    for page in 0..3 {
+        before.push((
+            session.render_region(page, region, scale).unwrap(),
+            session.render_tiled_region(page, region, scale).unwrap(),
+        ));
+    }
+    let warmed = session.region_cache_stats();
+    assert_eq!(warmed.entries, 3);
+    assert_eq!(warmed.tile_entries, 3);
+
+    let edit = editor.replace_selection(0, "Z").unwrap();
+    let session = editor.session();
+    assert_eq!(session.region_cache_stats().entries, 2);
+    assert_eq!(session.region_cache_stats().tile_entries, 2);
+    for (page, (old_page, old_tile)) in before.iter().enumerate() {
+        let page = page as u32;
+        let current = session.render_region(page, region, scale).unwrap();
+        let tile = session.render_tiled_region(page, region, scale).unwrap();
+        assert_eq!(current.revision, edit.revision);
+        assert_eq!(tile.revision, edit.revision);
+        assert!(!session.is_frame_current(old_page.revision, old_page.font_generation));
+        assert_eq!(current.pixels, tile.pixels);
+        if page == 1 {
+            assert_ne!(current.pixels, old_page.pixels);
+            assert_ne!(tile.pixels, old_tile.pixels);
+        } else {
+            assert_eq!(current.pixels, old_page.pixels);
+            assert_eq!(tile.pixels, old_tile.pixels);
+        }
+    }
+    let after = session.region_cache_stats();
+    assert_eq!(after.replays, warmed.replays + 1);
+    assert_eq!(after.tile_replays, warmed.tile_replays + 1);
+}
+
+#[test]
+fn ime_commit_batch_replays_only_the_edited_page_of_seventeen() {
+    use rhwp::native_host::editor::ime_edit::{
+        NativeImeEdit, NativeImeReplacement, NativeImeUtf16Range,
+    };
+
+    const PAGES: u32 = 17;
+    let mut editor = raster_pages::editor(PAGES, "ABC");
+    let context = editor.ime_edit_context(0).unwrap();
+    assert_eq!(context.context.text, "ABC");
+    let size = editor.session().page_size(0).unwrap();
+    let region = RasterRegion {
+        x: 0.0,
+        y: 0.0,
+        width: size.width,
+        height: size.height,
+    };
+    let scale = 0.25;
+    for page in 0..PAGES {
+        editor
+            .session()
+            .render_tiled_region(page, region, scale)
+            .unwrap();
+    }
+    let warm = editor.session().region_cache_stats();
+    assert_eq!(warm.tile_entries, PAGES as usize);
+
+    // One localized replacement through the batch transaction, which
+    // publishes a document revision without forwarding an affected-page hint.
+    let edit = editor
+        .apply_ime_edit(
+            0,
+            &context,
+            NativeImeEdit::CommitBatch {
+                replacements: vec![NativeImeReplacement {
+                    range: NativeImeUtf16Range { start: 1, end: 1 },
+                    text: "Z".into(),
+                }],
+                selection: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        editor.ime_edit_context(edit.revision).unwrap().context.text,
+        "AZBC"
+    );
+    let session = editor.session();
+    let mut tiles = Vec::new();
+    let mut replayed = Vec::new();
+    for page in 0..PAGES {
+        let before = session.region_cache_stats().tile_replays;
+        let tile = session.render_tiled_region(page, region, scale).unwrap();
+        if session.region_cache_stats().tile_replays != before {
+            replayed.push(page);
+        }
+        assert_eq!(tile.revision, edit.revision);
+        tiles.push(tile.pixels);
+    }
+    let after = session.region_cache_stats();
+    let replays = after.tile_replays - warm.tile_replays;
+    let hits = after.tile_hits - warm.tile_hits;
+    eprintln!("IME CommitBatch tile replays {replays}, hits {hits}, replayed pages {replayed:?}");
+    assert_eq!((replays, hits), (1, u64::from(PAGES - 1)));
+    assert_eq!(replayed, [PAGES / 2]);
+    // Rebuild every tree and raster from the edited document.
+    session.clear_caches();
+    assert_eq!(session.region_cache_stats().retained_bytes, 0);
+    for (page, tile) in tiles.iter().enumerate() {
+        let full = session.render_page(page as u32, scale).unwrap();
+        assert!(full.pixels == *tile, "stale tile on page {page}");
+    }
+}
+
+#[test]
+fn region_snapshots_at_multiple_scales_survive_edits_on_other_pages() {
+    let mut editor = raster_pages::editor(3, "가나다");
+    let scales = [0.5, 0.625];
+    let warm = scales.map(|scale| editor.session().render_region(0, request(), scale).unwrap());
+    let first = editor.replace_selection(0, "한").unwrap();
+    let edited_page = editor.session().render_region(1, request(), 0.5).unwrap();
+    editor
+        .set_selection(first.revision, raster_pages::body_point(2))
+        .unwrap();
+    let second = editor.replace_selection(first.revision, "글").unwrap();
+    let session = editor.session();
+    let before = session.region_cache_stats();
+    for (scale, old) in scales.into_iter().zip(warm) {
+        let frame = session.render_region(0, request(), scale).unwrap();
+        assert_eq!(frame.revision, second.revision);
+        assert_eq!(frame.pixels, old.pixels);
+    }
+    let frame = session.render_region(1, request(), 0.5).unwrap();
+    assert_eq!(frame.revision, second.revision);
+    assert_eq!(frame.pixels, edited_page.pixels);
+    let after = session.region_cache_stats();
+    assert_eq!(after.hits - before.hits, 3);
+    assert_eq!(after.replays, before.replays);
 }
 
 #[test]

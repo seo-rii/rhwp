@@ -13,7 +13,7 @@ use crate::renderer::{
 
 #[derive(Clone, Default)]
 pub(super) struct SystemFontFamilies {
-    names: HashSet<String>,
+    names: Arc<HashSet<String>>,
     preferred_truetype: RefCell<HashMap<FontLookupKey, Option<Typeface>>>,
     postscript_faces: Arc<OnceLock<HashMap<String, Typeface>>>,
 }
@@ -332,6 +332,52 @@ pub(super) fn text_typeface_candidates_for_source(
         source_ttf,
     );
     (families, chain)
+}
+
+struct LastTextCandidates {
+    family: String,
+    font_style: FontStyle,
+    fixed_advances: bool,
+    explicit_advances: bool,
+    source_ttf: bool,
+    chain: std::rc::Rc<Vec<TypefaceCandidate>>,
+}
+
+/// Catalogs are fixed for a single replay request. Cache only its most recent
+/// style; actual glyph coverage remains a per-character decision.
+#[derive(Default)]
+pub(super) struct TextCandidateCache(RefCell<Option<LastTextCandidates>>);
+
+impl TextCandidateCache {
+    pub(super) fn for_style(
+        &self,
+        style: &crate::renderer::TextStyle,
+        font_style: FontStyle,
+        build: impl FnOnce() -> Vec<TypefaceCandidate>,
+    ) -> std::rc::Rc<Vec<TypefaceCandidate>> {
+        if let Some(last) = self.0.borrow().as_ref() {
+            if last.family == style.font_family
+                && last.font_style == font_style
+                && last.fixed_advances == style.fixed_glyph_advances
+                && last.explicit_advances == style.glyph_fallback_advance_explicit
+                && last.source_ttf == style.source_font_is_ttf
+            {
+                return last.chain.clone();
+            }
+        }
+        let chain = std::rc::Rc::new(build());
+        if style.font_family.len() <= MAX_CACHED_FAMILY_BYTES && chain.len() <= 64 {
+            *self.0.borrow_mut() = Some(LastTextCandidates {
+                family: style.font_family.clone(),
+                font_style,
+                fixed_advances: style.fixed_glyph_advances,
+                explicit_advances: style.glyph_fallback_advance_explicit,
+                source_ttf: style.source_font_is_ttf,
+                chain: chain.clone(),
+            });
+        }
+        chain
+    }
 }
 
 /// 명시적 glyph 공급 여부까지 실제 style에서 읽어 paint와 관측을 일치시킨다.
@@ -822,8 +868,15 @@ fn matching_system_programs(font_mgr: &FontMgr, family: &str, style: FontStyle) 
 }
 
 pub(super) fn collect_system_families(font_mgr: &FontMgr) -> SystemFontFamilies {
+    // Only the default manager calls this function. Share its installed-name
+    // snapshot, keeping host-provided fonts and mutable matches renderer-local.
+    static NAMES: OnceLock<Arc<HashSet<String>>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        crate::diagnostics::perf_counters::record_skia_family_enumeration();
+        Arc::new(font_mgr.family_names().collect())
+    });
     SystemFontFamilies {
-        names: font_mgr.family_names().collect(),
+        names: Arc::clone(names),
         ..Default::default()
     }
 }
@@ -923,9 +976,7 @@ mod tests {
             FontStyle::normal(),
         )
         .is_none());
-        system_families
-            .names
-            .insert("RHWP membership witness".into());
+        Arc::make_mut(&mut system_families.names).insert("RHWP membership witness".into());
         for name in [
             "없는 가족",
             "Missing Family",
@@ -990,7 +1041,7 @@ mod tests {
     #[test]
     fn system_family_membership_matches_skia_family_lookup() {
         let mut system_families = SystemFontFamilies::default();
-        system_families.names.insert("AppleGothic".to_string());
+        Arc::make_mut(&mut system_families.names).insert("AppleGothic".to_string());
 
         assert!(has_system_family(&system_families, "AppleGothic"));
         assert!(has_system_family(&system_families, "applegothic"));
@@ -1001,7 +1052,7 @@ mod tests {
             system_families.installed_family_name("APPLEGOTHIC"),
             Some("AppleGothic")
         );
-        system_families.names.insert("Applegothic".into());
+        Arc::make_mut(&mut system_families.names).insert("Applegothic".into());
         assert_eq!(
             system_families.installed_family_name("Applegothic"),
             Some("Applegothic")
@@ -1048,7 +1099,7 @@ mod tests {
         let source = query_database_typeface(&database, &font_mgr, localized, FontStyle::normal())
             .expect("SFNT 자체가 선언한 한국어 family");
         let mut enumerated = SystemFontFamilies::default();
-        enumerated.names.insert(source.family_name());
+        Arc::make_mut(&mut enumerated.names).insert(source.family_name());
         assert!(!has_system_family(&enumerated, localized));
 
         struct RestoreDatabase(Option<usvg::fontdb::Database>);

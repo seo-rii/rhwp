@@ -37,6 +37,7 @@ public sealed partial class DocumentEditor
     {
         ClearPageHover();
         ClearChatPreview();
+        ResetForwardDelete();
         continuousPages = null;
         preferredViewportPage = null;
         firstPaintDocument = null;
@@ -106,6 +107,8 @@ public sealed partial class DocumentEditor
 
     private void UpdatePageExtent(ContinuousPageLayout layout)
     {
+        if (editLine is { } deleting && deleting.Zoom != zoom)
+            ResetForwardDelete();
         PageCanvas.Width = layout.Width * zoom;
         UpdateDocumentEnd(layout);
         foreach (var (index, surface) in pageSurfaces)
@@ -283,7 +286,7 @@ public sealed partial class DocumentEditor
     {
         if (closing || suspendedView is not null || renderRequest is not null || renderPosted || page is not { } current ||
             continuousPages?.Matches(current) != true || PinchOwnsViewport ||
-            (directQueueRunning && (directActions.Count != 0 || pendingEditPaint is not null)))
+            (DeferPageRaster && (directActions.Count != 0 || pendingEditPaint is not null)))
             return;
 
         bool priority = pendingPriorityRenderPage is not null || firstPaintDocument == current.Target.DocumentId;
@@ -404,6 +407,11 @@ public sealed partial class DocumentEditor
             PageSurface painted = GetPageSurface(placement);
             painted.Arrange(placement, zoom);
             painted.Commit(measured, tile, viewport, renderZoom, frame);
+            if (lastInputCaret?.Caret.Page == placement.Index)
+            {
+                DrawCompositionFeedback();
+                PrepareDirectEditLine();
+            }
             if (version == viewVersion)
                 ReleaseCoveredFallback(painted, plan.ByPage[placement.Index], current, scale);
             if (pendingEditPaint is { } paintedEdit && paintedEdit.Target == measured.Target && missing.ContainsCaret(paintedEdit.Caret))
@@ -561,12 +569,35 @@ public sealed partial class DocumentEditor
 
     private sealed class PageSurface(Canvas layer)
     {
-        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration, double Scale);
+        private sealed record Raster(Image Image, RenderRegion Bounds, DocumentTarget Target, ulong FontGeneration,
+            double Scale, WeakReference<PageFrame> Frame)
+        {
+            public Rect Area => new Rect(Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height);
+        }
         private readonly Dictionary<PageTile, Raster> rasters = [];
         private readonly List<Raster> fallback = [];
         private (PagePlacement Placement, double Zoom) arrangement;
 
         public Canvas Layer { get; } = layer;
+
+        public bool ContainsCommittedPoint(DocumentTarget expected, Point point) =>
+            rasters.Values.Any(raster => raster.Target.DocumentId == expected.DocumentId &&
+                raster.Target.Revision >= expected.Revision && raster.Area.Contains(point));
+
+        // Keep a strong reference only while a line preview uses the tile's CPU pixels.
+        public (PageFrame Frame, ImageSource Source, Rect Bounds)? FindEditRaster(PageInfo page, PageCaret caret)
+        {
+            foreach (Raster raster in rasters.Values)
+                if (raster.Target == page.Target && raster.FontGeneration == page.FontGeneration &&
+                    raster.Area.Contains(new Point(caret.X, caret.Y)) && raster.Image.Source is { } source &&
+                    raster.Frame.TryGetTarget(out PageFrame? frame))
+                    return (frame, source, raster.Area);
+            return null;
+        }
+
+        public bool HasFrame(PageFrame expected) =>
+            rasters.Values.Any(raster => raster.Frame.TryGetTarget(out PageFrame? frame) &&
+                ReferenceEquals(frame, expected));
         public bool HasFallback => fallback.Count != 0;
 
         public bool Covers(PageInfo page, PageTile tile, double scale) => rasters.TryGetValue(tile, out Raster? raster) &&
@@ -625,7 +656,8 @@ public sealed partial class DocumentEditor
 
             double scale = frame.DeviceScale * zoom;
             var raster = new Raster(image, new RenderRegion(frame.OriginX / scale, frame.OriginY / scale,
-                frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale);
+                frame.PixelWidth / scale, frame.PixelHeight / scale), page.Target, page.FontGeneration, viewport.Scale,
+                new WeakReference<PageFrame>(frame));
             rasters[tile] = raster;
             if (previous?.Bounds != raster.Bounds)
                 ArrangeRaster(raster, arrangement.Zoom);
