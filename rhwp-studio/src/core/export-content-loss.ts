@@ -1,3 +1,4 @@
+import { t } from '../i18n/index.ts';
 export const CONTENT_LOSS_SCHEMA_VERSION = 1 as const;
 
 export type SerializedOutputFormat = 'hwp' | 'hwpx';
@@ -5,7 +6,7 @@ export type ContentLossCode =
   | 'binaryContentEmptied'
   | 'controlOmitted'
   | 'metadataReduced';
-export type ContentLossSubject = 'binaryData' | 'control' | 'fieldParameters';
+export type ContentLossSubject = 'binaryData' | 'control' | 'fieldParameters' | 'reviewHistory';
 export type ContentLossReason =
   | 'resourceReadFailedOrLimitExceeded'
   | 'storedCompressionMismatch'
@@ -51,7 +52,7 @@ function isContentLossCode(value: unknown): value is ContentLossCode {
 }
 
 function isContentLossSubject(value: unknown): value is ContentLossSubject {
-  return value === 'binaryData' || value === 'control' || value === 'fieldParameters';
+  return value === 'binaryData' || value === 'control' || value === 'fieldParameters' || value === 'reviewHistory';
 }
 
 function isContentLossReason(value: unknown): value is ContentLossReason {
@@ -129,10 +130,11 @@ export function runReportedExport(exporter: () => WasmDocumentExport): DocumentE
 
 function subjectLabel(loss: ContentLossRecord): string {
   switch (loss.subject) {
-    case 'binaryData': return '그림·첨부 데이터';
-    case 'control': return '문서 개체';
-    case 'fieldParameters': return '필드 속성';
-    default: return '문서 내용';
+    case 'binaryData': return t('ui.exportLoss.binaryData');
+    case 'control': return t('ui.exportLoss.control');
+    case 'fieldParameters': return t('ui.exportLoss.fieldParameters');
+    case 'reviewHistory': return t('ui.exportLoss.reviewHistory');
+    default: return t('ui.exportLoss.document');
   }
 }
 
@@ -145,9 +147,9 @@ export function buildContentLossNotice(report: ContentLossReport): string | null
     return `• ${subjectLabel(loss)}${resource}: ${loss.path}`;
   });
   const remaining = report.losses.length - shown.length;
-  if (remaining > 0) shown.push(`• 그 밖의 손실 ${remaining}건`);
+  if (remaining > 0) shown.push(t('ui.exportLoss.remaining', { remaining }));
   return [
-    `${format} 파일은 저장되었지만 일부 내용을 보존하지 못했습니다.`,
+    t('ui.exportLoss.savedWithLoss', { format }),
     ...shown,
   ].join('\n');
 }

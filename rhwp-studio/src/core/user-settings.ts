@@ -65,6 +65,8 @@ export interface DialogSettings {
 
 /** 보기 표시 설정 */
 export interface ViewSettings {
+  /** 여백 카드와 본문 위치를 잇는 메모 안내선 표시 여부 */
+  showMemoGuides: boolean;
   /** 문단부호 표시 여부 */
   showParagraphMarks: boolean;
   /** 조판부호 표시 여부 */
@@ -97,6 +99,9 @@ export interface AutosaveSettings {
 
 /** 문서 가져오기 설정 */
 export interface ImportSettings {
+  viewportLayout: boolean;
+  /** 테두리 지정이 없는 외부 HTML 표에 0.12mm 실선을 적용 */
+  defaultHtmlTableBorder: boolean;
   /** PDF 본문 문단 배치: 원본 모양 우선(fidelity) 또는 편집 우선(editable) */
   pdfLayout: PdfImportLayout;
 }
@@ -175,6 +180,7 @@ function defaultSettings(): AppSettings {
       showPdfPrintGuidance: true,
     },
     view: {
+      showMemoGuides: true,
       showParagraphMarks: false,
       showControlCodes: false,
       clipView: true,
@@ -191,6 +197,8 @@ function defaultSettings(): AppSettings {
       idleDelaySeconds: 10,
     },
     import: {
+      viewportLayout: false,
+      defaultHtmlTableBorder: false,
       pdfLayout: 'fidelity',
     },
   };
@@ -283,6 +291,7 @@ class UserSettingsService {
         view: {
           ...defaults.view,
           ...view,
+          showMemoGuides: normalizeBoolean(view.showMemoGuides, defaults.view.showMemoGuides),
           showParagraphMarks: normalizeBoolean(
             view.showParagraphMarks,
             defaults.view.showParagraphMarks,
@@ -332,6 +341,8 @@ class UserSettingsService {
           ),
         },
         import: {
+          viewportLayout: normalizeBoolean(importSettings.viewportLayout, defaults.import.viewportLayout),
+          defaultHtmlTableBorder: normalizeBoolean(importSettings.defaultHtmlTableBorder, defaults.import.defaultHtmlTableBorder),
           pdfLayout: normalizePdfImportLayout(importSettings.pdfLayout),
         },
       };
@@ -412,6 +423,16 @@ class UserSettingsService {
     this.save();
   }
 
+  setViewportLayout(enabled: boolean): void {
+    this.data.import.viewportLayout = enabled;
+    this.save();
+  }
+
+  setDefaultHtmlTableBorder(enabled: boolean): void {
+    this.data.import.defaultHtmlTableBorder = enabled;
+    this.save();
+  }
+
   /** PDF를 열 때 본문 문단 배치 반환 */
   getPdfImportLayout(): PdfImportLayout {
     return this.data.import.pdfLayout;
@@ -426,6 +447,11 @@ class UserSettingsService {
   /** 보기 표시 설정 반환 */
   getViewSettings(): ViewSettings {
     return this.data.view;
+  }
+
+  setShowMemoGuides(value: boolean): void {
+    this.data.view.showMemoGuides = value;
+    this.save();
   }
 
   /** 문단부호 표시 설정 */
