@@ -15,6 +15,7 @@ import { PLUGIN_API_VERSION } from '@/plugin/types';
 import { t } from '@/i18n/index.ts';
 import { AiContext } from './ai-context.ts';
 import { ChatController } from './agent/chat-controller.ts';
+import type { CapturePage } from './agent/layout-review.ts';
 import { AiPanel } from './ui/ai-panel';
 
 export const AI_PLUGIN_ID = 'ai-assistant';
@@ -22,13 +23,13 @@ export const AI_PANEL_ID = 'chat';
 export const AI_TOGGLE_COMMAND = 'ext:ai.toggle-panel';
 export const AI_SETTINGS_COMMAND = 'ext:ai.settings';
 
-export const aiAssistantPlugin: StudioPlugin = {
+export const createAiAssistantPlugin = (capturePage: CapturePage): StudioPlugin => ({
   id: AI_PLUGIN_ID,
   apiVersion: PLUGIN_API_VERSION,
 
   async activate(host: PluginHost) {
     const ctx = await AiContext.create();
-    const chat = new ChatController(ctx, host);
+    const chat = new ChatController(ctx, host, undefined, capturePage);
     const panel = new AiPanel(ctx, chat, {
       hasSelection: () => host.getSelectionText() !== null,
       // 선택이 바뀌면 캐럿이 다시 그려지며 이 이벤트가 난다.
@@ -37,7 +38,7 @@ export const aiAssistantPlugin: StudioPlugin = {
 
     host.ui.registerSidePanel({
       id: AI_PANEL_ID,
-      title: t('ai.panel.title'),
+      get title() { return t('ai.panel.title'); },
       defaultWidth: 380,
       mount: (container) => panel.mount(container),
       unmount: () => panel.dispose(),
@@ -46,12 +47,12 @@ export const aiAssistantPlugin: StudioPlugin = {
 
     host.automation.registerCommand({
       id: AI_TOGGLE_COMMAND,
-      label: t('ai.command.togglePanel'),
+      get label() { return t('ai.command.togglePanel'); },
       execute: () => { host.ui.toggleSidePanel(AI_PANEL_ID); },
     });
     host.automation.registerCommand({
       id: AI_SETTINGS_COMMAND,
-      label: t('ai.command.settings'),
+      get label() { return t('ai.command.settings'); },
       opensDialog: true,
       execute: () => panel.openSettings(),
     });
@@ -71,4 +72,4 @@ export const aiAssistantPlugin: StudioPlugin = {
       conversation: () => ({ messages: chat.session.messages.length, busy: chat.busy }),
     };
   },
-};
+});

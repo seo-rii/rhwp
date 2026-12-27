@@ -14,6 +14,7 @@ pub mod footnote;
 pub(crate) mod form_script;
 pub mod header_footer;
 pub(crate) mod hwp3_page_ownership;
+pub mod hwpx_property;
 pub mod hyperlink;
 pub mod hyperlink_format;
 pub(crate) mod identity;
@@ -76,7 +77,7 @@ impl Rect {
 }
 
 /// 4방향 여백
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Padding {
     pub left: HwpUnit16,
     pub right: HwpUnit16,
