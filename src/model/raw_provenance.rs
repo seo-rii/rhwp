@@ -146,6 +146,8 @@ pub fn doc_info_model_digest(doc_info: &DocInfo, doc_props: &DocProperties) -> [
         memo_shape_count,
         track_change_count,
         track_change_author_count,
+        // 저장 손실 보고에만 쓰는 원본 경로는 DocInfo 바이트에 영향을 주지 않는다.
+        source_viewtext_sections: _,
         memo_properties_xml,
         distribute_doc_data_removed: _,
         raw_stream_dirty: _,
@@ -266,6 +268,8 @@ pub struct SectionSeal {
     pub raw_digest: [u8; 32],
     /// 비배포 HWP에서 읽은 ViewText 본문인지 표시한다.
     pub from_viewtext: bool,
+    /// 원본 ViewText 스트림의 구역 번호. 구역을 나누거나 합친 뒤의 출력 번호와 구별한다.
+    pub viewtext_source_section: Option<u32>,
     /// Source-owned cell metrics survive a rewrite of the section's wire records.
     pub preserves_source_line_cache: bool,
 }
@@ -312,6 +316,10 @@ impl crate::model::document::Section {
             model_digest: section_model_digest(self),
             raw_digest: bytes_digest(raw),
             from_viewtext,
+            viewtext_source_section: self
+                .raw_provenance
+                .as_ref()
+                .and_then(|seal| seal.viewtext_source_section),
             preserves_source_line_cache,
         });
     }
@@ -340,6 +348,7 @@ pub fn ole_payload_digest(ole: &crate::model::shape::OleShape) -> [u8; 32] {
     // 바꾼 편집에서 봉인이 맞아 옛 레코드가 그대로 쓰였다.
     let border = &ole.drawing.border_line;
     record_digest(&(
+        ole.hwp5_property(),
         ole.extent_x,
         ole.extent_y,
         ole.bin_data_id,
