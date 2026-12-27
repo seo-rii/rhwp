@@ -1,14 +1,14 @@
 # crates.io 준비용 source 사전 검사
 
 이 도구는 [#8174](https://github.com/edwardkim/rhwp/issues/8174)의 결정 비의존 공통 준비다.
-[결정 대장](../../mydocs/plans/task_m100_8174_maintainer_decisions.md)의 선택을 기다리지 않고
+[결정 대장](../../mydocs/plans/archives/task_m100_8174_maintainer_decisions.md)의 선택을 기다리지 않고
 현재 후보의 누락·의존 구조·재현성을 검사한다. 후보 graph를 입력으로 삼으며 게시 구성을 확정하지 않는다.
 
-이후 승인된 [기술 보완 범위 v1](../../mydocs/working/task_m100_8174_stage2_corrections.md)에서는
+이후 승인된 [기술 보완 범위 v1](../../mydocs/working/archives/task_m100_8174_stage2_corrections.md)에서는
 기존 8개 패키지의 source 선별을 Cargo manifest에도 반영했다. 이후 #8183의 codec/resource
 4개, #8191의 JPEG encoder 1개와 #8174의 qcms 1개가 추가돼 현재 `source-policy.json`의
 후보는 14개다. 기존 8개의 Cargo/registry 소비, #8183 이후 12개의 source 검사와 현재
-14개 후보의 실제 소비 검증을 구분한다. 본체의 현행 준비 버전은 0.9.0이다. 2026-11-08 메인테이너 결정에 따라 crates.io 초회 게시도 0.9.0 릴리즈 범위에 포함한다. source 사전 검사 통과와 실제 게시 완료는 구분한다. 사용자용 API·feature·설치 안내는
+14개 후보의 실제 소비 검증을 구분한다. 본체의 현행 준비 버전은 0.9.3다. 첫 crates.io 게시는 0.9.0에서 시작했다. source 사전 검사 통과와 실제 게시 완료는 구분한다. 사용자용 API·feature·설치 안내는
 [패키지 README](README_PACKAGE.md)에 둔다. 이 사전 검사 자체는 실제 Cargo 검증을 실행하지 않는다.
 
 #8160의 인쇄 JPEG encoder fork `rhwp-jpeg-encoder`도 실제 path 의존성과 source 사전 검사에 포함한다.
@@ -32,6 +32,13 @@ untracked 파일은 들어가지 않는다. 변경 source를 검사하려면 해
 
 출력은 저장소의 ignored `output/` 아래에만 쓴다. 제품 source·manifest·lock·Cargo cache·
 feature·인증·GitHub 설정을 수정하지 않고 registry에도 접속하지 않는다.
+
+## 문단 끝 기호 글꼴
+
+소스 검사와 Cargo 패키지에 문단 끝 기호용 `RHWPParagraphMark-Regular.ttf`, Noto Sans Math의
+OFL 고지와 파생 과정을 기록한 `scripts/generate-paragraph-mark-font.py`를 함께 넣는다.
+엔진은 미리 생성한 TTF를 읽는다. 글꼴을 다시 만들 때는 해당 릴리즈 태그의 저장소에서
+`assets/fonts/NotoSansMath-Regular.woff2`와 스크립트를 함께 사용한다. 원본 웹폰트는 웹 배포에 유지한다.
 
 ## 검사 범위
 
@@ -78,7 +85,7 @@ JSON digest는 `json.dumps(sort_keys=True, ensure_ascii=True)` 결과를 UTF-8�
 
 ## 실제 Cargo 포장과 독립 소비
 
-승인된 [v2 S05 실행 기록](../../mydocs/working/task_m100_8174_v2_stage5.md)에 현행 14개 후보의
+승인된 [v2 S05 실행 기록](../../mydocs/working/archives/task_m100_8174_v2_stage5.md)에 현행 14개 후보의
 실제 `.crate`와 독립 소비 결과를 연결한다. source 사전 검사의 결과를 이 실행의 결과로
 바꾸지 않는다. `cargo package --no-verify --registry crates-io`는 정규화된 archive 생성이며,
 이후 실제 내려받은 archive를 빌드·실행한 것과 Cargo 자체의 포장 후 verify를 구분한다.
@@ -99,5 +106,5 @@ CLI, `wasm-api` 활성화·비활성화 앱을 구분한다. Native의 `release-
 S05 당시 실제 소비 버전은 0.8.7이었다. 현재 0.9.0의 게시 명령은
 [사용자 README](README_PACKAGE.md)에 게시 후의 안내로 표시한다. 실제 등록과 소유권 변경은 별도 승인 뒤 수행한다. 확정된 14개 구성은
 `publish = ["crates-io"]`로 제한하고 Rust 1.93.1을 선언한다. 최종 포장·소비·운영 인계는
-[T07 기록](../../mydocs/working/task_m100_8174_t07_completion.md), 공개 전 점검은
+[T07 기록](../../mydocs/working/archives/task_m100_8174_t07_completion.md), 공개 전 점검은
 [수동 운영 가이드](../../mydocs/manual/crates_io_guide.md)를 따른다.

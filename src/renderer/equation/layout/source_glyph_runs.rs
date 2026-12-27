@@ -2,9 +2,44 @@
 use super::{estimate_text_width, glyph_advances, EqLayout, LayoutBox, LayoutKind};
 
 impl EqLayout {
+    /// 소수점은 숫자와 다른 잉크 기준선에서 렌더링하면서 같은 줄을 전진한다.
+    pub(super) fn layout_decimal(&self, text: &str, fs: f64) -> Option<LayoutBox> {
+        if !self.hancom_math_face || self.legacy_math_face || !text.contains('.') {
+            return None;
+        }
+        use super::super::hancom_glyphs::Role;
+        let mut children = Vec::with_capacity(text.len());
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let mut encoded = [0; 4];
+            let role = if ch == '.' {
+                Role::DecimalPoint
+            } else {
+                Role::Number
+            };
+            let mut glyph =
+                self.layout_hancom_glyphs(ch.encode_utf8(&mut encoded), role, fs, 0.0)?;
+            glyph.x = width;
+            width += glyph.width;
+            children.push(glyph);
+        }
+        Some(LayoutBox {
+            font_size: fs,
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: fs,
+            baseline: fs * super::TEXT_BASELINE,
+            kind: LayoutKind::Row(children),
+        })
+    }
+
     /// 독립 Print의 HYhwpEQ·HancomEQN 첨자는 명목 크기의 0.68배다.
     /// 다른 face의 계약과 실제 자식 상자의 글자 크기는 보존한다.
     pub(super) fn script_font_size(&self, fs: f64) -> f64 {
+        if self.legacy_ole {
+            return (fs * 0.625).round().max(1.0);
+        }
         fs * if self.legacy_math_face {
             // 같은 스크립트의 빈 버전/Version 60을 독립 Print로 대조한 표시 세대.
             0.64
@@ -73,6 +108,11 @@ impl EqLayout {
         if !self.hancom_latin {
             return None;
         }
+        // 단일 세로선의 현대 HYhwpEQ 슬롯은 옛 OLE의 한 em 구분자나
+        // 별개의 HancomEQN 및 레거시 저장 전진에 적용하지 않는다.
+        if text == "|" && (self.hancom_eqn || self.legacy_ole || self.legacy_hft_metrics) {
+            return None;
+        }
         let family = if self.hancom_eqn {
             "HancomEQN"
         } else {
@@ -89,13 +129,19 @@ impl EqLayout {
             // outline advance (Print: =/+/-/% full em; TIMES .68em).
             run.width = self.text_width(text, fs, false);
         }
+        let baseline = if self.legacy_ole {
+            run.baseline_shift = 0.0;
+            (fs * super::TEXT_BASELINE).round()
+        } else {
+            fs * super::TEXT_BASELINE
+        };
         Some(LayoutBox {
             font_size: fs,
             x: 0.0,
             y: 0.0,
             width: run.width,
             height: fs,
-            baseline: fs * super::TEXT_BASELINE,
+            baseline,
             kind: LayoutKind::HancomGlyphs(run),
         })
     }

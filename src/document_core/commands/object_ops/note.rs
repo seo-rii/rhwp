@@ -429,10 +429,7 @@ impl DocumentCore {
                             if is_before {
                                 count += 1;
                             } else if is_same {
-                                let positions =
-                                    crate::document_core::helpers::find_control_text_positions(
-                                        para,
-                                    );
+                                let positions = para.control_edit_positions();
                                 let pos = positions.get(ci).copied().unwrap_or(usize::MAX);
                                 if pos <= char_offset {
                                     count += 1;
@@ -450,10 +447,7 @@ impl DocumentCore {
                         Control::Table(table)
                             if is_before
                                 || (is_same && {
-                                    let positions =
-                                        crate::document_core::helpers::find_control_text_positions(
-                                            para,
-                                        );
+                                    let positions = para.control_edit_positions();
                                     positions.get(ci).copied().unwrap_or(usize::MAX) <= char_offset
                                 }) =>
                         {
@@ -471,10 +465,7 @@ impl DocumentCore {
                         Control::Shape(shape)
                             if is_before
                                 || (is_same && {
-                                    let positions =
-                                        crate::document_core::helpers::find_control_text_positions(
-                                            para,
-                                        );
+                                    let positions = para.control_edit_positions();
                                     positions.get(ci).copied().unwrap_or(usize::MAX) <= char_offset
                                 }) =>
                         {
@@ -516,7 +507,7 @@ impl DocumentCore {
 
         // 삽입 위치 결정 (char_offset 기준)
         let insert_idx = {
-            let positions = crate::document_core::helpers::find_control_text_positions(paragraph);
+            let positions = paragraph.control_edit_positions();
             let mut idx = paragraph.controls.len();
             for (i, &pos) in positions.iter().enumerate() {
                 if pos > char_offset {
@@ -606,7 +597,7 @@ impl DocumentCore {
         // 프레임 수용은 같은 저장 줄의 점유를 소비하는 pagination이 계산한다.
 
         // 리플로우 + 페이지네이션
-        self.recompose_section(section_idx);
+        self.recompose_note_hosts(section_idx, Some(para_idx));
         self.paginate_if_needed();
         // 새 각주와 뒤 각주의 번호·모양을 구역의 각주 모양대로 맞춘다(한/글처럼 모양을 따른다).
         self.refresh_footnote_numbers(section_idx);
@@ -660,7 +651,8 @@ impl DocumentCore {
         // 번호는 넣은 뒤 구역의 각주 모양대로 다시 매긴다.
         let footnote = self.new_footnote(section_idx, 1, fallback);
         let para = self.get_cell_paragraph_mut_by_path(section_idx, parent_para_idx, path)?;
-        let insert_idx = crate::document_core::helpers::find_control_text_positions(para)
+        let insert_idx = para
+            .control_edit_positions()
             .iter()
             .position(|&pos| pos > char_offset)
             .unwrap_or(para.controls.len());
@@ -794,7 +786,8 @@ impl DocumentCore {
         let (endnote, number_format_code, prefix_char, suffix_char) =
             self.new_endnote(section_idx, fallback);
         let para = self.get_cell_paragraph_mut_by_path(section_idx, parent_para_idx, path)?;
-        let insert_idx = crate::document_core::helpers::find_control_text_positions(para)
+        let insert_idx = para
+            .control_edit_positions()
             .iter()
             .position(|&pos| pos > char_offset)
             .unwrap_or(para.controls.len());
@@ -817,11 +810,13 @@ impl DocumentCore {
         }) {
             self.clear_active_field();
         }
+        let section = &mut self.document.sections[section_idx];
         Self::sync_paragraph_endnotes_with_shape(
-            &mut self.document.sections[section_idx].paragraphs,
+            &mut section.paragraphs,
             number_format_code,
             prefix_char,
             suffix_char,
+            section.section_def.endnote_shape.user_char,
         );
         self.refresh_endnote_numbers(section_idx);
 
@@ -900,7 +895,7 @@ impl DocumentCore {
         let paragraph = &mut self.document.sections[section_idx].paragraphs[para_idx];
 
         let insert_idx = {
-            let positions = crate::document_core::helpers::find_control_text_positions(paragraph);
+            let positions = paragraph.control_edit_positions();
             let mut idx = paragraph.controls.len();
             for (i, &pos) in positions.iter().enumerate() {
                 if pos > char_offset {
@@ -924,11 +919,13 @@ impl DocumentCore {
         paragraph.has_para_text = true;
         self.shift_active_field_for_control_insert(section_idx, para_idx, insert_idx);
 
+        let section = &mut self.document.sections[section_idx];
         Self::sync_paragraph_endnotes_with_shape(
-            &mut self.document.sections[section_idx].paragraphs,
+            &mut section.paragraphs,
             number_format_code,
             prefix_char,
             suffix_char,
+            section.section_def.endnote_shape.user_char,
         );
         self.refresh_endnote_numbers(section_idx);
         let endnote_number = match self.document.sections[section_idx].paragraphs[para_idx]
@@ -947,7 +944,7 @@ impl DocumentCore {
         // 대화형 편집의 관문과 같은 한 곳을 쓴다.
         self.reflow_paragraph(section_idx, para_idx);
 
-        self.recompose_section(section_idx);
+        self.recompose_note_hosts(section_idx, Some(para_idx));
         self.paginate_if_needed();
         self.invalidate_page_tree_cache();
 

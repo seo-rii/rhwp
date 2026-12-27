@@ -32,7 +32,9 @@ impl EqParser {
                     || super::super::symbols::is_logical_symbol(&val)
                     || (!val.is_ascii() && super::super::symbols::is_binary_symbol(&val));
                 // 한컴의 붙은 ASCII 화살표 축약을 의미 기호로 보존한다.
-                let node = if matches!(val.as_str(), "->" | "<-") {
+                let node = if matches!(val.as_str(), "!=" | "==") {
+                    EqNode::MathSymbol(lookup_symbol(&val).unwrap_or(&val).to_owned())
+                } else if matches!(val.as_str(), "->" | "<-") {
                     EqNode::MathSymbol(if val == "->" { "→" } else { "←" }.to_string())
                 } else if !val.is_ascii() && super::super::symbols::is_binary_symbol(&val) {
                     // 새 기호 토큰도 기존 Text/명령 경로의 첨자 결합을 유지한다.
@@ -81,7 +83,7 @@ impl EqParser {
             }
             TokenType::LBrace => {
                 let group = self.parse_group();
-                self.try_parse_scripts(group)
+                self.try_parse_group_scripts(group)
             }
             TokenType::LParen => {
                 // #1305: `(...)` 뒤에 첨자가 오면 Paren 그룹으로 묶어 첨자를 결합한다
@@ -179,6 +181,9 @@ impl EqParser {
             TokenType::Number => EqNode::Number(val),
             TokenType::Text => self.styled_literal(EqNode::Text(val), roman_literal),
             TokenType::Quoted => literal_font(EqNode::Quoted(val), roman_literal),
+            TokenType::Symbol if matches!(val.as_str(), "!=" | "==") => {
+                EqNode::MathSymbol(lookup_symbol(&val).unwrap_or(&val).to_owned())
+            }
             TokenType::Symbol => EqNode::Symbol(val),
             TokenType::LParen | TokenType::RParen if self.legacy_display => EqNode::Symbol(val),
             // [#7873] 공백 명령이 단일 인자 자리에 오면 글자가 아니라 간격이다.

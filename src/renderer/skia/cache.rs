@@ -3,33 +3,28 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug, Write};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use super::culling::CullingIndex;
 use super::diagnostics::ReplayDiagnostics;
+use super::font_lookup::TextCandidateCache;
 use super::glyph_replay::gradient_stop_byte_cost;
 use super::replay_policy::ReplayPolicy;
+use crate::paint::replay_order::ReplayPlanes;
 use crate::paint::{
     validate_text_variant_scope, ColorPaintGraphNodeKind, ColorPaintGraphPayload, LayerNode,
     LayerNodeKind, PageLayerTree, PaintOp, ResourceArena, TextVariantScopeError, LAYER_TREE_SCHEMA,
 };
 
-pub(super) type CacheKey = [u8; 32];
+mod bounded;
+pub use bounded::NativeSkiaCacheUsage;
+pub(super) use bounded::{BoundedCache, CacheKey};
+
 const MAX_KEY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESOURCE_HASH_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const DEFAULT_CACHE_ENTRIES: usize = 64;
 pub(super) const DEFAULT_CACHE_BYTES: usize = 32 * 1024 * 1024;
-
-/// Cumulative lookups and current retained estimates for one native cache.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeSkiaCacheUsage {
-    pub entries: usize,
-    pub approximate_bytes: usize,
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
-    pub skipped_oversized: u64,
-}
 
 /// Native cache diagnostics are observational and do not change replay policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -38,107 +33,6 @@ pub struct NativeSkiaCacheStats {
     pub pictures: NativeSkiaCacheUsage,
     pub glyphs: NativeSkiaCacheUsage,
     pub images: NativeSkiaCacheUsage,
-}
-
-pub(super) struct BoundedCache<V, K = CacheKey> {
-    entries: HashMap<K, (V, usize)>,
-    order: VecDeque<K>,
-    max_entries: usize,
-    max_bytes: usize,
-    usage: NativeSkiaCacheUsage,
-}
-
-impl<V: Clone, K: Copy + Eq + std::hash::Hash> BoundedCache<V, K> {
-    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries,
-            max_bytes,
-            usage: NativeSkiaCacheUsage::default(),
-        }
-    }
-
-    pub fn get(&mut self, key: K) -> Option<V> {
-        let Some((value, _)) = self.entries.get(&key) else {
-            self.usage.misses = self.usage.misses.saturating_add(1);
-            return None;
-        };
-        let value = value.clone();
-        self.order.retain(|entry| *entry != key);
-        self.order.push_back(key);
-        self.usage.hits = self.usage.hits.saturating_add(1);
-        Some(value)
-    }
-
-    pub fn insert(&mut self, key: K, value: V, bytes: usize) {
-        self.insert_observed(key, value, bytes, |_, _| {});
-    }
-
-    pub fn insert_observed(
-        &mut self,
-        key: K,
-        value: V,
-        bytes: usize,
-        mut on_eviction: impl FnMut(&V, usize),
-    ) -> bool {
-        let Some(bytes) = bytes.checked_add(std::mem::size_of::<(K, V, usize)>()) else {
-            self.usage.skipped_oversized = self.usage.skipped_oversized.saturating_add(1);
-            return false;
-        };
-        if self.max_entries == 0 || bytes > self.max_bytes {
-            self.usage.skipped_oversized = self.usage.skipped_oversized.saturating_add(1);
-            return false;
-        }
-        if let Some((_, old_bytes)) = self.entries.remove(&key) {
-            self.usage.approximate_bytes -= old_bytes;
-            self.order.retain(|entry| *entry != key);
-        }
-        while self.entries.len() >= self.max_entries
-            || self
-                .usage
-                .approximate_bytes
-                .checked_add(bytes)
-                .is_none_or(|total| total > self.max_bytes)
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((old_value, old_bytes)) = self.entries.remove(&oldest) {
-                on_eviction(&old_value, old_bytes);
-                self.usage.approximate_bytes -= old_bytes;
-                self.usage.evictions = self.usage.evictions.saturating_add(1);
-            }
-        }
-        self.entries.insert(key, (value, bytes));
-        self.order.push_back(key);
-        self.usage.approximate_bytes += bytes;
-        self.usage.entries = self.entries.len();
-        true
-    }
-
-    pub fn matching_usage(&self, predicate: impl Fn(&V) -> bool) -> (usize, usize) {
-        self.entries
-            .values()
-            .filter(|(value, _)| predicate(value))
-            .fold((0usize, 0usize), |(entries, bytes), (_, cost)| {
-                (entries.saturating_add(1), bytes.saturating_add(*cost))
-            })
-    }
-
-    pub fn usage(&self) -> NativeSkiaCacheUsage {
-        self.usage
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.max_entries != 0 && self.max_bytes != 0
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.usage = NativeSkiaCacheUsage::default();
-    }
 }
 
 /// Formatting is streamed directly into BLAKE3, without materializing a giant
@@ -445,7 +339,7 @@ impl<'a> ReplayCacheContext<'a> {
             page_extent: (tree.page_width, tree.page_height),
             encoded_resource_cost: resources
                 .map_or(usize::MAX, |(_, bytes)| bytes)
-                .saturating_add(svg_estimate),
+                .saturating_add(svg_resource_cost(tree, scale)),
             policy: ReplayPolicy::new(tree.profile),
             raster_target,
             geometric_text,
@@ -475,6 +369,10 @@ impl<'a> ReplayCacheContext<'a> {
 }
 
 fn resource_identity(resources: &ResourceArena) -> Option<(CacheKey, usize)> {
+    resources.native_skia_identity_or_init(compute_resource_identity)
+}
+
+fn compute_resource_identity(resources: &ResourceArena) -> Option<(CacheKey, usize)> {
     let metadata = debug_key(&(resources.source_image_epoch(), resources.font_resources()))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&metadata);

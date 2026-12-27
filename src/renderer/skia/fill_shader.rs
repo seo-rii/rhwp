@@ -1,5 +1,8 @@
 //! Bounded Native fills using the shared upstream gradient geometry.
 
+use std::cell::RefCell;
+
+use super::diagnostics::ReplayDiagnostics;
 use super::renderer::colorref_to_skia;
 use crate::renderer::{render_tree::BoundingBox, GradientFillInfo, PatternFillInfo, ShapeStyle};
 use skia_safe::{paint, surfaces, FilterMode, MipmapMode, Paint, Rect, SamplingOptions, TileMode};
@@ -46,7 +49,6 @@ pub(super) fn shape_fill(
             .or(style.fill_color)?;
         paint.set_color(colorref_to_skia(color, style.opacity as f32));
     }
-    Some(paint)
 }
 
 /// 무늬 한 주기를 이루는 픽셀 타일의 한 변. 100dpi 8-dot 무늬다.

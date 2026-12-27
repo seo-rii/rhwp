@@ -93,6 +93,47 @@ RawSvg 준비와 PDF recording은 기존의 strict export 경로에서 별도로
 절대 조판 좌표나 한컴 시각 일치율을 주장하지 않는다. 최종 한컴 자료 대조, 전체 corpus,
 실제 OS·GPU의 검증은 별도 후속 작업으로 남는다.
 
+## 그림 효과와 벡터 선택 (#10361)
+
+정적 검사는 디코더 호출 전에 허용할 입력을 좁힌다. 이미 효과 처리된
+대체 데이터에는 같은 효과를 두 번 적용하지 않는다.
+
+| 입력 | 추가로 허용하는 범위 | 실제 출력 |
+| --- | --- | --- |
+| 흑백 PNG | 밝기·대비 중 한쪽만 0이 아닌 경우 | 회색조와 색조를 처리한 뒤 원본 픽셀에서 임계값을 적용한다. |
+| Pattern8x8 PNG | 무조정 | 크기를 바꾸기 전에 원본 격자에서 이진화한다. |
+| RealPic JPEG | 자르지 않은 FitToSize 채움, 밝기 70과 대비 -50, 별도 투명도 없음 | SVG와 같은 색조로 변환하고 채움 불투명도 0.15를 한 번 적용한다. |
+| PCX | 무조정 RealPic 쪽 배경 | 공통 PCX 변환을 사용한다. 손상되거나 한도를 넘는 입력은 디코드 시 실패한다. |
+
+이진 처리의 상한은 한 변 8,192 픽셀 및 RGBA 64 MiB다. Direct PDF에서는
+승인한 보정·격자 처리가 실패하면 내보내기를 중단한다. 화면용 호스트
+surface는 엄격한 디코드와 별도로 기존 효과 폴백을 유지한다.
+
+`DirectPdfExportOptions.vector_svg`의 기본값은 `false`다. `true`이면
+정적 SVG 그림과 RawSvg 조각을 #10350의 벡터 기록기로 먼저 처리한다.
+지원 범위 밖의 노드가 있으면 SVG 전체를 래스터로 처리한다.
+RawSvg 조각은 `raster_dpi / 96`을 사용한다. 배치 그림은 PDF 캔버스의
+변환을 반영한다. 장치 격자에 맞출 수 있으면 그 픽셀 창을 쓰고, 그 밖의
+경우에는 최대 확대율을 1~4배로 제한해 목적지 크기에 적용한다.
+두 방식이 모두 실패하면 내보내기 오류를 반환한다. 이 옵션은 사전 검사
+한도나 쪽 크기, 글꼴 선택을 바꾸지 않는다.
+
+## Type 4 사각형 그라디언트
+
+Direct PDF는 불투명한 사각형과 타원의 사각형 그라디언트 중 2~100개의
+연속된 단색 띠로 표현된 입력을 허용한다. 기존 `square_gradient_geometry`의
+중심, 회전축과 반변을 공유한다. 도형 경계에서 클립한 바깥색 위에 크기가
+작아지는 사각형을 순서대로 칠해, 각 띠를 PDF 벡터 경로로 기록한다.
+
+연속 보간 색, 투명 채우기, 쪽 배경과 path는 기존 거부를 유지한다.
+중심은 가로·세로 각각 0~100%이고, 띠의 모서리가 f32에서 접히거나 앞 띠와
+구분되지 않으면 거부한다. 타원의 경계는 타원 클립으로 보존한다.
+
+한컴 2020 Print로 확인한 `samples/hwp3-sample11-hwpx.hwpx`의 물리 140쪽에는
+50단계 모니터 화면과 100단계 표시등이 있다. Print의 독립 벡터 경로는
+같은 중심에서 회전한 사각 띠를 기록한다. 도형 안쪽 색과 PDF 클립 경계는
+각각의 조건을 확인하고, 사각 띠 사이의 안티앨리어싱 차이는 별도로 판독한다.
+
 ## P81: 원형 gradient의 벡터 admission
 
 Type 1 선형에 이어 type 2 원형을 Direct PDF에 허용했다. 배경·사각형·타원·path 모두
@@ -123,7 +164,7 @@ Native의 `gradient_paint`가 만드는 Skia radial shader를 PDF canvas에 그�
 잘못된 중심은 `InvalidRadialGradientCenter`, 잘못된 원은
 `InvalidRadialGradientCircle`로 보고한다. f32에서 사라지는 색상 구간은
 `InvalidExpandedGradientStops`로 거부한다. 좌표·stop·opacity를 clamp해서 admission을
-통과시키지 않는다. Pattern fill과 shadow도 기존과 같이 거부한다.
+통과시키지 않는다. 그라디언트와 무늬의 혼합 및 그림자는 계속 거부한다. 단독 해치는 별도 조건을 사용한다.
 
 `direct_pdf_radial_gradient_contract`는 PDF의 radial shading·동심 원·이미지 부재,
 중심·가로세로비·hard stop·최대 색상 수·잘못된 입력·clip·opacity를 검사한다.
