@@ -13,6 +13,9 @@ pub(crate) fn external_picture_basename(path: &str) -> &str {
 /// 그림 개체 (HWPTAG_SHAPE_COMPONENT_PICTURE)
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Picture {
+    /// 그림 자체의 hp:parameterset. 필드 명령과 별도로 저장한다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwpx_parameter_set: Option<Box<crate::model::hwpx_property::HwpxProperty>>,
     /// 개체 공통 속성
     pub common: CommonObjAttr,
     /// Integrity seal for a proven PDF stroke fragment, restored by the bounded sidecar.
@@ -32,6 +35,9 @@ pub struct Picture {
     pub border_x: [i32; 4],
     /// 그림 꼭짓점의 뒤 네 INT32: [pt2.x, pt2.y, pt3.x, pt3.y].
     pub border_y: [i32; 4],
+    /// HWPX의 네 꼭짓점에 x, y가 모두 0으로 명시됐다. 좌표가 없는 경우와 구별한다.
+    #[serde(skip)]
+    pub hwpx_zero_img_rect: bool,
     /// 자르기 정보
     pub crop: CropInfo,
     /// 안쪽 여백
@@ -69,9 +75,18 @@ pub struct Picture {
 }
 
 impl Picture {
+    pub(crate) fn is_locked(&self) -> bool {
+        self.lock || self.common.locked
+    }
+
+    pub(crate) fn set_locked(&mut self, locked: bool) {
+        self.lock = locked;
+        self.common.set_locked(locked);
+    }
+
     /// Construct an embedded picture with the existing insertion geometry contract.
     /// `common` owns placement; the source crop and imgDim both use pixels × 75.
-    pub(crate) fn from_embedded_image(
+    pub fn from_embedded_image(
         common: CommonObjAttr,
         bin_data_id: u16,
         natural_width_px: u32,
@@ -110,6 +125,32 @@ impl Picture {
                 external_path: None,
             },
             ..Default::default()
+        }
+    }
+
+    /// 교체한 그림의 전체 자르기 창과 HWP 원본 크기를 같은 단위로 갱신한다.
+    pub(crate) fn set_replacement_size(&mut self, width: u32, height: u32) {
+        self.img_dim = (width, height);
+        self.crop = CropInfo {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+
+        let extra = &mut self.raw_picture_extra;
+        // 구형 레코드가 테두리 투명도나 인스턴스 ID에서 끝나면, 생략한 효과 플래그는 0이다.
+        if matches!(extra.len(), 1 | 5) {
+            extra.resize(9, 0);
+        }
+        if let Some(layout) = known_picture_extra_layout(extra) {
+            if let Some(offset) = layout.dim_offset {
+                extra[offset..offset + 4].copy_from_slice(&width.to_le_bytes());
+                extra[offset + 4..offset + 8].copy_from_slice(&height.to_le_bytes());
+            } else {
+                extra.extend_from_slice(&width.to_le_bytes());
+                extra.extend_from_slice(&height.to_le_bytes());
+            }
         }
     }
 
@@ -183,6 +224,12 @@ pub struct ImageAttr {
 /// HWPX 그림 효과 (`hp:effects`).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PictureEffects {
+    /// hp:glow의 색상과 변환 계수.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Box<crate::model::hwpx_property::HwpxProperty>>,
+    /// hp:reflection의 기울기·배율·투명도와 위치 범위.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reflection: Option<Box<crate::model::hwpx_property::HwpxProperty>>,
     pub shadow: Option<PictureShadow>,
     /// HWP5 표 111 / HWPX hp:softEdge의 반경(HWPUNIT).
     /// 이미지 크기·crop과 별개인 그림 효과이며 원본 좌표에 더하지 않는다.
@@ -420,27 +467,25 @@ const PICTURE_EFFECT_SOFT_EDGE: u32 = 0x4;
 /// 확인한 효과의 가변 색상 레코드를 건너뛰어 크기·alpha의 공용 위치를 구한다.
 /// 기존 soft-edge 처리와 파서·직렬화기의 단일 판정을 유지한다.
 pub(crate) fn picture_extra_layout(extra: &[u8]) -> PictureExtraLayout {
-    let legacy = PictureExtraLayout {
+    known_picture_extra_layout(extra).unwrap_or_else(|| PictureExtraLayout {
         dim_offset: (extra.len() >= 17).then_some(9),
         alpha_offset: (extra.len() >= 18).then(|| extra.len() - 1),
-    };
-    let Some(offset) = picture_dimensions_offset(extra) else {
-        return legacy;
-    };
-    match extra.len().checked_sub(offset) {
-        Some(0) => PictureExtraLayout {
+    })
+}
+
+// 효과 끝을 확인한 레코드만 편집한다. 과거 읽기 호환용 고정 위치는 쓰기에 사용하지 않는다.
+fn known_picture_extra_layout(extra: &[u8]) -> Option<PictureExtraLayout> {
+    let offset = picture_dimensions_offset(extra)?;
+    match extra.len() - offset {
+        0 => Some(PictureExtraLayout {
             dim_offset: None,
             alpha_offset: None,
-        },
-        Some(8) => PictureExtraLayout {
+        }),
+        8 | 9 => Some(PictureExtraLayout {
             dim_offset: Some(offset),
-            alpha_offset: None,
-        },
-        Some(9) => PictureExtraLayout {
-            dim_offset: Some(offset),
-            alpha_offset: Some(offset + 8),
-        },
-        _ => legacy,
+            alpha_offset: (extra.len() - offset == 9).then_some(offset + 8),
+        }),
+        _ => None,
     }
 }
 
@@ -471,15 +516,16 @@ fn picture_dimensions_offset(extra: &[u8]) -> Option<usize> {
 
 fn skip_picture_effect_color(bytes: &[u8]) -> Option<&[u8]> {
     let kind = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
-    if kind != 0 {
-        return None;
-    }
-    let count = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
-    let length = usize::try_from(count)
-        .ok()?
-        .checked_mul(8)?
-        .checked_add(12)?;
-    bytes.get(length..)
+    // 표 113과 한컴 EFFECTCOLORTYPE 순서. ScRGB와 HSL은 실수 성분 3개를 저장한다.
+    let value_size = match kind {
+        0..=4 => 4,  // RGB, CMYK, scheme, system, preset
+        5 | 6 => 12, // ScRGB, HSL
+        _ => return None,
+    };
+    let effects = bytes.get(4 + value_size..)?;
+    let count = u32::from_le_bytes(effects.get(..4)?.try_into().ok()?);
+    let length = usize::try_from(count).ok()?.checked_mul(8)?;
+    effects.get(4..)?.get(length..)
 }
 
 /// 이미지 효과
