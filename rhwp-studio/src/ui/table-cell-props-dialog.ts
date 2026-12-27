@@ -1,5 +1,6 @@
 import { ModalDialog } from './dialog';
 import { appendSvgMarkup } from './dom-utils';
+import { BORDER_WIDTH_OPTIONS } from './border-width-options';
 import type { WasmBridge } from '@/core/wasm-bridge';
 import type { CellPathEntry, CellProperties, TableProperties } from '@/core/types';
 import type { EventBus } from '@/core/event-bus';
@@ -286,7 +287,7 @@ export class TableCellPropsDialog extends ModalDialog {
     valignRow.appendChild(this.label(i18nText('dialog.tableCellProps.label.label.xda6f11')));
     const valignGroup = document.createElement('div');
     valignGroup.className = 'dialog-btn-group';
-    this.cellVAlignBtns = ['위쪽', '가운데', '아래쪽'].map((text, i) => {
+    this.cellVAlignBtns = [i18nText('ui.table.cell.props.dialog.x5eb5531cd'), i18nText('ui.table.cell.props.dialog.xd80a4e0c3'), i18nText('ui.table.cell.props.dialog.x0ab5e2c21')].map((text, i) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = text;
@@ -302,7 +303,7 @@ export class TableCellPropsDialog extends ModalDialog {
     tdirRow.appendChild(this.label(i18nText('dialog.tableCellProps.label.label.xd15be9')));
     const tdirGroup = document.createElement('div');
     tdirGroup.className = 'dialog-btn-group';
-    this.cellTextDirBtns = ['가로쓰기', '세로쓰기'].map((text, i) => {
+    this.cellTextDirBtns = [i18nText('ui.table.cell.props.dialog.xde2ccc0a4'), i18nText('ui.table.cell.props.dialog.x474863c83')].map((text, i) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = text;
@@ -873,14 +874,7 @@ export class TableCellPropsDialog extends ModalDialog {
     const attrSection = this.createSection(i18nText('dialog.tableCellProps.createSection.label.x6ac29f'));
     const widthRow = this.row();
     widthRow.appendChild(this.label(i18nText('dialog.tableCellProps.label.label.x4482fe')));
-    this.borderWidthSelect = document.createElement('select');
-    this.borderWidthSelect.className = 'dialog-select';
-    const widths = ['0.1mm', '0.12mm', '0.15mm', '0.2mm', '0.25mm', '0.3mm', '0.4mm'];
-    widths.forEach((text, i) => {
-      const opt = document.createElement('option');
-      opt.value = String(i); opt.textContent = text;
-      this.borderWidthSelect.appendChild(opt);
-    });
+    this.borderWidthSelect = this.selectOptions(BORDER_WIDTH_OPTIONS);
     widthRow.appendChild(this.borderWidthSelect);
     attrSection.appendChild(widthRow);
 
@@ -1047,7 +1041,7 @@ export class TableCellPropsDialog extends ModalDialog {
     // 4방향 테두리 선
     const drawBorder = (x1: number, y1: number, x2: number, y2: number, b: { type: number; width: number; color: string }) => {
       if (b.type === 0) return;
-      const w = Math.max(0.5, (b.width + 1) * 0.7);
+      const w = Math.min(8, Math.max(0.5, (b.width + 1) * 0.7));
       const dashMap: Record<number, string> = {
         2: '6,3', 3: '2,2', 4: '8,3,2,3', 5: '8,3,2,3,2,3', 6: '12,3',
       };
@@ -1201,7 +1195,7 @@ export class TableCellPropsDialog extends ModalDialog {
     const gradSelect = document.createElement('select');
     gradSelect.className = 'dialog-select';
     gradSelect.disabled = true;
-    for (const text of ['선형', '방사형', '원뿔형', '사각형']) {
+    for (const text of [i18nText('ui.table.cell.props.dialog.xe3221b3b7'), i18nText('ui.table.cell.props.dialog.xf357e3e07'), i18nText('ui.table.cell.props.dialog.x8b8088e1d'), i18nText('ui.table.cell.props.dialog.x34a99efc8')]) {
       const opt = document.createElement('option');
       opt.textContent = text;
       gradSelect.appendChild(opt);

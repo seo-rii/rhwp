@@ -1,6 +1,274 @@
 //! 저장 줄이 없는 인라인 호스트를 측정·배치의 같은 프레임에 연결한다.
 
 use super::{line_breaking, Control, Paragraph};
+use crate::model::paragraph::LineSeg;
+use crate::renderer::layout_frame::ParagraphBox;
+use crate::renderer::style_resolver::ResolvedStyleSet;
+
+/// #10790. 도형 뒤 첫 글자와 개체를 한 토큰으로 저장한 행만 다시 확인한다.
+/// 실제 슬롯을 채워도 첫 글자가 같은 줄에 들어가면 저장 줄을 보존한다.
+pub(crate) fn reflow_overfull_leading_inline_shape(
+    para: &mut Paragraph,
+    paragraph_box: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> bool {
+    let [Control::Shape(shape)] = para.controls.as_slice() else {
+        return false;
+    };
+    let Some(index) = super::control_slot_line_index(para, 0) else {
+        return false;
+    };
+    let [first, second, ..] = &para.line_segs[index..] else {
+        return false;
+    };
+    let extent = paragraph_box.effective();
+    if !shape.common().treat_as_char
+        || super::shape_caption_for_layout(shape).is_some()
+        || para.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || first.vertical_pos < 0
+        || first.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || !paragraph_box.origin_is_derivable()
+        || first.column_start != extent.start
+        || first.segment_width != extent.end - extent.start
+    {
+        return false;
+    }
+    let offset = para.control_text_positions()[0];
+    let Some(&text_start) = para.char_offsets.get(offset) else {
+        return false;
+    };
+    if first.text_start != para.control_utf16_positions()[0]
+        || para.char_offsets.get(offset + 1) != Some(&second.text_start)
+    {
+        return false;
+    }
+    let mut input = para.clone();
+    input.line_segs.clear();
+    let mut frame = paragraph_box.frame(para.line_segs[0].vertical_pos);
+    let Some(rows) = line_breaking::layout_paragraph_in_frame(&input, &mut frame, styles, dpi)
+    else {
+        return false;
+    };
+    let Some(next) = rows.get(index + 1) else {
+        return false;
+    };
+    if next.text_start != text_start
+        || rows[..=index]
+            .iter()
+            .zip(&para.line_segs)
+            .any(|(new, old)| new.text_start != old.text_start)
+    {
+        return false;
+    }
+    para.replace_line_segs_with_space_metrics(rows, frame.project_space_metrics());
+    true
+}
+
+/// Recheck the horizontal fit of a stored single line ending in an inline shape.
+/// Use the same frame that lays out the uncached inline slot. Other shapes and
+/// multi-line, narrowed, or synthetic rows keep their established frame owners.
+pub(crate) fn reflow_overfull_terminal_inline_shape(
+    para: &mut Paragraph,
+    paragraph_box: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> bool {
+    let [stored] = para.line_segs.as_slice() else {
+        return false;
+    };
+    let [Control::Shape(shape)] = para.controls.as_slice() else {
+        return false;
+    };
+    let extent = paragraph_box.effective();
+    if !shape.common().treat_as_char
+        || super::shape_caption_for_layout(shape).is_some()
+        || para.text.trim().is_empty()
+        || para.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || stored.text_start != 0
+        || stored.line_height <= 0
+        // Only revisit width when the saved line already accommodates the
+        // shape's full vertical flow box. Otherwise the stored line owns
+        // vertical placement, even when the drawing extends beyond it.
+        || line_breaking::tac_shape_box_hu(shape).1 > stored.line_height
+        || stored.vertical_pos < 0
+        || stored.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || !paragraph_box.origin_is_derivable()
+        || stored.column_start != extent.start
+        || stored.segment_width != extent.end.saturating_sub(extent.start)
+        || para.control_text_positions()[0] != para.text.chars().count()
+    {
+        return false;
+    }
+    let shape_start = para.control_utf16_positions()[0];
+    let mut input = para.clone();
+    input.line_segs.clear();
+    let mut frame = paragraph_box.frame(stored.vertical_pos);
+    let Some(rows) = line_breaking::layout_paragraph_in_frame(&input, &mut frame, styles, dpi)
+    else {
+        return false;
+    };
+    if !matches!(rows.as_slice(), [_, last] if last.text_start == shape_start) {
+        return false;
+    }
+    let mut source_line = stored.clone();
+    if let Some([source_vertical_pos]) = para.source_line_seg_vertical_pos.as_deref() {
+        source_line.vertical_pos = *source_vertical_pos;
+    }
+    para.replace_line_segs_with_space_metrics(rows, frame.project_space_metrics());
+    para.source_terminal_inline_shape_line = Some(Box::new(source_line));
+    true
+}
+
+/// A saved one-row TAC table host cannot also own a visible prefix that
+/// forces the table into another row. Recheck using the same edit reflow as
+/// a user who inserts that prefix in Studio.
+pub(crate) fn reflow_overfull_terminal_inline_table(
+    para: &mut Paragraph,
+    paragraph_box: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> bool {
+    let [stored] = para.line_segs.as_slice() else {
+        return false;
+    };
+    let [Control::Table(table)] = para.controls.as_slice() else {
+        return false;
+    };
+    let extent = paragraph_box.effective();
+    if !table.common.treat_as_char
+        || table.caption.is_some()
+        || para.text.trim().is_empty()
+        || para.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || stored.text_start != 0
+        || stored.line_height <= 0
+        || stored.vertical_pos < 0
+        || stored.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+        || !paragraph_box.origin_is_derivable()
+        || stored.column_start != extent.start
+        || (stored.segment_width - extent.end.saturating_sub(extent.start)).abs() > 4
+        || para.control_text_positions()[0] != para.text.chars().count()
+    {
+        return false;
+    }
+    let table_start = para.control_utf16_positions()[0];
+    let mut trial = para.clone();
+    trial.invalidate_layout_inputs();
+    line_breaking::reflow_line_segs(&mut trial, paragraph_box.clone(), styles, dpi);
+    if trial.line_segs.len() <= 1
+        || trial
+            .line_segs
+            .last()
+            .is_none_or(|line| line.text_start != table_start)
+    {
+        return false;
+    }
+    *para = trial;
+    true
+}
+
+/// 표가 있는 양쪽 정렬 문단에서 줄에 들어가는 글자를 표의 바깥 폭까지 포함해 다시 확인한다.
+/// 같은 본문 폭에서 줄 수와 표 소속이 유지될 때만 가로 경계를 교체한다.
+pub(crate) fn refresh_inline_table_row_boundaries(
+    para: &mut Paragraph,
+    paragraph_box: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+) -> bool {
+    match refresh_inline_table_row_boundaries_with_storage(
+        para,
+        paragraph_box,
+        styles,
+        dpi,
+        &crate::storage::Unbounded,
+    ) {
+        Ok(changed) => changed,
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn refresh_inline_table_row_boundaries_with_storage<S: crate::storage::Storage>(
+    para: &mut Paragraph,
+    paragraph_box: &ParagraphBox,
+    styles: &ResolvedStyleSet,
+    dpi: f64,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    use crate::model::style::Alignment;
+
+    let extent = paragraph_box.effective();
+    if para.line_segs.len() < 2
+        || !paragraph_box.origin_is_derivable()
+        || para.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || para.hwpx_axis_shift != 0
+        || styles.source_hwp3_native
+        || para.text.contains(['\t', '\n'])
+        || !styles.para_styles.get(para.para_shape_id as usize)
+            .is_some_and(|style| style.alignment == Alignment::Justify)
+        || para.controls.is_empty()
+        || !para.controls.iter().all(|control| {
+            matches!(control, Control::Table(table) if table.common.treat_as_char && table.caption.is_none())
+        })
+        || para.line_segs.iter().any(|line| {
+            line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                || line.line_height <= 0
+                || line.column_start != extent.start
+                || line.segment_width != extent.end - extent.start
+        })
+        || para.line_segs.windows(2).any(|pair| pair[0].vertical_pos >= pair[1].vertical_pos)
+    {
+        return Ok(false);
+    }
+    let mut input = storage.clone_paragraph(para)?;
+    input.line_segs.clear();
+    let mut frame = paragraph_box.frame(para.line_segs[0].vertical_pos);
+    let Some(rows) = line_breaking::layout_paragraph_in_frame_with_storage(
+        &input, &mut frame, styles, dpi, storage,
+    )?
+    else {
+        return Ok(false);
+    };
+    if rows.len() != para.line_segs.len()
+        || rows
+            .iter()
+            .zip(&para.line_segs)
+            .all(|(new, old)| new.text_start == old.text_start)
+        || para
+            .control_utf16_positions_with_storage(storage)?
+            .iter()
+            .any(|slot| {
+                let owner =
+                    |lines: &[LineSeg]| lines.partition_point(|line| line.text_start <= *slot);
+                owner(&rows) != owner(&para.line_segs)
+            })
+    {
+        return Ok(false);
+    }
+    // 표가 한 개라면 줄 앞의 표만 이 경로에 속한다. 문장 중간에 이미
+    // 자리 잡은 표의 다음 단어를 다시 끌어오면 저장된 줄의 간격이 흔들린다.
+    if para.controls.len() == 1 {
+        let prefix = para.try_control_text_positions(storage)?[0];
+        if para
+            .text
+            .chars()
+            .take(prefix)
+            .filter(|ch| !ch.is_whitespace())
+            .count()
+            > 1
+        {
+            return Ok(false);
+        }
+    }
+    // 저장한 세로 치수와 쪽 경계는 그대로 둔다.
+    for (stored, new) in para.line_segs.iter_mut().zip(rows) {
+        stored.text_start = new.text_start;
+    }
+    Ok(true)
+}
 
 pub(super) fn supports_uncached_inline_host(para: &Paragraph) -> bool {
     if !crate::renderer::para_has_no_stored_line_segs(para) {
@@ -38,9 +306,11 @@ pub(super) fn supports_uncached_inline_host(para: &Paragraph) -> bool {
 /// 저장 줄 없는 도형은 표·그림·수식과 같은 인라인 토큰으로 줄에 속한다.
 /// 별도 캡션이나 배제 밴드가 있는 개체는 기존 소유자에게 둔다.
 pub(super) fn supports_uncached_inline_shape_host(para: &Paragraph) -> bool {
-    if !para.line_segs.is_empty() {
-        return false;
-    }
+    para.line_segs.is_empty() && supports_inline_shape_frame_controls(para)
+}
+
+/// 편집에서는 이전 줄을 버린 뒤 같은 개체 슬롯을 다시 채운다.
+pub(super) fn supports_inline_shape_frame_controls(para: &Paragraph) -> bool {
     let mut has_inline_shape = false;
     for control in &para.controls {
         match control {

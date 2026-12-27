@@ -30,8 +30,8 @@ use quick_xml::Writer;
 
 use crate::model::shape::{
     CommonObjAttr, DrawingObjAttr, HorzAlign, HorzRelTo, LineShape, ObjectNumberingType,
-    OleDrawingAspect, OleShape, RectangleShape, ShapeComponentAttr, SizeCriterion, TextBox,
-    TextFlow, TextWrap, VertAlign, VertRelTo,
+    OleDrawingAspect, OleObjectType, OleShape, RectangleShape, ShapeComponentAttr, SizeCriterion,
+    TextBox, TextFlow, TextWrap, VertAlign, VertRelTo,
 };
 use crate::model::style::{Fill, FillType, ImageFillMode, ShapeBorderLine, SolidFill};
 use crate::model::ColorRef;
@@ -97,7 +97,7 @@ where
             // [#2840] lock(개체 잠금) — 파서가 읽기 시작했으므로 IR 값을 방출한다.
             ("lock", bool01(c.locked)),
             ("dropcapstyle", drop_cap_style_str(c.drop_cap_style)),
-            ("href", ""),
+            ("href", sa.href.as_deref().unwrap_or("")),
             ("groupLevel", &group_level),
             ("instid", &instid),
             ("ratio", &ratio),
@@ -215,7 +215,7 @@ where
         // [#2840] lock(개체 잠금) — IR 보존 값 방출.
         ("lock", bool01(c.locked)),
         ("dropcapstyle", drop_cap_style_str(c.drop_cap_style)),
-        ("href", ""),
+        ("href", sa.href.as_deref().unwrap_or("")),
         ("groupLevel", &group_level),
         ("instid", &instid),
     ];
@@ -380,7 +380,7 @@ where
             // [#2840] lock(개체 잠금) — IR 보존 값 방출.
             ("lock", bool01(common.locked)),
             ("dropcapstyle", drop_cap_style_str(common.drop_cap_style)),
-            ("href", ""),
+            ("href", sa.href.as_deref().unwrap_or("")),
             ("groupLevel", &group_level),
             ("instid", &id_str),
         ],
@@ -481,6 +481,15 @@ where
         OleDrawingAspect::DocPrint => "DOCPRINT",
         OleDrawingAspect::Content => "CONTENT",
     };
+    // 개체 종류·수식 기준선은 원본 값을 보존한다(종전 "UNKNOWN"·"0" 하드코딩 제거).
+    let object_type = match ole.object_type {
+        OleObjectType::Unknown => "UNKNOWN",
+        OleObjectType::Embedded => "EMBEDDED",
+        OleObjectType::Link => "LINK",
+        OleObjectType::Static => "STATIC",
+        OleObjectType::Equation => "EQUATION",
+    };
+    let eq_baseline = xml_value(storage, ole.eq_baseline)?;
     // [#2931] 개체 잠금(lock) — IR(common.locked)을 보존(종전 "0" 하드코딩 제거).
     let lock = if c.locked { "1" } else { "0" };
     // [#5716] groupLevel — 컨테이너와 동형. IR(drawing.shape_attr.group_level)을
@@ -499,14 +508,14 @@ where
             // [#2840] lock(개체 잠금) — IR 보존 값 방출.
             ("lock", bool01(c.locked)),
             ("dropcapstyle", drop_cap_style_str(c.drop_cap_style)),
-            ("href", ""),
+            ("href", ole.drawing.shape_attr.href.as_deref().unwrap_or("")),
             ("groupLevel", &group_level),
             ("instid", &instid_str),
-            ("objectType", "UNKNOWN"),
+            ("objectType", object_type),
             ("binaryItemIDRef", &bidref),
-            ("hasMoniker", "0"),
+            ("hasMoniker", bool01(ole.has_moniker)),
             ("drawAspect", draw_aspect),
-            ("eqBaseLine", "0"),
+            ("eqBaseLine", &eq_baseline),
         ],
         storage,
     )?;
@@ -691,7 +700,11 @@ where
         start_tag_attrs_with_storage(
             w,
             "hp:drawText",
-            &[("lastWidth", &lw), ("name", ""), ("editable", "0")],
+            &[
+                ("lastWidth", &lw),
+                ("name", ""),
+                ("editable", bool01(tb.editable)),
+            ],
             storage,
         )?;
 
@@ -1244,15 +1257,10 @@ fn write_win_brush<W: Write, S: crate::storage::Storage>(
 where
     S::Error: std::fmt::Display,
 {
-    use super::utils::{
-        empty_tag_with_storage as empty_tag, end_tag_with_storage as end_tag,
-        start_tag_attrs_with_storage as start_tag_attrs, start_tag_with_storage as start_tag,
-        xml_value,
-    };
+    use super::utils::empty_tag_with_storage as empty_tag;
     let face = color_to_hex_with_storage(solid.background_color, storage)?;
     let hatch = color_to_hex_with_storage(solid.pattern_color, storage)?;
     let alpha = fill_alpha_str_with_storage(alpha, storage)?;
-    start_tag(w, "hc:fillBrush", storage)?;
     if let Some(style) = solid.hatch() {
         empty_tag(
             w,
@@ -1264,7 +1272,7 @@ where
                 ("alpha", &alpha),
             ],
             storage,
-        )?;
+        )
     } else {
         empty_tag(
             w,
@@ -1275,9 +1283,8 @@ where
                 ("alpha", &alpha),
             ],
             storage,
-        )?;
+        )
     }
-    end_tag(w, "hc:fillBrush", storage)
 }
 
 /// HWPX 파서가 `FillType::None` 으로 읽는 빈 winBrush 인가(`faceColor` 색 없음, 무늬 없음).
@@ -1306,22 +1313,16 @@ where
         start_tag_attrs_with_storage as start_tag_attrs, start_tag_with_storage as start_tag,
         xml_value,
     };
+    // [#9887] 원본의 빈 winBrush만 복원한다. 편집으로 채우기를 지운 뒤
+    // 남아 있는 실제 색이나 빈 fillBrush 래퍼는 내보내지 않는다.
+    if fill.fill_type == FillType::None && !fill.solid.as_ref().is_some_and(is_empty_win_brush) {
+        return Ok(());
+    }
+    start_tag(w, "hc:fillBrush", storage)?;
     match fill.fill_type {
-        // FillType::None 이지만 solid 데이터가 보존돼 있으면(원본 winBrush 가
-        // faceColor="none"+무늬없음 으로 빈 채우기였던 경우) winBrush 를 그대로
-        // 복원한다. solid 가 없으면 원본에 fillBrush 가 없었던 것이므로 미방출.
-        //
-        // [#9887] 파서가 `None` 과 solid 를 함께 두는 것은 빈 winBrush(색 없음, 무늬
-        // 없음)뿐이다. 편집이 채우기를 없애며 남긴 실제 색은 되살리지 않는다.
-        FillType::None => match &fill.solid {
-            Some(solid) if is_empty_win_brush(solid) => {
-                write_win_brush(w, solid, fill.alpha, storage)
-            }
-            _ => Ok(()),
-        },
-        FillType::Solid => {
+        FillType::None | FillType::Solid => {
             let solid = fill.solid.unwrap_or_default();
-            write_win_brush(w, &solid, fill.alpha, storage)
+            write_win_brush(w, &solid, fill.alpha, storage)?;
         }
         FillType::Gradient => {
             let fallback = Default::default();
@@ -1343,7 +1344,6 @@ where
             let step = xml_value(storage, grad.blur)?;
             let step_center = xml_value(storage, grad.step_center)?;
             let alpha = fill_alpha_str_with_storage(fill.alpha, storage)?;
-            start_tag(w, "hc:fillBrush", storage)?;
             start_tag_attrs(
                 w,
                 "hc:gradation",
@@ -1363,7 +1363,6 @@ where
                 empty_tag(w, "hc:color", &[("value", &v)], storage)?;
             }
             end_tag(w, "hc:gradation", storage)?;
-            end_tag(w, "hc:fillBrush", storage)
         }
         FillType::Image => {
             let fallback = Default::default();
@@ -1389,7 +1388,11 @@ where
                 ImageFillMode::LeftTop => "TOP_LEFT_ALIGN",
                 _ => "TILE",
             };
-            start_tag(w, "hc:fillBrush", storage)?;
+            // 한/글 HWPX에는 winBrush와 imgBrush를 이 순서로 함께 둔 채움이 있다.
+            // 그림만 있는 경우에는 배경색을 새로 만들지 않는다.
+            if let Some(solid) = &fill.solid {
+                write_win_brush(w, solid, fill.alpha, storage)?;
+            }
             // bin_data_id 가 ctx 에 등록돼 있으면 <hc:img> 참조를 방출(셀/쪽 배경 이미지
             // 보존). 미등록(예: body shape 의 fill 파서가 bin_data_id 미캡처)이면 종전대로
             // 빈 imgBrush — 잘못된 image0 참조로 3-way 단언을 깨지 않는다.
@@ -1426,9 +1429,9 @@ where
                     empty_tag(w, "hc:imgBrush", &[("mode", mode)], storage)?;
                 }
             }
-            end_tag(w, "hc:fillBrush", storage)
         }
     }
+    end_tag(w, "hc:fillBrush", storage)
 }
 
 /// winBrush/gradation alpha — 파서가 `f.clamp(0,1)*255` 로 적재하므로 0~1 분수로 방출.

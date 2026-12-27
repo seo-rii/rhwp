@@ -232,10 +232,9 @@ pub(crate) fn paragraph_line_indent_for_source(
     dpi: f64,
 ) -> f64 {
     use crate::model::paragraph::LineSeg;
-    // 자동 내어쓰기 번호의 마커 영역은 문단 들여쓰기를 포함해 측정한다.
-    // 원문 글자 밖의 번호 영역을 본문 LineSeg의 bit20으로 다시 취소하면,
-    // 영역에서 먼저 뺀 들여쓰기만큼 번호와 본문이 함께 단 왼쪽으로 밀린다.
-    // 번호가 없는 본문·자동 내어쓰기가 꺼진 번호의 저장 플래그 계약은 유지한다.
+    // 자동 내어쓰기 마커는 문단 들여쓰기를 포함해 영역을 측정한다.
+    // 본문 LineSeg의 bit20으로 그 들여쓰기를 취소하면 마커와 본문이 함께 밀린다.
+    // 번호·개요·글머리표 모두 해소된 마커가 소유한 들여쓰기를 한 번만 적용한다.
     let marker_owns_indent = paragraph.is_some_and(|para| {
         matches!(&para.numbering_marker,
             crate::model::paragraph::NumberingMarker::Text(_, head) if head.attr & (1 << 3) != 0)
@@ -330,6 +329,12 @@ pub(crate) fn equation_only_tac_line_assignment_with_storage<S: crate::storage::
         }));
     }
 
+    if let Some(owners) =
+        stored_empty_stream_line_owners_with_storage(para, n_lines, tac_offsets_px, storage)?
+    {
+        return Ok(owners);
+    }
+
     let mut assignments = storage.filled(tac_offsets_px.len(), 0usize)?;
     let mut tac_idx = 0usize;
     let mut line_start = 0usize;
@@ -379,6 +384,43 @@ pub(crate) fn equation_only_tac_line_assignment_with_storage<S: crate::storage::
     }
 
     Ok(assignments)
+}
+
+/// 글자 없는 문단은 모든 줄의 `char_start` 가 같아 글자 위치로는 줄 소속을 가를 수 없다.
+/// 원시 컨트롤 스트림이 완전하고 저장 줄 시작이 서로 다르면 UTF-16 축이 소속을 증명한다.
+/// 하나라도 증명되지 않으면 `None` 을 돌려 글자 위치에 의한 종전 판정을 유지한다.
+fn stored_empty_stream_line_owners_with_storage<S: crate::storage::Storage>(
+    para: &Paragraph,
+    n_lines: usize,
+    tac_offsets_px: &[(usize, f64, usize)],
+    storage: &S,
+) -> Result<Option<Vec<usize>>, S::Error> {
+    use crate::model::paragraph::LineSeg;
+    if para.line_segs.len() != n_lines
+        || para.stored_text_partition_is_dirty()
+        || para.cell_format_vpos_dirty
+        || para
+            .line_segs
+            .iter()
+            .any(|seg| seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0)
+        || (1..n_lines).any(|li| para.line_seg_text_start(li - 1) >= para.line_seg_text_start(li))
+        || tac_offsets_px
+            .iter()
+            .any(|(_, _, control)| para.empty_control_stream_position(*control).is_none())
+    {
+        return Ok(None);
+    }
+    let mut owners = storage.vec(tac_offsets_px.len())?;
+    for (_, _, control) in tac_offsets_px {
+        let Some(owner) = crate::renderer::composer::control_slot_line_index_with_storage(
+            para, *control, storage,
+        )?
+        else {
+            return Ok(None);
+        };
+        storage.push(&mut owners, owner)?;
+    }
+    Ok(Some(owners))
 }
 
 fn composed_line_char_end(composed: &ComposedParagraph, line_idx: usize) -> usize {

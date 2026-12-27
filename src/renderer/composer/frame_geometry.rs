@@ -98,6 +98,14 @@ impl ComposedParagraph {
                     )
                 })
                 .collect()
+        } else if crate::renderer::para_has_composed_object_rows(para)
+            && self.lines.len() == para.line_segs.len()
+        {
+            // 저장 줄 없이 재조판한 개체 전용 문단은 모든 개체의 문자 위치가 0이다.
+            // 생성한 줄의 원시 제어 슬롯을 사용해 서로 다른 줄을 구별한다.
+            (0..para.controls.len())
+                .map(|index| crate::renderer::layout::control_line_seg_index(para, index))
+                .collect()
         } else if crate::renderer::para_has_no_stored_line_segs(para) {
             // 합성 줄은 저장 캐시로 수용하지 않는다. 대신 조합기가 이미 발행한
             // 줄의 글자 범위로 개체의 실제 줄 소속을 정해 측정과 전체·부분 배치가 공유한다.
@@ -114,6 +122,47 @@ impl ComposedParagraph {
         } else {
             crate::renderer::float_placement::stored_control_line_indices(para)
         }
+    }
+
+    /// 개체마다의 줄 소속. [`Self::control_line_indices`]가 모든 개체의 소속을 정하면
+    /// 그 값을 쓴다. 합성 줄 문단에서 글줄 폭을 차지하지 않는 자리차지 개체 앵커는
+    /// 조합기의 인라인 목록에 없으므로, 같은 규칙(글자 위치가 시작한 마지막 줄)으로
+    /// 소속을 정한다. 그 앵커 하나 때문에 같은 문단의 인라인 개체가 소속을 잃지 않는다(#10183).
+    pub(crate) fn control_line_owners(&self, para: &Paragraph) -> Vec<Option<usize>> {
+        if let Some(owners) = self.control_line_indices(para) {
+            return owners.into_iter().map(Some).collect();
+        }
+        let computed = self
+            .frame_geometry
+            .as_ref()
+            .is_none_or(|frame| frame.stored_partition)
+            && crate::renderer::para_has_no_stored_line_segs(para);
+        let positions = para.control_text_positions();
+        para.controls
+            .iter()
+            .enumerate()
+            .map(|(index, control)| {
+                if !computed {
+                    return None;
+                }
+                let position = *positions.get(index)?;
+                let floating_anchor = match control {
+                    crate::model::control::Control::Table(table) => !table.common.treat_as_char,
+                    crate::model::control::Control::Picture(picture) => {
+                        !picture.common.treat_as_char
+                    }
+                    crate::model::control::Control::Shape(shape) => !shape.common().treat_as_char,
+                    _ => false,
+                };
+                if floating_anchor {
+                    self.lines
+                        .iter()
+                        .rposition(|line| line.char_start <= position)
+                } else {
+                    self.inline_control_line_at(index, position)
+                }
+            })
+            .collect()
     }
 
     /// 원본 표의 식별자는 유지하고 앵커 계산에는 현재 프레임의 본체 높이를 쓴다.

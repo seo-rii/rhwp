@@ -1,5 +1,6 @@
 //! 확정한 항목·흐름·소유권 표시의 적용. fit 조건을 다시 계산하지 않는다.
 use super::TypesetState;
+use crate::model::control::Control;
 use crate::renderer::typeset::{
     DeferredSquarePictureControl, EndnoteRef, HeaderFooterApply, HeaderFooterRef, PageItem,
     PaginationResult, Paragraph, VisibleFloatExclusion,
@@ -166,11 +167,25 @@ impl TypesetState {
     ) {
         self.data.wrap_synth_rects.extend(rects);
     }
-    pub(in crate::renderer::typeset) fn defer_behind_wrap_absorption(
+    pub(in crate::renderer::typeset) fn defer_behind_wrap_absorption<S: crate::storage::Storage>(
         &mut self,
-        para: crate::renderer::pagination::WrapAroundPara,
-    ) {
-        self.data.behind_pending_absorbs.push(para);
+        anchor: usize,
+        para_index: usize,
+        paragraphs: &[Paragraph],
+        dpi: f64,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        let origin = crate::renderer::typeset::controls::overlay_blank_run::stored_blank(
+            self, paragraphs, para_index, dpi,
+        );
+        let wrap = crate::renderer::pagination::WrapAroundPara {
+            para_index,
+            table_para_index: anchor,
+            has_text: false,
+            start_line: 0,
+            end_line: usize::MAX,
+        };
+        storage.push(&mut self.data.behind_pending_absorbs, (wrap, origin))
     }
     /// 겹침 불허 그림 무리에서 다음 새 쪽 맨 위로 옮길 그림을 줄 세운다.
     pub(in crate::renderer::typeset) fn queue_cascaded_pile_picture(
@@ -194,25 +209,164 @@ impl TypesetState {
     ) {
         self.data.deferred_next_page_square_pictures.push(picture);
     }
+    /// [#10692] 본문 아래 끝을 넘어 다음 쪽 맨 위로 가는 개체의 자리를, 먼저 이월한 개체와 함께 정한다.
+    ///
+    /// `overflow_para_object_next_page_placement` 는 개체 하나만 보고 다음 쪽 맨 위를 정한다. 한/글은
+    /// 두 자리차지 개체가 모두 겹침을 허용하지 않고 가로로 겹치면 뒤 개체를 먼저 이월한 개체 아래에
+    /// 놓고, 남은 높이에 들지 않으면 그다음 쪽 맨 위로 보낸다. 한쪽이라도 겹침을 허용하거나 가로로
+    /// 떨어진 개체는 같은 위 끝에 둔다. 쌓지 않는 개체는 맨 위에 두되, 먼저 놓인 자리차지 개체가 민
+    /// 글의 시작을 되돌리지 않는다. 저장 줄이 자리를 증명한 이월은 이 경로를 지나지 않는다. 쪽 번호
+    /// `None` 은 바로 다음 쪽이다.
+    pub(in crate::renderer::typeset) fn place_with_deferred_frames(
+        &self,
+        paragraphs: &[Paragraph],
+        (para_index, control_index): (usize, usize),
+        placement: crate::renderer::float_placement::ParagraphFloatPlacement,
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+        dpi: f64,
+    ) -> (
+        crate::renderer::float_placement::ParagraphFloatPlacement,
+        Option<usize>,
+    ) {
+        let next_page = self.data.pages.len() + 1;
+        let frames = &self.data.deferred_next_page_stored_frames;
+        let page_of = |frame: &crate::renderer::typeset::DeferredStoredFrameControl| {
+            frame.target_page.unwrap_or(next_page)
+        };
+        let allows_overlap = |para: usize, control: usize| match paragraphs
+            .get(para)
+            .and_then(|para| para.controls.get(control))
+        {
+            Some(Control::Picture(picture)) => picture.common.allow_overlap,
+            Some(Control::Shape(shape)) => shape.common().allow_overlap,
+            Some(Control::Table(table)) => table.common.allow_overlap,
+            _ => true,
+        };
+        let (mut page, mut top) = (next_page, 0.0);
+        if !allows_overlap(para_index, control_index) && placement.occupied_bottom > 0.0 {
+            let range = |para: usize, control: usize| {
+                self.float_outer_horizontal_range(paragraphs.get(para)?, control, styles, dpi)
+            };
+            let own = range(para_index, control_index);
+            page = frames
+                .iter()
+                .filter(|frame| frame.placement.occupied_bottom > 0.0)
+                .map(page_of)
+                .fold(next_page, usize::max);
+            top = frames
+                .iter()
+                .filter(|frame| page_of(frame) == page)
+                .filter(|frame| !allows_overlap(frame.para_index, frame.control_index))
+                .filter(|frame| {
+                    own.zip(range(frame.para_index, frame.control_index))
+                        .is_none_or(|(own, other)| {
+                            crate::renderer::float_placement::ranges_overlap(
+                                own.0, own.1, other.0, other.1,
+                            )
+                        })
+                })
+                .map(|frame| frame.placement.occupied_bottom)
+                .fold(0.0, f64::max);
+            if top > 0.0 && top + placement.occupied_bottom > self.base_available_height() + 0.5 {
+                page += 1;
+                top = 0.0;
+            }
+        }
+        let reserved = frames
+            .iter()
+            .filter(|frame| page_of(frame) == page)
+            .map(|frame| frame.placement.occupied_bottom)
+            .fold(0.0, f64::max);
+        (
+            placement.on_shared_page_top(top, reserved),
+            (page > next_page).then_some(page),
+        )
+    }
+
+    /// 떠 있는 개체가 바깥 여백까지 차지하는 가로 구간(쪽 좌표, px).
+    fn float_outer_horizontal_range(
+        &self,
+        para: &Paragraph,
+        control_index: usize,
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+        dpi: f64,
+    ) -> Option<(f64, f64)> {
+        use crate::renderer::float_placement::{
+            horizontal_range, signed_hwpunit, FloatPlacementContext,
+        };
+        let (common, left, right) = match para.controls.get(control_index)? {
+            Control::Picture(picture) => (
+                &picture.common,
+                picture.common.margin.left,
+                picture.common.margin.right,
+            ),
+            Control::Shape(shape) => {
+                let common = shape.common();
+                (common, common.margin.left, common.margin.right)
+            }
+            Control::Table(table) => (
+                &table.common,
+                table.outer_margin_left,
+                table.outer_margin_right,
+            ),
+            _ => return None,
+        };
+        let px = |hu: i32| crate::renderer::hwpunit_to_px(hu, dpi);
+        let (host_left, host_right) =
+            styles
+                .para_styles
+                .get(para.para_shape_id as usize)
+                .map_or((0.0, 0.0), |style| {
+                    (
+                        style.margin_left + style.indent.max(0.0),
+                        style.margin_right,
+                    )
+                });
+        let context = FloatPlacementContext::new(self.inline_flow_column())
+            .with_body_area(self.data.layout.body_area)
+            .with_paper_width(self.data.layout.page_width)
+            .with_host_margins(host_left, host_right);
+        let (start, end) = horizontal_range(common, px(signed_hwpunit(common.width)), context, dpi);
+        Some((start - px(i32::from(left)), end + px(i32::from(right))))
+    }
+
     /// 저장 프레임의 다음 쪽 소유를 현재 호스트 흐름과 분리해 보관한다.
     pub(in crate::renderer::typeset) fn defer_stored_frame(
         &mut self,
         picture: crate::renderer::typeset::DeferredStoredFrameControl,
     ) {
+        match self.defer_stored_frame_with_storage(picture, &crate::storage::Unbounded) {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+    }
+
+    pub(in crate::renderer::typeset) fn defer_stored_frame_with_storage<
+        S: crate::storage::Storage,
+    >(
+        &mut self,
+        picture: crate::renderer::typeset::DeferredStoredFrameControl,
+        storage: &S,
+    ) -> Result<(), S::Error> {
         let data = &mut *self.data;
         if let Some(index) = picture.following_body_para_index {
-            data.deferred_source_frame_body_pages
-                .insert(index, picture.target_page.unwrap_or(data.pages.len() + 2));
+            storage.insert_map(
+                &mut data.deferred_source_frame_body_pages,
+                index,
+                picture.target_page.unwrap_or(data.pages.len() + 2),
+            )?;
         }
         if matches!(
             picture.kind,
             super::super::DeferredStoredFrameKind::AbsoluteShape
         ) {
             // 원래 호스트에 도달하기 전 쪽 시작에서 이미 소유한 개체다.
-            data.page_tail_spilled_floats
-                .insert((picture.para_index, picture.control_index));
+            storage.insert_set(
+                &mut data.page_tail_spilled_floats,
+                (picture.para_index, picture.control_index),
+            )?;
         }
-        data.deferred_next_page_stored_frames.push(picture);
+        storage.push(&mut data.deferred_next_page_stored_frames, picture)
     }
     /// 첫 쪽의 인증된 시작 밴드를 측정 커서에 설정한다.
     pub(in crate::renderer::typeset) fn initialize_stored_column_band(&mut self, band: f64) {
@@ -351,6 +505,9 @@ impl TypesetState {
     }
     pub(in crate::renderer::typeset) fn mark_pre_emitted_host(&mut self, index: usize) {
         self.data.pre_emitted_host_paras.insert(index);
+    }
+    pub(in crate::renderer::typeset) fn mark_offset_spent_host(&mut self, index: usize) {
+        self.data.offset_spent_hosts.insert(index);
     }
     /// 저장 되감김 앞 줄만 이월 전 쪽에 낸 호스트의 남은 줄 범위를 기록한다(#9698).
     pub(in crate::renderer::typeset) fn record_pre_emitted_host_tail(
@@ -666,8 +823,13 @@ impl TypesetState {
     ) {
         self.data.behind_float_table_para = value;
     }
-    pub(in crate::renderer::typeset) fn reserve_body_wide_top(&mut self, value: f64) {
+    pub(in crate::renderer::typeset) fn reserve_body_wide_top(
+        &mut self,
+        value: f64,
+        stored_square: bool,
+    ) {
         self.data.pending_body_wide_top_reserve = value;
+        self.data.stored_square_section_flow |= stored_square;
     }
     pub(in crate::renderer::typeset) fn defer_host_line(&mut self, value: Option<usize>) {
         self.data.defer_host_line_item_para = value;
@@ -992,8 +1154,10 @@ impl TypesetState {
         empty_float: bool,
         plain_text: bool,
         lane_probe: Option<crate::renderer::float_placement::StoredLineLaneProbe>,
+        prev_end_vpos: Option<i32>,
     ) {
         self.data.next_para_first_stored_vpos = vpos;
+        self.data.prev_para_stored_end_vpos = prev_end_vpos;
         self.data.next_para_lane_probe = lane_probe;
         self.data.next_para_is_empty_float_table_anchor = empty_float;
         self.data.next_para_is_plain_text = plain_text;
@@ -1037,6 +1201,9 @@ impl TypesetState {
         // 표 띠 교정 바닥과 저장 줄 없는 어울림 상자는 앞 존의 단 흐름 좌표다. 새 존은 흐름
         // 높이를 0 에서 다시 세므로 물려받으면 새 존 첫 문단이 앞 존 표 높이만큼 밀린다.
         self.data.ladder_band_floor = 0.0;
+        // 문단 기준 자리차지 개체의 밴드도 이전 단의 흐름 원점을 사용한다.
+        // 새 다단 영역은 그 높이를 이미 세로 원점에 포함했다 (#9312).
+        self.data.visible_float_exclusions.clear();
         let page = self.data.pages.len();
         self.data
             .unstored_square_boxes
@@ -1053,9 +1220,21 @@ impl TypesetState {
         &mut self,
         consumed: f64,
         exclusion: f64,
+        band_bottom: f64,
     ) {
         self.data.bottom_fixed_consumed_flow += consumed;
         self.data.current_bottom_fixed_exclusion = exclusion;
+        self.data.current_bottom_fixed_band_bottom =
+            self.data.current_bottom_fixed_band_bottom.max(band_bottom);
+    }
+    /// 흐름이 하단 고정 표 띠 아래로 내려왔으면 그 아래 본문은 배타 영역이 아니다.
+    pub(in crate::renderer::typeset) fn release_bottom_fixed_exclusion_below_band(&mut self) {
+        if self.data.current_bottom_fixed_exclusion > 0.0
+            && self.data.current_bottom_fixed_band_bottom > 0.0
+            && self.data.current_height >= self.data.current_bottom_fixed_band_bottom - 0.5
+        {
+            self.data.current_bottom_fixed_exclusion = 0.0;
+        }
     }
     pub(in crate::renderer::typeset) fn prepend_endnotes(
         &mut self,
@@ -1112,40 +1291,92 @@ impl TypesetState {
             }
         }
     }
-    pub(in crate::renderer::typeset) fn attach_pending_behind_absorptions(&mut self) {
-        for wrap_para in std::mem::take(&mut self.data.behind_pending_absorbs) {
-            let anchor = wrap_para.table_para_index;
-            let is_first_fragment = |it: &PageItem| match it {
-                PageItem::Table { para_index, .. } => *para_index == anchor,
-                PageItem::PartialTable {
+    pub(in crate::renderer::typeset) fn behind_anchor_column(
+        page: &super::PageContent,
+        anchor: usize,
+    ) -> Option<usize> {
+        page.column_contents.iter().position(|col| {
+            col.items.iter().any(|item| match item {
+                PageItem::Table { para_index, .. }
+                | PageItem::PartialTable {
                     para_index,
-                    is_continuation,
+                    is_continuation: false,
                     ..
-                } => *para_index == anchor && !*is_continuation,
+                } => *para_index == anchor,
                 _ => false,
-            };
-            let mut attached = false;
-            'outer: for page in self.data.pages.iter_mut() {
-                for col in page.column_contents.iter_mut() {
-                    if col.items.iter().any(is_first_fragment) {
-                        col.wrap_around_paras.push(wrap_para.clone());
-                        attached = true;
-                        break 'outer;
-                    }
+            })
+        })
+    }
+
+    /// 미리보기와 최종 배치가 같은 표 조각을 선택한다. 저장 근거가 없으면
+    /// 기존처럼 첫 조각에 붙이고 미리보기 범위 밖인 조각은 다음 확정까지 기다린다.
+    pub(in crate::renderer::typeset) fn attach_behind_blank<S: crate::storage::Storage>(
+        pages: &mut [super::PageContent],
+        wrap: crate::renderer::pagination::WrapAroundPara,
+        origin: Option<crate::renderer::typeset::controls::overlay_blank_run::StoredBlank>,
+        complete: bool,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        let anchor = wrap.table_para_index;
+        let first = pages
+            .iter()
+            .enumerate()
+            .find_map(|(pi, page)| Self::behind_anchor_column(page, anchor).map(|ci| (pi, ci)));
+        let Some((first_page, first_col)) = first else {
+            if complete {
+                if let Some(col) = pages.last_mut().and_then(|p| p.column_contents.last_mut()) {
+                    storage.push(&mut col.wrap_around_paras, wrap)?;
                 }
             }
-            if !attached {
-                // anchor 미발견(예: 표가 배치 제외) — 마지막 단에 부착해 문단 누락 방지
-                if let Some(col) = self
-                    .data
-                    .pages
-                    .last_mut()
-                    .and_then(|p| p.column_contents.last_mut())
-                {
-                    col.wrap_around_paras.push(wrap_para);
-                }
+            return Ok(());
+        };
+        let mut owner = (first_page, first_col);
+        if let Some(line) = origin {
+            let page = first_page + line.page_offset;
+            if page >= pages.len() && !complete {
+                return Ok(());
+            }
+            let column = if line.page_offset == 0 {
+                Some(first_col)
+            } else {
+                pages.get(page).and_then(|p| {
+                    p.column_contents.iter().position(|col| {
+                        col.items.iter().any(|item| {
+                            matches!(
+                                item,
+                                PageItem::PartialTable {
+                                    para_index,
+                                    is_continuation: true,
+                                    ..
+                                } if *para_index == anchor
+                            )
+                        })
+                    })
+                })
+            };
+            if let Some(ci) = column {
+                owner = (page, ci);
+                storage.insert_map(
+                    &mut pages[page].column_contents[ci].page_band_flow_starts,
+                    wrap.para_index,
+                    line.top,
+                )?;
             }
         }
+        let col = &mut pages[owner.0].column_contents[owner.1];
+        storage.push(&mut col.wrap_around_paras, wrap)
+    }
+
+    pub(in crate::renderer::typeset) fn attach_pending_behind_absorptions<
+        S: crate::storage::Storage,
+    >(
+        &mut self,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        for (wrap, origin) in std::mem::take(&mut self.data.behind_pending_absorbs) {
+            Self::attach_behind_blank(&mut self.data.pages, wrap, origin, true, storage)?;
+        }
+        Ok(())
     }
     pub(in crate::renderer::typeset) fn into_result(
         self,
@@ -1156,10 +1387,11 @@ impl TypesetState {
             wrap_around_paras: Vec::new(),
             hidden_empty_paras: data.hidden_empty_paras,
             pre_emitted_host_paras: data.pre_emitted_host_paras,
+            offset_spent_hosts: data.offset_spent_hosts,
             pre_emitted_host_heights: data.pre_emitted_host_heights,
             pre_emitted_host_content_heights: data.pre_emitted_host_content_heights,
             endnotes: data.endnotes,
-            endnote_paragraphs: data.endnote_paragraphs,
+            endnote_paragraphs: data.endnote_paragraphs.into_vec(),
             endnote_para_sources: data.endnote_para_sources,
             endnote_measured_tables: data.endnote_measured_tables,
             endnote_between_notes_hu: data.endnote_between_notes_hu,
@@ -1205,7 +1437,12 @@ impl TypesetState {
         if spacing == 0 || !self.owns_endnote_tail(paragraph_index, paragraph.line_segs.len()) {
             return 0;
         }
-        if let Some(line) = self.data.endnote_paragraphs[index].line_segs.last_mut() {
+        if let Some(line) = self
+            .data
+            .endnote_paragraphs
+            .get_mut(index)
+            .and_then(|paragraph| paragraph.line_segs.last_mut())
+        {
             line.line_spacing = 0;
         }
         self.data.current_height -= crate::renderer::hwpunit_to_px(spacing, dpi);
